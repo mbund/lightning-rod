@@ -35,8 +35,12 @@ pub const EntityColumns = struct {
         try deps.domains.observeLoaded(.init(EntityColumns, self, loadedChanged));
         deps.entities.columns_followed = true;
         // Kinds size their resident columns by the loaded domain, so they start after this does.
-        if (deps.entities.holder_count != 0) return error.EntityColumnsAfterKinds;
-        deps.entities.resident_columns = deps.domains.loadedCapacity();
+        // Kinds already started hold the default: enough, as a test with few players has it, or
+        // too few for the columns players load.
+        const loaded = deps.domains.loadedCapacity();
+        if (deps.entities.holder_count != 0) {
+            if (loaded > deps.entities.resident_columns) return error.EntityColumnsAfterKinds;
+        } else deps.entities.resident_columns = loaded;
         return self;
     }
 
