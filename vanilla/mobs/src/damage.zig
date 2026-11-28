@@ -6,6 +6,8 @@ const std = @import("std");
 const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const living = @import("living.zig");
+const targets = @import("targets.zig");
+const mob_equipment = @import("mob_equipment.zig");
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 
@@ -35,6 +37,7 @@ pub fn hurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, amount: f32) !bool 
         mob.living.hurt_duration = 10;
         mob.living.hurt_time = 10;
     }
+    targets.hurtBy(mobs, mob, damage);
     // LivingEntity.setLastHurtByPlayer, which loot and experience need for 100 ticks.
     if (damage.attacker != null) mob.living.last_hurt_by_player_time = 100;
     if (full) {
@@ -76,12 +79,11 @@ fn die(mobs: *Mobs, mob: Mob, damage: mob_state.Damage) !void {
     // LivingEntity.dropAllDeathLoot: loot and experience come when a player hurt the mob in the
     // last five seconds, and never from babies.
     const by_player = mob.living.last_hurt_by_player_time > 0;
-    if (!mob.baby()) try mobs.dropLoot(mob, damage, by_player);
-    if (by_player and !mob.baby()) {
-        // Animal.getBaseExperienceReward.
-        const amount = 1 + mob.idle.random.nextIntBounded(3);
-        try mobs.awardExperience(mob, amount);
+    if (!mob.baby()) {
+        try mobs.dropLoot(mob, damage, by_player);
+        try mob_equipment.dropOnDeath(mobs, mob, damage, by_player);
     }
+    if (by_player and !mob.baby()) try mobs.awardExperience(mob, experienceReward(mobs, mob));
     mobs.entityEvent(mob, 3);
 }
 
@@ -91,4 +93,16 @@ fn hurtSound(mobs: *const Mobs, mob: Mob) []const u8 {
 
 fn deathSound(mobs: *const Mobs, mob: Mob) []const u8 {
     return mobs.traits(mob.entity.species).definition.sounds.death;
+}
+
+/// Mob.getBaseExperienceReward: an animal's one to three, or a monster's reward and one to three
+/// more for each thing it still wears or holds that would not surely drop.
+fn experienceReward(mobs: *Mobs, mob: Mob) i32 {
+    const reward = mobs.traits(mob.entity.species).definition.experience orelse return 1 + mob.idle.random.nextIntBounded(3);
+    var amount = reward;
+    for (mob.gear.kinds, 0..) |kind, at| {
+        if (kind == 0 or mob.gear.guaranteed & (@as(u6, 1) << @intCast(at)) != 0) continue;
+        amount += 1 + mob.idle.random.nextIntBounded(3);
+    }
+    return amount;
 }

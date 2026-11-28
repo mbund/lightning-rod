@@ -29,6 +29,7 @@
         .vanilla_containers = .{ .path = "../containers" },
         .vanilla_content = .{ .path = "../content" },
         .vanilla_crafting = .{ .path = "../crafting" },
+        .vanilla_difficulty = .{ .path = "../difficulty" },
         .vanilla_inventory = .{ .path = "../inventory" },
         .vanilla_item_entities = .{ .path = "../item_entities" },
         .vanilla_items = .{ .path = "../items" },

@@ -13,6 +13,9 @@ const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const living = @import("living.zig");
 const ai = @import("ai.zig");
+const targets = @import("targets.zig");
+const hostile = @import("hostile.zig");
+const mob_equipment = @import("mob_equipment.zig");
 const effects = @import("block_effects.zig");
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
@@ -38,6 +41,8 @@ pub fn tick(mobs: *Mobs, mob: Mob) !void {
     mob.idle.tick_count += 1;
     var findings: Findings = .{};
     try baseTick(mobs, mob, &findings);
+    // LivingEntity.tick: the item in use, after the base tick.
+    hostile.updateUsing(mobs, mob);
     if (!mob.entity.removed) try aiStep(mobs, mob, &findings);
     turnBody(mobs, mob);
     // Mob.tick: passengers decide the control flags, and mobs here carry none.
@@ -72,18 +77,26 @@ fn checkSkip(mob: Mob, copy: Mob) void {
     }
 }
 
-/// Mob.checkDespawn. Animals never despawn, but a mob no player is near stops counting as
-/// recently active, and vanilla draws from its random while it waits to despawn.
+/// Mob.checkDespawn. Animals never despawn, as Animal.removeWhenFarAway says, but a mob no player
+/// is near stops counting as busy. A monster goes on peaceful, beyond 128 blocks of every player,
+/// and now and then beyond 32 once idle long, as MobCategory.MONSTER's distances say: discarded,
+/// dropping nothing.
 fn checkDespawn(mobs: *Mobs, mob: Mob) void {
+    const monster = mobs.traits(mob.entity.species).definition.monster;
+    if (monster and mobs.deps.difficulty.level == .peaceful) {
+        mob.entity.removed = true;
+        return;
+    }
     if (mob.control.persistence_required) {
         mob.idle.no_action_time = 0;
         return;
     }
     const nearest = mobs.nearestPlayerDistanceSquared(mob.motion.world, mob.motion.position) orelse return;
-    // MobCategory.CREATURE's distance within which mobs never despawn.
+    // A far one is discarded, and the rest still runs on it, as vanilla does not return.
+    if (monster and nearest > 128 * 128) mob.entity.removed = true;
     const near = 32 * 32;
     if (mob.idle.no_action_time > 600 and mob.idle.random.nextIntBounded(800) == 0 and nearest > near) {
-        // Animal.removeWhenFarAway is false.
+        if (monster) mob.entity.removed = true;
     } else if (nearest < near) {
         mob.idle.no_action_time = 0;
     }
@@ -148,6 +161,7 @@ fn baseTick(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     if (mob.living.invulnerable_time > 0) mob.living.invulnerable_time -= 1;
     if (!mob.alive()) mobs.tickDeath(mob);
     if (mob.living.last_hurt_by_player_time > 0) mob.living.last_hurt_by_player_time -= 1;
+    targets.forget(mobs, mob);
     mob.idle.old_head_yaw = mob.idle.head_yaw;
     mob.idle.old_body_yaw = mob.idle.body_yaw;
     mob.motion.old_yaw = mob.motion.yaw;
@@ -213,6 +227,10 @@ fn inWall(mobs: *Mobs, mob: Mob) !bool {
 
 /// LivingEntity.aiStep with Mob, AgeableMob and Animal's additions.
 fn aiStep(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
+    const definition = mobs.traits(mob.entity.species).definition;
+    // AbstractSkeleton.aiStep, then Monster.aiStep's updateNoActionTime, before LivingEntity's.
+    if (definition.burns_in_sun) try burnInSun(mobs, mob);
+    if (definition.monster and try mobs.eyeLightMagic(mob) > 0.5) mob.idle.no_action_time += 2;
     if (mob.living.no_jump_delay > 0) mob.living.no_jump_delay -= 1;
     if (@abs(mob.motion.velocity[0]) < 0.003) mob.motion.velocity[0] = 0;
     if (@abs(mob.motion.velocity[1]) < 0.003) mob.motion.velocity[1] = 0;
@@ -356,4 +374,32 @@ pub fn turnStill(head: f32, turn: *Turn) void {
             turn.body = mth.rotateIfNecessary(turn.body, head, 75 * (1 - fraction));
         }
     }
+}
+
+/// Mob.isSunBurnTick with AbstractSkeleton.aiStep: in daylight bright enough, on a draw, dry and
+/// under the open sky at its eyes, it catches fire for eight seconds, or its helmet takes it,
+/// wearing by chance and breaking at its last.
+fn burnInSun(mobs: *Mobs, mob: Mob) !void {
+    if (!mobs.brightOutside(mob.motion.world)) return;
+    const brightness = try mobs.eyeLightMagic(mob);
+    const eye: [3]i32 = .{ mth_floor(mob.motion.position[0]), mth_floor(living.eyeY(mobs, mob)), mth_floor(mob.motion.position[2]) };
+    const wet = try mobs.inWaterOrRain(mob) or mob.entity.in_powder_snow or mob.entity.was_in_powder_snow;
+    if (!(brightness > 0.5)) return;
+    if (!(mob.idle.random.nextFloat() * 30.0 < (brightness - 0.4) * 2.0)) return;
+    if (wet or !try mobs.canSeeSky(mob.motion.world, eye)) return;
+    if (try mob_equipment.stack(mobs, mob, .head)) |helmet| {
+        if (try mobs.damageable(helmet)) |worn| {
+            const damage = worn.damage + mob.idle.random.nextIntBounded(2);
+            if (damage >= worn.maximum) {
+                mobs.entityEvent(mob, mob_equipment.breakEvent(.head));
+                try mob_equipment.set(mobs, mob, .head, null);
+            } else try mob_equipment.change(mobs, mob, .head, try mobs.withDamage(helmet, damage));
+        }
+        return;
+    }
+    mobs.ignite(mob, 8);
+}
+
+fn mth_floor(value: f64) i32 {
+    return @intFromFloat(@floor(value));
 }

@@ -12,6 +12,9 @@ const mob_state = @import("mob.zig");
 const mobs_module = @import("mobs.zig");
 const Mobs = mobs_module.Mobs;
 const species_data = @import("species.zig");
+const mob_equipment = @import("mob_equipment.zig");
+const item_packets = @import("vanilla_items").item_packets;
+const wire = @import("wire_1_21_5");
 
 const Tracking = replication.tracking.Tracking;
 const Mob = mob_state.Mob;
@@ -24,7 +27,11 @@ const MobData = struct {
     air: i32 = 300,
     dying: bool = false,
     ticks_frozen: i32 = 0,
+    /// LivingEntity's flags: using an item, and with the off hand.
+    living_flags: u8 = 0,
     health: f32 = 1,
+    /// Mob's flags: no AI, left handed, aggressive.
+    mob_flags: u8 = 0,
     baby: bool = false,
     /// The species' entries, by its declared order.
     first: u8 = 0,
@@ -39,7 +46,9 @@ const MobData = struct {
             .air = mob.living.air_supply,
             .dying = !mob.alive(),
             .ticks_frozen = mob.entity.ticks_frozen,
+            .living_flags = mob.combat.living_flags,
             .health = mob.living.health,
+            .mob_flags = @as(u8, @intFromBool(mob.control.no_ai)) | @as(u8, @intFromBool(mob.control.left_handed)) << 1 | @as(u8, @intFromBool(mob.combat.aggressive)) << 2,
             .baby = mob.baby(),
             .first = own[0],
             .second = own[1],
@@ -97,6 +106,7 @@ pub const MobReplication = struct {
                 .write_data = writeData,
                 .body = body,
                 .identity = identity,
+                .equipment = equipment,
                 // A client eases a mob toward what it is sent, and its AI is the server's alone.
                 .client = .{ .unpredictable = .{ .update_interval = traits.update_interval, .track_deltas = traits.track_deltas } },
             });
@@ -158,6 +168,7 @@ pub const MobReplication = struct {
             .impulse = mob.entity.has_impulse,
             .hurt_marked = mob.entity.hurt_marked,
             .data = MobData.of(mobs, mob),
+            .equipment_changed = mob_equipment.takeChanged(mob),
             .changed = changed,
         });
         mob.entity.has_impulse = false;
@@ -211,7 +222,9 @@ fn writeData(self: *MobReplication, entries: *entity_sync.Entries, data: MobData
     if (changes.contains(.air)) try entries.putInt(1, data.air);
     if (changes.contains(.dying)) try entries.putPose(6, if (data.dying) 7 else 0);
     if (changes.contains(.ticks_frozen)) try entries.putInt(7, data.ticks_frozen);
+    if (changes.contains(.living_flags)) try entries.putByte(8, @bitCast(data.living_flags));
     if (changes.contains(.health)) try entries.putFloat(9, data.health);
+    if (changes.contains(.mob_flags)) try entries.putByte(15, @bitCast(data.mob_flags));
     if (changes.contains(.baby)) try entries.putBoolean(16, data.baby);
     // Whose entries they are, by the entity's own species.
     const species = self.deps.mobs.rows.ref(entries.slot).field("entity").species;
@@ -255,4 +268,20 @@ fn body(self: *MobReplication, _: u32) Sync.Body {
             .on_ground = true,
         },
     };
+}
+
+/// What a mob wears and holds, each stack read from the inventories as it is written.
+fn equipment(self: *MobReplication, slot: u32) entity_sync.Equipment {
+    const mob = self.deps.mobs.inSlot(slot) catch unreachable;
+    return .{ .held = mob.gear.held(), .writer = .{ .context = self, .write = writeEquipped } };
+}
+
+fn writeEquipped(context: *anyopaque, slot: u32, equipment_slot: u3, destination: wire.Slot.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.Slot.Completion {
+    const self: *MobReplication = @ptrCast(@alignCast(context));
+    const mobs = self.deps.mobs;
+    const mob = try mobs.inSlot(slot);
+    const stack = try mob_equipment.stack(mobs, mob, @fromBackingInt(@intCast(equipment_slot)));
+    const pinned = if (stack) |held| try mobs.deps.items.acquire(held) else null;
+    defer if (pinned) |value| value.release();
+    return item_packets.writeSlot(destination, .{ .registry = registry, .items = mobs.deps.items, .stack = stack, .recipient = recipient orelse 0, .view = if (pinned) |value| value.view else null });
 }

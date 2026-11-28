@@ -36,11 +36,17 @@ const navigation = @import("navigation.zig");
 const herd_state = @import("herd.zig");
 const mob_extras = @import("extras.zig");
 const goals = @import("goals.zig");
+const senses = @import("senses.zig");
+const climate = @import("climate.zig");
+const mob_combat = @import("mob_combat.zig");
+const custom_data = @import("vanilla_content").custom_data;
 const inventories = @import("inventories");
 const Lighting = @import("terrain").lighting.Lighting;
 const LightSample = @import("terrain").lighting.Sample;
 const Time = @import("vanilla_world").time.Time;
 const Weather = @import("vanilla_world").weather.Weather;
+const Difficulty = @import("vanilla_difficulty").Difficulty;
+const LocalDifficulty = @import("vanilla_difficulty").LocalDifficulty;
 const Items = @import("vanilla_items").items.Items;
 const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 const Experience = @import("vanilla_survival").experience.Experience;
@@ -53,6 +59,8 @@ const item_data = @import("vanilla_items").item_data;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
 const EnchantmentRegistry = @import("vanilla_items").enchantment_registry.EnchantmentRegistry;
+const Enchantments = @import("vanilla_items").enchantments.Enchantments;
+const item_properties = @import("vanilla_items").item_properties;
 const damage = @import("damage.zig");
 
 const Mob = mob_state.Mob;
@@ -68,6 +76,8 @@ pub const Sound = enum {
     generic_big_fall,
     generic_swim,
     generic_splash,
+    /// Entity.getSwimHighSpeedSplashSound, the generic splash for every mob.
+    high_speed_splash,
     generic_burn,
     generic_extinguish_fire,
     generic_eat,
@@ -80,7 +90,7 @@ pub const Sound = enum {
             .generic_small_fall => "minecraft:entity.generic.small_fall",
             .generic_big_fall => "minecraft:entity.generic.big_fall",
             .generic_swim => "minecraft:entity.generic.swim",
-            .generic_splash => "minecraft:entity.generic.splash",
+            .generic_splash, .high_speed_splash => "minecraft:entity.generic.splash",
             .generic_burn => "minecraft:entity.generic.burn",
             .generic_extinguish_fire => "minecraft:entity.generic.extinguish_fire",
             .generic_eat => "minecraft:entity.generic.eat",
@@ -89,12 +99,26 @@ pub const Sound = enum {
             .turtle_egg_break => "minecraft:entity.turtle.egg_break",
         };
     }
+
+    /// What a Monster hears instead: its own swim, splash and falls.
+    pub fn hostileName(self: Sound) []const u8 {
+        return switch (self) {
+            .generic_small_fall => "minecraft:entity.hostile.small_fall",
+            .generic_big_fall => "minecraft:entity.hostile.big_fall",
+            .generic_swim => "minecraft:entity.hostile.swim",
+            .generic_splash => "minecraft:entity.hostile.splash",
+            else => self.name(),
+        };
+    }
 };
 
 pub const Mobs = struct {
     pub const id = "minecraft:mobs";
 
     pub const Configuration = struct {
+        /// Level.getSeaLevel: the world source's, the flat generator's by default, which height lowers
+        /// the temperature above.
+        sea_level: i32 = -63,
         /// Events held for the replication between its ticks; past them, it sends them early.
         events: usize = 1024,
         /// Windows of blocks around awake mobs kept across ticks, by slot: a mob still in the
@@ -125,6 +149,8 @@ pub const Mobs = struct {
         lighting: *Lighting,
         time: *Time,
         weather: *Weather,
+        difficulty: *Difficulty,
+        local_difficulty: *LocalDifficulty,
         items: *Items,
         inventories: *inventories.Inventories,
         client: *ClientRegistries,
@@ -203,6 +229,11 @@ pub const Mobs = struct {
     /// Sends the events at once, when they fill within a tick; without it, as with no
     /// replication, nobody hears and they are let go.
     events_full: ?EventsFull = null,
+    /// The projectiles, which mobs shoot, once they start.
+    projectiles: ?*@import("projectiles.zig").Projectiles = null,
+    /// Attacks' enchantment hooks: their scratch, and the random their effects draw from.
+    attack_scratch: std.heap.FixedBufferAllocator,
+    attack_random: std.Random.DefaultPrng,
     /// The boats, which mobs push and collide with, once they start.
     boats: ?*Boats = null,
     /// The boxes the last move collided with but blocks.
@@ -251,12 +282,17 @@ pub const Mobs = struct {
     context: TickContext = undefined,
     /// What a goal's canUse chose, which its start takes up at once: a place to go, a mob, or
     /// a player.
-    chosen: struct { target: [3]f64 = .{ 0, 0, 0 }, partner: ?u64 = null, player: ?u32 = null } = .{},
+    chosen: struct { target: [3]f64 = .{ 0, 0, 0 }, partner: ?u64 = null, player: ?u32 = null, target_entity: ?mob_state.Target = null, path: navigation.Created = .none } = .{},
+    /// What the AI step of the mob ticking found of what it sees.
+    sight: senses.Sight = .{},
     /// The last path found, until a navigation takes it.
     scratch_path: []pathfinding.PathNode,
     scratch: struct { count: u16 = 0, target: [3]i32 = .{ 0, 0, 0 }, reached: bool = false } = .{},
     /// By species, its food item tag, read when definitions change.
     food_tags: [max_species]?content_tags.Tags.Id = @splat(null),
+    /// Biomes' climates, by biome id, and the noise their temperatures follow.
+    climates: [game_data.registry.biome_names.len]climate.Biome = @splat(.{}),
+    climate: climate.Climate,
     /// The dirt trampled farmland turns to.
     dirt_state: u16,
     /// Loot tables draw from their own random, as each vanilla table has its own sequence.
@@ -305,6 +341,9 @@ pub const Mobs = struct {
             .present = try allocator.alloc(herd_state.Audience.Player, deps.players.records.len),
             .holders = undefined,
             .dirt_state = @intCast(game_data.registry.blockStateId("minecraft:dirt").?),
+            .climate = .init(),
+            .attack_scratch = .init(try allocator.alloc(u8, 16 * 1024)),
+            .attack_random = .init(config.seed ^ 0x61747461636b),
             .overlay = try .init(allocator, config.edits + chunks.edit_previous_max),
         };
         @memset(self.windows, .{});
@@ -398,6 +437,8 @@ pub const Mobs = struct {
             .world = world,
             .level = self.deps.levels.level(world),
             .ultrawarm = if (dimension) |found| found.ultrawarm else false,
+            .fixed_time = if (dimension) |found| found.fixed_time else false,
+            .ambient_light = if (dimension) |found| found.ambient_light else 0,
         };
         // Outside the tick nothing is kept, and more worlds than places only means finding one again.
         const at = if (!self.ticking) 0 else if (self.view_count < self.views.len) self.view_count else self.views.len - 1;
@@ -474,7 +515,11 @@ pub const Mobs = struct {
             created.idle.head_yaw = @floatCast(@as(f64, @floatFromInt(self.seeds.next() >> 11)) / (1 << 53) * @as(f64, @as(f32, std.math.pi * 2.0)));
         }
         if (request.baby) created.idle.age = -24000;
-        return self.insert(created);
+        const made = try self.insert(created);
+        // Mob.finalizeSpawn's part after Mob's draws, as a skeleton takes its gear, in the table
+        // under its uuid.
+        if (request.finalize) if (traits_entry.definition.hooks.finalized) |finalized| try finalized(traits_entry.definition.hooks.context, self, (try self.byId(made)).?);
+        return made;
     }
 
     /// Entity.random, which vanilla seeds anew for each entity. Seeded by the entity id, which
@@ -538,11 +583,26 @@ pub const Mobs = struct {
         mob.entity.placed = false;
         self.releasePath(mob);
         const entity = mob.entity.id;
-        if (!mob.entity.unloaded) try self.forgetRecord(index, entity);
+        if (!mob.entity.unloaded) {
+            try self.forgetRecord(index, entity);
+            try self.forgetGear(mob);
+        }
         self.active.remove(index);
         self.extras.free(self.rows.ref(index).field("extras"));
         self.rows.remove(index);
         self.deps.entities.leave(index);
+    }
+
+    /// A mob gone for good leaves nothing in the inventories: what it held and did not drop goes
+    /// with it.
+    fn forgetGear(self: *Mobs, mob: Mob) !void {
+        for (mob.gear.kinds, 0..) |kind, at| {
+            if (kind == 0) continue;
+            const slot: inventories.Slot = .{ .owner = mob.entity.uuid, .index = @intCast(at) };
+            const contents = try self.deps.inventories.get(slot);
+            if (!try self.deps.inventories.set(slot, contents.revision, null)) return error.EquipmentChanged;
+        }
+        mob.gear.kinds = @splat(0);
     }
 
     /// The slot of a mob in the world, if it is.
@@ -958,7 +1018,7 @@ pub const Mobs = struct {
                     // Mob.playAmbientSound, once the tick is sure to stand.
                     if (sound) |pitch| {
                         const at = motion.position;
-                        self.effects.sound(motion.world, .{ .x = at[0], .y = at[1], .z = at[2] }, self.traits(species).definition.sounds.ambient, .neutral, self.traits(species).definition.sound_volume, pitch, @bitCast(self.sound_seeds.next()), null);
+                        self.effects.sound(motion.world, .{ .x = at[0], .y = at[1], .z = at[2] }, self.traits(species).definition.sounds.ambient, self.traits(species).definition.sound_category, self.traits(species).definition.sound_volume, pitch, @bitCast(self.sound_seeds.next()), null);
                     }
                     if (verify_idle) try self.checkIdle(index, before);
                     return;
@@ -1298,6 +1358,7 @@ pub const Mobs = struct {
     fn readTags(self: *Mobs) !void {
         const tags = &self.deps.items.deps.definitions.tags;
         for (self.allSpecies(), 0..) |known, index| self.food_tags[index] = tags.find(known.definition.food_tag);
+        try self.readClimates();
     }
 
     pub fn damageFlags(self: *const Mobs, damage_type: mob_state.DamageType) damage_types.Flags {
@@ -1337,6 +1398,19 @@ pub const Mobs = struct {
         return self.holding_food[slot] & (@as(u16, 1) << @intCast(@backingInt(species))) != 0;
     }
 
+    /// Whether a player wears the head of a mob's kind, which LivingEntity.getVisibilityPercent
+    /// halves the mob's sight of.
+    pub fn wearsHeadOf(self: *Mobs, slot: u32, species: Species) !bool {
+        const head = self.traits(species).head_item orelse return false;
+        const player = &self.deps.players.records[slot];
+        // The player's head slot, as its inventory menu numbers it.
+        const contents = try self.deps.inventories.get(.{ .owner = player.uuid, .index = 5 });
+        const stack = contents.stack orelse return false;
+        const pinned = try self.deps.items.acquire(stack);
+        defer pinned.release();
+        return pinned.view.kind == head;
+    }
+
     /// Animal.isFood: the species' food item tag.
     pub fn isFood(self: *Mobs, stack: inventories.Stack, species: Species) !bool {
         const tag = self.food_tags[@backingInt(species)] orelse return false;
@@ -1367,16 +1441,164 @@ pub const Mobs = struct {
         return self.damageFlags(memory.damage.type).panic;
     }
 
-    /// Animal.getWalkTargetValue: grass underfoot is best, else the light, through
-    /// LevelReader.getPathfindingCostFromLightLevels.
-    pub fn walkTargetValue(self: *Mobs, mob: Mob, position: [3]i32) !f32 {
-        const reader = self.level(mob.motion.world);
-        if (reader.blocks.get(try reader.state(position[0], position[1] - 1, position[2])).kind == .grass_block) return 10.0;
-        const brightness: f32 = @floatFromInt(try self.rawBrightness(mob.motion.world, position));
+    /// AbstractSkeleton.reassessWeaponGoal: the weapon goal running stops, and the next is the bow
+    /// goal for a bow in hand, loosing every second on hard and every two seconds else, or melee.
+    pub fn reassessWeapon(self: *Mobs, mob: Mob) void {
+        goals.stopShared(self, mob, .weapon);
+        const bow: u16 = @intCast(game_data.registry.itemId("minecraft:bow").?);
+        const hand: mob_state.EquipmentSlot = if (mob.gear.kind(.mainhand) == bow) .mainhand else .offhand;
+        if (mob.gear.kind(hand) == bow) {
+            mob.combat.weapon = .bow;
+            mob.combat.bow.attack_interval_min = if (self.deps.difficulty.level == .hard) 20 else 40;
+        } else mob.combat.weapon = .melee;
+    }
+
+    /// How worn a stack that wears down is, and its most: none for one that does not.
+    pub const Worn = struct { damage: i32, maximum: i32 };
+
+    /// ItemStack.isDamageableItem, with its damage and maximum.
+    pub fn damageable(self: *Mobs, stack: inventories.Stack) !?Worn {
+        const pinned = try self.deps.items.acquire(stack);
+        defer pinned.release();
+        const maximum = try item_properties.maximumDamage(self.deps.items.deps.definitions, pinned.view);
+        if (maximum == 0) return null;
+        return .{ .damage = try item_properties.damageOf(pinned.view), .maximum = maximum };
+    }
+
+    /// ItemStack.setDamageValue.
+    pub fn withDamage(self: *Mobs, stack: inventories.Stack, worn: i32) !inventories.Stack {
+        return item_properties.withDamage(self.deps.inventories, stack, worn);
+    }
+
+    /// The random attacks' enchantment effects draw from.
+    pub fn attackRandom(self: *Mobs) std.Random {
+        return self.attack_random.random();
+    }
+
+    /// Mob.doHurtTarget.
+    pub fn attack(self: *Mobs, mob: Mob, target: mob_state.Target) !void {
+        return mob_combat.attack(self, mob, target);
+    }
+
+    // What monsters ask of the light and the sky.
+    /// Each biome's climate, as the biome registry says: whether it rains there at all, how warm,
+    /// and whether a frozen ocean's noise cools it.
+    fn readClimates(self: *Mobs) !void {
+        @memset(&self.climates, .{});
+        const biomes = self.deps.client.client.get("minecraft:worldgen/biome") orelse return;
+        for (biomes.entries) |entry| {
+            const biome = game_data.registry.biomeId(entry.name) orelse continue;
+            const compound = try custom_data.Compound.init(entry.nbt);
+            var made: climate.Biome = .{};
+            if (try compound.get("has_precipitation")) |field| if (field.tag == 1 and field.payload.len == 1) {
+                made.has_precipitation = field.payload[0] != 0;
+            };
+            if (try compound.get("temperature")) |field| if (field.tag == 5 and field.payload.len == 4) {
+                made.temperature = @bitCast(std.mem.readInt(u32, field.payload[0..4], .big));
+            };
+            var name: [16]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&name);
+            if (compound.getString("temperature_modifier", fixed.allocator()) catch null) |modifier| made.frozen = std.mem.eql(u8, modifier, "frozen");
+            self.climates[@intCast(biome)] = made;
+        }
+    }
+
+    /// Level.isRainingAt: wet weather, open sky with nothing that blocks motion or holds fluid
+    /// above, as the motion blocking heightmap stands, and a biome where it rains, not snows.
+    pub fn rainingAt(self: *Mobs, world: u32, position: [3]i32) !bool {
+        if (!(self.deps.weather.rain_level > 0.2)) return false;
+        if (!try self.canSeeSky(world, position)) return false;
+        const reader = self.level(world);
+        const dimension = self.deps.worlds.get(world).?.dimension;
+        const top = (dimension.minimum_section + @as(i32, dimension.section_count)) * 16;
+        var y = position[1];
+        while (y < top) : (y += 1) {
+            const above = try reader.fluid(position[0], y, position[2]);
+            if (above.blocks_motion or above.fluid != .none) return false;
+        }
+        const biome = (try reader.biome(position)) orelse return false;
+        return self.climate.precipitation(self.climates[biome], position, self.config.sea_level) == .rain;
+    }
+
+    /// Entity.isInWaterOrRain.
+    pub fn inWaterOrRain(self: *Mobs, mob: Mob) !bool {
+        if (mob.entity.touching_water) return true;
+        const at = mob.blockPosition();
+        if (try self.rainingAt(mob.motion.world, at)) return true;
+        const top = mth.floor(mob.motion.position[1] + living.height(self, mob));
+        return self.rainingAt(mob.motion.world, .{ at[0], top, at[2] });
+    }
+
+    /// Level.isBrightOutside: never where the dimension keeps its own time, else while the sky
+    /// darkens by less than four.
+    pub fn brightOutside(self: *Mobs, world: u32) bool {
+        return !self.view(world).fixed_time and self.skyDarken() < 4;
+    }
+
+    /// BlockAndTintGetter.canSeeSky: the full sky light.
+    pub fn canSeeSky(self: *Mobs, world: u32, position: [3]i32) !bool {
+        var sample: [1]?LightSample = undefined;
+        try self.deps.lighting.sampleMany(world, &.{.{ .x = position[0], .y = position[1], .z = position[2] }}, &sample);
+        const light = sample[0] orelse return false;
+        return light.sky >= 15;
+    }
+
+    /// LevelReader.getLightLevelDependentMagicValue.
+    pub fn lightMagic(self: *Mobs, world: u32, position: [3]i32) !f32 {
+        const brightness: f32 = @floatFromInt(try self.rawBrightness(world, position));
         const fraction = brightness / 15.0;
         const curve = fraction / (4.0 - 3.0 * fraction);
-        // Dimensions mobs live in here have no ambient light.
-        return mth.lerp(0.0, curve, 1.0) - 0.5;
+        return mth.lerp(self.view(world).ambient_light, curve, 1.0);
+    }
+
+    /// Entity.getLightLevelDependentMagicValue: at the mob's eyes.
+    pub fn eyeLightMagic(self: *Mobs, mob: Mob) !f32 {
+        const at: [3]i32 = .{ mth.floor(mob.motion.position[0]), mth.floor(living.eyeY(self, mob)), mth.floor(mob.motion.position[2]) };
+        return self.lightMagic(mob.motion.world, at);
+    }
+
+    /// Mob.setAggressive, which its viewers see.
+    pub fn setAggressive(self: *Mobs, mob: Mob, aggressive: bool) void {
+        if (mob.combat.aggressive == aggressive) return;
+        mob.combat.aggressive = aggressive;
+        self.kinChanged(mob);
+    }
+
+    /// LivingEntity.swing of the main hand: viewers see the arm swing.
+    pub fn swing(self: *Mobs, mob: Mob) void {
+        self.happen(mob, .{ .animation = 0 });
+    }
+
+    /// Mob.isWithinMeleeAttackRange: its box, reaching out across, meets the target's.
+    pub fn withinMeleeRange(self: *Mobs, mob: Mob, target: mob_state.Target) bool {
+        const reach = @sqrt(@as(f64, 2.0399999618530273)) - 0.6000000238418579;
+        var own = living.box(self, mob);
+        own.min[0] -= reach;
+        own.min[2] -= reach;
+        own.max[0] += reach;
+        own.max[2] += reach;
+        const other = switch (target) {
+            .player => |player| playerBox(&self.deps.players.records[player.slot]),
+            .mob => |other_id| living.box(self, (self.byId(other_id) catch return false) orelse return false),
+        };
+        return own.intersects(other);
+    }
+
+    /// RangedAttackMob.performRangedAttack, as the species shoots.
+    pub fn rangedAttack(self: *Mobs, mob: Mob, target: mob_state.Target, power: f32) !void {
+        const hooks = self.traits(mob.entity.species).definition.hooks;
+        const shoot = hooks.ranged_attack orelse return error.NoRangedAttack;
+        try shoot(hooks.context, self, mob, target, power);
+    }
+
+    /// PathfinderMob.getWalkTargetValue as the species' class has it: Animal's grass underfoot is
+    /// best, else the light, and Monster's the dark, through
+    /// LevelReader.getPathfindingCostFromLightLevels.
+    pub fn walkTargetValue(self: *Mobs, mob: Mob, position: [3]i32) !f32 {
+        if (self.traits(mob.entity.species).definition.monster) return -(try self.lightMagic(mob.motion.world, position) - 0.5);
+        const reader = self.level(mob.motion.world);
+        if (reader.blocks.get(try reader.state(position[0], position[1] - 1, position[2])).kind == .grass_block) return 10.0;
+        return try self.lightMagic(mob.motion.world, position) - 0.5;
     }
 
     /// LevelLightEngine.getRawBrightness with the sky darkened by time and weather. Light not
@@ -1425,14 +1647,21 @@ pub const Mobs = struct {
     // What moving and living cause.
 
     pub fn playSound(self: *Mobs, mob: Mob, sound: Sound, volume: f32, pitch: f32) void {
-        self.playNamed(mob, sound.name(), volume, pitch);
+        self.playNamed(mob, if (self.traits(mob.entity.species).definition.monster) sound.hostileName() else sound.name(), volume, pitch);
     }
 
     /// Mob.playSound of a sound event by name, as a species names its voice.
     pub fn playNamed(self: *Mobs, mob: Mob, name: []const u8, volume: f32, pitch: f32) void {
         if (self.muted) return;
         const at: minecraft.Position = .{ .x = mob.motion.position[0], .y = mob.motion.position[1], .z = mob.motion.position[2] };
-        self.effects.sound(mob.motion.world, at, name, .neutral, volume, pitch, @bitCast(self.sound_seeds.next()), null);
+        self.effects.sound(mob.motion.world, at, name, self.traits(mob.entity.species).definition.sound_category, volume, pitch, @bitCast(self.sound_seeds.next()), null);
+    }
+
+    /// Level.playSeededSound at the mob, in its sound category, with the seed its caller drew.
+    pub fn soundAt(self: *Mobs, mob: Mob, name: []const u8, volume: f32, pitch: f32, seed: i64) void {
+        if (self.muted) return;
+        const at: minecraft.Position = .{ .x = mob.motion.position[0], .y = mob.motion.position[1], .z = mob.motion.position[2] };
+        self.effects.sound(mob.motion.world, at, name, self.traits(mob.entity.species).definition.sound_category, volume, pitch, seed, null);
     }
 
     pub fn blockSound(self: *Mobs, world: u32, at: [3]f64, sound: Sound, volume: f32, pitch: f32) void {
@@ -1537,6 +1766,33 @@ pub const Mobs = struct {
         try self.deps.experience.award(mob.motion.world, mob.motion.position, amount);
     }
 
+    /// The level of an enchantment on what a player holds in the main hand.
+    pub fn weaponLevel(self: *Mobs, slot: u32, enchantment: []const u8) !u32 {
+        const held = (try self.deps.inventories.get(self.weaponSlot(slot))).stack orelse return 0;
+        const pinned = try self.deps.items.acquire(held);
+        defer pinned.release();
+        return Enchantments.level(pinned.view, enchantment);
+    }
+
+    /// Where a player's main hand is in its inventory.
+    fn weaponSlot(self: *Mobs, slot: u32) inventories.Slot {
+        const player = &self.deps.players.records[slot];
+        return .{ .owner = player.uuid, .index = 36 + @as(u16, self.deps.player_states.of(player).selected_slot) };
+    }
+
+    /// Entity.spawnAtLocation: an item where the mob stands, thrown up a little, its spread drawn
+    /// from the level's random as ItemEntity is made.
+    fn dropRequest(self: *Mobs, mob: Mob, stack: inventories.Stack) ItemEntities.Spawn {
+        const dx = self.level_random.nextDouble() * 0.2 - 0.1;
+        const dz = self.level_random.nextDouble() * 0.2 - 0.1;
+        return .{ .world = mob.motion.world, .position = mob.motion.position, .velocity = .{ dx, 0.2, dz }, .stack = stack };
+    }
+
+    pub fn spawnItem(self: *Mobs, mob: Mob, stack: inventories.Stack) !void {
+        var spawned: [1]entities.Id = undefined;
+        try self.deps.dropped.createMany(&.{self.dropRequest(mob, stack)}, &spawned);
+    }
+
     /// LivingEntity.dropFromLootTable: the species' table, knowing whether the mob burned, who
     /// killed it and with what, dropped where it died as Entity.spawnAtLocation drops items.
     pub fn dropLoot(self: *Mobs, mob: Mob, dealt: mob_state.Damage, by_player: bool) !void {
@@ -1545,9 +1801,7 @@ pub const Mobs = struct {
         var weapon: ?Items.Prepared = null;
         defer if (weapon) |pinned| pinned.release();
         if (dealt.attacker) |slot| {
-            const player = &self.deps.players.records[slot];
-            const held: inventories.Slot = .{ .owner = player.uuid, .index = 36 + @as(u16, self.deps.player_states.of(player).selected_slot) };
-            if ((try self.deps.inventories.get(held)).stack) |stack| weapon = try self.deps.items.acquire(stack);
+            if ((try self.deps.inventories.get(self.weaponSlot(slot))).stack) |stack| weapon = try self.deps.items.acquire(stack);
         }
         var buffer: [loot.maximum_drops]loot.Drop = undefined;
         const context: loot.Context = .{
@@ -1570,14 +1824,7 @@ pub const Mobs = struct {
         var requests: [loot.maximum_drops]ItemEntities.Spawn = undefined;
         var spawned: [loot.maximum_drops]entities.Id = undefined;
         for (drops, requests[0..drops.len]) |drop, *request| {
-            const dx = self.level_random.nextDouble() * 0.2 - 0.1;
-            const dz = self.level_random.nextDouble() * 0.2 - 0.1;
-            request.* = .{
-                .world = mob.motion.world,
-                .position = mob.motion.position,
-                .velocity = .{ dx, 0.2, dz },
-                .stack = .{ .item = try item_data.define(self.deps.inventories, drop.kind, drop.components), .count = @intCast(drop.count) },
-            };
+            request.* = self.dropRequest(mob, .{ .item = try item_data.define(self.deps.inventories, drop.kind, drop.components), .count = @intCast(drop.count) });
         }
         try self.deps.dropped.createMany(requests[0..drops.len], spawned[0..drops.len]);
     }
@@ -1887,8 +2134,9 @@ pub const Mobs = struct {
     const Saved = struct { state: MobState, entity_type: u32 };
 
     /// The record format written. Version 1 kept cows alone, its second byte a species number,
-    /// zero for the cow, and the variant where the first kin byte goes.
-    const record_version = 2;
+    /// zero for the cow, and the variant where the first kin byte goes. Version 3 added what a mob
+    /// holds after its entity type.
+    const record_version = 3;
 
     fn encode(mob: *const MobState, entity_type: u32) [encoded_size]u8 {
         var bytes: [encoded_size]u8 = @splat(0);
@@ -1918,6 +2166,11 @@ pub const Mobs = struct {
         writer.writeInt(u64, mob.idle.random.state(), .little) catch unreachable;
         writer.writeAll(mob.kin.bytes[1..]) catch unreachable;
         writer.writeInt(u16, @intCast(entity_type), .little) catch unreachable;
+        // From version 3, what it holds and whether it picks things up, and what surely drops:
+        // the stacks themselves lie in the inventories.
+        writer.writeByte(@as(u8, mob.gear.held()) | @as(u8, @intFromBool(mob.gear.can_pick_up_loot)) << 6) catch unreachable;
+        writer.writeByte(mob.gear.guaranteed) catch unreachable;
+        writer.writeByte(mob.gear.never_drops) catch unreachable;
         return bytes;
     }
 
@@ -1950,6 +2203,11 @@ pub const Mobs = struct {
         const random_state = try reader.takeInt(u64, .little);
         try reader.readSliceAll(kin.bytes[1..]);
         const stored_type = try reader.takeInt(u16, .little);
+        const held = try reader.takeByte();
+        const guaranteed = try reader.takeByte();
+        const never_drops = try reader.takeByte();
+        if (version < 3 and (held != 0 or guaranteed != 0 or never_drops != 0)) return error.CorruptMob;
+        if (held >> 7 != 0 or guaranteed >> 6 != 0 or never_drops >> 6 != 0) return error.CorruptMob;
         const entity_type: u32 = if (version == 1) cow_type else stored_type;
         for (vectors) |value| if (!std.math.isFinite(value)) return error.CorruptMob;
         if (!std.math.isFinite(yaw) or !std.math.isFinite(pitch) or !std.math.isFinite(health) or on_ground > 1) return error.CorruptMob;
@@ -1999,6 +2257,8 @@ pub const Mobs = struct {
                     .breeding = if (in_love != 0 or flags & 1 != 0) .{ .in_love = in_love, .love_cause = if (flags & 1 != 0) love_cause else null } else null,
                 },
                 .kin = kin,
+                // The held slots, of a kind the inventories say once restored.
+                .gear = .{ .kinds = gearMarks(@truncate(held)), .guaranteed = @truncate(guaranteed), .never_drops = @truncate(never_drops), .can_pick_up_loot = held & 0x40 != 0 },
             },
         };
     }
@@ -2007,11 +2267,26 @@ pub const Mobs = struct {
     const cow_type: u32 = @intCast(game_data.registry.entityId("minecraft:cow").?);
 
     /// A record read back as a mob of its species, which must be registered.
-    fn restore(self: *const Mobs, entity: u64, bytes: []const u8) !MobState {
+    fn restore(self: *Mobs, entity: u64, bytes: []const u8) !MobState {
         const saved = try decode(entity, bytes);
         var state = saved.state;
         state.entity.species = self.speciesOfType(saved.entity_type) orelse return error.UnknownSpecies;
+        // What it holds, by kind, from the stacks the inventories keep for it.
+        for (&state.gear.kinds, 0..) |*kind, at| {
+            if (kind.* == 0) continue;
+            const stack = (try self.deps.inventories.get(.{ .owner = state.entity.uuid, .index = @intCast(at) })).stack orelse return error.CorruptMob;
+            kind.* = @intCast(try self.deps.items.kind(stack));
+        }
         return state;
+    }
+
+    /// Held slots marked, their kinds to be read.
+    fn gearMarks(held: u6) [6]u16 {
+        var kinds: [6]u16 = @splat(0);
+        for (&kinds, 0..) |*kind, at| {
+            if (held & (@as(u6, 1) << @intCast(at)) != 0) kind.* = std.math.maxInt(u16);
+        }
+        return kinds;
     }
 
     /// Mobs are kept under the column each stood in when saved, so a column comes back with one
@@ -2240,6 +2515,8 @@ const Row = struct {
     living: mob_state.Living,
     control: mob_state.Control,
     goals: mob_state.Goals,
+    combat: mob_state.Combat,
+    gear: mob_state.Gear,
     navigation: mob_state.Navigation,
     kin: mob_state.Kin,
     tracking: Tracking,
@@ -2250,7 +2527,7 @@ pub const Table = entities.KindTable(Row);
 
 const ColumnTicks = struct { revision: u64 = std.math.maxInt(u64), world: u32 = 0, chunk: [2]i32 = .{ 0, 0 }, ticks: bool = false };
 
-const WorldView = struct { world: u32, level: body.Level, ultrawarm: bool };
+const WorldView = struct { world: u32, level: body.Level, ultrawarm: bool, fixed_time: bool, ambient_light: f32 };
 
 /// The chunk column a position is in.
 pub fn chunkOf(position: [3]f64) [2]i32 {

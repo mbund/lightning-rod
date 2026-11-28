@@ -6,7 +6,9 @@ const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const living = @import("living.zig");
 const goals = @import("goals.zig");
+const targets = @import("targets.zig");
 const navigation = @import("navigation.zig");
+const pathfinding = @import("pathfinding.zig");
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 
@@ -14,11 +16,13 @@ const Mob = mob_state.Mob;
 
 pub fn serverAiStep(mobs: *Mobs, mob: Mob) !void {
     mob.idle.no_action_time += 1;
+    mobs.sight.clear();
     // Mob.getId: the id it was given in memory.
     const parity = @rem(mob.idle.tick_count +% @as(i32, @intCast(mobs.givenId(mob))), 2);
     if (parity != 0 and mob.idle.tick_count > 1) {
         try goals.tickRunning(mobs, mob, false);
     } else {
+        try targets.tick(mobs, mob);
         try goals.tick(mobs, mob);
     }
     try navigation.tick(mobs, mob);
@@ -57,7 +61,30 @@ pub fn movementSpeed(mobs: *const Mobs, mob: Mob) f64 {
 /// MoveControl.tick.
 fn moveControl(mobs: *Mobs, mob: Mob) !void {
     switch (mob.control.move_operation) {
-        .strafe => unreachable,
+        .strafe => {
+            // The strafe is scaled only to ask whether the place it heads for can be walked: the
+            // mob walks by the strafe as asked, at a quarter of its speed.
+            const speed: f32 = @as(f32, @floatCast(mob.control.move_speed)) * @as(f32, @floatCast(movementSpeed(mobs, mob)));
+            var forwards = mob.control.strafe_forwards;
+            var right = mob.control.strafe_right;
+            var length = mth.sqrt(forwards * forwards + right * right);
+            if (length < 1.0) length = 1.0;
+            length = speed / length;
+            forwards *= length;
+            right *= length;
+            const sin = mth.sin(mob.motion.yaw * 0.017453292);
+            const cos = mth.cos(mob.motion.yaw * 0.017453292);
+            const dx = forwards * cos - right * sin;
+            const dz = right * cos + forwards * sin;
+            if (!try walkable(mobs, mob, dx, dz)) {
+                mob.control.strafe_forwards = 1.0;
+                mob.control.strafe_right = 0.0;
+            }
+            mob.living.speed = speed;
+            mob.living.forward = mob.control.strafe_forwards;
+            mob.living.strafe = mob.control.strafe_right;
+            mob.control.move_operation = .wait;
+        },
         .move_to => {
             mob.control.move_operation = .wait;
             const dx = mob.control.wanted[0] - mob.motion.position[0];
@@ -152,4 +179,43 @@ pub fn lookPitch(mobs: *const Mobs, mob: Mob) ?f32 {
 /// Entity.setXRot: clamped to [-90, 90] after taking it modulo 360.
 pub fn setPitch(value: f32) f32 {
     return mth.clamp(@rem(value, 360.0), -90, 90);
+}
+
+/// MoveControl.strafe.
+pub fn strafe(mob: Mob, forwards: f32, right: f32) void {
+    mob.control.move_operation = .strafe;
+    mob.control.strafe_forwards = forwards;
+    mob.control.strafe_right = right;
+    mob.control.move_speed = 0.25;
+}
+
+/// MoveControl.isWalkable: the block a strafe heads for, at the mob's height, is walkable, as
+/// the walk node evaluator finds it.
+fn walkable(mobs: *Mobs, mob: Mob, dx: f32, dz: f32) !bool {
+    const level = mobs.level(mob.motion.world);
+    const x: i32 = @intFromFloat(@floor(mob.motion.position[0] + @as(f64, dx)));
+    const y: i32 = @intFromFloat(@floor(mob.motion.position[1]));
+    const z: i32 = @intFromFloat(@floor(mob.motion.position[2] + @as(f64, dz)));
+    return try pathfinding.staticPathType(&level, x, y, z) == .walkable;
+}
+
+/// Mob.lookAt: the mob turns straight toward a target's eyes, by at most the limits, without the
+/// look control between.
+pub fn lookAtDirectly(mobs: *Mobs, mob: Mob, target: [3]f64, target_eye_y: f64, max_yaw: f32, max_pitch: f32) void {
+    const dx = target[0] - mob.motion.position[0];
+    const dz = target[2] - mob.motion.position[2];
+    const dy = target_eye_y - living.eyeY(mobs, mob);
+    const horizontal = @sqrt(dx * dx + dz * dz);
+    const yaw: f32 = @as(f32, @floatCast(mth.atan2(dz, dx) * @as(f64, @as(f32, 180.0)) / @as(f64, @as(f32, std.math.pi)))) - 90.0;
+    const pitch: f32 = @floatCast(-(mth.atan2(dy, horizontal) * @as(f64, @as(f32, 180.0)) / @as(f64, @as(f32, std.math.pi))));
+    mob.motion.pitch = turnBy(mob.motion.pitch, pitch, max_pitch);
+    mob.motion.yaw = turnBy(mob.motion.yaw, yaw, max_yaw);
+}
+
+/// Mob.rotlerp, which unlike the move control's leaves the angle unwrapped.
+fn turnBy(from: f32, to: f32, limit: f32) f32 {
+    var difference = mth.wrapDegrees(to - from);
+    if (difference > limit) difference = limit;
+    if (difference < -limit) difference = -limit;
+    return from + difference;
 }

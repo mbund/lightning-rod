@@ -29,6 +29,7 @@ const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const Items = @import("vanilla_items").items.Items;
 const item_data = @import("vanilla_items").item_data;
 const attack_effects = @import("vanilla_items").attack_effects;
+const enchantment_effects = @import("vanilla_items").enchantment_effects;
 const EnchantmentRegistry = @import("vanilla_items").enchantment_registry.EnchantmentRegistry;
 const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
@@ -70,12 +71,17 @@ pub const Pickup = enum(u8) { disallowed, allowed, creative_only };
 pub const HitSound = enum(u8) { arrow, crossbow };
 
 /// What a shot puts in the world.
+/// Who shot or threw a projectile: a player by its slot, or a mob by its id.
+pub const Owner = union(enum) { player: usize, mob: u64 };
+
 pub const Launch = struct {
     kind: Kind,
     world: u32,
     position: [3]f64,
     velocity: [3]f64,
-    owner: usize,
+    owner: Owner,
+    /// AbstractArrow.baseDamage, which a mob's shot draws.
+    base_damage: f64 = 2.0,
     /// What a pickup gives back.
     stack: inventories.Stack,
     /// The weapon it was shot from, whose enchantments shape its hit, as AbstractArrow keeps a
@@ -91,6 +97,13 @@ pub const Launch = struct {
     /// The hit sound, which crossbows change.
     hit_sound: HitSound = .arrow,
 };
+
+/// A projectile record as kept before mobs shot: all of it up to its owner mob.
+const before_mobs = 288;
+
+comptime {
+    std.debug.assert(@offsetOf(Projectile, "owner_mob") == before_mobs);
+}
 
 /// A projectile as its record holds it. Its pickup stack and weapon are in inventory slots of its
 /// own, 0 and 1, which keep their items defined.
@@ -156,6 +169,10 @@ const Projectile = extern struct {
     start_shake: u8 = 0,
     /// It has a sleeping entry instead of a ticking one: asleep, or woken this tick.
     marked: bool = false,
+    /// The mob that shot it, by id, where a mob did: zero for a player's.
+    owner_mob: u64 = 0,
+    /// AbstractArrow.baseDamage.
+    base_damage: f64 = 2.0,
 
     /// Back to where it fell asleep.
     fn restart(self: *Projectile) void {
@@ -483,6 +500,8 @@ pub const Projectiles = struct {
         try self.records.register(&self.entity_types);
         try deps.chunks.observe(.init(self, blocksChanged));
         try deps.domains.observe(.init(Projectiles, self, ticksChanged));
+        // Mobs shoot through the projectiles once they start.
+        deps.mobs.projectiles = self;
         return self;
     }
 
@@ -628,11 +647,17 @@ pub const Projectiles = struct {
             const found = try reader.next(&rows);
             if (found.len == 0) break;
             for (found, reader.keys[0..found.len]) |row, key| {
-                if (row.value.len != @sizeOf(Projectile)) return error.Corrupt;
+                if (row.value.len != @sizeOf(Projectile) and row.value.len != before_mobs) return error.Corrupt;
                 if (self.records.contains(row.id)) continue;
                 var kept: Record = .{ .bytes = @splat(0) };
                 const bytes: []align(16) u8 = &kept.bytes;
-                @memcpy(bytes[0..@sizeOf(Projectile)], row.value);
+                @memcpy(bytes[0..row.value.len], row.value);
+                // Kept before mobs shot: a player's, of the base damage every arrow had.
+                if (row.value.len == before_mobs) {
+                    const older: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
+                    older.owner_mob = 0;
+                    older.base_damage = 2.0;
+                }
                 const column = entities.durable.columnOf(&key);
                 storedOf(self, bytes).* = .{ .world = column.world, .x = column.x, .z = column.z, .stored = true };
                 const projectile: *const Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
@@ -876,8 +901,17 @@ pub const Projectiles = struct {
     /// Puts a projectile in the world, moving as shot, with its pickup stack and weapon in slots of
     /// its own.
     pub fn launch(self: *Projectiles, request: Launch) !void {
-        assert(request.owner < self.deps.players.records.len);
-        const player = &self.deps.players.records[request.owner];
+        const owner_slot: u32, const owner_generation: u32, const owner_mob: u64 = switch (request.owner) {
+            .player => |slot| player: {
+                assert(slot < self.deps.players.records.len);
+                const player = &self.deps.players.records[slot];
+                break :player .{ @intCast(slot), if (player.handle) |handle| handle.generation else 0, 0 };
+            },
+            .mob => |mob_id| mob: {
+                assert(mob_id != 0 and request.loyalty == 0);
+                break :mob .{ 0, 0, mob_id };
+            },
+        };
         const entity = try self.deps.entities.reserveIds(1);
         var projectile: Projectile = .{
             .id = entity,
@@ -887,8 +921,10 @@ pub const Projectiles = struct {
             .position = request.position,
             .velocity = request.velocity,
             .born_at = self.now,
-            .owner = @intCast(request.owner),
-            .owner_generation = if (player.handle) |handle| handle.generation else 0,
+            .owner = owner_slot,
+            .owner_generation = owner_generation,
+            .owner_mob = owner_mob,
+            .base_damage = request.base_damage,
             .has_weapon = request.weapon != null,
             .critical = request.critical,
             .pierce = request.pierce,
@@ -1918,7 +1954,8 @@ pub const Projectiles = struct {
             .item_tags = &self.deps.items.deps.definitions.tags,
             .registries = &self.deps.client.client,
             .damage_type = if (projectile.kind == .trident) "minecraft:trident" else "minecraft:arrow",
-            .attacker = &self.deps.players.records[projectile.owner],
+            .attacker = if (projectile.owner_mob == 0) &self.deps.players.records[projectile.owner] else null,
+            .location = if (projectile.owner_mob == 0) null else self.mobOwnerLocation(projectile),
             .direct_type = self.entity_types[@backingInt(projectile.kind)],
             .direct = false,
             .random = self.random.random(),
@@ -1954,8 +1991,23 @@ pub const Projectiles = struct {
         if (projectile.kind == .trident) self.sound(projectile, "minecraft:item.trident.hit_ground", 1, 1) else self.sound(projectile, hitSound(projectile), 1, 1.2 / (random.float(f32) * 0.2 + 0.9));
     }
 
+    /// The mob that shot a projectile, while it is in the projectile's world.
+    fn mobOwner(self: *Projectiles, projectile: *const Projectile) ?@import("mob.zig").Mob {
+        if (projectile.owner_mob == 0) return null;
+        const mob = (self.deps.mobs.byId(projectile.owner_mob) catch return null) orelse return null;
+        return if (mob.motion.world == projectile.world) mob else null;
+    }
+
+    /// Where the mob that shot a projectile is, for effects that read it, or the projectile where
+    /// the mob is gone.
+    fn mobOwnerLocation(self: *Projectiles, projectile: *const Projectile) enchantment_effects.Location {
+        const at = if (self.mobOwner(projectile)) |mob| mob.motion.position else projectile.position;
+        return .{ .world = projectile.world, .position = .{ .x = at[0], .y = at[1], .z = at[2] } };
+    }
+
     /// ProjectileEntity.getOwner: the player who threw it, while in its world.
     fn ownerPresent(self: *Projectiles, projectile: *const Projectile) bool {
+        if (projectile.owner_mob != 0) return self.mobOwner(projectile) != null;
         const owner = &self.deps.players.records[projectile.owner];
         const generation = if (owner.handle) |handle| handle.generation else 0;
         return generation == projectile.owner_generation and owner.world == projectile.world;
@@ -2131,7 +2183,7 @@ pub const Projectiles = struct {
         return .{
             .uuid = projectile.uuid,
             .entity_type = self.entity_types[@backingInt(projectile.kind)],
-            .owner = entity_effects.playerId(projectile.owner),
+            .owner = if (projectile.owner_mob == 0) entity_effects.playerId(projectile.owner) else self.deps.entities.networkOf(projectile.owner_mob) orelse 0,
             .position = projectile.position,
             .velocity = projectile.velocity,
             .yaw = projectile.yaw,
@@ -2209,6 +2261,28 @@ pub const Projectiles = struct {
         projectile.pitch = @floatCast(mth.atan2(v[1], horizontal) * 57.2957763671875);
     }
 
+    /// Projectile.applyOnProjectileSpawned for a weapon's enchantments: the ticks its shot burns,
+    /// as Flame sets it alight, drawing from the random given.
+    pub fn spawnedFire(self: *Projectiles, weapon: inventories.Stack, random: std.Random) !i32 {
+        const pinned = try self.deps.items.acquire(weapon);
+        defer pinned.release();
+        var consequences: [8]enchantment_effects.Consequence = undefined;
+        const count = try self.deps.enchantments.effects.projectileSpawned(pinned.view, random, &consequences);
+        var ticks: i32 = 0;
+        for (consequences[0..count]) |consequence| switch (consequence.action) {
+            // Ignite.apply: igniteForSeconds, so Flame's 100 is a hundred seconds.
+            .ignite_seconds => |seconds| ticks = @max(ticks, @as(i32, @intFromFloat(@floor(seconds * 20.0)))),
+            .damage, .item_damage => {},
+        };
+        return ticks;
+    }
+
+    /// RandomSource.triangle from a projectile's random: the mode, give or take the deviation.
+    pub fn triangle(self: *Projectiles, mode: f64, deviation: f64) f64 {
+        const random = self.random.random();
+        return mode + deviation * (random.float(f64) - random.float(f64));
+    }
+
     /// Projectile.getMovementToShoot: the direction with a little spread, at a speed.
     pub fn aim(self: *Projectiles, direction: [3]f64, speed: f64, inaccuracy: f64) [3]f64 {
         const unit = mth.normalize(direction);
@@ -2262,7 +2336,7 @@ pub const Projectiles = struct {
             const target = projectiles.targetAt(entry);
             if (!try projectiles.meetable(projectile, target)) return false;
             // Not its owner, which it leaves at once and seldom turns back to.
-            if (target != .player or target.player != projectile.owner) projectiles.met_body = true;
+            if (!try projectiles.isOwner(projectile, target)) projectiles.met_body = true;
             if (!try projectiles.mayHitTarget(projectile, target)) return false;
             const distance = clip.boxClip(grown(box, search.margin), search.from, search.to) orelse return false;
             if (distance < search.best_distance) {
@@ -2273,6 +2347,14 @@ pub const Projectiles = struct {
         }
     };
 
+    /// Whether a target is the projectile's own shooter.
+    fn isOwner(self: *const Projectiles, projectile: *const Projectile, target: Target) !bool {
+        return switch (target) {
+            .player => |other| projectile.owner_mob == 0 and other == projectile.owner,
+            .mob => |slot| projectile.owner_mob != 0 and (try self.deps.mobs.inSlot(slot)).entity.id == projectile.owner_mob,
+            .boat => false,
+        };
+    }
     /// What a pickable entity in a slot is to a projectile.
     fn targetAt(self: *const Projectiles, entry: entities.space.Entry) Target {
         const mobs = self.deps.mobs;
@@ -2293,7 +2375,8 @@ pub const Projectiles = struct {
     /// The rest of Projectile.canHitEntity: not one it pierced, and for a player the owner's rules.
     fn mayHitTarget(self: *Projectiles, projectile: *const Projectile, target: Target) !bool {
         return switch (target) {
-            .mob => |slot| !self.pierced(projectile, (try self.deps.mobs.inSlot(slot)).entity.id),
+            // Projectile.canHitEntity: not the mob that shot it, before it left.
+            .mob => |slot| !(try self.isOwner(projectile, target) and !projectile.left_owner) and !self.pierced(projectile, (try self.deps.mobs.inSlot(slot)).entity.id),
             .boat => |slot| !self.pierced(projectile, self.deps.entities.directory.entry(slot).id),
             .player => |other| self.mayHit(projectile, other),
         };
@@ -2310,6 +2393,8 @@ pub const Projectiles = struct {
     /// The rest of canHitEntity for a player who is playing: not its owner before it left, one
     /// the owner may harm, and not one it pierced already.
     fn mayHit(self: *const Projectiles, projectile: *const Projectile, other: usize) bool {
+        // A mob's shot hits any player: Player.canHarmPlayer is between players.
+        if (projectile.owner_mob != 0) return !self.pierced(projectile, @as(u64, @intCast(other + 1)) << 48);
         if (other == projectile.owner and !projectile.left_owner) return false;
         if (other != projectile.owner and !self.deps.damage.configuration.pvp) return false;
         return !self.pierced(projectile, @as(u64, @intCast(other + 1)) << 48);
@@ -2361,7 +2446,7 @@ pub const Projectiles = struct {
     /// The damage of a hit: an arrow's grows with its speed and a critical one's by chance; a
     /// trident's is its own. Power and Impaling come from the weapon.
     fn damageAmount(self: *Projectiles, projectile: *const Projectile, target: Target) !f32 {
-        const base: f32 = if (projectile.kind == .trident) 8.0 else 2.0;
+        const base: f64 = if (projectile.kind == .trident) 8.0 else projectile.base_damage;
         const target_type = switch (target) {
             .mob => |index| self.deps.mobs.traits((try self.deps.mobs.inSlot(index)).entity.species).entity_type,
             .player => self.player_type,
@@ -2371,11 +2456,13 @@ pub const Projectiles = struct {
             fn call(attack: *const attack_effects.Attack, weapon: ?item_data.View, kind: u32, amount: f32) !f32 {
                 return attack.damage(weapon, kind, amount);
             }
-        }.call, target_type, base);
+        }.call, target_type, @floatCast(base));
         if (projectile.kind == .trident) return enchanted;
+        // The damage stays a double but where the weapon's enchantments had it as a float.
+        const damage: f64 = if (projectile.has_weapon) enchanted else base;
         const v = projectile.velocity;
         const speed: f32 = @floatCast(@sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
-        var dealt: i64 = @intFromFloat(@ceil(std.math.clamp(speed * enchanted, 0, 2147483647.0)));
+        var dealt: i64 = @intFromFloat(@ceil(std.math.clamp(@as(f64, speed) * damage, 0, 2147483647.0)));
         if (projectile.critical) dealt = @min(dealt + self.random.random().intRangeLessThan(i64, 0, @divTrunc(dealt, 2) + 2), std.math.maxInt(i32));
         return @floatFromInt(dealt);
     }
@@ -2384,24 +2471,34 @@ pub const Projectiles = struct {
         const owner = projectile.owner;
         const v = projectile.velocity;
         const damage_type: @import("mob.zig").DamageType = if (projectile.kind == .trident) .trident else .arrow;
+        // DamageSources.arrow: caused by the mob that shot it, or, where it is gone, the arrow.
+        const shooter = if (projectile.owner_mob != 0) self.mobOwner(projectile) else null;
         switch (target) {
             .mob => |index| {
                 const mob = try self.deps.mobs.inSlot(index);
                 if (projectile.fire_ticks > 0) self.deps.mobs.ignite(mob, 5);
                 // The push follows the projectile's motion, as calculateHorizontalHurtKnockbackDirection.
-                return self.deps.mobs.hurt(mob, .{ .type = damage_type, .attacker = @intCast(owner), .source = .{ mob.motion.position[0] - v[0], mob.motion.position[1], mob.motion.position[2] - v[2] } }, amount);
+                const source: [3]f64 = .{ mob.motion.position[0] - v[0], mob.motion.position[1], mob.motion.position[2] - v[2] };
+                if (projectile.owner_mob != 0) return self.deps.mobs.hurt(mob, .{ .type = damage_type, .mob_attacker = if (shooter) |by| by.entity.id else null, .source = source }, amount);
+                return self.deps.mobs.hurt(mob, .{ .type = damage_type, .attacker = @intCast(owner), .source = source }, amount);
             },
             .player => |other| {
                 if (projectile.fire_ticks > 0) try self.deps.damage.ignite(other, 5);
+                const direct = self.networkId(projectile) + 1;
+                if (projectile.owner_mob != 0) {
+                    const cause = if (shooter) |by| (self.deps.entities.networkOf(by.entity.id) orelse return error.Corrupt) + 1 else direct;
+                    return self.deps.damage.hurt(other, .{ .type = damage_type, .cause_id = cause, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0, .by_mob = shooter != null }, amount);
+                }
                 const cause = entity_effects.playerId(owner) + 1;
-                return self.deps.damage.hurt(other, .{ .type = damage_type, .attacker = owner, .cause_id = cause, .direct_id = self.networkId(projectile) + 1, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0 }, amount);
+                return self.deps.damage.hurt(other, .{ .type = damage_type, .attacker = owner, .cause_id = cause, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0 }, amount);
             },
             // VehicleEntity.hurtServer, whose shooter in creative breaks it without a drop.
             .boat => |index| {
                 const boats = self.deps.mobs.boats.?;
                 if (projectile.fire_ticks > 0) boats.ignite(index, 5);
-                const shooter = &self.deps.players.records[owner];
-                const creative = shooter.handle != null and self.deps.player_states.of(shooter).gamemode == .creative;
+                if (projectile.owner_mob != 0) return boats.hurt(index, amount, .world);
+                const thrower = &self.deps.players.records[owner];
+                const creative = thrower.handle != null and self.deps.player_states.of(thrower).gamemode == .creative;
                 return boats.hurt(index, amount, .{ .player = .{ .slot = owner, .creative = creative } });
             },
         }
@@ -2445,16 +2542,26 @@ pub const Projectiles = struct {
 
     /// checkLeftOwner: the owner's box, grown by one, no longer meets the swept box.
     fn leftOwner(self: *Projectiles, projectile: *const Projectile) bool {
-        const owner = &self.deps.players.records[projectile.owner];
-        const at = owner.position;
-        const box: body.Box = .{ .min = .{ at.x - 0.3, at.y, at.z - 0.3 }, .max = .{ at.x + 0.3, at.y + 1.8, at.z + 0.3 } };
+        var box: body.Box = undefined;
+        var world: u32 = undefined;
+        if (projectile.owner_mob != 0) {
+            // A mob gone is left.
+            const mob = self.mobOwner(projectile) orelse return true;
+            box = living.box(self.deps.mobs, mob);
+            world = mob.motion.world;
+        } else {
+            const owner = &self.deps.players.records[projectile.owner];
+            const at = owner.position;
+            box = .{ .min = .{ at.x - 0.3, at.y, at.z - 0.3 }, .max = .{ at.x + 0.3, at.y + 1.8, at.z + 0.3 } };
+            world = owner.world;
+        }
         const own = self.boxOf(projectile);
         const v = projectile.velocity;
         const swept: body.Box = .{
             .min = .{ @min(own.min[0], own.min[0] + v[0]) - 1, @min(own.min[1], own.min[1] + v[1]) - 1, @min(own.min[2], own.min[2] + v[2]) - 1 },
             .max = .{ @max(own.max[0], own.max[0] + v[0]) + 1, @max(own.max[1], own.max[1] + v[1]) + 1, @max(own.max[2], own.max[2] + v[2]) + 1 },
         };
-        return owner.world != projectile.world or !swept.intersects(box);
+        return world != projectile.world or !swept.intersects(box);
     }
 
     fn boxOf(_: *const Projectiles, projectile: *const Projectile) body.Box {

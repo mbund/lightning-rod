@@ -337,7 +337,7 @@ fn waterSplash(mobs: *Mobs, mob: Mob) void {
     const velocity = mob.motion.velocity;
     const strength: f32 = @min(1.0, @as(f32, @floatCast(@sqrt(velocity[0] * velocity[0] * @as(f64, @as(f32, 0.2)) + velocity[1] * velocity[1] + velocity[2] * velocity[2] * @as(f64, @as(f32, 0.2))))) * 0.2);
     const pitch = 1.0 + (mob.idle.random.nextFloat() - mob.idle.random.nextFloat()) * 0.4;
-    mobs.playSound(mob, if (strength < 0.25) .generic_splash else .generic_splash, strength, pitch);
+    mobs.playSound(mob, if (strength < 0.25) .generic_splash else .high_speed_splash, strength, pitch);
     const count = 1.0 + width(mobs, mob) * 20.0;
     var index: f32 = 0;
     while (index < count) : (index += 1) {

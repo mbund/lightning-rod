@@ -87,3 +87,36 @@ pub fn distanceSquared(a: Mob, b: Mob) f64 {
     const dz = a.motion.position[2] - b.motion.position[2];
     return dx * dx + dy * dy + dz * dz;
 }
+
+/// Sensing: what one AI step found of whether its mob sees each thing it asked about, cleared as
+/// the next begins. Seeing does not change within a step, so remembering only saves the rays.
+pub const Sight = struct {
+    keys: [16]u64 = undefined,
+    seen: [16]bool = undefined,
+    count: u8 = 0,
+
+    pub fn clear(self: *Sight) void {
+        self.count = 0;
+    }
+
+    pub fn find(self: *const Sight, key: u64) ?bool {
+        for (self.keys[0..self.count], self.seen[0..self.count]) |held, seen| if (held == key) return seen;
+        return null;
+    }
+
+    /// A step asking after more things than fit asks again for the rest.
+    pub fn note(self: *Sight, key: u64, seen: bool) void {
+        if (self.count == self.keys.len) return;
+        self.keys[self.count] = key;
+        self.seen[self.count] = seen;
+        self.count += 1;
+    }
+};
+
+/// What Sensing keys a target by: its entity id, a player's slot apart from mobs' ids.
+pub fn sightKey(target: mob_state.Target) u64 {
+    return switch (target) {
+        .player => |player| @as(u64, 1) << 63 | player.slot,
+        .mob => |id| id,
+    };
+}

@@ -25,6 +25,8 @@ pub const Damage = struct {
     type: DamageType,
     /// The player that dealt it, as a slot in Players, for player attacks.
     attacker: ?u32 = null,
+    /// DamageSource.getEntity where a mob dealt it, as its arrows do: its id.
+    mob_attacker: ?u64 = null,
     /// DamageSource.getSourcePosition, which knockback pushes away from.
     source: ?[3]f64 = null,
 };
@@ -64,6 +66,8 @@ pub const Navigation = struct {
     target: ?[3]i32 = null,
     reach_range: i32 = 0,
     stuck: bool = false,
+    /// GroundPathNavigation.avoidSun: paths end before the first node under the open sky.
+    avoid_sun: bool = false,
 };
 
 pub const Goals = struct {
@@ -71,6 +75,119 @@ pub const Goals = struct {
     disabled: u4 = 0,
     /// The goal holding the jump flag, by priority, or none.
     jump_owner: ?u4 = null,
+};
+
+/// EquipmentSlot, by its ordinal: the hands, then the armor from the feet up.
+pub const EquipmentSlot = enum(u3) { mainhand, offhand, feet, legs, chest, head };
+
+/// What a mob holds and wears, by item kind, which goals ask after as they tick. The stacks lie
+/// in the inventories under the mob's uuid, a slot each by EquipmentSlot's ordinal.
+pub const Gear = struct {
+    /// By slot, its item's kind, zero for none.
+    kinds: [6]u16 = @splat(0),
+    /// Mob.dropChances: slots whose items drop surely, as picked up ones do. The rest drop at
+    /// 0.085 when a player killed the mob.
+    guaranteed: u6 = 0,
+    /// Slots whose items never drop, their chance set to none, as a Halloween pumpkin's.
+    never_drops: u6 = 0,
+    /// Slots whose stacks changed since the mob was last sent.
+    changed: u6 = 0,
+    /// Mob.canPickUpLoot.
+    can_pick_up_loot: bool = false,
+
+    pub fn kind(self: *const Gear, slot: EquipmentSlot) u16 {
+        return self.kinds[@backingInt(slot)];
+    }
+
+    /// The slots holding something.
+    pub fn held(self: *const Gear) u6 {
+        var mask: u6 = 0;
+        for (self.kinds, 0..) |value, at| {
+            if (value != 0) mask |= @as(u6, 1) << @intCast(at);
+        }
+        return mask;
+    }
+};
+
+/// A living thing a mob is set against, or was hurt by: a player by its slot and the handle it had
+/// then, so one who left and another who took the slot are not mistaken, or a mob by its id.
+pub const Target = union(enum) {
+    player: struct { slot: u32, generation: u32 },
+    mob: u64,
+
+    pub fn eql(self: Target, other: Target) bool {
+        return switch (self) {
+            .player => |player| other == .player and other.player.slot == player.slot and other.player.generation == player.generation,
+            .mob => |id| other == .mob and other.mob == id,
+        };
+    }
+};
+
+/// What TargetGoal keeps for one of a mob's target goals.
+pub const TargetGoalState = struct {
+    unseen_ticks: i32 = 0,
+    /// TargetGoal.unseenMemoryTicks, which HurtByTargetGoal raises to 300 the first time it starts.
+    unseen_memory: i32 = 60,
+    /// TargetGoal.targetMob.
+    target_mob: ?Target = null,
+    /// HurtByTargetGoal.timestamp: the last hurt it answered.
+    timestamp: i32 = 0,
+};
+
+/// The most target goals a species may register.
+pub const max_target_goals = 4;
+
+/// Which weapon goal a mob runs, as AbstractSkeleton.reassessWeaponGoal picks it by what it holds.
+pub const Weapon = enum(u1) { melee, bow };
+
+/// RangedBowAttackGoal's counters. The strafing ones outlast a run of the goal, as one goal object
+/// keeps them for the mob's life.
+pub const BowGoal = struct {
+    attack_interval_min: i32 = 20,
+    attack_time: i32 = -1,
+    see_time: i32 = 0,
+    strafing_clockwise: bool = false,
+    strafing_backwards: bool = false,
+    strafing_time: i32 = -1,
+};
+
+/// MeleeAttackGoal's.
+pub const MeleeGoal = struct {
+    pathed_target: [3]f64 = @splat(0),
+    ticks_until_next_path_recalculation: i32 = 0,
+    ticks_until_next_attack: i32 = 0,
+    /// The game time canUse last looked, which it waits twenty ticks after.
+    last_can_use_check: i64 = 0,
+};
+
+pub const Hand = enum(u1) { main, off };
+
+/// LivingEntity.useItem while it uses one: in which hand, of what kind, and the ticks left.
+pub const Using = struct { hand: Hand, kind: u16, remaining: i32 };
+
+/// Mob's target and its target selector, and what LivingEntity remembers of who hurt it. None of
+/// it is saved, as vanilla saves none of it.
+pub const Combat = struct {
+    /// Mob.target.
+    target: ?Target = null,
+    /// LivingEntity.lastHurtByMob and lastHurtByMobTimestamp, a tick count.
+    last_hurt_by: ?Target = null,
+    last_hurt_by_time: i32 = 0,
+    /// The target selector's running goals, by their places among the species' target goals, and
+    /// the one holding the target flag.
+    targets_running: u8 = 0,
+    target_owner: ?u3 = null,
+    target_goals: [max_target_goals]TargetGoalState = @splat(.{}),
+    /// The weapon goal it runs and the state of each.
+    weapon: Weapon = .melee,
+    bow: BowGoal = .{},
+    melee: MeleeGoal = .{},
+    /// Mob.isAggressive, which its viewers see.
+    aggressive: bool = false,
+    /// What it uses, a bow it draws.
+    using: ?Using = null,
+    /// LivingEntity's flags byte its viewers see: using an item, and with the off hand.
+    living_flags: u8 = 0,
 };
 
 /// Breeding, tempting and looking at a player take the look flag, as looking around does, so no
@@ -212,6 +329,9 @@ pub const Control = struct {
     move_operation: MoveOperation = .wait,
     wanted: [3]f64 = .{ 0, 0, 0 },
     move_speed: f64 = 0,
+    /// MoveControl.strafeForwards and strafeRight.
+    strafe_forwards: f32 = 0,
+    strafe_right: f32 = 0,
     jump: bool = false,
 };
 
@@ -273,6 +393,8 @@ pub const MobState = struct {
     living: Living,
     control: Control = .{},
     goals: Goals = .{},
+    combat: Combat = .{},
+    gear: Gear = .{},
     navigation: Navigation = .{},
     kin: Kin = .{},
     rare: Rare = .{},
@@ -287,12 +409,14 @@ pub const Mob = struct {
     living: *Living,
     control: *Control,
     goals: *Goals,
+    combat: *Combat,
+    gear: *Gear,
     navigation: *Navigation,
     kin: *Kin,
     extras: Extras,
 
     /// The groups every mob has, which a handle reaches directly.
-    pub const groups = .{ "idle", "motion", "entity", "living", "control", "goals", "navigation", "kin" };
+    pub const groups = .{ "idle", "motion", "entity", "living", "control", "goals", "combat", "gear", "navigation", "kin" };
 
     /// A handle over values held elsewhere, as a copy is.
     pub fn of(values: *MobState) Mob {

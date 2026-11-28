@@ -33,6 +33,11 @@ pub const boat = @import("boat.zig");
 pub const boats = @import("boats.zig");
 pub const boat_items = @import("boat_items.zig");
 pub const boat_replication = @import("boat_replication.zig");
+pub const targets = @import("targets.zig");
+pub const hostile = @import("hostile.zig");
+pub const mob_equipment = @import("mob_equipment.zig");
+pub const mob_combat = @import("mob_combat.zig");
+pub const climate = @import("climate.zig");
 
 test {
     std.testing.refAllDecls(@This());

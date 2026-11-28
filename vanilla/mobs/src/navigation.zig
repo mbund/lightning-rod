@@ -219,6 +219,19 @@ fn trimPath(mobs: *Mobs, mob: Mob) !void {
         mob.navigation.path.fingerprint = fingerprint(path);
         if (path.len > 0) mob.navigation.path.end = .{ path[path.len - 1].x, path[path.len - 1].y, path[path.len - 1].z };
     }
+    // GroundPathNavigation.trimPath: a mob avoiding the sun, not under it already, stops short
+    // of the first node under the open sky.
+    if (!mob.navigation.avoid_sun) return;
+    const world = mob.motion.world;
+    const at = mob.motion.position;
+    if (try mobs.canSeeSky(world, .{ mth.floor(at[0]), mth.floor(at[1] + 0.5), mth.floor(at[2]) })) return;
+    for (path, 0..) |node, kept| {
+        if (!try mobs.canSeeSky(world, .{ node.x, node.y, node.z })) continue;
+        mob.navigation.path.count = @intCast(kept);
+        mob.navigation.path.fingerprint = fingerprint(path[0..kept]);
+        if (kept > 0) mob.navigation.path.end = .{ path[kept - 1].x, path[kept - 1].y, path[kept - 1].z };
+        return;
+    }
 }
 
 /// Path.getEntityPosAtNode.

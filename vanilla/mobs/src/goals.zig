@@ -12,6 +12,7 @@ const entities = @import("entities");
 const living = @import("living.zig");
 const ai = @import("ai.zig");
 const navigation = @import("navigation.zig");
+const hostile = @import("hostile.zig");
 const pathfinding = @import("pathfinding.zig");
 const senses = @import("senses.zig");
 const random_positions = @import("random_positions.zig");
@@ -31,8 +32,8 @@ fn goalsOf(mobs: *const Mobs, mob: Mob) []const Goal {
     return mobs.traits(mob.entity.species).definition.goals;
 }
 
-fn running(mob: Mob, priority: u4) bool {
-    return mob.idle.running & (@as(u16, 1) << priority) != 0;
+fn running(mob: Mob, index: u4) bool {
+    return mob.idle.running & (@as(u16, 1) << index) != 0;
 }
 
 /// Whether the mob runs its PanicGoal.
@@ -41,23 +42,24 @@ pub fn isPanicking(mobs: *const Mobs, mob: Mob) bool {
 }
 
 /// WrappedGoal.stop.
-fn stopGoal(mobs: *Mobs, mob: Mob, priority: u4) void {
-    if (!running(mob, priority)) return;
-    mob.idle.running &= ~(@as(u16, 1) << priority);
-    stop(mobs, mob, goalsOf(mobs, mob)[priority]);
+fn stopGoal(mobs: *Mobs, mob: Mob, index: u4) void {
+    if (!running(mob, index)) return;
+    mob.idle.running &= ~(@as(u16, 1) << index);
+    stop(mobs, mob, goalsOf(mobs, mob)[index]);
 }
 
 /// WrappedGoal.start.
-fn startGoal(mobs: *Mobs, mob: Mob, priority: u4) !void {
-    if (running(mob, priority)) return;
-    mob.idle.running |= @as(u16, 1) << priority;
-    try start(mobs, mob, goalsOf(mobs, mob)[priority]);
+fn startGoal(mobs: *Mobs, mob: Mob, index: u4) !void {
+    if (running(mob, index)) return;
+    mob.idle.running |= @as(u16, 1) << index;
+    try start(mobs, mob, goalsOf(mobs, mob)[index]);
 }
 
-/// GoalSelector.goalCanBeReplacedForAllFlags: every flag is free, or held by a goal this one
-/// outranks. Every goal here may be interrupted.
-fn replaceable(traits: *const species_data.Traits, mob: Mob, priority: u4) bool {
-    const bit = @as(u16, 1) << priority;
+/// GoalSelector.goalCanBeReplacedForAllFlags: every flag is free, or held by a goal of a higher
+/// priority number, as WrappedGoal.canBeReplacedBy asks: one of the same does not give way. Every
+/// goal here may be interrupted.
+fn replaceable(traits: *const species_data.Traits, mob: Mob, index: u4) bool {
+    const bit = @as(u16, 1) << index;
     const owners = [_]struct { wanted: bool, owner: ?u4 }{
         .{ .wanted = traits.move & bit != 0, .owner = mob.idle.move_owner },
         .{ .wanted = traits.look & bit != 0, .owner = mob.idle.look_owner },
@@ -66,7 +68,7 @@ fn replaceable(traits: *const species_data.Traits, mob: Mob, priority: u4) bool 
     for (owners) |entry| {
         if (!entry.wanted) continue;
         const owner = entry.owner orelse continue;
-        if (!(priority < owner)) return false;
+        if (!(traits.priority[index] < traits.priority[owner])) return false;
     }
     return true;
 }
@@ -76,11 +78,11 @@ pub fn tick(mobs: *Mobs, mob: Mob) !void {
     // Mobs here carry no passengers and ride nothing, so no flag is disabled.
     const traits = mobs.traits(mob.entity.species);
     const goals = traits.definition.goals;
-    // The running goals, by their bits in priority order, as the selector meets them.
+    // The running goals, by their bits in index order, as the selector meets them.
     var each = mob.idle.running;
     while (each != 0) : (each &= each - 1) {
-        const priority: u4 = @intCast(@ctz(each));
-        if (!try canContinueToUse(mobs, mob, goals[priority])) stopGoal(mobs, mob, priority);
+        const index: u4 = @intCast(@ctz(each));
+        if (!try canContinueToUse(mobs, mob, goals[index])) stopGoal(mobs, mob, index);
     }
     // lockedFlags.removeIf(goal is not running).
     if (mob.idle.move_owner) |owner| if (!running(mob, owner)) {
@@ -102,23 +104,23 @@ pub fn tick(mobs: *Mobs, mob: Mob) !void {
 
 /// GoalSelector.tick for one goal not running: it starts if its flags are free and it can be
 /// used, taking them from the goals holding them.
-inline fn consider(mobs: *Mobs, mob: Mob, traits: *const species_data.Traits, goal: Goal, priority: u4) !void {
-    if (running(mob, priority) or !replaceable(traits, mob, priority)) return;
+inline fn consider(mobs: *Mobs, mob: Mob, traits: *const species_data.Traits, goal: Goal, index: u4) !void {
+    if (running(mob, index) or !replaceable(traits, mob, index)) return;
     if (!try canUse(mobs, mob, goal)) return;
-    const bit = @as(u16, 1) << priority;
+    const bit = @as(u16, 1) << index;
     if (traits.move & bit != 0) {
         if (mob.idle.move_owner) |owner| stopGoal(mobs, mob, owner);
-        mob.idle.move_owner = priority;
+        mob.idle.move_owner = index;
     }
     if (traits.look & bit != 0) {
         if (mob.idle.look_owner) |owner| stopGoal(mobs, mob, owner);
-        mob.idle.look_owner = priority;
+        mob.idle.look_owner = index;
     }
     if (traits.jump & bit != 0) {
         if (mob.goals.jump_owner) |owner| stopGoal(mobs, mob, owner);
-        mob.goals.jump_owner = priority;
+        mob.goals.jump_owner = index;
     }
-    try startGoal(mobs, mob, priority);
+    try startGoal(mobs, mob, index);
 }
 
 /// GoalSelector.tickRunningGoals.
@@ -151,6 +153,11 @@ inline fn canUse(mobs: *Mobs, mob: Mob, goal: Goal) !bool {
         .stroll => try strollCanUse(mobs, mob),
         .look_at_player => try lookAtPlayerCanUse(mobs, mob),
         .look_around => mob.idle.random.nextFloat() < 0.02,
+        .restrict_sun => hostile.restrictSunCanUse(mobs, mob),
+        .flee_sun => try hostile.fleeSunCanUse(mobs, mob),
+        // Neither wolves nor anything else to avoid live here yet.
+        .avoid_wolf => false,
+        .weapon => try hostile.weaponCanUse(mobs, mob),
     };
 }
 
@@ -168,6 +175,9 @@ fn canContinueToUse(mobs: *Mobs, mob: Mob, goal: Goal) !bool {
         .stroll => !navigation.done(mob),
         .look_at_player => lookAtPlayerCanContinue(mobs, mob),
         .look_around => mob.idle.look_around.time >= 0,
+        .restrict_sun => hostile.restrictSunCanUse(mobs, mob),
+        .flee_sun, .avoid_wolf => !navigation.done(mob),
+        .weapon => try hostile.weaponCanContinue(mobs, mob),
     };
 }
 
@@ -197,6 +207,10 @@ fn start(mobs: *Mobs, mob: Mob, goal: Goal) !void {
             const relative: [2]f64 = .{ @cos(angle), @sin(angle) };
             mob.idle.look_around = .{ .relative = relative, .time = 20 + mob.idle.random.nextIntBounded(20) };
         },
+        .restrict_sun => hostile.restrictSunStart(mob),
+        .flee_sun => try hostile.fleeSunStart(mobs, mob),
+        .avoid_wolf => unreachable,
+        .weapon => try hostile.weaponStart(mobs, mob),
     }
 }
 
@@ -216,6 +230,9 @@ fn stop(mobs: *Mobs, mob: Mob, goal: Goal) void {
             mob.idle.tempt_calm_down = reducedTickDelay(100);
         },
         .stroll => navigation.stop(mob),
+        .restrict_sun => hostile.restrictSunStop(mob),
+        .flee_sun, .avoid_wolf => {},
+        .weapon => hostile.weaponStop(mobs, mob),
     }
 }
 
@@ -243,7 +260,8 @@ fn tickGoal(mobs: *Mobs, mob: Mob, goal: Goal) !void {
             around.time -= 1;
             ai.setLookAt(mob, mob.motion.position[0] + around.relative[0], living.eyeY(mobs, mob), mob.motion.position[2] + around.relative[1], ai.head_rotation_speed, ai.max_head_pitch);
         },
-        .panic, .stroll => {},
+        .panic, .stroll, .restrict_sun, .flee_sun, .avoid_wolf => {},
+        .weapon => try hostile.weaponTick(mobs, mob),
     }
 }
 
@@ -470,7 +488,7 @@ fn strollPosition(mobs: *Mobs, mob: Mob) !?[3]f64 {
 fn lookAtPlayerCanUse(mobs: *Mobs, mob: Mob) !bool {
     if (mob.idle.random.nextFloat() >= 0.02) return false;
     const eye: [3]f64 = .{ mob.motion.position[0], living.eyeY(mobs, mob), mob.motion.position[2] };
-    mobs.chosen.player = try senses.nearestPlayer(mobs, mob, .{ .range = 6.0, .line_of_sight = true }, eye);
+    mobs.chosen.player = try senses.nearestPlayer(mobs, mob, .{ .range = mobs.traits(mob.entity.species).definition.look_range, .line_of_sight = true }, eye);
     return mobs.chosen.player != null;
 }
 
@@ -481,6 +499,14 @@ fn lookAtPlayerCanContinue(mobs: *Mobs, mob: Mob) bool {
     const dx = mob.motion.position[0] - player.position.x;
     const dy = mob.motion.position[1] - player.position.y;
     const dz = mob.motion.position[2] - player.position.z;
-    if (dx * dx + dy * dy + dz * dz > 6.0 * 6.0) return false;
+    const range = mobs.traits(mob.entity.species).definition.look_range;
+    if (dx * dx + dy * dy + dz * dz > @as(f64, range * range)) return false;
     return mob.part(.focus).?.look_at_player.time > 0;
+}
+
+/// GoalSelector.removeGoal's stop, for a shared goal the mob registers: stopped if it runs. The
+/// flag it held stays its until the selector next ticks, as the removed goal's would.
+pub fn stopShared(mobs: *Mobs, mob: Mob, goal: Shared) void {
+    const index = mobs.traits(mob.entity.species).shared[@backingInt(goal)] orelse return;
+    stopGoal(mobs, mob, index);
 }

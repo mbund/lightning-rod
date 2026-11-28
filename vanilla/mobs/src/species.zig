@@ -1,7 +1,7 @@
 //! What a mob species is: what its plugin says of it, a Definition, and what the snapshot adds of
 //! its entity type, dimensions and default attributes, together its Traits. The Mobs plugin keeps
 //! every species registered with it, and the code all share reads a mob's through its Traits:
-//! constants as data, the goals it registers in priority order, the data its viewers are sent,
+//! constants as data, the goals it registers with their priorities, the data its viewers are sent,
 //! and, as functions of its plugin, the few moments its own class acts.
 
 const std = @import("std");
@@ -10,6 +10,7 @@ const loot = @import("vanilla_items").loot;
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 const Use = @import("mob_interaction.zig").Use;
+const world_effects = @import("vanilla_blocks").world_effects;
 
 const registry = game_data.registry;
 const Mob = mob_state.Mob;
@@ -34,13 +35,46 @@ pub const Attribute = enum {
     oxygen_bonus,
     scale,
     burning_time,
+    attack_damage,
+    attack_knockback,
 };
 
 /// The goals vanilla's animals share, which Mobs runs for every species that registers them.
-pub const Shared = enum(u3) { float, panic, breed, tempt, follow_parent, stroll, look_at_player, look_around };
+pub const Shared = enum(u4) {
+    float,
+    panic,
+    breed,
+    tempt,
+    follow_parent,
+    stroll,
+    look_at_player,
+    look_around,
+    /// RestrictSunGoal: paths keep out of the open sky by day.
+    restrict_sun,
+    /// FleeSunGoal: alight in daylight, it runs for cover.
+    flee_sun,
+    /// AvoidEntityGoal for wolves within six blocks. There are none yet, so it never starts.
+    avoid_wolf,
+    /// The weapon goal its held item picks: RangedBowAttackGoal with a bow, else MeleeAttackGoal.
+    weapon,
+};
 
 /// Goal.Flag: what a goal holds while it runs.
 pub const Flags = packed struct { move: bool = false, look: bool = false, jump: bool = false };
+
+/// The target goals vanilla's monsters share, which the target selector runs, each with the target
+/// flag.
+pub const TargetGoal = enum {
+    /// HurtByTargetGoal, alerting no others.
+    hurt_by,
+    /// NearestAttackableTargetGoal for players it can see.
+    nearest_player,
+    /// NearestAttackableTargetGoal for iron golems it can see. There are none yet, so it draws its
+    /// interval and finds nothing.
+    nearest_iron_golem,
+    /// NearestAttackableTargetGoal for baby turtles on land it can see: none yet either.
+    nearest_turtle,
+};
 
 /// A goal of the species' own, as its plugin implements Goal's methods.
 pub const OwnGoal = struct {
@@ -70,6 +104,9 @@ pub fn flagsOf(goal: Goal) Flags {
             .breed, .tempt, .look_around => .{ .move = true, .look = true },
             .follow_parent => .{},
             .look_at_player => .{ .look = true },
+            .restrict_sun => .{},
+            .flee_sun, .avoid_wolf => .{ .move = true },
+            .weapon => .{ .move = true, .look = true },
         },
         .own => |own| own.flags,
     };
@@ -78,7 +115,7 @@ pub fn flagsOf(goal: Goal) Flags {
 /// Goal.requiresUpdateEveryTick.
 pub fn everyTick(goal: Goal) bool {
     return switch (goal) {
-        .shared => |shared| shared == .float or shared == .look_around,
+        .shared => |shared| shared == .float or shared == .look_around or shared == .weapon,
         .own => |own| own.every_tick,
     };
 }
@@ -104,8 +141,14 @@ pub const Hooks = struct {
     context: *anyopaque = undefined,
     /// Mob.finalizeSpawn's own part, before the draws of Mob's.
     finalize: ?*const fn (context: *anyopaque, mobs: *Mobs, created: *MobState) anyerror!void = null,
+    /// Mob.finalizeSpawn's own part after the draws of Mob's, the mob made.
+    finalized: ?*const fn (context: *anyopaque, mobs: *Mobs, mob: Mob) anyerror!void = null,
     /// AgeableMob.getBreedOffspring's own part: the young one's kin, from its parents.
     offspring: ?*const fn (context: *anyopaque, mobs: *Mobs, parent: Mob, other: Mob, kin: *Kin) anyerror!void = null,
+    /// LivingEntity.onEquipItem's own part, as a skeleton picks its weapon goal by what it holds.
+    equipped: ?*const fn (context: *anyopaque, mobs: *Mobs, mob: Mob, slot: mob_state.EquipmentSlot) anyerror!void = null,
+    /// RangedAttackMob.performRangedAttack, for a species that shoots.
+    ranged_attack: ?*const fn (context: *anyopaque, mobs: *Mobs, mob: Mob, target: mob_state.Target, power: f32) anyerror!void = null,
     /// Mob.ate.
     ate: ?*const fn (context: *anyopaque, mobs: *Mobs, mob: Mob) anyerror!void = null,
     /// Mob.mobInteract before Animal's: whether it took the use.
@@ -120,8 +163,14 @@ pub const Hooks = struct {
 /// What a species' plugin says of it.
 pub const Definition = struct {
     entity: []const u8,
-    /// Its goals in registerGoals' order, which is their priority.
+    /// Its goals in the order registerGoals adds them, which breaks ties of priority.
     goals: []const Goal = &animal_goals,
+    /// By goal, the priority it is added with, lower first: none says each goal's is its place
+    /// in the order.
+    priorities: []const u4 = &.{},
+    /// Its target selector's goals in the order registerGoals adds them, and their priorities.
+    targets: []const TargetGoal = &.{},
+    target_priorities: []const u4 = &.{},
     /// The speeds its PanicGoal, TemptGoal and FollowParentGoal move at.
     panic_speed: f64,
     tempt_speed: f64,
@@ -131,11 +180,27 @@ pub const Definition = struct {
     /// The loot table it drops when it dies.
     loot_table: []const u8,
     sounds: Sounds,
+    /// A Monster: hostile sounds, the dark to walk to, despawning far from players and on peaceful.
+    monster: bool = false,
+    /// LookAtPlayerGoal's range.
+    look_range: f32 = 6.0,
+    /// Whether daylight sets it alight, as the undead.
+    burns_in_sun: bool = false,
+    /// Mob.getAmbientSoundInterval.
+    ambient_interval: i32 = 120,
+    /// Mob.xpReward for a monster, whose equipment adds to it: none for an animal, which gives one
+    /// to three.
+    experience: ?i32 = null,
+    /// Entity.getSoundSource: neutral for animals, hostile for monsters.
+    sound_category: world_effects.Category = .neutral,
     /// Mob.getSoundVolume.
     sound_volume: f32 = 1.0,
     /// Its baby's eye height where its class sets one, as AbstractCow.BABY_DIMENSIONS does: else
     /// scaled with the rest.
     baby_eye_height: ?f32 = null,
+    /// The head item a player wears to be seen half as far by it, as LivingEntity.getVisibilityPercent
+    /// names one for a few types.
+    head_item: ?[]const u8 = null,
     data: []const DataEntry = &.{},
     /// Whether an idle mob of it ticks as the herd's, which stands for the animal goals, and
     /// besides them own goals with an idle roll right after following a parent.
@@ -160,9 +225,13 @@ pub const Traits = struct {
     ambient_interval: i32 = 120,
     /// What its plugin said, after what the tick reads most.
     definition: Definition,
-    /// By shared goal, its priority among the species' goals, if it registers it.
+    /// By shared goal, its place among the species' goals, if it registers it.
     shared: [@typeInfo(Shared).@"enum".field_names.len]?u4,
-    /// By priority, a bit for each goal that holds the move, look or jump flag, and for each
+    /// By place among the goals, the priority each was added with.
+    priority: [16]u4 = @splat(0),
+    /// By place among the target goals, the priority each was added with.
+    target_priority: [mob_state.max_target_goals]u4 = @splat(0),
+    /// By place, a bit for each goal that holds the move, look or jump flag, and for each
     /// that ticks every tick, found once so the goal selector reads its goals by bits.
     move: u16 = 0,
     look: u16 = 0,
@@ -170,6 +239,8 @@ pub const Traits = struct {
     every_tick: u16 = 0,
     /// For idle ticks: the bound of its own goal's idle roll, if it has one.
     idle_roll: ?i32 = null,
+    /// Its head item, by its id.
+    head_item: ?u32 = null,
 
     pub fn attribute(self: *const Traits, which: Attribute) f64 {
         return self.attributes[@backingInt(which)];
@@ -202,6 +273,8 @@ fn defaultValue(which: Attribute) f64 {
         .oxygen_bonus => 0,
         .scale => 1,
         .burning_time => 1,
+        .attack_damage => 2,
+        .attack_knockback => 0,
     };
 }
 
@@ -252,28 +325,40 @@ pub fn traits(definition: Definition) !Traits {
         .track_deltas = entity.track_deltas,
         .attributes = undefined,
         .shared = @splat(null),
+        .head_item = if (definition.head_item) |name| @intCast(registry.itemId(name) orelse return error.UnknownItem) else null,
+        .ambient_interval = definition.ambient_interval,
     };
     inline for (@typeInfo(Attribute).@"enum".field_names, 0..) |field, index| {
         const id = comptime attributeId("minecraft:" ++ field);
         result.attributes[index] = game_data.physics.attribute(entity_type, id) orelse defaultValue(@field(Attribute, field));
     }
-    for (definition.goals, 0..) |goal, priority| {
-        const bit = @as(u16, 1) << @intCast(priority);
+    if (definition.priorities.len != 0 and definition.priorities.len != definition.goals.len) return error.InvalidPriorities;
+    for (definition.goals, 0..) |goal, index| {
+        result.priority[index] = if (definition.priorities.len != 0) definition.priorities[index] else @intCast(index);
+        const bit = @as(u16, 1) << @intCast(index);
         const held = flagsOf(goal);
         if (held.move) result.move |= bit;
         if (held.look) result.look |= bit;
         if (held.jump) result.jump |= bit;
         if (everyTick(goal)) result.every_tick |= bit;
     }
-    for (definition.goals, 0..) |goal, priority| switch (goal) {
+    if (definition.targets.len > mob_state.max_target_goals) return error.TooManyTargetGoals;
+    if (definition.target_priorities.len != 0 and definition.target_priorities.len != definition.targets.len) return error.InvalidPriorities;
+    for (definition.targets, 0..) |_, index| {
+        result.target_priority[index] = if (definition.target_priorities.len != 0) definition.target_priorities[index] else @intCast(index);
+    }
+    for (definition.goals, 0..) |goal, index| switch (goal) {
         .shared => |shared| {
             if (result.shared[@backingInt(shared)] != null) return error.GoalRegisteredTwice;
-            result.shared[@backingInt(shared)] = @intCast(priority);
+            result.shared[@backingInt(shared)] = @intCast(index);
         },
         .own => {},
     };
     // The herd's idle tick draws as the animal goals do, and the idle rolls of own goals after
-    // following a parent.
-    if (definition.idles) result.idle_roll = try idleRoll(definition.goals);
+    // following a parent, each goal of its own priority.
+    if (definition.idles) {
+        if (definition.priorities.len != 0) return error.IdleNeedsAnimalGoals;
+        result.idle_roll = try idleRoll(definition.goals);
+    }
     return result;
 }

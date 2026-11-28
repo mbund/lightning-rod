@@ -41,7 +41,7 @@ pub fn idle(mobs: *const Mobs, mob: Mob) bool {
         !mob.navigation.path.active and !mob.navigation.has_delayed_recomputation and
         mob.motion.pitch == 0 and mob.motion.old_pitch == 0 and mob.motion.yaw == mob.motion.old_yaw and
         hot.age >= 0 and mob.inLove() == 0 and mob.living.hurt_time == 0 and mob.living.invulnerable_time == 0 and
-        mob.living.last_hurt_by_player_time == 0 and mob.part(.hurt) == null and
+        mob.living.last_hurt_by_player_time == 0 and mob.part(.hurt) == null and mob.combat.last_hurt_by == null and mob.combat.targets_running == 0 and
         mob.living.air_supply == 300 and mob.living.no_jump_delay == 0 and !mob.living.jumping and !mob.control.jump and mob.control.move_operation == .wait and
         mob.living.strafe == 0 and mob.living.forward == 0 and mob.living.vertical_input == 0 and mob.living.frost_speed == 0;
 }

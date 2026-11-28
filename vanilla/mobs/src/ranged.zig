@@ -149,7 +149,7 @@ pub const Ranged = struct {
             .world = player.world,
             .position = .{ player.position.x, player.position.y + 1.62 - 0.1, player.position.z },
             .velocity = self.withMovement(slot, self.deps.projectiles.aim(look(player.rotation), power * 3.0, 1.0)),
-            .owner = slot,
+            .owner = .{ .player = slot },
             .stack = stack,
             .weapon = .{ .item = weapon.item, .count = 1 },
             .critical = power == 1.0,
@@ -185,7 +185,7 @@ pub const Ranged = struct {
             .world = player.world,
             .position = .{ player.position.x, player.position.y + 1.62 - 0.1, player.position.z },
             .velocity = self.withMovement(slot, self.deps.projectiles.aim(look(player.rotation), 2.5, 1.0)),
-            .owner = slot,
+            .owner = .{ .player = slot },
             .stack = .{ .item = worn.item, .count = 1 },
             .weapon = .{ .item = worn.item, .count = 1 },
             .pickup = if (creative) .creative_only else .allowed,
@@ -256,17 +256,7 @@ pub const Ranged = struct {
 
     /// Flame: the ticks alight a projectile from the weapon starts with.
     fn spawnedFire(self: *Ranged, weapon: inventories.Stack) !i32 {
-        const pinned = try self.deps.items.acquire(weapon);
-        defer pinned.release();
-        var consequences: [8]enchantment_effects.Consequence = undefined;
-        const count = try self.deps.enchantments.effects.projectileSpawned(pinned.view, self.random.random(), &consequences);
-        var ticks: i32 = 0;
-        for (consequences[0..count]) |consequence| switch (consequence.action) {
-            // Ignite.apply: igniteForSeconds, so Flame's 100 is a hundred seconds.
-            .ignite_seconds => |seconds| ticks = @max(ticks, @as(i32, @intFromFloat(@floor(seconds * 20.0)))),
-            .damage, .item_damage => {},
-        };
-        return ticks;
+        return self.deps.projectiles.spawnedFire(weapon, self.random.random());
     }
 
     fn consume(self: *Ranged, slot: usize, index: u16, ammo: inventories.Contents, amount: u16) !void {
