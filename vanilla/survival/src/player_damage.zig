@@ -3,6 +3,7 @@
 //! protect from damage, armor wearing down, knockback, the hurt tilt and sounds, burning, and
 //! death. Whatever hurts a player, a fall or an attack, comes through `hurt`.
 
+const Difficulty = @import("vanilla_difficulty").Difficulty;
 const std = @import("std");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
@@ -58,6 +59,7 @@ pub const PlayerDamage = struct {
         replication: *Replication,
         using: *ItemUsing,
         cooldowns: *ItemCooldowns,
+        difficulty: *Difficulty,
     };
 
     /// What hurts a player.
@@ -81,6 +83,9 @@ pub const PlayerDamage = struct {
         disable_seconds: f32 = 0,
         /// An arrow that pierces, which shields do not stop.
         piercing: bool = false,
+        /// A mob caused it, living but no player: every damage type here then scales with the
+        /// difficulty, as when_caused_by_living_non_player says.
+        by_mob: bool = false,
     };
 
     /// LivingEntity's hurt state, by player slot, for the life it belongs to.
@@ -149,6 +154,13 @@ pub const PlayerDamage = struct {
         if (!self.vulnerable(slot, source, flags)) return false;
         const state = self.deps.player_states.of(&self.deps.players.records[slot]);
         var value = @max(amount, 0);
+        // Player.hurtServer: none on peaceful, less on easy, half again on hard.
+        if (source.by_mob) switch (self.deps.difficulty.level) {
+            .peaceful => value = 0,
+            .easy => value = @min(value / 2.0 + 1.0, value),
+            .normal => {},
+            .hard => value = value * 3.0 / 2.0,
+        };
         if (value == 0) return false;
         const blocked = try self.block(slot, source, flags, value);
         value -= blocked;

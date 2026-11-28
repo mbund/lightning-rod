@@ -48,7 +48,9 @@ pub const Flags = packed struct(u16) {
     bypasses_enchantments: bool = false,
     damages_helmet: bool = false,
     projectile: bool = false,
-    padding: u3 = 0,
+    /// Hurts that make no mob angry at whoever dealt them.
+    no_anger: bool = false,
+    padding: u2 = 0,
 };
 
 const count = @typeInfo(DamageType).@"enum".field_names.len;
@@ -104,6 +106,7 @@ pub const DamageTypes = struct {
             .{ .name = "minecraft:bypasses_enchantments", .flag = "bypasses_enchantments" },
             .{ .name = "minecraft:damages_helmet", .flag = "damages_helmet" },
             .{ .name = "minecraft:is_projectile", .flag = "projectile" },
+            .{ .name = "minecraft:no_anger", .flag = "no_anger" },
         };
         inline for (@typeInfo(DamageType).@"enum".field_names, 0..) |field, index| {
             if (registry.id("minecraft:" ++ field)) |type_id| {
