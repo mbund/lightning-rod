@@ -96,6 +96,8 @@ pub const Import = struct {
     columns_since_save: usize = 0,
     lighting: *Lighting,
     columns: std.AutoArrayHashMapUnmanaged(chunks.Light.Column, void),
+    /// Inhabited times read since the last save.
+    inhabited: std.ArrayList(vanilla.LocalDifficulty.Saved) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options, store: *lightning_rod.storage.Store, metrics: *lightning_rod.metrics.Registry) !Import {
         const content = try vanilla.prepareDefinitions(allocator);
@@ -170,6 +172,8 @@ pub const Import = struct {
         try self.entities.checkpoint(self.entities.deps.storage);
         try self.worlds.checkpoint(try self.store.openSpace(Worlds.id));
         try self.spawn.checkpoint(try self.store.openSpace(vanilla.Spawn.id));
+        try vanilla.LocalDifficulty.save(try self.store.openSpace(vanilla.LocalDifficulty.id), self.workspace.resources, self.inhabited.items);
+        self.inhabited.clearRetainingCapacity();
         self.sequence += 1;
         try self.store.waitDurable(try self.store.commit(self.sequence));
         const threshold = self.store.limits.checkpoint_bytes;
@@ -434,6 +438,9 @@ pub const Import = struct {
         }
         try source.importSections(self.reader, world.dimension.section_count);
         try block_import.column(self, scratch, doc, world.id);
+        // SerializableChunkData reads a missing InhabitedTime as none.
+        const inhabited = try fields.optionalInt(doc, doc.root_node(), "InhabitedTime", 0);
+        if (inhabited != 0) try self.inhabited.append(self.allocator, .{ .column = .{ .world = world.id, .x = x, .z = z }, .ticks = inhabited });
         self.counts.columns += 1;
         try self.columns.put(self.allocator, .{ .world = world.id, .x = x, .z = z }, {});
         self.counts.sections += world.dimension.section_count;

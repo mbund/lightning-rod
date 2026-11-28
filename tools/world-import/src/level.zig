@@ -29,6 +29,8 @@ pub fn read(owner: *world_import.Import, doc: nbt.Document, data: nbt.Node) !voi
     });
     var clock: vanilla.Time = .{ .game_time = try fields.optionalInt(doc, data, "Time", 0), .day_time = try fields.optionalInt(doc, data, "DayTime", 0), .daylight_cycle = try rule(doc, data, "doDaylightCycle") };
     try clock.checkpoint(try owner.store.openSpace(vanilla.Time.id));
+    var setting = try difficulty(doc, data);
+    try setting.checkpoint(try owner.store.openSpace(vanilla.Difficulty.id));
     const clear = try fields.optionalInt(doc, data, "clearWeatherTime", 0);
     const rain = try fields.optionalInt(doc, data, "rainTime", 0);
     const thunder = try fields.optionalInt(doc, data, "thunderTime", 0);
@@ -77,4 +79,17 @@ fn border(doc: nbt.Document, data: nbt.Node) !vanilla.WorldBorder.Settings {
         .target = if (remaining > 0) try numberOr(doc, data, "BorderSizeLerpTarget", size) else size,
         .remaining = remaining,
     };
+}
+
+/// The difficulty as level.dat keeps it: from 26.1 by name in difficulty_settings, before then as
+/// LevelSettings.parse reads Difficulty, normal when missing and wrapped by id, and
+/// DifficultyLocked.
+fn difficulty(doc: nbt.Document, data: nbt.Node) !vanilla.Difficulty {
+    if (data.childNamed(doc.nodes, "difficulty_settings")) |settings| {
+        const name = try (settings.childNamed(doc.nodes, "difficulty") orelse return error.InvalidDifficulty).string();
+        const level = std.meta.stringToEnum(vanilla.difficulty.Level, name) orelse return error.InvalidDifficulty;
+        return .{ .level = level, .locked = try fields.optionalInt(doc, settings, "locked", 0) != 0 };
+    }
+    const id = try fields.optionalInt(doc, data, "Difficulty", 2);
+    return .{ .level = @fromBackingInt(@intCast(@as(u2, @truncate(@as(u8, @bitCast(@as(i8, @truncate(id)))))))), .locked = try fields.optionalInt(doc, data, "DifficultyLocked", 0) != 0 };
 }

@@ -61,6 +61,8 @@ fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, furnace: bool) !
     try writer.putInt("xPos", x);
     try writer.putInt("zPos", -1);
     try writer.putString("Status", "minecraft:full");
+    // Time players spent near it, which the furnace chunk has none of.
+    if (!furnace) try writer.putLong("InhabitedTime", 4200);
     try writer.beginNamedList("sections", .compound, 1);
     try writer.beginCompoundElement();
     try writer.putByte("Y", 4);
@@ -189,6 +191,8 @@ fn level(directory: std.Io.Dir, io: std.Io) !void {
     try writer.beginNamedCompound("Data");
     try writer.putLong("Time", 90000);
     try writer.putLong("DayTime", 12345);
+    try writer.putByte("Difficulty", 3);
+    try writer.putByte("DifficultyLocked", 1);
     try writer.putInt("SpawnX", -123);
     try writer.putInt("SpawnY", 72);
     try writer.putInt("SpawnZ", 456);
@@ -338,6 +342,12 @@ test "Java world import reopens terrain players containers items and orbs throug
     const border = try vanilla.WorldBorder.Settings.decode(border_bytes[0..border_length]);
     // The time left counts whole ticks.
     try std.testing.expectEqual(vanilla.WorldBorder.Settings{ .center_x = 100.5, .center_z = 300, .size = 512, .damage_per_block = 0.5, .warning_blocks = 8, .target = 256, .remaining = 40 }, border);
+    var difficulty_bytes: [3]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, 3), try records.Value.init(try store.openSpace(vanilla.Difficulty.id)).read(&difficulty_bytes));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 3, 1 }, &difficulty_bytes);
+    const inhabited_space = try store.openSpace(vanilla.LocalDifficulty.id);
+    try std.testing.expectEqual(@as(?i64, 4200), try vanilla.LocalDifficulty.stored(inhabited_space, native.workspace.resources, .{ .world = world, .x = -1, .z = -1 }));
+    try std.testing.expectEqual(@as(?i64, null), try vanilla.LocalDifficulty.stored(inhabited_space, native.workspace.resources, .{ .world = world, .x = -2, .z = -1 }));
     var book_key: [16]u8 = undefined;
     std.mem.writeInt(u128, &book_key, mapped, .big);
     var book_bytes: [4096]u8 = undefined;

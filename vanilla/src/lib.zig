@@ -117,6 +117,10 @@ pub const Species = @import("vanilla_mobs").mob.Species;
 pub const Cow = @import("vanilla_cow").Cow;
 pub const Sheep = @import("vanilla_sheep").Sheep;
 pub const SleepDebug = @import("vanilla_debug").SleepDebug;
+pub const difficulty = @import("vanilla_difficulty");
+pub const Difficulty = difficulty.Difficulty;
+pub const DifficultyCommands = difficulty.DifficultyCommands;
+pub const LocalDifficulty = difficulty.LocalDifficulty;
 pub const mob_goals = @import("vanilla_mobs").goals;
 pub const MobReplication = @import("vanilla_mobs").mob_replication.MobReplication;
 pub const SpawnEggs = @import("vanilla_mobs").spawn_eggs.SpawnEggs;
@@ -176,6 +180,9 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Time, Time.Configuration{}),
     lightning_rod.plugin.configured(Weather, Weather.Configuration{}),
     lightning_rod.plugin.configured(Environment, Environment.Configuration{}),
+    lightning_rod.plugin.configured(Difficulty, Difficulty.Configuration{}),
+    // After the clock, as vanilla counts inhabited time after ServerLevel.tickTime.
+    lightning_rod.plugin.configured(LocalDifficulty, .{}),
     lightning_rod.plugin.configured(Chat, Chat.Configuration{}),
     lightning_rod.plugin.configured(PlayerChat, PlayerChat.Configuration{}),
     lightning_rod.plugin.configured(JoinLeaveMessages, JoinLeaveMessages.Configuration{}),
@@ -184,6 +191,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(TeleportCommands, TeleportCommands.Configuration{}),
     lightning_rod.plugin.configured(GamemodeCommands, GamemodeCommands.Configuration{}),
     lightning_rod.plugin.configured(TimeCommands, TimeCommands.Configuration{}),
+    lightning_rod.plugin.configured(DifficultyCommands, DifficultyCommands.Configuration{}),
     lightning_rod.plugin.configured(WorldBorderCommands, WorldBorderCommands.Configuration{}),
     lightning_rod.plugin.configured(Reload, Reload.Configuration{}),
     lightning_rod.plugin.configured(ReloadCommands, ReloadCommands.Configuration{}),
