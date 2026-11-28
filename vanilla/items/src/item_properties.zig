@@ -205,3 +205,24 @@ pub const EquipmentSlots = struct {
         return self.deps.items.deps.definitions.properties[try self.deps.items.kind(stack)].equipment;
     }
 };
+
+/// ItemStack.getMaxDamage, zero for an item that does not wear down, as an unbreakable one.
+pub fn maximumDamage(definitions: *const Items.Registry, view: data.View) !i32 {
+    var maximum: i32 = @intCast(definitions.properties[view.kind].durability);
+    if (view.get(data.key(.max_damage))) |entry| maximum = if (entry.value) |value| (try encoding.read_varint(value))[0] else 0;
+    if (view.value(.unbreakable) != null) return 0;
+    return maximum;
+}
+
+/// ItemStack.setDamageValue.
+pub fn withDamage(store: *inventories.Inventories, stack: inventories.Stack, damage: i32) !inventories.Stack {
+    var bytes: [5]u8 = undefined;
+    const rest = try encoding.write_varint(&bytes, damage);
+    return data.replace(store, stack, .{ .key = data.key(.damage), .value = bytes[0 .. bytes.len - rest.len] });
+}
+
+/// ItemStack.getDamageValue.
+pub fn damageOf(view: data.View) !i32 {
+    const value = view.value(.damage) orelse return 0;
+    return (try encoding.read_varint(value))[0];
+}

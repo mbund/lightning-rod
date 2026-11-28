@@ -16,8 +16,10 @@ pub const Attack = struct {
     item_tags: *const Tags,
     entity_types: *const Registries.Registry,
     damage_source: effects.DamageSource,
-    /// The player the attack is from, for effects that read where or who it is.
-    attacker: *const Player,
+    /// The player the attack is from, for effects that read who it is: none for a mob's.
+    attacker: ?*const Player,
+    /// Where the attacker is, for effects that read it.
+    location: effects.Location,
     /// What dealt the damage, by entity type: the attacker, or its projectile.
     direct_type: u32,
     /// Whether the attacker dealt the damage itself.
@@ -30,7 +32,9 @@ pub const Attack = struct {
         item_tags: *const Tags,
         registries: *const Registries,
         damage_type: []const u8,
-        attacker: *const Player,
+        attacker: ?*const Player,
+        /// Where a mob attacking is: a player's own place goes without saying.
+        location: ?effects.Location = null,
         direct_type: u32,
         direct: bool = true,
         random: std.Random,
@@ -47,6 +51,7 @@ pub const Attack = struct {
             .entity_types = entity_types,
             .damage_source = .{ .registry = damage_types, .id = damage_types.id(begin.damage_type) orelse return error.UnknownDamageType },
             .attacker = begin.attacker,
+            .location = begin.location orelse .{ .world = begin.attacker.?.world, .position = begin.attacker.?.position },
             .direct_type = begin.direct_type,
             .direct = begin.direct,
             .random = begin.random,
@@ -101,9 +106,9 @@ pub const Attack = struct {
             .amount = amount,
             .channel = channel,
             .random = self.random,
-            .player = self.attacker.uuid,
+            .player = if (self.attacker) |attacker| attacker.uuid else null,
             .actor = self.attacker,
-            .location = .{ .world = self.attacker.world, .position = self.attacker.position },
+            .location = self.location,
             .scratch = self.scratch,
             .item_tags = self.item_tags,
             .damage_source = self.damage_source,
