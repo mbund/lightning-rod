@@ -48,6 +48,7 @@
         .vanilla_sheep = .{ .path = "sheep" },
         .vanilla_debug = .{ .path = "debug" },
         .vanilla_difficulty = .{ .path = "difficulty" },
+        .vanilla_skeleton = .{ .path = "skeleton" },
         .vanilla_world = .{ .path = "world" },
         .worlds = .{ .path = "../worlds" },
     },

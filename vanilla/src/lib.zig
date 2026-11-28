@@ -116,6 +116,7 @@ pub const Mobs = @import("vanilla_mobs").mobs.Mobs;
 pub const Species = @import("vanilla_mobs").mob.Species;
 pub const Cow = @import("vanilla_cow").Cow;
 pub const Sheep = @import("vanilla_sheep").Sheep;
+pub const Skeleton = @import("vanilla_skeleton").Skeleton;
 pub const SleepDebug = @import("vanilla_debug").SleepDebug;
 pub const difficulty = @import("vanilla_difficulty");
 pub const Difficulty = difficulty.Difficulty;
@@ -252,6 +253,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Mobs, Mobs.Configuration{}),
     lightning_rod.plugin.configured(Cow, .{}),
     lightning_rod.plugin.configured(Sheep, .{}),
+    lightning_rod.plugin.configured(Skeleton, .{}),
     lightning_rod.plugin.configured(Boats, .{}),
     lightning_rod.plugin.configured(BoatItems, .{}),
     lightning_rod.plugin.configured(SpawnEggs, SpawnEggs.Configuration{}),

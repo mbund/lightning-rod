@@ -1,0 +1,10 @@
+.{
+    .name = .e2e_skeleton,
+    .fingerprint = 0x99fd187a51881d7b,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .lightning_rod_e2e = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "test.zon", "client", "main.zig" },
+}
