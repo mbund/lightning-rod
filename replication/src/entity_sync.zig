@@ -132,6 +132,19 @@ pub fn Changes(comptime Data: type) type {
 /// An entity data packet's list of entries, as the protocol writes it.
 const MetadataList = @typeInfo(@typeInfo(@TypeOf(wire.entityMetadata.Writer.value)).@"fn".return_type.?).error_union.payload;
 
+/// What a living entity wears and holds, by EquipmentSlot's order: main hand, off hand, feet,
+/// legs, chest, head. Its kind writes each stack, an empty one where a slot holds nothing.
+pub const Equipment = struct {
+    /// The slots holding something.
+    held: u6 = 0,
+    writer: EquipmentWriter,
+};
+
+pub const EquipmentWriter = struct {
+    context: *anyopaque,
+    write: *const fn (context: *anyopaque, slot: u32, equipment_slot: u3, destination: wire.Slot.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.Slot.Completion,
+};
+
 /// An item stack written into an entry: the kind's own writer and what it reads, as a stack's
 /// encoding is the items' affair.
 pub const StackWriter = struct {
@@ -263,6 +276,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             /// What the entity in a slot carries, for a kind whose entities carry others: asked of
             /// every entity visited.
             passengers: ?*const fn (kind: *Kind, slot: u32) Passengers = null,
+            /// What the entity in a slot wears and holds, for a kind of living entities: asked to
+            /// pair it, and on the ticks its subject says some changed.
+            equipment: ?*const fn (kind: *Kind, slot: u32) Equipment = null,
         };
 
         /// What decides whether an entity has anything to send this tick, read every tick.
@@ -280,6 +296,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             uncertain: bool = false,
             /// Null when it is known not to have changed since it was last sent.
             data: ?Data,
+            /// The equipment slots whose stacks changed this tick, as
+            /// LivingEntity.detectEquipmentUpdates finds them: they go to its viewers at once.
+            equipment_changed: u6 = 0,
             /// Whether tracking changed its audience this tick, as `Tracking.changed` says.
             changed: bool,
             /// Nothing of it changes until its kind says so, as a sleeping item or a stuck arrow: it
@@ -705,6 +724,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             }
             if (self.lagging_any) self.lagBehind(slot);
             const known = self.current(slot);
+            // LivingEntity.tick broadcast what it wears as it changed, before ServerEntity sends.
+            if (subject.equipment_changed != 0) try self.deliver(known, .{ .equipment = .{ .id = entities.Entities.networkOfSlot(slot), .mask = subject.equipment_changed } });
             // ServerEntity.sendChanges begins with what it carries, if that changed.
             if (self.spec.passengers) |carried| {
                 const now_carried = carried(self.spec.kind, slot);
@@ -1000,7 +1021,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// One its clients step is shown as `shown`, with that exact state after it when `exact`.
         fn queueSpawn(self: *Self, slot: u32, identity: Identity, view: *const View, recipients: bit_sets.Set, shown: ?Exact, exact_after: bool) !void {
             if (!try self.queueSpawnAlone(slot, identity, view, recipients, shown, exact_after)) return;
-            // ServerEntity.sendPairingData: what it carries, after it.
+            // ServerEntity.sendPairingData: what it wears, then what it carries.
+            try self.pairEquipment(slot, recipients);
             if (view.passengers.count > 0) try self.queue(slot, recipients, .{ .passengers = .{ .id = entities.Entities.networkOfSlot(slot), .passengers = view.passengers } });
         }
 
@@ -1097,7 +1119,15 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             self.delivery.markReached(spawned);
             const changes = DataChanges.fromDefaults(view.data);
             if (changes.any()) try self.deliver(recipients, .{ .metadata = .{ .id = id, .data = view.data, .changes = changes } });
+            try self.pairEquipment(slot, recipients);
             if (exact_after) try self.deliver(recipients, .{ .exact = shown orelse exactOf(id, view) });
+        }
+
+        /// ServerEntity.sendPairingData for a living entity: what it wears and holds, if anything.
+        fn pairEquipment(self: *Self, slot: u32, recipients: bit_sets.Set) !void {
+            const equipment = self.spec.equipment orelse return;
+            const held = equipment(self.spec.kind, slot).held;
+            if (held != 0) try self.deliver(recipients, .{ .equipment = .{ .id = entities.Entities.networkOfSlot(slot), .mask = held } });
         }
 
         /// Players that missed a delta get the entity as last sent to everyone: where it is, its
@@ -1148,6 +1178,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             const changes = DataChanges.fromDefaults(view.data);
             if (changes.any()) try self.deliver(self.set(caught), .{ .metadata = .{ .id = id, .data = view.data, .changes = changes } });
             try self.deliver(self.set(caught), .{ .head = .{ .id = id, .yaw = view.head_yaw } });
+            try self.pairEquipment(slot, self.set(caught));
             if (view.passengers.count > 0) try self.deliver(self.set(caught), .{ .passengers = .{ .id = id, .passengers = view.passengers } });
             // One that took where it is but missed its data or head is not caught up: still stale.
             for (caught, self.missed) |*word, missed| word.* &= ~missed;
@@ -1326,6 +1357,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 .animation => |value| try delivery.send(recipients, writeAnimation, .{ value.id, value.animation }, 32),
                 .collect => |value| try delivery.send(recipients, writeCollect, .{ value.id, value.collector, value.count }, 32),
                 .passengers => |value| try delivery.send(recipients, writePassengers, .{ value.id, value.passengers }, 64),
+                .equipment => |value| try self.deliverEquipment(recipients, value.id, value.mask),
             }
             for (delivery.missedPlayers()) |player| {
                 put(self.missed, player);
@@ -1437,6 +1469,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             animation: struct { id: i32, animation: u8 },
             collect: struct { id: i32, collector: i32, count: i32 },
             passengers: struct { id: i32, passengers: Passengers },
+            equipment: struct { id: i32, mask: u6 },
         };
 
         /// Room for one entity's data packet, as its kind says.
@@ -1450,12 +1483,28 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             return personal(self.spec.kind);
         }
 
+        /// What a kind may write for each recipient apart.
+        const Written = union(enum) {
+            metadata: struct { data: Data, changes: DataChanges },
+            equipment: struct { mask: u6, writer: EquipmentWriter },
+        };
+
         /// An entity's data to a set of players: to all at once, or written for each apart, the
         /// delivery then saying whom all of them reached and missed.
         fn deliverData(self: *Self, recipients: bit_sets.Set, id: i32, data: Data, changes: DataChanges) !void {
-            const slot: u32 = entities.Entities.slotOfNetwork(id);
+            try self.deliverWritten(recipients, id, .{ .metadata = .{ .data = data, .changes = changes } });
+        }
+
+        /// What an entity wears in the slots of a mask, as its data goes: stacks are written for
+        /// each recipient apart where its data is.
+        fn deliverEquipment(self: *Self, recipients: bit_sets.Set, id: i32, mask: u6) !void {
+            const writer = self.spec.equipment.?(self.spec.kind, entities.Entities.slotOfNetwork(id)).writer;
+            try self.deliverWritten(recipients, id, .{ .equipment = .{ .mask = mask, .writer = writer } });
+        }
+
+        fn deliverWritten(self: *Self, recipients: bit_sets.Set, id: i32, written: Written) !void {
             const delivery = &self.delivery;
-            if (!self.personalized()) return delivery.send(recipients, writeMetadata, .{ id, data, changes, &self.spec, @as(?u128, null) }, self.dataBytes(slot));
+            if (!self.personalized()) return self.sendWritten(recipients, id, written, null);
             const reached = self.personal;
             var reached_count: usize = 0;
             var missed_count: usize = 0;
@@ -1464,7 +1513,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             while (each.next()) |player| {
                 @memset(alone, 0);
                 put(alone, player);
-                try delivery.send(self.set(alone), writeMetadata, .{ id, data, changes, &self.spec, @as(?u128, self.deps.players.records[player].uuid) }, self.dataBytes(slot));
+                try self.sendWritten(self.set(alone), id, written, self.deps.players.records[player].uuid);
                 // Reached from the front, missed from the back of the same room.
                 for (delivery.reachedPlayers()) |at| {
                     reached[reached_count] = at;
@@ -1479,6 +1528,31 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             delivery.reached_count = reached_count;
             @memcpy(delivery.missed[0..missed_count], reached[reached.len - missed_count ..]);
             delivery.missed_count = missed_count;
+        }
+
+        /// Room for an equipment packet: six stacks with their components.
+        const equipment_bytes = 4096;
+
+        fn sendWritten(self: *Self, recipients: bit_sets.Set, id: i32, written: Written, recipient: ?u128) !void {
+            switch (written) {
+                .metadata => |value| try self.delivery.send(recipients, writeMetadata, .{ id, value.data, value.changes, &self.spec, recipient }, self.dataBytes(entities.Entities.slotOfNetwork(id))),
+                .equipment => |value| try self.delivery.send(recipients, writeEquipment, .{ id, value.mask, value.writer, recipient }, equipment_bytes),
+            }
+        }
+
+        /// ClientboundSetEquipmentPacket: the slots of the mask in EquipmentSlot's order.
+        fn writeEquipment(packet: wire.play.toClient.packet_entity_equipment.Writer, registry: packets.Registry, id: i32, mask: u6, writer: EquipmentWriter, recipient: ?u128) ![]u8 {
+            assert(mask != 0);
+            var equipments = try (try packet.entityId(id)).equipments(@popCount(mask));
+            var each = mask;
+            while (each != 0) : (each &= each - 1) {
+                const at: u3 = @intCast(@ctz(each));
+                const entry = (try equipments.next()).?;
+                var item = try (try entry.slot(at)).item();
+                const done = try writer.write(writer.context, entities.Entities.slotOfNetwork(id), at, try item.begin(), registry, recipient);
+                try equipments.advance(try item.advance(done));
+            }
+            return (try equipments.finish()).finish();
         }
 
         fn writeMetadata(packet: wire.play.toClient.packet_entity_metadata.Writer, registry: packets.Registry, id: i32, data: Data, changes: DataChanges, spec: *const Spec, recipient: ?u128) ![]u8 {
