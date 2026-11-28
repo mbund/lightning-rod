@@ -526,7 +526,7 @@ pub const Melee = struct {
         const player = &self.deps.players.records[slot];
         const from: [3]f64 = .{ player.position.x, player.position.y, player.position.z };
         return switch (target) {
-            .mob => |mob| self.deps.mobs.hurt(mob, .{ .type = damage_type, .attacker = @intCast(slot), .source = from }, amount),
+            .mob => |mob| self.deps.mobs.hurt(mob, .{ .type = damage_type, .attacker = @intCast(slot), .source = from, .attack = effects, .weapon = weapon }, amount),
             .player => |victim| blk: {
                 const network = entity_effects.playerId(slot) + 1;
                 const disable = if (weapon) |view| if (game_data.physics.itemWeapon(view.kind)) |held| held.disable_blocking_seconds else 0 else 0;

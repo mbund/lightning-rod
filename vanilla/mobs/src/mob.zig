@@ -29,6 +29,17 @@ pub const Damage = struct {
     mob_attacker: ?u64 = null,
     /// DamageSource.getSourcePosition, which knockback pushes away from.
     source: ?[3]f64 = null,
+    /// The attack's enchantment hooks and its weapon, which may pierce armor.
+    attack: ?*const @import("vanilla_items").attack_effects.Attack = null,
+    weapon: ?@import("vanilla_items").item_data.View = null,
+
+    /// What is kept of it past the hit, which the attack does not outlast.
+    pub fn kept(self: Damage) Damage {
+        var copy = self;
+        copy.attack = null;
+        copy.weapon = null;
+        return copy;
+    }
 };
 
 pub const MoveOperation = enum(u2) { wait, move_to, strafe, jumping };

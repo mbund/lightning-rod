@@ -80,6 +80,8 @@ const Options = struct {
     survival: bool = false,
     /// The time of day the run starts at, as /time set gives it.
     time: ?i64 = null,
+    /// The difficulty, as /difficulty sets it.
+    difficulty: ?vanilla.difficulty.Level = null,
     herd: bool = true,
     /// Blocks between neighbouring cows, and how far east of the players the field's middle is.
     cow_spacing: f64 = 2,
@@ -334,6 +336,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     const mobs = simulation.get(vanilla.Mobs);
     const cow_species = simulation.get(vanilla.Cow).species;
     if (options.time) |day_time| simulation.get(vanilla.Time).set(day_time);
+    if (options.difficulty) |level| simulation.get(vanilla.Difficulty).set(level);
     if (options.cows + options.sheep + options.skeletons > 0) {
         // A square field on the flat grass, its middle east of the players at 8, 8 by the offset,
         // and the sheep's as large south of it, or in its place where there are no cows.
@@ -647,6 +650,8 @@ pub fn main(init: std.process.Init) !void {
             options.skeletons = try std.fmt.parseInt(usize, argument[12..], 10);
         } else if (std.mem.eql(u8, argument, "--survival")) {
             options.survival = true;
+        } else if (std.mem.startsWith(u8, argument, "--difficulty=")) {
+            options.difficulty = std.meta.stringToEnum(vanilla.difficulty.Level, argument[13..]) orelse return error.UnknownDifficulty;
         } else if (std.mem.startsWith(u8, argument, "--time=")) {
             options.time = try std.fmt.parseInt(i64, argument[7..], 10);
         } else if (std.mem.startsWith(u8, argument, "--sheep=")) {

@@ -8,6 +8,9 @@ const mth = @import("vanilla_bodies").mth;
 const living = @import("living.zig");
 const targets = @import("targets.zig");
 const mob_equipment = @import("mob_equipment.zig");
+const mob_combat = @import("mob_combat.zig");
+const armor = @import("vanilla_survival").armor;
+const Flags = @import("vanilla_survival").damage_types.Flags;
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 
@@ -27,13 +30,13 @@ pub fn hurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, amount: f32) !bool 
     var full = true;
     if (@as(f32, @floatFromInt(mob.living.invulnerable_time)) > 10.0 and !flags.bypasses_cooldown) {
         if (value <= mob.living.last_hurt) return false;
-        actuallyHurt(mobs, mob, value - mob.living.last_hurt);
+        try actuallyHurt(mobs, mob, damage, flags, value - mob.living.last_hurt);
         mob.living.last_hurt = value;
         full = false;
     } else {
         mob.living.last_hurt = value;
         mob.living.invulnerable_time = 20;
-        actuallyHurt(mobs, mob, value);
+        try actuallyHurt(mobs, mob, damage, flags, value);
         mob.living.hurt_duration = 10;
         mob.living.hurt_time = 10;
     }
@@ -41,7 +44,7 @@ pub fn hurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, amount: f32) !bool 
     // LivingEntity.setLastHurtByPlayer, which loot and experience need for 100 ticks.
     if (damage.attacker != null) mob.living.last_hurt_by_player_time = 100;
     if (full) {
-        mobs.damageEvent(mob, damage);
+        mobs.damageEvent(mob, damage.kept());
         if (!flags.no_impact) mob.entity.hurt_marked = true;
         if (!flags.no_knockback) {
             var dx: f64 = 0;
@@ -61,15 +64,40 @@ pub fn hurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, amount: f32) !bool 
         mob.idle.ambient_sound_time = -mobs.traits(mob.entity.species).ambient_interval;
         mobs.makeSound(mob, hurtSound(mobs, mob));
     }
-    _ = try mob.put(.hurt, .{ .damage = damage, .stamp = mobs.gameTime() });
+    _ = try mob.put(.hurt, .{ .damage = damage.kept(), .stamp = mobs.gameTime() });
     return true;
 }
 
-/// Animal.actuallyHurt ends love, then LivingEntity.actuallyHurt takes health. Mobs here wear
-/// no armor and have no effects or absorption.
-fn actuallyHurt(_: *Mobs, mob: Mob, amount: f32) void {
+/// Animal.actuallyHurt ends love, then LivingEntity.actuallyHurt takes health after the armor
+/// and protection it wears. Mobs here have no effects or absorption.
+fn actuallyHurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, flags: Flags, amount: f32) !void {
+    var value = amount;
+    const traits = mobs.traits(mob.entity.species);
+    // Armor and its enchantments come from what it wears, or its kind's own: a mob without either
+    // takes the hit whole.
+    if (mob.gear.held() != 0 or traits.attribute(.armor) != 0 or traits.attribute(.armor_toughness) != 0) {
+        // LivingEntity.getDamageAfterArmorAbsorb. A mob's armor does not wear, as Player's does.
+        if (!flags.bypasses_armor) {
+            const worn = armor.armorValue(mob_combat.attribute(mobs, mob, .armor, "minecraft:armor", 30));
+            const toughness: f32 = @floatCast(mob_combat.attribute(mobs, mob, .armor_toughness, "minecraft:armor_toughness", 20));
+            var share = armor.effectiveness(value, worn, toughness);
+            if (damage.attack) |attack| if (damage.weapon) |weapon| {
+                share = std.math.clamp(try attack.armorEffectiveness(weapon, traits.entity_type, share), 0, 1);
+            };
+            value = armor.afterAbsorb(value, share);
+        }
+        // LivingEntity.getDamageAfterMagicAbsorb, with no effects: the protection of what it wears.
+        if (!flags.bypasses_effects) {
+            if (value <= 0) {
+                value = 0;
+            } else if (!flags.bypasses_enchantments) {
+                const protection = try mobs.damageProtection(mob, damage.type);
+                if (protection > 0) value = armor.afterProtection(value, protection);
+            }
+        }
+    }
     mob.endLove();
-    if (amount != 0) mob.living.health -= amount;
+    if (value != 0) mob.living.health -= value;
 }
 
 /// LivingEntity.die.

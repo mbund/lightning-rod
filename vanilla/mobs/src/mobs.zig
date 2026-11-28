@@ -1470,6 +1470,33 @@ pub const Mobs = struct {
         return item_properties.withDamage(self.deps.inventories, stack, worn);
     }
 
+    /// EnchantmentHelper.getDamageProtection: the damage_protection of what a mob holds and
+    /// wears, in EquipmentSlot's order, against a type of damage.
+    pub fn damageProtection(self: *Mobs, mob: Mob, damage_type: mob_state.DamageType) !f32 {
+        const registry = self.deps.client.client.get("minecraft:damage_type") orelse return error.MissingDamageRegistry;
+        const type_id = registry.id(damage_types.DamageTypes.name(damage_type)) orelse return error.UnknownDamageType;
+        var protection: f32 = 0;
+        for (mob.gear.kinds, 0..) |kind, at| {
+            if (kind == 0) continue;
+            const stack = (try self.deps.inventories.get(.{ .owner = mob.entity.uuid, .index = @intCast(at) })).stack orelse continue;
+            const pinned = try self.deps.items.acquire(stack);
+            defer pinned.release();
+            self.attack_scratch.reset();
+            protection = try self.deps.enchantment_registry.effects.modifyFloat(.{
+                .item = pinned.view,
+                .slot = @intCast(at),
+                .amount = protection,
+                .channel = .damage_protection,
+                .random = self.attackRandom(),
+                .location = .{ .world = mob.motion.world, .position = .{ .x = mob.motion.position[0], .y = mob.motion.position[1], .z = mob.motion.position[2] } },
+                .scratch = &self.attack_scratch,
+                .item_tags = &self.deps.items.deps.definitions.tags,
+                .damage_source = .{ .registry = registry, .id = type_id },
+            });
+        }
+        return protection;
+    }
+
     /// The random attacks' enchantment effects draw from.
     pub fn attackRandom(self: *Mobs) std.Random {
         return self.attack_random.random();

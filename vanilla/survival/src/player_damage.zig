@@ -3,6 +3,7 @@
 //! protect from damage, armor wearing down, knockback, the hurt tilt and sounds, burning, and
 //! death. Whatever hurts a player, a fall or an attack, comes through `hurt`.
 
+const armor = @import("armor.zig");
 const Difficulty = @import("vanilla_difficulty").Difficulty;
 const std = @import("std");
 const game_data = @import("game_data");
@@ -285,14 +286,13 @@ pub const PlayerDamage = struct {
 
     /// CombatRules.getDamageAfterAbsorb, with the attacking weapon's armor effectiveness.
     fn afterArmor(self: *PlayerDamage, slot: usize, source: Source, amount: f32) !f32 {
-        const armor: f32 = @floatFromInt(@as(i32, @intFromFloat(@floor(try self.deps.attributes.value(slot, "minecraft:armor")))));
+        const value = armor.armorValue(try self.deps.attributes.value(slot, "minecraft:armor"));
         const toughness: f32 = @floatCast(try self.deps.attributes.value(slot, "minecraft:armor_toughness"));
-        const absorbed = std.math.clamp(armor - amount / (2.0 + toughness / 4.0), armor * 0.2, 20.0);
-        var effectiveness = absorbed / 25.0;
+        var effectiveness = armor.effectiveness(amount, value, toughness);
         if (source.attack) |attack| if (source.weapon) |weapon| {
             effectiveness = std.math.clamp(try attack.armorEffectiveness(weapon, self.player_type, effectiveness), 0, 1);
         };
-        return amount * (1.0 - effectiveness);
+        return armor.afterAbsorb(amount, effectiveness);
     }
 
     /// LivingEntity.getDamageAfterMagicAbsorb without effects: the damage_protection of what the
@@ -325,7 +325,7 @@ pub const PlayerDamage = struct {
             });
         }
         if (protection <= 0) return amount;
-        return amount * (1 - std.math.clamp(protection, 0, 20) / 25);
+        return armor.afterProtection(amount, protection);
     }
 
     /// LivingEntity.doHurtEquipment for the armor: each piece that wears when hurt loses a
