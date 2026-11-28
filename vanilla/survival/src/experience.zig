@@ -32,8 +32,9 @@ pub const Experience = struct {
     pub const Configuration = struct {
         seed: u64 = 0x657870657269656e,
         keep_inventory: bool = false,
-        /// The columns holding orbs, and the columns they tick in.
-        columns: usize = 16384,
+        /// Columns holding orbs beyond those the loaded domain brings in, as for orbs made where no
+        /// player loads the world. The loaded domain's own come from the players' configuration.
+        held_columns: usize = 1024,
     };
     pub const Dependencies = struct {
         enchantments: *EnchantmentRegistry,
@@ -212,7 +213,7 @@ pub const Experience = struct {
             .allocator = allocator,
             .orbs = try .init(allocator, deps.entities, kinds),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, config.columns),
+            .residency = try .init(allocator, "orbs", deps.entities.resident_columns + config.held_columns),
             .scratch = try allocator.alloc(entities.Id, bound),
             .centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
             .last_centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),

@@ -24,8 +24,9 @@ pub const ItemEntities = struct {
         /// Whether resting items sleep. Off, every one ticks every tick, which sleeping must
         /// match.
         sleep: bool = true,
-        /// The columns holding items, and the columns they tick in.
-        columns: usize = 16384,
+        /// Columns holding items beyond those the loaded domain brings in, as for items made where no
+        /// player loads the world. The loaded domain's own come from the players' configuration.
+        held_columns: usize = 1024,
     };
 
     pub const Column = entities.Column;
@@ -253,7 +254,7 @@ pub const ItemEntities = struct {
             .due_slots = try allocator.alloc(u32, bound),
             .scratch = try allocator.alloc(entities.Id, bound),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, config.columns),
+            .residency = try .init(allocator, "items", deps.entities.resident_columns + config.held_columns),
             .sleep = config.sleep,
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
         };

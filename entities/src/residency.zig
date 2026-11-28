@@ -17,6 +17,8 @@ pub const NoColumns = struct {
 };
 
 pub const Residency = struct {
+    /// Whose columns these are, as an overflow names them.
+    name: []const u8,
     loaded: std.AutoHashMapUnmanaged(Column, void) = .empty,
     wanted: std.AutoHashMapUnmanaged(Column, void) = .empty,
     capacity: usize,
@@ -25,8 +27,8 @@ pub const Residency = struct {
     /// Rises whenever a column comes in by being held, so a refresh knows to look again.
     held: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, capacity: usize) !Residency {
-        var self: Residency = .{ .capacity = capacity, .leaving = try allocator.alloc(Column, capacity), .coming = try allocator.alloc(Column, capacity) };
+    pub fn init(allocator: std.mem.Allocator, name: []const u8, capacity: usize) !Residency {
+        var self: Residency = .{ .name = name, .capacity = capacity, .leaving = try allocator.alloc(Column, capacity), .coming = try allocator.alloc(Column, capacity) };
         try self.loaded.ensureTotalCapacity(allocator, @intCast(capacity));
         try self.wanted.ensureTotalCapacity(allocator, @intCast(capacity));
         return self;
@@ -39,7 +41,7 @@ pub const Residency = struct {
     /// A column the loaded domain brought in; false if it was held already.
     pub fn enter(self: *Residency, column: Column) !bool {
         if (self.loaded.contains(column)) return false;
-        if (self.loaded.count() == self.capacity) return error.TooManyColumns;
+        if (self.loaded.count() == self.capacity) return self.full();
         self.loaded.putAssumeCapacity(column, {});
         return true;
     }
@@ -52,7 +54,7 @@ pub const Residency = struct {
     /// A column in memory from now, as one an entity is made in.
     pub fn hold(self: *Residency, column: Column) !void {
         if (self.loaded.contains(column)) return;
-        if (self.loaded.count() == self.capacity) return error.TooManyColumns;
+        if (self.loaded.count() == self.capacity) return self.full();
         self.loaded.putAssumeCapacity(column, {});
         self.held += 1;
     }
@@ -96,8 +98,14 @@ pub const Residency = struct {
 
     fn want(self: *Residency, column: Column) !void {
         if (self.wanted.contains(column)) return;
-        if (self.wanted.count() == self.capacity) return error.TooManyColumns;
+        if (self.wanted.count() == self.capacity) return self.full();
         self.wanted.putAssumeCapacity(column, {});
+    }
+
+    /// Says which table filled and how large it is, so the next overflow is plain.
+    fn full(self: *const Residency) error{TooManyColumns} {
+        std.log.err("event=residency_full table={s} capacity={d}", .{ self.name, self.capacity });
+        return error.TooManyColumns;
     }
 
     fn before(_: void, a: Column, b: Column) bool {
@@ -110,7 +118,7 @@ pub const Residency = struct {
 test "columns come and go as centers move" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var residency = try Residency.init(arena.allocator(), 32);
+    var residency = try Residency.init(arena.allocator(), "test", 32);
     var log: struct { came: usize = 0, left: usize = 0 } = .{};
     const Log = @TypeOf(log);
     const hooks = struct {

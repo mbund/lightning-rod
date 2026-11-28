@@ -41,8 +41,9 @@ pub const Boats = struct {
     pub const id = "minecraft:boats";
     pub const Configuration = struct {
         seed: u64 = 0x626f617473,
-        /// The columns holding boats, and the columns they tick in.
-        columns: usize = 16384,
+        /// Columns holding boats beyond those the loaded domain brings in, as for boats made where no
+        /// player loads the world. The loaded domain's own come from the players' configuration.
+        held_columns: usize = 1024,
     };
     pub const Dependencies = struct {
         entities: *entities.Entities,
@@ -278,7 +279,7 @@ pub const Boats = struct {
             .kinds = kinds,
             .boats = try .init(allocator, deps.entities, kinds),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, config.columns),
+            .residency = try .init(allocator, "boats", deps.entities.resident_columns + config.held_columns),
             .scratch = try allocator.alloc(entities.Id, bound),
             .centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
             .last_centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),

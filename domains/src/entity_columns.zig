@@ -34,6 +34,9 @@ pub const EntityColumns = struct {
         try deps.domains.observe(.init(EntityColumns, self, changed));
         try deps.domains.observeLoaded(.init(EntityColumns, self, loadedChanged));
         deps.entities.columns_followed = true;
+        // Kinds size their resident columns by the loaded domain, so they start after this does.
+        if (deps.entities.holder_count != 0) return error.EntityColumnsAfterKinds;
+        deps.entities.resident_columns = deps.domains.loadedCapacity();
         return self;
     }
 

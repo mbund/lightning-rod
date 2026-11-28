@@ -337,6 +337,8 @@ pub const Projectiles = struct {
     gone_count: usize = 0,
     /// Ids for a pass over every projectile in id order.
     id_scratch: []u64,
+    /// The columns a restart brings back, at most as many as the loaded domain holds.
+    restart_columns: []entities.Column,
     table: records.Table,
     /// A projectile as memory keeps it, `Stored` past it.
     record_bytes: usize,
@@ -458,6 +460,7 @@ pub const Projectiles = struct {
             .dirty = try allocator.alloc(u64, bound),
             .gone = try allocator.alloc(Gone, bound),
             .id_scratch = try allocator.alloc(u64, bound),
+            .restart_columns = try allocator.alloc(entities.Column, deps.domains.loadedCapacity()),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .record_bytes = record_bytes,
             .cells = cells,
@@ -717,21 +720,23 @@ pub const Projectiles = struct {
     /// Saves, forgets everything memory holds, and takes it back from the store, as a restart
     /// does: what the store keeps must be all a projectile needs.
     pub fn restart(self: *Projectiles) !void {
-        // What was in memory comes back: the columns its projectiles stood in.
-        var columns: [256]entities.Column = undefined;
+        // What was in memory comes back: the columns its projectiles stood in, loaded columns all
+        // where entities follow the loaded domain, and every one kept where nothing does.
+        const columns = self.restart_columns;
+        const followed = self.deps.entities.columns_followed;
         var column_count: usize = 0;
-        for (self.recordIds()) |entity| {
+        if (followed) for (self.recordIds()) |entity| {
             const kept = (try self.records.get(entity)).?;
             const projectile: *const Projectile = @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
             const column = entities.space.columnOf(projectile.world, projectile.position);
             for (columns[0..column_count]) |known| {
                 if (std.meta.eql(known, column)) break;
             } else {
-                if (column_count == columns.len) return error.TooManyColumns;
+                assert(column_count < columns.len);
                 columns[column_count] = column;
                 column_count += 1;
             }
-        }
+        };
         try self.checkpoint(self.deps.storage);
         self.records.clear();
         self.index.clear();
@@ -745,6 +750,7 @@ pub const Projectiles = struct {
         self.rousing_count = 0;
         self.waking_count = 0;
         try self.recover();
+        if (!followed) return self.loadAll();
         std.sort.pdq(entities.Column, columns[0..column_count], {}, columnBefore);
         for (columns[0..column_count]) |column| try self.loadColumn(column);
     }

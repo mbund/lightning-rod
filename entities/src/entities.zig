@@ -194,6 +194,9 @@ pub const Entities = struct {
     holders: [max_holders]ColumnHolder = undefined,
     holder_count: usize = 0,
     columns_followed: bool = false,
+    /// Columns whose entities may be in memory at once: as many as the loaded domain holds, which
+    /// `EntityColumns` sets before any kind sizes its tables by it.
+    resident_columns: usize = 16384,
 
     const max_tickers = 8;
     const no_ticker = std.math.maxInt(u8);
