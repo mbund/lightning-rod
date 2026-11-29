@@ -206,6 +206,8 @@ pub const ItemEntities = struct {
     /// note them until they are due to send. Room for every slot, so none goes unnoted.
     changes: lightning_rod.system.IndexSet,
     moved: lightning_rod.system.IndexSet,
+    /// The slots of items whose records no longer hold them, for the checkpoint to write and no other.
+    dirty_slots: lightning_rod.system.IndexSet,
     /// Where every entity in memory is, the order they tick in, and the columns that tick,
     /// shared by every kind.
     places: *entities.Places,
@@ -298,6 +300,7 @@ pub const ItemEntities = struct {
             .io = io,
             .changes = try .init(allocator, bound),
             .moved = try .init(allocator, bound),
+            .dirty_slots = try .init(allocator, bound),
             .items = try .init(allocator, deps.entities, kinds),
             .asleep_ids = try .init(allocator, &deps.entities.pool, bound),
             .due_slots = try allocator.alloc(u32, bound),
@@ -338,7 +341,7 @@ pub const ItemEntities = struct {
             sleep.asleep = false;
             sleep.until = @min(sleep.until, self.clock.tick);
             // Its record must say where it stopped.
-            self.items.ptr(self.deps.entities.directory.slotOf(entity).?).dirty = true;
+            self.markDirty(self.deps.entities.directory.slotOf(entity).?);
         }
     }
 
@@ -387,6 +390,7 @@ pub const ItemEntities = struct {
             assert(entity.* == first + index);
             // Made in a ticking chunk, it ticks from the next tick on.
             try self.items.add(entity.*, body, .{ .metadata = request.metadata }, shape);
+            self.markDirty(self.items.slotOf(entity.*).?);
             try self.residency.hold(entities.space.columnOf(request.world, request.position));
             self.changes.insert(self.items.slotOf(entity.*).?);
             try self.arrived(entity.*, request.world, request.position, request.metadata);
@@ -480,6 +484,12 @@ pub const ItemEntities = struct {
         self.writeAt(self.items.slotOf(entity) orelse return error.UnknownItemEntity, metadata);
     }
 
+    /// An item's record no longer holds it: the next checkpoint writes it.
+    fn markDirty(self: *ItemEntities, at: u32) void {
+        self.items.ptr(at).dirty = true;
+        self.dirty_slots.insert(at);
+    }
+
     /// Its state written where it is kept.
     fn writeAt(self: *ItemEntities, at: u32, metadata: Metadata) void {
         const item = self.items.ptr(at);
@@ -495,7 +505,7 @@ pub const ItemEntities = struct {
             .other => self.changes.insert(at),
         }
         item.metadata = metadata;
-        item.dirty = true;
+        self.markDirty(at);
     }
 
     /// Brings an item's state up to the tick it has had, if it slept behind.
@@ -511,7 +521,7 @@ pub const ItemEntities = struct {
             const item = self.items.ptr(at);
             const body = self.deps.entities.body(at) orelse return error.Corrupt;
             restFor(body, &item.metadata, self.givenIdAt(at), sleep.speed, sleep.friction, target - sleep.since);
-            item.dirty = true;
+            self.markDirty(at);
             sleep.since = target;
             sleep.ticks = item.metadata.ticks;
             sleep.age = item.metadata.age;
@@ -608,7 +618,7 @@ pub const ItemEntities = struct {
     /// Up to date, or gone: nothing of a sleep is left.
     fn forgetSleep(self: *ItemEntities, at: u32) void {
         // A record kept of it asleep replays a sleep it no longer has.
-        self.items.ptr(at).dirty = true;
+        self.markDirty(at);
         self.items.ptr(at).sleep = null;
         self.asleep_ids.remove(self.deps.entities.directory.entry(at).id);
     }
@@ -633,7 +643,7 @@ pub const ItemEntities = struct {
         const held = (try self.deps.inventories.get(slot(body))).stack orelse return error.Corrupt;
         const mergeable = metadata.pickup_delay != 32767 and metadata.age != -32768 and held.count < try self.stackLimit(held);
         self.items.ptr(at).sleep = .{ .since = self.clock.tick, .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
-        self.items.ptr(at).dirty = true;
+        self.markDirty(at);
         self.asleep_ids.insert(entity);
         self.places.order.sleep(entity);
         // Awake, it heard of no arrivals: it looks once more, at its next merge check.
@@ -788,7 +798,7 @@ pub const ItemEntities = struct {
         sleep.asked = false;
         self.asleep_ids.remove(entity);
         sleep.until = until;
-        self.items.ptr(self.deps.entities.directory.slotOf(entity).?).dirty = true;
+        self.markDirty(self.deps.entities.directory.slotOf(entity).?);
         try self.places.order.wake(entity);
     }
 
@@ -810,7 +820,7 @@ pub const ItemEntities = struct {
     pub fn moveAt(self: *ItemEntities, entity: entities.Id, at: u32, before: entities.State, after: entities.State) !void {
         if (self.deps.worlds.get(after.world) == null) return error.UnknownWorld;
         (self.deps.entities.body(at) orelse return error.UnknownItemEntity).* = after;
-        self.items.ptr(at).dirty = true;
+        self.markDirty(at);
         if (before.world == after.world and std.meta.eql(before.position, after.position)) return;
         // Motion alone, as a resting item's every tick, comes to replication as a new revision.
         self.changes.insert(at);
@@ -837,6 +847,7 @@ pub const ItemEntities = struct {
         const at = self.items.slotOf(entity) orelse return error.UnknownItemEntity;
         self.changes.remove(at);
         self.moved.remove(at);
+        self.dirty_slots.remove(at);
         const item = try self.items.takeById(entity) orelse return error.UnknownItemEntity;
         assert(!item.metadata.alive);
         if (item.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
@@ -882,6 +893,7 @@ pub const ItemEntities = struct {
             self.forgetSleep(at);
             self.changes.remove(at);
             self.moved.remove(at);
+            self.dirty_slots.remove(at);
             const item = (try self.items.takeById(entity)).?;
             // Caught up and its sleep forgotten, it is kept as it is now.
             if (kept) try save(&batch, entity, body, item, 0);
@@ -954,13 +966,14 @@ pub const ItemEntities = struct {
         try batch.put(entities.durable.key(record_prefix, here, entity), &value);
     }
 
-    /// Writes the items changed since the last checkpoint. A sleeper is not caught up: its record
-    /// replays its sleep, so one sleeping on since its last record is passed over.
+    /// Writes the items changed since the last checkpoint, and only those: the rest are not looked
+    /// at. A sleeper is not caught up: its record replays its sleep, so one sleeping on since its
+    /// last record is not among them.
     pub fn checkpoint(self: *ItemEntities, _: lightning_rod.storage.Space) !void {
         var batch: entities.durable.Batch(stored_bytes) = .{ .table = self.table };
-        const listed = self.rows();
-        for (listed.ids) |entity| {
-            const at = self.items.slotOf(entity).?;
+        for (self.dirty_slots.values()) |index| {
+            const at: u32 = @intCast(index);
+            const entity = self.deps.entities.directory.entry(at).id;
             const item = self.items.ptr(at);
             if (!item.metadata.alive) {
                 // Gone but not yet forgotten: its record goes now, and nothing comes back.
@@ -979,6 +992,8 @@ pub const ItemEntities = struct {
         std.mem.writeInt(u64, &end, self.clock.tick, .little);
         try batch.put(entities.durable.key(session_prefix, session_column, self.session_start), &end);
         try batch.flush();
+        // Written: none is changed since. A failed write leaves them for the next.
+        self.dirty_slots.clear();
     }
 
     const session_column: Column = .{ .world = 0, .x = 0, .z = 0 };
