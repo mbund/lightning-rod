@@ -18,16 +18,7 @@ pub const ItemMerging = struct {
     /// The caller supplies overlapping candidates in entity-query order and
     /// commits the returned ownership changes together, before publishing them.
     pub fn merge(_: *const ItemMerging, first: item.State, second: item.State) ?item.Merge {
-        assert(first.valid());
-        assert(second.valid());
-        if (first.pickup_delay == 32767 or second.pickup_delay == 32767) return null;
-        if (first.age == -32768 or second.age == -32768) return null;
-        if (first.age >= 6000 or second.age >= 6000) return null;
-        if (first.stack.count >= first.maximum_stack or second.stack.count >= second.maximum_stack) return null;
-        if (first.owner != second.owner) return null;
-        if (!inventories.Stack.sameItem(first.stack, second.stack)) return null;
-        assert(first.maximum_stack == second.maximum_stack);
-        if (@as(u32, first.stack.count) + second.stack.count > second.maximum_stack) return null;
+        if (!wouldMerge(first, second)) return null;
 
         const destination_is_first = first.stack.count > second.stack.count;
         var destination = if (destination_is_first) first else second;
@@ -50,3 +41,19 @@ pub const ItemMerging = struct {
         return result;
     }
 };
+
+/// Whether two items merge, as ItemEntity.isMergable and tryToMerge decide: both may merge, are
+/// the same owner's, the same item with the same components, and fit in one stack. What does not
+/// merge is left as it was, so a merge check finding none changes nothing.
+pub fn wouldMerge(first: item.State, second: item.State) bool {
+    assert(first.valid());
+    assert(second.valid());
+    if (first.pickup_delay == 32767 or second.pickup_delay == 32767) return false;
+    if (first.age == -32768 or second.age == -32768) return false;
+    if (first.age >= 6000 or second.age >= 6000) return false;
+    if (first.stack.count >= first.maximum_stack or second.stack.count >= second.maximum_stack) return false;
+    if (first.owner != second.owner) return false;
+    if (!inventories.Stack.sameItem(first.stack, second.stack)) return false;
+    assert(first.maximum_stack == second.maximum_stack);
+    return @as(u32, first.stack.count) + second.stack.count <= second.maximum_stack;
+}

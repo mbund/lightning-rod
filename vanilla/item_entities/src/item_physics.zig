@@ -49,17 +49,22 @@ pub const ItemPhysics = struct {
     deps: Dependencies,
     /// By state, the blocks an item rests on that do something to it beside holding it.
     restless: []bool,
+    /// By state, the blocks an item may rest inside of: those that do nothing to it there.
+    inert: []bool,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*ItemPhysics {
         const self = try allocator.create(ItemPhysics);
         const restless = try allocator.alloc(bool, game_data.registry.block_state_names.len);
-        for (restless, game_data.registry.block_state_names) |*marked, name| {
+        const inert = try allocator.alloc(bool, game_data.registry.block_state_names.len);
+        for (restless, inert, game_data.registry.block_state_names, 0..) |*marked, *quiet, name, state| {
             const block = name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len];
             marked.* = for (restless_supports) |known| {
                 if (std.mem.eql(u8, block, known)) break true;
             } else false;
+            const physics = game_data.physics.get(@intCast(state));
+            quiet.* = inertInside(block, physics.air, physics.fluid != .none);
         }
-        self.* = .{ .deps = deps, .restless = restless };
+        self.* = .{ .deps = deps, .restless = restless, .inert = inert };
         return self;
     }
 
@@ -188,9 +193,36 @@ pub const ItemPhysics = struct {
     }
 
     /// What a resting item's move ticks take from its block, if nothing else around it does
-    /// anything: every cell its box is in holds air, and the block it rests on is one that does
-    /// nothing to an item but hold, steady and slow it.
+    /// anything: every cell its box is in holds a block that does nothing to an item inside it,
+    /// and the block it rests on is one that does nothing to an item but hold, steady and slow it.
     pub const Rest = struct { speed: f64, friction: f64 };
+
+    /// The blocks whose entityInside does something to an item, by the classes that override it
+    /// and do not pass over items, the same in 1.21.8 and 26.2: BaseFireBlock, BasePressurePlateBlock,
+    /// BigDripleafBlock, BubbleColumnBlock, ButtonBlock, CactusBlock, CampfireBlock,
+    /// DetectorRailBlock, EndGatewayBlock, EndPortalBlock, HoneyBlock, HopperBlock,
+    /// LavaCauldronBlock, LayeredCauldronBlock, NetherPortalBlock, PowderSnowBlock, TripWireBlock,
+    /// WaterlilyBlock and WebBlock. Crops, wither roses, berry bushes, eyeblossoms and frogspawn
+    /// act only on other kinds. A moving piston's shape and scaffolding's follow more than the
+    /// block, so an item stays awake in them too.
+    const acting_inside = [_][]const u8{
+        "minecraft:fire",                 "minecraft:soul_fire",     "minecraft:big_dripleaf",  "minecraft:bubble_column",
+        "minecraft:cactus",               "minecraft:campfire",      "minecraft:soul_campfire", "minecraft:detector_rail",
+        "minecraft:end_gateway",          "minecraft:end_portal",    "minecraft:honey_block",   "minecraft:hopper",
+        "minecraft:lava_cauldron",        "minecraft:water_cauldron", "minecraft:powder_snow_cauldron", "minecraft:nether_portal",
+        "minecraft:powder_snow",          "minecraft:tripwire",      "minecraft:lily_pad",      "minecraft:cobweb",
+        "minecraft:moving_piston",        "minecraft:scaffolding",
+    };
+
+    /// Whether an item may rest inside a block: air, or a block that holds no fluid and does
+    /// nothing to what is inside it.
+    fn inertInside(block: []const u8, air: bool, fluid: bool) bool {
+        if (air) return true;
+        if (fluid) return false;
+        if (std.mem.endsWith(u8, block, "_pressure_plate") or std.mem.endsWith(u8, block, "_button")) return false;
+        for (acting_inside) |known| if (std.mem.eql(u8, block, known)) return false;
+        return true;
+    }
 
     const restless_supports = [_][]const u8{
         "minecraft:redstone_ore",            "minecraft:deepslate_redstone_ore", "minecraft:sculk_sensor",
@@ -210,15 +242,19 @@ pub const ItemPhysics = struct {
             while (z <= mth.floor(p[2] + 0.125)) : (z += 1) {
                 var y = mth.floor(p[1]);
                 while (y <= mth.floor(p[1] + 0.25)) : (y += 1) {
-                    if (!game_data.physics.get(try at.state(x, y, z)).air) return null;
+                    if (!self.inert[try at.state(x, y, z)]) return null;
                 }
             }
         }
         // The block it rests on, as advanceBody finds it after a move; none, as on an entity,
         // and it keeps awake.
         const supporting = (try body.supportingBlock(at, itemBox(p), .{ .bottom = p[1] }, p, null, false)) orelse return null;
-        const below = try at.state(supporting[0], mth.floor(p[1] - @as(f64, @as(f32, 0.999999))), supporting[2]);
-        if (self.restless[below]) return null;
+        // What its move ticks go by, getOnPos(0.999999) as on a move, and what Block.stepOn goes
+        // by, getOnPosLegacy: one block for an item on a full block, two inside a lower one.
+        const below_position = try body.onPos(at, supporting, p, @as(f32, 0.999999));
+        const below = try at.state(below_position[0], below_position[1], below_position[2]);
+        const stepped = try body.onPos(at, supporting, p, @as(f32, 0.2));
+        if (self.restless[below] or self.restless[try at.state(stepped[0], stepped[1], stepped[2])]) return null;
         // As advanceBody works them out on a move tick.
         const base = self.deps.blocks.get(try at.state(mth.floor(p[0]), mth.floor(p[1]), mth.floor(p[2])));
         var speed = base.speed;

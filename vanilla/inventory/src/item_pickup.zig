@@ -218,7 +218,10 @@ pub const ItemPickup = struct {
                     value.collected = result.collected;
                     value.collection += 1;
                     value.revision += 1;
-                    if (result.remaining == null) try dropped.retire(batch[at], bodies[at], value) else try dropped.put(batch[at], value.*);
+                    if (result.remaining == null) try dropped.retire(batch[at], bodies[at], value) else {
+                        try dropped.restacked(batch[at]);
+                        try dropped.put(batch[at], value.*);
+                    }
                 }
             }
         }

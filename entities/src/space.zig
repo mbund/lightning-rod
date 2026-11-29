@@ -2063,6 +2063,31 @@ pub const Space = struct {
         }
     }
 
+    /// As `eachWithin`, in no order and with no buffer: for a visit whose effect is the same
+    /// whichever comes first, which must not change the space. A crowded run is read by its cells,
+    /// so a box in a crowd meets only those near it, and nothing is sorted.
+    pub fn eachWithinAnyOrder(self: *Space, world: u32, within: Feet, kinds: Kinds, context: anytype, comptime visit: fn (@TypeOf(context), Entry) anyerror!void) !void {
+        const fold = kinds.fold();
+        const xs = columnRange(within.low[0], within.high[0]) orelse return;
+        const zs = columnRange(within.low[2], within.high[2]) orelse return;
+        const low = coordinate(within.low[1]);
+        const high = coordinate(within.high[1]);
+        var x = xs[0];
+        while (x <= xs[1]) : (x += 1) {
+            var z = zs[0];
+            while (z <= zs[1]) : (z += 1) {
+                const column: Column = .{ .world = world, .x = x, .z = z };
+                if (!self.holdsAny(column, fold)) continue;
+                self.readCrowded(column, kinds);
+                var walk = self.candidates(column, kinds, within);
+                while (walk.next()) |entry| {
+                    if (entry.section < low or entry.section > high or !within.contains(entry.position)) continue;
+                    try visit(context, entry);
+                }
+            }
+        }
+    }
+
     /// A crowded run of the kinds in a column is read by its cells, made the first time a lookup
     /// reads it crowded and kept while lookups keep reading it, as `each` reads one.
     fn readCrowded(self: *Space, column: Column, kinds: Kinds) void {

@@ -182,10 +182,11 @@ pub const ItemTick = struct {
             if (dropped.asleepAt(entry.slot)) |sleep| {
                 const elapsed = now - sleep.since;
                 const ticks = sleep.ticks +% @as(u32, @intCast(elapsed));
-                const despawning = @as(i64, sleep.age) + @as(i64, @intCast(elapsed)) >= 6000;
-                // Due a merge check with nothing to merge with, its tick is what its replay
+                // An age of -32768 stands, and never despawns.
+                const despawning = sleep.age != -32768 and @as(i64, sleep.age) + @as(i64, @intCast(elapsed)) >= 6000;
+                // Due a merge check that would merge nothing, its tick is what its replay
                 // does: it sleeps on.
-                const merging = ticks % 40 == 0 and dropped.sleeperNearOthers(entry.id);
+                const merging = ticks % 40 == 0 and try dropped.sleeperCouldMerge(entry.id);
                 if (!despawning and !merging and !sleep.asked) {
                     try dropped.sleepOn(entry.id, now);
                     continue;
@@ -316,7 +317,7 @@ pub const ItemTick = struct {
         const restful = dropped.sleep and metadata.alive and advanced.moved and advanced.ground.on and !advanced.crossed_block and
             std.meta.eql(before, body.position) and @abs(body.velocity[0]) < 1.0e-5 and @abs(body.velocity[2]) < 1.0e-5 and
             fluids.water == 0 and fluids.lava == 0 and metadata.fire_ticks == 0 and metadata.ticks_frozen == 0 and !subject.hurt and
-            metadata.stuck == .none and metadata.age >= 0 and metadata.age < 5999 and metadata.revision == moved_revision;
+            metadata.stuck == .none and metadata.age < 5999 and metadata.revision == moved_revision;
         if (metadata.alive) try dropped.put(entity, metadata);
         if (restful) if (try self.deps.physics.rest(&level, body)) |still| try dropped.lull(entity, sequence, body, metadata, still.speed, still.friction);
     }
@@ -429,6 +430,8 @@ pub const ItemTick = struct {
             .{ .slot = ItemEntities.slot(other), .revision = second.revision, .stack = if (merged.destination_is_first) remainder else merged.destination.stack },
         });
         assert(committed);
+        try dropped.restacked(entity);
+        try dropped.restacked(other_id);
         metadata.revision += 1;
         other_meta.revision += 1;
         const destination = if (merged.destination_is_first) metadata else &other_meta;
