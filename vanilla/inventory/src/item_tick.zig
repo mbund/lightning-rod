@@ -108,37 +108,70 @@ pub const ItemTick = struct {
         return .init(ItemTick, self, ItemEntities.kinds, 1);
     }
 
-    /// Sleepers within a section of an edit wake on the next tick to look again: the block
-    /// they rest on may be gone, and they fall on their own tick of four.
-    fn blocksChanged(self: *ItemTick, section: chunks.Section, _: []const chunks.BlockEdit, _: []const u16) void {
+    /// Sleepers an edit could change wake on the next tick to look again: the block they rest on
+    /// may be gone, and they fall on their own tick of four.
+    fn blocksChanged(self: *ItemTick, section: chunks.Section, edits: []const chunks.BlockEdit, _: []const u16) void {
         const dropped = self.deps.dropped;
-        // The sleepers of the sections about it, a section each way, look again.
+        // The sleepers of the sections about it, a section each way, that an edited block is near.
         const low: [3]f64 = .{ @floatFromInt((section.x - 1) * 16), @floatFromInt((section.y - 1) * 16), @floatFromInt((section.z - 1) * 16) };
         const high: [3]f64 = .{ std.math.nextAfter(f64, low[0] + 48, -std.math.inf(f64)), std.math.nextAfter(f64, low[1] + 48, -std.math.inf(f64)), std.math.nextAfter(f64, low[2] + 48, -std.math.inf(f64)) };
         const Ask = struct {
             tick: *ItemTick,
+            section: chunks.Section,
+            edits: []const chunks.BlockEdit,
             pub fn visit(context: @This(), slot: u32) bool {
                 const owner = context.tick;
-                owner.deps.dropped.ask(owner.deps.dropped.deps.entities.directory.entry(slot).id) catch |err| {
+                const entities_of = owner.deps.dropped.deps.entities;
+                // At rest it moves nowhere: only what it stands on, is in or is next to can change it.
+                const at = (entities_of.body(slot) orelse return true).position;
+                if (!editsReach(context.section, context.edits, at, @splat(0))) return true;
+                owner.deps.dropped.ask(entities_of.directory.entry(slot).id) catch |err| {
                     owner.failure = err;
                 };
                 return true;
             }
         };
-        _ = dropped.places.space.eachDormant(section.world, .{ .low = low, .high = high }, ItemEntities.kinds, Ask{ .tick = self });
-        // Clients step their items before they hear of the edit: those in or next to the section
-        // are sent as they are.
+        _ = dropped.places.space.eachDormant(section.world, .{ .low = low, .high = high }, ItemEntities.kinds, Ask{ .tick = self, .section = section, .edits = edits });
+        // Clients step their items before they hear of the edit: those whose step could read an
+        // edited block are sent as they are.
         const models = self.client_models orelse return;
         const near_low: [3]f64 = .{ @floatFromInt(section.x * 16 - 1), @floatFromInt(section.y * 16 - 1), @floatFromInt(section.z * 16 - 1) };
         const near: entities.space.Box = .{ .min = near_low, .max = .{ near_low[0] + 18, near_low[1] + 18, near_low[2] + 18 } };
-        dropped.places.space.each(section.world, near, ItemEntities.kinds, models, struct {
-            fn visit(context: *Models, entry: entities.space.Entry) anyerror!bool {
-                context.disturb(entry.slot);
+        const Disturb = struct {
+            models: *Models,
+            entities: *entities.Entities,
+            section: chunks.Section,
+            edits: []const chunks.BlockEdit,
+            fn visit(context: *const @This(), entry: entities.space.Entry) anyerror!bool {
+                const velocity = if (context.entities.body(entry.slot)) |held| held.velocity else @as([3]f64, @splat(0));
+                if (editsReach(context.section, context.edits, entry.position, velocity)) context.models.disturb(entry.slot);
                 return false;
             }
-        }.visit) catch |err| {
+        };
+        const disturbing: Disturb = .{ .models = models, .entities = dropped.deps.entities, .section = section, .edits = edits };
+        dropped.places.space.each(section.world, near, ItemEntities.kinds, &disturbing, Disturb.visit) catch |err| {
             self.failure = err;
         };
+    }
+
+    /// Whether an item's next step could read an edited block: one within a block of its box,
+    /// swept by its motion. A great many edits at once stand for every block of the section.
+    fn editsReach(section: chunks.Section, edits: []const chunks.BlockEdit, position: [3]f64, velocity: [3]f64) bool {
+        if (edits.len > 64) return true;
+        var reach_low: [3]f64 = undefined;
+        var reach_high: [3]f64 = undefined;
+        for (&reach_low, &reach_high, position, velocity, [3]f64{ 0.125, 0, 0.125 }, [3]f64{ 0.125, 0.25, 0.125 }) |*from, *to, at, moving, below, above| {
+            from.* = at - below - @abs(moving) - 1;
+            to.* = at + above + @abs(moving) + 1;
+        }
+        for (edits) |edit| {
+            const block: [3]f64 = .{ @floatFromInt(section.x * 16 + @as(i32, edit.index & 15)), @floatFromInt(section.y * 16 + @as(i32, edit.index >> 8)), @floatFromInt(section.z * 16 + @as(i32, (edit.index >> 4) & 15)) };
+            const meets = for (reach_low, reach_high, block) |from, to, corner| {
+                if (corner + 1 < from or corner > to) break false;
+            } else true;
+            if (meets) return true;
+        }
+        return false;
     }
 
     fn wakeItem(context: *anyopaque, slot: u32) void {
