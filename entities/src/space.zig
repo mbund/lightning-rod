@@ -973,6 +973,102 @@ pub const Space = struct {
         return self.entriesAt(index, kinds);
     }
 
+    /// The entities of some kinds of a column that may have their feet in a box, in no order: a
+    /// run with cells gives only those of the cells the box reaches, any other all of its own.
+    fn candidates(self: *const Space, column: Column, kinds: Kinds, within: ?Feet) Candidates {
+        const index = self.indexOf(column) orelse return .{ .space = self, .run = none, .kinds = kinds, .within = within };
+        const held = self.columns.at(index);
+        return .{
+            .space = self,
+            .run = if (held.folded & kinds.fold() == 0) none else held.first_run,
+            .kinds = kinds,
+            .within = within,
+            .base = .{ @floatFromInt(@as(i64, column.x) * 16), @floatFromInt(@as(i64, column.z) * 16) },
+        };
+    }
+
+    const Candidates = struct {
+        space: *const Space,
+        run: u32,
+        kinds: Kinds,
+        within: ?Feet,
+        base: [2]f64 = .{ 0, 0 },
+        /// The run's blocks, walked row by row, or its cells, walked list by list.
+        block: u32 = none,
+        row: u32 = 0,
+        cells: u32 = none,
+        xs: [2]usize = .{ 0, 0 },
+        zs: [2]usize = .{ 0, 0 },
+        cx: usize = 0,
+        cz: usize = 0,
+        spot: u32 = none,
+
+        fn next(self: *Candidates) ?Entry {
+            const space = self.space;
+            while (true) {
+                if (self.block != none) {
+                    const block = space.blocks.at(self.block);
+                    if (self.row < block.count) {
+                        const row = self.row;
+                        self.row += 1;
+                        return space.entryAt(block, row);
+                    }
+                    self.block = block.next;
+                    self.row = 0;
+                    continue;
+                }
+                if (self.cells != none) {
+                    if (self.spot != none) {
+                        const spot = space.spots.at(self.spot);
+                        self.spot = spot.next;
+                        return .{
+                            .id = spot.id,
+                            .slot = spot.slot,
+                            .section = coordinate(spot.y),
+                            .entered = spot.entered,
+                            .position = spot.position(),
+                            .shape = .{ .kind = spot.kind, .half_width = spot.half_width, .height = spot.height },
+                        };
+                    }
+                    // The next cell the box reaches, or the next run once none is left.
+                    if (self.cx < self.xs[1]) {
+                        self.cx += 1;
+                    } else if (self.cz < self.zs[1]) {
+                        self.cz += 1;
+                        self.cx = self.xs[0];
+                    } else {
+                        self.cells = none;
+                        continue;
+                    }
+                    self.spot = space.cell_heads.at(self.cells).heads[self.cx + self.cz * cells_across];
+                    continue;
+                }
+                if (self.run == none) return null;
+                const run = space.runs.at(self.run);
+                self.run = run.next;
+                if (!self.kinds.has(run.kind)) continue;
+                const feet = self.within orelse {
+                    self.block = run.first;
+                    continue;
+                };
+                if (run.cells == none) {
+                    self.block = run.first;
+                    continue;
+                }
+                // Feet are in the cell they are in: a thousandth of a block more, so rounding
+                // never leaves one out.
+                const xs = cellSpan(feet.low[0] - 0.001 - self.base[0], feet.high[0] + 0.001 - self.base[0]) orelse continue;
+                const zs = cellSpan(feet.low[2] - 0.001 - self.base[1], feet.high[2] + 0.001 - self.base[1]) orelse continue;
+                self.cells = run.cells;
+                self.xs = xs;
+                self.zs = zs;
+                self.cx = xs[0];
+                self.cz = zs[0];
+                self.spot = space.cell_heads.at(run.cells).heads[xs[0] + zs[0] * cells_across];
+            }
+        }
+    };
+
     pub const Entries = struct {
         space: *const Space,
         run: u32,
@@ -1359,6 +1455,16 @@ pub const Space = struct {
         self.noteMover(slot);
     }
 
+    /// Something of an entity other than its place or its box changed that those asking after
+    /// its column's changes must see, as an item's stack: its column's revision moves as a move's
+    /// would, and the entity stays where it is.
+    pub fn touch(self: *Space, slot: u32) void {
+        const entry = self.directory.entry(slot);
+        if (entry.space_column == none) return;
+        const block = self.blocks.at(entry.space_block);
+        self.changed(self.columns.at(entry.space_column), self.runs.at(block.run));
+    }
+
     /// A new size, as a baby grows up: its box changes, and its turn does not. Its kind stays.
     pub fn reshape(self: *Space, entity: Id, shape: Shape) void {
         const entry = self.placeOf(entity) orelse return;
@@ -1537,12 +1643,14 @@ pub const Space = struct {
 
     /// A placed entity rests until a tick: it keeps its place, found as any other, and the wheel
     /// lists it to be met then. Resting again moves its tick; one due rests again or is taken
-    /// back the tick it comes due, as a box is placed again.
+    /// back the tick it comes due, as a box is placed again. A tick past the wheel's turns waits
+    /// in its turn through the laps before it, passed over each. One resting for good, until the
+    /// largest tick, is in no turn: only what wakes it, as `eachDormant` finds it, ends its rest.
     pub fn rest(self: *Space, slot: u32, now: u64, until: u64) !void {
-        assert(until > now and until - now < wheel_ticks);
+        assert(until > now);
         assert(self.box_of[slot] == none and self.directory.entry(slot).space_column != none);
-        const turn = self.turnOf(self.directory.entry(slot).kind, until);
-        try turn.reserve(1);
+        const forever = until == std.math.maxInt(u64);
+        if (!forever) try self.turnOf(self.directory.entry(slot).kind, until).reserve(1);
         if (self.rest_of[slot] != none) {
             const index = self.rest_of[slot];
             self.unwheel(index);
@@ -1550,12 +1658,12 @@ pub const Space = struct {
             if (resting.due) self.kind_due[resting.kind] -= 1;
             resting.due = false;
             resting.until = until;
-            self.enwheel(index);
+            if (!forever) self.enwheel(index);
             return;
         }
         const kind = self.directory.entry(slot).kind;
         const index = try self.boxes.add(.{ .slot = slot, .kind = kind, .until = until, .used = true, .resting = true });
-        self.enwheel(index);
+        if (!forever) self.enwheel(index);
         self.rest_of[slot] = index;
         self.rest_count += 1;
     }
@@ -1666,8 +1774,8 @@ pub const Space = struct {
             const index = turn.at(at).*;
             const boxed = self.boxes.at(index);
             assert(boxed.used and boxed.in_wheel);
-            if (kinds.has(boxed.kind)) {
-                assert(boxed.until == now);
+            // One due a lap or more on waits in its turn.
+            if (kinds.has(boxed.kind) and boxed.until == now) {
                 assert(found.* < output.len);
                 output[found.*] = boxed.slot;
                 found.* += 1;
@@ -1929,7 +2037,7 @@ pub const Space = struct {
     /// each column's sections by y as one, and in each section as they entered it. A column
     /// holding none of the kinds is passed over at a glance. `visit` returns whether to stop; it
     /// may change the space, a column's next round taking up after the last it gave.
-    pub fn eachWithin(self: *const Space, world: u32, within: Feet, kinds: Kinds, buffer: []Entry, context: anytype, comptime visit: fn (@TypeOf(context), Entry) anyerror!bool) !void {
+    pub fn eachWithin(self: *Space, world: u32, within: Feet, kinds: Kinds, buffer: []Entry, context: anytype, comptime visit: fn (@TypeOf(context), Entry) anyerror!bool) !void {
         const fold = kinds.fold();
         const xs = columnRange(within.low[0], within.high[0]) orelse return;
         const zs = columnRange(within.low[2], within.high[2]) orelse return;
@@ -1943,6 +2051,7 @@ pub const Space = struct {
                 while (z <= span[1]) : (z += 1) {
                     const column: Column = .{ .world = world, .x = x, .z = z };
                     if (!self.holdsAny(column, fold)) continue;
+                    self.readCrowded(column, kinds);
                     var walk = self.orderedWithin(column, low, high, kinds, within, buffer);
                     while (true) {
                         const found = try walk.next();
@@ -1951,6 +2060,22 @@ pub const Space = struct {
                     }
                 }
             }
+        }
+    }
+
+    /// A crowded run of the kinds in a column is read by its cells, made the first time a lookup
+    /// reads it crowded and kept while lookups keep reading it, as `each` reads one.
+    fn readCrowded(self: *Space, column: Column, kinds: Kinds) void {
+        if (!self.read_cells) return;
+        const index = self.indexOf(column) orelse return;
+        var run_at = self.columns.at(index).first_run;
+        while (run_at != none) {
+            const run_index = run_at;
+            const run = self.runs.at(run_index);
+            run_at = run.next;
+            if (!kinds.has(run.kind) or run.count <= self.crowded) continue;
+            if (run.cells == none) self.makeCells(run_index);
+            run.looked = self.lookup_round;
         }
     }
 
@@ -1980,7 +2105,7 @@ pub const Space = struct {
             var held: usize = 0;
             var cutoff: ?Entry = null;
             var more = false;
-            var walk = self.space.entries(self.column, self.kinds);
+            var walk = self.space.candidates(self.column, self.kinds, self.within);
             while (walk.next()) |entry| {
                 if (entry.section < self.low or entry.section > self.high) continue;
                 if (self.within) |feet| if (!feet.contains(entry.position)) continue;
@@ -2580,6 +2705,42 @@ test "a rest keeps its place, comes due by the wheel, and goes with its place" {
     try testing.expectEqual(@as(usize, 0), found);
 }
 
+
+test "a rest for good is in no turn, yet found as resting, and may rest until a tick again" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(arena.allocator());
+    const space = &fixture.space;
+    try fixture.insert(1, .{ 5, 64, 5 });
+    const one = fixture.directory.slotOf(1).?;
+    try space.rest(one, 100, std.math.maxInt(u64));
+    var due: [4]u32 = undefined;
+    var found: usize = 0;
+    // No turn lists it, whichever comes.
+    for (101..101 + wheel_ticks) |tick| space.takeDue(tick, .all, &due, &found);
+    try testing.expectEqual(@as(usize, 0), found);
+    try testing.expect(!space.overdue(1000));
+    // What wakes the resting about it finds it.
+    const Gather = struct {
+        found: *std.ArrayListUnmanaged(u32),
+        pub fn visit(context: @This(), slot: u32) bool {
+            context.found.appendAssumeCapacity(slot);
+            return true;
+        }
+    };
+    var buffer: [4]u32 = undefined;
+    var dormant: std.ArrayListUnmanaged(u32) = .initBuffer(&buffer);
+    try testing.expect(space.eachDormant(0, .{ .low = .{ 0, 60, 0 }, .high = .{ 10, 75, 10 } }, .all, Gather{ .found = &dormant }));
+    try testing.expectEqualSlices(u32, &.{one}, dormant.items);
+    // Resting until a tick again, the wheel meets it then.
+    try space.rest(one, 200, 230);
+    space.takeDue(230, .all, &due, &found);
+    try testing.expectEqualSlices(u32, &.{one}, due[0..found]);
+    try space.rest(one, 230, std.math.maxInt(u64));
+    try testing.expect(space.unrest(one));
+    try testing.expectEqual(@as(usize, 0), space.rest_count);
+}
 test "the dormant about a box are its resting and its boxes, each once" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
