@@ -76,6 +76,16 @@ const Options = struct {
     sheep: usize = 0,
     /// Skeletons in a field of their own north of the cows, or in their place where there are none.
     skeletons: usize = 0,
+    /// Items lying on the ground around the players a third of a block apart, nine kinds in turn,
+    /// aged to last, as mc-server-bench's items scenario lays them.
+    ground: usize = 0,
+    /// How many of the nine kinds the ground items take in turn: with fewer, neighbours merge.
+    ground_kinds: usize = 9,
+    /// Ticks the ground items have before measuring, to settle and reach their clients.
+    ground_settle: usize = 200,
+    /// The ground items lie on and in low blocks, a kind each block in turn, every seventh of
+    /// them aged never to despawn, and while measuring one block in turn goes and comes back.
+    ground_blocks: bool = false,
     /// Players in survival, whom monsters attack, rather than creative.
     survival: bool = false,
     /// The time of day the run starts at, as /time set gives it.
@@ -187,6 +197,23 @@ fn flood(chunks: *Chunks, world: u32, count: usize, round: usize, state: u16) !v
         section.* = .{ .section = .{ .world = world, .x = @as(i32, @intCast(at % 2)) - 1, .y = 4, .z = @as(i32, @intCast(at / 2)) - 1 }, .edits = list[0..each] };
     }
     try chunks.setSections(&sections);
+}
+
+/// What covers a block under the ground items, a kind each block in turn: none, blocks an item
+/// lies inside of, ones it lies in or on above the ground, and ones lower than the ground's.
+/// Covered, or bare again: grass gone, a path or farmland plain dirt.
+fn groundCover(simulation: *Simulation, world: u32, x: i32, z: i32, covered: bool) !void {
+    const above = [_][]const u8{ "minecraft:leaf_litter[facing=north,segment_amount=1]", "minecraft:short_grass", "minecraft:poppy", "minecraft:white_carpet", "minecraft:oak_slab[type=bottom,waterlogged=false]", "minecraft:snow[layers=1]" };
+    const in_ground = [_][]const u8{ "minecraft:farmland[moisture=0]", "minecraft:dirt_path" };
+    const chunks = simulation.get(Chunks);
+    const kind: usize = @intCast(@mod(x * 5 + z * 3, 9));
+    if (kind == 0) return;
+    if (kind <= above.len) {
+        const state = if (covered) game_data.registry.blockStateId(above[kind - 1]).? else game_data.registry.block_air_default_state;
+        return chunks.setBlock(world, .{ .x = x, .y = 65, .z = z }, @intCast(state));
+    }
+    const state = if (covered) game_data.registry.blockStateId(in_ground[kind - 1 - above.len]).? else game_data.registry.blockStateId("minecraft:dirt").?;
+    try chunks.setBlock(world, .{ .x = x, .y = 64, .z = z }, @intCast(state));
 }
 
 /// The block a drop on the platform stands on.
@@ -374,6 +401,41 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             if (options.detail and tick % 10 == 0) try writer.print("  settle tick={d} arrows={d}\n", .{ tick, simulation.get(vanilla.Projectiles).activeCount() });
         }
     }
+    if (options.ground > 0) {
+        const dropped = simulation.get(vanilla.ItemEntities);
+        const names = [9][]const u8{ "minecraft:cobblestone", "minecraft:dirt", "minecraft:oak_log", "minecraft:sand", "minecraft:gravel", "minecraft:stone", "minecraft:oak_planks", "minecraft:wheat_seeds", "minecraft:bone" };
+        var kinds: [9]@FieldType(@FieldType(vanilla.ItemEntities.Spawn, "stack"), "item") = undefined;
+        for (&kinds, names) |*kind, name| kind.* = try simulation.get(vanilla.Items).define(name);
+        // A square of them, its middle at the players', a ring left free within pickup reach.
+        const side = std.math.sqrt(options.ground + 81) + 1;
+        if (options.ground_blocks) {
+            const reach: i32 = @intCast(side / 6 + 1);
+            var bx: i32 = 8 - reach;
+            while (bx <= 8 + reach) : (bx += 1) {
+                var bz: i32 = 8 - reach;
+                while (bz <= 8 + reach) : (bz += 1) try groundCover(simulation, spawn_world, bx, bz, true);
+            }
+        }
+        var placed: usize = 0;
+        var at: usize = 0;
+        while (placed < options.ground) : (at += 1) {
+            const cell: [2]i64 = .{ @as(i64, @intCast(at % side)) - @as(i64, @intCast(side / 2)), @as(i64, @intCast(at / side)) - @as(i64, @intCast(side / 2)) };
+            if (@abs(cell[0]) <= 4 and @abs(cell[1]) <= 4) continue;
+            var requests: [1]vanilla.ItemEntities.Spawn = .{.{
+                .world = spawn_world,
+                .position = .{ 8.5 + @as(f64, @floatFromInt(cell[0])) / 3.0, if (options.ground_blocks) 66 else 65, 8.5 + @as(f64, @floatFromInt(cell[1])) / 3.0 },
+                .stack = .{ .item = kinds[@as(usize, @intCast(@mod(cell[0], 3) * 3 + @mod(cell[1], 3))) % options.ground_kinds], .count = 1 },
+                // Among blocks, some stand for good: they never despawn, merge or wake on their own.
+                .metadata = .{ .age = if (options.ground_blocks and placed % 7 == 0) -32768 else -32767, .pickup_delay = 0 },
+            }};
+            var made: [1]u64 = undefined;
+            try dropped.createMany(&requests, &made);
+            placed += 1;
+            if (placed % 64 == 0) try simulation.get(vanilla.Entities).settle();
+        }
+        // Settled, through their first merge checks and their first sending, before measuring.
+        for (0..options.ground_settle) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+    }
     if (options.drops > 0) {
         const dropped = simulation.get(vanilla.ItemEntities);
         const stone = try simulation.get(vanilla.Items).define("minecraft:stone");
@@ -476,6 +538,13 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 try simulation.get(Chunks).setBlock(spawn_world, .{ .x = 8 + 4 * (spot - 4), .y = 65, .z = 9 }, if (edits % 2 == 0) fence else air);
                 edits += 1;
             }
+            if (options.ground_blocks and tick % 5 == 0) {
+                // One block under the ground items in turn loses what covers it, then has it back.
+                const reach: i32 = @intCast((std.math.sqrt(options.ground + 81) + 1) / 6 + 1);
+                const width: usize = @intCast(2 * reach + 1);
+                const spot = (tick / 10 * 37) % (width * width);
+                try groundCover(simulation, spawn_world, 8 - reach + @as(i32, @intCast(spot % width)), 8 - reach + @as(i32, @intCast(spot / width)), tick % 10 != 0);
+            }
             if (options.drop_edits > 0 and tick % options.drop_edits == 0) {
                 const side = std.math.sqrt(options.drops) + 1;
                 const index = (tick / options.drop_edits) % options.drops;
@@ -556,6 +625,8 @@ var checking_tracking = false;
 /// Each player's stream of packets so far, hashed, when digests are asked: what clients receive,
 /// however replication groups its sends.
 var wire_streams: []u64 = &.{};
+/// Bytes of credit a client gets back each tick, when it reads more slowly than it is sent to.
+var client_bytes: ?usize = null;
 
 /// boss_bar in 1.21.8, the release the check builds: other releases hash it too.
 const boss_bar_id: ?u8 = if (protocols.implementations[0].protocol_number == 772) 9 else null;
@@ -589,7 +660,11 @@ fn wireDigest() u64 {
 
 fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const sessions.Handle, payloads: []const [1][]const u8, mode: Mode, packets: *u64, recipients: *u64, tick_time: *u64) !void {
     for (handles) |handle| {
-        service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
+        const full = service.config.credit_bytes;
+        const credit = if (client_bytes) |rate| @min(full, service.outputCredit(handle) + rate) else full;
+        service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active | credit, .release);
+        // Short of credit, it is slow, as sessions find one whose output stops moving.
+        if (client_bytes != null and credit < full / 4) service.waits[handle.index].slow_epoch = service.epoch.load(.acquire);
         if (mode != .idle and mode != .boundary and (mode != .one_moving or handle.index == 0)) {
             service.releases[handle.index].store(0, .release);
             if (!service.push(.{ .input = .{ .handle = handle, .protocol = protocols.implementations[0].protocol_number, .packets = .{ .packets = &payloads[handle.index] } } })) return error.BenchmarkInputFull;
@@ -646,6 +721,16 @@ pub fn main(init: std.process.Init) !void {
             options.samples = try std.fmt.parseInt(usize, argument[10..], 10);
         } else if (std.mem.startsWith(u8, argument, "--cows=")) {
             options.cows = try std.fmt.parseInt(usize, argument[7..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--ground-settle=")) {
+            options.ground_settle = try std.fmt.parseInt(usize, argument[16..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--client-kb=")) {
+            client_bytes = 1024 * try std.fmt.parseInt(usize, argument[12..], 10);
+        } else if (std.mem.eql(u8, argument, "--ground-blocks")) {
+            options.ground_blocks = true;
+        } else if (std.mem.startsWith(u8, argument, "--ground-kinds=")) {
+            options.ground_kinds = std.math.clamp(try std.fmt.parseInt(usize, argument[15..], 10), 1, 9);
+        } else if (std.mem.startsWith(u8, argument, "--ground=")) {
+            options.ground = try std.fmt.parseInt(usize, argument[9..], 10);
         } else if (std.mem.startsWith(u8, argument, "--skeletons=")) {
             options.skeletons = try std.fmt.parseInt(usize, argument[12..], 10);
         } else if (std.mem.eql(u8, argument, "--survival")) {

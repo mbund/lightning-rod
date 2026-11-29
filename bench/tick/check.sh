@@ -6,7 +6,7 @@
 #
 #   digests  Sleeping entities' state matches every tick: with sleep and without, and against REF;
 #            and idle mobs, sheep among them, as the herd and in full, and skeletons shooting at
-#            night, their arrows asleep and awake.
+#            night, their arrows asleep and awake, and items on the ground, merging and not.
 #   oracle   Tracking holds to the brute-force rule every tick (--check-tracking) in mixed scenes.
 #   matrix   Per tick, by alternating rounds: CPU and wall time, and instructions, loads, L1 and
 #            L2 misses when perf can count them. No kind may get slower than REF.
@@ -80,7 +80,7 @@ digests() {
 
 if [ "$mode" = all ] || [ "$mode" = digests ]; then
     digests "$new" > "$out/digest-new.txt"
-    digests "$new" --no-sleep > "$out/digest-awake.txt"
+    digests "$new" --no-sleep --no-item-sleep > "$out/digest-awake.txt"
     digests "$old" > "$out/digest-ref.txt"
     lines=$(wc -l < "$out/digest-new.txt")
     awake=$(diff "$out/digest-new.txt" "$out/digest-awake.txt" | grep -c '^<' || true)
@@ -99,11 +99,24 @@ if [ "$mode" = all ] || [ "$mode" = digests ]; then
     # tree alone, as older refs know no skeletons.
     night=(--skeletons=64 --survival --time=18000)
     digests "$new" "${night[@]}" > "$out/digest-night.txt"
-    digests "$new" "${night[@]}" --no-sleep > "$out/digest-night-awake.txt"
+    digests "$new" "${night[@]}" --no-sleep --no-item-sleep > "$out/digest-night-awake.txt"
     night_lines=$(wc -l < "$out/digest-night.txt")
     night_awake=$(diff "$out/digest-night.txt" "$out/digest-night-awake.txt" | grep -c '^<' || true)
     say "night digests: $night_lines lines with skeletons, $night_awake differ from sleep off"
     if [ "$night_lines" -eq 0 ] || [ "$night_awake" -ne 0 ]; then failed=1; fi
+    # Items on the ground a third of a block apart, sleeping and not: of nine kinds none merges
+    # and each sleeps through its merge checks, of one kind they merge into stacks and sleep
+    # beside full ones. On covered ground they lie in and on low blocks, some never to despawn,
+    # while blocks under them go and come back. The working tree alone, as older refs lay no ground.
+    for variant in "9" "1" "1 --ground-blocks"; do
+        ground=(--players=1 --mode=idle --ground=2048 --ground-kinds=$variant)
+        digests "$new" "${ground[@]}" > "$out/digest-ground.txt"
+        digests "$new" "${ground[@]}" --no-sleep --no-item-sleep > "$out/digest-ground-awake.txt"
+        ground_lines=$(wc -l < "$out/digest-ground.txt")
+        ground_awake=$(diff "$out/digest-ground.txt" "$out/digest-ground-awake.txt" | grep -c '^<' || true)
+        say "ground digests, kinds $variant: $ground_lines lines, $ground_awake differ from sleep off"
+        if [ "$ground_lines" -eq 0 ] || [ "$ground_awake" -ne 0 ]; then failed=1; fi
+    done
 fi
 
 # What clients receive, hashed player by player. Without arrows: their volleys fill output, and
