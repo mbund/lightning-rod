@@ -32,10 +32,11 @@ pub const Visit = struct {
     /// The owed by id, as of the last collect, and room to make the next order in.
     owed_order: entities.Array(Owed),
     spare: entities.Array(Owed),
-    /// The slots taken this tick, by id, and room to put the fresh in order.
-    order: []u32,
+    /// The slots taken this tick and their ids, by id, and room to put the fresh in order: each
+    /// with its id, so putting them in order reads nothing else.
+    order: []Owed,
     count: usize = 0,
-    sorting: []u32,
+    sorting: []Owed,
 
     pub fn init(allocator: std.mem.Allocator, pool: *entities.Pool, slots: usize) !Visit {
         return .{
@@ -46,8 +47,8 @@ pub const Visit = struct {
             .fresh = try .init(allocator, slots),
             .owed_order = try .init(allocator, pool),
             .spare = try .init(allocator, pool),
-            .order = try allocator.alloc(u32, slots),
-            .sorting = try allocator.alloc(u32, slots),
+            .order = try allocator.alloc(Owed, slots),
+            .sorting = try allocator.alloc(Owed, slots),
         };
     }
 
@@ -96,12 +97,12 @@ pub const Visit = struct {
         while (changes.next()) |change| self.changed.insert(change.slot);
         for (self.changed.values()) |slot| {
             self.taken.insert(slot);
-            self.order[self.count] = @intCast(slot);
+            self.order[self.count] = .{ .id = directory.entry(@intCast(slot)).id, .slot = @intCast(slot) };
             self.count += 1;
         }
         self.changed.clear();
-        // Slots are distinct, so the order is total and an unstable sort gives one result.
-        std.sort.pdq(u32, self.order[0..self.count], directory, byId);
+        // Slots and so ids are distinct, so the order is total and an unstable sort gives one result.
+        std.sort.pdq(Owed, self.order[0..self.count], {}, byId);
 
         // Those still owed under the entity they were put in order for keep their places; one
         // owed again, or under another entity now, goes in afresh.
@@ -117,23 +118,23 @@ pub const Visit = struct {
             self.spare.at(self.spare.grow() catch unreachable).* = entry;
         }
         const fresh = self.sorting[0..self.fresh.values().len];
-        for (fresh, self.fresh.values()) |*slot, value| slot.* = @intCast(value);
+        for (fresh, self.fresh.values()) |*entry, value| entry.* = .{ .id = directory.entry(@intCast(value)).id, .slot = @intCast(value) };
         self.fresh.clear();
-        std.sort.pdq(u32, fresh, directory, byId);
+        std.sort.pdq(Owed, fresh, {}, byId);
         // The two in order, merged.
         self.owed_order.len = 0;
         try self.owed_order.reserve(self.spare.len + fresh.len);
         var kept: usize = 0;
         var added: usize = 0;
         while (kept < self.spare.len or added < fresh.len) {
-            const take_kept = added == fresh.len or (kept < self.spare.len and self.spare.at(kept).id < directory.entry(fresh[added]).id);
-            const entry: Owed = if (take_kept) self.spare.at(kept).* else .{ .id = directory.entry(fresh[added]).id, .slot = fresh[added] };
+            const take_kept = added == fresh.len or (kept < self.spare.len and self.spare.at(kept).id < fresh[added].id);
+            const entry: Owed = if (take_kept) self.spare.at(kept).* else fresh[added];
             if (take_kept) kept += 1 else added += 1;
             self.owed_order.at(self.owed_order.grow() catch unreachable).* = entry;
         }
     }
 
-    fn byId(directory: *const entities.Directory, a: u32, b: u32) bool {
-        return directory.entry(a).id < directory.entry(b).id;
+    fn byId(_: void, a: Owed, b: Owed) bool {
+        return a.id < b.id;
     }
 };

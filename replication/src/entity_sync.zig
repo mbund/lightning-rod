@@ -636,15 +636,14 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             pub fn next(self: *Visiting) ?u32 {
                 const sync = self.sync;
                 const visit = &sync.visit.?;
-                const directory = sync.deps.directory.?;
                 while (true) {
                     // Every one owed now waits on a viewer without room: only those taken are left.
                     const owed_left = self.owed < visit.owed_order.len and !sync.everyoneFull();
                     if (self.taken == visit.count and !owed_left) return null;
                     const owed = if (owed_left) visit.owed_order.at(self.owed).* else null;
                     if (self.taken < visit.count) {
-                        const slot = visit.order[self.taken];
-                        if (owed == null or directory.entry(slot).id <= owed.?.id) {
+                        const slot = visit.order[self.taken].slot;
+                        if (owed == null or visit.order[self.taken].id <= owed.?.id) {
                             self.taken += 1;
                             // One taken for its audience alone, tracking offering it again to those
                             // who had no room, waits as an owed one does.
