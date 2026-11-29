@@ -100,6 +100,18 @@ pub const Launch = struct {
 
 /// A projectile record as kept before mobs shot: all of it up to its owner mob.
 const before_mobs = 288;
+/// A projectile record as kept before it said how far its times hold.
+const before_saved = std.mem.alignForward(usize, @offsetOf(Projectile, "saved_at"), @alignOf(Projectile));
+
+/// How a record holds a projectile's times, out of memory.
+const KeptAs = enum(u8) {
+    /// Kept before records said: as they are.
+    legacy,
+    /// Through the tick it left memory on.
+    unloaded,
+    /// Through the end of the run whose checkpoint kept it, as it stayed in memory to then.
+    resident,
+};
 
 comptime {
     std.debug.assert(@offsetOf(Projectile, "owner_mob") == before_mobs);
@@ -173,6 +185,12 @@ const Projectile = extern struct {
     owner_mob: u64 = 0,
     /// AbstractArrow.baseDamage.
     base_damage: f64 = 2.0,
+    /// The tick its times hold through while it is out of memory, and what says so: it left
+    /// memory then, or a checkpoint kept it while in memory, through the end of the run that
+    /// began at `saved_run`. Out of memory nothing ticks it, so it comes back that far behind.
+    saved_at: u64 = 0,
+    saved_run: u64 = 0,
+    kept_as: KeptAs = .legacy,
 
     /// Back to where it fell asleep.
     fn restart(self: *Projectile) void {
@@ -195,6 +213,16 @@ const Projectile = extern struct {
         self.start_yaw = 0;
         self.start_pitch = 0;
         self.start_shake = 0;
+    }
+
+    /// Its times moved on by `ticks` it stood still for out of memory: as old, and as long to
+    /// wait, as it was, its sleep as far along. Zero is a time it never had.
+    fn standStill(self: *Projectile, ticks: u64) void {
+        if (ticks == 0) return;
+        self.born_at += ticks;
+        inline for (.{ "landed_at", "despawn_at", "slept_at", "wake_at" }) |name| {
+            if (@field(self, name) != 0) @field(self, name) += ticks;
+        }
     }
 };
 
@@ -309,6 +337,10 @@ pub const Projectiles = struct {
     /// Store prefixes: a projectile under its column, and a frozen column with its tick.
     const record_prefix = 0x30;
     const frozen_prefix = 0x31;
+    /// Each run's span, under the tick it began at, holding the tick of its last checkpoint.
+    const run_prefix = 0x32;
+    const run_column: entities.Column = .{ .world = 0, .x = 0, .z = 0 };
+    const Run = struct { start: u64, end: u64 };
     /// Counters of stuck projectiles by hashed cell.
     const cell_count = 1 << 16;
 
@@ -330,6 +362,9 @@ pub const Projectiles = struct {
     loaded_all: bool = false,
     frozen_limit: usize,
     frozen_changed: bool = false,
+    /// The runs before this one, oldest first, and the tick this one began at.
+    runs: std.ArrayListUnmanaged(Run) = .empty,
+    run_start: u64 = 0,
     /// Projectiles changed since the checkpoint, some since gone; and saved ones gone.
     dirty: []u64,
     dirty_count: usize = 0,
@@ -339,6 +374,7 @@ pub const Projectiles = struct {
     id_scratch: []u64,
     /// The columns a restart brings back, at most as many as the loaded domain holds.
     restart_columns: []entities.Column,
+    restart_count: usize = 0,
     table: records.Table,
     /// A projectile as memory keeps it, `Stored` past it.
     record_bytes: usize,
@@ -433,7 +469,7 @@ pub const Projectiles = struct {
 
     pub fn init(allocator: std.mem.Allocator, _: std.Io, configuration: Configuration, deps: Dependencies) !*Projectiles {
         const self = try allocate(allocator, configuration, deps);
-        try self.recover();
+        try self.recover(allocator);
         return self;
     }
 
@@ -611,13 +647,37 @@ pub const Projectiles = struct {
 
     /// The clock, the projectiles and the frozen columns, from what the world kept; the indexes
     /// and counts from the projectiles' states. Clients know of none after a restart.
-    fn recover(self: *Projectiles) !void {
+    /// Room is made as the server starts, given `room`, with some to spare for restarts in place.
+    fn recover(self: *Projectiles, room: ?std.mem.Allocator) !void {
         try self.refuseOldRecords();
         var clock: [8]u8 = undefined;
         if (try self.table.get(&.{0}, &clock)) |length| {
             if (length != 8) return error.Corrupt;
             self.now = std.mem.readInt(u64, &clock, .little);
         }
+        // Each run's span of the clock, oldest first, each beginning where the one before ended:
+        // how far the records a run's checkpoints kept in memory hold. This run begins now.
+        self.runs.clearRetainingCapacity();
+        var spans: entities.durable.ColumnReader(8) = .all(self.table, run_prefix);
+        var span_rows: [16]entities.durable.ColumnReader(8).Row = undefined;
+        while (true) {
+            const found = try spans.next(&span_rows);
+            if (found.len == 0) break;
+            for (found) |row| {
+                if (row.value.len != 8) return error.Corrupt;
+                const run: Run = .{ .start = row.id, .end = std.mem.readInt(u64, row.value[0..8], .little) };
+                if (run.end < run.start or run.end > self.now) return error.Corrupt;
+                if (self.runs.items.len > 0 and run.start != self.runs.items[self.runs.items.len - 1].end) return error.Corrupt;
+                if (room) |allocator| {
+                    try self.runs.append(allocator, run);
+                } else {
+                    if (self.runs.items.len == self.runs.capacity) return error.TooManyRestarts;
+                    self.runs.appendAssumeCapacity(run);
+                }
+            }
+        }
+        if (room) |allocator| try self.runs.ensureUnusedCapacity(allocator, 8);
+        self.run_start = self.now;
         var frozen: entities.durable.ColumnReader(8) = .all(self.table, frozen_prefix);
         var frozen_rows: [16]entities.durable.ColumnReader(8).Row = undefined;
         while (true) {
@@ -629,6 +689,18 @@ pub const Projectiles = struct {
                 self.frozen_columns.putAssumeCapacity(.{ .world = column.world, .x = column.x, .z = column.z }, std.mem.readInt(u64, row.value[0..8], .little));
             }
         }
+    }
+
+    /// The last tick a record's times hold through, out of memory: the one it left memory on, or
+    /// the end of the run whose checkpoint kept it in memory. None for a record from before.
+    fn heldThrough(self: *const Projectiles, projectile: *const Projectile) !?u64 {
+        return switch (projectile.kept_as) {
+            .legacy => null,
+            .unloaded => projectile.saved_at,
+            .resident => for (self.runs.items) |run| {
+                if (run.start == projectile.saved_run) break run.end;
+            } else error.Corrupt,
+        };
     }
 
     /// Where nothing follows the loaded domain, every projectile kept comes into memory at once.
@@ -650,7 +722,7 @@ pub const Projectiles = struct {
             const found = try reader.next(&rows);
             if (found.len == 0) break;
             for (found, reader.keys[0..found.len]) |row, key| {
-                if (row.value.len != @sizeOf(Projectile) and row.value.len != before_mobs) return error.Corrupt;
+                if (row.value.len != @sizeOf(Projectile) and row.value.len != before_saved and row.value.len != before_mobs) return error.Corrupt;
                 if (self.records.contains(row.id)) continue;
                 var kept: Record = .{ .bytes = @splat(0) };
                 const bytes: []align(16) u8 = &kept.bytes;
@@ -661,15 +733,39 @@ pub const Projectiles = struct {
                     older.owner_mob = 0;
                     older.base_damage = 2.0;
                 }
+                // Kept before records said how far its times hold: as they are.
+                if (row.value.len < @sizeOf(Projectile)) {
+                    const older: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
+                    older.saved_at = 0;
+                    older.saved_run = 0;
+                    older.kept_as = .legacy;
+                }
+                if (bytes[@offsetOf(Projectile, "kept_as")] > @intFromEnum(KeptAs.resident)) return error.Corrupt;
                 const column = entities.durable.columnOf(&key);
                 storedOf(self, bytes).* = .{ .world = column.world, .x = column.x, .z = column.z, .stored = true };
-                const projectile: *const Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
+                const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
                 if (projectile.id != row.id) return error.Corrupt;
+                // Out of memory nothing ticked it: it comes back as it left, its times moved on by
+                // as long, but for a stuck one in a frozen column, which thawing moves on.
+                const domain_column: DomainColumn = .{ .world = column.world, .x = column.x, .z = column.z };
+                const frozen = self.frozen_columns.contains(domain_column);
+                if (try self.heldThrough(projectile)) |through| {
+                    if (through > self.now) return error.Corrupt;
+                    if (!(projectile.parked and frozen)) projectile.standStill(self.now - through);
+                }
+                // Stuck where nothing ticks, it waits for its column as one that stopped does.
+                if (projectile.parked and !frozen and !self.deps.domains.ticks(domain_column)) {
+                    if (self.frozen_columns.count() >= self.frozen_limit) return error.FrozenColumnsFull;
+                    self.frozen_columns.putAssumeCapacity(domain_column, self.now + 1);
+                    self.frozen_changed = true;
+                }
                 if (self.op_count + keys_per_projectile > self.ops.len) try self.applyIndex();
                 self.restoreEntries(projectile);
                 // The parked and asleep keep their place without being walked.
                 try self.records.add(row.id, self.entity_types[@backingInt(projectile.kind)], kept, if (projectile.parked) .dormant else if (projectile.marked) .asleep else .walked);
                 try self.locate(self.records.slotOf(row.id).?, &self.present(projectile.*, self.now));
+                // Its record is of an earlier run, or out of memory: this run keeps it again.
+                self.touch(row.id, &(try self.records.ptr(row.id)).?.bytes);
                 // Claims live in memory: a sleeper brought back wakes on the next tick.
                 if (projectile.marked) self.rouse_all = true;
             }
@@ -706,6 +802,9 @@ pub const Projectiles = struct {
                 const entity = held.projectile.id;
                 const stored = self.storedOf(held.bytes);
                 if (stored.stored and !std.meta.eql(stored.column(), column)) try batch.delete(entities.durable.key(record_prefix, stored.column(), entity));
+                // Out of memory from now: nothing ticks it until it comes back.
+                held.projectile.saved_at = self.now;
+                held.projectile.kept_as = .unloaded;
                 try batch.put(entities.durable.key(record_prefix, column, entity), held.bytes[0..@sizeOf(Projectile)]);
                 // Due or frozen, whichever it waits as.
                 if (held.was_parked) self.unmark(store.frozen(column.world, column.x, column.z, entity));
@@ -720,8 +819,15 @@ pub const Projectiles = struct {
     /// Saves, forgets everything memory holds, and takes it back from the store, as a restart
     /// does: what the store keeps must be all a projectile needs.
     pub fn restart(self: *Projectiles) !void {
-        // What was in memory comes back: the columns its projectiles stood in, loaded columns all
-        // where entities follow the loaded domain, and every one kept where nothing does.
+        try self.forgetAll();
+        try self.loadAgain();
+    }
+
+    /// A restart's first half: what memory holds saved and let go, and the clock read back. What
+    /// was in memory comes back with `loadAgain`, however long after: the columns its projectiles
+    /// stood in, loaded columns all where entities follow the loaded domain, and every one kept
+    /// where nothing does.
+    pub fn forgetAll(self: *Projectiles) !void {
         const columns = self.restart_columns;
         const followed = self.deps.entities.columns_followed;
         var column_count: usize = 0;
@@ -749,10 +855,16 @@ pub const Projectiles = struct {
         self.now = 0;
         self.rousing_count = 0;
         self.waking_count = 0;
-        try self.recover();
-        if (!followed) return self.loadAll();
-        std.sort.pdq(entities.Column, columns[0..column_count], {}, columnBefore);
-        for (columns[0..column_count]) |column| try self.loadColumn(column);
+        try self.recover(null);
+        self.restart_count = column_count;
+    }
+
+    /// A restart's second half: what `forgetAll` let go comes back from the store.
+    pub fn loadAgain(self: *Projectiles) !void {
+        if (!self.deps.entities.columns_followed) return self.loadAll();
+        const columns = self.restart_columns[0..self.restart_count];
+        std.sort.pdq(entities.Column, columns, {}, columnBefore);
+        for (columns) |column| try self.loadColumn(column);
     }
 
     fn columnBefore(_: void, a: entities.Column, b: entities.Column) bool {
@@ -871,9 +983,13 @@ pub const Projectiles = struct {
             var kept = try self.loadRecord(entity) orelse continue;
             const bytes: []align(16) u8 = &kept.bytes;
             const stored = self.storedOf(bytes);
-            const projectile: *const Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
+            const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
             const here = entities.space.columnOf(projectile.world, projectile.position);
             if (stored.stored and !std.meta.eql(stored.column(), here)) try batch.delete(entities.durable.key(record_prefix, stored.column(), entity));
+            // Kept in memory: its times hold through the end of this run.
+            projectile.saved_at = self.now;
+            projectile.saved_run = self.run_start;
+            projectile.kept_as = .resident;
             try batch.put(entities.durable.key(record_prefix, here, entity), bytes[0..@sizeOf(Projectile)]);
             stored.* = .{ .world = here.world, .x = here.x, .z = here.z, .stored = true };
             try self.records.put(entity, kept);
@@ -898,6 +1014,10 @@ pub const Projectiles = struct {
             }
             self.frozen_changed = false;
         }
+        // This run reaches the tick checkpointed, in the same commit as what it kept.
+        var end: [8]u8 = undefined;
+        std.mem.writeInt(u64, &end, self.now, .little);
+        try batch.put(entities.durable.key(run_prefix, run_column, self.run_start), &end);
         try batch.flush();
         var clock: [8]u8 = undefined;
         std.mem.writeInt(u64, &clock, self.now, .little);
@@ -1781,6 +1901,16 @@ pub const Projectiles = struct {
     }
 
     pub fn digest(self: *Projectiles) !u64 {
+        return self.digestAs(false);
+    }
+
+    /// As `digest`, its times counted back or on from now: alike for a run whose projectiles all
+    /// stood still out of memory a while, at the ticks that follow it.
+    pub fn relativeDigest(self: *Projectiles) !u64 {
+        return self.digestAs(true);
+    }
+
+    fn digestAs(self: *Projectiles, relative: bool) !u64 {
         var hasher = std.hash.Wyhash.init(0);
         {
             for (self.recordIds()) |entity| {
@@ -1797,8 +1927,17 @@ pub const Projectiles = struct {
                     while (at <= self.now) : (at += 1) drift(&projectile);
                 }
                 projectile.forgetSleep();
+                if (relative) {
+                    projectile.born_at = self.now -% projectile.born_at;
+                    if (projectile.landed_at != 0) projectile.landed_at = self.now -% projectile.landed_at;
+                    if (projectile.despawn_at != 0) projectile.despawn_at -%= self.now;
+                }
                 // Field by field: padding holds whatever the bytes held.
-                inline for (@typeInfo(Projectile).@"struct".field_names) |name| hasher.update(std.mem.asBytes(&@field(projectile, name)));
+                inline for (@typeInfo(Projectile).@"struct".field_names) |name| {
+                    // A save's marks are not its state.
+                    if (comptime (std.mem.eql(u8, name, "saved_at") or std.mem.eql(u8, name, "saved_run") or std.mem.eql(u8, name, "kept_as"))) continue;
+                    hasher.update(std.mem.asBytes(&@field(projectile, name)));
+                }
             }
         }
         return hasher.final();

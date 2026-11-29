@@ -117,6 +117,20 @@ if [ "$mode" = all ] || [ "$mode" = digests ]; then
         say "ground digests, kinds $variant: $ground_lines lines, $ground_awake differ from sleep off"
         if [ "$ground_lines" -eq 0 ] || [ "$ground_awake" -ne 0 ]; then failed=1; fi
     done
+    # Projectiles a restart leaves out of memory a while come back as they left: tick by tick,
+    # their times counted from now, as those that came straight back, the gap's length later.
+    gap=60
+    gap_scene=(--players=1 --mode=idle --arrows=200 --flying=200 --digest --relative-digests --restart-at=100 --ticks=400 --samples=1)
+    for length in 0 $gap; do
+        bench "$new" "${gap_scene[@]}" --restart-gap=$length 2>&1 | grep '^digest' |
+            sed -E 's/.*tick=([0-9]+).* projectiles=([0-9a-f]+).*/\1 \2/' > "$out/digest-gap-$length.txt"
+    done
+    join <(awk -v gap=$gap '$1 >= 100 && $1 < 400 - gap { print $1 + gap, $2 }' "$out/digest-gap-0.txt" | sort -k1,1) \
+        <(awk -v gap=$gap '$1 >= 100 + gap { print $1, $2 }' "$out/digest-gap-$gap.txt" | sort -k1,1) > "$out/digest-gap.txt"
+    gap_lines=$(wc -l < "$out/digest-gap.txt")
+    gap_differ=$(awk '$2 != $3' "$out/digest-gap.txt" | wc -l)
+    say "projectile restart gap: $gap_lines ticks after it, $gap_differ differ from no gap"
+    if [ "$gap_lines" -eq 0 ] || [ "$gap_differ" -ne 0 ]; then failed=1; fi
 fi
 
 # What clients receive, hashed player by player. Without arrows: their volleys fill output, and

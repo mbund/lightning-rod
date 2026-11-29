@@ -151,6 +151,11 @@ const Options = struct {
     /// Measured ticks between item checkpoints, none at zero: a restart then loads records some
     /// checkpoints old, as sleepers sleeping on are not written again.
     item_checkpoints: usize = 0,
+    /// Measured ticks a restart leaves projectiles out of memory before they come back: their
+    /// columns tick on without them, as after a restart the players come back later.
+    restart_gap: usize = 0,
+    /// Projectile digests with their times counted from now, which a restart gap leaves alike.
+    relative_digests: bool = false,
     /// MiB of memory entity state lives in, every kind's tables together: past it, the server stops.
     entity_memory: ?usize = null,
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
@@ -643,15 +648,16 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 const dropped = simulation.get(vanilla.ItemEntities);
                 try dropped.checkpoint(dropped.deps.storage);
             }
+            if (options.restart_gap > 0 and options.restart_at != null and tick == options.restart_at.? + options.restart_gap) try simulation.get(vanilla.Projectiles).loadAgain();
             if (options.restart_at == tick) {
-                try simulation.get(vanilla.Projectiles).restart();
+                if (options.restart_gap == 0) try simulation.get(vanilla.Projectiles).restart() else try simulation.get(vanilla.Projectiles).forgetAll();
                 try simulation.get(vanilla.ItemEntities).restart();
             }
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
             };
-            if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} packets={d} recipients={d} sleeping={d} items_asleep={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.ProjectileReplication).traced(), try simulation.get(vanilla.ItemEntities).digest(), simulation.get(vanilla.MobReplication).traced(), simulation.get(vanilla.ItemReplication).traced(), simulation.get(vanilla.ExperienceReplication).traced(), try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.BoatReplication).traced(), packets, recipients, simulation.get(vanilla.Projectiles).sleepingCount(), simulation.get(vanilla.ItemEntities).asleepCount(), try firstInhabited(simulation), wireDigest() });
+            if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} packets={d} recipients={d} sleeping={d} items_asleep={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.ProjectileReplication).traced(), try simulation.get(vanilla.ItemEntities).digest(), simulation.get(vanilla.MobReplication).traced(), simulation.get(vanilla.ItemReplication).traced(), simulation.get(vanilla.ExperienceReplication).traced(), try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.BoatReplication).traced(), packets, recipients, simulation.get(vanilla.Projectiles).sleepingCount(), simulation.get(vanilla.ItemEntities).asleepCount(), try firstInhabited(simulation), wireDigest() });
         }
         cpus[sample] = @intCast(std.Io.Clock.now(.cpu_thread, io).nanoseconds - cpu);
         process_cpus += @intCast(std.Io.Clock.now(.cpu_process, io).nanoseconds - process_cpu);
@@ -853,6 +859,10 @@ pub fn main(init: std.process.Init) !void {
             options.arrows = try std.fmt.parseInt(usize, argument[9..], 10);
         } else if (std.mem.startsWith(u8, argument, "--restart-at=")) {
             options.restart_at = try std.fmt.parseInt(usize, argument[13..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--restart-gap=")) {
+            options.restart_gap = try std.fmt.parseInt(usize, argument[14..], 10);
+        } else if (std.mem.eql(u8, argument, "--relative-digests")) {
+            options.relative_digests = true;
         } else if (std.mem.startsWith(u8, argument, "--item-checkpoints=")) {
             options.item_checkpoints = try std.fmt.parseInt(usize, argument[19..], 10);
         } else if (std.mem.eql(u8, argument, "--stream")) {
