@@ -220,7 +220,9 @@ const Fixture = struct {
                             if ((models.ticksOf(class) + slot) % Drifter.phases == (models.ticksOf(first) + slot) % Drifter.phases) alike |= @as(Classes, 1) << @intCast(class);
                         }
                         left &= ~alike;
-                        models.put(Drifter.client(entry.model, models.ticksOf(first), slot), alike, false);
+                        var stepped = Drifter.client(entry.model, models.ticksOf(first), slot);
+                        stepped.settled = std.mem.eql(u64, @ptrCast(&entry.model.position), @ptrCast(&stepped.position));
+                        models.put(stepped, alike, false);
                     }
                 }
                 models.judge(self.truth[slot]);

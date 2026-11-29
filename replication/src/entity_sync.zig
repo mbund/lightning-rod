@@ -933,15 +933,17 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             const model = held orelse return .exact;
             const velocity = rounded(rounding, truth.velocity);
             const placed = model.on_ground == truth.on_ground and std.mem.eql(u64, @ptrCast(&model.position), @ptrCast(&truth.position));
-            if (forced and placed) return if (std.mem.eql(u64, @ptrCast(&model.velocity), @ptrCast(&velocity))) .none else .{ .motion = velocity };
+            if (forced and placed and model.settled) return if (std.mem.eql(u64, @ptrCast(&model.velocity), @ptrCast(&velocity))) .none else .{ .motion = velocity };
             if (!forced and !model.apart(truth, tolerance, false)) return .none;
             // Its motion alone only where it is already where the entity is, as after a landing its
             // client bounced from: a model off from its client would leave any place it is off by
-            // until it is moved, which puts both right.
+            // until it is moved, which puts both right. And only where its last step left it
+            // in place: a client a tick behind has yet to make that step, and its motion alone would
+            // reach it before it lands.
             const near = for (model.position, truth.position) |held_axis, actual| {
                 if (@abs(held_axis - actual) > motion_reach) break false;
             } else true;
-            if (near and !forced) {
+            if (near and !forced and model.settled) {
                 const moved: Model = .{ .position = model.position, .velocity = velocity, .on_ground = model.on_ground };
                 if (model.on_ground == truth.on_ground and !moved.apart(truth, tolerance, false)) return .{ .motion = velocity };
             }

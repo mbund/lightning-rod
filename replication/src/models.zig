@@ -38,6 +38,9 @@ pub const Model = struct {
     /// may have another, and then a position sync, which sets it, puts them right.
     base: [3]f64 = @splat(0),
     based: bool = false,
+    /// Its last step left it where it was: a client a tick behind, which has not yet made that step,
+    /// has it here too. Only then can its motion alone be put right, as it is the same either way.
+    settled: bool = false,
 
     /// The same to the bit, as a client stepping on from either would step the same, and moved
     /// by the same relative moves.
@@ -351,6 +354,7 @@ pub const Models = struct {
         for (held.entries[0..held.count]) |*entry| if (entry.model.eql(model)) {
             entry.classes |= classes;
             entry.still = entry.still and still;
+            entry.model.settled = entry.model.settled and model.settled;
             return true;
         };
         if (held.count == max_models) return false;
