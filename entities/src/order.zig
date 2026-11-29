@@ -149,7 +149,10 @@ pub const Order = struct {
         entry.slept = self.tick;
         const core = self.coreOf(slot) orelse return;
         core.showAwake(slot);
-        if (entry.block == directory_module.none or entry.dormant) return;
+        if (entry.block == directory_module.none) return;
+        // Woken from the dormant part and asleep again before it came back, as a sleeper met at
+        // its turn to look again is: it stays there.
+        if (entry.dormant) return core.goDormant(slot);
         self.sleepers.ensure(self.sleepers_count + 1) catch return;
         self.sleepers.at(self.sleepers_count).* = .{ .id = entry.id, .slot = slot, .since = self.tick };
         self.sleepers_count += 1;
@@ -518,6 +521,44 @@ test "sleepers doze off to the dormant part and come back at their places" {
     try testing.expectEqualSlices(Id, expected[0..m], buffer[0..n]);
     try testing.expectEqualSlices(Id, expected[0..m], try fixture.passIds(&buffer));
     try testing.expect(!fixture.table.isDormant(fixture.directory.slotOf(150).?));
+}
+
+test "a dormant sleeper woken for its turn and asleep again stays dormant" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(arena.allocator());
+    const order = &fixture.order;
+    for (1..21) |entity| try fixture.join(entity);
+    var buffer: [32]Id = undefined;
+    order.sleep(5);
+    for (0..Order.doze_ticks + 1) |_| _ = try fixture.passIds(&buffer);
+    const five = fixture.directory.slotOf(5).?;
+    try testing.expect(fixture.table.isDormant(five));
+    // Due, as a sleeper is met to look again before the pass, then back to sleep at its turn.
+    try order.wake(5);
+    try order.begin();
+    var met = false;
+    while (order.nextInPass()) |entry| if (entry.id == 5) {
+        met = true;
+        order.sleep(5);
+    };
+    order.end();
+    try testing.expect(met);
+    fixture.order.endTick();
+    try fixture.table.maintain();
+    try testing.expect(fixture.table.isDormant(five));
+    // Woken and asleep again before the tick's end, it never comes back either.
+    try order.wake(5);
+    order.sleep(5);
+    var expected: [32]Id = undefined;
+    var m: usize = 0;
+    for (1..21) |entity| if (entity != 5) {
+        expected[m] = entity;
+        m += 1;
+    };
+    try testing.expectEqualSlices(Id, expected[0..m], try fixture.passIds(&buffer));
+    try testing.expect(fixture.table.isDormant(five));
 }
 
 test "random joins, leaves, sleeps and wakes keep the pass in place order and the rows whole" {
