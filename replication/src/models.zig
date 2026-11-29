@@ -32,11 +32,26 @@ pub const Model = struct {
     /// Entity.onGroundNoBlocks as the client has it: its own moves set it, and nothing it is sent
     /// touches it.
     on_ground_no_blocks: bool = false,
+    /// VecDeltaCodec's base as its clients have it, which a relative move is counted from: where
+    /// the spawn put it, or the last relative move or position sync, a teleport leaving it. Known
+    /// only while all of them have the same: one caught up, or spawned where the rest are not,
+    /// may have another, and then a position sync, which sets it, puts them right.
+    base: [3]f64 = @splat(0),
+    based: bool = false,
 
-    /// The same to the bit, as a client stepping on from either would step the same.
+    /// The same to the bit, as a client stepping on from either would step the same, and moved
+    /// by the same relative moves.
     pub fn eql(a: Model, b: Model) bool {
-        for (a.position ++ a.velocity, b.position ++ b.velocity) |x, y| if (@as(u64, @bitCast(x)) != @as(u64, @bitCast(y))) return false;
-        return a.on_ground == b.on_ground and a.on_ground_no_blocks == b.on_ground_no_blocks;
+        for (a.position ++ a.velocity ++ a.base, b.position ++ b.velocity ++ b.base) |x, y| if (@as(u64, @bitCast(x)) != @as(u64, @bitCast(y))) return false;
+        return a.on_ground == b.on_ground and a.on_ground_no_blocks == b.on_ground_no_blocks and a.based == b.based;
+    }
+
+    /// The same model with its base unknown, as clients that may differ in it have it.
+    pub fn unbased(self: Model) Model {
+        var model = self;
+        model.base = @splat(0);
+        model.based = false;
+        return model;
     }
 
     /// Whether a client with `self` would look apart from `truth`: in another block, which can

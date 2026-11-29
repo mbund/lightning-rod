@@ -71,6 +71,8 @@ const Fixture = struct {
     /// Corrections clients were sent: exact states, and motion alone.
     sent_exact: usize = 0,
     sent_motion: usize = 0,
+    sent_relative: usize = 0,
+    sent_rebase: usize = 0,
     /// Slots the last tick's visit gave.
     visits: usize = 0,
 
@@ -291,7 +293,8 @@ const Fixture = struct {
             const vy, const l = try k.y();
             const vz, const m = try l.z();
             _ = try motion.advance(m);
-            seen.* = .{ .known = true, .model = .{ .position = .{ x, y, z }, .velocity = .{ shortVelocity(vx), shortVelocity(vy), shortVelocity(vz) }, .on_ground = false } };
+            // Entity.syncPacketPositionCodec: relative moves count from where it was spawned.
+            seen.* = .{ .known = true, .model = .{ .position = .{ x, y, z }, .velocity = .{ shortVelocity(vx), shortVelocity(vy), shortVelocity(vz) }, .on_ground = false, .base = .{ x, y, z }, .based = true } };
         } else if (id == Client.packetId(.entity_destroy)) {
             var ids = try Client.packet_entity_destroy.read(payload).entityIds();
             while (try ids.next()) |element| {
@@ -316,7 +319,10 @@ const Fixture = struct {
             const seen = self.seenOf(client, entity);
             try std.testing.expect(seen.known);
             self.sent_exact += 1;
-            seen.model = .{ .position = .{ x, y, z }, .velocity = .{ dx, dy, dz }, .on_ground = ground };
+            // setValuesFromPositionPacket: where it is and how it moves, its base left.
+            seen.model.position = .{ x, y, z };
+            seen.model.velocity = .{ dx, dy, dz };
+            seen.model.on_ground = ground;
         } else if (id == Client.packetId(.entity_velocity)) {
             // Entity.lerpMotion: how it moves, as the packet rounds it.
             const entity, const a = try Client.packet_entity_velocity.read(payload).entityId();
@@ -329,8 +335,43 @@ const Fixture = struct {
             const vz, const d = try c.z();
             _ = try motion.advance(d);
             seen.model.velocity = .{ shortVelocity(vx), shortVelocity(vy), shortVelocity(vz) };
-        } else if (id == Client.packetId(.rel_entity_move) or id == Client.packetId(.entity_move_look) or id == Client.packetId(.sync_entity_position)) {
-            // Clients that step it are never sent where it moved by a delta.
+        } else if (id == Client.packetId(.rel_entity_move)) {
+            // VecDeltaCodec.decode from its base, which then is where it went: an axis not moved
+            // keeps the base's.
+            const entity, const a = try Client.packet_rel_entity_move.read(payload).entityId();
+            const dx, const b = try a.dX();
+            const dy, const c = try b.dY();
+            const dz, const d = try c.dZ();
+            const ground, _ = try d.onGround();
+            const seen = self.seenOf(client, entity);
+            try std.testing.expect(seen.known);
+            self.sent_relative += 1;
+            for (&seen.model.base, [3]i16{ dx, dy, dz }) |*axis, moved| {
+                if (moved != 0) axis.* = @as(f64, @floatFromInt(codecEncode(axis.*) + moved)) / 4096.0;
+            }
+            seen.model.position = seen.model.base;
+            seen.model.on_ground = ground;
+        } else if (id == Client.packetId(.sync_entity_position)) {
+            // ClientPacketListener.handleEntityPositionSync: its base and where it is, and whether
+            // it is on the ground; how it moves is left.
+            const entity, const a = try Client.packet_sync_entity_position.read(payload).entityId();
+            const x, const b = try a.x();
+            const y, const c = try b.y();
+            const z, const d = try c.z();
+            _, const e = try d.dx();
+            _, const g = try e.dy();
+            _, const h = try g.dz();
+            _, const i = try h.yaw();
+            _, const j = try i.pitch();
+            const ground, _ = try j.onGround();
+            const seen = self.seenOf(client, entity);
+            try std.testing.expect(seen.known);
+            self.sent_rebase += 1;
+            seen.model.base = .{ x, y, z };
+            seen.model.position = .{ x, y, z };
+            seen.model.on_ground = ground;
+        } else if (id == Client.packetId(.entity_move_look)) {
+            // Clients that step it are never sent a turn.
             return error.TestUnexpectedResult;
         }
     }
@@ -351,7 +392,13 @@ const Fixture = struct {
                 if (entry.id == 0 or entry.retired) continue;
                 const id = entry.id;
                 const model = models.lastModelOf(slot, id, models.classOf(slot, client)) orelse return error.TestUnexpectedResult;
-                try std.testing.expect(model.eql(seen.model));
+                // As the client has it to the bit, and from the same base where the class knows it.
+                var held = model;
+                if (!held.based) {
+                    held.base = seen.model.base;
+                    held.based = true;
+                }
+                try std.testing.expect(held.eql(seen.model));
                 try std.testing.expect(!model.apart(self.truth[slot], models.config.tolerance, false));
             }
         }
@@ -373,6 +420,8 @@ test "clients that step a kind have their class's model to the bit, and it is ne
         }
         // Clients computed most ticks themselves, put right now and then, sometimes by their motion alone.
         try std.testing.expect(fixture.sent_exact > 0 and fixture.sent_motion > 0);
+        // Clients whose base is known are moved relatively, and others have it set again.
+        try std.testing.expect(fixture.sent_relative > 0 and fixture.sent_rebase > 0);
     }
 }
 
@@ -458,4 +507,17 @@ fn shortVelocity(value: i16) f64 {
 
 comptime {
     std.debug.assert(entity_sync.roundingOf(protocols.implementations[0].protocol_number) == 0);
+}
+
+/// VecDeltaCodec.encode as the client has it: Math.round of 4096ths, ties toward positive infinity.
+fn codecEncode(value: f64) i64 {
+    const scaled = value * 4096.0;
+    const whole = @floor(scaled);
+    return @as(i64, @intFromFloat(whole)) + @intFromBool(scaled - whole >= 0.5);
+}
+
+test "the codec rounds ties toward positive infinity, as Math.round does" {
+    try std.testing.expectEqual(@as(i64, 3), codecEncode(2.5 / 4096.0));
+    try std.testing.expectEqual(@as(i64, -2), codecEncode(-2.5 / 4096.0));
+    try std.testing.expectEqual(@as(i64, -3), codecEncode(-2.5000001 / 4096.0));
 }

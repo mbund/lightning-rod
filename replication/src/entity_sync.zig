@@ -915,27 +915,44 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             /// A motion packet: where it is stands, how it moves is the entity's, as the class's
             /// protocol rounds it.
             motion: [3]f64,
+            /// A relative move from its clients' base to where the entity is but for the move's
+            /// rounding, and its motion: the cheapest that moves them.
+            relative: struct { delta: [3]i16, position: [3]f64 },
+            /// A position sync, which puts them and their base where the entity is, and its motion:
+            /// for clients whose bases may differ, or are too far off.
+            rebase,
             /// The exact state, which is the entity to the bit.
             exact,
         };
 
-        /// The cheapest packet that brings clients holding `held` within the tolerance of the
-        /// entity, or `forced`, as near to it as a packet can. A class without a model, whose
-        /// clients may hold anything, is sent it exactly.
+        /// The cheapest packets that bring clients holding `held` within the tolerance of the
+        /// entity, or `forced`, as near to it as a packet can but for a relative move's rounding,
+        /// their motion sent whatever they hold. A class without a model, whose clients may hold
+        /// anything, is sent it exactly.
         fn choose(held: ?Model, truth: Model, rounding: u8, forced: bool, tolerance: f64) Fix {
             const model = held orelse return .exact;
             const velocity = rounded(rounding, truth.velocity);
-            if (forced) {
-                if (model.on_ground != truth.on_ground or !std.mem.eql(u64, @ptrCast(&model.position), @ptrCast(&truth.position))) return .exact;
-                return if (std.mem.eql(u64, @ptrCast(&model.velocity), @ptrCast(&velocity))) .none else .{ .motion = velocity };
-            }
-            if (!model.apart(truth, tolerance, false)) return .none;
+            const placed = model.on_ground == truth.on_ground and std.mem.eql(u64, @ptrCast(&model.position), @ptrCast(&truth.position));
+            if (forced and placed) return if (std.mem.eql(u64, @ptrCast(&model.velocity), @ptrCast(&velocity))) .none else .{ .motion = velocity };
+            if (!forced and !model.apart(truth, tolerance, false)) return .none;
             // Its motion alone only where it is already where the entity is, as after a landing its
             // client bounced from: a model off from its client would leave any place it is off by
-            // until the next exact state, which puts both right.
-            for (model.position, truth.position) |held_axis, actual| if (@abs(held_axis - actual) > motion_reach) return .exact;
-            const moved: Model = .{ .position = model.position, .velocity = velocity, .on_ground = model.on_ground };
-            if (model.on_ground == truth.on_ground and !moved.apart(truth, tolerance, false)) return .{ .motion = velocity };
+            // until it is moved, which puts both right.
+            const near = for (model.position, truth.position) |held_axis, actual| {
+                if (@abs(held_axis - actual) > motion_reach) break false;
+            } else true;
+            if (near and !forced) {
+                const moved: Model = .{ .position = model.position, .velocity = velocity, .on_ground = model.on_ground };
+                if (model.on_ground == truth.on_ground and !moved.apart(truth, tolerance, false)) return .{ .motion = velocity };
+            }
+            // Moved, and its motion with it: neither left to what the model makes of its clients,
+            // which a client that once went its own way would keep.
+            if (model.based) if (relativeMove(model.base, truth.position)) |move| {
+                const next: Model = .{ .position = move.position, .velocity = velocity, .on_ground = truth.on_ground };
+                if (!next.apart(truth, tolerance, false)) return .{ .relative = .{ .delta = move.delta, .position = move.position } };
+            };
+            const synced: Model = .{ .position = truth.position, .velocity = velocity, .on_ground = truth.on_ground };
+            if (!synced.apart(truth, tolerance, false)) return .rebase;
             return .exact;
         }
 
@@ -975,13 +992,28 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     .none => {},
                     .motion => |velocity| {
                         try self.queue(slot, self.set(viewers), .{ .velocity = .{ .id = network, .velocity = truth.velocity } });
-                        try models.assign(slot, id, alike, .{ .position = held.?.position, .velocity = velocity, .on_ground = held.?.on_ground, .on_ground_no_blocks = held.?.on_ground_no_blocks });
+                        var moved = held.?;
+                        moved.velocity = velocity;
+                        try models.assign(slot, id, alike, moved);
+                    },
+                    .relative => |move| {
+                        try self.queue(slot, self.set(viewers), .{ .relative_motion = .{ .id = network, .delta = move.delta, .on_ground = truth.on_ground, .velocity = truth.velocity } });
+                        try models.assign(slot, id, alike, .{ .position = move.position, .velocity = rounded(rounding, truth.velocity), .on_ground = truth.on_ground, .on_ground_no_blocks = held.?.on_ground_no_blocks, .base = move.position, .based = true });
+                    },
+                    .rebase => {
+                        try self.queue(slot, self.set(viewers), .{ .sync_motion = .{ .id = network, .position = truth.position, .velocity = truth.velocity, .yaw = body.yaw, .pitch = body.pitch, .on_ground = truth.on_ground } });
+                        try models.assign(slot, id, alike, .{ .position = truth.position, .velocity = rounded(rounding, truth.velocity), .on_ground = truth.on_ground, .on_ground_no_blocks = held.?.on_ground_no_blocks, .base = truth.position, .based = true });
                     },
                     .exact => {
                         try self.queue(slot, self.set(viewers), .{ .exact = exact });
-                        // Where it is and how it moves, but the flag its client keeps for itself.
+                        // Where it is and how it moves, but the flag its client keeps for itself, and
+                        // its base, which a teleport leaves.
                         var sent = truth;
-                        sent.on_ground_no_blocks = if (held) |model| model.on_ground_no_blocks else false;
+                        if (held) |model| {
+                            sent.on_ground_no_blocks = model.on_ground_no_blocks;
+                            sent.base = model.base;
+                            sent.based = model.based;
+                        }
                         try models.assign(slot, id, alike, sent);
                     },
                 }
@@ -1082,9 +1114,15 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     self.set += 1;
                     const viewers = models.viewersOf(self.slot, class, self.recipients, sync.row(6));
                     if (!viewers.any()) continue;
-                    if (models.modelOf(self.slot, self.id, class)) |model| return .{ .viewers = viewers, .shown = exactOfModel(network, model, self.body), .exact = true };
-                    // What the spawn gives: where it is, its velocity rounded, and in the air.
-                    try models.assign(self.slot, self.id, @as(Classes, 1) << @intCast(class), .{ .position = truth.position, .velocity = rounded(models.roundingOf(class), truth.velocity), .on_ground = false });
+                    if (models.modelOf(self.slot, self.id, class)) |model| {
+                        // Spawned where the class has it, their base is there: the class keeps one
+                        // only where its own is there too.
+                        if (!model.based or !std.mem.eql(u64, @ptrCast(&model.base), @ptrCast(&model.position))) try models.assign(self.slot, self.id, @as(Classes, 1) << @intCast(class), model.unbased());
+                        return .{ .viewers = viewers, .shown = exactOfModel(network, model, self.body), .exact = true };
+                    }
+                    // What the spawn gives: where it is, its velocity rounded, and in the air, its
+                    // base where it is.
+                    try models.assign(self.slot, self.id, @as(Classes, 1) << @intCast(class), .{ .position = truth.position, .velocity = rounded(models.roundingOf(class), truth.velocity), .on_ground = false, .base = truth.position, .based = true });
                     return .{ .viewers = viewers, .shown = exactOfModel(network, truth, self.body), .exact = false };
                 }
                 return null;
@@ -1277,6 +1315,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                         };
                         try self.deliver(models.viewersOf(slot, class, stale, self.row(6)), .{ .exact = exactOfModel(id, model, now) });
                         self.delivery.markReached(caught);
+                        // A teleport leaves the base of each where it was, and those behind may have
+                        // missed moves that set the rest's: the class's base is not known.
+                        if (model.based) try models.assign(slot, view.id, @as(Classes, 1) << @intCast(class), model.unbased());
                     }
                 } else {
                     try self.deliver(stale, .{ .exact = exactOfModel(id, modelOfBody(now), now) });
@@ -1459,6 +1500,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 .sync => |value| try delivery.send(recipients, writeSync, .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, 128),
                 .exact => |value| try delivery.send(recipients, writeExact, .{value}, 128),
                 .relative => |value| try delivery.send(recipients, writeRelative, .{ value.id, value.delta, value.on_ground }, 32),
+                .relative_motion => |value| try delivery.sendGroup(recipients, .{ writeRelative, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.delta, value.on_ground }, .{ value.id, value.velocity } }, &.{ 32, 64 }),
+                .sync_motion => |value| try delivery.sendGroup(recipients, .{ writeSync, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, .{ value.id, value.velocity } }, &.{ 128, 64 }),
                 .look => |value| try delivery.send(recipients, writeLook, .{ value.id, value.yaw, value.pitch, value.on_ground }, 32),
                 .move_look => |value| try delivery.send(recipients, writeMoveLook, .{ value.id, value.delta, value.yaw, value.pitch, value.on_ground }, 32),
                 .head => |value| try delivery.send(recipients, writeHead, .{ value.id, value.yaw }, 32),
@@ -1495,8 +1538,13 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             if (!recipients.any()) return;
             if (self.tracing) self.traceSend(recipients, outgoing);
             // Room the batch lacks sends what it holds; a second miss means its players have none.
+            // A bundle's two packets, and its delimiters.
+            const count: usize = switch (outgoing) {
+                .relative_motion, .sync_motion => 4,
+                else => 1,
+            };
             for (0..2) |_| {
-                switch (try self.batch.prepare(recipients, 1, self, settleQueued)) {
+                switch (try self.batch.prepare(recipients, count, self, settleQueued)) {
                     .ready => {},
                     // None of them playing yet, or none with room: they are owed it all the same.
                     .nobody => break,
@@ -1522,6 +1570,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     .sync => |value| try self.batch.send(queued, writeSync, .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, 128),
                     .exact => |value| try self.batch.send(queued, writeExact, .{value}, 128),
                     .relative => |value| try self.batch.send(queued, writeRelative, .{ value.id, value.delta, value.on_ground }, 32),
+                    .relative_motion => |value| try self.batch.sendGroup(queued, .{ writeRelative, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.delta, value.on_ground }, .{ value.id, value.velocity } }, &.{ 32, 64 }),
+                    .sync_motion => |value| try self.batch.sendGroup(queued, .{ writeSync, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, .{ value.id, value.velocity } }, &.{ 128, 64 }),
                     .look => |value| try self.batch.send(queued, writeLook, .{ value.id, value.yaw, value.pitch, value.on_ground }, 32),
                     .move_look => |value| try self.batch.send(queued, writeMoveLook, .{ value.id, value.delta, value.yaw, value.pitch, value.on_ground }, 32),
                     .head => |value| try self.batch.send(queued, writeHead, .{ value.id, value.yaw }, 32),
@@ -1587,6 +1637,11 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             sync: struct { id: i32, position: [3]f64, velocity: [3]f64, yaw: f32, pitch: f32, on_ground: bool },
             exact: Exact,
             relative: struct { id: i32, delta: [3]i16, on_ground: bool },
+            /// A relative move and the motion after it, bundled: a client takes both on one frame, as
+            /// it takes a teleport, or neither.
+            relative_motion: struct { id: i32, delta: [3]i16, on_ground: bool, velocity: [3]f64 },
+            /// A position sync and the motion after it, bundled.
+            sync_motion: struct { id: i32, position: [3]f64, velocity: [3]f64, yaw: f32, pitch: f32, on_ground: bool },
             look: struct { id: i32, yaw: i8, pitch: i8, on_ground: bool },
             move_look: struct { id: i32, delta: [3]i16, yaw: i8, pitch: i8, on_ground: bool },
             head: struct { id: i32, yaw: i8 },
@@ -1728,9 +1783,28 @@ fn floorFloat(value: f32) i32 {
     return if (value < @as(f32, @floatFromInt(truncated))) truncated - 1 else truncated;
 }
 
-/// VecDeltaCodec.encode.
+/// VecDeltaCodec.encode: Math.round, ties toward positive infinity.
 fn encode(value: f64) i64 {
-    return @intFromFloat(@round(value * 4096.0));
+    const scaled = value * 4096.0;
+    const whole = @floor(scaled);
+    return @as(i64, @intFromFloat(whole)) + @intFromBool(scaled - whole >= 0.5);
+}
+
+/// What a relative move from `base` to `position` carries, as VecDeltaCodec counts it, and where
+/// its decode puts a client: an axis it does not move keeps the base's. Null where an axis is
+/// past what a short holds.
+fn relativeMove(base: [3]f64, position: [3]f64) ?struct { delta: [3]i16, position: [3]f64 } {
+    var delta: [3]i16 = undefined;
+    for (&delta, base, position) |*axis, from, to| {
+        const moved = encode(to) - encode(from);
+        if (moved < std.math.minInt(i16) or moved > std.math.maxInt(i16)) return null;
+        axis.* = @intCast(moved);
+    }
+    var decoded = base;
+    for (&decoded, base, delta) |*axis, from, moved| {
+        if (moved != 0) axis.* = @as(f64, @floatFromInt(encode(from) + moved)) / 4096.0;
+    }
+    return .{ .delta = delta, .position = decoded };
 }
 
 /// ClientboundAddEntityPacket's fields, as last sent.

@@ -348,7 +348,7 @@ pub const ItemTick = struct {
                 const stepped = try self.deps.physics.advanceClient(level, given, models.ticksOf(first), state, .{ .on = entry.model.on_ground, .no_blocks = entry.model.on_ground_no_blocks }, fluids, ItemPhysics.releaseOf(models.rulesOf(first)));
                 var after = stepped.body;
                 _ = try self.deps.physics.push(level, &after, warm);
-                const model: Model = .{ .position = after.position, .velocity = after.velocity, .on_ground = stepped.ground.on, .on_ground_no_blocks = stepped.ground.no_blocks };
+                const model: Model = .{ .position = after.position, .velocity = after.velocity, .on_ground = stepped.ground.on, .on_ground_no_blocks = stepped.ground.no_blocks, .base = entry.model.base, .based = entry.model.based };
                 // Each class, as whether its tick count moves the item next tick is its own.
                 var each_alike = alike;
                 while (each_alike != 0) : (each_alike &= each_alike - 1) {
