@@ -276,17 +276,33 @@ pub const ItemReplication = struct {
         }
     }
 
-    /// The stack read this tick for the item being written.
+    /// The stack read this tick for the item being written. One not read with its batch is read
+    /// now: an item a client with no room missed as it was sent is behind, and caught up at once.
     fn writeStack(context: *anyopaque, destination: wire.Slot.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.Slot.Completion {
         const self: *ItemReplication = @ptrCast(@alignCast(context));
-        const read = self.readOf(self.writing) orelse return error.Corrupt;
-        return item_packets.writeSlot(destination, .{ .registry = registry, .items = self.deps.items, .stack = read.stack, .recipient = recipient orelse 0, .view = read.view });
+        if (self.readOf(self.writing)) |read| return item_packets.writeSlot(destination, .{ .registry = registry, .items = self.deps.items, .stack = read.stack, .recipient = recipient orelse 0, .view = read.view });
+        const stack = try self.unreadStack(self.writing);
+        const prepared = if (stack) |held| try self.deps.items.acquire(held) else null;
+        defer if (prepared) |held| held.release();
+        return item_packets.writeSlot(destination, .{ .registry = registry, .items = self.deps.items, .stack = stack, .recipient = recipient orelse 0, .view = if (prepared) |held| held.view else null });
+    }
+
+    /// The stack of an item its batch did not read.
+    fn unreadStack(self: *ItemReplication, slot: u32) !?inventories.Stack {
+        const held = self.deps.entities.body(slot) orelse return error.Corrupt;
+        return (try self.deps.inventories.get(ItemEntities.slot(held.*))).stack;
     }
 
     /// Room for an item's data: its stack's definition and what components add.
     fn dataBytes(self: *ItemReplication, slot: u32) usize {
-        const read = self.readOf(slot) orelse return 128;
-        return @max(128, read.length + 16 + self.deps.items.components.extra_bytes);
+        const length = if (self.readOf(slot)) |read| read.length else unread: {
+            // Read now, as `writeStack` will: a failed read fails the write itself.
+            const stack = (self.unreadStack(slot) catch break :unread 0) orelse break :unread 0;
+            const prepared = self.deps.items.acquire(stack) catch break :unread 0;
+            defer prepared.release();
+            break :unread prepared.lease.read().?.len;
+        };
+        return @max(128, length + 16 + self.deps.items.components.extra_bytes);
     }
 
     /// Components written for each player show each their own stack.
