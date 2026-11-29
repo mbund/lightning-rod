@@ -108,7 +108,7 @@ if [ "$mode" = all ] || [ "$mode" = digests ]; then
     # and each sleeps through its merge checks, of one kind they merge into stacks and sleep
     # beside full ones. On covered ground they lie in and on low blocks, some never to despawn,
     # while blocks under them go and come back. The working tree alone, as older refs lay no ground.
-    for variant in "9" "1" "1 --ground-blocks"; do
+    for variant in "9" "1" "1 --ground-blocks" "1 --ground-blocks --item-checkpoints=30 --restart-at=200"; do
         ground=(--players=1 --mode=idle --ground=2048 --ground-kinds=$variant)
         digests "$new" "${ground[@]}" > "$out/digest-ground.txt"
         digests "$new" "${ground[@]}" --no-sleep --no-item-sleep > "$out/digest-ground-awake.txt"

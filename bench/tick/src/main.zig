@@ -143,8 +143,12 @@ const Options = struct {
     /// Arrows that fly the whole run: high above the world and far from players, they read no
     /// chunks and have no viewers, so what they cost is their ticks and their paging.
     flying: usize = 0,
-    /// The measured tick before which projectiles save, forget and load again, as on a restart.
+    /// The measured tick before which projectiles and items save, forget and load again, as on a
+    /// restart.
     restart_at: ?usize = null,
+    /// Measured ticks between item checkpoints, none at zero: a restart then loads records some
+    /// checkpoints old, as sleepers sleeping on are not written again.
+    item_checkpoints: usize = 0,
     /// MiB of memory entity state lives in, every kind's tables together: past it, the server stops.
     entity_memory: ?usize = null,
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
@@ -555,7 +559,14 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 try volley(simulation, spawn_world, options.arrows, volleys);
                 volleys += 1;
             }
-            if (options.restart_at == tick) try simulation.get(vanilla.Projectiles).restart();
+            if (options.item_checkpoints > 0 and tick % options.item_checkpoints == 0) {
+                const dropped = simulation.get(vanilla.ItemEntities);
+                try dropped.checkpoint(dropped.deps.storage);
+            }
+            if (options.restart_at == tick) {
+                try simulation.get(vanilla.Projectiles).restart();
+                try simulation.get(vanilla.ItemEntities).restart();
+            }
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
@@ -760,6 +771,8 @@ pub fn main(init: std.process.Init) !void {
             options.arrows = try std.fmt.parseInt(usize, argument[9..], 10);
         } else if (std.mem.startsWith(u8, argument, "--restart-at=")) {
             options.restart_at = try std.fmt.parseInt(usize, argument[13..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--item-checkpoints=")) {
+            options.item_checkpoints = try std.fmt.parseInt(usize, argument[19..], 10);
         } else if (std.mem.eql(u8, argument, "--stream")) {
             options.stream = true;
         } else if (std.mem.startsWith(u8, argument, "--entity-memory=")) {

@@ -226,9 +226,53 @@ pub const ItemEntities = struct {
     /// Items read, for measuring what each system looks at.
     reads: u64 = 0,
     leaving: ?Leaving = null,
+    /// The runs before this one, oldest first, and the tick this one began at.
+    sessions: std.ArrayListUnmanaged(Session) = .empty,
+    session_start: u64 = 0,
+    /// Room for the columns held, for a restart to load again.
+    restart_columns: []Column,
 
     const record_prefix = 0x30;
+    /// Each run of the server's span of the items' clock, kept under the tick it began at with the tick of
+    /// its last checkpoint: how far a sleeper saved in it slept.
+    const session_prefix = 0x31;
     pub const record_bytes = entities.encoded_bytes + Metadata.encoded_size;
+    /// A sleeper's record is longer: its state as of falling asleep, then how it replays.
+    const stored_bytes = record_bytes + Tail.encoded_size;
+
+    /// How a sleeper's record comes to the state it was saved in: rested from `since` to `until`,
+    /// or to the end of the run it slept in, on its block, with the id it had then. A sleeper
+    /// sleeping on is not written again: only its base or its bound changing makes it dirty.
+    const Tail = struct {
+        since: u64,
+        until: u64,
+        speed: f64,
+        friction: f64,
+        given: u32,
+
+        const encoded_size = 36;
+
+        fn encode(self: Tail, output: *[encoded_size]u8) void {
+            std.mem.writeInt(u64, output[0..8], self.since, .little);
+            std.mem.writeInt(u64, output[8..16], self.until, .little);
+            std.mem.writeInt(u64, output[16..24], @bitCast(self.speed), .little);
+            std.mem.writeInt(u64, output[24..32], @bitCast(self.friction), .little);
+            std.mem.writeInt(u32, output[32..36], self.given, .little);
+        }
+
+        fn decode(bytes: *const [encoded_size]u8) Tail {
+            return .{
+                .since = std.mem.readInt(u64, bytes[0..8], .little),
+                .until = std.mem.readInt(u64, bytes[8..16], .little),
+                .speed = @bitCast(std.mem.readInt(u64, bytes[16..24], .little)),
+                .friction = @bitCast(std.mem.readInt(u64, bytes[24..32], .little)),
+                .given = std.mem.readInt(u32, bytes[32..36], .little),
+            };
+        }
+    };
+
+    /// A run's span of the clock: the ticks after `start` through `end`, its last checkpoint's.
+    const Session = struct { start: u64, end: u64 };
 
     /// An item as the store keeps it, for tools that write worlds: its key under its column,
     /// and its body and state.
@@ -241,6 +285,7 @@ pub const ItemEntities = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*ItemEntities {
         const self = try allocate(allocator, io, config, deps);
         try self.refuseOldRecords();
+        try self.recover(true);
         return self;
     }
 
@@ -258,6 +303,7 @@ pub const ItemEntities = struct {
             .due_slots = try allocator.alloc(u32, bound),
             .scratch = try allocator.alloc(entities.Id, bound),
             .merge_nearby = try allocator.alloc(entities.space.Entry, 1024),
+            .restart_columns = try allocator.alloc(Column, deps.entities.resident_columns + config.held_columns),
             .places = &deps.entities.places,
             .residency = try .init(allocator, "items", deps.entities.resident_columns + config.held_columns),
             .sleep = config.sleep,
@@ -291,6 +337,8 @@ pub const ItemEntities = struct {
             }
             sleep.asleep = false;
             sleep.until = @min(sleep.until, self.clock.tick);
+            // Its record must say where it stopped.
+            self.items.ptr(self.deps.entities.directory.slotOf(entity).?).dirty = true;
         }
     }
 
@@ -559,6 +607,8 @@ pub const ItemEntities = struct {
 
     /// Up to date, or gone: nothing of a sleep is left.
     fn forgetSleep(self: *ItemEntities, at: u32) void {
+        // A record kept of it asleep replays a sleep it no longer has.
+        self.items.ptr(at).dirty = true;
         self.items.ptr(at).sleep = null;
         self.asleep_ids.remove(self.deps.entities.directory.entry(at).id);
     }
@@ -583,6 +633,7 @@ pub const ItemEntities = struct {
         const held = (try self.deps.inventories.get(slot(body))).stack orelse return error.Corrupt;
         const mergeable = metadata.pickup_delay != 32767 and metadata.age != -32768 and held.count < try self.stackLimit(held);
         self.items.ptr(at).sleep = .{ .since = self.clock.tick, .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
+        self.items.ptr(at).dirty = true;
         self.asleep_ids.insert(entity);
         self.places.order.sleep(entity);
         // Awake, it heard of no arrivals: it looks once more, at its next merge check.
@@ -737,6 +788,7 @@ pub const ItemEntities = struct {
         sleep.asked = false;
         self.asleep_ids.remove(entity);
         sleep.until = until;
+        self.items.ptr(self.deps.entities.directory.slotOf(entity).?).dirty = true;
         try self.places.order.wake(entity);
     }
 
@@ -809,7 +861,12 @@ pub const ItemEntities = struct {
     }
 
     fn unloadColumn(self: *ItemEntities, column: Column) anyerror!void {
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        return self.dropColumn(column, true);
+    }
+
+    /// A column's items go from memory, written to the store first when `kept`.
+    fn dropColumn(self: *ItemEntities, column: Column, kept: bool) !void {
+        var batch: entities.durable.Batch(stored_bytes) = .{ .table = self.table };
         // Copied, as each leaving changes the column.
         var leaving_count: usize = 0;
         var walk = self.places.space.entries(column, kinds);
@@ -826,22 +883,54 @@ pub const ItemEntities = struct {
             self.changes.remove(at);
             self.moved.remove(at);
             const item = (try self.items.takeById(entity)).?;
-            try save(&batch, entity, body, item);
+            // Caught up and its sleep forgotten, it is kept as it is now.
+            if (kept) try save(&batch, entity, body, item, 0);
             self.places.remove(entity);
         }
         try batch.flush();
     }
 
+    /// As on a restart, for benches to hold the records to: checkpointed, every item of the columns
+    /// held let go unwritten, the clock read back, and the columns loaded again from the store.
+    pub fn restart(self: *ItemEntities) !void {
+        try self.checkpoint(self.deps.storage);
+        var held_count: usize = 0;
+        var held = self.residency.loaded.keyIterator();
+        while (held.next()) |column| {
+            self.restart_columns[held_count] = column.*;
+            held_count += 1;
+        }
+        const columns = self.restart_columns[0..held_count];
+        std.sort.pdq(Column, columns, {}, columnBefore);
+        for (columns) |column| try self.dropColumn(column, false);
+        try self.recover(false);
+        for (columns) |column| try self.loadColumn(column);
+    }
+
+    fn columnBefore(_: void, a: Column, b: Column) bool {
+        if (a.world != b.world) return a.world < b.world;
+        if (a.x != b.x) return a.x < b.x;
+        return a.z < b.z;
+    }
+
     fn loadColumn(self: *ItemEntities, column: Column) anyerror!void {
-        var reader = entities.durable.ColumnReader(record_bytes).init(self.table, record_prefix, column);
-        var found_rows: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
+        var reader = entities.durable.ColumnReader(stored_bytes).init(self.table, record_prefix, column);
+        var found_rows: [16]entities.durable.ColumnReader(stored_bytes).Row = undefined;
         while (true) {
             const found = try reader.next(&found_rows);
             if (found.len == 0) break;
             for (found) |row| {
-                if (row.value.len != record_bytes and row.value.len != entities.encoded_bytes + Metadata.encoded_size_3) return error.Corrupt;
-                const body = try entities.decode(row.value[0..entities.encoded_bytes]);
-                const metadata = try decode(row.value[entities.encoded_bytes..]);
+                const slept = row.value.len == stored_bytes;
+                if (!slept and row.value.len != record_bytes and row.value.len != entities.encoded_bytes + Metadata.encoded_size_3) return error.Corrupt;
+                var body = try entities.decode(row.value[0..entities.encoded_bytes]);
+                var metadata = try decode(row.value[entities.encoded_bytes..if (slept) record_bytes else row.value.len]);
+                if (slept) {
+                    // Kept asleep: it slept on to where its run last checkpointed, or stopped.
+                    const tail = Tail.decode(row.value[record_bytes..stored_bytes]);
+                    const through = @min(tail.until, try self.sessionEnd(tail.since));
+                    if (through < tail.since) return error.Corrupt;
+                    restFor(&body, &metadata, tail.given, tail.speed, tail.friction, through - tail.since);
+                }
                 if (self.items.contains(row.id)) return error.Corrupt;
                 if (!entities.valid(body)) return error.InvalidEntity;
                 try self.items.add(row.id, body, .{ .metadata = metadata, .stored = column, .dirty = false }, shape);
@@ -851,37 +940,84 @@ pub const ItemEntities = struct {
         }
     }
 
-    /// An item's record put where it is now, and the one it left behind removed.
-    fn save(batch: *entities.durable.Batch(record_bytes), entity: entities.Id, body: entities.State, item: Item) !void {
+    /// An item's record put where it is now, and the one it left behind removed. A sleeper's is
+    /// its state as of falling asleep, with how it replays: `given` is the id it rests by.
+    fn save(batch: *entities.durable.Batch(stored_bytes), entity: entities.Id, body: entities.State, item: Item, given: u32) !void {
         const here = columnOf(body);
         if (item.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
-        var value: [record_bytes]u8 = undefined;
+        var value: [stored_bytes]u8 = undefined;
         entities.encode(body, value[0..entities.encoded_bytes]);
-        item.metadata.encode(value[entities.encoded_bytes..]);
+        item.metadata.encode(value[entities.encoded_bytes..record_bytes]);
+        const sleep = item.sleep orelse return batch.put(entities.durable.key(record_prefix, here, entity), value[0..record_bytes]);
+        const tail: Tail = .{ .since = sleep.since, .until = sleep.until, .speed = sleep.speed, .friction = sleep.friction, .given = given };
+        tail.encode(value[record_bytes..]);
         try batch.put(entities.durable.key(record_prefix, here, entity), &value);
     }
 
+    /// Writes the items changed since the last checkpoint. A sleeper is not caught up: its record
+    /// replays its sleep, so one sleeping on since its last record is passed over.
     pub fn checkpoint(self: *ItemEntities, _: lightning_rod.storage.Space) !void {
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var batch: entities.durable.Batch(stored_bytes) = .{ .table = self.table };
         const listed = self.rows();
         for (listed.ids) |entity| {
-            try self.catchUp(entity);
-            var item = (try self.items.getById(entity)).?;
+            const at = self.items.slotOf(entity).?;
+            const item = self.items.ptr(at);
             if (!item.metadata.alive) {
                 // Gone but not yet forgotten: its record goes now, and nothing comes back.
                 if (item.stored) |column| try batch.delete(entities.durable.key(record_prefix, column, entity));
                 item.stored = null;
-                try self.items.putById(entity, item);
                 continue;
             }
             if (!item.dirty) continue;
-            const body = (try self.deps.entities.getById(entity)).?;
-            try save(&batch, entity, body, item);
+            const body = (self.deps.entities.body(at) orelse return error.Corrupt).*;
+            try save(&batch, entity, body, item.*, self.givenIdAt(at));
             item.stored = columnOf(body);
             item.dirty = false;
-            try self.items.putById(entity, item);
         }
+        // This run's span reaches the tick checkpointed, in the same commit as the records.
+        var end: [8]u8 = undefined;
+        std.mem.writeInt(u64, &end, self.clock.tick, .little);
+        try batch.put(entities.durable.key(session_prefix, session_column, self.session_start), &end);
         try batch.flush();
+    }
+
+    const session_column: Column = .{ .world = 0, .x = 0, .z = 0 };
+
+    /// The clock goes on from the last run's, and each run's span is known again, for sleepers'
+    /// records to replay only the ticks of their own run.
+    /// Room is made as the server starts, `starting`, with some to spare for restarts in place.
+    fn recover(self: *ItemEntities, starting: bool) !void {
+        self.sessions.clearRetainingCapacity();
+        var reader: entities.durable.ColumnReader(8) = .all(self.table, session_prefix);
+        var found_rows: [16]entities.durable.ColumnReader(8).Row = undefined;
+        while (true) {
+            const found = try reader.next(&found_rows);
+            if (found.len == 0) break;
+            for (found) |row| {
+                if (row.value.len != 8) return error.Corrupt;
+                const end = std.mem.readInt(u64, row.value[0..8], .little);
+                const last = if (self.sessions.items.len == 0) 0 else self.sessions.items[self.sessions.items.len - 1].end;
+                // Each run begins where the one before it ended.
+                if (row.id != last or end < row.id) return error.Corrupt;
+                const session: Session = .{ .start = row.id, .end = end };
+                if (starting) {
+                    try self.sessions.append(self.allocator, session);
+                } else {
+                    if (self.sessions.items.len == self.sessions.capacity) return error.TooManyRestarts;
+                    self.sessions.appendAssumeCapacity(session);
+                }
+            }
+        }
+        if (starting) try self.sessions.ensureUnusedCapacity(self.allocator, 8);
+        const last = if (self.sessions.items.len == 0) 0 else self.sessions.items[self.sessions.items.len - 1].end;
+        self.clock = .{ .tick = last };
+        self.session_start = last;
+    }
+
+    /// The last tick a sleeper saved asleep since `since` had: its run's last checkpoint's.
+    fn sessionEnd(self: *const ItemEntities, since: u64) !u64 {
+        for (self.sessions.items) |session| if (since <= session.end) return session.end;
+        return error.Corrupt;
     }
 
     pub fn slot(body: entities.State) inventories.Slot {
@@ -950,6 +1086,18 @@ test "item records round trip" {
     ItemEntities.Metadata.encode(value, &bytes);
     try std.testing.expectEqual(value, try decode(&bytes));
     try std.testing.expectError(error.Corrupt, decode(bytes[0 .. bytes.len - 1]));
+}
+
+test "a sleeper's record tail round trips, its doubles bit for bit" {
+    const tail: ItemEntities.Tail = .{ .since = 1 << 40, .until = std.math.maxInt(u64), .speed = 0.4, .friction = -0.0, .given = 77 };
+    var bytes: [ItemEntities.Tail.encoded_size]u8 = undefined;
+    tail.encode(&bytes);
+    const back = ItemEntities.Tail.decode(&bytes);
+    try std.testing.expectEqual(tail.since, back.since);
+    try std.testing.expectEqual(tail.until, back.until);
+    try std.testing.expectEqual(tail.given, back.given);
+    try std.testing.expectEqual(@as(u64, @bitCast(tail.speed)), @as(u64, @bitCast(back.speed)));
+    try std.testing.expectEqual(@as(u64, @bitCast(tail.friction)), @as(u64, @bitCast(back.friction)));
 }
 
 test "a resting item's rounds of four counted come out as each tick gone through" {
