@@ -198,7 +198,7 @@ pub const ItemReplication = struct {
         for (slots, 0..) |slot, index| {
             const entry = self.deps.entities.directory.entry(slot);
             if (entry.id == 0 or entry.retired or dropped.items.slotOf(entry.id) != slot) continue;
-            const view = try dropped.readAt(entry.id, slot);
+            const view = try dropped.readAt(slot);
             views[index] = view;
             if (!view.metadata.alive) continue;
             // A stack is read only for an item that may send one: changed, newly seen or owed.

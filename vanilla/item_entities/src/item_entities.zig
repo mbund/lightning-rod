@@ -395,13 +395,13 @@ pub const ItemEntities = struct {
     /// An item near players as it is now, a sleeper first brought up to the tick it has had.
     pub fn read(self: *ItemEntities, entity: entities.Id) !?View {
         // Found by its id once: the rest by its slot.
-        return try self.readAt(entity, self.items.slotOf(entity) orelse return null);
+        return try self.readAt(self.items.slotOf(entity) orelse return null);
     }
 
     /// As `read`, for an item whose slot is known, as an entry of the space gives it.
-    pub fn readAt(self: *ItemEntities, entity: entities.Id, at: u32) !View {
+    pub fn readAt(self: *ItemEntities, at: u32) !View {
         self.reads += 1;
-        try self.catchUpAt(entity, at);
+        try self.catchUpAt(at);
         const item = self.items.ptr(at).*;
         const body = self.deps.entities.body(at) orelse return .{ .body = undefined, .metadata = item.metadata };
         return .{ .body = body.*, .metadata = item.metadata };
@@ -415,17 +415,26 @@ pub const ItemEntities = struct {
     /// Writes an item's state. A write by anyone but catching up changes a sleeping item: it
     /// wakes. What changed decides what replication hears.
     pub fn put(self: *ItemEntities, entity: entities.Id, metadata: Metadata) !void {
-        if (!self.items.contains(entity)) return error.UnknownItemEntity;
-        try self.catchUp(entity);
-        const before = (try self.items.getById(entity)).?.metadata;
-        if (self.sleepOf(entity)) |sleep| if (sleep.asleep) try self.wake(entity, std.math.maxInt(u64));
-        try self.writeQuietly(entity, metadata);
+        return self.putAt(entity, self.items.slotOf(entity) orelse return error.UnknownItemEntity, metadata);
+    }
+
+    /// As `put`, for an item whose slot is known.
+    pub fn putAt(self: *ItemEntities, entity: entities.Id, at: u32, metadata: Metadata) !void {
+        try self.catchUpAt(at);
+        const before = self.items.ptr(at).metadata;
+        if (self.sleepAt(at)) |sleep| if (sleep.asleep) try self.wake(entity, std.math.maxInt(u64));
+        self.writeAt(at, metadata);
         // Made mergeable where it lies, it is new to the merge checks near it, as one come there.
-        if (!canMerge(before) and canMerge(metadata)) if (try self.deps.entities.getById(entity)) |body| try self.arrived(entity, body.world, body.position, metadata);
+        if (!canMerge(before) and canMerge(metadata)) if (self.deps.entities.body(at)) |body| try self.arrived(entity, body.world, body.position, metadata);
     }
 
     fn writeQuietly(self: *ItemEntities, entity: entities.Id, metadata: Metadata) !void {
-        var item = (try self.items.getById(entity)).?;
+        self.writeAt(self.items.slotOf(entity) orelse return error.UnknownItemEntity, metadata);
+    }
+
+    /// Its state written where it is kept.
+    fn writeAt(self: *ItemEntities, at: u32, metadata: Metadata) void {
+        const item = self.items.ptr(at);
         const previous = item.metadata;
         const Change = enum { none, revision, other };
         const change: Change = if (previous.on_ground != metadata.on_ground or previous.alive != metadata.alive or
@@ -434,27 +443,26 @@ pub const ItemEntities = struct {
             (previous.fire_ticks > 0) != (metadata.fire_ticks > 0)) .other else if (previous.revision != metadata.revision) .revision else .none;
         switch (change) {
             .none => {},
-            .revision => self.moved.insert(self.items.slotOf(entity).?),
-            .other => self.changes.insert(self.items.slotOf(entity).?),
+            .revision => self.moved.insert(at),
+            .other => self.changes.insert(at),
         }
         item.metadata = metadata;
         item.dirty = true;
-        try self.items.putById(entity, item);
     }
 
     /// Brings an item's state up to the tick it has had, if it slept behind.
     fn catchUp(self: *ItemEntities, entity: entities.Id) !void {
-        return self.catchUpAt(entity, self.items.slotOf(entity) orelse return);
+        return self.catchUpAt(self.items.slotOf(entity) orelse return);
     }
 
     /// As `catchUp`, for an item whose slot is known.
-    fn catchUpAt(self: *ItemEntities, entity: entities.Id, at: u32) !void {
+    fn catchUpAt(self: *ItemEntities, at: u32) !void {
         const sleep = self.sleepAt(at) orelse return;
         const target = @min(self.clock.through(sleep.sequence), sleep.until);
         if (target != sleep.since) {
             const item = self.items.ptr(at);
             const body = self.deps.entities.body(at) orelse return error.Corrupt;
-            restFor(body, &item.metadata, self.givenId(entity), sleep.speed, sleep.friction, target - sleep.since);
+            restFor(body, &item.metadata, self.givenIdAt(at), sleep.speed, sleep.friction, target - sleep.since);
             item.dirty = true;
             sleep.since = target;
             sleep.ticks = item.metadata.ticks;
@@ -704,7 +712,7 @@ pub const ItemEntities = struct {
                 if (candidate.id == search.entity) return false;
                 const near = candidate.position;
                 if (@abs(search.position[0] - near[0]) >= 0.75 or @abs(search.position[1] - near[1]) >= 0.25 or @abs(search.position[2] - near[2]) >= 0.75) return false;
-                const view = try search.items.readAt(candidate.id, candidate.slot);
+                const view = try search.items.readAt(candidate.slot);
                 if (!view.metadata.alive) return false;
                 const other = (try search.items.deps.inventories.get(slot(view.body))).stack orelse return error.Corrupt;
                 // Another item takes another stack limit: it does not merge either way.
@@ -742,9 +750,13 @@ pub const ItemEntities = struct {
 
     /// Moves an item's body: its place follows, and replication hears of a new place.
     pub fn move(self: *ItemEntities, entity: entities.Id, before: entities.State, after: entities.State) !void {
-        if (self.deps.worlds.get(after.world) == null) return error.UnknownWorld;
         // Found once: the rest goes by its slot.
-        const at = self.items.slotOf(entity) orelse return error.UnknownItemEntity;
+        return self.moveAt(entity, self.items.slotOf(entity) orelse return error.UnknownItemEntity, before, after);
+    }
+
+    /// As `move`, for an item whose slot is known.
+    pub fn moveAt(self: *ItemEntities, entity: entities.Id, at: u32, before: entities.State, after: entities.State) !void {
+        if (self.deps.worlds.get(after.world) == null) return error.UnknownWorld;
         (self.deps.entities.body(at) orelse return error.UnknownItemEntity).* = after;
         self.items.ptr(at).dirty = true;
         if (before.world == after.world and std.meta.eql(before.position, after.position)) return;
@@ -893,6 +905,11 @@ pub const ItemEntities = struct {
     /// The id it was given, the wire's: what vanilla's getId gives.
     pub fn givenId(self: *const ItemEntities, entity: entities.Id) u32 {
         return @intCast(self.networkId(entity));
+    }
+
+    /// As `givenId`, for the item in a slot: the slot decides it.
+    pub fn givenIdAt(_: *const ItemEntities, at: u32) u32 {
+        return @intCast(entities.Entities.networkOfSlot(at));
     }
 };
 

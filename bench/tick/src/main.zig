@@ -573,7 +573,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     }
     // Cows walk into sections they have not read yet, so only a world without them is steady.
     // Items streaming through caches smaller than they are read on purpose, as are columns streamed.
-    if (!options.stream and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
+    // Items kept awake read their stacks every tick.
+    if (!options.stream and !options.no_item_sleep and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
     const snapshots = simulation.metrics.snapshot(stages);
     std.mem.sort(u64, cpus, {}, std.sort.asc(u64));
     std.mem.sort(u64, walls, {}, std.sort.asc(u64));

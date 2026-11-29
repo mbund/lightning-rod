@@ -193,7 +193,7 @@ pub const ItemTick = struct {
                 }
                 try dropped.wake(entry.id, std.math.maxInt(u64));
             }
-            try self.tickOne(entry.id, entry.sequence);
+            try self.tickOne(entry.id, entry.slot, entry.sequence);
         }
     }
 
@@ -226,9 +226,9 @@ pub const ItemTick = struct {
         self.last_held = dropped.residency.held;
     }
 
-    fn tickOne(self: *ItemTick, entity: entities.Id, sequence: u64) !void {
+    fn tickOne(self: *ItemTick, entity: entities.Id, at: u32, sequence: u64) !void {
         const dropped = self.deps.dropped;
-        const view = (try dropped.read(entity)) orelse return;
+        const view = try dropped.readAt(at);
         var metadata = view.metadata;
         if (!metadata.alive) return;
         var body = view.body;
@@ -259,7 +259,7 @@ pub const ItemTick = struct {
         var hooked: hazards_module.Hook = .{ .hazards = &self.hazards, .subject = &subject };
         if (!subject.removed) {
             if (metadata.pickup_delay > 0 and metadata.pickup_delay != 32767) metadata.pickup_delay -= 1;
-            advanced = try self.deps.physics.advanceRandomly(&level, self.deps.dropped.givenId(entity), metadata.ticks, pushed, metadata.ground(), fluids, metadata.stuck.multiplier(), hooked.physics(), self.random.random());
+            advanced = try self.deps.physics.advanceRandomly(&level, self.deps.dropped.givenIdAt(at), metadata.ticks, pushed, metadata.ground(), fluids, metadata.stuck.multiplier(), hooked.physics(), self.random.random());
             if (advanced.moved) metadata.stuck = ItemEntities.Stuck.of(subject.stuck);
         }
         metadata.stand(advanced.ground);
@@ -270,7 +270,7 @@ pub const ItemTick = struct {
         if (subject.hurt or was_burning != (metadata.fire_ticks > 0)) metadata.revision += 1;
 
         if (!std.meta.eql(body, advanced.body)) {
-            try dropped.move(entity, body, advanced.body);
+            try dropped.moveAt(entity, at, body, advanced.body);
             metadata.revision += 1;
             body = advanced.body;
         }
@@ -296,12 +296,12 @@ pub const ItemTick = struct {
             var again = body;
             _ = try self.deps.physics.push(&level, &again, try self.ultrawarm(body.world));
             if (!std.meta.eql(again, body)) {
-                try dropped.move(entity, body, again);
+                try dropped.moveAt(entity, at, body, again);
                 metadata.revision += 1;
                 body = again;
             }
             // Its clients step it too: their models step beside it, and are held to it.
-            if (self.client_models) |models| try self.stepModels(models, &level, entity, body, metadata.on_ground);
+            if (self.client_models) |models| try self.stepModels(models, &level, entity, at, body, metadata.on_ground);
         }
         const world = self.deps.worlds.get(body.world) orelse return error.UnknownWorld;
         const void_y: f64 = @floatFromInt(world.dimension.minimumSection() * 16 - 64);
@@ -318,17 +318,16 @@ pub const ItemTick = struct {
             std.meta.eql(before, body.position) and @abs(body.velocity[0]) < 1.0e-5 and @abs(body.velocity[2]) < 1.0e-5 and
             fluids.water == 0 and fluids.lava == 0 and metadata.fire_ticks == 0 and metadata.ticks_frozen == 0 and !subject.hurt and
             metadata.stuck == .none and metadata.age < 5999 and metadata.revision == moved_revision;
-        if (metadata.alive) try dropped.put(entity, metadata);
+        if (metadata.alive) try dropped.putAt(entity, at, metadata);
         if (restful) if (try self.deps.physics.rest(&level, body)) |still| try dropped.lull(entity, sequence, body, metadata, still.speed, still.friction);
     }
 
     /// Steps an item's models, each as the clients holding it step the item, and has them judged
     /// against the item as it now is. Clients whose steps would differ, by their release's rules or
     /// by whether their own tick count moves an item at rest this tick, are stepped apart.
-    fn stepModels(self: *ItemTick, models: *Models, level: *const Level, entity: entities.Id, body: entities.State, on_ground: bool) !void {
-        const slot = self.deps.dropped.items.slotOf(entity).?;
+    fn stepModels(self: *ItemTick, models: *Models, level: *const Level, entity: entities.Id, slot: u32, body: entities.State, on_ground: bool) !void {
         const entries = (try models.begin(slot, entity)) orelse return;
-        const given = self.deps.dropped.givenId(entity);
+        const given = self.deps.dropped.givenIdAt(slot);
         const warm = try self.ultrawarm(body.world);
         for (entries) |entry| {
             var left = entry.classes;
@@ -382,7 +381,7 @@ pub const ItemTick = struct {
         // A full stack finds out when its stack is read, once there is something to merge with.
         // Only those within it merge: the rest are passed over before they are put in order.
         const within: entities.Feet = .{ .low = .{ body.position[0] - 0.75, body.position[1] - 0.25, body.position[2] - 0.75 }, .high = .{ body.position[0] + 0.75, body.position[1] + 0.25, body.position[2] + 0.75 } };
-        var merging: struct { tick: *ItemTick, entity: entities.Id, body: *entities.State, metadata: *ItemEntities.Metadata } = .{ .tick = self, .entity = entity, .body = body, .metadata = metadata };
+        var merging: struct { tick: *ItemTick, entity: entities.Id, body: *entities.State, metadata: *ItemEntities.Metadata, own: ?Own = null } = .{ .tick = self, .entity = entity, .body = body, .metadata = metadata };
         try self.deps.dropped.places.space.eachWithin(body.world, within, ItemEntities.kinds, self.nearby, &merging, struct {
             fn visit(context: *@TypeOf(merging), candidate: entities.space.Entry) anyerror!bool {
                 if (candidate.id == context.entity) return false;
@@ -390,7 +389,7 @@ pub const ItemTick = struct {
                 const at = candidate.position;
                 const here = context.body.position;
                 if (@abs(here[0] - at[0]) >= 0.75 or @abs(here[1] - at[1]) >= 0.25 or @abs(here[2] - at[2]) >= 0.75) return false;
-                return switch (try context.tick.mergeWith(context.entity, context.body.*, context.metadata, candidate)) {
+                return switch (try context.tick.mergeWith(context.entity, context.body.*, context.metadata, &context.own, candidate)) {
                     .next => false,
                     .done => true,
                 };
@@ -400,24 +399,30 @@ pub const ItemTick = struct {
 
     const Merge = enum { next, done };
 
+    /// The merging item's stack, read once a neighbour is near enough to merge, and again once a
+    /// merge changed it.
+    const Own = struct { contents: inventories.Contents, maximum: u16 };
+
     /// One neighbour, as ItemEntity.tryToMerge takes it.
-    fn mergeWith(self: *ItemTick, entity: entities.Id, body: entities.State, metadata: *ItemEntities.Metadata, candidate: entities.space.Entry) !Merge {
+    fn mergeWith(self: *ItemTick, entity: entities.Id, body: entities.State, metadata: *ItemEntities.Metadata, own: *?Own, candidate: entities.space.Entry) !Merge {
         const dropped = self.deps.dropped;
         const other_id = candidate.id;
         // The space gave its slot: it is not found again by its id.
-        const view = try dropped.readAt(other_id, candidate.slot);
+        const view = try dropped.readAt(candidate.slot);
         var other_meta = view.metadata;
         const other = view.body;
         if (!other_meta.alive or other_meta.owner != metadata.owner or other_meta.age == -32768 or other_meta.age >= 6000 or other_meta.pickup_delay == 32767) return .next;
         assert(other.world == body.world);
         if (@abs(body.position[0] - other.position[0]) >= 0.75 or @abs(body.position[1] - other.position[1]) >= 0.25 or @abs(body.position[2] - other.position[2]) >= 0.75) return .next;
-        var contents: [2]inventories.Contents = undefined;
-        try self.deps.inventories.getMany(&.{ ItemEntities.slot(body), ItemEntities.slot(other) }, &contents);
-        const first = contents[0];
-        const second = contents[1];
-        const held = first.stack orelse return error.Corrupt;
-        const maximum = try dropped.stackLimit(held);
+        if (own.* == null) {
+            const contents = try self.deps.inventories.get(ItemEntities.slot(body));
+            own.* = .{ .contents = contents, .maximum = try dropped.stackLimit(contents.stack orelse return error.Corrupt) };
+        }
+        const first = own.*.?.contents;
+        const held = first.stack.?;
+        const maximum = own.*.?.maximum;
         if (held.count >= maximum) return .done;
+        const second = try self.deps.inventories.get(ItemEntities.slot(other));
         if (second.stack == null) return error.Corrupt;
         if (!inventories.Stack.sameItem(held, second.stack.?)) return .next;
         const merged = self.deps.merging.merge(
@@ -430,6 +435,7 @@ pub const ItemTick = struct {
             .{ .slot = ItemEntities.slot(other), .revision = second.revision, .stack = if (merged.destination_is_first) remainder else merged.destination.stack },
         });
         assert(committed);
+        own.* = null;
         try dropped.restacked(entity);
         try dropped.restacked(other_id);
         metadata.revision += 1;
