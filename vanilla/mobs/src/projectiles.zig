@@ -1505,7 +1505,7 @@ pub const Projectiles = struct {
             self.waking_count += 1;
         }
         // Those due join them.
-        space.takeDue(self.now, self.kinds, self.waking, &self.waking_count);
+        try space.takeDue(self.now, self.kinds, self.waking, &self.waking_count);
     }
 
     /// A projectile as it is after a tick: a sleeper on its way along its plan, or where its sleep

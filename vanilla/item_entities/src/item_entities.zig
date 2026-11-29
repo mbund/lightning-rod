@@ -600,7 +600,7 @@ pub const ItemEntities = struct {
     /// they find near is what earlier turns this tick left there, so they look at their turn.
     pub fn wakeDue(self: *ItemEntities, tick: u64) !void {
         var found: usize = 0;
-        self.places.space.takeDue(tick, kinds, self.due_slots, &found);
+        try self.places.space.takeDue(tick, kinds, self.due_slots, &found);
         for (self.due_slots[0..found]) |due| try self.places.order.wakeSlot(due);
     }
 

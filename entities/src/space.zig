@@ -333,6 +333,8 @@ pub const Boxed = struct {
     used: bool = false,
     /// In the wheel, or taken from it as due and waiting to be placed again or taken back.
     in_wheel: bool = false,
+    /// In its lap's list rather than its tick's turn.
+    far: bool = false,
     due: bool = false,
     /// A placed entity resting until its tick: listed in the wheel alone, it keeps its place.
     resting: bool = false,
@@ -453,6 +455,11 @@ pub const Space = struct {
     link_column: Array(u32),
     /// The boxes due on each tick of a turn, in no order.
     wheels: [max_wheels][wheel_ticks]Array(u32),
+    /// The boxes due a lap or more on, by the lap they are due in: a lap of laps, past which
+    /// they wait in theirs again.
+    far: [max_wheels][wheel_ticks]Array(u32),
+    /// The lap each wheel's turns are for: what is due in a later one is in `far`.
+    lap: [max_wheels]u64 = @splat(0),
     /// The wheel each kind's sleepers are on: one per owner that sleeps its kinds, so a kind
     /// meeting its due meets only its own.
     wheel_of: [Kinds.max_kinds]u8 = @splat(no_wheel),
@@ -511,6 +518,7 @@ pub const Space = struct {
             .link_previous = try .init(allocator, pool),
             .link_column = try .init(allocator, pool),
             .wheels = undefined,
+            .far = undefined,
             .box_of = try allocator.alloc(u32, directory.capacity()),
             .rest_of = try allocator.alloc(u32, directory.capacity()),
             .spot_of = try allocator.alloc(u32, directory.capacity()),
@@ -523,6 +531,9 @@ pub const Space = struct {
         for (&self.found) |*list| list.* = try .init(allocator, pool);
         for (&self.wheels) |*wheel| for (wheel) |*turn| {
             turn.* = try .init(allocator, pool);
+        };
+        for (&self.far) |*wheel| for (wheel) |*listed| {
+            listed.* = try .init(allocator, pool);
         };
         @memset(self.noted, 0);
         @memset(self.mover_noted, 0);
@@ -1593,10 +1604,11 @@ pub const Space = struct {
         return boxed.x == xs[0] and boxed.z == zs[0] and boxed.x_count == xs[1] - xs[0] + 1 and boxed.z_count == zs[1] - zs[0] + 1;
     }
 
-    /// Into its tick's turn, which has room for it.
+    /// Into its tick's turn, or its lap's when that lap is still to come, which has room for it.
     fn enwheel(self: *Space, index: u32) void {
         const boxed = self.boxes.at(index);
         assert(!boxed.in_wheel);
+        boxed.far = self.farOff(boxed.kind, boxed.until);
         const turn = self.turnOf(boxed.kind, boxed.until);
         boxed.wheel_at = @intCast(turn.len);
         _ = turn.append(index) catch unreachable;
@@ -1607,7 +1619,7 @@ pub const Space = struct {
     fn unwheel(self: *Space, index: u32) void {
         const boxed = self.boxes.at(index);
         if (!boxed.in_wheel) return;
-        const turn = self.turnOf(boxed.kind, boxed.until);
+        const turn = self.listOf(boxed);
         const last = turn.at(turn.len - 1).*;
         if (last != index) {
             turn.at(boxed.wheel_at).* = last;
@@ -1634,11 +1646,53 @@ pub const Space = struct {
         while (owned.next()) |kind| self.wheel_of[kind] = chosen;
     }
 
-    /// The turn a kind's sleeper due at a tick goes in.
+    /// The list a kind's sleeper due at a tick goes in: its tick's turn when due in its wheel's
+    /// lap, else the lap's own, which comes down into the turns as the lap begins.
     fn turnOf(self: *Space, kind: u32, tick: u64) *Array(u32) {
         const wheel = self.wheel_of[kind];
         assert(wheel != no_wheel);
+        if (self.farOff(kind, tick)) return &self.far[wheel][(tick / wheel_ticks) % wheel_ticks];
         return &self.wheels[wheel][tick % wheel_ticks];
+    }
+
+    /// Whether a tick is in a lap after its wheel's.
+    fn farOff(self: *const Space, kind: u32, tick: u64) bool {
+        return tick / wheel_ticks > self.lap[self.wheel_of[kind]];
+    }
+
+    /// The list a box in the wheel is in.
+    fn listOf(self: *Space, boxed: *const Boxed) *Array(u32) {
+        const wheel = self.wheel_of[boxed.kind];
+        if (boxed.far) return &self.far[wheel][(boxed.until / wheel_ticks) % wheel_ticks];
+        return &self.wheels[wheel][boxed.until % wheel_ticks];
+    }
+
+    /// A wheel on to the lap of a tick: what each lap since lists comes down into its turns, so
+    /// a box is passed over at most once a lap of laps, not once a lap. One that cannot have room
+    /// stays where it is, and the lap is begun again next time.
+    fn beginLap(self: *Space, wheel: u8, now: u64) !void {
+        const target = now / wheel_ticks;
+        // Each lap's list once, so many laps on, the last of them.
+        var lap = @max(self.lap[wheel] + 1, target -| (wheel_ticks - 1));
+        while (lap <= target) : (lap += 1) {
+            const listed = &self.far[wheel][lap % wheel_ticks];
+            var at = listed.len;
+            while (at > 0) {
+                at -= 1;
+                const index = listed.at(at).*;
+                const boxed = self.boxes.at(index);
+                if (boxed.until / wheel_ticks > target) continue;
+                const turn = &self.wheels[wheel][boxed.until % wheel_ticks];
+                try turn.reserve(1);
+                // The last of the list takes its place, and was looked at already.
+                self.unwheel(index);
+                boxed.far = false;
+                boxed.wheel_at = @intCast(turn.len);
+                _ = turn.append(index) catch unreachable;
+                boxed.in_wheel = true;
+            }
+            self.lap[wheel] = lap;
+        }
     }
 
     /// A placed entity rests until a tick: it keeps its place, found as any other, and the wheel
@@ -1752,7 +1806,7 @@ pub const Space = struct {
     /// The boxes of some kinds due on a tick, their slots written to `output`. Each stays listed
     /// where it is until its kind places it again, boxed or not, which it does this tick: a box
     /// placed again in the same columns is never taken out of them.
-    pub fn takeDue(self: *Space, now: u64, kinds: Kinds, output: []u32, found: *usize) void {
+    pub fn takeDue(self: *Space, now: u64, kinds: Kinds, output: []u32, found: *usize) !void {
         // The wheels of the kinds asked, each once: no kind meets another owner's due.
         var met: [max_wheels]bool = @splat(false);
         var settled = kinds.bits.iterator(.{});
@@ -1762,6 +1816,7 @@ pub const Space = struct {
             const wheel = self.wheel_of[kind];
             if (wheel == no_wheel or met[wheel]) continue;
             met[wheel] = true;
+            try self.beginLap(wheel, now);
             self.takeDueOn(&self.wheels[wheel][now % wheel_ticks], now, kinds, output, found);
         }
     }
@@ -1795,6 +1850,9 @@ pub const Space = struct {
     pub fn overdue(self: *const Space, now: u64) bool {
         for (&self.wheels) |*wheel| for (wheel) |*turn| {
             for (0..turn.len) |at| if (self.boxes.at(turn.at(at).*).until < now) return true;
+        };
+        for (&self.far) |*wheel| for (wheel) |*listed| {
+            for (0..listed.len) |at| if (self.boxes.at(listed.at(at).*).until < now) return true;
         };
         return false;
     }
@@ -2602,9 +2660,9 @@ test "boxes are found by what meets them and by their tick, and leave when taken
     try testing.expectEqual(@as(usize, 0), found);
     var slots: [4]u32 = undefined;
     var due: usize = 0;
-    space.takeDue(104, .all, &slots, &due);
+    try space.takeDue(104, .all, &slots, &due);
     try testing.expectEqual(@as(usize, 0), due);
-    space.takeDue(105, .all, &slots, &due);
+    try space.takeDue(105, .all, &slots, &due);
     try testing.expectEqualSlices(u32, &.{seven}, slots[0..due]);
     // Due, it stays where it is until placed again: in its columns still, it is not moved.
     const index = space.box_of[seven];
@@ -2710,14 +2768,14 @@ test "a rest keeps its place, comes due by the wheel, and goes with its place" {
     try testing.expectEqualSlices(Id, &.{ 1, 2 }, try collect(space, .{ .min = .{ 0, 60, 0 }, .max = .{ 10, 70, 10 } }, &buffer));
     var due: [4]u32 = undefined;
     var found: usize = 0;
-    space.takeDue(119, .all, &due, &found);
+    try space.takeDue(119, .all, &due, &found);
     try testing.expectEqual(@as(usize, 0), found);
-    space.takeDue(120, .all, &due, &found);
+    try space.takeDue(120, .all, &due, &found);
     try testing.expectEqualSlices(u32, &.{two}, due[0..found]);
     // Due, it rests again, which settles it.
     try space.rest(two, 120, 150);
     found = 0;
-    space.takeDue(140, .all, &due, &found);
+    try space.takeDue(140, .all, &due, &found);
     try testing.expectEqualSlices(u32, &.{one}, due[0..found]);
     try testing.expect(space.unrest(one));
     try testing.expect(!space.unrest(one));
@@ -2726,7 +2784,7 @@ test "a rest keeps its place, comes due by the wheel, and goes with its place" {
     try testing.expect(space.restOf(two) == null);
     try testing.expectEqual(@as(usize, 0), space.rest_count);
     found = 0;
-    space.takeDue(150, .all, &due, &found);
+    try space.takeDue(150, .all, &due, &found);
     try testing.expectEqual(@as(usize, 0), found);
 }
 
@@ -2743,7 +2801,7 @@ test "a rest for good is in no turn, yet found as resting, and may rest until a 
     var due: [4]u32 = undefined;
     var found: usize = 0;
     // No turn lists it, whichever comes.
-    for (101..101 + wheel_ticks) |tick| space.takeDue(tick, .all, &due, &found);
+    for (101..101 + wheel_ticks) |tick| try space.takeDue(tick, .all, &due, &found);
     try testing.expectEqual(@as(usize, 0), found);
     try testing.expect(!space.overdue(1000));
     // What wakes the resting about it finds it.
@@ -2760,12 +2818,46 @@ test "a rest for good is in no turn, yet found as resting, and may rest until a 
     try testing.expectEqualSlices(u32, &.{one}, dormant.items);
     // Resting until a tick again, the wheel meets it then.
     try space.rest(one, 200, 230);
-    space.takeDue(230, .all, &due, &found);
+    try space.takeDue(230, .all, &due, &found);
     try testing.expectEqualSlices(u32, &.{one}, due[0..found]);
     try space.rest(one, 230, std.math.maxInt(u64));
     try testing.expect(space.unrest(one));
     try testing.expectEqual(@as(usize, 0), space.rest_count);
 }
+test "rests a lap or laps of laps on come due on their ticks, moved again or taken back from afar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(arena.allocator());
+    const space = &fixture.space;
+    const untils = [_]u64{ 105, 170, 163, 4199, 5000, 4296, 9001 };
+    var slots: [untils.len]u32 = undefined;
+    for (untils, &slots, 0..) |until, *slot, at| {
+        try fixture.insert(@intCast(at + 1), .{ 5 + @as(f64, @floatFromInt(at)), 64, 5 });
+        slot.* = fixture.directory.slotOf(@intCast(at + 1)).?;
+        try space.rest(slot.*, 100, until);
+    }
+    var seen: [untils.len]u64 = @splat(0);
+    var due: [8]u32 = undefined;
+    var tick: u64 = 101;
+    while (tick <= 10_000) : (tick += 1) {
+        // Moved nearer from afar, and taken back from afar.
+        if (tick == 3000) try space.rest(slots[4], tick, 3010);
+        if (tick == 3000) try testing.expect(space.unrest(slots[6]));
+        var found: usize = 0;
+        try space.takeDue(tick, .all, &due, &found);
+        for (due[0..found]) |slot| {
+            const at = std.mem.indexOfScalar(u32, &slots, slot).?;
+            try testing.expectEqual(@as(u64, 0), seen[at]);
+            seen[at] = tick;
+            try testing.expect(space.unrest(slot));
+        }
+        try testing.expect(!space.overdue(tick + 1));
+    }
+    try testing.expectEqualSlices(u64, &.{ 105, 170, 163, 4199, 3010, 4296, 0 }, &seen);
+    try testing.expectEqual(@as(usize, 0), space.rest_count);
+}
+
 test "the dormant about a box are its resting and its boxes, each once" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

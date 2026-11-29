@@ -71,7 +71,7 @@ const Fixture = struct {
         const random = self.random.random();
         var due: [256]u32 = undefined;
         var found: usize = 0;
-        self.entities.places.space.takeDue(self.now, .all, &due, &found);
+        try self.entities.places.space.takeDue(self.now, .all, &due, &found);
         for (due[0..found]) |slot| {
             const placed = try self.trackingPlace(slot);
             _ = self.entities.places.space.unbox(slot);
