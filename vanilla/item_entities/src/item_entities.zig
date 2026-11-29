@@ -208,6 +208,10 @@ pub const ItemEntities = struct {
     moved: lightning_rod.system.IndexSet,
     /// The slots of items whose records no longer hold them, for the checkpoint to write and no other.
     dirty_slots: lightning_rod.system.IndexSet,
+    /// Where asked, the slots of items ItemEntity.tick marked needing sync this tick, in fluid or
+    /// with their motion much changed: for a replication that sends them as vanilla does.
+    needs_sync: lightning_rod.system.IndexSet,
+    track_sync: bool = false,
     /// Where every entity in memory is, the order they tick in, and the columns that tick,
     /// shared by every kind.
     places: *entities.Places,
@@ -301,6 +305,7 @@ pub const ItemEntities = struct {
             .changes = try .init(allocator, bound),
             .moved = try .init(allocator, bound),
             .dirty_slots = try .init(allocator, bound),
+            .needs_sync = try .init(allocator, bound),
             .items = try .init(allocator, deps.entities, kinds),
             .asleep_ids = try .init(allocator, &deps.entities.pool, bound),
             .due_slots = try allocator.alloc(u32, bound),

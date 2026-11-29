@@ -42,6 +42,9 @@ pub const ItemReplication = struct {
         pickup_events: usize = 1024,
         /// Keep a hash of every packet queued, for runs to be compared by.
         trace_sends: bool = false,
+        /// Send items as vanilla's ServerEntity does, for measuring against: on their interval of
+        /// 20, their motion as it changes, and at once when ItemEntity.tick marks one needing sync.
+        vanilla_sync: bool = false,
     };
 
     pub const Dependencies = struct {
@@ -77,6 +80,7 @@ pub const ItemReplication = struct {
     /// How every stack shows changed this tick: each item visited sends its stack again.
     restyled: bool = false,
     listener: inventories.Inventories.Listener,
+    vanilla_sync: bool = false,
     /// The batch of items in hand: their stacks, read for those that send one.
     reads: [batch_max]Read = undefined,
     read_count: usize = 0,
@@ -98,11 +102,15 @@ pub const ItemReplication = struct {
             .identity = identity,
             // A client steps an item itself: otherwise than the server where it lands, by its
             // release's drag and stops, and at rest on its own tick count.
-            .client = .{ .simulates = .{ .models = .{ .phases = 4, .rule_sets = ItemPhysics.rule_sets, .rules = ItemPhysics.rulesOf } } },
+            .client = if (config.vanilla_sync) .{ .unpredictable = .{ .update_interval = 20, .track_deltas = true } } else .{ .simulates = .{ .models = .{ .phases = 4, .rule_sets = ItemPhysics.rule_sets, .rules = ItemPhysics.rulesOf } } },
             .data_bytes = dataBytes,
             .personalized = personalized,
         });
-        if (deps.item_tick) |item_tick| item_tick.client_models = &self.sync.models.?;
+        if (deps.item_tick) |item_tick| if (self.sync.models) |*models| {
+            item_tick.client_models = models;
+        };
+        self.vanilla_sync = config.vanilla_sync;
+        deps.dropped.track_sync = config.vanilla_sync;
         deps.inventories.listen(&self.listener);
         return self;
     }
@@ -183,6 +191,7 @@ pub const ItemReplication = struct {
             try self.visit(slots[0..count]);
         }
         try self.sync.finish();
+        dropped.needs_sync.clear();
     }
 
 
@@ -248,8 +257,10 @@ pub const ItemReplication = struct {
                 .id = self.deps.entities.directory.entry(slot).id,
                 .data = data,
                 .changed = tracking.changed(slot) != null,
-                // A sleeper moves only when it wakes, which stirs it.
-                .resting = dropped.asleep_ids.contains(self.deps.entities.directory.entry(slot).id),
+                .impulse = self.vanilla_sync and dropped.needs_sync.contains(slot),
+                // A sleeper moves only when it wakes, which stirs it. Vanilla's sends its moves of
+                // nothing all the same.
+                .resting = !self.vanilla_sync and dropped.asleep_ids.contains(self.deps.entities.directory.entry(slot).id),
             });
         }
     }

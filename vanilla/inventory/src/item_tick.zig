@@ -327,7 +327,14 @@ pub const ItemTick = struct {
         // again by the currents where it ended up.
         if (metadata.alive) {
             var again = body;
-            _ = try self.deps.physics.push(&level, &again, try self.ultrawarm(body.world));
+            const around = try self.deps.physics.push(&level, &again, try self.ultrawarm(body.world));
+            // ItemEntity.tick: needsSync, in fluid or moving otherwise by a tenth of a block.
+            if (dropped.track_sync) {
+                const started = view.body.velocity;
+                var change: f64 = 0;
+                for (again.velocity, started) |now, was| change += (now - was) * (now - was);
+                if (around.water > 0 or around.lava > 0 or change > 0.01) dropped.needs_sync.insert(at);
+            }
             if (!std.meta.eql(again, body)) {
                 try dropped.moveAt(entity, at, body, again);
                 metadata.revision += 1;
