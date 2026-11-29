@@ -337,6 +337,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             yaw: i8 = 0,
             pitch: i8 = 0,
             head_yaw: i8 = 0,
+            /// Whether its head turned since its view began: until then every viewer has it as its
+            /// spawn gave it, so catching up leaves it out, as for items, whose heads never turn.
+            head_turned: bool = false,
             velocity: [3]f64 = .{ 0, 0, 0 },
             /// The tick ServerEntity.tickCount counts from: the ticks since it, wrapping, are the
             /// entity's age when its view began and every tick since.
@@ -1282,7 +1285,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             }
             const changes = DataChanges.fromDefaults(view.data);
             if (changes.any()) try self.deliver(self.set(caught), .{ .metadata = .{ .id = id, .data = view.data, .changes = changes } });
-            try self.deliver(self.set(caught), .{ .head = .{ .id = id, .yaw = view.head_yaw } });
+            if (view.head_turned) try self.deliver(self.set(caught), .{ .head = .{ .id = id, .yaw = view.head_yaw } });
             try self.pairEquipment(slot, self.set(caught));
             if (view.passengers.count > 0) try self.deliver(self.set(caught), .{ .passengers = .{ .id = id, .passengers = view.passengers } });
             // One that took where it is but missed its data or head is not caught up: still stale.
@@ -1364,6 +1367,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             if (@abs(@as(i32, head) - view.head_yaw) >= 1) {
                 try self.queue(slot, known, .{ .head = .{ .id = id, .yaw = head } });
                 view.head_yaw = head;
+                view.head_turned = true;
             }
         }
 
