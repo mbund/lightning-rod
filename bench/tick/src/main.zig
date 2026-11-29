@@ -156,6 +156,9 @@ const Options = struct {
     restart_gap: usize = 0,
     /// Projectile digests with their times counted from now, which a restart gap leaves alike.
     relative_digests: bool = false,
+    /// Items sent as vanilla's ServerEntity sends them, to hold what is sent to: on their interval
+    /// and whenever ItemEntity.tick marks them needing sync.
+    vanilla_item_sync: bool = false,
     /// MiB of memory entity state lives in, every kind's tables together: past it, the server stops.
     entity_memory: ?usize = null,
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
@@ -354,7 +357,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             lightning_rod.plugin.configured(vanilla.ProjectileReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.ItemEntities, .{ .sleep = !options.no_item_sleep }),
             lightning_rod.plugin.configured(vanilla.MobReplication, .{ .trace_sends = options.digest }),
-            lightning_rod.plugin.configured(vanilla.ItemReplication, .{ .trace_sends = options.digest }),
+            lightning_rod.plugin.configured(vanilla.ItemReplication, .{ .trace_sends = options.digest, .vanilla_sync = options.vanilla_item_sync }),
             lightning_rod.plugin.configured(vanilla.ExperienceReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.BoatReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(Inventories, .{ .cache_items = 10 }),
@@ -612,6 +615,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     packets = 0;
     recipients = 0;
     // Every thread's, the store's readers among them.
+    measuring = true;
+    defer measuring = false;
     var process_cpus: u64 = 0;
     for (0..options.samples) |sample| {
         const cpu = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
@@ -679,6 +684,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     const tick_ns = tick_time / ticks;
     try writer.print("{s: <10} {d: >7} {d: >7} {d: >11.2} {d: >11.2} {d: >11.2} {d: >10.2} {d: >12.2}\n", .{ @tagName(mode), count, maximum, @as(f64, @floatFromInt(cpus[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(walls[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(tick_ns)) / 1000, @as(f64, @floatFromInt(packets)) / @as(f64, @floatFromInt(ticks)), @as(f64, @floatFromInt(recipients)) / @as(f64, @floatFromInt(ticks)) });
     try writer.print("  process_cpu={d:.2}us/tick (every thread)\n", .{@as(f64, @floatFromInt(process_cpus)) / @as(f64, @floatFromInt(ticks)) / 1000});
+    try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
+    if (packet_counts) |counts| for (counts, packet_bytes, 0..) |sent, bytes, packet| if (sent > 0) try writer.print("  packet 0x{x:0>2}: {d} {d} bytes\n", .{ packet, sent, bytes });
     var resting: usize = 0;
     var ticked: usize = 0;
     for (0..mobs.active.count) |active_at| {
@@ -723,6 +730,12 @@ var checking_tracking = false;
 /// Each player's stream of packets so far, hashed, when digests are asked: what clients receive,
 /// however replication groups its sends.
 var wire_streams: []u64 = &.{};
+/// Packets clients got by id, when asked, measured ticks and the rest alike.
+var packet_counts: ?[256]u64 = null;
+var packet_bytes: [256]u64 = @splat(0);
+/// Bytes every client got over the measured ticks, every packet's, for runs to be held to.
+var measured_bytes: u64 = 0;
+var measuring = false;
 /// Bytes of credit a client gets back each tick, when it reads more slowly than it is sent to.
 var client_bytes: ?usize = null;
 
@@ -787,6 +800,11 @@ fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const
         var pieces = sessions.Pieces.of(packet);
         while (pieces.next()) |bytes| {
             packets.* += 1;
+            if (measuring) measured_bytes += bytes.len * packet.recipients.len;
+            if (packet_counts) |*counts| {
+                counts[packetId(bytes)] += packet.recipients.len;
+                packet_bytes[packetId(bytes)] += bytes.len * packet.recipients.len;
+            }
             recipients.* += packet.recipients.len;
             if (wire_streams.len != 0) {
                 // The bench's boss bar shows its tick times, which no two runs share.
@@ -861,6 +879,10 @@ pub fn main(init: std.process.Init) !void {
             options.restart_at = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--restart-gap=")) {
             options.restart_gap = try std.fmt.parseInt(usize, argument[14..], 10);
+        } else if (std.mem.eql(u8, argument, "--packet-counts")) {
+            packet_counts = @splat(0);
+        } else if (std.mem.eql(u8, argument, "--vanilla-item-sync")) {
+            options.vanilla_item_sync = true;
         } else if (std.mem.eql(u8, argument, "--relative-digests")) {
             options.relative_digests = true;
         } else if (std.mem.startsWith(u8, argument, "--item-checkpoints=")) {

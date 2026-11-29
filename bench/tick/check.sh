@@ -2,7 +2,7 @@
 # The standard check for a change to the simulation: the working tree against a git ref, the
 # same way every time.
 #
-#   bench/tick/check.sh [--ref REF] [--out DIR] [--rounds N] [--cases a,b,...] [all|digests|oracle|matrix|wire]
+#   bench/tick/check.sh [--ref REF] [--out DIR] [--rounds N] [--cases a,b,...] [all|digests|oracle|matrix|wire|bandwidth]
 #
 #   digests  Sleeping entities' state matches every tick: with sleep and without, and against REF;
 #            and idle mobs, sheep among them, as the herd and in full, and skeletons shooting at
@@ -10,9 +10,11 @@
 #   oracle   Tracking holds to the brute-force rule every tick (--check-tracking) in mixed scenes.
 #   matrix   Per tick, by alternating rounds: CPU and wall time, and instructions, loads, L1 and
 #            L2 misses when perf can count them. No kind may get slower than REF.
-#   all      The three, in that order (the default).
+#   all      The three, then bandwidth (the default).
 #   wire     What every client receives matches REF byte for byte, tick for tick: for a change that
 #            must not alter replication. Not part of all, as many changes alter it on purpose.
+#   bandwidth  What clients receive of item scenes is no more than vanilla's ServerEntity would
+#            send them, items on its own schedule.
 #
 # REF defaults to HEAD, so a run measures what is not committed yet. It is built in its own
 # worktree under DIR and kept there for the next run. A REF older than the bench's own flags
@@ -36,7 +38,7 @@ while [ $# -gt 0 ]; do
         --out) out=$2; shift 2 ;;
         --rounds) rounds=$2; shift 2 ;;
         --cases) only=$2; shift 2 ;;
-        all | digests | oracle | matrix | wire) mode=$1; shift ;;
+        all | digests | oracle | matrix | wire | bandwidth) mode=$1; shift ;;
         -h | --help) sed -n '2,23p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -217,6 +219,22 @@ if [ "$mode" = all ] || [ "$mode" = matrix ]; then
         done
     done
     say "matrix: per tick; compare rounds of one side with the other, not across machines or power modes"
+fi
+
+# What clients receive, held to what vanilla's ServerEntity would send them of the same scene: items
+# then go on its interval of 20 and whenever ItemEntity.tick marks them needing sync, none asleep.
+# Every byte of every packet over the measured ticks counts, spawns and chunks alike on both sides.
+if [ "$mode" = all ] || [ "$mode" = bandwidth ]; then
+    bytes() { bench "$@" 2>&1 | grep -o 'bytes=[0-9.]*' | cut -d= -f2; }
+    for scene in "--ground=2048" "--loop=1024" "--drops=256 --drop-edits=2"; do
+        # shellcheck disable=SC2086
+        ours=$(bytes "$new" --players=1 --mode=idle --stream --ticks=200 --samples=1 $scene)
+        # shellcheck disable=SC2086
+        vanilla=$(bytes "$new" --players=1 --mode=idle --stream --ticks=200 --samples=1 $scene --vanilla-item-sync --no-item-sleep)
+        verdict=$(awk -v ours="$ours" -v vanilla="$vanilla" 'BEGIN { if (ours == "" || vanilla == "") print "missing"; else if (ours + 0 <= vanilla + 0) print "within"; else print "over" }')
+        say "bandwidth $scene: $ours bytes/tick, vanilla $vanilla: $verdict"
+        if [ "$verdict" != within ]; then failed=1; fi
+    done
 fi
 
 if [ $failed -ne 0 ]; then
