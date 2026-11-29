@@ -12,9 +12,12 @@
 //! handled, so the next tick is the first it shows in.
 //!
 //! An exact state, a teleport, anchors the entity to the server tick that held it, and so does a
-//! spawn, by where it is alone, as it rounds the velocity and puts the entity in the air. From there
-//! each of the client's ticks must equal the server's next. A motion packet changes how it moves,
-//! not when, so its stretch goes on; any other packet for it ends the stretch.
+//! spawn, by where it is alone, as it rounds the velocity and puts the entity in the air. A relative
+//! move or a position sync anchors it by where it is alone too, its motion left: against the server
+//! with a tolerance, a relative move's rounding puts it on no tick of the server's, and it anchors to
+//! the tick its clock says. From there each of the client's ticks must equal the server's next. A
+//! motion packet changes how it moves, not when, so its stretch goes on; any other packet for it ends
+//! the stretch.
 const std = @import("std");
 
 pub const State = struct {
@@ -139,6 +142,21 @@ pub const Server = struct {
 
     /// The tick that held a state nearest `near`, or only where it was unless `whole`: a resting
     /// entity holds one for many.
+    /// As `holding`, for a client moved by a rounded delta: the tick nearest `near` whose place is
+    /// within a 4096th of a block on each axis of where it was put.
+    fn holdingWithin(self: *const Server, id: i32, state: State, near: i64) ?u64 {
+        const list = self.by_id.get(id) orelse return null;
+        var best: ?u64 = null;
+        for (list.items) |item| {
+            const placed = for (item.state.position, state.position) |a, b| {
+                if (@abs(State.float(a) - State.float(b)) > 1.0 / 4096.0) break false;
+            } else true;
+            if (!placed) continue;
+            if (best == null or @abs(@as(i64, @intCast(item.tick)) - near) < @abs(@as(i64, @intCast(best.?)) - near)) best = item.tick;
+        }
+        return best;
+    }
+
     fn holding(self: *const Server, id: i32, state: State, whole: bool, near: ?i64) ?u64 {
         const list = self.by_id.get(id) orelse return null;
         var best: ?u64 = null;
@@ -164,9 +182,9 @@ fn parseState(fields: *std.mem.TokenIterator(u8, .scalar)) !State {
     return .{ .position = bits[0..3].*, .velocity = bits[3..6].*, .on_ground = ground[0] == '1' };
 }
 
-/// What a packet a client handled did to an entity: put it exactly, spawned it, changed how it
-/// moves, or anything else.
-const PacketKind = enum { exact, spawn, motion, other };
+/// What a packet a client handled did to an entity: put it exactly, spawned it, moved it and left
+/// how it moves, changed how it moves, or anything else.
+const PacketKind = enum { exact, spawn, moved, motion, other };
 
 const Record = union(enum) {
     tick: struct { tick: u64, id: i32, state: State },
@@ -185,7 +203,7 @@ fn parseClient(line: []const u8) !Record {
     if (std.mem.eql(u8, tag, "p")) {
         const kind = fields.next() orelse return error.Corrupt;
         const id = try std.fmt.parseInt(i32, fields.next() orelse return error.Corrupt, 10);
-        const parsed: PacketKind = if (std.mem.eql(u8, kind, "teleport")) .exact else if (std.mem.eql(u8, kind, "spawn")) .spawn else if (std.mem.eql(u8, kind, "motion")) .motion else .other;
+        const parsed: PacketKind = if (std.mem.eql(u8, kind, "teleport")) .exact else if (std.mem.eql(u8, kind, "spawn")) .spawn else if (std.mem.eql(u8, kind, "move") or std.mem.eql(u8, kind, "sync")) .moved else if (std.mem.eql(u8, kind, "motion")) .motion else .other;
         return .{ .packet = .{ .tick = tick, .kind = parsed, .id = id, .state = try parseState(&fields) } };
     }
     if (std.mem.eql(u8, tag, "r")) return .{ .removed = .{ .tick = tick, .id = try std.fmt.parseInt(i32, fields.next() orelse return error.Corrupt, 10) } };
@@ -236,8 +254,10 @@ pub fn compare(allocator: std.mem.Allocator, server: *const Server, client: []co
             if (server.by_id.get(packet.id) == null) continue;
             report.anchors += 1;
             const near: ?i64 = if (offset) |value| @as(i64, @intCast(packet.tick)) + value else null;
-            const server_tick = server.holding(packet.id, packet.state, packet.kind == .exact, near);
-            if (previous) |entry| try settle(allocator, &report, server, entry.value, packet.state, limit);
+            const held = server.holding(packet.id, packet.state, packet.kind == .exact, near);
+            // Moved by a rounded delta, it is near the server's and on none of its ticks.
+            const server_tick: ?u64 = held orelse if (packet.kind == .moved and tolerance != null and near != null) server.holdingWithin(packet.id, packet.state, near.?) else null;
+            if (previous) |entry| try settle(allocator, &report, server, entry.value, .{ .state = packet.state, .moved = packet.kind == .moved }, limit);
             const anchored = server_tick orelse {
                 report.unmatched += 1;
                 continue;
@@ -283,17 +303,32 @@ pub fn compare(allocator: std.mem.Allocator, server: *const Server, client: []co
 
 /// A stretch, ended by the next exact state, `corrected`, or by something else: where it strayed
 /// counts unless that state excuses it, and motion apart that never showed is noted.
-fn settle(allocator: std.mem.Allocator, report: *Report, server: *const Server, stretch: Stretch, corrected: ?State, limit: usize) !void {
+/// The packet that ended a stretch and put the entity somewhere: exactly, or moved by a delta,
+/// which puts it within a 4096th of a block on each axis and leaves how it moves.
+const Correction = struct {
+    state: State,
+    moved: bool,
+
+    fn puts(self: Correction, held: State) bool {
+        if (!self.moved) return self.state.eql(held);
+        for (self.state.position, held.position) |a, b| {
+            if (@abs(@as(f64, @bitCast(a)) - @as(f64, @bitCast(b))) > 1.0 / 4096.0) return false;
+        }
+        return true;
+    }
+};
+
+fn settle(allocator: std.mem.Allocator, report: *Report, server: *const Server, stretch: Stretch, corrected: ?Correction, limit: usize) !void {
     const divergence = stretch.strayed orelse {
         if (stretch.moved_apart != null) report.latent += 1;
         return;
     };
-    if (corrected) |state| {
-        if (state.eql(divergence.server)) {
+    if (corrected) |fix| {
+        if (fix.puts(divergence.server)) {
             report.shown += 1;
             return;
         }
-        if (server.at(divergence.id, divergence.server_tick - 1)) |before| if (state.eql(before)) {
+        if (server.at(divergence.id, divergence.server_tick - 1)) |before| if (fix.puts(before)) {
             report.late += 1;
             return;
         };
@@ -431,4 +466,28 @@ test "a stray its motion is put right for on the tick it strayed came a tick lat
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 0), report.strayed);
     try std.testing.expectEqual(@as(u64, 1), report.late);
+}
+
+test "a relative move anchors where it is alone, to the tick the clock says where its rounding is on none" {
+    const allocator = std.testing.allocator;
+    var server = try serverFalling(allocator);
+    defer server.deinit(allocator);
+    var client: std.ArrayList(u8) = .empty;
+    defer client.deinit(allocator);
+    var buffer: [256]u8 = undefined;
+    try anchor(allocator, &client, 100, falling[0]);
+    // Moved to an 8192th off where the server had it on tick 11, its motion as it had it: on none
+    // of the server's ticks, so the clock the first anchor set puts it on 11.
+    var moved = falling[1];
+    moved[1] += 1.0 / 8192.0;
+    const written = traced(&buffer, "", 101, 5, moved);
+    try client.appendSlice(allocator, "p 101 move ");
+    try client.appendSlice(allocator, written[std.mem.indexOfScalar(u8, written, ' ').? + 1 ..]);
+    try client.appendSlice(allocator, traced(&buffer, "t ", 102, 5, falling[2]));
+    var report = try compare(allocator, &server, client.items, 4, 1.0 / 16.0);
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 2), report.anchors);
+    try std.testing.expectEqual(@as(u64, 0), report.unmatched);
+    try std.testing.expectEqual(@as(u64, 1), report.compared);
+    try std.testing.expectEqual(@as(u64, 0), report.strayed);
 }
