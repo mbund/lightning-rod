@@ -110,7 +110,7 @@ const Scene = struct {
                 .world = world,
                 .position = .{ 0.5, 66, 10.5 + at },
                 .velocity = .{ 1.1 + 0.1 * at, 0.3, 0.05 * at },
-                .owner = player,
+                .owner = .{ .player = player },
                 .stack = .{ .item = try self.deps.items.define("minecraft:arrow"), .count = 1 },
             });
         }
