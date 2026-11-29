@@ -48,12 +48,11 @@ pub const BoatReplication = struct {
         const self = try allocator.create(BoatReplication);
         const owned = deps.boats.deps.entities;
         self.* = .{ .deps = deps, .tracker = try deps.tracking.register(.{ .kinds = deps.boats.kinds }), .sync = undefined };
-        self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity() }, .{
+        self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, .{
             .kind = self,
             .write_data = writeData,
             .body = body,
             .identity = identity,
-            .before = byId,
             .passengers = passengers,
             // A client eases a boat toward what it is sent: InterpolationHandler.
             .client = .{ .unpredictable = .{ .update_interval = update_interval } },
@@ -80,7 +79,8 @@ pub const BoatReplication = struct {
         for (boats.replicated.values()) |slot| self.sync.mark(@intCast(slot));
         boats.replicated.clear();
         const directory = &boats.deps.entities.directory;
-        for (self.sync.collect()) |slot| {
+        var visiting = try self.sync.collect();
+        while (visiting.next()) |slot| {
             const entry = directory.entry(slot);
             if (boats.boats.slotOf(entry.id) != slot) continue;
             const stored = boats.boats.ptr(slot);
@@ -108,11 +108,6 @@ pub const BoatReplication = struct {
         try self.sync.finish();
     }
 
-    /// Boats by id, the order they are walked in.
-    fn byId(self: *BoatReplication, a: u32, b: u32) bool {
-        const directory = &self.deps.boats.deps.entities.directory;
-        return directory.entry(a).id < directory.entry(b).id;
-    }
 };
 
 /// The entity data packet's entries for a boat, the same in every release.

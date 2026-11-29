@@ -71,6 +71,8 @@ const Fixture = struct {
     /// Corrections clients were sent: exact states, and motion alone.
     sent_exact: usize = 0,
     sent_motion: usize = 0,
+    /// Slots the last tick's visit gave.
+    visits: usize = 0,
 
     fn init(self: *Fixture, allocator: std.mem.Allocator, count: usize, seed: u64) !void {
         const selected = comptime definitions: {
@@ -107,7 +109,7 @@ const Fixture = struct {
         try self.players.rebuildIndexes();
         self.tracking = try Tracking.init(allocator, .{}, .{ .entities = owned, .players = &self.players });
         const tracker = try self.tracking.register(.{ .kinds = .of(&.{Drifter.kind}), .range = 64 });
-        self.sync = try .init(allocator, .{ .visits = true }, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool, .slots = self.slots }, .{ .kind = self, .write_data = Drifter.writeData, .body = body, .identity = identity, .client = .{ .simulates = .{ .models = .{ .phases = Drifter.phases } } }, .before = before });
+        self.sync = try .init(allocator, .{ .visits = true }, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool, .slots = self.slots, .directory = &owned.directory }, .{ .kind = self, .write_data = Drifter.writeData, .body = body, .identity = identity, .client = .{ .simulates = .{ .models = .{ .phases = Drifter.phases } } } });
         self.seen = try allocator.alloc(Seen, count * self.slots);
         @memset(self.seen, .{});
         self.truth = try allocator.alloc(Model, self.slots);
@@ -134,13 +136,21 @@ const Fixture = struct {
         self.service.credit[index].store(generation << 32 | sessions.Service.active | (if (room) self.service.config.credit_bytes else 0), .release);
     }
 
-    fn before(self: *Fixture, a: u32, b: u32) bool {
-        return self.entities.directory.entry(a).id < self.entities.directory.entry(b).id;
-    }
-
     fn kick(self: *Fixture) [3]f64 {
         const random = self.random.random();
         return .{ (random.float(f64) - 0.5) * 0.8, 0, (random.float(f64) - 0.5) * 0.8 };
+    }
+
+    /// A drifter at rest where it is put.
+    fn add(self: *Fixture, at: [3]f64) !void {
+        const id = self.next_id;
+        self.next_id += 1;
+        const slot = try self.entities.enter(id, Drifter.kind);
+        try self.entities.places.insert(id, 0, at, .{ .kind = Drifter.kind, .half_width = 0.25, .height = 0.5 });
+        self.truth[slot] = .{ .position = at, .velocity = @splat(0), .on_ground = true };
+        self.data[slot] = .{};
+        self.knocked[slot] = false;
+        try self.live.append(self.allocator, id);
     }
 
     /// Drifters come and go and change their data, and the server knocks some.
@@ -221,7 +231,10 @@ const Fixture = struct {
         try self.sync.begin();
         var changes = self.tracking.changesOf(0);
         while (changes.next()) |change| if (change.gone) try self.sync.gone(change.slot);
-        for (self.sync.collect()) |slot| {
+        var visiting = try self.sync.collect();
+        self.visits = 0;
+        while (visiting.next()) |slot| {
+            self.visits += 1;
             const entry = self.entities.directory.entry(slot);
             if (entry.id == 0 or entry.retired) continue;
             try self.sync.update(slot, .{ .id = entry.id, .data = self.data[slot], .changed = self.tracking.changed(slot) != null, .impulse = self.knocked[slot] });
@@ -360,6 +373,33 @@ test "clients that step a kind have their class's model to the bit, and it is ne
         }
         // Clients computed most ticks themselves, put right now and then, sometimes by their motion alone.
         try std.testing.expect(fixture.sent_exact > 0 and fixture.sent_motion > 0);
+    }
+}
+
+test "entities owed to clients without room are passed over until they have room" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(arena.allocator(), 2, 5);
+    const count = 400;
+    for (0..count) |index| try fixture.add(.{ @as(f64, @floatFromInt(index % 20)) - 10, 64, @as(f64, @floatFromInt(index / 20)) - 10 });
+    for (0..fixture.records.len) |client| fixture.open(client, false);
+    // All are new to both: the first tick takes each, and none goes.
+    try fixture.step();
+    try std.testing.expectEqual(@as(usize, count), fixture.visits);
+    // Owed only to clients with no room: once each is refused, the rest wait without a look.
+    for (0..20) |_| {
+        try fixture.step();
+        try std.testing.expect(fixture.visits <= 2 * (sessions.Service.batch_max + 1));
+        try fixture.check();
+    }
+    // With room, every one reaches both, as it is.
+    for (0..fixture.records.len) |client| fixture.open(client, true);
+    for (0..20) |_| try fixture.step();
+    try fixture.check();
+    for (fixture.live.items) |id| {
+        const slot = fixture.entities.directory.slotOf(id).?;
+        for (0..fixture.records.len) |client| try std.testing.expect(fixture.seen[client * fixture.slots + slot].known);
     }
 }
 

@@ -65,12 +65,11 @@ pub const ExperienceReplication = struct {
             .targets = try allocator.alloc(sessions.Service.Target, players),
             .deliveries = try allocator.alloc(sessions.Service.Delivery, players),
         };
-        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity() }, .{
+        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, .{
             .kind = self,
             .write_data = writeData,
             .body = body,
             .identity = identity,
-            .before = byId,
             // A client eases an orb toward what it is sent, and moves it toward its own view of the
             // nearest player.
             .client = .{ .unpredictable = .{ .update_interval = update_interval } },
@@ -103,7 +102,8 @@ pub const ExperienceReplication = struct {
         for (experience.replicated.values()) |slot| self.sync.mark(@intCast(slot));
         experience.replicated.clear();
         const directory = &experience.deps.entities.directory;
-        for (self.sync.collect()) |slot| {
+        var visiting = try self.sync.collect();
+        while (visiting.next()) |slot| {
             const entry = directory.entry(slot);
             if (experience.orbs.slotOf(entry.id) != slot) continue;
             const stored = experience.orbs.ptr(slot);
@@ -139,11 +139,6 @@ pub const ExperienceReplication = struct {
         };
     }
 
-    /// Orbs in the order they were walked by, their ids.
-    fn byId(self: *ExperienceReplication, a: u32, b: u32) bool {
-        const directory = &self.deps.experience.deps.entities.directory;
-        return directory.entry(a).id < directory.entry(b).id;
-    }
 
     /// Each player's experience bar, when it changed or the client is new to it.
     fn sendExperience(self: *ExperienceReplication) !void {

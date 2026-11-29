@@ -91,12 +91,11 @@ pub const ItemReplication = struct {
             .collections = try .init(allocator, &deps.entities.pool),
             .listener = .{ .context = self, .function = slotChanged },
         };
-        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity() }, .{
+        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity(), .directory = &deps.entities.directory }, .{
             .kind = self,
             .write_data = writeData,
             .body = body,
             .identity = identity,
-            .before = byId,
             // A client steps an item itself: otherwise than the server where it lands, by its
             // release's drag and stops, and at rest on its own tick count.
             .client = .{ .simulates = .{ .models = .{ .phases = 4, .rule_sets = ItemPhysics.rule_sets, .rules = ItemPhysics.rulesOf } } },
@@ -173,23 +172,19 @@ pub const ItemReplication = struct {
         while (changes.next()) |change| {
             if (self.deps.entities.directory.entry(change.slot).retired) try self.sync.gone(change.slot);
         }
-        const visited = self.sync.collect();
-        // As many as the inventories hold at once.
+        var visiting = try self.sync.collect();
+        // As many as the inventories hold at once, taken as the sends before them leave room.
         const limit = @min(batch_max, self.deps.inventories.cache.entries.len, self.deps.inventories.items.entries.len);
-        var at: usize = 0;
-        while (at < visited.len) {
-            const count = @min(limit, visited.len - at);
-            try self.visit(visited[at..][0..count]);
-            at += count;
+        var slots: [batch_max]u32 = undefined;
+        while (true) {
+            var count: usize = 0;
+            while (count < limit) : (count += 1) slots[count] = visiting.next() orelse break;
+            if (count == 0) break;
+            try self.visit(slots[0..count]);
         }
         try self.sync.finish();
     }
 
-    /// Items in id order, the order they were walked by.
-    fn byId(self: *ItemReplication, a: u32, b: u32) bool {
-        const directory = &self.deps.entities.directory;
-        return directory.entry(a).id < directory.entry(b).id;
-    }
 
     /// Up to a batch of items: the stacks of those that send one read at once, then each sent.
     fn visit(self: *ItemReplication, slots: []const u32) !void {

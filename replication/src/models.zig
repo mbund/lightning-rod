@@ -255,8 +255,26 @@ pub const Models = struct {
     pub fn present(self: *const Models, slot: u32, among: bit_sets.Set) Classes {
         var classes: Classes = 0;
         var anyone = false;
-        for (0..self.row_words) |at| anyone = anyone or among.wordAt(at) != 0;
+        var count: usize = 0;
+        for (0..self.row_words) |at| {
+            const word = among.wordAt(at);
+            anyone = anyone or word != 0;
+            count += @popCount(word);
+        }
         if (!anyone) return 0;
+        // Fewer viewers than classes: each viewer's own class, found directly.
+        if (count < self.classCount()) {
+            for (0..self.row_words) |at| {
+                var word = among.wordAt(at);
+                while (word != 0) : (word &= word - 1) {
+                    const bit = word & (~word +% 1);
+                    const class = self.classOf(slot, at * 64 + @ctz(word));
+                    // As `viewersOf` has it: only one its class's rules row holds.
+                    if (self.ruleRow(class / self.config.phases)[at] & bit != 0) classes |= @as(Classes, 1) << @intCast(class);
+                }
+            }
+            return classes;
+        }
         for (0..self.classCount()) |class| {
             const viewers = self.viewersOf(slot, @intCast(class), among, self.scratch);
             if (viewers.any()) classes |= @as(Classes, 1) << @intCast(class);

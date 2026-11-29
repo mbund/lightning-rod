@@ -43,12 +43,11 @@ pub const ProjectileReplication = struct {
         const self = try allocator.create(ProjectileReplication);
         self.* = .{ .deps = deps, .sync = undefined };
         try deps.projectiles.track(deps.tracking);
-        self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = deps.projectiles.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity() }, .{
+        self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = deps.projectiles.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity(), .directory = &deps.entities.directory }, .{
             .kind = self,
             .write_data = writeData,
             .body = body,
             .identity = identity,
-            .before = byId,
             // A client flies an arrow as the server does, from its spawn's rounded velocity.
             .client = .{ .simulates = .{} },
         });
@@ -76,7 +75,8 @@ pub const ProjectileReplication = struct {
         // One whose path met a body: whether it is still, which the sync looks at while it is.
         for (projectiles.uncertain.values()) |slot| self.sync.mark(@intCast(slot));
         const directory = &self.deps.entities.directory;
-        for (self.sync.collect()) |slot| {
+        var visiting = try self.sync.collect();
+        while (visiting.next()) |slot| {
             const entry = directory.entry(slot);
             if (entry.id == 0 or entry.retired or !projectiles.holds(slot)) continue;
             const seen = (try projectiles.shown(slot)) orelse continue;
@@ -105,11 +105,6 @@ pub const ProjectileReplication = struct {
         try self.sync.finish();
     }
 
-    /// Projectiles in id order, the order they were walked by.
-    fn byId(self: *ProjectileReplication, a: u32, b: u32) bool {
-        const directory = &self.deps.entities.directory;
-        return directory.entry(a).id < directory.entry(b).id;
-    }
 
     fn writeData(_: *ProjectileReplication, entries: *entity_sync.Entries, data: ArrowData, changes: Sync.DataChanges) !void {
         if (changes.contains(.critical)) try entries.putByte(8, @intFromBool(data.critical));
