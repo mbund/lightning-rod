@@ -79,6 +79,8 @@ const Options = struct {
     /// Items lying on the ground around the players a third of a block apart, nine kinds in turn,
     /// aged to last, as mc-server-bench's items scenario lays them.
     ground: usize = 0,
+    /// Items carried round mc-server-bench's water loop for good, never picked up nor merged.
+    loop: usize = 0,
     /// How many of the nine kinds the ground items take in turn: with fewer, neighbours merge.
     ground_kinds: usize = 9,
     /// Ticks the ground items have before measuring, to settle and reach their clients.
@@ -218,6 +220,66 @@ fn groundCover(simulation: *Simulation, world: u32, x: i32, z: i32, covered: boo
     }
     const state = if (covered) game_data.registry.blockStateId(in_ground[kind - 1 - above.len]).? else game_data.registry.blockStateId("minecraft:dirt").?;
     try chunks.setBlock(world, .{ .x = x, .y = 64, .z = z }, @intCast(state));
+}
+
+/// mc-server-bench's item loop: a channel a block wide round a square of 10 by 10, over blue ice,
+/// in glass, in four stretches of water each from a sign, so the water flows one way round and
+/// carries the items on for good. Its base is its north-west corner, in the air off the players.
+const loop_length = 36;
+const loop_base: [3]i32 = .{ 12, 68, 12 };
+
+fn loopCell(index: usize) [2]i32 {
+    const i: i32 = @intCast(index % loop_length);
+    if (i < 10) return .{ i, 0 };
+    if (i < 19) return .{ 9, i - 9 };
+    if (i < 28) return .{ 27 - i, 9 };
+    return .{ 0, 36 - i };
+}
+
+fn buildLoop(simulation: *Simulation, world: u32) !void {
+    const Fill = struct { from: [3]i32, to: [3]i32, state: []const u8 };
+    var fills: [16]Fill = undefined;
+    const walls = [_]Fill{
+        .{ .from = .{ -1, -1, -1 }, .to = .{ 10, -1, 10 }, .state = "minecraft:glass" },
+        .{ .from = .{ 0, -1, 0 }, .to = .{ 9, -1, 9 }, .state = "minecraft:blue_ice" },
+        .{ .from = .{ -1, 0, -1 }, .to = .{ 10, 0, -1 }, .state = "minecraft:glass" },
+        .{ .from = .{ -1, 0, 10 }, .to = .{ 10, 0, 10 }, .state = "minecraft:glass" },
+        .{ .from = .{ -1, 0, 0 }, .to = .{ -1, 0, 9 }, .state = "minecraft:glass" },
+        .{ .from = .{ 10, 0, 0 }, .to = .{ 10, 0, 9 }, .state = "minecraft:glass" },
+        .{ .from = .{ 1, 0, 1 }, .to = .{ 8, 0, 8 }, .state = "minecraft:glass" },
+        .{ .from = .{ -1, 1, -1 }, .to = .{ 10, 1, 10 }, .state = "minecraft:glass" },
+    };
+    @memcpy(fills[0..walls.len], &walls);
+    // Each stretch: a sign, which items pass and water does not, then the source flowing on.
+    for ([_]usize{ 4, 13, 22, 31 }, 0..) |at, n| {
+        const sign = loopCell(at);
+        const source = loopCell(at + 1);
+        fills[walls.len + 2 * n] = .{ .from = .{ sign[0], 0, sign[1] }, .to = .{ sign[0], 0, sign[1] }, .state = "minecraft:oak_sign[rotation=0,waterlogged=false]" };
+        fills[walls.len + 2 * n + 1] = .{ .from = .{ source[0], 0, source[1] }, .to = .{ source[0], 0, source[1] }, .state = "minecraft:water[level=0]" };
+    }
+    const chunks = simulation.get(Chunks);
+    for (fills) |fill| {
+        const state: u16 = @intCast(game_data.registry.blockStateId(fill.state) orelse return error.UnknownBlockState);
+        var x = fill.from[0];
+        while (x <= fill.to[0]) : (x += 1) {
+            var y = fill.from[1];
+            while (y <= fill.to[1]) : (y += 1) {
+                var z = fill.from[2];
+                while (z <= fill.to[2]) : (z += 1) try chunks.setBlock(world, .{ .x = loop_base[0] + x, .y = loop_base[1] + y, .z = loop_base[2] + z }, state);
+            }
+        }
+    }
+}
+
+/// Where loop item `index` starts: spread round the channel, a quarter of a block apart in a place.
+fn loopPosition(index: usize) [3]f64 {
+    const cell = loopCell(index);
+    const offset = @as(f64, @floatFromInt(index / loop_length % 4)) * 0.25 - 0.375;
+    return .{
+        @as(f64, @floatFromInt(loop_base[0] + cell[0])) + 0.5 + offset,
+        @as(f64, @floatFromInt(loop_base[1])) + 0.1,
+        @as(f64, @floatFromInt(loop_base[2] + cell[1])) + 0.5 + offset,
+    };
 }
 
 /// The block a drop on the platform stands on.
@@ -440,6 +502,24 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         // Settled, through their first merge checks and their first sending, before measuring.
         for (0..options.ground_settle) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
     }
+    if (options.loop > 0) {
+        try buildLoop(simulation, spawn_world);
+        // The water flows its stretches out before the items come.
+        for (0..100) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+        const dropped = simulation.get(vanilla.ItemEntities);
+        const cobblestone = try simulation.get(vanilla.Items).define("minecraft:cobblestone");
+        // All in one tick, 128 at a time, as mc-server-bench's plugin summons them.
+        var requests: [128]vanilla.ItemEntities.Spawn = undefined;
+        var made: [128]u64 = undefined;
+        var index: usize = 0;
+        while (index < options.loop) {
+            const batch = @min(requests.len, options.loop - index);
+            for (requests[0..batch], index..) |*request, at| request.* = .{ .world = spawn_world, .position = loopPosition(at), .stack = .{ .item = cobblestone, .count = 1 }, .metadata = .{ .age = -32767, .pickup_delay = 32767 } };
+            try dropped.createMany(requests[0..batch], made[0..batch]);
+            index += batch;
+        }
+        for (0..options.ground_settle) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+    }
     if (options.drops > 0) {
         const dropped = simulation.get(vanilla.ItemEntities);
         const stone = try simulation.get(vanilla.Items).define("minecraft:stone");
@@ -585,7 +665,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     // Cows walk into sections they have not read yet, so only a world without them is steady.
     // Items streaming through caches smaller than they are read on purpose, as are columns streamed.
     // Items kept awake read their stacks every tick.
-    if (!options.stream and !options.no_item_sleep and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
+    if (!options.stream and !options.no_item_sleep and options.loop == 0 and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
     const snapshots = simulation.metrics.snapshot(stages);
     std.mem.sort(u64, cpus, {}, std.sort.asc(u64));
     std.mem.sort(u64, walls, {}, std.sort.asc(u64));
@@ -741,6 +821,8 @@ pub fn main(init: std.process.Init) !void {
             options.ground_blocks = true;
         } else if (std.mem.startsWith(u8, argument, "--ground-kinds=")) {
             options.ground_kinds = std.math.clamp(try std.fmt.parseInt(usize, argument[15..], 10), 1, 9);
+        } else if (std.mem.startsWith(u8, argument, "--loop=")) {
+            options.loop = try std.fmt.parseInt(usize, argument[7..], 10);
         } else if (std.mem.startsWith(u8, argument, "--ground=")) {
             options.ground = try std.fmt.parseInt(usize, argument[9..], 10);
         } else if (std.mem.startsWith(u8, argument, "--skeletons=")) {
