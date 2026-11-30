@@ -39,6 +39,7 @@ const Probe = struct {
         metrics: *lightning_rod.metrics.Registry,
     };
     const Phase = enum { loading, reloading, resumed, complete };
+    const Told = struct { handle: sessions.Handle, ticks: u8 = 0 };
     const blocks = [_][]const u8{ "minecraft:gold_block", "minecraft:diamond_block" };
     const saved_bytes = player_names.len * @sizeOf(u128);
 
@@ -46,6 +47,9 @@ const Probe = struct {
     phase: Phase = .loading,
     positioned: bool = false,
     ready: u2 = 0,
+    /// Players whose client says it has all its terrain, until what the server knows it sent says
+    /// so too: that is told once a tick, and a client may answer its last chunk before it is.
+    telling: [player_names.len]?Told = @splat(null),
     uuids: [player_names.len]u128 = @splat(0),
     ticks: u64 = 0,
     configuring_ticks: u64 = 0,
@@ -80,23 +84,43 @@ const Probe = struct {
         if (player.handle == null or !std.meta.eql(player.handle.?, handle) or player.stage != .ready) return error.ReloadPlayerNotReady;
         const name = player.name[0..player.name_len];
         const index: u1 = if (std.mem.eql(u8, name, player_names[0])) 0 else if (std.mem.eql(u8, name, player_names[1])) 1 else return error.UnexpectedReloadPlayer;
-        const visibility = self.deps.streaming.snapshotVisibility();
-        const center = visibility.viewCenter(handle.index);
-        for (0..2 * render_distance + 1) |z| for (0..2 * render_distance + 1) |x| {
-            const at: Streaming.Position = .{ .x = center.x + @as(i32, @intCast(x)) - render_distance, .z = center.z + @as(i32, @intCast(z)) - render_distance };
-            if (!Streaming.Horizon.contains(render_distance, center, at)) continue;
-            if (!visibility.visible(handle.index, player, player.world, at.x, at.z)) return error.ReloadTerrainIncomplete;
-        };
-        if (self.ready & (@as(u2, 1) << index) != 0) return error.DuplicateReloadReadiness;
-        self.ready |= @as(u2, 1) << index;
-        if (self.phase == .loading) {
+        if (self.ready & (@as(u2, 1) << index) != 0 or self.telling[index] != null) return error.DuplicateReloadReadiness;
+        if (self.phase != .loading and self.phase != .resumed) return error.UnexpectedReloadReadiness;
+        self.telling[index] = .{ .handle = handle };
+        return .handled;
+    }
+
+    /// Takes the players whose terrain is told, by what the server knows it sent.
+    fn told(self: *Probe) !void {
+        for (&self.telling, 0..) |*waiting, index| {
+            const pending = waiting.* orelse continue;
+            const player = &self.deps.players.records[pending.handle.index];
+            if (player.handle == null or !std.meta.eql(player.handle.?, pending.handle)) return error.ReloadLostPlayer;
+            if (!self.terrainSent(pending.handle, player)) {
+                if (pending.ticks == 20) return error.ReloadTerrainIncomplete;
+                waiting.* = .{ .handle = pending.handle, .ticks = pending.ticks + 1 };
+                continue;
+            }
+            waiting.* = null;
+            self.ready |= @as(u2, 1) << @intCast(index);
+            if (self.phase != .loading) continue;
             self.uuids[index] = player.uuid;
             if (self.ready == std.math.maxInt(u2)) {
                 self.phase = .reloading;
                 try self.deps.reload.stage(id);
             }
-        } else if (self.phase != .resumed) return error.UnexpectedReloadReadiness;
-        return .handled;
+        }
+    }
+
+    fn terrainSent(self: *Probe, handle: sessions.Handle, player: *const Players.Player) bool {
+        const visibility = self.deps.streaming.snapshotVisibility();
+        const center = visibility.viewCenter(handle.index);
+        for (0..2 * render_distance + 1) |z| for (0..2 * render_distance + 1) |x| {
+            const at: Streaming.Position = .{ .x = center.x + @as(i32, @intCast(x)) - render_distance, .z = center.z + @as(i32, @intCast(z)) - render_distance };
+            if (!Streaming.Horizon.contains(render_distance, center, at)) continue;
+            if (!visibility.visible(handle.index, player, player.world, at.x, at.z)) return false;
+        };
+        return true;
     }
 
     pub fn checkpoint(self: *Probe, space: lightning_rod.storage.Space) !void {
@@ -108,6 +132,7 @@ const Probe = struct {
 
     pub fn tick(self: *Probe) !void {
         if (self.phase == .complete) return;
+        try self.told();
         var present: [player_names.len]?*Players.Player = @splat(null);
         var count: usize = 0;
         for (self.deps.players.records) |*player| {
