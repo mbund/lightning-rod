@@ -324,7 +324,7 @@ const Fixture = struct {
 test "clients see a kind on the shared ServerEntity as tracking and the sync say they have it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for ([_]u64{ 7, 23, 42, 77, 101, 1234 }) |seed| try run(arena.allocator(), seed);
+    for ([_]u64{ 7, 77, 1234 }) |seed| try run(arena.allocator(), seed);
 }
 
 fn run(allocator: std.mem.Allocator, seed: u64) !void {

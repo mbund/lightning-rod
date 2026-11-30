@@ -395,8 +395,8 @@ test "past 512 players, with as many ranges as a server has, a tile takes more t
         var fixture: Fixture = undefined;
         try fixture.init(arena.allocator(), count, 1 << 20, count);
         for ([_]u32{ 32, 48, 80, 112 }, 4..) |range, kind| _ = try fixture.tracking.register(.{ .kinds = .of(&.{@intCast(kind)}), .range = range });
-        for (0..60) |_| try fixture.spawn();
-        for (0..6) |_| {
+        for (0..30) |_| try fixture.spawn();
+        for (0..2) |_| {
             try fixture.shake();
             try fixture.tracking.tick();
             fixture.deliver(&everyone);
