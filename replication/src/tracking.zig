@@ -958,22 +958,22 @@ pub const Tracking = struct {
         const x = column_x >> 3;
         const z = column_z >> 3;
         if (self.findTile(world, x, z)) |found| return found;
-        // A power of two, so no tile straddles a page it fits in, and one that does not starts one.
-        if (self.tile_stride == 0) self.tile_stride = try std.math.ceilPowerOfTwo(usize, tile_columns * self.group_count * 2 * self.words);
+        // Whole pairs of rows, each a power of two, so no pair straddles a page.
+        if (self.tile_stride == 0) self.tile_stride = tile_columns * self.group_count * 2 * self.words;
         if (self.tiles.count == self.config.tiles) try self.dropEmptyTiles();
         if (self.tiles.count == self.config.tiles) return error.TrackingTilesExhausted;
         self.tile_generation +%= 1;
         if (self.tile_generation == 0) self.tile_generation = 1;
         const index = try self.tiles.add(.{ .world = world, .x = x, .z = z, .generation = self.tile_generation });
         errdefer self.tiles.remove(index);
-        try self.tile_masks.ensureFilled((@as(usize, index) + 1) * self.tile_stride, 0);
-        // Past 512 players a tile takes more than a page: a page of it at a time.
-        const stride = self.tile_stride;
-        const piece = @min(stride, @TypeOf(self.tile_masks).per_page);
-        var cleared: usize = 0;
-        while (cleared < stride) : (cleared += piece) {
-            const start = @as(usize, index) * stride + cleared;
-            @memset(self.tile_masks.run(start, start + piece).?, 0);
+        try self.tile_masks.ensure((@as(usize, index) + 1) * self.tile_stride);
+        // A tile may span pages: what is in each page at a time.
+        const end = (@as(usize, index) + 1) * self.tile_stride;
+        var start = @as(usize, index) * self.tile_stride;
+        while (start < end) {
+            const stop = @min(end, (start / @TypeOf(self.tile_masks).per_page + 1) * @TypeOf(self.tile_masks).per_page);
+            @memset(self.tile_masks.run(start, stop).?, 0);
+            start = stop;
         }
         self.tile_buckets.at(self.tileBucketOf(tileKey(world, x, z))).* = .{ .key = tileKey(world, x, z), .at = index };
         self.stats.tiles_made += 1;

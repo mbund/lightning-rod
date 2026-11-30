@@ -92,6 +92,23 @@ pub const Entities = struct {
         /// Memory entity state lives in: every table, of every kind, draws whole pages from it.
         /// The one bound: memory used up, the server stops cleanly, as vanilla runs out of heap.
         memory: usize = 64 * 1024 * 1024,
+
+        /// Memory for tracking's tiles at most, whatever the slots.
+        const tiles_memory_max = 256 * 1024 * 1024;
+
+        /// The policy for a server with this many player slots, on top of the default for the
+        /// entities themselves. Tracking keeps a bit for every slot in each tile it has masks for, in
+        /// two rows per range for 64 columns, vanilla having five ranges. Players apart each have a
+        /// tile of their own at least, so there is one for each slot while that fits the most tiles
+        /// may take. Past it, more players apart than tiles fit exhausts the memory.
+        pub fn forPlayers(slots: usize) Configuration {
+            assert(slots != 0);
+            const words = std.math.ceilPowerOfTwo(usize, std.math.divCeil(usize, slots, 64) catch unreachable) catch unreachable;
+            const tile_bytes = 64 * 5 * 2 * words * 8;
+            const tiles_bytes: usize = @min(slots * tile_bytes, tiles_memory_max);
+            const player_bytes = slots * 6 * words * 8;
+            return .{ .memory = std.mem.alignForward(usize, 64 * 1024 * 1024 + tiles_bytes + player_bytes, pool.page_bytes) };
+        }
     };
 
     /// Memory each entity takes at the least, across its directory entry, its row and its place.
@@ -663,4 +680,14 @@ test "network ids of players and entities never meet, and entities keep the phas
         // A varint of two bytes for the first of them.
         try std.testing.expectEqual(slot <= 12_262, id < 1 << 14);
     }
+}
+
+test "memory for more players grows with the rows they take and is whole pages" {
+    var last: usize = 0;
+    for ([_]usize{ 1, 64, 65, 512, 513, 1024, 2048, 5000, 65_536 }) |slots| {
+        const config = Entities.Configuration.forPlayers(slots);
+        try std.testing.expect(config.memory >= last and config.memory % pool.page_bytes == 0);
+        last = config.memory;
+    }
+    try std.testing.expect(Entities.Configuration.forPlayers(32).memory >= (Entities.Configuration{}).memory);
 }

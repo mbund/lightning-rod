@@ -104,6 +104,7 @@ pub fn main(init: std.process.Init) !void {
             lightning_rod.plugin.configured(Streaming, .{ .prefetch = prefetch, .hull = hull }),
             lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = max_players, .render_distance = render_distance, .simulation_distance = simulation_distance }),
             lightning_rod.plugin.configured(Chunks, chunk_configuration),
+            lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(max_players)),
             lightning_rod.plugin.configured(vanilla.Tracking, vanilla.Tracking.Configuration{ .range_percentage = range_percentage }),
         }),
         lightning_rod.plugin.configured(AllOperators, .{}),

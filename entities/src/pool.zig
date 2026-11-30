@@ -136,7 +136,9 @@ pub fn Array(comptime T: type) type {
 
         /// At least `count` values, those added undefined.
         pub fn ensure(self: *Self, count: usize) !void {
-            while (self.len < count) _ = try self.grow();
+            if (count <= self.len) return;
+            try self.reserve(count - self.len);
+            self.len = count;
         }
 
         /// Room for `extra` more, pages taken if need be, its length unchanged.
