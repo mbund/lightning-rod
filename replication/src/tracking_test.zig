@@ -192,8 +192,8 @@ const Fixture = struct {
     fn deliver(self: *Fixture, accept: *const fn (usize) bool) void {
         const tracking = self.tracking;
         const words = tracking.row_words;
-        var spawned: [8]usize = undefined;
-        var removed: [8]usize = undefined;
+        var spawned: [32]usize = undefined;
+        var removed: [32]usize = undefined;
         for (0..tracking.tracker_count) |tracker| {
             var changes = tracking.changesOf(@intCast(tracker));
             while (changes.next()) |change| {
@@ -385,5 +385,22 @@ test "entities asleep along paths are answered by their boxes, the kind asked on
         }
         // Both ways of answering were asked of.
         try std.testing.expect(boxed > 300 and unsure > 0);
+    }
+}
+
+test "past 512 players, with as many ranges as a server has, a tile takes more than a page" {
+    for ([_]usize{ 512, 513, 641 }) |count| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var fixture: Fixture = undefined;
+        try fixture.init(arena.allocator(), count, 1 << 20, count);
+        for ([_]u32{ 32, 48, 80, 112 }, 4..) |range, kind| _ = try fixture.tracking.register(.{ .kinds = .of(&.{@intCast(kind)}), .range = range });
+        for (0..60) |_| try fixture.spawn();
+        for (0..6) |_| {
+            try fixture.shake();
+            try fixture.tracking.tick();
+            fixture.deliver(&everyone);
+            try fixture.tracking.check();
+        }
     }
 }

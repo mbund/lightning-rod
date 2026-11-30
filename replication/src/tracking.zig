@@ -946,7 +946,7 @@ pub const Tracking = struct {
         const x = column_x >> 3;
         const z = column_z >> 3;
         if (self.findTile(world, x, z)) |found| return found;
-        // A power of two, so no tile straddles a page.
+        // A power of two, so no tile straddles a page it fits in, and one that does not starts one.
         if (self.tile_stride == 0) self.tile_stride = try std.math.ceilPowerOfTwo(usize, tile_columns * self.group_count * 2 * self.words);
         if (self.tiles.count == self.config.tiles) try self.dropEmptyTiles();
         if (self.tiles.count == self.config.tiles) return error.TrackingTilesExhausted;
@@ -955,7 +955,14 @@ pub const Tracking = struct {
         const index = try self.tiles.add(.{ .world = world, .x = x, .z = z, .generation = self.tile_generation });
         errdefer self.tiles.remove(index);
         try self.tile_masks.ensureFilled((@as(usize, index) + 1) * self.tile_stride, 0);
-        @memset(self.tileMasks(index), 0);
+        // Past 512 players a tile takes more than a page: a page of it at a time.
+        const stride = self.tile_stride;
+        const piece = @min(stride, @TypeOf(self.tile_masks).per_page);
+        var cleared: usize = 0;
+        while (cleared < stride) : (cleared += piece) {
+            const start = @as(usize, index) * stride + cleared;
+            @memset(self.tile_masks.run(start, start + piece).?, 0);
+        }
         self.tile_buckets.at(self.tileBucketOf(tileKey(world, x, z))).* = .{ .key = tileKey(world, x, z), .at = index };
         self.stats.tiles_made += 1;
         for (0..self.deps.players.records.len) |player| {
@@ -963,11 +970,6 @@ pub const Tracking = struct {
             self.answerTile(index, player, self.anchor_x[player], self.anchor_z[player], self.anchor_reach[player]);
         }
         return index;
-    }
-
-    fn tileMasks(self: *const Tracking, tile: u32) []u64 {
-        const start = @as(usize, tile) * self.tile_stride;
-        return self.tile_masks.run(start, start + self.tile_stride).?;
     }
 
     /// A column's yes row and edge row of one range.
