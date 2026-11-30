@@ -492,6 +492,14 @@ pub const Pool = struct {
         return null;
     }
 
+    pub fn audienceFree(self: *Pool, io: std.Io) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const free = self.audiences_in_use < self.audiences.len;
+        std.debug.assert(free == (self.free_audiences.findFirstSet() != null));
+        return free;
+    }
+
     pub fn reserveAudience(self: *Pool, io: std.Io, length: usize) ?AudienceWriter {
         std.debug.assert(length > 0 and length <= self.recipients_per_page);
         self.mutex.lockUncancelable(io);

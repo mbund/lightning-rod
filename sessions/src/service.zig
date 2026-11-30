@@ -21,6 +21,10 @@ pub const Instrumentation = struct {
     credit_waits: metrics.Counter = .{},
     credit_wait: metrics.Counter = .{},
     slow_clients: metrics.Counter = .{},
+    pool_waits: metrics.Counter = .{},
+    pool_wait: metrics.Counter = .{},
+    slots_refused: metrics.Counter = .{},
+    audiences_refused: metrics.Counter = .{},
 
     pub fn init(registry: ?*metrics.Registry, namespace: []const u8) !Instrumentation {
         const owner = registry orelse return .{};
@@ -35,6 +39,10 @@ pub const Instrumentation = struct {
             .credit_waits = try owner.counter(.{ .namespace = namespace, .name = "credit_waits", .description = "Sends that waited for the worker to give back credit a client was taking" }),
             .credit_wait = try owner.counter(.{ .namespace = namespace, .name = "credit_wait", .description = "Time sends waited for credit", .unit = .nanoseconds }),
             .slow_clients = try owner.counter(.{ .namespace = namespace, .name = "slow_clients", .description = "Connections backpressured as their output stopped moving, once a tick" }),
+            .pool_waits = try owner.counter(.{ .namespace = namespace, .name = "pool_waits", .description = "Sends that waited for the worker to give back room in the output pool" }),
+            .pool_wait = try owner.counter(.{ .namespace = namespace, .name = "pool_wait", .description = "Time sends waited for room in the output pool", .unit = .nanoseconds }),
+            .slots_refused = try owner.counter(.{ .namespace = namespace, .name = "slots_refused", .description = "Sends the output pool had no packets or bytes for, having waited what a tick may" }),
+            .audiences_refused = try owner.counter(.{ .namespace = namespace, .name = "audiences_refused", .description = "Sends the output pool had no audience for, having waited what a tick may" }),
         };
     }
 };
@@ -135,6 +143,9 @@ pub const Service = struct {
     returned: []std.atomic.Value(u64),
     /// What each connection waited for credit this tick, under `publication`.
     waits: []Wait,
+    pool_wait: PoolWait = .{},
+    /// The thread of the tick under way, the only one that waits for room in the pool, or none.
+    tick_thread: std.atomic.Value(std.Thread.Id) = .init(0),
     /// Whether the worker runs on a thread of its own, which gives credit back while a send
     /// waits for it. Without one, nothing would, so a send short of credit never waits.
     concurrent: std.atomic.Value(bool) = .init(false),
@@ -514,6 +525,14 @@ pub const Service = struct {
         return .{ .owner = self, .reservation = reservation, .bytes = reservation.bytes };
     }
 
+    /// As `reserve`, waiting in a tick for what the pool lacks.
+    pub fn reserveWaiting(self: *Service, length: usize) SendError!Packet {
+        return self.reserve(length) catch |err| switch (err) {
+            error.Backpressured => if (self.awaitPool(.{ .packets = &.{length} })) self.reserve(length) else err,
+            else => err,
+        };
+    }
+
     pub fn reserveMany(self: *Service, length: usize, packets: []Packet) SendError!usize {
         assert(packets.len <= batch_max);
         if (self.stopping.load(.acquire)) return error.Closed;
@@ -854,6 +873,7 @@ pub const Service = struct {
         var moved = start;
         var taken = self.output.ready.head.load(.acquire);
         var returned = self.returned[handle.index].load(.acquire);
+        var looks: u32 = 0;
         while (true) {
             const value = self.credit[handle.index].load(.acquire);
             if (value >> 32 != handle.generation or value & active == 0) return false;
@@ -879,8 +899,107 @@ pub const Service = struct {
                 self.instruments.credit_wait.add(moment - start);
                 return false;
             }
-            std.atomic.spinLoopHint();
+            pause(&looks);
         }
+    }
+
+    /// What the output pool may lack for a send.
+    pub const Room = union(enum) {
+        audience,
+        /// Packets of these lengths, all of them.
+        packets: []const usize,
+    };
+
+    /// What a tick waited for room in the output pool, all its sends together.
+    pub const PoolWait = struct {
+        epoch: u64 = std.math.maxInt(u64),
+        waited_ns: u64 = 0,
+    };
+
+    fn fits(self: *Service, room: Room) bool {
+        return switch (room) {
+            .audience => self.output.pool.audienceFree(self.io),
+            .packets => |lengths| self.output.fit(lengths) == lengths.len,
+        };
+    }
+
+    /// Waits, in a tick, for room the worker gives back as it takes what was published: true once
+    /// there is room. What others could take meanwhile, so the caller asks for it again, once. It
+    /// gives up when the worker took nothing for `stall_ns`, as when what is held is the caller's
+    /// own, and refuses at once for the rest of a tick that waited `wait_budget_ns`. Only the
+    /// thread of the tick waits, holding no lock: background work tries again later.
+    pub fn awaitPool(self: *Service, room: Room) bool {
+        switch (room) {
+            .audience => {},
+            .packets => |lengths| {
+                assert(lengths.len > 0 and lengths.len <= batch_max);
+                for (lengths) |length| assert(length > 0 and length <= self.config.page_bytes);
+            },
+        }
+        const came = self.concurrent.load(.acquire) and self.tick_thread.load(.acquire) == std.Thread.getCurrentId() and self.poolCame(room);
+        if (!came) switch (room) {
+            .audience => self.instruments.audiences_refused.add(1),
+            .packets => self.instruments.slots_refused.add(1),
+        };
+        return came;
+    }
+
+    fn poolCame(self: *Service, room: Room) bool {
+        const epoch = self.epoch.load(.acquire);
+        assert(epoch & 1 != 0);
+        if (self.pool_wait.epoch != epoch) self.pool_wait = .{ .epoch = epoch };
+        const spent = self.pool_wait.waited_ns;
+        if (spent >= wait_budget_ns) return false;
+        // What was published goes to the worker now, rather than when the tick ends.
+        self.flushPressure();
+        const start = now(self.io);
+        var moved = start;
+        var moment = start;
+        var taken = self.output.ready.head.load(.acquire);
+        var looks: u32 = 0;
+        // Time moves on every turn, so one of the two bounds ends this.
+        const came = while (true) {
+            if (self.fits(room)) break true;
+            moment = now(self.io);
+            const head = self.output.ready.head.load(.acquire);
+            if (head != taken) {
+                taken = head;
+                moved = moment;
+            }
+            if (moment - moved >= stall_ns or spent + (moment - start) >= wait_budget_ns) break false;
+            pause(&looks);
+        };
+        const waited = now(self.io) - start;
+        // One that gave up gave up for the tick: the next would only stall as long again.
+        self.pool_wait.waited_ns = if (came) spent + waited else @max(spent + waited, wait_budget_ns);
+        assert(self.pool_wait.waited_ns >= spent);
+        self.instruments.pool_waits.add(1);
+        self.instruments.pool_wait.add(waited);
+        return came;
+    }
+
+    /// Between two looks of a wait: a few pauses while what it waits for is likely a moment away,
+    /// then the core, as the worker it waits for may need this one to run at all.
+    fn pause(looks: *u32) void {
+        if (looks.* < spin_looks) {
+            looks.* += 1;
+            for (0..look_spins) |_| std.atomic.spinLoopHint();
+        } else std.Thread.yield() catch {};
+    }
+
+    const spin_looks = 16;
+    const look_spins = 64;
+
+    /// As `reserveBatch`, waiting in a tick for what the pool lacks. Fewer than asked for, those
+    /// first, when it does not come.
+    pub fn reserveBatchWaiting(self: *Service, lengths: []const usize, packets: []Packet) SendError!usize {
+        const count = try self.reserveBatch(lengths, packets);
+        assert(count <= lengths.len);
+        if (count == lengths.len) return count;
+        // Held, these could be all the pool waits for.
+        self.cancelPackets(packets[0..count]);
+        _ = self.awaitPool(.{ .packets = lengths });
+        return self.reserveBatch(lengths, packets);
     }
 
     /// Whether a send to a connection short of credit may wait for it this tick: the worker
@@ -980,7 +1099,7 @@ pub const Service = struct {
 
     pub fn send(self: *Service, comptime implementations: anytype, comptime Encoder: type, protocol: i32, recipient: network.Handle, arguments: anytype, maximum_bytes: usize) !void {
         try self.checkRecipients(&.{recipient});
-        var packet = try self.reserve(maximum_bytes);
+        var packet = try self.reserveWaiting(maximum_bytes);
         defer packet.cancel();
         inline for (implementations) |Version| {
             if (protocol == Version.protocol_number) {
@@ -1010,7 +1129,7 @@ pub const Service = struct {
             if (protocol == Version.protocol_number) {
                 var capacity: usize = @min(maximum_bytes, 4096);
                 while (true) {
-                    var packet = try self.reserve(capacity);
+                    var packet = try self.reserveWaiting(capacity);
                     defer packet.cancel();
                     const bytes = Encoder.write(Version, packet.bytes, arguments) catch |err| {
                         if (err != error.EndOfStream or capacity == maximum_bytes) return err;
@@ -1094,7 +1213,7 @@ pub const Service = struct {
             const sizes = &scratch.sizes;
             for (0..count) |index| @memcpy(sizes[index * capacities.len ..][0..capacities.len], capacities);
             const packets = &scratch.packets;
-            const reserved = try self.reserveBatch(sizes[0 .. count * capacities.len], packets[0 .. count * capacities.len]);
+            const reserved = try self.reserveBatchWaiting(sizes[0 .. count * capacities.len], packets[0 .. count * capacities.len]);
             defer self.cancelPackets(packets[0..reserved]);
             const complete = reserved / capacities.len;
             if (complete == 0) return;
@@ -1348,6 +1467,8 @@ pub const Service = struct {
         assert(epoch & 1 == 0);
         self.publication.unlock(self.output.producer_io);
         self.tick_active = true;
+        assert(self.tick_thread.load(.acquire) == 0);
+        self.tick_thread.store(std.Thread.getCurrentId(), .release);
         var count: usize = 0;
 
         var events: usize = 0;
@@ -1525,6 +1646,8 @@ pub const Service = struct {
 
         self.input_events = &.{};
         self.tick_active = false;
+        assert(self.tick_thread.load(.acquire) == std.Thread.getCurrentId());
+        self.tick_thread.store(0, .release);
 
         while (self.staged_move) |index| {
             const move = &self.moves[index];

@@ -1641,3 +1641,99 @@ test "a prepared packet is charged the frame it goes out as" {
     // A packet that is not prepared goes out as its bytes, compressed or not.
     try std.testing.expectEqual(@as(usize, 300), endpoint.chargedLength(300, 0));
 }
+
+test "a tick waits for room in the pool while the worker gives it back, and no longer than its budget" {
+    const io = std.testing.io;
+    const Service = service_module.Service;
+    var hooks: Hooks = .{};
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 32 });
+    defer registry.deinit();
+    const endpoint = try Service.init(std.testing.allocator, io, transport(&hooks), .{ .metrics = &registry, .connections = 1, .credit_bytes = 512, .pages = 2, .page_bytes = 128, .protocols = &protocols.values, .max_input_bytes = 509 });
+    defer endpoint.deinit();
+    const lengths = [_]usize{ 128, 128 };
+    const rooms = [_]Service.Room{ .audience, .{ .packets = &lengths } };
+    const pool = endpoint.output.pool;
+    const refused = struct {
+        fn of(service: *const Service, room: Service.Room) u64 {
+            return switch (room) {
+                .audience => service.instruments.audiences_refused.value(),
+                .packets => service.instruments.slots_refused.value(),
+            };
+        }
+    }.of;
+    for (rooms) |room| {
+        // Everything of its kind held, as the worker has yet to take what was published.
+        var packets: [2]Service.Packet = undefined;
+        var count: usize = 0;
+        var writers: [64]shared.AudienceWriter = undefined;
+        std.debug.assert(pool.audiences.len <= writers.len);
+        switch (room) {
+            .audience => for (pool.audiences, writers[0..pool.audiences.len]) |_, *writer| {
+                writer.* = pool.reserveAudience(io, 1) orelse return error.NoAudience;
+            },
+            .packets => count = try endpoint.reserveBatch(&lengths, &packets),
+        }
+        const Holder = struct {
+            service: *Service,
+            held: []Service.Packet,
+            writers: []shared.AudienceWriter,
+            after_ns: u64,
+
+            fn release(self: *const @This()) void {
+                for (self.held) |*packet| packet.cancel();
+                for (self.writers) |*writer| writer.cancel(std.testing.io);
+            }
+
+            fn run(self: *const @This()) void {
+                std.Io.sleep(std.testing.io, .fromNanoseconds(self.after_ns), .awake) catch {};
+                self.release();
+            }
+        };
+        const holder: Holder = .{ .service = endpoint, .held = packets[0..count], .writers = if (room == .audience) writers[0..pool.audiences.len] else writers[0..0], .after_ns = 100 * std.time.ns_per_us };
+        const before = refused(endpoint, room);
+        // Outside a tick, without a worker, or on another thread: nothing waits.
+        try std.testing.expect(!endpoint.awaitPool(room));
+        endpoint.concurrent.store(true, .release);
+        try std.testing.expect(!endpoint.awaitPool(room));
+        endpoint.beginTick();
+        const Other = struct {
+            fn run(service: *Service, wanted: Service.Room, came: *bool) void {
+                came.* = service.awaitPool(wanted);
+            }
+        };
+        var other_came = true;
+        const other = try std.Thread.spawn(.{}, Other.run, .{ endpoint, room, &other_came });
+        other.join();
+        try std.testing.expect(!other_came);
+        try std.testing.expectEqual(before + 3, refused(endpoint, room));
+        try std.testing.expect(endpoint.pool_wait.epoch != endpoint.epoch.load(.acquire));
+        // The worker takes nothing: it gives up, and the rest of the tick refuses at once.
+        const waits = endpoint.instruments.pool_waits.value();
+        const start: u64 = @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds);
+        try std.testing.expect(!endpoint.awaitPool(room));
+        const took = @as(u64, @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)) - start;
+        try std.testing.expect(took >= Service.stall_ns);
+        try std.testing.expectEqual(waits + 1, endpoint.instruments.pool_waits.value());
+        try std.testing.expect(!endpoint.awaitPool(room));
+        try std.testing.expectEqual(waits + 1, endpoint.instruments.pool_waits.value());
+        try std.testing.expectEqual(before + 5, refused(endpoint, room));
+        endpoint.endTick(true);
+        // Other ticks: the worker gives it back while a send waits, in the first of them it gets to
+        // run in. Each tick waits again, and none past its budget but for the last look.
+        const worker = try std.Thread.spawn(.{}, Holder.run, .{&holder});
+        var came = false;
+        for (0..10_000) |_| {
+            endpoint.beginTick();
+            came = endpoint.awaitPool(room);
+            if (came) break;
+            endpoint.endTick(true);
+        }
+        worker.join();
+        try std.testing.expect(came);
+        try std.testing.expect(endpoint.pool_wait.waited_ns < Service.wait_budget_ns);
+        // With room there, it costs no wait worth the name, and what is asked for is had.
+        try std.testing.expect(endpoint.awaitPool(room));
+        endpoint.endTick(true);
+        endpoint.concurrent.store(false, .release);
+    }
+}

@@ -167,7 +167,7 @@ pub const Broadcast = struct {
         self.words = std.math.divCeil(usize, targets.len, width) catch unreachable;
         self.identity = true;
         self.epoch = self.owner.epoch.load(.acquire);
-        var writer = if (targets.len == 0) null else self.owner.output.pool.reserveAudience(self.owner.io, targets.len) orelse return error.Backpressured;
+        var writer = if (targets.len == 0) null else try self.reserveAudience(targets.len);
         defer if (writer) |*reservation| reservation.cancel(self.owner.io);
         for (targets, 0..) |target, at| {
             const index = target.handle.index;
@@ -192,6 +192,14 @@ pub const Broadcast = struct {
             self.audience = reservation.finish();
         }
         self.active = true;
+    }
+
+    /// An audience, waiting in a tick for one the worker gives back.
+    fn reserveAudience(self: *Broadcast, length: usize) !shared.AudienceWriter {
+        const pool = self.owner.output.pool;
+        if (pool.reserveAudience(self.owner.io, length)) |writer| return writer;
+        if (!self.owner.awaitPool(.audience)) return error.Backpressured;
+        return pool.reserveAudience(self.owner.io, length) orelse error.Backpressured;
     }
 
     pub fn cancel(self: *Broadcast) void {
@@ -266,7 +274,7 @@ pub const Broadcast = struct {
                         for (packets[0..reserved]) |*packet| packet.cancel();
                         self.commit();
                         self.owner.flush();
-                        reserved = self.owner.reserveBatch(capacities, packets[0..capacities.len]) catch |err| {
+                        reserved = self.owner.reserveBatchWaiting(capacities, packets[0..capacities.len]) catch |err| {
                             if (err == error.Closed) {
                                 self.whole = false;
                                 break :version;
