@@ -111,6 +111,7 @@ pub const ItemTick = struct {
     /// Sleepers an edit could change wake on the next tick to look again: the block they rest on
     /// may be gone, and they fall on their own tick of four.
     fn blocksChanged(self: *ItemTick, section: chunks.Section, edits: []const chunks.BlockEdit, _: []const u16) void {
+        if (!entities.space.holdsEntities(section.x, section.y, section.z)) return;
         const dropped = self.deps.dropped;
         // The sleepers of the sections about it, a section each way, that an edited block is near.
         const low: [3]f64 = .{ @floatFromInt((section.x - 1) * 16), @floatFromInt((section.y - 1) * 16), @floatFromInt((section.z - 1) * 16) };

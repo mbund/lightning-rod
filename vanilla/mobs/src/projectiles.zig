@@ -1088,6 +1088,7 @@ pub const Projectiles = struct {
     /// A stuck projectile whose block was edited is woken to look at it on the next tick.
     fn blocksChanged(self: *Projectiles, section: chunks.Section, edits: []const chunks.BlockEdit, _: []const u16) void {
         self.space.forget(section);
+        if (!entities.space.holdsEntities(section.x, section.y, section.z)) return;
         // Sleepers whose path the edited section reaches, within a block, look again.
         const low: [3]f64 = .{ @floatFromInt(section.x * 16 - 1), @floatFromInt(section.y * 16 - 1), @floatFromInt(section.z * 16 - 1) };
         self.rouseMeeting(section.world, .{ .low = low, .high = .{ low[0] + 18, low[1] + 18, low[2] + 18 } }, 0);

@@ -1173,7 +1173,7 @@ pub const Mobs = struct {
     /// time, with what they replaced. From the first that changes a collision shape on, every edit
     /// is kept until the next answer, so each path that recomputes can see the world as it stood.
     fn blocksChanged(self: *Mobs, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
-        if (self.active.count == 0) return;
+        if (self.active.count == 0 or !entities.space.holdsEntities(section.x, section.y, section.z)) return;
         // The window around the mob ticking shows edits as they happen.
         if (self.window_view) |window| for (edits) |edit| {
             const at: i32 = edit.index;

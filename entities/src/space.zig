@@ -149,6 +149,13 @@ pub fn coordinate(value: f64) i32 {
     return @divFloor(@as(i32, @intFromFloat(@floor(value))), 16);
 }
 
+/// Whether a section could hold an entity: none is past 30 million blocks, where nothing looks,
+/// nor past what a section's height packs. Its block coordinates then fit, as those of a section
+/// an edit names may not.
+pub fn holdsEntities(x: i32, y: i32, z: i32) bool {
+    return @abs(x) <= 1_875_000 and @abs(z) <= 1_875_000 and @abs(y) < 1 << 19;
+}
+
 /// Sections in the order vanilla keeps them in a chunk: by SectionPos.asLong, whose low 20 bits
 /// are y, so from 0 up and then the negative ones.
 pub fn sectionOrder(section: i32) u20 {
