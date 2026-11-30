@@ -1,6 +1,5 @@
 const std = @import("std");
 const vanilla = @import("vanilla");
-const Chunks = @import("chunks").Chunks;
 const Entities = @import("entities").Entities;
 const EntityId = @import("entities").Id;
 const EntityState = @import("entities").State;
@@ -14,24 +13,23 @@ const wire = @import("wire_1_21_5");
 pub const StormStick = struct {
     pub const id = "example:storm_stick";
     pub const Configuration = struct { maximum_strikes: usize = 8 };
-    pub const Dependencies = struct { enchantments: *vanilla.Enchantments.Registry, players: *Players, chunks: *Chunks, packets: *Packets, entities: *Entities };
+    pub const Dependencies = struct { enchantments: *vanilla.Enchantments.Registry, players: *Players, levels: *vanilla.Levels, packets: *Packets, entities: *Entities };
+    /// How far off a block lightning can be called down on.
+    const reach = 64;
     const Strike = struct { entity: EntityId = 0, expires: u64 = 0, body: EntityState = undefined };
     deps: Dependencies,
-    /// Traces rays through the simulation budget, eight sections at a time.
-    chunk_client: Chunks.Client,
     strikes: []Strike,
     known: []u32,
     targets: []sessions.Service.Target,
     deliveries: []sessions.Service.Delivery,
     casts: u64 = 0,
-    last: ?vanilla.raycast.Hit = null,
+    last: ?vanilla.clip.Hit = null,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*StormStick {
         if (configuration.maximum_strikes == 0) return error.InvalidConfiguration;
         const self = try allocator.create(StormStick);
         self.* = .{
             .deps = deps,
-            .chunk_client = try deps.chunks.simulation(8),
             .strikes = try allocator.alloc(Strike, configuration.maximum_strikes),
             .known = try allocator.alloc(u32, try std.math.mul(usize, configuration.maximum_strikes, deps.players.records.len)),
             .targets = try allocator.alloc(sessions.Service.Target, deps.players.records.len),
@@ -51,13 +49,17 @@ pub const StormStick = struct {
     fn cast(self: *StormStick, context: *const vanilla.enchantment_effects.UseContext) !vanilla.item_actions.Result {
         if (context.action.item.kind != game_data.registry.itemId("minecraft:stick").?) return .pass;
         const player = context.action.player;
-        const hit = try vanilla.raycast.trace(self.chunk_client, player.world, .{ .x = player.position.x, .y = player.position.y + if (player.flags.sneaking) @as(f64, 1.27) else @as(f64, 1.62), .z = player.position.z }, vanilla.raycast.direction(player.rotation), 64) orelse return .pass;
+        const level = self.deps.levels.level(player.world);
+        const eye: [3]f64 = .{ player.position.x, player.position.y + @as(f64, if (player.flags.sneaking) 1.27 else 1.62), player.position.z };
+        const view = vanilla.mth.viewVector(player.rotation.pitch, player.rotation.yaw);
+        const end: [3]f64 = .{ eye[0] + view[0] * reach, eye[1] + view[1] * reach, eye[2] + view[2] * reach };
+        const hit = try vanilla.clip.clip(&level, eye, end, .outline, .none, .{}) orelse return .pass;
         const index = for (self.strikes, 0..) |strike, index| {
             if (strike.entity == 0) break index;
         } else return .denied;
         const entity = self.deps.entities.next_id;
         if (entity > std.math.maxInt(i32)) return error.EntityIdExhausted;
-        const body: EntityState = .{ .uuid = @as(u128, entity) | (@as(u128, 0x5702) << 64), .kind = @intCast(game_data.registry.entityId("minecraft:lightning_bolt").?), .world = player.world, .position = .{ hit.position.x, hit.position.y, hit.position.z } };
+        const body: EntityState = .{ .uuid = @as(u128, entity) | (@as(u128, 0x5702) << 64), .kind = @intCast(game_data.registry.entityId("minecraft:lightning_bolt").?), .world = player.world, .position = hit.location };
         const created = try self.deps.entities.reserveIds(1);
         std.debug.assert(created == entity);
         self.strikes[index] = .{ .entity = entity, .expires = self.deps.players.ticks + 40, .body = body };

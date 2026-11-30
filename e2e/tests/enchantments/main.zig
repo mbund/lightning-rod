@@ -117,7 +117,7 @@ const Probe = struct {
             }
             try self.deps.control.send(player.handle.?, @tagName(self.phase));
         } else if (self.phase == .enchanted and self.deps.storm.casts != 0) {
-            if (self.deps.storm.casts != 1 or !std.meta.eql(self.deps.storm.last.?.block, .{ .x = target.x, .y = target.y, .z = target.z })) return error.LightningRaycastIncorrect;
+            if (self.deps.storm.casts != 1 or !std.meta.eql(self.deps.storm.last.?.cell, .{ target.x, target.y, target.z })) return error.LightningRaycastIncorrect;
             self.phase = .lightning;
             try self.deps.control.send(self.deps.players.records[0].handle.?, "lightning");
         }
