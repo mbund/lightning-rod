@@ -463,12 +463,22 @@ pub const Entities = struct {
     }
 
     /// Network ids up to this are players', their slots plus one; entities in memory take those
-    /// after `entity_ids_after`. Positive, as vanilla's are: every entity packet carries one as a
-    /// varint, three bytes for these where a negative id takes five.
-    pub const player_ids = 65536;
+    /// after `entity_ids_after`. Positive, as vanilla's are, and no higher than they must be: every
+    /// entity packet carries one as a varint, two bytes up to `two_byte_ids` and three past it, where
+    /// a negative id takes five. A server for more players than this does not start.
+    pub const player_ids = 4096;
     /// A multiple of 40 past the players', so the phases vanilla reads from an id, id % 4 for an
     /// item's motion and id % 40 for an orb's merge group, are its slot's plus one.
-    pub const entity_ids_after = 65560;
+    pub const entity_ids_after = 4120;
+    const two_byte_ids = (1 << 14) - 1;
+
+    comptime {
+        assert(entity_ids_after >= player_ids);
+        assert(entity_ids_after % 40 == 0 and entity_ids_after % 4 == 0);
+        assert(entity_ids_after - player_ids < 40);
+        // Most of the entities around a player have an id of two bytes.
+        assert(two_byte_ids - entity_ids_after >= 12_000);
+    }
 
     /// The id clients know an entity in memory by.
     pub fn networkOf(self: *const Entities, entity: Id) ?i32 {
@@ -542,7 +552,7 @@ pub const Entities = struct {
             error.EntitiesFull
         else if (self.pool.freeCount() < self.reservePages())
             error.EntityMemoryExhausted
-        else if (self.directory.high() - self.directory.free_count + 65536 > std.math.maxInt(i32))
+        else if (self.directory.high() - self.directory.free_count + entity_ids_after > std.math.maxInt(i32))
             error.NetworkIdsExhausted
         else
             null;
@@ -640,4 +650,17 @@ test "memory near full stops the server cleanly at the next tick's start" {
     while (held.pool.freeCount() >= held.reservePages()) _ = try held.pool.take();
     try held.settle();
     try std.testing.expectEqual(@as(?anyerror, error.EntityMemoryExhausted), held.stopReason());
+}
+
+test "network ids of players and entities never meet, and entities keep the phases their slots have" {
+    for ([_]u32{ 0, 1, 39, 40, 12_262, 12_263, 1 << 20 }) |slot| {
+        const id = Entities.networkOfSlot(slot);
+        try std.testing.expect(id > Entities.player_ids and id > Entities.entity_ids_after);
+        try std.testing.expectEqual(slot, Entities.slotOfNetwork(id));
+        // As of ids from 1: an item's motion goes by id % 4, an orb's merge group by id % 40.
+        try std.testing.expectEqual((slot + 1) % 4, @as(u32, @intCast(id)) % 4);
+        try std.testing.expectEqual((slot + 1) % 40, @as(u32, @intCast(id)) % 40);
+        // A varint of two bytes for the first of them.
+        try std.testing.expectEqual(slot <= 12_262, id < 1 << 14);
+    }
 }
