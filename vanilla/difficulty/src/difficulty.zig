@@ -43,10 +43,7 @@ pub const Difficulty = struct {
     views: []View = &.{},
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Difficulty {
-        const self = try allocate(allocator, configuration);
-        self.players = deps.players;
-        self.views = try allocator.alloc(View, deps.players.records.len);
-        @memset(self.views, .{});
+        const self = try allocate(allocator, configuration, deps);
         var bytes: [3]u8 = undefined;
         if (try records.Value.init(deps.storage).read(&bytes)) |length| {
             if (length != bytes.len or bytes[0] != 1 or bytes[1] > 3 or bytes[2] > 1) return error.CorruptDifficulty;
@@ -56,10 +53,11 @@ pub const Difficulty = struct {
         return self;
     }
 
-    /// The setting alone, for tools that write a world without serving it.
-    pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration) !*Difficulty {
+    /// All it holds, but what was saved.
+    pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Difficulty {
         const self = try allocator.create(Difficulty);
-        self.* = .{ .level = configuration.level, .locked = configuration.locked };
+        self.* = .{ .level = configuration.level, .locked = configuration.locked, .players = deps.players, .views = try allocator.alloc(View, deps.players.records.len) };
+        @memset(self.views, .{});
         return self;
     }
 

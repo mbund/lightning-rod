@@ -127,6 +127,9 @@ pub const LocalDifficulty = struct {
     dirty: []Column,
     dirty_count: usize = 0,
 
+    /// It reads the store only as columns come, never as it is made.
+    pub const allocate = init;
+
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*LocalDifficulty {
         if (configuration.pending == 0) return error.InvalidConfiguration;
         const self = try allocator.create(LocalDifficulty);

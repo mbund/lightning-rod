@@ -261,6 +261,9 @@ pub const Boats = struct {
     const Ticking = struct { slot: u32 };
     pub const Animation = struct { slot: u32, animation: u8 };
 
+    /// It reads the store only as columns load, never as it is made.
+    pub const allocate = init;
+
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Boats {
         const self = try allocator.create(Boats);
         const bound = deps.entities.directory.capacity();
