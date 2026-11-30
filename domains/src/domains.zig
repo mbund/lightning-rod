@@ -55,6 +55,8 @@ pub const Domains = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Domains {
         if (config.observers == 0) return error.InvalidConfiguration;
+        // The domains follow the players indexed as there: without an index they would see none.
+        std.debug.assert(deps.players.connected.positions.len == deps.players.records.len);
         const self = try allocator.create(Domains);
         errdefer allocator.destroy(self);
         var simulation = try ticking.Ticking.init(allocator, .{

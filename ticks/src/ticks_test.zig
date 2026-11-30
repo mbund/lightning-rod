@@ -34,6 +34,8 @@ const World = struct {
     fn initNamed(self: *World, allocator: std.mem.Allocator, store: *storage.Store, before: ?[]const u8) !void {
         self.player_records = .{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .position = .{ .x = 8, .y = 64, .z = 8 } }};
         self.plugin = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 2 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
+        try self.plugin.initIndexes(allocator);
+        try self.plugin.rebuildIndexes();
         self.domains = try Domains.init(allocator, .{}, .{ .players = &self.plugin });
         const workspaces = try records.Workspaces.init(allocator, store.io, .{});
         self.ticks = try Ticks.init(allocator, .{ .events = 64, .columns = 64, .column_events = 64 }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id) });

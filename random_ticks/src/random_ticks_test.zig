@@ -64,6 +64,8 @@ test "hits land on tickable cells at vanilla's rate, follow edits and read count
     const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 2 } });
     var player_records = [_]Players.Player{.{ .handle = .{ .index = 0, .generation = 1 }, .world = world, .position = .{ .x = 8, .y = 4, .z = 8 } }};
     var player_plugin: Players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try player_plugin.initIndexes(arena.allocator());
+    try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
@@ -162,6 +164,8 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
     const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 2 } });
     var player_records = [_]Players.Player{.{ .handle = .{ .index = 0, .generation = 1 }, .world = world, .position = .{ .x = 8, .y = 4, .z = 8 } }};
     var player_plugin: Players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try player_plugin.initIndexes(arena.allocator());
+    try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
