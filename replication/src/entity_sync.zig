@@ -110,6 +110,10 @@ pub fn Changes(comptime Data: type) type {
             return result;
         }
 
+        /// Every field: what one that missed any change of them needs, as a field may be back at
+        /// what a fresh entity has while the client has what it was between.
+        pub const all: Self = .{ .set = .full };
+
         /// What differs from a fresh entity's data: what pairing sends.
         pub fn fromDefaults(data: Data) Self {
             return between(.{}, data);
@@ -128,6 +132,33 @@ pub fn Changes(comptime Data: type) type {
         }
     };
 }
+
+/// What of an entity a viewer can have missed, each put right by a packet of its own.
+pub const Parts = packed struct(u8) {
+    /// Where it is, which way it faces and whether it stands, and with those its motion.
+    place: bool = false,
+    velocity: bool = false,
+    head: bool = false,
+    data: bool = false,
+    equipment: bool = false,
+    passengers: bool = false,
+    reserved: u2 = 0,
+
+    pub const whole: Parts = .{ .place = true, .velocity = true, .head = true, .data = true, .equipment = true, .passengers = true };
+
+    pub fn any(self: Parts) bool {
+        assert(self.reserved == 0);
+        return @as(u8, @bitCast(self)) != 0;
+    }
+
+    pub fn with(self: Parts, other: Parts) Parts {
+        return @bitCast(@as(u8, @bitCast(self)) | @as(u8, @bitCast(other)));
+    }
+
+    pub fn contains(self: Parts, other: Parts) bool {
+        return self.with(other) == self;
+    }
+};
 
 /// An entity data packet's list of entries, as the protocol writes it.
 const MetadataList = @typeInfo(@typeInfo(@TypeOf(wire.entityMetadata.Writer.value)).@"fn".return_type.?).error_union.payload;
@@ -356,6 +387,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             data: Data = .{},
             /// What its viewers were last told it carries.
             passengers: Passengers = .{},
+            /// What those behind on it missed, all of them together: some part while any is behind,
+            /// and none once none is.
+            owed: Parts = .{},
         };
 
         /// For kinds that visit only what has something to send: the next tick an entity's interval
@@ -398,6 +432,10 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// Players in a session and playing this tick, whom sends go to.
         playing_count: usize = 0,
         missed_any: bool = false,
+        /// What the deliveries since the last note that missed someone were of.
+        missed_parts: Parts = .{},
+        /// What was asked to be sent of the entity being updated, whoever it went to.
+        asked: Parts = .{},
         /// Whether a player is lagging this tick, as row 8 holds.
         lagging_any: bool = false,
         /// Changes of entities wanted to go, counted: whether an update sent any, which those lagging
@@ -521,7 +559,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 const slot: u32 = @intCast(at);
                 if (self.views.at(slot).id == 0 or !self.deps.tracking.known(slot).contains(moved.player)) continue;
                 if (self.views.at(slot).resting) continue;
-                self.behind(slot, self.set(alone));
+                self.behind(slot, self.set(alone), .whole);
             }
             std.log.info("event=client_resync player={d} ticks={d}", .{ moved.player, moved.ticks });
         }
@@ -543,7 +581,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// Of an entity's players, those lagging are owed it whole rather than sent its changes,
         /// so what credit they have goes to spawning the entities they lack before moving those
         /// they have. Once their output moves, they catch up with all of it.
-        fn lagBehind(self: *Self, slot: u32) void {
+        fn lagBehind(self: *Self, slot: u32, parts: Parts) void {
             const known = self.deps.tracking.known(slot);
             const lag = self.row(9);
             var anyone = false;
@@ -551,7 +589,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 word.* = known.wordAt(index) & lagging;
                 anyone = anyone or word.* != 0;
             }
-            if (anyone) self.behind(slot, self.set(lag));
+            if (anyone) self.behind(slot, self.set(lag), parts);
         }
 
         /// A tick ends: what is queued goes.
@@ -755,19 +793,24 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             return self.set(words);
         }
 
-        /// Players missed something of an entity: they are owed it whole, and a kind that visits
-        /// comes back to it, however late the miss is found.
-        fn behind(self: *Self, slot: u32, players: bit_sets.Set) void {
+        /// Players missed parts of an entity: they are owed them, and a kind that visits comes back
+        /// to it, however late the miss is found.
+        fn behind(self: *Self, slot: u32, players: bit_sets.Set, parts: Parts) void {
+            assert(parts.any());
             self.deps.tracking.missed(slot, players);
+            // One that no longer has it is owed nothing of it.
+            if (!self.deps.tracking.stale(slot).any()) return;
+            const view = self.views.at(slot);
+            view.owed = view.owed.with(parts);
             if (self.visit) |*visit| visit.owe(slot);
         }
 
         /// Deltas some players could not take: they need the entity whole.
         fn noteMissed(self: *Self, slot: u32) void {
             if (!self.missed_any) return;
-            self.behind(slot, self.set(self.missed));
-            @memset(self.missed, 0);
-            self.missed_any = false;
+            assert(self.missed_parts.any());
+            self.behind(slot, self.set(self.missed), self.missed_parts);
+            self.clearMissed();
         }
 
         /// Of `players`, those a delivery since the last note missed are behind on the entity in a
@@ -775,7 +818,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         fn behindIn(self: *Self, slot: u32, players: []const usize) void {
             if (self.missed_any) {
                 for (self.missed, players) |*word, taken| word.* &= taken;
-                if (any(self.missed)) self.behind(slot, self.set(self.missed));
+                if (any(self.missed)) self.behind(slot, self.set(self.missed), .whole);
             }
             self.clearMissed();
         }
@@ -783,6 +826,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         fn clearMissed(self: *Self) void {
             @memset(self.missed, 0);
             self.missed_any = false;
+            self.missed_parts = .{};
         }
 
         /// One entity's tick of ChunkMap.TrackedEntity and ServerEntity: removals and spawns as
@@ -816,6 +860,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 word.* &= ~lagging;
             };
             const deltas_before = self.deltas;
+            self.asked = .{};
             // LivingEntity.tick broadcast what it wears as it changed, before ServerEntity sends.
             if (subject.equipment_changed != 0) {
                 self.deltas += 1;
@@ -845,11 +890,14 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     }
                 },
             }
+            // Those behind were sent none of it, so they are owed it too.
+            const asked = self.asked;
+            if (asked.any() and tracking.stale(slot).any()) view.owed = view.owed.with(asked);
             self.noteMissed(slot);
-            if (self.lagging_any and self.deltas != deltas_before) self.lagBehind(slot);
+            if (self.lagging_any and self.deltas != deltas_before and asked.any()) self.lagBehind(slot, asked);
             if (change) |value| if (!self.personalized()) try self.join(slot, self.spec.identity(self.spec.kind, slot), view, value, &body);
+            if (tracking.stale(slot).any()) try self.catchUp(slot, view, &body) else view.owed = .{};
             self.leaving = false;
-            if (tracking.stale(slot).any()) try self.catchUp(slot, view, &body);
             // Viewers spawning it now are known once the batch goes: they count as having it.
             const joining = if (change) |value| value.spawn.any() else false;
             view.resting = subject.resting;
@@ -1242,7 +1290,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 @memset(owed, 0);
                 var each = recipients.iterator();
                 while (each.next()) |player| if (self.deps.players.records[player].handle != null) put(owed, player);
-                self.behind(slot, self.set(owed));
+                self.behind(slot, self.set(owed), .whole);
             }
             return false;
         }
@@ -1279,63 +1327,66 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             if (held != 0) try self.deliver(recipients, .{ .equipment = .{ .id = entities.Entities.networkOfSlot(slot), .mask = held } });
         }
 
-        /// Players that missed a delta get the entity as last sent to everyone: where it is, its
-        /// data and its head. One its clients step goes exactly, as each class has it, or as it is.
-        fn catchUp(self: *Self, slot: u32, view: *const View, body: *?Body) !void {
-            var stale = self.deps.tracking.stale(slot);
-            if (!stale.any()) return;
-            // Those lagging catch up once their output moves again.
-            if (self.lagging_any) {
-                const due = self.row(9);
-                var anyone = false;
-                for (due, self.row(8), 0..) |*word, lagging, index| {
-                    word.* = stale.wordAt(index) & ~lagging;
-                    anyone = anyone or word.* != 0;
-                }
-                if (!anyone) return;
-                stale = self.set(due);
-            }
-            const id = entities.Entities.networkOfSlot(slot);
+        /// Players that missed parts of an entity are sent those, as last sent to everyone, in the
+        /// batch. They count as having them from here on, as anyone sent a change does: one the
+        /// batch then misses is behind on that part again. Each part costs about what the change
+        /// missed did, so a client short of room for a while is not owed more than it can take.
+        fn catchUp(self: *Self, slot: u32, view: *View, body: *?Body) !void {
+            const tracking = self.deps.tracking;
+            const stale = tracking.stale(slot);
+            assert(stale.any());
             const caught = self.row(3);
-            @memset(caught, 0);
-            if (self.spec.client == .unpredictable) {
-                try self.deliver(stale, .{ .sync = .{ .id = id, .position = view.base, .velocity = view.velocity, .yaw = unpack(view.yaw), .pitch = unpack(view.pitch), .on_ground = view.was_on_ground } });
-                self.delivery.markReached(caught);
-            } else {
-                const now = self.bodyOf(slot, body);
-                // Removals queued go first, so those they reached are no longer behind, nor sent this.
-                try self.flushQueued();
-                if (self.models) |*models| {
-                    var classes = models.present(slot, stale);
-                    while (classes != 0) : (classes &= classes - 1) {
-                        const class: u8 = @ctz(classes);
-                        // As its class has it, unless that is not known or would look apart, as the
-                        // correction it was owed reached none of its viewers: then as it is.
-                        const held = models.modelOf(slot, view.id, class);
-                        const model = if (held != null and !held.?.apart(modelOfBody(now), models.config.tolerance, false)) held.? else fresh: {
-                            try models.assign(slot, view.id, @as(Classes, 1) << @intCast(class), modelOfBody(now));
-                            break :fresh modelOfBody(now);
-                        };
-                        try self.deliver(models.viewersOf(slot, class, stale, self.row(6)), .{ .exact = exactOfModel(id, model, now) });
-                        self.delivery.markReached(caught);
-                        // A teleport leaves the base of each where it was, and those behind may have
-                        // missed moves that set the rest's: the class's base is not known.
-                        if (model.based) try models.assign(slot, view.id, @as(Classes, 1) << @intCast(class), model.unbased());
-                    }
-                } else {
-                    try self.deliver(stale, .{ .exact = exactOfModel(id, modelOfBody(now), now) });
-                    self.delivery.markReached(caught);
-                }
+            var anyone = false;
+            // Those lagging catch up once their output moves again, and those its removal is queued
+            // for are sent nothing more of it.
+            for (caught, self.row(8), self.row(1), 0..) |*word, lagging, removing, index| {
+                word.* = stale.wordAt(index) & ~(if (self.lagging_any) lagging else 0) & ~(if (self.leaving) removing else 0);
+                anyone = anyone or word.* != 0;
             }
-            const changes = DataChanges.fromDefaults(view.data);
-            if (changes.any()) try self.deliver(self.set(caught), .{ .metadata = .{ .id = id, .data = view.data, .changes = changes } });
-            if (view.head_turned) try self.deliver(self.set(caught), .{ .head = .{ .id = id, .yaw = view.head_yaw } });
-            try self.pairEquipment(slot, self.set(caught));
-            if (view.passengers.count > 0) try self.deliver(self.set(caught), .{ .passengers = .{ .id = id, .passengers = view.passengers } });
-            // One that took where it is but missed its data or head is not caught up: still stale.
-            for (caught, self.missed) |*word, missed| word.* &= ~missed;
-            self.deps.tracking.caughtUp(slot, self.set(caught));
-            self.clearMissed();
+            if (!anyone) return;
+            const owed = view.owed;
+            assert(owed.any());
+            tracking.caughtUp(slot, self.set(caught));
+            if (!tracking.stale(slot).any()) view.owed = .{};
+            const id = entities.Entities.networkOfSlot(slot);
+            if (owed.place or (owed.velocity and self.spec.client == .simulates)) {
+                try self.catchUpPlace(slot, id, view, body, self.set(caught));
+            } else if (owed.velocity) {
+                try self.queue(slot, self.set(caught), .{ .velocity = .{ .id = id, .velocity = view.velocity } });
+            }
+            if (owed.data and DataChanges.all.any()) try self.queue(slot, self.set(caught), .{ .metadata = .{ .id = id, .data = view.data, .changes = .all } });
+            if (owed.head) try self.queue(slot, self.set(caught), .{ .head = .{ .id = id, .yaw = view.head_yaw } });
+            if (owed.passengers) try self.queue(slot, self.set(caught), .{ .passengers = .{ .id = id, .passengers = view.passengers } });
+            if (owed.equipment and self.spec.equipment != null) {
+                // Every slot, as one may have come empty.
+                try self.deliver(self.set(caught), .{ .equipment = .{ .id = id, .mask = std.math.maxInt(u6) } });
+                self.noteMissed(slot);
+            }
+        }
+
+        fn catchUpPlace(self: *Self, slot: u32, id: i32, view: *const View, body: *?Body, caught: bit_sets.Set) !void {
+            if (self.spec.client == .unpredictable) {
+                return self.queue(slot, caught, .{ .sync = .{ .id = id, .position = view.base, .velocity = view.velocity, .yaw = unpack(view.yaw), .pitch = unpack(view.pitch), .on_ground = view.was_on_ground } });
+            }
+            const now = self.bodyOf(slot, body);
+            const models = &(self.models orelse return self.queue(slot, caught, .{ .exact = exactOfModel(id, modelOfBody(now), now) }));
+            // Removals queued go first, so those they reached are not sent this.
+            try self.flushQueued();
+            var classes = models.present(slot, caught);
+            while (classes != 0) : (classes &= classes - 1) {
+                const class: u8 = @ctz(classes);
+                // As its class has it, unless that is not known or would look apart, as the
+                // correction it was owed reached none of its viewers: then as it is.
+                const held = models.modelOf(slot, view.id, class);
+                const model = if (held != null and !held.?.apart(modelOfBody(now), models.config.tolerance, false)) held.? else fresh: {
+                    try models.assign(slot, view.id, @as(Classes, 1) << @intCast(class), modelOfBody(now));
+                    break :fresh modelOfBody(now);
+                };
+                try self.queue(slot, models.viewersOf(slot, class, caught, self.row(6)), .{ .exact = exactOfModel(id, model, now) });
+                // A teleport leaves the base of each where it was, and those behind may have
+                // missed moves that set the rest's: the class's base is not known.
+                if (model.based) try models.assign(slot, view.id, @as(Classes, 1) << @intCast(class), model.unbased());
+            }
         }
 
         fn unpack(angle: i8) f32 {
@@ -1514,10 +1565,28 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 .passengers => |value| try delivery.send(recipients, writePassengers, .{ value.id, value.passengers }, 64),
                 .equipment => |value| try self.deliverEquipment(recipients, value.id, value.mask),
             }
+            const parts = partsOf(outgoing);
+            self.asked = self.asked.with(parts);
             for (delivery.missedPlayers()) |player| {
                 put(self.missed, player);
                 self.missed_any = true;
+                // An event is of no part, and sent again by whoever holds it. What a spawn or a
+                // removal missed, tracking offers again.
+                self.missed_parts = self.missed_parts.with(if (parts.any()) parts else .whole);
             }
+        }
+
+        /// What of an entity a packet puts right.
+        fn partsOf(outgoing: Outgoing) Parts {
+            return switch (outgoing) {
+                .sync, .exact, .relative, .relative_motion, .sync_motion, .look, .move_look => .{ .place = true },
+                .velocity => .{ .velocity = true },
+                .head => .{ .head = true },
+                .metadata => .{ .data = true },
+                .equipment => .{ .equipment = true },
+                .passengers => .{ .passengers = true },
+                .status, .remove, .spawn, .damage, .animation, .collect => .{},
+            };
         }
 
         /// Folds a packet asked to be sent, and whom to, into the trace when tests ask for one.
@@ -1538,6 +1607,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// players: whom it misses learn so when the batch goes, and are owed it whole.
         fn queue(self: *Self, slot: u32, recipients: bit_sets.Set, outgoing: Outgoing) !void {
             self.deltas += 1;
+            const parts = partsOf(outgoing);
+            assert(parts.any());
+            self.asked = self.asked.with(parts);
             if (!recipients.any()) return;
             if (self.tracing) self.traceSend(recipients, outgoing);
             // Room the batch lacks sends what it holds; a second miss means its players have none.
@@ -1556,7 +1628,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                         break;
                     },
                 }
-                const queued: Queued = .{ .slot = slot, .purpose = .delta };
+                const queued: Queued = .{ .slot = slot, .purpose = .delta, .parts = parts };
                 const sent = switch (outgoing) {
                     .metadata => |value| if (self.personalized()) {
                         // Written for each recipient apart: it goes alone, so the batch takes the rest.
@@ -1566,7 +1638,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                         const late = self.row(4);
                         @memset(late, 0);
                         for (self.delivery.missedPlayers()) |player| put(late, player);
-                        self.behind(slot, self.set(late));
+                        self.behind(slot, self.set(late), parts);
                         return;
                     } else try self.batch.send(queued, writeMetadata, .{ value.id, value.data, value.changes, &self.spec, @as(?u128, null) }, self.dataBytes(slot)),
                     .velocity => |value| try self.batch.send(queued, .{ writeVelocityLegacy, writeVelocityPacked }, .{ value.id, value.velocity }, 64),
@@ -1589,12 +1661,12 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             @memset(owed, 0);
             var each = recipients.iterator();
             while (each.next()) |player| if (self.deps.players.records[player].handle != null) put(owed, player);
-            self.behind(slot, self.set(owed));
+            self.behind(slot, self.set(owed), parts);
         }
 
         /// What a packet the batch held is for, and of which entity.
         const Purpose = enum { delta, spawn, remove };
-        const Queued = struct { slot: u32, purpose: Purpose };
+        const Queued = struct { slot: u32, purpose: Purpose, parts: Parts = .{} };
 
         /// What a queued packet reached: whom a delta missed are behind; tracking hears who took a
         /// spawn or a removal.
@@ -1605,7 +1677,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     const missed = self.batch.missedOf(accepted);
                     if (missed.any()) {
                         self.noteFull(missed);
-                        self.behind(queued.slot, missed);
+                        self.behind(queued.slot, missed, queued.parts);
                     }
                 },
                 .spawn => {
@@ -1620,7 +1692,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     const missed = self.batch.missedOf(accepted);
                     if (missed.any()) {
                         self.noteFull(missed);
-                        self.behind(queued.slot, missed);
+                        self.behind(queued.slot, missed, .whole);
                     }
                 },
             }

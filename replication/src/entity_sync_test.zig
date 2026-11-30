@@ -30,7 +30,7 @@ const Marker = struct {
 };
 
 /// What a client knows of one marker, from the packets it got.
-const Seen = struct { known: bool = false, position: [3]f64 = .{ 0, 0, 0 }, yaw: i8 = 0, pitch: i8 = 0 };
+const Seen = struct { known: bool = false, position: [3]f64 = .{ 0, 0, 0 }, yaw: i8 = 0, pitch: i8 = 0, head: i8 = 0, data: Marker.Data = .{} };
 
 const Fixture = struct {
     allocator: std.mem.Allocator,
@@ -138,7 +138,8 @@ const Fixture = struct {
             if (random.boolean()) try self.entities.places.moveById(id, 0, next);
             if (random.uintLessThan(u8, 4) == 0) self.yaws[slot] += (random.float(f32) - 0.5) * 40;
             if (random.uintLessThan(u8, 10) == 0) self.data[slot].flags ^= 1;
-            if (random.uintLessThan(u8, 10) == 0) self.data[slot].count += 1;
+            // Back to what a fresh one has, now and then, as a client that missed it must hear too.
+            if (random.uintLessThan(u8, 10) == 0) self.data[slot].count = if (random.boolean()) 0 else self.data[slot].count + 1;
         }
     }
 
@@ -166,7 +167,7 @@ const Fixture = struct {
     /// Where a marker is, as the sync asks when something of it goes.
     fn body(self: *Fixture, slot: u32) Marker.Sync.Body {
         const entry = self.entities.directory.entry(slot);
-        return .{ .position = self.entities.places.space.get(entry.id).?.position, .velocity = .{ 0, 0, 0 }, .yaw = self.yaws[slot], .pitch = 0, .on_ground = true };
+        return .{ .position = self.entities.places.space.get(entry.id).?.position, .velocity = .{ 0, 0, 0 }, .yaw = self.yaws[slot], .pitch = 0, .on_ground = true, .head_yaw = self.yaws[slot] };
     }
 
     /// The packets clients got, into what each knows.
@@ -176,9 +177,12 @@ const Fixture = struct {
                 std.debug.assert(self.service.output.releaseReady(packet.page, packet.generation));
                 _ = self.service.preparing.fetchSub(1, .release);
             }
-            const header = try Client.readHeader(packet.bytes);
-            var recipients = packet.recipients.iterator();
-            while (recipients.next()) |recipient| try self.apply(recipient.index, header.id, header.body);
+            var pieces = sessions.Pieces.of(packet);
+            while (pieces.next()) |bytes| {
+                const header = try Client.readHeader(bytes);
+                var recipients = packet.recipients.iterator();
+                while (recipients.next()) |recipient| try self.apply(recipient.index, header.id, header.body);
+            }
         }
     }
 
@@ -194,10 +198,14 @@ const Fixture = struct {
             _, const c = try b.type();
             const x, const d = try c.x();
             const y, const e = try d.y();
-            const z, _ = try e.z();
+            const z, const f = try e.z();
             const seen = self.seenOf(client, entity);
             try std.testing.expect(!seen.known);
-            seen.* = .{ .known = true, .position = .{ x, y, z } };
+            // Its velocity, whose shape differs by release, stands between: the turns end the packet
+            // but for the object data.
+            _ = f;
+            const view = self.sync.views.at(entities.Entities.slotOfNetwork(entity));
+            seen.* = .{ .known = true, .position = .{ x, y, z }, .yaw = view.yaw, .pitch = view.pitch, .head = view.head_yaw };
         } else if (id == Client.packetId(.entity_destroy)) {
             var ids = try Client.packet_entity_destroy.read(payload).entityIds();
             while (try ids.next()) |element| {
@@ -237,7 +245,45 @@ const Fixture = struct {
             const seen = self.seenOf(client, entity);
             try std.testing.expect(seen.known);
             seen.position = .{ x, y, z };
+            // Degrees here, where the rest pack them.
+            const view = self.sync.views.at(entities.Entities.slotOfNetwork(entity));
+            seen.yaw = view.yaw;
+            seen.pitch = view.pitch;
+        } else if (id == Client.packetId(.entity_head_rotation)) {
+            const entity, const a = try Client.packet_entity_head_rotation.read(payload).entityId();
+            const head, _ = try a.headYaw();
+            const seen = self.seenOf(client, entity);
+            try std.testing.expect(seen.known);
+            seen.head = head;
+        } else if (id == Client.packetId(.entity_metadata)) {
+            var reader = std.Io.Reader.fixed(payload);
+            const entity: i32 = @intCast(try varint(&reader));
+            const seen = self.seenOf(client, entity);
+            try std.testing.expect(seen.known);
+            while (true) {
+                const index = try reader.takeByte();
+                if (index == 0xff) break;
+                const kind = try varint(&reader);
+                switch (index) {
+                    0 => {
+                        try std.testing.expectEqual(@as(u32, 0), kind);
+                        seen.data.flags = @bitCast(try reader.takeByte());
+                    },
+                    8 => seen.data.count = @bitCast(try varint(&reader)),
+                    else => return error.UnexpectedEntry,
+                }
+            }
         }
+    }
+
+    fn varint(reader: *std.Io.Reader) !u32 {
+        var value: u32 = 0;
+        for (0..5) |at| {
+            const byte = try reader.takeByte();
+            value |= @as(u32, byte & 0x7f) << @intCast(7 * at);
+            if (byte & 0x80 == 0) return value;
+        }
+        return error.InvalidVarint;
     }
 
     /// VecDeltaCodec.decode on the client: an axis that did not move keeps its base.
@@ -260,6 +306,10 @@ const Fixture = struct {
                 if (!known or self.tracking.stale(slot).contains(client)) continue;
                 const base = self.sync.views.at(slot).base;
                 for (seen.position, base) |got, want| try std.testing.expectApproxEqAbs(want, got, 1.0 / 4096.0);
+                const view = self.sync.views.at(slot);
+                try std.testing.expectEqual(view.yaw, seen.yaw);
+                try std.testing.expectEqual(view.head_yaw, seen.head);
+                try std.testing.expectEqual(view.data, seen.data);
             }
         }
     }
