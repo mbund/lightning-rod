@@ -59,6 +59,9 @@ fn selections(content: vanilla.definition_provider.Dependencies, config: IslandC
             // nothing holds. Many islands live in one process, so each budget is small.
             lightning_rod.plugin.configured(Chunks, .{ .wakeup = wakeup, .edit_sections = column_sections, .simulation_sections = 48, .cache_sections = column_sections + 48 + 2 * island_budget + 8 + column_sections * 2, .cache_groups = 4, .storage_group_side = 1 }),
             lightning_rod.plugin.configured(Inventories, .{ .cache_items = 6 }),
+            // Small worlds of few players, dozens of them in memory at once: entities and all sized by
+            // how many there could be take what a full server's would not leave room for.
+            lightning_rod.plugin.configured(vanilla.Entities, .{ .memory = if (config.index == 0) 16 * 1024 * 1024 else 8 * 1024 * 1024 }),
             lightning_rod.plugin.configured(BlockSynchronization, .{ .delta_sections = 32, .queued_sections = 32 }),
             lightning_rod.plugin.configured(Players, .{ .maximum = if (config.index == 0) catalog.maximum_players else catalog.island_connections, .render_distance = 4, .spawn = .{ .x = 0.5, .y = 65, .z = 0.5 } }),
             lightning_rod.plugin.configured(vanilla.WorldBorder, .{ .size = 512 }),

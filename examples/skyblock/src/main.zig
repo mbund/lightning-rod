@@ -25,6 +25,8 @@ const Router = routing.Router;
 pub const Configuration = struct {
     port: u16 = 25565,
     workers: usize = 2,
+    /// Islands that may be open at once, each with its memory reserved at the start.
+    worlds: usize = catalog_api.maximum_active,
     directory: []const u8 = "lightning-rod-data/skyblock",
     startup_report: bool = false,
 };
@@ -39,6 +41,9 @@ pub fn main(init: std.process.Init) !void {
             config.port = try std.fmt.parseInt(u16, arg[7..], 10);
         } else if (std.mem.startsWith(u8, arg, "--workers=")) {
             config.workers = try std.fmt.parseInt(usize, arg[10..], 10);
+        } else if (std.mem.startsWith(u8, arg, "--worlds=")) {
+            config.worlds = try std.fmt.parseInt(usize, arg[9..], 10);
+            if (config.worlds == 0 or config.worlds > catalog_api.maximum_active) return error.InvalidWorldLimit;
         } else if (std.mem.startsWith(u8, arg, "--world=")) {
             config.directory = arg[8..];
         } else if (std.mem.eql(u8, arg, "--startup-report")) {
@@ -149,9 +154,9 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
         };
         workers_initialized += 1;
     }
-    var slots = try Slots.init(memory.allocator("islands"), catalog_api.maximum_active);
+    var slots = try Slots.init(memory.allocator("islands"), config.worlds);
     defer slots.deinit();
-    var pool: islands_api.Pool = .{ .workers = workers, .slots = &slots };
+    var pool: islands_api.Pool = .{ .workers = workers, .slots = &slots, .limit = config.worlds };
     for (islands[0..catalog_count], expected_ticks[0..catalog_count], catalog.ids[0..catalog_count], 0..) |*island, expected_tick, id, index| {
         island.* = .{
             .id = id,
@@ -199,7 +204,7 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
     try started.publish(init.io, ready);
     var active_count: usize = 0;
     for (worlds) |*island| active_count += @intFromBool(island.simulation != null);
-    std.log.info("event=server_ready worlds={d} world_limit={d} workers={d} startup_ms={d:.3}", .{ active_count, catalog_api.maximum_active, pool_size, @as(f64, @floatFromInt(ready.wall_ns - started.wall_ns)) / std.time.ns_per_ms });
+    std.log.info("event=server_ready worlds={d} world_limit={d} workers={d} startup_ms={d:.3}", .{ active_count, config.worlds, pool_size, @as(f64, @floatFromInt(ready.wall_ns - started.wall_ns)) / std.time.ns_per_ms });
     var deadline = std.Io.Clock.now(.awake, init.io).nanoseconds;
     while (!shutdown.requested()) {
         try pool.apply(worlds, .tick);

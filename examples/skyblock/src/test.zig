@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const log = try std.Io.Dir.cwd().createFile(init.io, try std.fs.path.join(allocator, &.{ directory, "server.log" }), .{});
     defer log.close(init.io);
-    const argv = &.{ executable, "--port=0", "--workers=2", "--startup-report", world_arg };
+    const argv = &.{ executable, "--port=0", "--workers=2", "--worlds=4", "--startup-report", world_arg };
     var child = try std.process.spawn(init.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .{ .file = log } });
     defer child.kill(init.io);
     var buffer: [128]u8 = undefined;
