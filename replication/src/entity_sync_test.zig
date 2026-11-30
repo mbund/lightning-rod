@@ -83,7 +83,7 @@ const Fixture = struct {
         try self.players.rebuildIndexes();
         self.tracking = try Tracking.init(allocator, .{}, .{ .entities = owned, .players = &self.players });
         const tracker = try self.tracking.register(.{ .kinds = .of(&.{Marker.kind}), .range = 64 });
-        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool }, .{ .kind = self, .write_data = Marker.writeData, .body = body, .identity = identity, .client = .{ .unpredictable = .{ .update_interval = Marker.update_interval, .track_deltas = false } } });
+        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool }, .{ .kind = self, .write_data = Marker.writeData, .body = body, .identity = identity, .client = .{ .unpredictable = .{ .update_interval = Marker.update_interval } } });
         self.seen = try allocator.alloc(Seen, count * self.slots);
         @memset(self.seen, .{});
         self.yaws = try allocator.alloc(f32, self.slots);
@@ -106,6 +106,12 @@ const Fixture = struct {
     fn open(self: *Fixture, index: usize, room: bool) void {
         const generation: u64 = self.records[index].handle.?.generation;
         self.service.credit[index].store(generation << 32 | sessions.Service.active | (if (room) self.service.config.credit_bytes else 0), .release);
+    }
+
+    fn narrow(self: *Fixture, index: usize, bytes: u64) void {
+        const generation: u64 = self.records[index].handle.?.generation;
+        std.debug.assert(bytes <= self.service.config.credit_bytes);
+        self.service.credit[index].store(generation << 32 | sessions.Service.active | bytes, .release);
     }
 
     fn point(self: *Fixture) [3]f64 {
@@ -167,7 +173,7 @@ const Fixture = struct {
     /// Where a marker is, as the sync asks when something of it goes.
     fn body(self: *Fixture, slot: u32) Marker.Sync.Body {
         const entry = self.entities.directory.entry(slot);
-        return .{ .position = self.entities.places.space.get(entry.id).?.position, .velocity = .{ 0, 0, 0 }, .yaw = self.yaws[slot], .pitch = 0, .on_ground = true, .head_yaw = self.yaws[slot] };
+        return .{ .position = self.entities.places.space.get(entry.id).?.position, .velocity = .{ @sin(self.yaws[slot]), 0, @as(f64, @floatFromInt(slot % 7)) * 0.1 + self.yaws[slot] / 100 }, .yaw = self.yaws[slot], .pitch = 0, .on_ground = true, .head_yaw = self.yaws[slot] };
     }
 
     /// The packets clients got, into what each knows.
@@ -318,7 +324,7 @@ const Fixture = struct {
 test "clients see a kind on the shared ServerEntity as tracking and the sync say they have it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for ([_]u64{ 7, 23, 42 }) |seed| try run(arena.allocator(), seed);
+    for ([_]u64{ 7, 23, 42, 77, 101, 1234 }) |seed| try run(arena.allocator(), seed);
 }
 
 fn run(allocator: std.mem.Allocator, seed: u64) !void {
@@ -326,7 +332,11 @@ fn run(allocator: std.mem.Allocator, seed: u64) !void {
     try fixture.init(allocator, 4, seed);
     for (0..800) |tick| {
         // Now and then a client has no room, misses deltas, and is caught up once it has.
-        for (0..fixture.records.len) |client| fixture.open(client, (tick + client) % 37 >= 3);
+        // Others have room for some of a tick, and miss the rest: any of it, in any order.
+        for (0..fixture.records.len) |client| {
+            fixture.open(client, (tick + client) % 37 >= 3);
+            if ((tick / 50 + client) % 3 == 0) fixture.narrow(client, fixture.random.random().uintLessThan(u64, 3000));
+        }
         try fixture.stir();
         try fixture.step();
         try fixture.check();
