@@ -63,8 +63,8 @@ pub const ItemEntities = struct {
         /// it must wake without reading it.
         ticks: u32 = 0,
         age: i32 = 0,
-        /// Whether its merge checks could merge it with anything: not while its stack is full, it
-        /// cannot be picked up, or its age stands. None of that changes while it sleeps, as
+        /// Whether its merge checks could merge it with anything: not while it cannot be picked up or
+        /// its age stands, nor once a look finds its stack full. None of that changes while it sleeps, as
         /// whatever changes its stack or its state wakes it. A mergeable sleeper looks once as it
         /// falls asleep, and again only when an item comes into its merge box: see `arrived`.
         mergeable: bool = true,
@@ -644,8 +644,8 @@ pub const ItemEntities = struct {
         const at = self.items.slotOf(entity).?;
         assert(self.sleepAt(at) == null);
         const section: chunks.Section = .{ .world = body.world, .x = columnOf(body).x, .y = sectionOf(body), .z = columnOf(body).z };
-        const held = (try self.deps.inventories.get(slot(body))).stack orelse return error.Corrupt;
-        const mergeable = metadata.pickup_delay != 32767 and metadata.age != -32768 and held.count < try self.stackLimit(held);
+        // Whether its stack is full is read by its first look at something near enough to merge with.
+        const mergeable = canMerge(metadata);
         self.items.ptr(at).sleep = .{ .since = self.clock.tick, .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
         self.markDirty(at);
         self.asleep_ids.insert(entity);
@@ -765,13 +765,15 @@ pub const ItemEntities = struct {
         const own = self.items.ptr(at).metadata;
         if (!own.alive) return false;
         const body = self.deps.entities.body(at) orelse return error.Corrupt;
-        const stack = (try self.deps.inventories.get(slot(body.*))).stack orelse return error.Corrupt;
-        const maximum = try self.stackLimit(stack);
         const Search = struct {
             items: *ItemEntities,
             entity: entities.Id,
             position: [3]f64,
-            own: item_state.State,
+            body: entities.State,
+            metadata: Metadata,
+            /// Its stack, read once an item is near enough to merge with, as an item in the tick does.
+            own: ?item_state.State = null,
+            full: bool = false,
             found: bool = false,
             fn visit(search: *@This(), candidate: entities.space.Entry) anyerror!bool {
                 if (candidate.id == search.entity) return false;
@@ -779,16 +781,28 @@ pub const ItemEntities = struct {
                 if (@abs(search.position[0] - near[0]) >= 0.75 or @abs(search.position[1] - near[1]) >= 0.25 or @abs(search.position[2] - near[2]) >= 0.75) return false;
                 const view = try search.items.readAt(candidate.slot);
                 if (!view.metadata.alive) return false;
+                if (search.own == null) {
+                    const stack = (try search.items.deps.inventories.get(slot(search.body))).stack orelse return error.Corrupt;
+                    const maximum = try search.items.stackLimit(stack);
+                    search.own = .{ .stack = stack, .maximum_stack = maximum, .age = search.metadata.age, .pickup_delay = search.metadata.pickup_delay, .owner = search.metadata.owner };
+                    search.full = stack.count >= maximum;
+                }
+                // A full stack merges with nothing: the rest need not be met.
+                if (search.full) return true;
                 const other = (try search.items.deps.inventories.get(slot(view.body))).stack orelse return error.Corrupt;
                 // Another item takes another stack limit: it does not merge either way.
-                if (!inventories.Stack.sameItem(search.own.stack, other)) return false;
-                const state: item_state.State = .{ .stack = other, .maximum_stack = search.own.maximum_stack, .age = view.metadata.age, .pickup_delay = view.metadata.pickup_delay, .owner = view.metadata.owner };
-                search.found = item_merging.wouldMerge(search.own, state);
+                if (!inventories.Stack.sameItem(search.own.?.stack, other)) return false;
+                const state: item_state.State = .{ .stack = other, .maximum_stack = search.own.?.maximum_stack, .age = view.metadata.age, .pickup_delay = view.metadata.pickup_delay, .owner = view.metadata.owner };
+                search.found = item_merging.wouldMerge(search.own.?, state);
                 return search.found;
             }
         };
-        var search: Search = .{ .items = self, .entity = entity, .position = position, .own = .{ .stack = stack, .maximum_stack = maximum, .age = own.age, .pickup_delay = own.pickup_delay, .owner = own.owner } };
+        var search: Search = .{ .items = self, .entity = entity, .position = position, .body = body.*, .metadata = own };
         try self.places.space.eachWithin(world, mergeBox(position), kinds, self.merge_nearby, &search, Search.visit);
+        // Its stack stands while it sleeps: found full, no arrival near it has it look again.
+        if (search.full) if (self.sleepAt(at)) |sleep| {
+            sleep.mergeable = false;
+        };
         return search.found;
     }
 

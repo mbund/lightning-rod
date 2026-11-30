@@ -50,8 +50,7 @@ pub fn benchmark() !void {
         const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = &registry, .storage = try store.openSpace("bodies"), .record_workspaces = workspaces });
         const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
         const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
-        // What an awake item's tick reads: falling asleep reads its stack, once.
-        const dropped = try ItemEntities.init(allocator, io, .{ .sleep = false }, .{
+        const dropped = try ItemEntities.init(allocator, io, .{}, .{
             .metrics = &registry,
             .record_workspaces = workspaces,
             .entities = bodies,
