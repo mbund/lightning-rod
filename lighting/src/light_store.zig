@@ -74,11 +74,23 @@ pub const Configuration = struct {
     /// around them is read.
     pub const edits_per_slot = 256;
 
-    /// The policy for a server with this many player slots: 512 KiB of light per slot,
-    /// a quarter of it guaranteed to the player in the slot.
+    /// Slots with the full share of light each, 512 KiB. Every slot past them adds an
+    /// eighth of it, as not all players of a large server build at once.
+    pub const slots_full = 256;
+    const sections_full = 256;
+    const sections_further = 32;
+
+    /// The policy for a server with this many player slots: the full share of light for
+    /// the first slots and an eighth for those after. At most a quarter of the full
+    /// share is guaranteed to the player in a slot, and no more than half a slot's part
+    /// of all of it.
     pub fn forPlayers(slots: usize) Configuration {
         assert(slots != 0);
-        return .{ .sections = slots * 256, .columns = slots * 256, .players = slots, .guaranteed = 64, .edits = edits_shared + edits_per_slot * slots };
+        const full: usize = @min(slots, slots_full);
+        const sections = full * sections_full + (slots - full) * sections_further;
+        const guaranteed: usize = @min(sections_full / 4, sections / slots / 2);
+        assert(guaranteed * slots <= sections / 2);
+        return .{ .sections = sections, .columns = sections, .players = slots, .guaranteed = guaranteed, .edits = edits_shared + edits_per_slot * slots };
     }
 };
 
@@ -1204,4 +1216,18 @@ pub fn uniformLevel(bytes: *const [section_bytes]u8) ?u4 {
     const first = bytes[0];
     if (first >> 4 != first & 15) return null;
     return if (std.mem.allEqual(u8, bytes, first)) @truncate(first) else null;
+}
+
+test "a policy for any number of slots is one a store takes" {
+    for ([_]usize{ 1, 2, 32, 255, 256, 257, 512, 1024, 2048, 5000, 65_536 }) |slots| {
+        const config = Configuration.forPlayers(slots);
+        try std.testing.expect(config.sections >= 2 * Copy.capacity and config.columns >= 32);
+        try std.testing.expect(config.sections < none and config.columns < none);
+        try std.testing.expect(config.guaranteed > 0 and config.guaranteed <= config.sections / config.players / 2);
+        try std.testing.expect(config.edits == Configuration.edits_shared + Configuration.edits_per_slot * slots);
+    }
+    // 512 KiB a slot up to the full slots, an eighth of it after.
+    try std.testing.expectEqual(@as(usize, 256 * 256), Configuration.forPlayers(256).sections);
+    try std.testing.expectEqual(@as(usize, 256 * 256 + 32), Configuration.forPlayers(257).sections);
+    try std.testing.expectEqual(@as(usize, 64), Configuration.forPlayers(256).guaranteed);
 }
