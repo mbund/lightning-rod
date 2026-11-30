@@ -1,6 +1,4 @@
 const BatchIndex = @import("lightning_rod").system.BatchIndex;
-const audience_storage = @import("players").audience;
-const sparse_sets = @import("lightning_rod").system.sparse_sets;
 const Lifecycle = @import("lifecycle.zig").Lifecycle;
 const bit_sets = @import("lightning_rod").system.bit_sets;
 const IndexSet = @import("lightning_rod").system.IndexSet;
@@ -92,19 +90,19 @@ pub const Replication = struct {
             }
         };
     };
-    const BroadcastGroup = struct { members: sparse_sets.Row, subjects: SubjectList };
+    const BroadcastGroup = struct { members: bit_sets.Row, subjects: SubjectList };
 
     const Phase = enum { movement, head, flags };
     const Common = struct {
         value: Baseline = .{},
-        members: [3]audience_storage.Row = @splat(.{}),
+        members: [3]bit_sets.Row = @splat(.{}),
     };
 
     const Observer = struct {
         generation: u32 = 0,
         world: u32 = 0,
-        spawned: audience_storage.Row = .{},
-        pending: audience_storage.Row = .{},
+        spawned: bit_sets.Row = .{},
+        pending: bit_sets.Row = .{},
         ready: bool = false,
         pending_dirty: bool = false,
     };
@@ -127,17 +125,17 @@ pub const Replication = struct {
     ticks: u64 = 0,
     update_interval: u8,
     viewer_revisions: []u64,
-    viewer_masks: audience_storage.Matrix,
-    pending_updates: audience_storage.Matrix,
+    viewer_masks: bit_sets.Matrix,
+    pending_updates: bit_sets.Matrix,
     pending_subjects: IndexSet,
-    work_masks: audience_storage.Matrix,
+    work_masks: bit_sets.Matrix,
     dirty_work: IndexSet,
     targets: []sessions.Service.Target,
     deliveries: []sessions.Service.Delivery,
     movement_targets: []Target,
     receipts: [][3]?sessions.Service.Broadcast.Receipt,
     common: []Common,
-    scratch: sparse_sets.Workspace,
+    scratch: bit_sets.Matrix,
     broadcast: sessions.Service.Broadcast,
     audience_groups: AudienceGroups,
     group_epoch: u64 = 0,
@@ -249,28 +247,28 @@ pub const Replication = struct {
         _ = try deps.tracking.trackPlayers(@intCast(game_data.registry.entityId("minecraft:player").?));
         const viewer_revisions = try allocator.alloc(u64, subjects.len);
         @memset(viewer_revisions, 0);
-        const viewer_masks = try audience_storage.Matrix.complete(allocator, deps.players, deps.players.records.len, .recipients);
-        const pending_updates = try audience_storage.Matrix.complete(allocator, deps.players, deps.players.records.len, .recipients);
+        const viewer_masks = try bit_sets.Matrix.init(allocator, deps.players.records.len, deps.players.records.len);
+        const pending_updates = try bit_sets.Matrix.init(allocator, deps.players.records.len, deps.players.records.len);
         const common = try allocator.alloc(Common, deps.players.records.len);
         @memset(common, .{});
         const broadcast = try sessions.Service.Broadcast.init(allocator, deps.players.deps.sessions, 3 * deps.players.records.len * deps.players.deps.sessions.config.protocols.len);
         const audience_groups = try AudienceGroups.init(allocator, deps.players.records.len);
         const broadcast_groups = try allocator.alloc(BroadcastGroup, deps.players.records.len);
-        const observer_sets = try audience_storage.Matrix.complete(allocator, deps.players, try std.math.mul(usize, 3, observers.len), .{ .subjects = 3 });
-        for (observers, 0..) |*observer, index| observer.* = .{ .spawned = observer_sets.row(index * 3), .pending = observer_sets.row(index * 3 + 1) };
-        const common_sets = try audience_storage.Matrix.complete(allocator, deps.players, try std.math.mul(usize, 3, common.len), .recipients);
+        const observer_sets = try bit_sets.Matrix.init(allocator, try std.math.mul(usize, 2, observers.len), deps.players.records.len);
+        for (observers, 0..) |*observer, index| observer.* = .{ .spawned = observer_sets.row(index * 2), .pending = observer_sets.row(index * 2 + 1) };
+        const common_sets = try bit_sets.Matrix.init(allocator, try std.math.mul(usize, 3, common.len), deps.players.records.len);
         for (common, 0..) |*value, index| for (&value.members, 0..) |*members, phase| {
             members.* = common_sets.row(index * 3 + phase);
         };
-        const group_sets = (try sparse_sets.Workspace.init(allocator, broadcast_groups.len, broadcast_groups.len)).matrix;
+        const group_sets = try bit_sets.Matrix.init(allocator, broadcast_groups.len, broadcast_groups.len);
         const group_links = try allocator.alloc(usize, broadcast_groups.len);
         const group_owners = try allocator.alloc(u64, broadcast_groups.len);
         @memset(group_owners, 0);
         for (broadcast_groups, 0..) |*group, index| group.* = .{ .members = group_sets.row(index), .subjects = .{ .next = group_links, .owners = group_owners, .epoch = &self.group_epoch } };
         self.* = .{
-            .work_masks = try audience_storage.Matrix.complete(allocator, deps.players, try std.math.mul(usize, 3, deps.players.records.len), .recipients),
+            .work_masks = try bit_sets.Matrix.init(allocator, try std.math.mul(usize, 3, deps.players.records.len), deps.players.records.len),
             .dirty_work = try IndexSet.init(allocator, try std.math.mul(usize, 3, deps.players.records.len)),
-            .scratch = try sparse_sets.Workspace.init(allocator, std.enums.values(Scratch).len, deps.players.records.len),
+            .scratch = try bit_sets.Matrix.init(allocator, std.enums.values(Scratch).len, deps.players.records.len),
             .targets = try allocator.alloc(sessions.Service.Target, deps.players.records.len),
             .deliveries = try allocator.alloc(sessions.Service.Delivery, deps.players.records.len),
             .movement_targets = try allocator.alloc(Target, deps.players.records.len),
@@ -305,14 +303,14 @@ pub const Replication = struct {
         return self.work_masks.row(index * 3 + @backingInt(kind)).view();
     }
 
-    fn editWorkMask(self: *Replication, index: usize, comptime kind: Work) audience_storage.Row {
+    fn editWorkMask(self: *Replication, index: usize, comptime kind: Work) bit_sets.Row {
         assert(index < self.subjects.len);
         const row = index * 3 + @backingInt(kind);
         self.dirty_work.insert(row);
         return self.work_masks.row(row);
     }
 
-    fn temp(self: *const Replication, comptime kind: Scratch) sparse_sets.Workspace.RowView {
+    fn temp(self: *const Replication, comptime kind: Scratch) bit_sets.Row {
         return self.scratch.row(@backingInt(kind));
     }
 
@@ -518,7 +516,7 @@ pub const Replication = struct {
             const entity_audience = entity_row.view();
             const listed_audience = listed_row.view();
             const Action = enum { remove_entity, remove_player, add_player, mode, chat, spawn };
-            const needed = [6]sparse_sets.Workspace.RowView{ self.temp(.lifecycle_remove_entity), self.temp(.lifecycle_remove_player), self.temp(.lifecycle_add_player), self.temp(.lifecycle_mode), self.temp(.lifecycle_chat), self.temp(.lifecycle_spawn) };
+            const needed = [6]bit_sets.Row{ self.temp(.lifecycle_remove_entity), self.temp(.lifecycle_remove_player), self.temp(.lifecycle_add_player), self.temp(.lifecycle_mode), self.temp(.lifecycle_chat), self.temp(.lifecycle_spawn) };
             for (needed) |row| row.clear();
             var selected = audience.iterator();
             while (selected.next()) |other| {
@@ -696,15 +694,14 @@ pub const Replication = struct {
                     continue;
                 }
                 const owned = &self.broadcast_groups[group_count];
-                if (owned.members.apply(.copy, members.view(), members.view()).changed == null) {
-                    const group = self.audience_groups.getOrPut(owned.members.view());
-                    assert(!group.found_existing);
-                    group.value_ptr.* = group_count;
-                    owned.subjects.clear();
-                    owned.subjects.insert(index);
-                    group_count += 1;
-                    continue;
-                }
+                owned.members.copy(members.view());
+                const group = self.audience_groups.getOrPut(owned.members.view());
+                assert(!group.found_existing);
+                group.value_ptr.* = group_count;
+                owned.subjects.clear();
+                owned.subjects.insert(index);
+                group_count += 1;
+                continue;
             }
             inline for (std.enums.values(Phase)) |phase| {
                 const targets = self.movement_targets;

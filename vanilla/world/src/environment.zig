@@ -1,4 +1,4 @@
-const sparse_sets = @import("lightning_rod").system.sparse_sets;
+const bit_sets = @import("lightning_rod").system.bit_sets;
 const std = @import("std");
 const sessions = @import("sessions");
 const wire_1_21_5 = @import("wire_1_21_5");
@@ -26,7 +26,7 @@ pub const Environment = struct {
 
     deps: Dependencies,
     views: []View,
-    selections: sparse_sets.Workspace,
+    selections: bit_sets.Matrix,
     targets: []sessions.Service.Target,
     delivered: []sessions.Service.Delivery,
 
@@ -37,7 +37,7 @@ pub const Environment = struct {
         self.* = .{
             .deps = deps,
             .views = views,
-            .selections = try sparse_sets.Workspace.init(allocator, 6, views.len),
+            .selections = try bit_sets.Matrix.init(allocator, 6, views.len),
             .targets = try allocator.alloc(sessions.Service.Target, views.len),
             .delivered = try allocator.alloc(sessions.Service.Delivery, views.len),
         };
@@ -118,7 +118,7 @@ pub const Environment = struct {
         weather.thunder_level = std.math.clamp(weather.thunder_level + (if (weather.thundering) @as(f32, 0.01) else -0.01), 0, 1);
         weather.rain_level = std.math.clamp(weather.rain_level + (if (weather.raining) @as(f32, 0.01) else -0.01), 0, 1);
 
-        const weather_pending = [2]sparse_sets.Workspace.RowView{ self.selections.row(2), self.selections.row(3) };
+        const weather_pending = [2]bit_sets.Row{ self.selections.row(2), self.selections.row(3) };
         for (weather_pending) |row| row.clear();
         var pending = ready.view().iterator();
         while (pending.next()) |index| {

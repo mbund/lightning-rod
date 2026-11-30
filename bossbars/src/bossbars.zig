@@ -1,4 +1,4 @@
-const sparse_sets = @import("lightning_rod").system.sparse_sets;
+const bit_sets = @import("lightning_rod").system.bit_sets;
 const lightning_rod = @import("lightning_rod");
 const std = @import("std");
 const Players = @import("players").players.Players;
@@ -87,7 +87,7 @@ pub const Bossbars = struct {
     };
 
     deps: Dependencies,
-    audiences: sparse_sets.Workspace,
+    audiences: bit_sets.Matrix,
     pending: u64 = 0,
     bars: []Bar,
     seen: []Versions,
@@ -110,7 +110,7 @@ pub const Bossbars = struct {
 
         self.* = .{
             .deps = deps,
-            .audiences = try sparse_sets.Workspace.init(allocator, 7 + bars.len, count),
+            .audiences = try bit_sets.Matrix.init(allocator, 7 + bars.len, count),
             .bars = bars,
             .seen = seen,
             .connections = connections,

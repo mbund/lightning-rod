@@ -1,6 +1,5 @@
-const sparse_sets = @import("lightning_rod").system.sparse_sets;
+const bit_sets = @import("lightning_rod").system.bit_sets;
 const IndexSet = @import("lightning_rod").system.IndexSet;
-const audience_storage = @import("players").audience;
 const std = @import("std");
 const wire_1_21_5 = @import("wire_1_21_5");
 const packets = @import("minecraft_packets");
@@ -21,7 +20,7 @@ const assert = std.debug.assert;
 pub const Equipment = struct {
     pub const id = "minecraft:equipment";
 
-    pub const Configuration = struct { audience_words: usize = 4096 };
+    pub const Configuration = struct {};
 
     pub const Dependencies = struct {
         replication: *Replication,
@@ -45,9 +44,9 @@ pub const Equipment = struct {
         generation: u32 = 0,
         life: u32 = 0,
         stacks: [6]?inventories.Stack = @splat(null),
-        watchers: audience_storage.Row = .{},
-        pending: audience_storage.Row = .{},
-        dirty: [6]audience_storage.Row = @splat(.{}),
+        watchers: bit_sets.Row = .{},
+        pending: bit_sets.Row = .{},
+        dirty: [6]bit_sets.Row = @splat(.{}),
         audience_revision: ?Replication.AudienceRevision = null,
         retrying: bool = false,
 
@@ -67,8 +66,8 @@ pub const Equipment = struct {
     observer: *inventories.Inventories.Observer,
     targets: []Target,
     recipients: []sessions.Handle,
-    selections: audience_storage.Matrix,
-    scratch: sparse_sets.Workspace,
+    selections: bit_sets.Matrix,
+    scratch: bit_sets.Matrix,
 
     const Target = struct {
         handle: sessions.Handle,
@@ -80,18 +79,18 @@ pub const Equipment = struct {
         }
     };
 
-    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Equipment {
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Equipment {
         const self = try allocator.create(Equipment);
         const count = deps.players.records.len;
         const subjects = try allocator.alloc(Subject, count);
         @memset(subjects, .{});
-        const selections = try audience_storage.Matrix.init(allocator, deps.players, try std.math.mul(usize, count, 8), config.audience_words, .recipients);
+        const selections = try bit_sets.Matrix.init(allocator, try std.math.mul(usize, count, 8), deps.players.records.len);
         for (subjects, 0..) |*subject, index| {
             subject.watchers = selections.row(index * 8);
             subject.pending = selections.row(index * 8 + 1);
             for (&subject.dirty, 0..) |*row, slot| row.* = selections.row(index * 8 + 2 + slot);
         }
-        self.* = .{ .actors = try IndexSet.init(allocator, count), .selections = selections, .scratch = try sparse_sets.Workspace.init(allocator, 3, count), .recipients = try allocator.alloc(sessions.Handle, count), .targets = try allocator.alloc(Target, count), .deps = deps, .subjects = subjects, .observer = try deps.inventories.observe(allocator, count) };
+        self.* = .{ .actors = try IndexSet.init(allocator, count), .selections = selections, .scratch = try bit_sets.Matrix.init(allocator, 3, count), .recipients = try allocator.alloc(sessions.Handle, count), .targets = try allocator.alloc(Target, count), .deps = deps, .subjects = subjects, .observer = try deps.inventories.observe(allocator, count) };
         return self;
     }
 

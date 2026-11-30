@@ -631,7 +631,7 @@ pub const Tracking = struct {
     /// A word of a set a kind passes, nothing past its end.
     fn wordOf(players: bit_sets.Set, index: usize) u64 {
         if (index * 64 >= players.capacity) return 0;
-        if (players.sparse == null and index >= players.words.len) return 0;
+        if (index >= players.words.len) return 0;
         return players.wordAt(index);
     }
 

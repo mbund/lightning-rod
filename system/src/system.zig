@@ -6,7 +6,6 @@ pub const work = @import("work.zig");
 pub const huge_page_allocator = @import("huge_pages.zig").allocator;
 pub const BatchIndex = @import("batch_index.zig").BatchIndex;
 pub const IndexSet = @import("index_set.zig").IndexSet;
-pub const sparse_sets = @import("sparse_sets.zig");
 pub const bit_sets = @import("bit_sets.zig");
 pub const Mailbox = @import("mailbox.zig").Mailbox;
 pub const BuddyAllocator = @import("buddy_allocator.zig").BuddyAllocator;
@@ -22,7 +21,6 @@ test {
     _ = @import("deterministic_io.zig");
     _ = @import("index_set.zig");
     _ = @import("bit_sets.zig");
-    _ = @import("sparse_sets.zig");
     _ = @import("file_io.zig");
     _ = @import("scratch_file.zig");
 }

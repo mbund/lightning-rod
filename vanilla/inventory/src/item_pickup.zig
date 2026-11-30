@@ -49,14 +49,14 @@ pub const ItemPickup = struct {
     quiet: []Quiet,
     /// The candidates within reach, a round of this tick.
     reach: []entities.Id,
-    audiences: lightning_rod.system.sparse_sets.Workspace,
+    audiences: lightning_rod.system.bit_sets.Matrix,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*ItemPickup {
         if (deps.inventories.cache.entries.len <= 37) return error.InventoryCacheTooSmall;
         const self = try allocator.create(ItemPickup);
         const admissions = try allocator.alloc(Admission, deps.players.records.len);
         @memset(admissions, .{});
-        self.* = .{ .watched = try lightning_rod.system.IndexSet.init(allocator, admissions.len), .deps = deps, .admissions = admissions, .observer = try deps.inventories.observe(allocator, admissions.len), .audiences = try lightning_rod.system.sparse_sets.Workspace.init(allocator, 17, admissions.len), .reach = try allocator.alloc(entities.Id, 4096), .quiet = try allocator.alloc(Quiet, admissions.len) };
+        self.* = .{ .watched = try lightning_rod.system.IndexSet.init(allocator, admissions.len), .deps = deps, .admissions = admissions, .observer = try deps.inventories.observe(allocator, admissions.len), .audiences = try lightning_rod.system.bit_sets.Matrix.init(allocator, 17, admissions.len), .reach = try allocator.alloc(entities.Id, 4096), .quiet = try allocator.alloc(Quiet, admissions.len) };
         @memset(self.quiet, .{});
         return self;
     }

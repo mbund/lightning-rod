@@ -1,5 +1,4 @@
 const vanilla_content = @import("vanilla_definitions").defaults;
-const audience_storage = @import("players").audience;
 const bit_sets = @import("lightning_rod").system.bit_sets;
 const Visibility = @import("replication").visibility.Visibility;
 const std = @import("std");
@@ -249,7 +248,7 @@ pub fn benchmarkEquipment() !void {
         for (std.enums.values(Mode)) |mode| {
             if (mode != .unobserved_idle and count != 2) continue;
             if (definition_capacity < 6 and (mode == .grouped_reference or mode == .limited_credit)) continue;
-            replication.viewer_masks.clear();
+            @memset(replication.viewer_masks.words, 0);
             if (mode != .unobserved_idle) replication.viewer_masks.row(0).insert(1);
             replication.viewer_revisions[0] += 1;
             service.config.page_bytes = if (mode == .small_page) 72 else 64 * 1024;
@@ -1969,43 +1968,6 @@ pub fn benchmarkTerrainBackpressure() !void {
         try output.interface.print("terrain mode={s} players={d} blocked_passes=64 section_acquisitions=0 backend_reads=0 partial_capacity_sections={d}\n", .{ @tagName(mode), count, sections });
     };
     try output.interface.flush();
-}
-
-test "operation counts for audience overflow preserve unrelated connections" {
-    const capacity = std.atomic.cache_line * 8 + 1;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var sink: Sink = .{};
-    const protocols_selected = [_]sessions.Protocol{.{ .number = 1 }};
-    const service = try sessions.Service.init(allocator, std.testing.io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = capacity, .pages = 2, .page_bytes = 64, .credit_bytes = 1024, .protocols = &protocols_selected });
-    defer service.deinit();
-    const player_records = try allocator.alloc(Players.Player, capacity);
-    @memset(player_records, .{});
-    for ([_]usize{ 0, 64, 100 }) |index| {
-        player_records[index].handle = .{ .index = index, .generation = 1 };
-        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
-    }
-    var players: Players = .{ .deps = .{ .entities = undefined, .sessions = service, .packets = undefined, .input = undefined, .storage = undefined, .worlds = undefined, .record_workspaces = undefined }, .config = .{}, .spawn_world = 0, .records = player_records, .dig_handlers = &.{} };
-    const matrix = try audience_storage.Matrix.init(allocator, &players, 101, 0, .recipients);
-    const selected = try bit_sets.Matrix.init(allocator, 1, capacity);
-    selected.row(0).insert(0);
-    selected.row(0).insert(64);
-    matrix.row(0).copy(selected.row(0).view());
-    try std.testing.expect(!matrix.row(0).view().any());
-    try std.testing.expectEqual(@as(u32, 1), service.disconnects[0].load(.acquire));
-    try std.testing.expectEqual(@as(u32, 1), service.disconnects[64].load(.acquire));
-    try std.testing.expectEqual(@as(u32, 0), service.disconnects[100].load(.acquire));
-    for ([_]usize{ 0, 64, 100 }) |index| {
-        service.disconnects[index].store(0, .release);
-        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
-    }
-    const owned = try audience_storage.Matrix.init(allocator, &players, 101, 0, .{ .subjects = 1 });
-    owned.row(100).copy(selected.row(0).view());
-    try std.testing.expect(!owned.row(100).view().any());
-    try std.testing.expectEqual(@as(u32, 0), service.disconnects[0].load(.acquire));
-    try std.testing.expectEqual(@as(u32, 0), service.disconnects[64].load(.acquire));
-    try std.testing.expectEqual(@as(u32, 1), service.disconnects[100].load(.acquire));
 }
 
 pub fn benchmarkSparseTerrainStreaming() !void {

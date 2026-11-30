@@ -53,7 +53,7 @@ pub const JoinLeaveMessages = struct {
 
                 if (player.announced) {
                     const message = std.fmt.bufPrint(&text, "{s} left the game", .{player.name[0..player.name_len]}) catch unreachable;
-                    if (!self.deps.chat.broadcastTo(.{ .players = self.deps.visibility.announcements.filter(handle, self.audiences.row(0).view(), self.audiences.row(1).workspace()) }, message))
+                    if (!self.deps.chat.broadcastTo(.{ .players = self.deps.visibility.announcements.filter(handle, self.audiences.row(0).view(), self.audiences.row(1)) }, message))
                         std.log.warn("event=join_leave_message_dropped player={s}", .{player.name[0..player.name_len]});
                 }
                 player.* = .{};
@@ -68,7 +68,7 @@ pub const JoinLeaveMessages = struct {
             std.debug.assert(std.meta.eql(player.handle, record.handle));
 
             const message = std.fmt.bufPrint(&text, "{s} joined the game", .{player.name[0..player.name_len]}) catch unreachable;
-            if (!self.deps.chat.broadcastTo(.{ .players = self.deps.visibility.announcements.filter(player.handle.?, self.audiences.row(0).view(), self.audiences.row(1).workspace()) }, message)) break;
+            if (!self.deps.chat.broadcastTo(.{ .players = self.deps.visibility.announcements.filter(player.handle.?, self.audiences.row(0).view(), self.audiences.row(1)) }, message)) break;
             player.announced = true;
         }
 

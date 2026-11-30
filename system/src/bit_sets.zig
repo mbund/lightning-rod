@@ -1,12 +1,11 @@
 const std = @import("std");
-const sparse_sets = @import("sparse_sets.zig");
 const assert = std.debug.assert;
 const width = @bitSizeOf(usize);
 const Shift = std.math.Log2Int(usize);
 const vector_words = std.simd.suggestVectorLength(usize) orelse 1;
 const vector_minimum_words = 32;
 
-// Independent blocks give dense and sparse views the same hash without visiting absent words.
+// Hashed a block at a time, so blocks of nothing cost nothing.
 pub const hash_block_words = 32;
 
 pub fn hashBlock(start: usize, words: []const usize) u64 {
@@ -44,15 +43,12 @@ pub const Selection = union(enum) {
 pub const Set = struct {
     words: []const usize,
     capacity: usize,
-    sparse: ?sparse_sets.View = null,
 
     pub fn wordAt(self: Set, index: usize) usize {
-        if (self.sparse) |view| return view.wordAt(index);
         return self.words[index];
     }
 
     pub fn hash(self: Set) u64 {
-        if (self.sparse) |view| return view.hash();
         return hashDense(self.words);
     }
 
@@ -71,13 +67,11 @@ pub const Set = struct {
     }
 
     pub fn any(self: Set) bool {
-        if (self.sparse) |view| return view.count() != 0;
         for (self.words) |word| if (word != 0) return true;
         return false;
     }
 
     pub fn count(self: Set) usize {
-        if (self.sparse) |view| return view.count();
         var total: usize = 0;
         for (self.words) |word| total += @popCount(word);
         return total;
@@ -85,115 +79,43 @@ pub const Set = struct {
 
     pub fn eql(self: Set, other: Set) bool {
         assert(self.capacity == other.capacity);
-        if (self.sparse == null and other.sparse == null) return std.mem.eql(usize, self.words, other.words);
-        if (self.sparse) |a| if (other.sparse) |b| {
-            if (a.count() != b.count()) return false;
-            if (a.pool.rows[a.index].inverted == b.pool.rows[b.index].inverted) {
-                var left = a.iterator();
-                var right = b.iterator();
-                while (left.next()) |word| {
-                    const next = right.next() orelse return false;
-                    if (word.index != next.index or word.value != next.value) return false;
-                }
-                return right.next() == null;
-            }
-        };
-        var left = self.wordIterator();
-        var right = other.wordIterator();
-        while (left.next()) |word| {
-            const next = right.next() orelse return false;
-            if (word.index != next.index or word.value != next.value) return false;
-        }
-        if (right.next() != null) return false;
-        return true;
+        return std.mem.eql(usize, self.words, other.words);
     }
 
     pub fn intersects(self: Set, other: Set) bool {
         assert(self.capacity == other.capacity);
-        if (self.sparse == null and other.sparse == null) {
-            assert(self.words.len == other.words.len);
-            var at: usize = 0;
-            if (comptime vector_words > 1) {
-                if (self.words.len >= vector_minimum_words) {
-                    if (self.words[0] & other.words[0] != 0) return true;
-                    at = 1;
-                    while (self.words.len - at >= vector_words) : (at += vector_words) {
-                        const left: @Vector(vector_words, usize) = self.words[at..][0..vector_words].*;
-                        const right: @Vector(vector_words, usize) = other.words[at..][0..vector_words].*;
-                        if (@reduce(.Or, left & right != @as(@Vector(vector_words, usize), @splat(0)))) return true;
-                    }
+        assert(self.words.len == other.words.len);
+        var at: usize = 0;
+        if (comptime vector_words > 1) {
+            if (self.words.len >= vector_minimum_words) {
+                if (self.words[0] & other.words[0] != 0) return true;
+                at = 1;
+                while (self.words.len - at >= vector_words) : (at += vector_words) {
+                    const left: @Vector(vector_words, usize) = self.words[at..][0..vector_words].*;
+                    const right: @Vector(vector_words, usize) = other.words[at..][0..vector_words].*;
+                    if (@reduce(.Or, left & right != @as(@Vector(vector_words, usize), @splat(0)))) return true;
                 }
             }
-            for (self.words[at..], other.words[at..]) |left, right| if (left & right != 0) return true;
-            return false;
         }
-        if (self.sparse != null and other.sparse != null) {
-            if (self.count() > self.capacity - other.count()) return true;
-        }
-        const left = if (self.sparse) |view| !view.pool.rows[view.index].inverted else false;
-        var selected = (if (left) self else other).wordIterator();
-        const opposite = if (left) other else self;
-        while (selected.next()) |word| if (word.value & opposite.wordAt(word.index) != 0) return true;
+        for (self.words[at..], other.words[at..]) |left, right| if (left & right != 0) return true;
         return false;
     }
 
     pub fn includes(self: Set, other: Set) bool {
         assert(self.capacity == other.capacity);
-        if (self.sparse == null and other.sparse == null) {
-            assert(self.words.len == other.words.len);
-            var at: usize = 0;
-            if (comptime vector_words > 1) {
-                if (self.words.len >= vector_minimum_words) {
-                    while (self.words.len - at >= vector_words) : (at += vector_words) {
-                        const left: @Vector(vector_words, usize) = self.words[at..][0..vector_words].*;
-                        const right: @Vector(vector_words, usize) = other.words[at..][0..vector_words].*;
-                        if (@reduce(.Or, (left & right) != right)) return false;
-                    }
+        assert(self.words.len == other.words.len);
+        var at: usize = 0;
+        if (comptime vector_words > 1) {
+            if (self.words.len >= vector_minimum_words) {
+                while (self.words.len - at >= vector_words) : (at += vector_words) {
+                    const left: @Vector(vector_words, usize) = self.words[at..][0..vector_words].*;
+                    const right: @Vector(vector_words, usize) = other.words[at..][0..vector_words].*;
+                    if (@reduce(.Or, (left & right) != right)) return false;
                 }
             }
-            for (self.words[at..], other.words[at..]) |left, right| if (left & right != right) return false;
-            return true;
         }
-        if (self.sparse != null and other.sparse != null) {
-            if (other.count() == 0) return true;
-            if (self.count() < other.count()) return false;
-        }
-        if (self.sparse) |view| if (view.pool.rows[view.index].inverted) {
-            var exceptions = view.iterator();
-            while (exceptions.next()) |word| if (other.wordAt(word.index) & ~word.value != 0) return false;
-            return true;
-        };
-        var required = other.wordIterator();
-        while (required.next()) |word| if (self.wordAt(word.index) & word.value != word.value) return false;
+        for (self.words[at..], other.words[at..]) |left, right| if (left & right != right) return false;
         return true;
-    }
-
-    pub const Word = struct { index: usize, value: usize };
-    pub const WordIterator = struct {
-        set: Set,
-        index: usize = 0,
-        sparse_words: ?sparse_sets.WordIterator = null,
-
-        pub fn next(self: *WordIterator) ?Word {
-            if (self.set.sparse) |view| if (!view.pool.rows[view.index].inverted) {
-                if (self.sparse_words == null) self.sparse_words = view.iterator();
-                const word = self.sparse_words.?.next() orelse return null;
-                assert(word.value != 0);
-                return .{ .index = word.index, .value = word.value };
-            };
-            const length = self.set.capacity / width + @intFromBool(self.set.capacity % width != 0);
-            while (self.index < length) {
-                const index = self.index;
-                self.index += 1;
-                const value = self.set.wordAt(index);
-                if (value != 0) return .{ .index = index, .value = value };
-            }
-            return null;
-        }
-    };
-
-    pub fn wordIterator(self: Set) WordIterator {
-        return .{ .set = self };
     }
 
     pub fn iterator(self: Set) Iterator {
@@ -202,15 +124,6 @@ pub const Set = struct {
 
     pub fn firstFrom(self: Set, start: usize) ?usize {
         if (start >= self.capacity) return null;
-        if (self.sparse) |view| if (!view.pool.rows[view.index].inverted) {
-            var words = self.wordIterator();
-            while (words.next()) |word| {
-                if (word.index < start / width) continue;
-                const bits = if (word.index == start / width) word.value & (@as(usize, std.math.maxInt(usize)) << @as(Shift, @intCast(start % width))) else word.value;
-                if (bits != 0) return word.index * width + @ctz(bits);
-            }
-            return null;
-        };
         var word = start / width;
         var pending = self.wordAt(word) & (@as(usize, std.math.maxInt(usize)) << @as(Shift, @intCast(start % width)));
         while (pending == 0) {
@@ -227,21 +140,8 @@ pub const Set = struct {
         set: Set,
         word: usize = 0,
         pending: usize = 0,
-        sparse_words: ?sparse_sets.WordIterator = null,
 
         pub fn next(self: *Iterator) ?usize {
-            if (self.set.sparse) |view| if (!view.pool.rows[view.index].inverted) {
-                if (self.sparse_words == null) self.sparse_words = view.iterator();
-                while (self.pending == 0) {
-                    const word = self.sparse_words.?.next() orelse return null;
-                    self.word = word.index + 1;
-                    self.pending = word.value;
-                }
-                const index = (self.word - 1) * width + @ctz(self.pending);
-                self.pending &= self.pending - 1;
-                assert(index < self.set.capacity);
-                return index;
-            };
             while (self.pending == 0) {
                 if (self.word == self.set.capacity / width + @intFromBool(self.set.capacity % width != 0)) return null;
                 self.pending = self.set.wordAt(self.word);
@@ -259,10 +159,6 @@ pub const Set = struct {
 pub const Row = struct {
     words: []usize = &.{},
     capacity: usize = 0,
-
-    pub fn workspace(self: Row) sparse_sets.Workspace.RowView {
-        return .{ .storage = .{ .dense = self } };
-    }
 
     pub fn view(self: Row) Set {
         return .{ .words = self.words, .capacity = self.capacity };
@@ -296,12 +192,13 @@ pub const Row = struct {
         self.words[index / width] ^= @as(usize, 1) << @as(Shift, @intCast(index % width));
     }
 
+    pub fn uniteWord(self: Row, word: usize, value: usize) void {
+        self.words[word] |= value;
+        if (word + 1 == self.words.len and self.capacity % width != 0) assert(self.words[word] >> @as(Shift, @intCast(self.capacity % width)) == 0);
+    }
+
     pub fn copy(self: Row, source: Set) void {
         assert(self.capacity == source.capacity);
-        if (source.sparse != null) {
-            for (self.words, 0..) |*word, index| word.* = source.wordAt(index);
-            return;
-        }
         assert(self.words.len == source.words.len);
         if (self.words.ptr == source.words.ptr or self.words.len == 0) return;
         self.words[0] = source.words[0];
@@ -310,30 +207,22 @@ pub const Row = struct {
 
     pub fn unite(self: Row, a: Set, b: Set) void {
         assert(self.capacity == a.capacity and self.capacity == b.capacity);
-        if (a.sparse == null and b.sparse == null) {
-            for (self.words, a.words, b.words) |*out, left, right| out.* = left | right;
-        } else for (self.words, 0..) |*out, index| out.* = a.wordAt(index) | b.wordAt(index);
+        for (self.words, a.words, b.words) |*out, left, right| out.* = left | right;
     }
 
     pub fn intersect(self: Row, a: Set, b: Set) void {
         assert(self.capacity == a.capacity and self.capacity == b.capacity);
-        if (a.sparse == null and b.sparse == null) {
-            for (self.words, a.words, b.words) |*out, left, right| out.* = left & right;
-        } else for (self.words, 0..) |*out, index| out.* = a.wordAt(index) & b.wordAt(index);
+        for (self.words, a.words, b.words) |*out, left, right| out.* = left & right;
     }
 
     pub fn subtract(self: Row, a: Set, b: Set) void {
         assert(self.capacity == a.capacity and self.capacity == b.capacity);
-        if (a.sparse == null and b.sparse == null) {
-            for (self.words, a.words, b.words) |*out, left, right| out.* = left & ~right;
-        } else for (self.words, 0..) |*out, index| out.* = a.wordAt(index) & ~b.wordAt(index);
+        for (self.words, a.words, b.words) |*out, left, right| out.* = left & ~right;
     }
 
     pub fn difference(self: Row, a: Set, b: Set) void {
         assert(self.capacity == a.capacity and self.capacity == b.capacity);
-        if (a.sparse == null and b.sparse == null) {
-            for (self.words, a.words, b.words) |*out, left, right| out.* = left ^ right;
-        } else for (self.words, 0..) |*out, index| out.* = a.wordAt(index) ^ b.wordAt(index);
+        for (self.words, a.words, b.words) |*out, left, right| out.* = left ^ right;
     }
 };
 
@@ -357,6 +246,10 @@ pub const Matrix = struct {
         allocator.free(self.rows);
         allocator.free(self.words);
         self.* = undefined;
+    }
+
+    pub fn memoryBytes(self: Matrix) usize {
+        return self.words.len * @sizeOf(usize) + self.rows.len * @sizeOf(Row);
     }
 
     pub fn row(self: Matrix, index: usize) Row {

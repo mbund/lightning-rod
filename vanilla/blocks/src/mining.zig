@@ -2,11 +2,10 @@ const EnchantmentRegistry = @import("vanilla_items").enchantment_registry.Enchan
 const MiningRegistry = @import("mining_registry.zig").MiningRegistry;
 const loot_tables = @import("vanilla_items").loot;
 const item_data = @import("vanilla_items").item_data;
-const sparse_sets = @import("lightning_rod").system.sparse_sets;
+const bit_sets = @import("lightning_rod").system.bit_sets;
 const SpatialIndex = @import("players").player_spatial.Index;
 const SpatialGroups = @import("players").player_spatial.Groups;
 const IndexSet = @import("lightning_rod").system.IndexSet;
-const audience_storage = @import("players").audience;
 const Visibility = @import("replication").visibility.Visibility;
 const game_data = @import("game_data");
 const std = @import("std");
@@ -46,7 +45,7 @@ pub const Mining = struct {
     pub const Registry = MiningRegistry;
     pub const id = "minecraft:mining";
 
-    pub const Configuration = struct { seed: u64 = 0, audience_words: usize = 4096, loot_scratch_bytes: usize = 64 * 1024 };
+    pub const Configuration = struct { seed: u64 = 0, loot_scratch_bytes: usize = 64 * 1024 };
 
     pub const Dependencies = struct {
         enchantments: *EnchantmentRegistry,
@@ -90,10 +89,10 @@ pub const Mining = struct {
     const View = struct {
         valid: bool = false,
         visibility_revision: u64 = 0,
-        interested: audience_storage.Row = .{},
-        watchers: audience_storage.Row = .{},
-        current: audience_storage.Row = .{},
-        pending: audience_storage.Row = .{},
+        interested: bit_sets.Row = .{},
+        watchers: bit_sets.Row = .{},
+        current: bit_sets.Row = .{},
+        pending: bit_sets.Row = .{},
         stage: i8 = -1,
         position: minecraft.BlockPosition = .{ .x = 0, .y = 0, .z = 0 },
     };
@@ -121,8 +120,8 @@ pub const Mining = struct {
     audience_checks: metrics.Counter,
     random: Random,
     loot_scratch: std.heap.FixedBufferAllocator,
-    selections: audience_storage.Matrix,
-    scratch: sparse_sets.Workspace,
+    selections: bit_sets.Matrix,
+    scratch: bit_sets.Matrix,
     targets: []sessions.Service.Target,
     deliveries: []sessions.Service.Delivery,
 
@@ -140,7 +139,7 @@ pub const Mining = struct {
         @memset(views, .{});
         const observers = try allocator.alloc(Observer, states.len);
         @memset(observers, .{});
-        const selections = try audience_storage.Matrix.init(allocator, deps.players, try std.math.mul(usize, states.len, 4), configuration.audience_words, .recipients);
+        const selections = try bit_sets.Matrix.init(allocator, try std.math.mul(usize, states.len, 4), deps.players.records.len);
         for (views, 0..) |*view, index| {
             view.interested = selections.row(index * 4);
             view.watchers = selections.row(index * 4 + 1);
@@ -152,7 +151,7 @@ pub const Mining = struct {
             .spatial_changes = try SpatialIndex.init(allocator, try std.math.mul(usize, 2, states.len)),
             .neighborhoods = try SpatialGroups.init(allocator, states.len),
             .selections = selections,
-            .scratch = try sparse_sets.Workspace.init(allocator, 12, states.len),
+            .scratch = try bit_sets.Matrix.init(allocator, 12, states.len),
             .targets = try allocator.alloc(sessions.Service.Target, states.len),
             .deliveries = try allocator.alloc(sessions.Service.Delivery, states.len),
             .deps = deps,

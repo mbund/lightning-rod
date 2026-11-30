@@ -3,7 +3,6 @@ const sessions = @import("sessions");
 const lightning_rod = @import("lightning_rod");
 const Players = @import("players").players.Players;
 const bit_sets = lightning_rod.system.bit_sets;
-const sparse_sets = lightning_rod.system.sparse_sets;
 const IndexSet = lightning_rod.system.IndexSet;
 const assert = std.debug.assert;
 const absent = std.math.maxInt(usize);
@@ -99,7 +98,7 @@ pub const Visibility = struct {
             assert(self.find(key).? == index);
         }
 
-        fn copyRows(self: *State, source: *const State, layer: usize, work: sparse_sets.Workspace, channels: usize) void {
+        fn copyRows(self: *State, source: *const State, layer: usize, work: bit_sets.Matrix, channels: usize) void {
             assert(self != source and layer < self.layers.len and layer < source.layers.len);
             assert(self.entries.len == source.entries.len);
             // Release all replaced exceptions before restoring rows so rollback cannot exhaust storage.
@@ -127,7 +126,7 @@ pub const Visibility = struct {
         owner: *Visibility,
         index: usize,
 
-        pub fn filter(self: Channel, subject: sessions.Handle, audience: bit_sets.Set, output: sparse_sets.Workspace.RowView) bit_sets.Set {
+        pub fn filter(self: Channel, subject: sessions.Handle, audience: bit_sets.Set, output: bit_sets.Row) bit_sets.Set {
             const owner = self.owner;
             assert(self.index < owner.channel_count and subject.index < owner.generations.len and subject.generation != 0);
             assert(audience.capacity == owner.generations.len and output.view().capacity == audience.capacity);
@@ -228,7 +227,7 @@ pub const Visibility = struct {
     states: [2]State,
     active: u1 = 0,
     exception_capacity: usize,
-    work: sparse_sets.Workspace,
+    work: bit_sets.Matrix,
     channel_count: usize = 0,
     layer_count: usize = 0,
     generations: []u32,
@@ -248,7 +247,7 @@ pub const Visibility = struct {
             .channels = try allocator.alloc(Rows, config.channels),
             .states = .{ try State.init(allocator, config), try State.init(allocator, config) },
             .exception_capacity = config.exceptions,
-            .work = try sparse_sets.Workspace.init(allocator, config.channels + 4, deps.players.records.len),
+            .work = try bit_sets.Matrix.init(allocator, config.channels + 4, deps.players.records.len),
             .generations = try allocator.alloc(u32, deps.players.records.len),
             .tracked = try IndexSet.init(allocator, deps.players.records.len),
             .departed = try allocator.alloc(u32, deps.players.records.len),
@@ -311,9 +310,9 @@ pub const Visibility = struct {
         return null;
     }
 
-    fn restrict(self: *Visibility, state: *const State, channel_index: usize, subject: usize, historical: usize, output: sparse_sets.Workspace.RowView) void {
+    fn restrict(self: *Visibility, state: *const State, channel_index: usize, subject: usize, historical: usize, output: bit_sets.Row) void {
         const allowed = self.work.row(0);
-        assert(output.view().sparse != null or output.view().words.ptr != allowed.view().words.ptr);
+        assert(output.view().words.ptr != allowed.view().words.ptr);
         for (state.layers[0..self.layer_count]) |layer| {
             const row = layer.channels[channel_index].?[subject];
             var index = row.heads[historical];
@@ -373,7 +372,7 @@ fn testFilter(channel: Visibility.Channel, subject: sessions.Handle, audience: u
     var output: [1]usize = undefined;
     const capacity = channel.owner.generations.len;
     assert(capacity <= @bitSizeOf(usize));
-    return channel.filter(subject, .{ .words = &input, .capacity = capacity }, (bit_sets.Row{ .words = &output, .capacity = capacity }).workspace()).words[0];
+    return channel.filter(subject, .{ .words = &input, .capacity = capacity }, (bit_sets.Row{ .words = &output, .capacity = capacity })).words[0];
 }
 
 test "visibility layers compose independently and reset both sides of reused connections" {

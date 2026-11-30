@@ -1,6 +1,5 @@
 const BatchIndex = @import("system").BatchIndex;
 const bit_sets = @import("system").bit_sets;
-const sparse_sets = @import("system").sparse_sets;
 const std = @import("std");
 const service = @import("service.zig");
 const shared = @import("shared.zig");
@@ -53,7 +52,7 @@ pub const Broadcast = struct {
     mapped_words: []usize,
     mapped_counts: []usize,
     mapped_ready: []bool,
-    results: sparse_sets.Workspace,
+    results: bit_sets.Matrix,
     // Capture borrows pool handles. Receipt coordinates survive cancel.
     audience_handles: []const network.Handle = &.{},
     ordinals: []usize,
@@ -121,7 +120,7 @@ pub const Broadcast = struct {
         const available = try allocator.alloc(usize, owner.config.protocols.len);
         errdefer allocator.free(available);
         const totals = try allocator.alloc(usize, owner.config.protocols.len);
-        return .{ .mapped_masks = mapped_masks, .mapped_words = mapped_words, .mapped_counts = mapped_counts, .mapped_ready = mapped_ready, .results = try sparse_sets.Workspace.init(allocator, 2, owner.config.connections), .allocator = allocator, .owner = owner, .entries = entries, .masks = masks, .admission = admission, .mask_index = mask_index, .mask_capacity = mask_capacity, .ordinals = ordinals, .indices = indices, .slow = slow, .members = members, .protocol_masks = protocol_masks, .healthy = healthy, .forced = forced, .totals = totals, .available = available, .words = words };
+        return .{ .mapped_masks = mapped_masks, .mapped_words = mapped_words, .mapped_counts = mapped_counts, .mapped_ready = mapped_ready, .results = try bit_sets.Matrix.init(allocator, 2, owner.config.connections), .allocator = allocator, .owner = owner, .entries = entries, .masks = masks, .admission = admission, .mask_index = mask_index, .mask_capacity = mask_capacity, .ordinals = ordinals, .indices = indices, .slow = slow, .members = members, .protocol_masks = protocol_masks, .healthy = healthy, .forced = forced, .totals = totals, .available = available, .words = words };
     }
 
     pub fn deinit(self: *Broadcast) void {
@@ -427,7 +426,7 @@ pub const Broadcast = struct {
         return index;
     }
 
-    fn clearResult(self: *Broadcast, index: usize) sparse_sets.Workspace.RowView {
+    fn clearResult(self: *Broadcast, index: usize) bit_sets.Row {
         const result = self.results.row(index);
         result.clear();
         return result;
