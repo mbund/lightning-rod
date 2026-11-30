@@ -595,7 +595,9 @@ pub fn benchmarkItemReplication() !void {
             var batch = service.outputBatch();
             var queued: usize = 0;
             while (batch.next()) |packet| {
-                queued += 1;
+                // Small packets for one audience come packed into one.
+                var pieces = sessions.Pieces.of(packet);
+                while (pieces.next()) |_| queued += 1;
                 service.recycle(io, &.{packet});
             }
             // The interval is longer than the run, so all that goes is what changed, as ServerEntity
@@ -857,7 +859,7 @@ fn verifyItemMovement(count: usize, capacity: usize, output: *std.Io.Writer) !vo
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
     const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-    const service = try sessions.Service.init(allocator, io, transport, .{ .connections = capacity, .pages = if (capacity == 1) 8192 else 128, .page_bytes = 4096, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, transport, .{ .connections = capacity, .pages = if (capacity == 1) 8192 else 128, .page_bytes = 4096, .credit_bytes = creditFor(capacity), .protocols = &catalog.values });
     defer service.deinit();
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     const connection = capacity - 1;
@@ -2030,7 +2032,7 @@ pub fn benchmarkSparseTerrainStreaming() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = creditFor(count), .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);
@@ -2146,7 +2148,7 @@ pub fn benchmarkSparseBlockPlanning() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = creditFor(count), .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);
@@ -2340,4 +2342,10 @@ fn survivalStates(allocator: std.mem.Allocator, players: []const Players.Player)
     const result = try allocator.create(PlayerStates);
     result.* = .{ .deps = undefined, .config = .{ .gamemode = .survival }, .records = states };
     return result;
+}
+
+/// Credit for each of `connections`, 16 MB or what they share. The sessions service keeps room for
+/// every recipient that credit could charge, which at 16 MB each for thousands is tens of gigabytes.
+fn creditFor(connections: usize) usize {
+    return @min(16 * 1024 * 1024, 256 * 1024 * 1024 / connections);
 }

@@ -86,9 +86,12 @@ const Fixture = struct {
         const other_world = try dimensions.create(.{ .name = "test:second", .dimension = dimension });
         // Players are entities: the space comes first.
         const bodies = try entities.Entities.init(allocator, std.testing.io, .{}, .{ .metrics = registry, .storage = try store.openSpace("entities"), .record_workspaces = workspaces });
-        const players = try Players.init(allocator, .{ .maximum = count, .world = world, .render_distance = 2 }, .{ .record_workspaces = workspaces, .sessions = service, .packets = encoding, .input = input, .storage = try store.openSpace("players"), .worlds = dimensions, .entities = bodies });
+        const players = try Players.init(allocator, .{ .maximum = count, .world = world, .render_distance = 2, .simulation_distance = 2 }, .{ .record_workspaces = workspaces, .sessions = service, .packets = encoding, .input = input, .storage = try store.openSpace("players"), .worlds = dimensions, .entities = bodies });
         for (players.records, 0..) |*player, at| player.* = .{ .handle = .{ .index = @intCast(at), .generation = 1 }, .uuid = at + 1, .world = world, .stage = .ready, .protocol = selected_protocols[0].number, .position = .{ .x = 8, .y = 65, .z = 6.5 }, .on_ground = true };
         try players.rebuildIndexes();
+        // Kinds size their resident columns by the loaded domain, so the domain comes first.
+        const domains = try Domains.init(allocator, .{}, .{ .players = players });
+        _ = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
         const gameplay_definitions = try vanilla_content.prepare(allocator);
         const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players });
         const player_states = try PlayerStates.init(allocator, .{ .gamemode = .survival }, .{ .record_workspaces = workspaces, .players = players, .input = input, .packets = encoding, .storage = try store.openSpace(PlayerStates.id), .worlds = dimensions, .vanilla_worlds = undefined, .world_border = world_border });
@@ -109,8 +112,6 @@ const Fixture = struct {
         const light = try Lighting.init(allocator, .{ .chunk_sections = 24 }, .{ .metrics = registry, .blocks = &gameplay_definitions.blocks.published, .chunks = terrain, .worlds = dimensions });
         const streaming = try Streaming.init(allocator, std.testing.io, .{ .chunk_sections = 24, .occlusion = false }, .{ .metrics = registry, .players = players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .lighting = light, .blocks = &gameplay_definitions.blocks.published });
         const blocks = try Blocks.init(allocator, std.testing.io, .{ .metrics = registry, .chunks = terrain, .players = players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{ .delta_sections = 16, .queued_sections = 32 });
-        const domains = try Domains.init(allocator, .{}, .{ .players = players });
-        _ = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
         const physics = try test_levels.itemPhysics(allocator, gameplay_definitions.blocks, terrain, dimensions);
         const experience = try Experience.init(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .dimensions = gameplay_definitions.dimensions, .players = players, .player_states = player_states, .world_border = world_border, .entities = bodies, .physics = physics, .block_edits = try test_levels.blockEdits(allocator, physics, players), .inventories = ownership, .inventory = menus, .storage = try store.openSpace("experience"), .record_workspaces = workspaces });
         // Orbs hear of the columns that tick from the first tick on.

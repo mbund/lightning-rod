@@ -434,7 +434,7 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     const space = try store.openSpace(PlayerStates.id);
     var states: [2]PlayerStates.State = @splat(.{});
     var player_states: PlayerStates = .{
-        .deps = .{ .entities = undefined, .record_workspaces = &workspaces, .players = &players, .input = undefined, .packets = undefined, .storage = space, .worlds = dimensions, .vanilla_worlds = undefined, .world_border = undefined },
+        .deps = .{ .record_workspaces = &workspaces, .players = &players, .input = undefined, .packets = undefined, .storage = space, .worlds = dimensions, .vanilla_worlds = undefined, .world_border = undefined },
         .config = .{ .gamemode = .survival },
         .records = &states,
     };

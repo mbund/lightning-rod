@@ -19,6 +19,7 @@ const FallDamage = @import("vanilla_survival").fall_damage.FallDamage;
 const PlayerDamage = @import("vanilla_survival").player_damage.PlayerDamage;
 const DamageTypes = @import("vanilla_survival").damage_types.DamageTypes;
 const ItemUsing = @import("vanilla_items").item_using.ItemUsing;
+const Difficulty = @import("vanilla_difficulty").Difficulty;
 const ItemCooldowns = @import("vanilla_items").item_cooldowns.ItemCooldowns;
 const ItemActions = @import("vanilla_items").item_actions.ItemActions;
 const item_actions = @import("vanilla_items").item_actions;
@@ -44,6 +45,7 @@ fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage {
         .replication = undefined,
         .using = try ItemUsing.init(allocator, .{ .players = fixture.players, .player_states = fixture.player_states, .inventories = fixture.ownership, .items = fixture.items, .actions = try ItemActions.init(allocator, .{}, .{ .player_states = fixture.player_states, .items = fixture.items }), .cooldowns = cooldowns }),
         .cooldowns = cooldowns,
+        .difficulty = try Difficulty.allocate(allocator, .{}, .{ .players = fixture.players, .storage = undefined }),
     });
 }
 
