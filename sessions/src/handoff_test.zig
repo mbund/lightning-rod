@@ -1060,6 +1060,53 @@ test "multishot ciphertext arriving while input is lent is decrypted exactly onc
     try std.testing.expect(connection.receiving);
 }
 
+test "a poll that comes due while input is lent is answered then, each answer once" {
+    const Engine = engine.Engine(Endpoint, Observer);
+    const io = std.testing.io;
+    var native: Native = .{};
+    var observer: Observer = .{};
+    var catalog: Endpoint.Protocols = .{};
+    const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    defer owner.deinit();
+    const connection = &owner.connections[0];
+    defer {
+        connection.receiving = false;
+        connection.sending = false;
+        connection.loan.store(false, .release);
+        owner.releaseBuffers(0);
+        owner.setHandle(0, null);
+    }
+    owner.setHandle(0, .{ .index = 0, .generation = 1 });
+    connection.protocol = &catalog.values[0];
+    connection.lifecycle = 0xff;
+    connection.state.phase = .play;
+    owner.progress(io);
+    native.feedMore(0, "\x02\x01\x2a", true);
+    try owner.receive(io);
+    owner.progress(io);
+    try std.testing.expect(connection.loan.load(.acquire) and native.sends[0] == null);
+    // Its input wants answers: they go while the tick still holds what it lent.
+    observer.configuration_remaining = 2;
+    const expired = std.Io.Clock.now(.awake, io).nanoseconds - 1;
+    connection.poll.deadline = expired;
+    owner.readiness.update(0, expired);
+    for (0..2) |left| {
+        owner.progress(io);
+        try std.testing.expect(connection.loan.load(.acquire));
+        const bytes = native.sends[0] orelse return error.NotAnswered;
+        try std.testing.expectEqual(@as(usize, 1) - left, observer.configuration_remaining);
+        native.sends[0] = null;
+        native.events[0] = .{ .sent = .{ .handle = connection.handle.?, .result = .{ .bytes = bytes.len } } };
+        native.count = 1;
+        try owner.receive(io);
+    }
+    const polls = observer.polls;
+    for (0..8) |_| owner.progress(io);
+    try std.testing.expect(native.sends[0] == null and observer.polls <= polls + 1);
+    try std.testing.expectEqualSlices(u8, "\x02\x01\x2a", observer.payloads[0]);
+}
+
 test "reload drains ciphertext without waiting for a gameplay decode buffer" {
     const Engine = engine.Engine(Endpoint, Observer);
     const io = std.testing.io;

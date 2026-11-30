@@ -119,6 +119,8 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             control_raw: ?Buffers.Lease = null,
             control_used: usize = 0,
             control_more: bool = false,
+            /// Its poll came due and has not been asked yet, as while its input is lent to a tick.
+            poll_due: bool = false,
             control_packets: [control_packets_max][]const u8 = undefined,
             control_read: usize = 0,
             control_write: usize = 0,
@@ -1349,6 +1351,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                 connection.poll.now = now;
                 if (connection.poll.deadline) |expires| if (expires <= now) {
                     connection.poll.deadline = null;
+                    connection.poll_due = true;
                 };
                 const was_closing = connection.closing;
                 defer if (connection.handle != null) {
@@ -1468,9 +1471,31 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                 // A lent batch grows by what arrived since, until it comes back.
                 if (connection.loan.load(.acquire)) self.growLent(io, index) else connection.growing = null;
 
+                // What a plugin has to say of input goes now, not when the tick holding it gives it back.
+                if (connection.poll_due and connection.loan.load(.acquire) and !stopping and connection.state.phase == .play and connection.lifecycle != null and
+                    connection.output.len == 0 and !connection.sending and connection.output_read == connection.output_write and self.reserveControl(index))
+                {
+                    connection.poll_due = false;
+                    const response = self.advance(io, connection, .poll) catch |err| {
+                        std.log.warn("event=session_poll_rejected connection={d}:{d} phase={s} reason={s}", .{ handle.index, handle.generation, @tagName(connection.state.phase), @errorName(err) });
+                        markClosing(connection, .protocol_rejected);
+                        continue;
+                    };
+                    if (response) |bytes| {
+                        // There may be more: asked again once this went.
+                        connection.poll_due = true;
+                        self.queueControl(io, connection, bytes) catch |err| {
+                            std.log.warn("event=session_output_rejected reason={s}", .{@errorName(err)});
+                            markClosing(connection, .output_rejected);
+                            continue;
+                        };
+                    }
+                }
+
                 while (!stopping and connection.state.phase != .parked and (connection.state.phase == .play or connection.output.len == 0) and !connection.loan.load(.acquire)) {
                     if (connection.lifecycle != null and connection.output.len == 0 and connection.output_read == connection.output_write) {
                         if (!connection.status and !self.reserveControl(index)) break;
+                        connection.poll_due = false;
                         const response = self.advance(io, connection, .poll) catch |err| {
                             std.log.warn("event=session_poll_rejected connection={d}:{d} phase={s} reason={s}", .{ handle.index, handle.generation, @tagName(connection.state.phase), @errorName(err) });
                             markClosing(connection, .protocol_rejected);
