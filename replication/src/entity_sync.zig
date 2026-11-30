@@ -982,8 +982,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 var each = left;
                 while (each != 0) : (each &= each - 1) {
                     const class: u8 = @ctz(each);
-                    if (models.roundingOf(class) != rounding) continue;
                     const other = models.modelOf(slot, id, class);
+                    // Without a model, the packet is the exact one whatever the rounding.
+                    if (held != null and models.roundingOf(class) != rounding) continue;
                     if ((other == null) != (held == null) or (other != null and !other.?.eql(held.?))) continue;
                     alike |= @as(Classes, 1) << @intCast(class);
                     const of_class = models.viewersOf(slot, class, known, self.row(5));
