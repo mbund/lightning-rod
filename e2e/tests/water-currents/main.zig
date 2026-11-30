@@ -43,6 +43,12 @@ const Scene = struct {
         for (4..12) |x| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = 64, .z = 8 }, 0);
         for (58..65) |y| try deps.chunks.setBlock(world, .{ .x = 12, .y = @intCast(y), .z = 8 }, 0);
         try deps.chunks.setBlock(world, .{ .x = 4, .y = 64, .z = 8 }, @intCast(protocols.registry.blockStateId("minecraft:water[level=0]") orelse return error.UnknownBlockState));
+        // Walled in, as a cow strolls up out of a trench a block deep.
+        const stone: u16 = protocols.registry.block_stone_default_state;
+        for (3..14) |x| for (65..67) |y| {
+            for ([_]i32{ 7, 9 }) |z| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = z }, stone);
+            if (x == 3 or x == 13) try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = 8 }, stone);
+        };
         return self;
     }
 

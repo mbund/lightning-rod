@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Two lava pools set into the flat world's grass at y 64, at x 8 and x 12 on z 8, and fire on
-/// the grass at x 16. Five seconds after the player joins, a loaf of bread drops into the first pool, which
+/// the grass at x 16. From five seconds after the player joins, a loaf of bread drops every two into the first pool, which
 /// burns it at once, a netherite ingot into the second, which it floats in unharmed, and a
 /// loaf onto the fire, which burns it over a second or so.
 const Scene = struct {
@@ -36,6 +36,9 @@ const Scene = struct {
     /// Ticks since the player joined, as items that burn in a few ticks are dropped once its
     /// client is watching.
     waited: u32 = 0,
+    /// Loaves dropped, one onto the fire and one into the lava at a time: each burns in a few ticks,
+    /// which a client whose frame took longer than that does not see, so there are more.
+    loaves: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Scene {
         const self = try allocator.create(Scene);
@@ -48,17 +51,18 @@ const Scene = struct {
     }
 
     pub fn tick(self: *Scene) !void {
-        if (self.placed) return;
+        if (self.loaves == 10) return;
         const ready = for (self.deps.players.activeSlots()) |index| {
             if (self.deps.players.records[index].stage == .ready) break true;
         } else false;
         if (!ready) return;
         self.waited += 1;
-        if (self.waited < 100) return;
-        self.placed = true;
+        if (self.waited < 100 or (self.waited - 100) % 40 != 0) return;
+        self.loaves += 1;
         const world = self.deps.worlds.overworld;
         _ = try self.deps.dropped.create(world, .{ 8.5, 65.5, 8.5 }, .{ 0, 0, 0 }, .{ .item = try self.deps.items.define("minecraft:bread"), .count = 1 });
-        _ = try self.deps.dropped.create(world, .{ 12.5, 65.5, 8.5 }, .{ 0, 0, 0 }, .{ .item = try self.deps.items.define("minecraft:netherite_ingot"), .count = 1 });
+        if (!self.placed) _ = try self.deps.dropped.create(world, .{ 12.5, 65.5, 8.5 }, .{ 0, 0, 0 }, .{ .item = try self.deps.items.define("minecraft:netherite_ingot"), .count = 1 });
+        self.placed = true;
         _ = try self.deps.dropped.create(world, .{ 16.5, 65.5, 8.5 }, .{ 0, 0, 0 }, .{ .item = try self.deps.items.define("minecraft:bread"), .count = 1 });
     }
 };

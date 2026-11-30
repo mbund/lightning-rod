@@ -31,6 +31,13 @@ const Scene = struct {
         try deps.chunks.setBlock(world, .{ .x = 12, .y = 64, .z = 8 }, trapdoor);
         try deps.chunks.setBlock(world, .{ .x = 12, .y = 63, .z = 8 }, 0);
         try deps.chunks.setBlock(world, .{ .x = 12, .y = 62, .z = 8 }, 0);
+        // A lane a block wide, walled in: over the trapdoor is the only way across, wherever the
+        // cow and its calf strolled before.
+        const stone: u16 = protocols.registry.block_stone_default_state;
+        for (5..19) |x| for (65..67) |y| {
+            for ([_]i32{ 7, 9 }) |z| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = z }, stone);
+            if (x == 5 or x == 18) try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = 8 }, stone);
+        };
         return self;
     }
 };

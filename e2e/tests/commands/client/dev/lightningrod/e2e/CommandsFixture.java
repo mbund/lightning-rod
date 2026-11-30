@@ -6,6 +6,7 @@ import net.minecraft.client.Minecraft;
 final class CommandsFixture extends Fixture {
     private enum Phase { PERMISSIONS, CUSTOM_COMPLETION, MODE_COMPLETION, EXECUTION, HELP_FIRST, HELP_SECOND, REVOKE, REVOKED_TREE, DENIED, COMPLETE }
     private Phase phase = Phase.PERMISSIONS;
+    private int helpPage = 2;
     private java.util.concurrent.CompletableFuture<com.mojang.brigadier.suggestion.Suggestions> commandSuggestions;
 
     CommandsFixture(Recorder r) { super(r); }
@@ -60,7 +61,14 @@ final class CommandsFixture extends Fixture {
             phase = Phase.HELP_SECOND;
         }
         if (phase == Phase.HELP_SECOND && r.receivedChat.stream().anyMatch(text -> text.startsWith("Commands — page 2/"))) {
-            if (r.receivedChat.stream().noneMatch(text -> text.contains("/probe choose <target> <amount>"))) { client.fail("help_arguments_missing"); return; }
+            if (r.receivedChat.stream().noneMatch(text -> text.contains("/probe choose <target> <amount>"))) {
+                // Which page it is on changes with the commands there are: read them all before it is missing.
+                if (r.receivedChat.stream().noneMatch(text -> text.startsWith("Commands — page " + helpPage + "/"))) return;
+                if (!r.receivedChat.contains("Next: /help " + (helpPage + 1))) { client.fail("help_arguments_missing"); return; }
+                helpPage++;
+                handler.sendCommand("help " + helpPage);
+                return;
+            }
             if (!client.screenshot("command_help_second_page").done()) return;
             client.mark(r.peer + ".commands-checked");
             phase = Phase.REVOKE;

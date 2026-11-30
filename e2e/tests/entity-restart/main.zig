@@ -81,7 +81,7 @@ const Probe = struct {
         // Past the 8 blocks an orb follows a player from.
         try self.deps.experience.award(world, .{ 12.5, 66, -12.5 }, orb_value);
         const arrow = try self.deps.items.define("minecraft:arrow");
-        try self.deps.projectiles.launch(.{ .kind = .arrow, .world = world, .position = .{ -2.5, 67, -2.5 }, .velocity = .{ 0, -0.6, 0 }, .owner = handle.index, .stack = .{ .item = arrow, .count = 1 }, .pickup = .disallowed });
+        try self.deps.projectiles.launch(.{ .kind = .arrow, .world = world, .position = .{ -2.5, 67, -2.5 }, .velocity = .{ 0, -0.6, 0 }, .owner = .{ .player = handle.index }, .stack = .{ .item = arrow, .count = 1 }, .pickup = .disallowed });
         self.phase = .settling;
         return .handled;
     }
