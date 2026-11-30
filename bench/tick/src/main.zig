@@ -351,7 +351,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         lightning_rod.plugin.replace(vanilla.plugins(), .{
             lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = 8 }),
             lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
-            lightning_rod.plugin.configured(vanilla.Entities, .{ .memory = if (options.entity_memory) |mib| mib * 1024 * 1024 else vanilla.Entities.Configuration.forPlayers(maximum).memory }),
+            lightning_rod.plugin.configured(vanilla.Entities, if (options.entity_memory) |mib| vanilla.Entities.Configuration{ .memory = mib * 1024 * 1024 } else vanilla.Entities.Configuration.forPlayers(maximum)),
             lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
             lightning_rod.plugin.configured(vanilla.Projectiles, .{ .sleep = options.sleep }),
             lightning_rod.plugin.configured(vanilla.ProjectileReplication, .{ .trace_sends = options.digest }),

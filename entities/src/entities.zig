@@ -92,6 +92,9 @@ pub const Entities = struct {
         /// Memory entity state lives in: every table, of every kind, draws whole pages from it.
         /// The one bound: memory used up, the server stops cleanly, as vanilla runs out of heap.
         memory: usize = 64 * 1024 * 1024,
+        /// Of that memory, what rows kept for players take. It holds no entities, so how many there
+        /// may be, which every kind sizes its tables by, goes by the rest.
+        player_memory: usize = 0,
 
         /// Memory for tracking's tiles at most, whatever the slots.
         const tiles_memory_max = 256 * 1024 * 1024;
@@ -107,7 +110,8 @@ pub const Entities = struct {
             const tile_bytes = 64 * 5 * 2 * words * 8;
             const tiles_bytes: usize = @min(slots * tile_bytes, tiles_memory_max);
             const player_bytes = slots * 6 * words * 8;
-            return .{ .memory = std.mem.alignForward(usize, 64 * 1024 * 1024 + tiles_bytes + player_bytes, pool.page_bytes) };
+            const player_memory = std.mem.alignForward(usize, tiles_bytes + player_bytes, pool.page_bytes);
+            return .{ .memory = 64 * 1024 * 1024 + player_memory, .player_memory = player_memory };
         }
     };
 
@@ -387,6 +391,7 @@ pub const Entities = struct {
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, configuration: Configuration, deps: Dependencies) !*Entities {
+        if (configuration.player_memory >= configuration.memory) return error.InvalidConfiguration;
         const self = try allocator.create(Entities);
         self.* = .{
             .deps = deps,
@@ -399,7 +404,7 @@ pub const Entities = struct {
         };
         // The most entities memory could hold, each at least its directory entry, its row and its
         // place: memory is the bound, and this only sizes what is kept by slot.
-        self.directory = try .init(allocator, &self.pool, @min(configuration.memory / min_entity_bytes, std.math.maxInt(i32) - 1));
+        self.directory = try .init(allocator, &self.pool, @min((configuration.memory - configuration.player_memory) / min_entity_bytes, std.math.maxInt(i32) - 1));
         self.places = try .init(allocator, &self.pool, &self.directory);
         return self;
     }
@@ -687,6 +692,8 @@ test "memory for more players grows with the rows they take and is whole pages" 
     for ([_]usize{ 1, 64, 65, 512, 513, 1024, 2048, 5000, 65_536 }) |slots| {
         const config = Entities.Configuration.forPlayers(slots);
         try std.testing.expect(config.memory >= last and config.memory % pool.page_bytes == 0);
+        // Room for entities stays the default's.
+        try std.testing.expectEqual((Entities.Configuration{}).memory, config.memory - config.player_memory);
         last = config.memory;
     }
     try std.testing.expect(Entities.Configuration.forPlayers(32).memory >= (Entities.Configuration{}).memory);
