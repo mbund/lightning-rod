@@ -316,7 +316,7 @@ const UpdateWorkspace = struct {
     children: [maximum_outputs]Cell = undefined,
 };
 
-const KnownRevision = struct { table: TableIdentity, identity: [16]u8, token: u64, mutation: u64 };
+const KnownRevision = struct { table: TableIdentity, identity: [16]u8, token: u64, opened: u64, mutation: u64 };
 
 const TableIdentity = struct {
     store: *storage.Store,
@@ -1048,7 +1048,7 @@ pub const Table = struct {
     /// Where the store is now, for the next batch to see whether it moved.
     fn knownRevision(self: Table) storage.Error!KnownRevision {
         const revision = try self.space.revision();
-        return .{ .table = self.identity(), .identity = revision.identity, .token = revision.token, .mutation = revision.mutation };
+        return .{ .table = self.identity(), .identity = revision.identity, .token = revision.token, .opened = revision.opened, .mutation = revision.mutation };
     }
 
     fn prefetch(self: Table, writes: []const Write, nodes: *const NodeBatch, workspace: *UpdateWorkspace, held: []storage.PageLease) storage.Error!usize {

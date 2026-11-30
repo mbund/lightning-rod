@@ -118,14 +118,14 @@ pub const Space = struct {
         return self.store.tryBeginMutation();
     }
 
-    pub const Revision = struct { resources: *Resources, token: u64, identity: [16]u8, commit: u64, mutation: u64 };
+    pub const Revision = struct { resources: *Resources, token: u64, opened: u64, identity: [16]u8, commit: u64, mutation: u64 };
 
     /// Invalidates derived lookup state. It does not retain a read snapshot.
     pub fn revision(self: Space) Error!Revision {
         const operation = self.store.enter(.read);
         defer operation.end();
         try self.store.check();
-        return .{ .resources = self.store.resources, .token = self.store.cache_token, .identity = self.store.metadata.identity, .commit = self.store.saved.sequence, .mutation = self.store.mutation };
+        return .{ .resources = self.store.resources, .token = self.store.cache_token, .opened = self.store.opened, .identity = self.store.metadata.identity, .commit = self.store.saved.sequence, .mutation = self.store.mutation };
     }
 
     pub fn getRoot(self: Space) Error!?PageId {
@@ -660,6 +660,9 @@ pub const DiskCache = struct {
 };
 
 /// A single owner submits page batches. Spaces borrow the store's stable address.
+/// Stores opened by this process.
+var openings: std.atomic.Value(u64) = .init(0);
+
 pub const Store = struct {
     pub const Mutation = struct {
         store: *Store,
@@ -771,6 +774,10 @@ pub const Store = struct {
     resources: *Resources,
     owns_resources: bool,
     cache_token: u64,
+    /// Which opening of a store this is, of all this process made. Resources number their own
+    /// stores, so a store opened again with new ones, where the last was, has its token, and its
+    /// mutations count from none again: only this tells what was learned of it before from now.
+    opened: u64,
     caches: ?*DiskCache = null,
     disposable: bool = false,
     mutex: std.Io.Mutex = .init,
@@ -1034,7 +1041,7 @@ pub const Store = struct {
         const replacement_checksums = std.mem.bytesAsSlice([8]u8, workspace[checkpoint_length + checksum_length ..][0..checksum_length]);
         index_cpu_started.end();
         index_started.end();
-        self.* = .{ .disposable = disposable, .allocator = allocator, .resources = resources, .owns_resources = options.resources == null, .cache_token = cache_token, .io = io, .filesystem = filesystem, .io_mode = options.io_mode, .maintenance_io = maintenance_io, .directory = directory, .database = database, .wal = wal, .name = name, .wal_name = wal_name, .temporary_name = temporary_name, .limits = .{ .maximum_wal_pages = options.maximum_wal_pages, .maximum_pages = options.maximum_pages, .checkpoint_bytes = options.checkpoint_bytes }, .maintenance_work = options.maintenance_work, .metadata = metadata, .saved = metadata, .locations = locations, .checksums = checksums, .replacement_checksums = replacement_checksums, .dirty = dirty, .checkpoint_pages = checkpoint_pages, .workspace = workspace, .cache = resources.cache, .buffers = resources.buffers, .maintenance_buffers = resources.maintenance, .sync_wait = sync_wait, .sync_wait_cpu = sync_wait_cpu };
+        self.* = .{ .disposable = disposable, .allocator = allocator, .resources = resources, .owns_resources = options.resources == null, .cache_token = cache_token, .opened = openings.fetchAdd(1, .monotonic), .io = io, .filesystem = filesystem, .io_mode = options.io_mode, .maintenance_io = maintenance_io, .directory = directory, .database = database, .wal = wal, .name = name, .wal_name = wal_name, .temporary_name = temporary_name, .limits = .{ .maximum_wal_pages = options.maximum_wal_pages, .maximum_pages = options.maximum_pages, .checkpoint_bytes = options.checkpoint_bytes }, .maintenance_work = options.maintenance_work, .metadata = metadata, .saved = metadata, .locations = locations, .checksums = checksums, .replacement_checksums = replacement_checksums, .dirty = dirty, .checkpoint_pages = checkpoint_pages, .workspace = workspace, .cache = resources.cache, .buffers = resources.buffers, .maintenance_buffers = resources.maintenance, .sync_wait = sync_wait, .sync_wait_cpu = sync_wait_cpu };
         self.commit_metrics = try CommitMetrics.init(options.metrics);
         const recovery_started = recovery_timer.start();
         while (resources.maintenance_owner.load(.acquire) != 0) resources.maintenance_available.waitUncancelable(io, &resources.mutex);

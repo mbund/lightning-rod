@@ -11,5 +11,5 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "fuzz record transactions against a reference model" {
-    try std.testing.fuzz({}, fuzz, .{ .corpus = &.{&.{ 0, 0, 5, 4, 0, 7, 7, 63, 255, 6, 0, 0, 5, 0, 0, 2, 0, 0, 4, 0, 3, 5, 0, 0, 6, 0, 0 }} });
+    try std.testing.fuzz({}, fuzz, .{ .corpus = &.{ @embedFile("corpus/records-store-opened-again"), &.{ 0, 0, 5, 4, 0, 7, 7, 63, 255, 6, 0, 0, 5, 0, 0, 2, 0, 0, 4, 0, 3, 5, 0, 0, 6, 0, 0 }} });
 }
