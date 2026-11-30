@@ -5,7 +5,11 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.PlayerModelPart;
 
 final class PlayerSyncFixture extends Fixture {
+    /** Ticks clients take to finish turning a player, and some more. Up to 1.21.8 they stop turning
+     *  part of the way when a move without a turn arrives in those ticks, so alice turns first. */
+    private static final int TURN_TICKS = 10;
     private boolean syncStarted;
+    private int syncTurned;
     private boolean syncPublished;
     private boolean syncStopped;
     private boolean viewPrepared;
@@ -30,9 +34,9 @@ final class PlayerSyncFixture extends Fixture {
                 game.options.keyShift.setDown(true);
                 if (!client.screenshot("player_sync_alice_input").done()) return;
                 syncStarted = true;
-                game.options.keyUp.setDown(true);
                 client.event("player_sync_input", "yaw", 90.0f, "sneaking", true);
             }
+            if (syncTurned < TURN_TICKS && ++syncTurned == TURN_TICKS) game.options.keyUp.setDown(true);
             if (!syncStopped && syncStartX - game.player.getX() >= 1) {
                 game.options.keyUp.setDown(false);
                 syncStopped = true;
