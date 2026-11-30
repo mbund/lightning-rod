@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const records = @import("records");
+const storage = @import("storage");
 const space_module = @import("space.zig");
 
 pub const Id = u64;
@@ -134,6 +135,92 @@ pub fn ColumnReader(comptime value_bytes: usize) type {
     };
 }
 
+/// The spans of a kind's clock its runs had, kept one record a run, oldest first, each from where
+/// the one before ended. The latest are in memory, in room made before anything is read, and an
+/// older one, as only a column not loaded for that many runs asks for, is read from the store.
+pub const Runs = struct {
+    pub const Run = struct { start: u64, end: u64 };
+    pub const room = 256;
+
+    table: records.Table,
+    prefix: u8,
+    kept: []Run,
+    count: usize = 0,
+    /// Whether the store has runs older than those in memory.
+    older: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, table: records.Table, prefix: u8, kept: usize) !Runs {
+        std.debug.assert(kept > 1);
+        return .{ .table = table, .prefix = prefix, .kept = try allocator.alloc(Run, kept) };
+    }
+
+    /// Every run's span read again, as a run begins.
+    pub fn read(self: *Runs) !void {
+        self.count = 0;
+        self.older = false;
+        var reader: ColumnReader(8) = .all(self.table, self.prefix);
+        var rows: [16]ColumnReader(8).Row = undefined;
+        while (true) {
+            const found = try reader.next(&rows);
+            if (found.len == 0) return;
+            for (found) |row| {
+                const run = try parse(row);
+                if (self.last()) |before| if (run.start != before.end) return error.Corrupt;
+                if (self.count == self.kept.len) {
+                    std.mem.copyForwards(Run, self.kept[0 .. self.count - 1], self.kept[1..]);
+                    self.count -= 1;
+                    self.older = true;
+                }
+                self.kept[self.count] = run;
+                self.count += 1;
+            }
+        }
+    }
+
+    pub fn last(self: *const Runs) ?Run {
+        return if (self.count == 0) null else self.kept[self.count - 1];
+    }
+
+    /// The end of the first run that reached `tick`.
+    pub fn endReaching(self: *const Runs, tick: u64) !u64 {
+        if (self.older and tick <= self.kept[0].start) {
+            var reader: ColumnReader(8) = .all(self.table, self.prefix);
+            var rows: [16]ColumnReader(8).Row = undefined;
+            while (true) {
+                const found = try reader.next(&rows);
+                if (found.len == 0) return error.Corrupt;
+                for (found) |row| {
+                    const run = try parse(row);
+                    if (tick <= run.end) return run.end;
+                }
+            }
+        }
+        for (self.kept[0..self.count]) |run| if (tick <= run.end) return run.end;
+        return error.Corrupt;
+    }
+
+    /// The end of the run that began at `start`.
+    pub fn endOf(self: *const Runs, start: u64) !u64 {
+        for (self.kept[0..self.count]) |run| if (run.start == start) return run.end;
+        var value: [8]u8 = undefined;
+        const length = try self.table.get(&self.keyOf(start), &value) orelse return error.Corrupt;
+        if (length != value.len) return error.Corrupt;
+        return std.mem.readInt(u64, &value, .little);
+    }
+
+    /// The key of the run that began at `start`, its value its end, little-endian.
+    pub fn keyOf(self: *const Runs, start: u64) Key {
+        return key(self.prefix, .{ .world = 0, .x = 0, .z = 0 }, start);
+    }
+
+    fn parse(row: ColumnReader(8).Row) !Run {
+        if (row.value.len != 8) return error.Corrupt;
+        const run: Run = .{ .start = row.id, .end = std.mem.readInt(u64, row.value[0..8], .little) };
+        if (run.end < run.start) return error.Corrupt;
+        return run;
+    }
+};
+
 test "keys sort columns by world, x and z, negatives before positives" {
     const a = key(5, .{ .world = 0, .x = -1, .z = 3 }, 9);
     const b = key(5, .{ .world = 0, .x = 0, .z = -7 }, 1);
@@ -141,4 +228,36 @@ test "keys sort columns by world, x and z, negatives before positives" {
     try std.testing.expect(std.mem.order(u8, &a, &b) == .lt and std.mem.order(u8, &b, &c) == .lt);
     try std.testing.expectEqual(@as(Id, 9), idOf(&a));
     try std.testing.expectEqual(Column{ .world = 0, .x = -1, .z = 3 }, columnOf(&a));
+}
+
+test "runs past the room in memory are read from the store, in room made before" {
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
+    const allocator = failing.allocator();
+    const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/runs", .{temporary.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    defer store.deinit();
+    const workspaces = try records.Workspaces.init(arena.allocator(), io, .{});
+    const table = records.Table.init(try store.openSpace("runs"), workspaces.resources);
+    var few = try Runs.init(allocator, table, 7, 2);
+    var all = try Runs.init(allocator, table, 7, 64);
+    failing.fail_index = failing.alloc_index;
+    for (0..40) |run| {
+        const start: u64 = run * 10;
+        var end: [8]u8 = undefined;
+        std.mem.writeInt(u64, &end, start + 10, .little);
+        try table.put(&few.keyOf(start), &end);
+        try few.read();
+        try all.read();
+        try std.testing.expectEqual(start + 10, few.last().?.end);
+        for (0..start + 11) |tick| try std.testing.expectEqual(try all.endReaching(tick), try few.endReaching(tick));
+        for (0..run + 1) |at| try std.testing.expectEqual(at * 10 + 10, try few.endOf(at * 10));
+        try std.testing.expectError(error.Corrupt, few.endReaching(start + 11));
+        try std.testing.expectError(error.Corrupt, few.endOf(start + 10));
+    }
+    try std.testing.expect(few.older and !all.older);
 }

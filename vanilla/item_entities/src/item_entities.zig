@@ -233,7 +233,7 @@ pub const ItemEntities = struct {
     reads: u64 = 0,
     leaving: ?Leaving = null,
     /// The runs before this one, oldest first, and the tick this one began at.
-    sessions: std.ArrayListUnmanaged(Session) = .empty,
+    sessions: entities.durable.Runs,
     session_start: u64 = 0,
     /// Room for the columns held, for a restart to load again.
     restart_columns: []Column,
@@ -278,8 +278,6 @@ pub const ItemEntities = struct {
     };
 
     /// A run's span of the clock: the ticks after `start` through `end`, its last checkpoint's.
-    const Session = struct { start: u64, end: u64 };
-
     /// An item as the store keeps it, for tools that write worlds: its key under its column,
     /// and its body and state.
     pub fn storeRecord(entity: entities.Id, body: entities.State, metadata: Metadata, value: *[record_bytes]u8) entities.durable.Key {
@@ -291,7 +289,7 @@ pub const ItemEntities = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*ItemEntities {
         const self = try allocate(allocator, io, config, deps);
         try self.refuseOldRecords();
-        try self.recover(true);
+        try self.recover();
         return self;
     }
 
@@ -316,6 +314,7 @@ pub const ItemEntities = struct {
             .residency = try .init(allocator, "items", deps.entities.resident_columns + config.held_columns),
             .sleep = config.sleep,
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
+            .sessions = try .init(allocator, records.Table.init(deps.storage, deps.record_workspaces.resources), session_prefix, entities.durable.Runs.room),
         };
         try deps.entities.declare(.{ .kinds = kinds, .sleeps = true, .tracking_range = 6 * 16 });
         try self.places.watchStopping(kinds, .{ .context = self, .function = stoppedTicking });
@@ -920,7 +919,7 @@ pub const ItemEntities = struct {
         const columns = self.restart_columns[0..held_count];
         std.sort.pdq(Column, columns, {}, columnBefore);
         for (columns) |column| try self.dropColumn(column, false);
-        try self.recover(false);
+        try self.recover();
         for (columns) |column| try self.loadColumn(column);
     }
 
@@ -944,7 +943,7 @@ pub const ItemEntities = struct {
                 if (slept) {
                     // Kept asleep: it slept on to where its run last checkpointed, or stopped.
                     const tail = Tail.decode(row.value[record_bytes..stored_bytes]);
-                    const through = @min(tail.until, try self.sessionEnd(tail.since));
+                    const through = @min(tail.until, try self.sessions.endReaching(tail.since));
                     if (through < tail.since) return error.Corrupt;
                     restFor(&body, &metadata, tail.given, tail.speed, tail.friction, through - tail.since);
                 }
@@ -995,49 +994,21 @@ pub const ItemEntities = struct {
         // This run's span reaches the tick checkpointed, in the same commit as the records.
         var end: [8]u8 = undefined;
         std.mem.writeInt(u64, &end, self.clock.tick, .little);
-        try batch.put(entities.durable.key(session_prefix, session_column, self.session_start), &end);
+        try batch.put(self.sessions.keyOf(self.session_start), &end);
         try batch.flush();
         // Written: none is changed since. A failed write leaves them for the next.
         self.dirty_slots.clear();
     }
 
-    const session_column: Column = .{ .world = 0, .x = 0, .z = 0 };
-
     /// The clock goes on from the last run's, and each run's span is known again, for sleepers'
     /// records to replay only the ticks of their own run.
-    /// Room is made as the server starts, `starting`, with some to spare for restarts in place.
-    fn recover(self: *ItemEntities, starting: bool) !void {
-        self.sessions.clearRetainingCapacity();
-        var reader: entities.durable.ColumnReader(8) = .all(self.table, session_prefix);
-        var found_rows: [16]entities.durable.ColumnReader(8).Row = undefined;
-        while (true) {
-            const found = try reader.next(&found_rows);
-            if (found.len == 0) break;
-            for (found) |row| {
-                if (row.value.len != 8) return error.Corrupt;
-                const end = std.mem.readInt(u64, row.value[0..8], .little);
-                const last = if (self.sessions.items.len == 0) 0 else self.sessions.items[self.sessions.items.len - 1].end;
-                // Each run begins where the one before it ended.
-                if (row.id != last or end < row.id) return error.Corrupt;
-                const session: Session = .{ .start = row.id, .end = end };
-                if (starting) {
-                    try self.sessions.append(self.allocator, session);
-                } else {
-                    if (self.sessions.items.len == self.sessions.capacity) return error.TooManyRestarts;
-                    self.sessions.appendAssumeCapacity(session);
-                }
-            }
-        }
-        if (starting) try self.sessions.ensureUnusedCapacity(self.allocator, 8);
-        const last = if (self.sessions.items.len == 0) 0 else self.sessions.items[self.sessions.items.len - 1].end;
+    fn recover(self: *ItemEntities) !void {
+        try self.sessions.read();
+        // The clock began at none: the first run did too.
+        if (!self.sessions.older and self.sessions.count > 0 and self.sessions.kept[0].start != 0) return error.Corrupt;
+        const last = if (self.sessions.last()) |run| run.end else 0;
         self.clock = .{ .tick = last };
         self.session_start = last;
-    }
-
-    /// The last tick a sleeper saved asleep since `since` had: its run's last checkpoint's.
-    fn sessionEnd(self: *const ItemEntities, since: u64) !u64 {
-        for (self.sessions.items) |session| if (since <= session.end) return session.end;
-        return error.Corrupt;
     }
 
     pub fn slot(body: entities.State) inventories.Slot {

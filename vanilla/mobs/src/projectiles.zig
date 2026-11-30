@@ -339,8 +339,6 @@ pub const Projectiles = struct {
     const frozen_prefix = 0x31;
     /// Each run's span, under the tick it began at, holding the tick of its last checkpoint.
     const run_prefix = 0x32;
-    const run_column: entities.Column = .{ .world = 0, .x = 0, .z = 0 };
-    const Run = struct { start: u64, end: u64 };
     /// Counters of stuck projectiles by hashed cell.
     const cell_count = 1 << 16;
 
@@ -363,7 +361,7 @@ pub const Projectiles = struct {
     frozen_limit: usize,
     frozen_changed: bool = false,
     /// The runs before this one, oldest first, and the tick this one began at.
-    runs: std.ArrayListUnmanaged(Run) = .empty,
+    runs: entities.durable.Runs,
     run_start: u64 = 0,
     /// Projectiles changed since the checkpoint, some since gone; and saved ones gone.
     dirty: []u64,
@@ -469,7 +467,7 @@ pub const Projectiles = struct {
 
     pub fn init(allocator: std.mem.Allocator, _: std.Io, configuration: Configuration, deps: Dependencies) !*Projectiles {
         const self = try allocate(allocator, configuration, deps);
-        try self.recover(allocator);
+        try self.recover();
         return self;
     }
 
@@ -497,6 +495,7 @@ pub const Projectiles = struct {
             .gone = try allocator.alloc(Gone, bound),
             .id_scratch = try allocator.alloc(u64, bound),
             .restart_columns = try allocator.alloc(entities.Column, deps.domains.loadedCapacity()),
+            .runs = try .init(allocator, records.Table.init(deps.storage, deps.record_workspaces.resources), run_prefix, entities.durable.Runs.room),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .record_bytes = record_bytes,
             .cells = cells,
@@ -647,8 +646,7 @@ pub const Projectiles = struct {
 
     /// The clock, the projectiles and the frozen columns, from what the world kept; the indexes
     /// and counts from the projectiles' states. Clients know of none after a restart.
-    /// Room is made as the server starts, given `room`, with some to spare for restarts in place.
-    fn recover(self: *Projectiles, room: ?std.mem.Allocator) !void {
+    fn recover(self: *Projectiles) !void {
         try self.refuseOldRecords();
         var clock: [8]u8 = undefined;
         if (try self.table.get(&.{0}, &clock)) |length| {
@@ -657,26 +655,8 @@ pub const Projectiles = struct {
         }
         // Each run's span of the clock, oldest first, each beginning where the one before ended:
         // how far the records a run's checkpoints kept in memory hold. This run begins now.
-        self.runs.clearRetainingCapacity();
-        var spans: entities.durable.ColumnReader(8) = .all(self.table, run_prefix);
-        var span_rows: [16]entities.durable.ColumnReader(8).Row = undefined;
-        while (true) {
-            const found = try spans.next(&span_rows);
-            if (found.len == 0) break;
-            for (found) |row| {
-                if (row.value.len != 8) return error.Corrupt;
-                const run: Run = .{ .start = row.id, .end = std.mem.readInt(u64, row.value[0..8], .little) };
-                if (run.end < run.start or run.end > self.now) return error.Corrupt;
-                if (self.runs.items.len > 0 and run.start != self.runs.items[self.runs.items.len - 1].end) return error.Corrupt;
-                if (room) |allocator| {
-                    try self.runs.append(allocator, run);
-                } else {
-                    if (self.runs.items.len == self.runs.capacity) return error.TooManyRestarts;
-                    self.runs.appendAssumeCapacity(run);
-                }
-            }
-        }
-        if (room) |allocator| try self.runs.ensureUnusedCapacity(allocator, 8);
+        try self.runs.read();
+        if (self.runs.last()) |run| if (run.end > self.now) return error.Corrupt;
         self.run_start = self.now;
         var frozen: entities.durable.ColumnReader(8) = .all(self.table, frozen_prefix);
         var frozen_rows: [16]entities.durable.ColumnReader(8).Row = undefined;
@@ -697,9 +677,7 @@ pub const Projectiles = struct {
         return switch (projectile.kept_as) {
             .legacy => null,
             .unloaded => projectile.saved_at,
-            .resident => for (self.runs.items) |run| {
-                if (run.start == projectile.saved_run) break run.end;
-            } else error.Corrupt,
+            .resident => try self.runs.endOf(projectile.saved_run),
         };
     }
 
@@ -855,7 +833,7 @@ pub const Projectiles = struct {
         self.now = 0;
         self.rousing_count = 0;
         self.waking_count = 0;
-        try self.recover(null);
+        try self.recover();
         self.restart_count = column_count;
     }
 
@@ -1017,7 +995,7 @@ pub const Projectiles = struct {
         // This run reaches the tick checkpointed, in the same commit as what it kept.
         var end: [8]u8 = undefined;
         std.mem.writeInt(u64, &end, self.now, .little);
-        try batch.put(entities.durable.key(run_prefix, run_column, self.run_start), &end);
+        try batch.put(self.runs.keyOf(self.run_start), &end);
         try batch.flush();
         var clock: [8]u8 = undefined;
         std.mem.writeInt(u64, &clock, self.now, .little);
