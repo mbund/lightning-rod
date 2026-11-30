@@ -195,7 +195,7 @@ test "cold lighting streams do not block a ready player behind a paused generato
                     const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
                     var recipients = packet.recipients.iterator();
                     while (recipients.next()) |handle| {
-                        service.refund(handle, service.framedBound(packet.boundLength()));
+                        takeDelivered(service, handle, packet);
                         if (header.id == chunk_id.?) deliveries[handle.index] += 1;
                     }
                 }
@@ -291,7 +291,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
                     packet_count += 1;
                     deliveries += packet.recipients.len;
                     var recipients = packet.recipients.iterator();
-                    while (recipients.next()) |handle| service.refund(handle, service.framedBound(packet.boundLength()));
+                    while (recipients.next()) |handle| takeDelivered(service, handle, packet);
                     service.recycle(io, &.{packet});
                 }
                 try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
@@ -323,7 +323,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
             packet_count += 1;
             deliveries += packet.recipients.len;
             var recipients = packet.recipients.iterator();
-            while (recipients.next()) |handle| service.refund(handle, service.framedBound(packet.boundLength()));
+            while (recipients.next()) |handle| takeDelivered(service, handle, packet);
             service.recycle(io, &.{packet});
         }
         settled = streaming.lightSettled();
@@ -444,7 +444,7 @@ test "edited light reaches every holder exactly and only where it changed" {
         var output = service.outputBatch();
         while (output.next()) |packet| {
             var recipients = packet.recipients.iterator();
-            while (recipients.next()) |handle| service.refund(handle, service.framedBound(packet.boundLength()));
+            while (recipients.next()) |handle| takeDelivered(service, handle, packet);
             service.recycle(io, &.{packet});
         }
         delivered = true;
@@ -553,7 +553,7 @@ test "edited light reaches every holder exactly and only where it changed" {
                 light_packets += @intFromBool(is_light);
                 var recipients = packet.recipients.iterator();
                 while (recipients.next()) |handle| {
-                    service.refund(handle, service.framedBound(packet.boundLength()));
+                    takeDelivered(service, handle, packet);
                     if (!is_light) continue;
                     // An update may only name a column around an edit of this round.
                     var near = false;
@@ -633,7 +633,7 @@ test "streaming movement preserves planned owners while delivery catches up" {
         var remaining = service.outputBatch();
         while (remaining.next()) |packet| {
             var recipients = packet.recipients.iterator();
-            while (recipients.next()) |handle| service.refund(handle, service.framedBound(packet.boundLength()));
+            while (recipients.next()) |handle| takeDelivered(service, handle, packet);
             service.recycle(io, &.{packet});
         }
         service.deinit();
@@ -718,7 +718,7 @@ test "streaming movement preserves planned owners while delivery catches up" {
             while (batch.next()) |packet| {
                 delivered += 1;
                 var recipients = packet.recipients.iterator();
-                while (recipients.next()) |handle| service.refund(handle, service.framedBound(packet.boundLength()));
+                while (recipients.next()) |handle| takeDelivered(service, handle, packet);
                 service.recycle(io, &.{packet});
             }
         }
@@ -1173,7 +1173,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                     deliveries += 1;
                     recipient_bytes += frame.len;
                     progress[handle.index].wire_bytes += frame.len;
-                    service.refund(handle, service.framedBound(packet.boundLength()));
+                    takeDelivered(service, handle, packet);
                 }
             }
         }
@@ -1392,7 +1392,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                         }
                         traffic_counts[@backingInt(kind)] += 1;
                         traffic_bytes[@backingInt(kind)] += frame.len;
-                        service.refund(handle, service.framedBound(packet.boundLength()));
+                        takeDelivered(service, handle, packet);
                     }
                 }
                 if (!streaming.pending and streaming.lightSettled()) break;
@@ -1482,7 +1482,7 @@ test "streams send each player the view distance it asks for, and follow changes
         var remaining = service.outputBatch();
         while (remaining.next()) |packet| {
             var recipients = packet.recipients.iterator();
-            while (recipients.next()) |handle| service.refund(handle, service.framedBound(packet.boundLength()));
+            while (recipients.next()) |handle| takeDelivered(service, handle, packet);
             service.recycle(io, &.{packet});
         }
         service.deinit();
@@ -1528,7 +1528,7 @@ test "streams send each player the view distance it asks for, and follow changes
                     var batch = context.service.outputBatch();
                     while (batch.next()) |packet| {
                         var recipients = packet.recipients.iterator();
-                        while (recipients.next()) |handle| context.service.refund(handle, context.service.framedBound(packet.boundLength()));
+                        while (recipients.next()) |handle| takeDelivered(context.service, handle, packet);
                         context.service.recycle(context.io, &.{packet});
                     }
                 }
@@ -1570,4 +1570,11 @@ test "streams send each player the view distance it asks for, and follow changes
     try Settle.run(context, .{ render_distance, 5 });
     player_records[1].view_distance = players.viewDistance(1);
     try Settle.run(context, .{ render_distance, 2 });
+}
+
+/// A client that takes a packet as it comes: its credit back for exactly what publishing charged
+/// it, as the worker reckons it.
+fn takeDelivered(service: *sessions.Service, handle: sessions.Handle, packet: sessions.RawPacket) void {
+    const charge = if (packet.group.pieces != 0) packet.group.bytes else service.creditCharge(service.chargedLength(packet.bytes.len, packet.decoded_length));
+    service.refund(handle, charge);
 }
