@@ -5,6 +5,7 @@ pub const entity_packets = @import("entity_packets.zig");
 pub const lifecycle = @import("lifecycle.zig");
 pub const replication_test = @import("replication_test.zig");
 pub const player_changes = @import("player_changes.zig");
+pub const block_lists = @import("block_lists.zig");
 pub const delivery = @import("delivery.zig");
 pub const visit = @import("visit.zig");
 pub const models = @import("models.zig");

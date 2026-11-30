@@ -389,7 +389,7 @@ test "entities asleep along paths are answered by their boxes, the kind asked on
 }
 
 test "past 512 players, with as many ranges as a server has, a tile takes more than a page" {
-    for ([_]usize{ 512, 513, 641 }) |count| {
+    for ([_]usize{ 513, 641, 1100 }) |count| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var fixture: Fixture = undefined;

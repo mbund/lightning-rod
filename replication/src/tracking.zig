@@ -35,6 +35,7 @@ const PlayerChanges = @import("player_changes.zig").PlayerChanges;
 const bit_sets = lightning_rod.system.bit_sets;
 const Entities = entities_module.Entities;
 const Array = entities_module.Array;
+const BlockLists = @import("block_lists.zig").BlockLists;
 const Records = entities_module.extras.Records;
 const Entry = entities_module.space.Entry;
 const Feet = entities_module.space.Feet;
@@ -308,7 +309,7 @@ pub const Tracking = struct {
     anchored: []bool,
     /// Each player's edge columns holding tracked entities, found when it was anchored and as
     /// columns filled since.
-    edges: []Array(EdgeRef),
+    edges: BlockLists(EdgeRef),
     /// Tiles by their index, found by hash, and their masks: for every column of a tile, for each
     /// range, the yes row then the edge row of players.
     tiles: Records(Tile),
@@ -365,8 +366,6 @@ pub const Tracking = struct {
         const pool = &deps.entities.pool;
         var seen_footprints: std.HashMapUnmanaged(SeenKey, u32, SeenContext, 80) = .empty;
         try seen_footprints.ensureTotalCapacity(allocator, shared_footprints);
-        const edges = try allocator.alloc(Array(EdgeRef), count);
-        for (edges) |*list| list.* = try .init(allocator, pool);
         self.* = .{
             .deps = deps,
             .config = config,
@@ -405,7 +404,7 @@ pub const Tracking = struct {
             .anchor_reach = try allocator.alloc(f64, count),
             .anchor_world = try allocator.alloc(u32, count),
             .anchored = try allocator.alloc(bool, count),
-            .edges = edges,
+            .edges = try .init(allocator, pool, count),
             .tiles = try .init(allocator, pool),
             .tile_buckets = try .init(allocator, pool),
             .tile_masks = try .init(allocator, pool),
@@ -1053,7 +1052,7 @@ pub const Tracking = struct {
             const edge = self.masksOf(tile, column, group).edge;
             for (edge, 0..) |word, at| {
                 var bits = word;
-                while (bits != 0) : (bits &= bits - 1) _ = try self.edges[at * 64 + @ctz(bits)].append(.{ .tile = tile, .generation = held.generation, .column = @intCast(column), .group = @intCast(group) });
+                while (bits != 0) : (bits &= bits - 1) try self.edges.append(at * 64 + @ctz(bits), .{ .tile = tile, .generation = held.generation, .column = @intCast(column), .group = @intCast(group) });
             }
         }
     }
@@ -1371,7 +1370,7 @@ pub const Tracking = struct {
         self.anchor_x[player] = x;
         self.anchor_z[player] = z;
         self.anchor_reach[player] = reach;
-        self.edges[player].reset();
+        self.edges.reset(player);
         const now = self.tileSpan(x, z, reach);
         var tx = now[0][0];
         while (tx <= now[0][1]) : (tx += 1) {
@@ -1414,7 +1413,7 @@ pub const Tracking = struct {
                 if (old != new) self.setClass(tile, column, group, player, new);
                 if (self.tiles.at(tile).occupied & (@as(u64, 1) << @intCast(column)) == 0) continue;
                 if (old == new and new != .edge) continue;
-                if (new == .edge) _ = try self.edges[player].append(.{ .tile = tile, .generation = held.generation, .column = @intCast(column), .group = @intCast(group) });
+                if (new == .edge) try self.edges.append(player, .{ .tile = tile, .generation = held.generation, .column = @intCast(column), .group = @intCast(group) });
                 // An edge column it was at the edge of before answers as last measured; any other
                 // is measured whole.
                 try self.columnFor(tile, column, group, player, if (old == .edge and new == .edge and reach == old_reach) from else null, new == .edge);
@@ -1436,10 +1435,8 @@ pub const Tracking = struct {
         self.resetNear(player);
         self.measure_x[player] = self.xs[player];
         self.measure_z[player] = self.zs[player];
-        const list = &self.edges[player];
-        var at: usize = 0;
-        while (at < list.len) : (at += 1) {
-            const edge = list.at(at).*;
+        var edges = self.edges.iterate(player);
+        while (edges.next()) |edge| {
             const held = self.tiles.at(edge.tile);
             if (held.generation != edge.generation or held.occupied & (@as(u64, 1) << @intCast(edge.column)) == 0) continue;
             if (self.classOf(edge.tile, edge.column, edge.group, player) != .edge) continue;
@@ -1458,7 +1455,7 @@ pub const Tracking = struct {
         }
         if (!self.anchored[player]) return;
         self.anchored[player] = false;
-        self.edges[player].reset();
+        self.edges.reset(player);
         self.resetNear(player);
         const span = self.tileSpan(self.anchor_x[player], self.anchor_z[player], self.anchor_reach[player]);
         var tx = span[0][0];
@@ -2452,7 +2449,7 @@ pub const Tracking = struct {
                         const column = entities_module.space.columnOf(value.world, value.entry.position);
                         if (self.findTile(value.world, column.x >> 3, column.z >> 3)) |tile| {
                             const cell: usize = @intCast((column.x & 7) + (column.z & 7) * tile_side);
-                            std.log.err("event=tracking_mismatch_tile occupied={} class={t} anchored={} edges={d} meta_placed={} meta_column={any}", .{ self.tiles.at(tile).occupied & (@as(u64, 1) << @intCast(cell)) != 0, self.classOf(tile, cell, self.trackers[tracker_index].group, player), self.anchored[player], self.edges[player].len, meta.placed, meta.column });
+                            std.log.err("event=tracking_mismatch_tile occupied={} class={t} anchored={} edges={d} meta_placed={} meta_column={any}", .{ self.tiles.at(tile).occupied & (@as(u64, 1) << @intCast(cell)) != 0, self.classOf(tile, cell, self.trackers[tracker_index].group, player), self.anchored[player], self.edges.count(player), meta.placed, meta.column });
                         } else std.log.err("event=tracking_mismatch_no_tile", .{});
                     }
                     return error.TrackingMismatch;
