@@ -502,7 +502,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             self.full_count = 0;
             self.output_full = false;
             self.playing_count = 0;
-            for (self.deps.players.records) |*player| self.playing_count += @intFromBool(player.handle != null and player.stage == .ready);
+            for (self.deps.players.records) |*player| self.playing_count += @intFromBool(player.handle != null and player.playing());
             if (self.models) |*models| models.refresh();
             if (self.drift) |*drift| for (drift.check(self.deps.players, self.tick_count)) |moved| self.resync(moved);
             self.noteLagging();

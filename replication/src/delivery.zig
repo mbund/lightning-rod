@@ -165,7 +165,7 @@ pub fn Batch(comptime Payload: type) type {
             while (each.next()) |index| {
                 const player = &self.players.records[index];
                 const handle = player.handle orelse continue;
-                if (player.stage != .ready) continue;
+                if (!player.playing()) continue;
                 self.recipients[count] = .{ .handle = handle, .protocol = player.protocol };
                 count += 1;
             }

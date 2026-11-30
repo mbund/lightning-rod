@@ -65,6 +65,9 @@ pub const Player = struct {
     /// Positions the client has confirmed since it joined. Whoever sends state once a
     /// player arrives watches it.
     arrivals: u32 = 0,
+    /// The life in which the player first stood ready: from then on its client is in the world, as a
+    /// teleport within it is on its way too.
+    settled_life: u32 = 0,
     saved: [encoded_size]u8 = @splat(0),
 
     pub fn encode(player: *const Player) [encoded_size]u8 {
@@ -84,6 +87,12 @@ pub const Player = struct {
 
     pub fn inWorld(self: Player) bool {
         return self.handle != null;
+    }
+
+    /// Whether the client is in its world, to be shown what is there: ready, or between the two ends
+    /// of a teleport within the world, through which it keeps what it has and is sent the rest as ever.
+    pub fn playing(self: Player) bool {
+        return self.stage == .ready or (self.settled_life == self.life and !self.configuring and (self.stage == .teleport or self.stage == .awaiting_teleport));
     }
 
     pub fn inPlay(self: Player) bool {

@@ -59,7 +59,7 @@ pub const PlayerChanges = struct {
             .generation = handle.generation,
             .life = player.life,
             .world = player.world,
-            .ready = player.stage == .ready,
+            .ready = player.playing(),
             .spectator = modes and players.gameMode(index) == .spectator,
             .x = player.position.x,
             .z = player.position.z,

@@ -487,6 +487,7 @@ pub const Players = struct {
                 std.debug.assert(player.configuring);
                 player.configuring = false;
                 player.stage = .login;
+                player.settled_life = 0;
                 // Settings may have come after the player joined, while it still configured.
                 self.takeSettings(player, self.deps.sessions.profile(handle));
             },
@@ -567,6 +568,7 @@ pub const Players = struct {
         const player = &self.records[handle.index];
         if (player.stage != .awaiting_teleport or teleport_id != player.teleport_id) return;
         player.stage = .ready;
+        player.settled_life = player.life;
         player.arrivals +%= 1;
     }
 

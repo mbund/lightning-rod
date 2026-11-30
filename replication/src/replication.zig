@@ -428,7 +428,7 @@ pub const Replication = struct {
             const observer = players.records[other];
             const watching = &self.observers[other];
             const generation = if (observer.handle) |handle| handle.generation else 0;
-            if (watching.generation != generation or (watching.ready and observer.stage != .ready)) {
+            if (watching.generation != generation or (watching.ready and !observer.playing())) {
                 var spawned = watching.spawned.view().iterator();
                 while (spawned.next()) |index| {
                     self.detach(index, other);
@@ -453,7 +453,7 @@ pub const Replication = struct {
                 watching.pending.unite(watching.pending.view(), changed.view());
                 watching.pending_dirty = true;
             }
-            if (observer.stage != .ready) {
+            if (!observer.playing()) {
                 watching.ready = false;
                 continue;
             }
@@ -726,7 +726,7 @@ pub const Replication = struct {
                     const observer = players.records[other];
                     const seen = self.observed(index, other);
                     assert(seen.state.spawned);
-                    assert(observer.stage == .ready and observer.world == subject.world);
+                    assert(observer.playing() and observer.world == subject.world);
                     const known = seen.known & (@as(u3, 1) << @backingInt(phase)) != 0;
                     const needed = !known or switch (phase) {
                         .movement => !std.meta.eql(position, seen.value.position) or yaw != seen.value.yaw or pitch != seen.value.pitch or subject.on_ground != seen.value.on_ground,
@@ -1648,4 +1648,73 @@ test "players update every second tick with the movement that changed" {
         total.both += seen.both;
     }
     try std.testing.expectEqual(Seen{ .look = 1, .both = 1 }, total);
+}
+
+test "a teleport within the world spawns nobody again, for the one teleported or those who see it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const selected = comptime definitions: {
+        var result: [protocols.implementations.len]sessions.Protocol = undefined;
+        for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
+        break :definitions result;
+    };
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .pages = 128, .page_bytes = 4096, .credit_bytes = 256 * 1024, .protocols = &selected });
+    defer service.deinit();
+    const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
+    const records = try allocator.alloc(Players.Player, 3);
+    for (records, 0..) |*player, i| player.* = .{ .handle = .{ .index = @intCast(i), .generation = 1 }, .uuid = i + 1, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .settled_life = 1, .world = 0, .position = .{ .x = @floatFromInt(i), .y = 64, .z = 0 } };
+    for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+    var players: Players = .{ .deps = .{ .entities = undefined, .sessions = service, .packets = encoding, .input = undefined, .storage = undefined, .worlds = undefined, .record_workspaces = undefined }, .config = .{ .maximum = 3, .render_distance = 8 }, .spawn_world = 0, .records = records, .dig_handlers = &.{} };
+    try players.initIndexes(allocator);
+    try players.rebuildIndexes();
+    const visibility = try Visibility.init(allocator, .{}, .{ .players = &players });
+    const replication = try Replication.init(allocator, .{ .update_interval = 1 }, .{ .players = &players, .visibility = visibility, .tracking = try Tracking.forTests(allocator, &players) });
+    const Client = protocols.implementations[0].Protocol.play.toClient;
+    const Tally = struct {
+        fn run(replicated: *Replication, endpoint: *sessions.Service) ![2][3]usize {
+            for (endpoint.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | endpoint.config.credit_bytes, .release);
+            var sent: [2][3]usize = @splat(@splat(0));
+            for (0..3) |_| {
+                replicated.deps.visibility.tick();
+                try replicated.deps.tracking.tick();
+                try replicated.tick();
+                while (endpoint.output.takeReady()) |packet| {
+                    var pieces = sessions.Pieces.of(packet);
+                    while (pieces.next()) |bytes| {
+                        const id = (try Client.readHeader(bytes)).id;
+                        const row: usize = if (id == Client.packetId(.spawn_entity)) 0 else if (id == Client.packetId(.entity_destroy)) 1 else continue;
+                        var each = packet.recipients.iterator();
+                        while (each.next()) |handle| sent[row][handle.index] += 1;
+                    }
+                    try std.testing.expect(endpoint.output.releaseReady(packet.page, packet.generation));
+                    _ = endpoint.preparing.fetchSub(1, .release);
+                }
+            }
+            return sent;
+        }
+    };
+    const none: [2][3]usize = @splat(@splat(0));
+    try std.testing.expectEqual([2][3]usize{ @splat(2), @splat(0) }, try Tally.run(replication, service));
+    // To a place from which all are still seen, as a command puts those who join.
+    for ([_]@FieldType(Players.Player, "stage"){ .teleport, .awaiting_teleport, .ready }) |stage| {
+        records[0].stage = stage;
+        if (stage == .teleport) records[0].position = .{ .x = 20, .y = 64, .z = 0 };
+        try players.rebuildIndexes();
+        try std.testing.expectEqual(none, try Tally.run(replication, service));
+    }
+    // To one from which none are: they leave its client, and it theirs, once.
+    records[0].stage = .teleport;
+    records[0].position = .{ .x = 4000, .y = 64, .z = 0 };
+    try players.rebuildIndexes();
+    var gone = try Tally.run(replication, service);
+    for ([_]@FieldType(Players.Player, "stage"){ .awaiting_teleport, .ready }) |stage| {
+        records[0].stage = stage;
+        const more = try Tally.run(replication, service);
+        for (&gone, more) |*row, added| for (row, added) |*value, extra| {
+            value.* += extra;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), gone[0][0] + gone[0][1] + gone[0][2]);
+    try std.testing.expect(gone[1][0] >= 1 and gone[1][1] == 1 and gone[1][2] == 1);
 }
