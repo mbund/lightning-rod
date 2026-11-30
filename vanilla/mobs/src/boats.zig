@@ -282,7 +282,7 @@ pub const Boats = struct {
             .kinds = kinds,
             .boats = try .init(allocator, deps.entities, kinds),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, "boats", deps.entities.resident_columns + config.held_columns),
+            .residency = try .init(allocator, "boats", deps.entities.resident_columns + config.held_columns, &deps.entities.columns_followed),
             .scratch = try allocator.alloc(entities.Id, bound),
             .centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
             .last_centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
@@ -1214,7 +1214,6 @@ pub const Boats = struct {
     }
 
     fn columnUnloaded(self: *Boats, column: entities.Column) anyerror!void {
-        if (!self.residency.holds(column)) return;
         try self.unloadColumn(column);
         _ = self.residency.leave(column);
     }

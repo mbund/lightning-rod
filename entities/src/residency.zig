@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const space_module = @import("space.zig");
+const assert = std.debug.assert;
 
 pub const Column = space_module.Column;
 
@@ -24,11 +25,14 @@ pub const Residency = struct {
     capacity: usize,
     leaving: []Column,
     coming: []Column,
+    /// Whether something follows the loaded domain, and so tells of every column coming and going:
+    /// then nothing else may, or a column told of twice would keep what is stored in it out.
+    followed: *const bool,
     /// Rises whenever a column comes in by being held, so a refresh knows to look again.
     held: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, name: []const u8, capacity: usize) !Residency {
-        var self: Residency = .{ .name = name, .capacity = capacity, .leaving = try allocator.alloc(Column, capacity), .coming = try allocator.alloc(Column, capacity) };
+    pub fn init(allocator: std.mem.Allocator, name: []const u8, capacity: usize, followed: *const bool) !Residency {
+        var self: Residency = .{ .name = name, .capacity = capacity, .followed = followed, .leaving = try allocator.alloc(Column, capacity), .coming = try allocator.alloc(Column, capacity) };
         try self.loaded.ensureTotalCapacity(allocator, @intCast(capacity));
         try self.wanted.ensureTotalCapacity(allocator, @intCast(capacity));
         return self;
@@ -51,8 +55,10 @@ pub const Residency = struct {
         return self.loaded.remove(column);
     }
 
-    /// A column in memory from now, as one an entity is made in.
+    /// A column in memory from now, as one an entity is made in. Where the loaded domain is
+    /// followed, the column's entities go to the store with the next sweep if it is not loaded.
     pub fn hold(self: *Residency, column: Column) !void {
+        if (self.followed.*) return;
         if (self.loaded.contains(column)) return;
         if (self.loaded.count() == self.capacity) return self.full();
         self.loaded.putAssumeCapacity(column, {});
@@ -62,6 +68,7 @@ pub const Residency = struct {
     /// The columns within `radius` of the centers, a square as chunk loading goes, and any
     /// others `also` gives, an iterator of columns. What leaves is told first, then what comes, each in column order.
     pub fn refresh(self: *Residency, centers: []const Center, radius: i32, also: anytype, context: anytype, comptime leaving_column: fn (@TypeOf(context), Column) anyerror!void, comptime coming_column: fn (@TypeOf(context), Column) anyerror!void) !void {
+        assert(!self.followed.*);
         self.wanted.clearRetainingCapacity();
         for (centers) |center| {
             var x = center.x - radius;
@@ -118,7 +125,8 @@ pub const Residency = struct {
 test "columns come and go as centers move" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var residency = try Residency.init(arena.allocator(), "test", 32);
+    const followed = false;
+    var residency = try Residency.init(arena.allocator(), "test", 32, &followed);
     var log: struct { came: usize = 0, left: usize = 0 } = .{};
     const Log = @TypeOf(log);
     const hooks = struct {
@@ -134,4 +142,22 @@ test "columns come and go as centers move" {
     try residency.refresh(&.{.{ .world = 0, .x = 1, .z = 0 }}, 1, NoColumns{}, &log, hooks.leave, hooks.come);
     try std.testing.expect(log.came == 12 and log.left == 3);
     try std.testing.expect(residency.holds(.{ .world = 0, .x = 2, .z = 1 }) and !residency.holds(.{ .world = 0, .x = -1, .z = 0 }));
+}
+
+test "a column held for an entity made in it still comes in from the store when followed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const column: Column = .{ .world = 0, .x = 3, .z = -4 };
+    var followed = true;
+    var residency = try Residency.init(arena.allocator(), "test", 2, &followed);
+    // Held more often than there is room for, as entities are made outside the loaded domain.
+    for (0..5) |at| try residency.hold(.{ .world = 0, .x = @intCast(at), .z = -4 });
+    try std.testing.expect(!residency.holds(column));
+    try std.testing.expect(try residency.enter(column));
+    try std.testing.expect(!try residency.enter(column));
+    try std.testing.expect(residency.leave(column));
+    // Where nothing is followed it is in memory from then on.
+    followed = false;
+    try residency.hold(column);
+    try std.testing.expect(!try residency.enter(column));
 }

@@ -696,10 +696,8 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .storage = try store.openSpace("experience"),
         .record_workspaces = resources,
     });
-    // Orbs hear of the columns that tick from the first tick on; those kept near the player
-    // come back into memory, as the orb tick would bring them.
+    // Orbs hear of the columns that load, and of those that tick, from the first tick on.
     domains.tick();
-    try experience.refresh();
     return Containers.init(allocator, std.testing.io, .{ .active_furnaces = 8 }, .{
         .definitions = fixture.definitions.blocks,
         .furnaces = fixture.definitions.furnaces,

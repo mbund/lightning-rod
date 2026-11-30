@@ -192,12 +192,12 @@ pub const ItemTick = struct {
         return self.last_ultrawarm;
     }
 
-    /// Before entities tick: items near players come into memory, and sleepers due to look
-    /// again wake to be met at their turns.
+    /// Before entities tick: sleepers due to look again wake to be met at their turns.
     pub fn prepareTick(self: *ItemTick) !void {
         const dropped = self.deps.dropped;
         if (self.failure) |err| return err;
-        try self.refresh();
+        // Where nothing follows the loaded domain, items follow the players themselves.
+        if (!self.deps.entities.columns_followed) try self.refresh();
         self.now = dropped.clock.tick + 1;
         // Items tick in the tick order: others reading one know from this whether it has had
         // this tick.

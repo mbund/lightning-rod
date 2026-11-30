@@ -311,7 +311,7 @@ pub const ItemEntities = struct {
             .merge_nearby = try allocator.alloc(entities.space.Entry, 1024),
             .restart_columns = try allocator.alloc(Column, deps.entities.resident_columns + config.held_columns),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, "items", deps.entities.resident_columns + config.held_columns),
+            .residency = try .init(allocator, "items", deps.entities.resident_columns + config.held_columns, &deps.entities.columns_followed),
             .sleep = config.sleep,
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .sessions = try .init(allocator, records.Table.init(deps.storage, deps.record_workspaces.resources), session_prefix, entities.durable.Runs.room),
@@ -884,7 +884,6 @@ pub const ItemEntities = struct {
 
     /// The loaded domain let a column go: its items go to the store.
     fn columnUnloaded(self: *ItemEntities, column: entities.Column) anyerror!void {
-        if (!self.residency.holds(column)) return;
         try self.unloadColumn(column);
         _ = self.residency.leave(column);
     }

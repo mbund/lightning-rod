@@ -213,7 +213,7 @@ pub const Experience = struct {
             .allocator = allocator,
             .orbs = try .init(allocator, deps.entities, kinds),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, "orbs", deps.entities.resident_columns + config.held_columns),
+            .residency = try .init(allocator, "orbs", deps.entities.resident_columns + config.held_columns, &deps.entities.columns_followed),
             .scratch = try allocator.alloc(entities.Id, bound),
             .centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
             .last_centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
@@ -571,7 +571,6 @@ pub const Experience = struct {
 
     /// The loaded domain let a column go: its orbs go to the store.
     fn columnUnloaded(self: *Experience, column: entities.Column) anyerror!void {
-        if (!self.residency.holds(column)) return;
         try self.unloadColumn(column);
         _ = self.residency.leave(column);
     }
