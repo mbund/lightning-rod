@@ -6,6 +6,7 @@
 const std = @import("std");
 const Players = @import("players").players.Players;
 const Player = Players.Player;
+const IndexSet = @import("lightning_rod").system.IndexSet;
 const assert = std.debug.assert;
 
 pub const PlayerChanges = struct {
@@ -32,6 +33,8 @@ pub const PlayerChanges = struct {
     pub const Reset = struct { player: u16, was: Snapshot, now: Snapshot, forgot: bool };
 
     snapshots: []Snapshot,
+    /// Players in a world, and those that were until their connection ended: nobody else changes.
+    seen: IndexSet,
     resets: []Reset,
     reset_count: usize = 0,
     moves: []Move,
@@ -46,6 +49,7 @@ pub const PlayerChanges = struct {
         @memset(snapshots, .{});
         return .{
             .snapshots = snapshots,
+            .seen = try .init(allocator, players),
             .resets = try allocator.alloc(Reset, players),
             .moves = try allocator.alloc(Move, players),
             .views = try allocator.alloc(View, players),
@@ -53,7 +57,7 @@ pub const PlayerChanges = struct {
         };
     }
 
-    pub fn snapshotOf(players: *const Players, player: Player, index: usize, modes: bool) Snapshot {
+    pub fn snapshotOf(players: *const Players, player: *const Player, index: usize, modes: bool) Snapshot {
         const handle = player.handle orelse return .{};
         return .{
             .generation = handle.generation,
@@ -63,7 +67,7 @@ pub const PlayerChanges = struct {
             .spectator = modes and players.gameMode(index) == .spectator,
             .x = player.position.x,
             .z = player.position.z,
-            .reach = @floatFromInt(players.viewDistanceOf(player) * 16),
+            .reach = @floatFromInt(players.viewDistanceOf(player.*) * 16),
         };
     }
 
@@ -79,11 +83,17 @@ pub const PlayerChanges = struct {
         self.reset_count = 0;
         self.move_count = 0;
         self.view_count = 0;
-        for (players.records, self.snapshots, 0..) |player, *snapshot, index| {
-            const now = snapshotOf(players, player, index, self.modes);
+        for (players.activeSlots()) |index| self.seen.insert(index);
+        // One whose connection ended leaves once it was told of.
+        var at: usize = 0;
+        while (at < self.seen.count) {
+            const index = self.seen.indices[at];
+            const snapshot = &self.snapshots[index];
+            const now = snapshotOf(players, &players.records[index], index, self.modes);
             const was = snapshot.*;
-            if (was.generation == 0 and now.generation == 0) continue;
             snapshot.* = now;
+            if (now.generation == 0) self.seen.remove(index) else at += 1;
+            if (was.generation == 0 and now.generation == 0) continue;
             if (was.generation != now.generation or was.life != now.life or was.world != now.world or was.ready != now.ready or was.spectator != now.spectator) {
                 if (!was.ready and !now.ready) continue;
                 const forgot = was.generation != now.generation or was.life != now.life or was.world != now.world;

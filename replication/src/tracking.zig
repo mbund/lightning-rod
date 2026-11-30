@@ -342,6 +342,8 @@ pub const Tracking = struct {
     player_tracker: ?TrackerId = null,
     player_kind: u32 = 0,
     player_slots: []u32,
+    /// Players in a world, and those that were until seen gone: the ones that may be subjects.
+    subjects: lightning_rod.system.IndexSet,
     player_ids: []u64,
     /// Whether each was last told tracking it is in spectator mode.
     subject_spectator: []bool,
@@ -410,6 +412,7 @@ pub const Tracking = struct {
             .tile_masks = try .init(allocator, pool),
             .box_stamps = try .init(allocator, pool),
             .player_slots = try allocator.alloc(u32, count),
+            .subjects = try .init(allocator, count),
             .player_ids = try allocator.alloc(u64, count),
             .subject_spectator = try allocator.alloc(bool, count),
             .subject_at = try allocator.alloc([3]f64, count),
@@ -468,13 +471,21 @@ pub const Tracking = struct {
     fn syncPlayers(self: *Tracking) !void {
         if (self.player_tracker == null) return;
         const players = self.deps.players;
-        for (players.records, self.changes.snapshots, 0..) |player, snapshot, index| {
+        for (players.activeSlots()) |index| self.subjects.insert(index);
+        // One gone leaves.
+        var at: usize = 0;
+        while (at < self.subjects.count) {
+            const index = self.subjects.indices[at];
+            const player = &players.records[index];
+            const snapshot = &self.changes.snapshots[index];
             const slot = players.entity_slots[index];
             // Gone from its world: the space told of it, and whoever had it is told.
             if (slot == none) {
                 self.player_slots[index] = none;
+                self.subjects.remove(index);
                 continue;
             }
+            at += 1;
             const position: [3]f64 = .{ player.position.x, player.position.y, player.position.z };
             if (self.player_slots[index] != slot or self.player_ids[index] != players.entity_ids[index]) {
                 self.player_slots[index] = slot;
@@ -500,12 +511,14 @@ pub const Tracking = struct {
     fn lookPlayers(self: *Tracking) !void {
         if (self.player_tracker == null) return;
         const shape: entities_module.space.Shape = .{ .kind = self.player_kind, .half_width = player_shape_half_width, .height = player_shape_height };
-        for (self.player_slots, self.subject_moved, self.subject_fresh, self.subject_at, self.subject_world, 0..) |slot, went, *fresh, at, world, index| {
-            if (slot == none or !went) continue;
+        for (self.subjects.values()) |index| {
+            const slot = self.player_slots[index];
+            if (slot == none or !self.subject_moved[index]) continue;
             if (slot < self.metas.len and self.metas.at(slot).looked == self.tick_count) continue;
-            const entry: Entry = .{ .id = self.player_ids[index], .slot = slot, .section = entities_module.space.coordinate(at[1]), .entered = 0, .position = at, .shape = shape };
-            try self.checkPoint(entry, world, fresh.*);
-            fresh.* = false;
+            const position = self.subject_at[index];
+            const entry: Entry = .{ .id = self.player_ids[index], .slot = slot, .section = entities_module.space.coordinate(position[1]), .entered = 0, .position = position, .shape = shape };
+            try self.checkPoint(entry, self.subject_world[index], self.subject_fresh[index]);
+            self.subject_fresh[index] = false;
         }
     }
 

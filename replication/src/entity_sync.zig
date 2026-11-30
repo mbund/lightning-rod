@@ -546,7 +546,10 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             self.full_count = 0;
             self.output_full = false;
             self.playing_count = 0;
-            for (self.deps.players.records) |*player| self.playing_count += @intFromBool(player.handle != null and player.playing());
+            for (self.deps.players.activeSlots()) |index| {
+                const player = &self.deps.players.records[index];
+                self.playing_count += @intFromBool(player.handle != null and player.playing());
+            }
             if (self.models) |*models| models.refresh();
             if (self.drift) |*drift| for (drift.check(self.deps.players, self.tick_count)) |moved| self.resync(moved);
             self.noteLagging();
@@ -577,8 +580,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             const lagging = self.row(8);
             @memset(lagging, 0);
             self.lagging_any = false;
-            for (self.deps.players.records, 0..) |record, player| {
-                const handle = record.handle orelse continue;
+            for (self.deps.players.activeSlots()) |player| {
+                const handle = self.deps.players.records[player].handle orelse continue;
                 if (!self.deps.sessions.lagging(handle)) continue;
                 put(lagging, player);
                 self.lagging_any = true;

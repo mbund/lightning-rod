@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const module = b.addModule("domains", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
+    module.addImport("lightning_rod", b.dependency("lightning_rod", .{ .target = target, .optimize = optimize }).module("lightning_rod"));
     module.addImport("players", b.dependency("players", .{ .target = target, .optimize = optimize }).module("players"));
     module.addImport("entities", b.dependency("entities", .{ .target = target, .optimize = optimize }).module("entities"));
 

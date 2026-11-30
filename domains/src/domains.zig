@@ -10,6 +10,7 @@
 const std = @import("std");
 const Players = @import("players").players.Players;
 const ticking = @import("ticking.zig");
+const IndexSet = @import("lightning_rod").system.IndexSet;
 
 const assert = std.debug.assert;
 
@@ -42,6 +43,8 @@ pub const Domains = struct {
 
     deps: Dependencies,
     simulation: ticking.Ticking,
+    /// Players in a world, and those that were until the domains heard they left.
+    followed: IndexSet,
     observers: []Observer,
     observer_count: usize = 0,
     loaded: ticking.Ticking,
@@ -65,7 +68,7 @@ pub const Domains = struct {
             .maximum_radius = @max(deps.players.config.render_distance + 1, deps.players.config.simulation_distance),
             .forced = config.forced,
         });
-        self.* = .{ .deps = deps, .simulation = simulation, .observers = try allocator.alloc(Observer, config.observers), .loaded = loaded, .loaded_observers = try allocator.alloc(Observer, config.observers) };
+        self.* = .{ .deps = deps, .simulation = simulation, .followed = try .init(allocator, deps.players.records.len), .observers = try allocator.alloc(Observer, config.observers), .loaded = loaded, .loaded_observers = try allocator.alloc(Observer, config.observers) };
         return self;
     }
 
@@ -136,13 +139,18 @@ pub const Domains = struct {
     /// Players are positioned by the time plugins after Players tick, so the domain moves first.
     pub fn tick(self: *Domains) void {
         const players = self.deps.players;
-        for (players.records, 0..) |player, slot| {
+        for (players.activeSlots()) |slot| self.followed.insert(slot);
+        var at: usize = 0;
+        while (at < self.followed.count) {
+            const slot = self.followed.indices[at];
+            const player = &players.records[slot];
             const source: ?ticking.Source = if (player.inWorld()) source: {
-                const at = playerColumn(player);
-                break :source .{ .world = player.world, .x = at[0], .z = at[1], .radius = players.config.simulation_distance };
+                const center = playerColumn(player.*);
+                break :source .{ .world = player.world, .x = center[0], .z = center[1], .radius = players.config.simulation_distance };
             } else null;
             self.simulation.update(slot, source);
-            self.loaded.update(slot, if (source) |ticking_source| .{ .world = ticking_source.world, .x = ticking_source.x, .z = ticking_source.z, .radius = @max(players.viewDistanceOf(player) + 1, players.config.simulation_distance) } else null);
+            self.loaded.update(slot, if (source) |ticking_source| .{ .world = ticking_source.world, .x = ticking_source.x, .z = ticking_source.z, .radius = @max(players.viewDistanceOf(player.*) + 1, players.config.simulation_distance) } else null);
+            if (source == null) self.followed.remove(slot) else at += 1;
         }
         // Loaded before they tick, and ticking no more before they unload.
         const loading = self.loaded.drain();
