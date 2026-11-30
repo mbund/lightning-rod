@@ -98,10 +98,12 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                 maximum_recipients = @max(maximum_recipients, endpoint.connections);
             }
             const output_bytes = config.output_pool_bytes orelse try std.math.mul(usize, connections, config.output_bytes);
-            const output_slots = config.output_slots orelse @min(std.math.maxInt(shared.SlotId), @max(1024, 16 * config.max_players));
+            // Packets and audiences are held until the worker takes them, so how many a tick holds goes
+            // by what it sends, not only to how many: 4,096 cows around one player held 1,152 and 118.
+            const output_slots = config.output_slots orelse @min(std.math.maxInt(shared.SlotId), @max(2048, 16 * config.max_players));
             // Broadcasts hold an audience each until the worker takes their packets: at 512
             // players, wander held 281 at once at most.
-            const audiences = @max(64, 2 * config.max_players);
+            const audiences = @max(1024, 2 * config.max_players);
             self.output_pool = try sessions.OutputPool.init(owned, .{ .pages = 1, .arena_bytes = @max(output_bytes, shared.storedBytes(maximum_packet)), .slots = output_slots, .page_bytes = maximum_packet, .unit_bytes = config.output_unit_bytes, .recipients_per_page = maximum_recipients, .audiences = audiences });
             errdefer self.output_pool.deinit();
             self.profiles = try sessions.Profiles.init(owned, connections);
