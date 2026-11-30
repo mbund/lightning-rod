@@ -553,7 +553,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             try self.sendHeld();
         }
 
-        /// A viewer's client fell behind the server or ran ahead of it: what it computed of each
+        /// A viewer's client fell behind the server or ran ahead of it, as all do when the server loses
+        /// ticks: either way what it computed of each
         /// entity is that many ticks off, and its tick counts in another phase. It is owed each
         /// whole, as its class has it.
         fn resync(self: *Self, moved: Drift.Shift) void {
@@ -567,7 +568,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 if (self.views.at(slot).resting) continue;
                 self.behind(slot, self.set(alone), .whole, null);
             }
-            std.log.info("event=client_resync player={d} ticks={d}", .{ moved.player, moved.ticks });
+            std.log.debug("event=client_resync player={d} ticks={d}", .{ moved.player, moved.ticks });
         }
 
         /// The players whose output stopped moving this tick or the last, as sessions found
