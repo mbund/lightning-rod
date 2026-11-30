@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
 /// release. Every package that reads game data gets this one, and the vanilla definitions are
 /// generated again with the host build of it.
 pub fn replaceGameData(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, gameplay: *std.Build.Module, host_gameplay: *std.Build.Module) void {
-    inline for (.{ "occlusion", "terrain", "replication", "vanilla_content", "vanilla_world", "vanilla_items", "vanilla_crafting", "vanilla_item_entities", "vanilla_inventory", "vanilla_survival", "vanilla_blocks", "vanilla_bodies", "vanilla_mobs", "vanilla_cow", "vanilla_sheep", "vanilla_skeleton", "vanilla_containers", "vanilla_definitions" }) |name|
+    inline for (.{ "players", "occlusion", "terrain", "replication", "vanilla_content", "vanilla_world", "vanilla_items", "vanilla_crafting", "vanilla_item_entities", "vanilla_inventory", "vanilla_survival", "vanilla_blocks", "vanilla_bodies", "vanilla_mobs", "vanilla_cow", "vanilla_sheep", "vanilla_skeleton", "vanilla_containers", "vanilla_definitions" }) |name|
         b.dependency(name, .{ .target = target, .optimize = optimize }).module(name).addImport("game_data", gameplay);
     b.modules.get("lightning_rod_vanilla_1_21_6").?.addImport("game_data", gameplay);
     const definitions = b.dependency("vanilla_definitions", .{ .target = target, .optimize = optimize });
