@@ -14,6 +14,9 @@ const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Streaming = @import("terrain").streaming.Streaming;
 
 const entity_sync = replication.entity_sync;
+const world_effects = @import("vanilla_world").world_effects;
+
+const level_up = "minecraft:entity.player.levelup";
 
 /// What an orb synchronizes: its flags, of which only burning changes, and its value.
 const OrbData = struct {
@@ -139,7 +142,6 @@ pub const ExperienceReplication = struct {
         };
     }
 
-
     /// Each player's experience bar, when it changed or the client is new to it.
     fn sendExperience(self: *ExperienceReplication) !void {
         for (self.deps.players.activeSlots()) |at| self.tracked.insert(at);
@@ -205,20 +207,10 @@ fn writeExperience(packet: wire.play.toClient.packet_experience.Writer, value: S
     return (try (try (try packet.experienceBar(value.progress)).level(value.level)).totalExperience(value.total)).finish();
 }
 
-fn writeLevelSound(packet: wire.play.toClient.packet_sound_effect.Writer, position: minecraft.Position, volume: f32, seed: i64) ![]u8 {
+fn writeLevelSound(packet: wire.play.toClient.packet_sound_effect.Writer, mapping: packets.Registry, position: minecraft.Position, volume: f32, seed: i64) ![]u8 {
     var sound = try packet.sound();
-    const selected = try packets.nested(.{writeSoundHolder}).write(try sound.begin(), {});
+    const selected = try packets.nested(.{world_effects.writeSoundHolder}).write(try sound.begin(), world_effects.SoundName{ .name = level_up, .id = world_effects.soundIdOf(mapping, level_up) });
     const category = try (try sound.advance(selected)).soundCategory(7);
     const located = try (try (try category.x(@intFromFloat(position.x * 8))).y(@intFromFloat(position.y * 8))).z(@intFromFloat(position.z * 8));
     return (try (try (try located.volume(volume)).pitch(1)).seed(seed)).finish();
-}
-
-fn writeSoundHolder(packet: wire.ItemSoundHolder.Writer, _: void) !wire.ItemSoundHolder.Writer.Done {
-    var data = try packet.data();
-    return data.advance(try packets.nested(.{writeSoundEvent}).write(try data.begin(), {}));
-}
-
-fn writeSoundEvent(packet: wire.ItemSoundEvent.Writer, _: void) !wire.ItemSoundEvent.Writer.Done {
-    var range = try (try packet.soundName("minecraft:entity.player.levelup")).fixedRange();
-    return range.advance(try (try range.begin()).none());
 }

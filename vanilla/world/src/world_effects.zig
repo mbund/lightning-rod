@@ -6,6 +6,7 @@ const std = @import("std");
 const chunks = @import("chunks");
 const minecraft = @import("minecraft_model");
 const packets = @import("minecraft_packets");
+const game_data = @import("game_data");
 const sessions = @import("sessions");
 const wire_1_21_5 = @import("wire_1_21_5");
 const wire_1_21_9 = @import("wire_1_21_9");
@@ -151,27 +152,50 @@ fn writeWorldEvent(cursor: wire_1_21_5.play.toClient.packet_world_event.Writer, 
     return (try (try located.data(data)).global(false)).finish();
 }
 
-fn writeSound(packet: wire_1_21_5.play.toClient.packet_sound_effect.Writer, name: []const u8, category: u8, at: minecraft.Position, volume: f32, pitch: f32, seed: i64) ![]u8 {
+fn writeSound(packet: wire_1_21_5.play.toClient.packet_sound_effect.Writer, mapping: packets.Registry, name: []const u8, category: u8, at: minecraft.Position, volume: f32, pitch: f32, seed: i64) ![]u8 {
     var holder = try packet.sound();
-    const selected = try packets.nested(.{writeSoundHolder}).write(try holder.begin(), name);
+    const selected = try packets.nested(.{writeSoundHolder}).write(try holder.begin(), SoundName{ .name = name, .id = soundIdOf(mapping, name) });
     const categorised = try (try holder.advance(selected)).soundCategory(category);
     const located = try (try (try categorised.x(@intFromFloat(at.x * 8))).y(@intFromFloat(at.y * 8))).z(@intFromFloat(at.z * 8));
     return (try (try (try located.volume(volume)).pitch(pitch)).seed(seed)).finish();
 }
 
-fn writeEntitySound(packet: wire_1_21_5.play.toClient.packet_entity_sound_effect.Writer, name: []const u8, category: u8, entity: i32, volume: f32, pitch: f32, seed: i64) ![]u8 {
+fn writeEntitySound(packet: wire_1_21_5.play.toClient.packet_entity_sound_effect.Writer, mapping: packets.Registry, name: []const u8, category: u8, entity: i32, volume: f32, pitch: f32, seed: i64) ![]u8 {
     var holder = try packet.sound();
-    const selected = try packets.nested(.{writeSoundHolder}).write(try holder.begin(), name);
+    const selected = try packets.nested(.{writeSoundHolder}).write(try holder.begin(), SoundName{ .name = name, .id = soundIdOf(mapping, name) });
     const categorised = try (try holder.advance(selected)).soundCategory(category);
     return (try (try (try (try categorised.entityId(entity)).volume(volume)).pitch(pitch)).seed(seed)).finish();
 }
 
-fn writeSoundHolder(packet: wire_1_21_5.ItemSoundHolder.Writer, name: []const u8) !wire_1_21_5.ItemSoundHolder.Writer.Done {
+/// A sound and the id a holder of it carries on the wire, where the release has it: three bytes or
+/// fewer, in place of its name.
+pub const SoundName = struct { name: []const u8, id: ?i32 };
+
+pub fn soundIdOf(mapping: packets.Registry, name: []const u8) ?i32 {
+    return mapping.soundId(game_data.registry.soundId(name) orelse return null) catch null;
+}
+
+pub fn writeSoundHolder(packet: wire_1_21_5.ItemSoundHolder.Writer, sound: SoundName) !wire_1_21_5.ItemSoundHolder.Writer.Done {
+    if (sound.id) |id| return packet.soundId(id);
     var data = try packet.data();
-    return data.advance(try packets.nested(.{writeSoundEvent}).write(try data.begin(), name));
+    return data.advance(try packets.nested(.{writeSoundEvent}).write(try data.begin(), sound.name));
 }
 
 fn writeSoundEvent(packet: wire_1_21_5.ItemSoundEvent.Writer, name: []const u8) !wire_1_21_5.ItemSoundEvent.Writer.Done {
     var range = try (try packet.soundName(name)).fixedRange();
     return range.advance(try (try range.begin()).none());
+}
+
+test "every sound the server makes goes by its id, the release's own" {
+    const names = [_][]const u8{ "minecraft:entity.player.levelup", "minecraft:entity.generic.burn", "minecraft:block.honey_block.slide", "minecraft:item.bucket.empty", "minecraft:entity.cow.ambient", "minecraft:ambient.cave" };
+    for (names) |name| {
+        const canonical = game_data.registry.soundId(name) orelse return error.UnknownSound;
+        inline for (packets.protocols.implementations) |Version| {
+            const mapping: packets.Registry = .forVersion(Version);
+            const id = soundIdOf(mapping, name) orelse return error.SoundNotMapped;
+            try std.testing.expect(id > 0);
+            try std.testing.expectEqual(canonical, Version.Registry.wire_sound_to_canonical[@intCast(id)]);
+        }
+    }
+    try std.testing.expectEqual(null, game_data.registry.soundId("minecraft:no.such.sound"));
 }

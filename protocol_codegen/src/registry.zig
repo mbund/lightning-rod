@@ -133,6 +133,7 @@ pub fn main(init: std.process.Init) !void {
     for (sounds.array.items, 0..) |entry, index| {
         if (try intField(entry.object, "id") != index + 1) return error.NonDenseSoundRegistry;
     }
+    try writeSoundIds(&output, allocator, sounds.array.items);
 
     try writeCanonicalTranslations(&output, allocator, blocks, items, entities, canonical_blocks, canonical_items, canonical_entities);
     _ = try writeIdTranslations(&output, allocator, "sound", sounds.array.items, canonical_sounds.array.items, 1);
@@ -486,6 +487,34 @@ fn writeIdTranslations(output: *std.array_list.Managed(u8), allocator: std.mem.A
     for (reverse) |id| try output.print("    {},\n", .{id});
     try output.print("}};\npub const {s}_identity = {};\n", .{ prefix, identity });
     return identity;
+}
+
+/// Sounds by name, sorted, and the id a holder of each carries: one more than its registry id.
+fn writeSoundIds(output: *std.array_list.Managed(u8), allocator: std.mem.Allocator, sounds: []const std.json.Value) !void {
+    const sorted = try allocator.dupe(std.json.Value, sounds);
+    std.sort.pdq(std.json.Value, sorted, {}, struct {
+        fn less(_: void, a: std.json.Value, b: std.json.Value) bool {
+            return std.mem.order(u8, a.object.get("name").?.string, b.object.get("name").?.string) == .lt;
+        }
+    }.less);
+    try output.appendSlice("pub const sounds = [_]struct { name: []const u8, id: i32 }{\n");
+    for (sorted) |entry| try output.print("    .{{ .name = \"minecraft:{s}\", .id = {} }},\n", .{ entry.object.get("name").?.string, try intField(entry.object, "id") });
+    try output.appendSlice(
+        "};\n\n" ++
+            "pub fn soundId(name: []const u8) ?i32 {\n" ++
+            "    var low: usize = 0;\n" ++
+            "    var high: usize = sounds.len;\n" ++
+            "    while (low < high) {\n" ++
+            "        const middle = low + (high - low) / 2;\n" ++
+            "        switch (std.mem.order(u8, sounds[middle].name, name)) {\n" ++
+            "            .lt => low = middle + 1,\n" ++
+            "            .gt => high = middle,\n" ++
+            "            .eq => return sounds[middle].id,\n" ++
+            "        }\n" ++
+            "    }\n" ++
+            "    return null;\n" ++
+            "}\n\n",
+    );
 }
 
 fn writeNamedRegistry(output: *std.array_list.Managed(u8), comptime prefix: []const u8, entries: []const std.json.Value) !void {
