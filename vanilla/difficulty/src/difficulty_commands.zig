@@ -24,6 +24,8 @@ pub const DifficultyCommands = struct {
     const Arguments = struct { difficulty: ?Level };
 
     deps: Dependencies,
+    /// Room to tell the other operators what changed.
+    notification: [128]u8 = undefined,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*DifficultyCommands {
         const self = try allocator.create(DifficultyCommands);
@@ -47,8 +49,7 @@ pub const DifficultyCommands = struct {
         const message = try std.fmt.bufPrint(&buffer, "The difficulty has been set to {s}", .{level.display()});
         context.reply(message);
         const sender = self.deps.players.find(context.sender) orelse return;
-        var notification: [128]u8 = undefined;
-        const broadcast = try std.fmt.bufPrint(&notification, "[{s}: {s}]", .{ sender.name[0..sender.name_len], message });
+        const broadcast = try std.fmt.bufPrint(&self.notification, "[{s}: {s}]", .{ sender.name[0..sender.name_len], message });
         for (self.deps.players.records) |player| {
             if (!player.inPlay() or player.uuid == context.sender or !self.deps.commands.permits(player.uuid, &permission)) continue;
             self.deps.chat.system(player.handle.?, broadcast);

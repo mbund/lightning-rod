@@ -176,7 +176,6 @@ vanilla/items/src/loot.zig	var chains: [192][]const Function = undefined;
 vanilla/items/src/loot.zig	var nested: [192][]const Function = undefined;
 vanilla/mobs/src/mobs.zig	var buffer: [256]u8 = undefined;
 vanilla/mobs/src/mobs.zig	var seen: [256]u128 = undefined;
-vanilla/mobs/src/projectiles.zig	var columns: [256]entities.Column = undefined;
 vanilla/player/src/gamemode_commands.zig	var notification: [160]u8 = undefined;
 vanilla/player/src/gamemode_commands.zig	var text: [128]u8 = undefined;
 vanilla/player/src/player_states.zig	var keys: [256][17]u8 = undefined;

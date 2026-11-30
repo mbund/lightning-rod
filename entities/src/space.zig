@@ -2435,8 +2435,10 @@ test "crowded runs read by their cells meet what reading every block meets, in i
         };
         const count = 900;
         for (0..count) |entity| try fixture.insertAs(entity + 1, Place.anywhere(random), shapes[entity % shapes.len]);
-        var cells: [4096]Entry = undefined;
-        var blocks: [4096]Entry = undefined;
+        const cells = try std.testing.allocator.alloc(Entry, 4096);
+        defer std.testing.allocator.free(cells);
+        const blocks = try std.testing.allocator.alloc(Entry, 4096);
+        defer std.testing.allocator.free(blocks);
         for (0..6) |round| {
             for (0..200) |_| {
                 const at = Place.anywhere(random);
@@ -2444,9 +2446,9 @@ test "crowded runs read by their cells meet what reading every block meets, in i
                 const query: Box = .{ .min = at, .max = .{ at[0] + size[0], at[1] + size[1], at[2] + size[2] } };
                 const kinds: Kinds = if (random.boolean()) .all else .of(&.{shapes[random.uintLessThan(usize, shapes.len)].kind});
                 space.read_cells = true;
-                const by_cells = try entriesOf(space, query, kinds, &cells);
+                const by_cells = try entriesOf(space, query, kinds, cells);
                 space.read_cells = false;
-                const by_blocks = try entriesOf(space, query, kinds, &blocks);
+                const by_blocks = try entriesOf(space, query, kinds, blocks);
                 try testing.expectEqualSlices(Entry, by_blocks, by_cells);
             }
             // Each moves a little, across cells and columns, and some go and come back elsewhere,
