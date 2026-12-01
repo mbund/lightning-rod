@@ -8,6 +8,11 @@ pub const BatchIndex = @import("batch_index.zig").BatchIndex;
 pub const IndexSet = @import("index_set.zig").IndexSet;
 pub const bit_sets = @import("bit_sets.zig");
 pub const Mailbox = @import("mailbox.zig").Mailbox;
+pub const Pages = @import("pages.zig").Pages;
+pub const Sorted = @import("sorted.zig").Sorted;
+const cursor_list = @import("cursor_list.zig");
+pub const CursorList = cursor_list.CursorList;
+pub const Cursor = cursor_list.Cursor;
 pub const BuddyAllocator = @import("buddy_allocator.zig").BuddyAllocator;
 /// A std.Io for tests, with virtual time and seeded randomness.
 pub const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
@@ -17,6 +22,9 @@ test {
     _ = @import("huge_pages.zig");
     _ = @import("batch_index.zig");
     _ = @import("mailbox.zig");
+    _ = @import("pages.zig");
+    _ = @import("sorted.zig");
+    _ = @import("cursor_list.zig");
     _ = @import("buddy_allocator.zig");
     _ = @import("deterministic_io.zig");
     _ = @import("index_set.zig");
