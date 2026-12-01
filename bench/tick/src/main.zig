@@ -434,6 +434,26 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     var recipients: u64 = 0;
     checking_tracking = options.check_tracking;
     for (0..options.warm) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+    // Nothing ticks in a column before the blocks around it are in memory, which the terrain thread
+    // brings. Without one its work is done here, until all of it is there.
+    if (!options.stream and count > 0) {
+        const blocks = simulation.get(vanilla.WorldBlocks);
+        const simulated = &blocks.deps.domains.simulation;
+        var left: usize = 20_000;
+        while (true) : (left -= 1) {
+            if (left == 0) return error.BlocksNeverCame;
+            var rows = simulated.iterator(.readable);
+            const all = while (rows.next()) |change| {
+                if (!blocks.thereRow(change.row)) break false;
+            } else true;
+            if (all and simulated.count() > 0) break;
+            for (0..8) |_| {
+                _ = try blocks.deps.chunks.generation.processBatch(io);
+                try blocks.deps.chunks.poll();
+            }
+            try advance(simulation, service, handles[0..count], payloads[left % 2], .idle, &packets, &recipients, &tick_time);
+        }
+    }
     const mobs = simulation.get(vanilla.Mobs);
     const cow_species = simulation.get(vanilla.Cow).species;
     if (options.time) |day_time| simulation.get(vanilla.Time).set(day_time);
