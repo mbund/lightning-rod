@@ -11,11 +11,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "metrics", .module = metrics }, .{ .name = "storage", .module = storage.module("storage") } },
     });
+    const log_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/log.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "storage", .module = storage.module("storage") }} }) });
     const filter = b.option([]const u8, "test-filter", "Run matching record tests");
     const test_step = b.step("test", "Verify cached records and persistent indexes");
+    test_step.dependOn(&b.addRunArtifact(log_tests).step);
     const fault = b.createModule(.{ .root_source_file = storage.path("src/fault_disk.zig"), .target = target, .optimize = optimize });
     const storage_testing = b.createModule(.{ .root_source_file = storage.path("src/testing.zig"), .target = target, .optimize = optimize });
-    for ([_][]const u8{ "src/cache_test.zig", "src/model_test.zig", "src/fault_test.zig", "src/blob_test.zig" }) |source| {
+    for ([_][]const u8{ "src/keeper_test.zig", "src/cache_test.zig", "src/model_test.zig", "src/fault_test.zig", "src/blob_test.zig" }) |source| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),
             .target = target,

@@ -9,6 +9,7 @@ const vanilla = @import("vanilla");
 const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Chunks = @import("chunks").Chunks;
 const Generation = @import("terrain").generation.Generation;
+const Keeper = @import("records").Keeper;
 const Streaming = @import("terrain").streaming.Streaming;
 const ThreadedTerrain = @import("terrain").terrain.ThreadedTerrain;
 const execve = @import("reload_execve");
@@ -29,6 +30,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             storage_path: []const u8 = "lightning-rod-data/world",
             storage_readers: usize = 2,
             persistence: ?*storage.Store = null,
+            keeper: ?Keeper.Configuration = .{},
             simulation: lightning_rod.Configuration = .{},
             reload: ?execve.Configuration = .{},
             startup: ?Startup = null,
@@ -45,6 +47,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 .storage_path = options.storage_path,
                 .storage_readers = options.storage_readers,
                 .persistence = options.persistence,
+                .keeper = options.keeper,
                 .simulation = options.simulation,
                 .reload = options.reload,
                 .startup = options.startup,
@@ -61,6 +64,8 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             var maintenance: storage.Maintenance = .{ .store = process.store };
             try maintenance.start();
             defer maintenance.stop();
+            if (process.keeper) |keeper| try keeper.start();
+            defer if (process.keeper) |keeper| keeper.stop();
             var background: ThreadedTerrain = .{
                 .terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = init.io },
                 .io = init.io,
@@ -75,6 +80,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 try network.check();
                 try background.check();
                 try maintenance.check();
+                if (process.keeper) |keeper| try keeper.check();
                 {
                     const tick = simulation.server_tick.start();
                     defer tick.end();
@@ -108,8 +114,13 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                     maintenance.stop();
                     quiesce.end();
                     try process.save(until);
+                    if (process.keeper) |keeper| {
+                        keeper.stop();
+                        try keeper.check();
+                    }
                     process.executeReload(image) catch |err| std.log.err("event=reload_fallback reason={s}", .{@errorName(err)});
                     try maintenance.start();
+                    if (process.keeper) |keeper| try keeper.start();
                     background.resumeReload();
                     try network.resumeReload();
                     if (process.exporter) |*value| try value.restart(init.io);

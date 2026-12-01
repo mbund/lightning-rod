@@ -7,6 +7,7 @@
         .lightning_rod = .{ .path = ".." },
         .reload = .{ .path = "../reload" },
         .storage = .{ .path = "../storage" },
+        .records = .{ .path = "../records" },
         .reload_execve = .{ .path = "../reload_execve" },
         .host = .{ .path = "../host" },
         .sessions = .{ .path = "../sessions" },

@@ -1,6 +1,7 @@
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const storage = @import("storage");
+const Keeper = @import("records").Keeper;
 const reload = @import("reload");
 const sessions = @import("sessions");
 const execve = @import("reload_execve");
@@ -22,6 +23,8 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             storage_path: []const u8 = "lightning-rod-data/world",
             storage_readers: usize = 1,
             persistence: ?*storage.Store = null,
+            /// Whether a thread keeps the store's tables and logs every row, which needs one.
+            keeper: ?Keeper.Configuration = null,
             simulation: lightning_rod.Configuration = .{},
             reload: ?execve.Configuration = .{},
             startup: ?timing.Startup = null,
@@ -42,6 +45,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
         owned_registry: ?lightning_rod.metrics.Registry,
         owned_store: ?storage.Store,
         store: *storage.Store,
+        keeper: ?*Keeper = null,
         network: *Network,
         simulation: *Simulation,
         exporter: ?lightning_rod.metrics.Exporter,
@@ -126,6 +130,8 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             self.owned_store = if (options.persistence == null) try storage.Store.init(memory.allocator("storage"), process_init.io, .{ .path = options.storage_path, .metrics = registry, .readers = options.storage_readers }) else null;
             errdefer if (self.owned_store) |*store| store.deinit();
             self.store = options.persistence orelse &self.owned_store.?;
+            if (options.keeper) |configuration| self.keeper = try Keeper.open(memory.allocator("keeper"), process_init.io, self.store, configuration);
+            errdefer if (self.keeper) |keeper| keeper.close();
             if (resumed_tick) |tick| if (tick != self.store.lastTick()) return error.ResumeCheckpointMismatch;
             var network_configuration = options.network;
             if (network_configuration.inherited_listener == null) network_configuration.inherited_listener = try host.inheritedListener(process_init);
@@ -156,6 +162,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             self.simulation.deinit(self.simulation_allocator);
             self.allocator.free(self.descriptors);
             self.network.deinit();
+            if (self.keeper) |keeper| keeper.close();
             if (self.owned_store) |*store| store.deinit();
             if (self.owned_registry) |*value| value.deinit();
             if (self.incoming) |value| value.file.close(self.io);

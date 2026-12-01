@@ -25,7 +25,7 @@ pub const Value = struct {
             return length;
         }
         if (reference == 0) return error.Corrupt;
-        return try blob.read(self.space, @enumFromInt(reference), length, destination);
+        return try blob.read(self.space, @fromBackingInt(@intCast(reference)), length, destination);
     }
 
     pub fn write(self: Value, bytes: []const u8) storage.Error!void {
@@ -40,7 +40,7 @@ pub const Value = struct {
             const reference = std.mem.readInt(u64, page[16..24], .little);
             if (length > inline_bytes) {
                 if (reference == 0) return error.Corrupt;
-                try blob.free(self.space, @enumFromInt(reference), length);
+                try blob.free(self.space, @fromBackingInt(@intCast(reference)), length);
             } else if (reference != 0) return error.Corrupt;
         }
         @memset(&page, 0);
@@ -48,7 +48,7 @@ pub const Value = struct {
         std.mem.writeInt(u32, page[12..16], @intCast(bytes.len), .little);
         if (bytes.len <= inline_bytes) @memcpy(page[24..][0..bytes.len], bytes) else {
             const id = try blob.write(self.space, bytes);
-            std.mem.writeInt(u64, page[16..24], @intFromEnum(id), .little);
+            std.mem.writeInt(u64, page[16..24], @backingInt(id), .little);
         }
         const id = previous orelse blk: {
             var ids: [1]storage.PageId = undefined;

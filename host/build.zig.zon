@@ -6,6 +6,7 @@
     .dependencies = .{
         .lightning_rod = .{ .path = ".." },
         .storage = .{ .path = "../storage" },
+        .records = .{ .path = "../records" },
         .reload = .{ .path = "../reload" },
         .reload_execve = .{ .path = "../reload_execve" },
         .sessions = .{ .path = "../sessions" },

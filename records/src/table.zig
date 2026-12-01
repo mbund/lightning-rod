@@ -1,11 +1,12 @@
 const blob = @import("blob.zig");
+const Keeper = @import("keeper.zig").Keeper;
 const key_order = @import("key_order.zig");
 const std = @import("std");
 const storage = @import("storage");
 const metrics = @import("metrics");
 
 const assert = std.debug.assert;
-const maximum_key = 64;
+pub const maximum_key = 64;
 const node_header_size = 16;
 const cell_header_size = 8;
 const maximum_cells = (storage.page_size - node_header_size) / (cell_header_size + 1);
@@ -679,7 +680,10 @@ const Node = struct {
     }
 };
 
-/// Mutations require exclusive ownership of the table. Independent tables may share workspaces.
+const ReadMode = enum { values, lengths, packed_values, prefixes };
+
+/// Mutations require exclusive ownership of the table. Independent tables may share workspaces. With
+/// a keeper running, it owns every table, and whoever else calls has it do the work.
 pub const Table = struct {
     pub const read_batch_size = maximum_batch;
     pub const write_batch_size = maximum_batch;
@@ -689,7 +693,7 @@ pub const Table = struct {
     root_offset: u16 = 0,
     value_cache: storage.Read.Cache = .retain,
 
-    fn identity(self: Table) TableIdentity {
+    pub fn identity(self: Table) TableIdentity {
         return .{ .store = self.space.store, .space = self.space.id, .root = self.space.root, .directory = self.directory, .offset = self.root_offset };
     }
 
@@ -765,9 +769,27 @@ pub const Table = struct {
         return self.readBatch(requests[0..keys.len], lengths, .lengths, null);
     }
 
-    fn readBatch(self: Table, requests: []const Get, lengths: []?usize, comptime mode: enum { values, lengths, packed_values, prefixes }, packed_targets: ?[]const PackedTarget) storage.Error!void {
+    fn readBatch(self: Table, requests: []const Get, lengths: []?usize, comptime mode: ReadMode, packed_targets: ?[]const PackedTarget) storage.Error!void {
         if (requests.len != lengths.len) return error.InvalidArgument;
         if (requests.len == 0) return;
+        if (Keeper.of(self)) |keeper| {
+            const Asked = struct {
+                table: Table,
+                requests: []const Get,
+                lengths: []?usize,
+                targets: ?[]const PackedTarget,
+                result: storage.Error!void = {},
+
+                fn run(context: *anyopaque) void {
+                    const asked: *@This() = @ptrCast(@alignCast(context));
+                    asked.result = asked.table.readBatch(asked.requests, asked.lengths, mode, asked.targets);
+                }
+            };
+            var asked: Asked = .{ .table = self, .requests = requests, .lengths = lengths, .targets = packed_targets };
+            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run };
+            keeper.call(&call);
+            return asked.result;
+        }
         const lease = self.resources.acquireRead(self.identity());
         defer lease.end();
         var decoded: u64 = 0;
@@ -980,6 +1002,7 @@ pub const Table = struct {
     }
     pub fn putBatch(self: Table, writes: []const Write) storage.Error!void {
         if (writes.len == 0) return;
+        if (Keeper.of(self)) |keeper| return keeper.put(self, writes);
         const mutation = self.space.mutate();
         defer mutation.end();
         errdefer self.fail();
@@ -1456,6 +1479,23 @@ pub const Table = struct {
 
     fn scanBatch(self: Table, cursor: *ScanCursor, comptime include_values: bool, output: [](if (include_values) ScanEntry else ScanKey)) storage.Error!ScanResult {
         if (output.len == 0 or cursor.after_len > cursor.after.len or cursor.after_len > maximum_key) return error.InvalidArgument;
+        if (Keeper.of(self)) |keeper| {
+            const Asked = struct {
+                table: Table,
+                cursor: *ScanCursor,
+                output: @TypeOf(output),
+                result: storage.Error!ScanResult = undefined,
+
+                fn run(context: *anyopaque) void {
+                    const asked: *@This() = @ptrCast(@alignCast(context));
+                    asked.result = asked.table.scanBatch(asked.cursor, include_values, asked.output);
+                }
+            };
+            var asked: Asked = .{ .table = self, .cursor = cursor, .output = output };
+            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run };
+            keeper.call(&call);
+            return asked.result;
+        }
         const lease = self.resources.acquireRead(self.identity());
         defer lease.end();
         const saved_length = cursor.after_len;

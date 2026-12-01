@@ -659,6 +659,19 @@ pub const DiskCache = struct {
     }
 };
 
+/// Whoever keeps a store's tables on a thread of its own: from any other thread, commits and waits
+/// go to it.
+pub const Journal = struct {
+    pub const State = struct { tick: u64, durable: u64, commits: u64, written: bool };
+
+    context: *anyopaque,
+    /// Whether this thread uses the store directly.
+    owned: *const fn (*anyopaque) bool,
+    commit: *const fn (*anyopaque, u64) Error!CommitId,
+    wait: *const fn (*anyopaque, CommitId, ?std.Io.Clock.Timestamp) Error!void,
+    state: *const fn (*anyopaque) State,
+};
+
 /// A single owner submits page batches. Spaces borrow the store's stable address.
 /// Stores opened by this process.
 var openings: std.atomic.Value(u64) = .init(0);
@@ -667,9 +680,16 @@ pub const Store = struct {
     pub const Mutation = struct {
         store: *Store,
         owns: bool,
+        handing: bool = false,
 
         pub fn end(self: Mutation) void {
             if (!self.owns) return;
+            if (self.handing) {
+                assert(self.store.handing_owner.load(.monotonic) == std.Thread.getCurrentId());
+                self.store.handing_owner.store(0, .release);
+                self.store.handing_mutex.unlock(self.store.io);
+                return;
+            }
             assert(self.store.compound_owner.load(.monotonic) == std.Thread.getCurrentId());
             self.store.compound_owner.store(0, .release);
             self.store.compound_mutex.unlock(self.store.io);
@@ -678,6 +698,13 @@ pub const Store = struct {
 
     fn beginMutation(self: *Store) Mutation {
         const thread = std.Thread.getCurrentId();
+        if (self.handed() != null) {
+            if (self.handing_owner.load(.acquire) == thread) return .{ .store = self, .owns = false };
+            self.handing_mutex.lockUncancelable(self.io);
+            assert(self.handing_owner.load(.monotonic) == 0);
+            self.handing_owner.store(thread, .release);
+            return .{ .store = self, .owns = true, .handing = true };
+        }
         if (self.compound_owner.load(.acquire) == thread) return .{ .store = self, .owns = false };
         self.compound_mutex.lockUncancelable(self.io);
         assert(self.compound_owner.load(.monotonic) == 0);
@@ -685,8 +712,21 @@ pub const Store = struct {
         return .{ .store = self, .owns = true };
     }
 
+    /// The journal, from a thread that does not use the store directly.
+    fn handed(self: *const Store) ?*const Journal {
+        const journal = self.journal orelse return null;
+        return if (journal.owned(journal.context)) null else journal;
+    }
+
     fn tryBeginMutation(self: *Store) ?Mutation {
         const thread = std.Thread.getCurrentId();
+        if (self.handed() != null) {
+            if (self.handing_owner.load(.acquire) == thread) return .{ .store = self, .owns = false };
+            if (!self.handing_mutex.tryLock()) return null;
+            assert(self.handing_owner.load(.monotonic) == 0);
+            self.handing_owner.store(thread, .release);
+            return .{ .store = self, .owns = true, .handing = true };
+        }
         if (self.compound_owner.load(.acquire) == thread) return .{ .store = self, .owns = false };
         if (!self.compound_mutex.tryLock()) return null;
         assert(self.compound_owner.load(.monotonic) == 0);
@@ -768,6 +808,12 @@ pub const Store = struct {
         }
     };
 
+    journal: ?*const Journal = null,
+    /// Whether nothing but a keeper was ever committed to it, until it starts.
+    fresh: bool = false,
+    /// Compound changes of threads that hand theirs to the journal.
+    handing_mutex: std.Io.Mutex = .init,
+    handing_owner: std.atomic.Value(std.Thread.Id) = .init(0),
     compound_mutex: std.Io.Mutex = .init,
     compound_owner: std.atomic.Value(std.Thread.Id) = .init(0),
     allocator: std.mem.Allocator,
@@ -1197,20 +1243,42 @@ pub const Store = struct {
     }
 
     pub fn hasWrites(self: *Store) bool {
+        if (self.handed()) |journal| return journal.state(journal.context).written;
         const operation = self.enter(.read);
         defer operation.end();
         return self.dirty_count != 0 or !std.meta.eql(self.metadata, self.saved);
     }
     pub fn lastCommit(self: *const Store) CommitId {
+        if (self.handed()) |journal| return @fromBackingInt(journal.state(journal.context).commits);
         return @fromBackingInt(@intCast(self.published_commit.load(.acquire)));
     }
     pub fn transaction(self: *Store) Transaction {
         return .{ .store = self };
     }
     pub fn lastTick(self: *const Store) u64 {
+        if (self.handed()) |journal| return journal.state(journal.context).tick;
         return self.published_tick.load(.acquire);
     }
+    /// Whether a commit of the store's own pages is durable.
+    pub fn isDurable(self: *Store, id: CommitId) bool {
+        const operation = self.enter(.read);
+        defer operation.end();
+        return self.durable_sequence >= @backingInt(id);
+    }
+    /// Whether nothing was ever committed to it.
+    pub fn isNew(self: *const Store) bool {
+        return self.saved.sequence == 0;
+    }
+    /// Tells this store from every other.
+    pub fn storeIdentity(self: *const Store) [16]u8 {
+        return self.metadata.identity;
+    }
+    /// How much may be written before its pages should be committed.
+    pub fn settleBytes(self: *const Store) u64 {
+        return self.limits.checkpoint_bytes;
+    }
     pub fn durableTick(self: *const Store) u64 {
+        if (self.handed()) |journal| return journal.state(journal.context).durable;
         return self.published_durable.load(.acquire);
     }
     pub fn memoryBytes(self: *const Store) usize {
@@ -1340,13 +1408,13 @@ pub const Store = struct {
         if (name.len == 0 or name.len > format.maximum_name) return error.InvalidArgument;
         var empty: ?usize = null;
         for (self.metadata.spaces, 0..) |space, index| {
-            if (space.length == name.len and std.mem.eql(u8, space.name[0..space.length], name)) return .{ .store = self, .id = @fromBackingInt(@intCast(index + 1)), .store_is_new = self.saved.sequence == 0 };
+            if (space.length == name.len and std.mem.eql(u8, space.name[0..space.length], name)) return .{ .store = self, .id = @fromBackingInt(@intCast(index + 1)), .store_is_new = self.fresh or self.saved.sequence == 0 };
             if (empty == null and space.length == 0) empty = index;
         }
         const index = empty orelse return error.NoSpace;
         self.metadata.spaces[index].length = @intCast(name.len);
         @memcpy(self.metadata.spaces[index].name[0..name.len], name);
-        return .{ .store = self, .id = @fromBackingInt(@intCast(index + 1)), .store_is_new = self.saved.sequence == 0 };
+        return .{ .store = self, .id = @fromBackingInt(@intCast(index + 1)), .store_is_new = self.fresh or self.saved.sequence == 0 };
     }
 
     fn locationPtr(self: *Store, id: u64) ?*wal_index.Location {
@@ -1965,6 +2033,11 @@ pub const Store = struct {
 
     pub fn commit(self: *Store, tick: u64) Error!CommitId {
         assert(!self.disposable);
+        if (self.handed()) |journal| {
+            const mutation = self.beginMutation();
+            defer mutation.end();
+            return journal.commit(journal.context, tick);
+        }
         assert(self.compound_owner.load(.acquire) != std.Thread.getCurrentId());
         const mutation = self.beginMutation();
         defer mutation.end();
@@ -2038,6 +2111,8 @@ pub const Store = struct {
     /// A failed transaction may still make an earlier complete commit durable.
     pub fn submitSync(self: *Store, through: CommitId) Error!void {
         assert(!self.disposable);
+        // A journal syncs every commit as soon as it can.
+        if (self.handed() != null) return;
         const operation = self.enter(.metadata);
         defer operation.end();
         const sequence = @backingInt(through);
@@ -2077,6 +2152,7 @@ pub const Store = struct {
 
     fn flushUntilInternal(self: *Store, through: CommitId, deadline: ?std.Io.Clock.Timestamp) Error!void {
         assert(!self.disposable);
+        if (self.handed()) |journal| return journal.wait(journal.context, through, deadline);
         const operation = self.enter(.metadata);
         defer operation.end();
         const waiting = self.sync_wait.start();

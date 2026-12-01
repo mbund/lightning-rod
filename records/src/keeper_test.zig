@@ -1,0 +1,243 @@
+const std = @import("std");
+const records = @import("records");
+const storage = @import("storage");
+
+const testing = std.testing;
+const Keeper = records.Keeper;
+
+const keys = 400;
+
+/// What the tables should hold: a row's value is its key's number and a count, none while gone.
+const Model = struct {
+    values: [2][keys]?u32 = @splat(@splat(null)),
+};
+
+fn keyOf(buffer: *[8]u8, number: usize) []const u8 {
+    std.mem.writeInt(u64, buffer, number, .big);
+    return buffer;
+}
+
+fn valueOf(buffer: *[2048]u8, number: usize, count: u32) []const u8 {
+    // Rows of every size: some in the leaf, some in pages of their own.
+    const length = 8 + (number * 37 + count) % 2000;
+    std.mem.writeInt(u64, buffer[0..8], number << 32 | count, .little);
+    @memset(buffer[8..length], @truncate(count));
+    return buffer[0..length];
+}
+
+fn expectHolds(tables: *const [2]records.Table, model: *const Model) !void {
+    for (tables, &model.values) |table, *values| for (values, 0..) |expected, number| {
+        var key: [8]u8 = undefined;
+        var bytes: [2048]u8 = undefined;
+        const length = try table.get(keyOf(&key, number), &bytes);
+        if (expected) |count| {
+            var wanted: [2048]u8 = undefined;
+            try testing.expectEqualSlices(u8, valueOf(&wanted, number, count), bytes[0 .. length orelse return error.TestUnexpectedResult]);
+        } else try testing.expectEqual(null, length);
+    };
+}
+
+fn copyFiles(io: std.Io, from: std.Io.Dir, to: std.Io.Dir) !void {
+    var iterator = from.iterate();
+    while (try iterator.next(io)) |entry| {
+        const source = try from.openFile(io, entry.name, .{});
+        defer source.close(io);
+        const bytes = try testing.allocator.alloc(u8, @intCast((try source.stat(io)).size));
+        defer testing.allocator.free(bytes);
+        const read = try source.readPositionalAll(io, bytes, 0);
+        const copy = try to.createFile(io, entry.name, .{});
+        defer copy.close(io);
+        try copy.writePositionalAll(io, bytes[0..read], 0);
+    }
+}
+
+const World = struct {
+    arena: std.heap.ArenaAllocator,
+    store: storage.Store,
+    resources: *records.Resources,
+    keeper: *Keeper,
+    tables: [2]records.Table,
+
+    fn open(self: *World, io: std.Io, directory: std.Io.Dir) !void {
+        self.arena = .init(testing.allocator);
+        const allocator = self.arena.allocator();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fs.path.join(allocator, &.{ buffer[0..try directory.realPath(io, &buffer)], "world" });
+        self.store = try storage.Store.init(allocator, io, .{ .path = path, .maximum_wal_pages = 4096, .checkpoint_bytes = 2 * 1024 * 1024 });
+        self.keeper = try Keeper.open(allocator, io, &self.store, .{ .ring_bytes = 1024 * 1024, .buffer_bytes = 512 });
+        self.resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 1 });
+        self.tables = .{ records.Table.init(try self.store.openSpace("first"), self.resources), records.Table.init(try self.store.openSpace("second"), self.resources) };
+    }
+
+    fn close(self: *World) void {
+        self.keeper.close();
+        self.resources.deinit();
+        self.store.deinit();
+        self.arena.deinit();
+    }
+};
+
+fn write(tables: *const [2]records.Table, model: *Model, random: std.Random, count: *u32) !void {
+    const which = random.uintLessThan(usize, 2);
+    var key_bytes: [24][8]u8 = undefined;
+    var value_bytes: [24][2048]u8 = undefined;
+    var writes: [24]records.Write = undefined;
+    const size = 1 + random.uintLessThan(usize, writes.len);
+    for (writes[0..size], key_bytes[0..size], value_bytes[0..size]) |*entry, *key, *value| {
+        const number = random.uintLessThan(usize, keys);
+        count.* += 1;
+        const gone = random.uintLessThan(u8, 5) == 0;
+        model.values[which][number] = if (gone) null else count.*;
+        entry.* = .{ .key = keyOf(key, number), .value = if (gone) null else valueOf(value, number, count.*) };
+    }
+    try tables[which].putBatch(writes[0..size]);
+}
+
+test "rows handed to the keeper are read back at once, and a copy of the files holds a whole commit" {
+    const io = testing.io;
+    for (0..3) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var temporary = testing.tmpDir(.{ .iterate = true });
+        defer temporary.cleanup();
+        var world: World = undefined;
+        try world.open(io, temporary.dir);
+        defer world.close();
+        try world.keeper.start();
+        var model: Model = .{};
+        var count: u32 = 0;
+        // Every commit's state, to find which one a copy holds.
+        var states: std.ArrayList(Model) = .empty;
+        defer states.deinit(testing.allocator);
+        try states.append(testing.allocator, model);
+        var waited: usize = 0;
+        for (1..120) |tick| {
+            for (0..1 + random.uintLessThan(usize, 20)) |_| try write(&world.tables, &model, random, &count);
+            if (random.uintLessThan(u8, 20) == 0) try expectHolds(&world.tables, &model);
+            const commit = try world.store.commit(tick);
+            try states.append(testing.allocator, model);
+            try testing.expectEqual(@as(u64, tick), world.store.lastTick());
+            if (random.uintLessThan(u8, 10) == 0) {
+                try world.store.waitDurable(commit);
+                try testing.expectEqual(@as(u64, tick), world.store.durableTick());
+                waited = tick;
+            }
+            if (random.uintLessThan(u8, 24) != 0) continue;
+            // As a crash would find the files, rows past the last commit among them.
+            for (0..random.uintLessThan(usize, 4)) |_| {
+                var scrap = model;
+                var ignored = count;
+                try write(&world.tables, &scrap, random, &ignored);
+                // They are part of what comes after all the same.
+                model = scrap;
+                count = ignored;
+            }
+            // A read waits for the keeper to have taken them all.
+            var key: [8]u8 = undefined;
+            var value: [2048]u8 = undefined;
+            _ = try world.tables[0].get(keyOf(&key, 0), &value);
+            var copies = testing.tmpDir(.{ .iterate = true });
+            defer copies.cleanup();
+            try copyFiles(io, temporary.dir, copies.dir);
+            var copy: World = undefined;
+            try copy.open(io, copies.dir);
+            defer copy.close();
+            const held: usize = @intCast(copy.store.lastTick());
+            try testing.expect(held >= waited and held <= tick);
+            try expectHolds(&copy.tables, &states.items[held]);
+            // It goes on from there.
+            try copy.keeper.start();
+            var further = states.items[held];
+            var later: u32 = 1 << 24;
+            for (0..10) |_| try write(&copy.tables, &further, random, &later);
+            try copy.store.waitDurable(try copy.store.commit(held + 1));
+            try expectHolds(&copy.tables, &further);
+            copy.keeper.stop();
+            try copy.keeper.check();
+            try expectHolds(&copy.tables, &further);
+        }
+        try expectHolds(&world.tables, &model);
+        world.keeper.stop();
+        try world.keeper.check();
+        try expectHolds(&world.tables, &model);
+    }
+}
+
+test "what a stopped keeper held is there when the store is opened again" {
+    const io = testing.io;
+    var temporary = testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var model: Model = .{};
+    var count: u32 = 0;
+    var prng: std.Random.DefaultPrng = .init(5);
+    var run: u64 = 0;
+    for (0..4) |opening| {
+        var world: World = undefined;
+        try world.open(io, temporary.dir);
+        defer world.close();
+        try testing.expect(world.keeper.run() > run);
+        run = world.keeper.run();
+        try expectHolds(&world.tables, &model);
+        try testing.expectEqual(@as(u64, opening), world.store.lastTick());
+        try world.keeper.start();
+        for (0..40) |_| try write(&world.tables, &model, prng.random(), &count);
+        try world.store.waitDurable(try world.store.commit(opening + 1));
+        world.keeper.stop();
+        try world.keeper.check();
+    }
+}
+
+test "threads hand rows over at once and none is lost" {
+    const io = testing.io;
+    var temporary = testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var world: World = undefined;
+    try world.open(io, temporary.dir);
+    defer world.close();
+    try world.keeper.start();
+    const Writer = struct {
+        table: records.Table,
+        first: usize,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.work() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn work(self: *@This()) !void {
+            for (0..300) |round| for (0..8) |offset| {
+                var key: [8]u8 = undefined;
+                var value: [2048]u8 = undefined;
+                const number = self.first + (round * 8 + offset) % 100;
+                try self.table.put(keyOf(&key, number), valueOf(&value, number, @intCast(round)));
+            };
+        }
+    };
+    var writers: [3]Writer = undefined;
+    var threads: [3]std.Thread = undefined;
+    for (&writers, &threads, 0..) |*writer, *thread, at| {
+        writer.* = .{ .table = world.tables[at % 2], .first = at * 100 };
+        thread.* = try std.Thread.spawn(.{}, Writer.run, .{writer});
+    }
+    for (1..20) |tick| try world.store.waitDurable(try world.store.commit(tick));
+    for (&threads, &writers) |thread, writer| {
+        thread.join();
+        if (writer.failure) |err| return err;
+    }
+    for (writers) |writer| for (0..100) |offset| {
+        var key: [8]u8 = undefined;
+        var bytes: [2048]u8 = undefined;
+        const number = writer.first + offset;
+        const length = (try writer.table.get(keyOf(&key, number), &bytes)).?;
+        // The last round that wrote it.
+        const round = 299 - (299 * 8 + 7 - offset) % 100 / 8;
+        var wanted: [2048]u8 = undefined;
+        var found = false;
+        for ([_]usize{ round, round -| 1, round + 1 }) |candidate| found = found or std.mem.eql(u8, valueOf(&wanted, number, @intCast(candidate)), bytes[0..length]);
+        try testing.expect(found);
+    };
+    world.keeper.stop();
+    try world.keeper.check();
+}

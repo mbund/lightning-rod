@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
 
     const core = b.dependency("lightning_rod", .{ .target = target, .optimize = optimize });
 
-    const names = .{ "storage", "reload", "reload_execve", "sessions" };
+    const names = .{ "storage", "records", "reload", "reload_execve", "sessions" };
     var imports: [names.len + 1]std.Build.Module.Import = undefined;
     imports[0] = .{ .name = "lightning_rod", .module = core.module("lightning_rod") };
     inline for (names, 0..) |name, index| {
