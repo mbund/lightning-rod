@@ -17,7 +17,7 @@ const WorldBlocks = @import("world_blocks").WorldBlocks;
 pub fn itemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*ItemPhysics {
     const loaded = try worldBlocks(allocator, terrain, dimensions);
     const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks });
-    try bringIn(loaded, dimensions.entries[0].id);
+    try bringIn(loaded, dimensions.entries[0].id, 0);
     return ItemPhysics.init(allocator, .{ .blocks = blocks, .levels = levels });
 }
 
@@ -30,15 +30,15 @@ fn worldBlocks(allocator: std.mem.Allocator, terrain: *chunks.Chunks, dimensions
     return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .states = game_data.registry.block_state_names.len }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
 }
 
-/// The blocks around the middle of a world come into memory, the terrain thread's work done here.
-fn bringIn(loaded: *WorldBlocks, world: u32) !void {
+/// The blocks around a column come into memory, the terrain thread's work done here.
+pub fn bringIn(loaded: *WorldBlocks, world: u32, x: i32) !void {
     const domains = loaded.deps.domains;
     const terrain = loaded.deps.chunks;
-    domains.simulation.move(0, .{ .world = world, .x = 0, .z = 0, .radius = 1 });
+    domains.simulation.move(0, .{ .world = world, .x = x, .z = 0, .radius = 1 });
     for (0..10_000) |_| {
         domains.update();
         try loaded.tick();
-        if (domains.ticks(.{ .world = world, .x = 0, .z = 0 })) return;
+        if (domains.ticks(.{ .world = world, .x = x, .z = 0 })) return;
         _ = try terrain.generation.processBatch(terrain.io);
         try terrain.poll();
     }

@@ -110,38 +110,6 @@ fn itemPhysicsProbe(output: *std.Io.Writer) !void {
     }
     for (fell_at, 0..) |a, i| for (fell_at[i + 1 ..]) |b| try std.testing.expect(a != b);
 
-    for ([_]u16{ game_data.registry.block_air_default_state, game_data.registry.block_water_default_state, game_data.registry.block_stone_default_state, std.math.maxInt(u16) }, 0..) |state, index| {
-        source.state = state;
-        const uniform_section: chunks.Section = .{ .world = 0, .x = @intCast(4 + index * 2), .y = 4, .z = 0 };
-        const dense_section: chunks.Section = .{ .world = 0, .x = uniform_section.x + 1, .y = 4, .z = 0 };
-        try terrain.setBlocks(dense_section, &.{.{ .index = 0, .state = if (state == 0) game_data.registry.block_stone_default_state else 0 }});
-        var edits: [4096]chunks.BlockEdit = undefined;
-        for (&edits, 0..) |*edit, at| edit.* = .{ .index = @intCast(at), .state = state };
-        try terrain.setBlocks(dense_section, &edits);
-        const uniform = try reader.acquire(uniform_section);
-        const dense = try reader.acquire(dense_section);
-        try std.testing.expect(uniform.view() == .uniform and dense.view() == .uniform);
-        uniform.release();
-        dense.release();
-
-        var falling = body;
-        falling.position = .{ @as(f64, @floatFromInt(uniform_section.x * 16)) + 8, 80.01, 8 };
-        falling.velocity[1] = -0.1;
-        var translated = falling;
-        translated.position[0] += 16;
-        if (state == std.math.maxInt(u16)) {
-            try std.testing.expectError(error.Corrupt, physics.step(&level, 1, 1, falling, false, false));
-            try std.testing.expectError(error.Corrupt, physics.step(&level, 1, 1, translated, false, false));
-            continue;
-        }
-        const compact = try physics.step(&level, 1, 1, falling, false, false);
-        const expanded = try physics.step(&level, 1, 1, translated, false, false);
-        for (compact.body.position, expanded.body.position, 0..) |first, second, axis| try std.testing.expectApproxEqAbs(first, second - @as(f64, if (axis == 0) 16 else 0), 0.000000001);
-        try std.testing.expectEqualSlices(f64, &compact.body.velocity, &expanded.body.velocity);
-        try std.testing.expectEqual(compact.crossed_block, expanded.crossed_block);
-        try std.testing.expectEqual(compact.ground.on, expanded.ground.on);
-        try std.testing.expectEqual(state == game_data.registry.block_stone_default_state, compact.ground.on);
-    }
     // Landing on a solid entity, with no block under it: Entity.onGroundNoBlocks, which the next
     // move goes by.
     const Floor = struct {
@@ -176,6 +144,43 @@ fn itemPhysicsProbe(output: *std.Io.Writer) !void {
         try std.testing.expectEqual(supporting, result.ground.supporting);
     }
     try std.testing.expectApproxEqRel(@as(f64, @as(f32, 0.98)) / @as(f64, @as(f32, 0.6)), results[0].body.velocity[0] / results[1].body.velocity[0], 1e-6);
+
+    // Last, as the bad section ends it: columns whose sections are of one state, as they came or
+    // by edits, move bodies alike.
+    for ([_]u16{ game_data.registry.block_air_default_state, game_data.registry.block_water_default_state, game_data.registry.block_stone_default_state, std.math.maxInt(u16) }, 0..) |state, index| {
+        source.state = state;
+        // Far enough apart that none of them was made for the one before.
+        const uniform_section: chunks.Section = .{ .world = 0, .x = @intCast(16 + index * 32), .y = 4, .z = 0 };
+        const dense_section: chunks.Section = .{ .world = 0, .x = uniform_section.x + 1, .y = 4, .z = 0 };
+        try terrain.setBlocks(dense_section, &.{.{ .index = 0, .state = if (state == 0) game_data.registry.block_stone_default_state else 0 }});
+        var edits: [4096]chunks.BlockEdit = undefined;
+        for (&edits, 0..) |*edit, at| edit.* = .{ .index = @intCast(at), .state = state };
+        try terrain.setBlocks(dense_section, &edits);
+        const uniform = try reader.acquire(uniform_section);
+        const dense = try reader.acquire(dense_section);
+        try std.testing.expect(uniform.view() == .uniform and dense.view() == .uniform);
+        uniform.release();
+        dense.release();
+        const loaded = physics.deps.levels.deps.world_blocks;
+        if (state == std.math.maxInt(u16)) {
+            try std.testing.expectError(error.Corrupt, test_levels.bringIn(loaded, 0, uniform_section.x));
+            continue;
+        }
+        try test_levels.bringIn(loaded, 0, uniform_section.x);
+
+        var falling = body;
+        falling.position = .{ @as(f64, @floatFromInt(uniform_section.x * 16)) + 8, 80.01, 8 };
+        falling.velocity[1] = -0.1;
+        var translated = falling;
+        translated.position[0] += 16;
+        const compact = try physics.step(&level, 1, 1, falling, false, false);
+        const expanded = try physics.step(&level, 1, 1, translated, false, false);
+        for (compact.body.position, expanded.body.position, 0..) |first, second, axis| try std.testing.expectApproxEqAbs(first, second - @as(f64, if (axis == 0) 16 else 0), 0.000000001);
+        try std.testing.expectEqualSlices(f64, &compact.body.velocity, &expanded.body.velocity);
+        try std.testing.expectEqual(compact.crossed_block, expanded.crossed_block);
+        try std.testing.expectEqual(compact.ground.on, expanded.ground.on);
+        try std.testing.expectEqual(state == game_data.registry.block_stone_default_state, compact.ground.on);
+    }
 }
 
 pub fn benchmarkItemPhysics() !void {

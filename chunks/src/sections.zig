@@ -73,6 +73,16 @@ pub const Packed = struct {
 
     /// Room to pack a section in.
     pub const Space = extern union { four: Four, eight: Eight, sixteen: Sixteen };
+
+    /// Every state it holds, some more than once.
+    fn states(self: *const Packed) []const u16 {
+        return switch (self.blocks) {
+            .uniform => |*state| state[0..1],
+            .four => |entry| entry.palette[0..self.palette],
+            .eight => |entry| entry.palette[0..self.palette],
+            .sixteen => |entry| &entry.states,
+        };
+    }
 };
 
 pub fn pack(states: *const [cells]u16, space: *Packed.Space) Packed {
@@ -215,30 +225,28 @@ pub const Sections = struct {
         return self.stamps[self.refOf(row, section)];
     }
 
-    /// Brings a section in.
+    /// Brings a section in. One holding a state there is none of went bad, and is refused whole.
     pub fn load(self: *Sections, row: u32, section: usize, given: Packed) !void {
         const at: u32 = @intCast(self.refOf(row, section));
         assert(self.refs[at] == Ref.unloaded);
         var marked: u8 = 0;
+        for (given.states()) |state| {
+            if (state >= self.marks.len) return error.Corrupt;
+            marked |= self.marks[state];
+        }
         const ref: Ref = switch (given.blocks) {
-            .uniform => |state| ref: {
-                marked = self.marks[state];
-                break :ref .of(state);
-            },
+            .uniform => |state| .of(state),
             .four => |entry| ref: {
-                for (entry.palette[0..given.palette]) |state| marked |= self.marks[state];
                 const index = try add(Four, &self.four, at, given.palette);
                 self.four.entries.at(index).* = entry.*;
                 break :ref .{ .at = @intCast(index), .width = .four };
             },
             .eight => |entry| ref: {
-                for (entry.palette[0..given.palette]) |state| marked |= self.marks[state];
                 const index = try add(Eight, &self.eight, at, given.palette);
                 self.eight.entries.at(index).* = entry.*;
                 break :ref .{ .at = @intCast(index), .width = .eight };
             },
             .sixteen => |entry| ref: {
-                for (entry.states) |state| marked |= self.marks[state];
                 const index = try add(Sixteen, &self.sixteen, at, 0);
                 self.sixteen.entries.at(index).* = entry.*;
                 break :ref .{ .at = @intCast(index), .width = .sixteen };
@@ -261,9 +269,10 @@ pub const Sections = struct {
         }
     }
 
-    /// Sets a block of a loaded section, and gives what it was. Memory used up changes nothing.
+    /// Sets a block of a loaded section, and gives what it was. Memory used up changes nothing, nor
+    /// does a state there is none of.
     pub fn set(self: *Sections, row: u32, section: usize, index: u12, state: u16) !u16 {
-        assert(state < self.marks.len);
+        if (state >= self.marks.len) return error.Corrupt;
         const at = self.refOf(row, section);
         const old = self.view(row, section).blocks.get(index);
         if (old == state) return old;
@@ -468,4 +477,31 @@ test "memory used up fails the set and changes nothing" {
     // What is there already can still be set.
     _ = try sections.set(0, 0, 20, 101);
     try testing.expectEqual(@as(u16, 101), sections.view(0, 0).get(20));
+}
+
+test "a state there is none of is refused, loaded or set, and changes nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const marks = testMarks();
+    var pool = try Pages.Pool.init(arena.allocator(), 16 * Pages.page_bytes);
+    var sections = try Sections.init(arena.allocator(), &pool, &marks, 1, 2);
+    const space = try arena.allocator().create(Packed.Space);
+    // At every width, with the last cell the bad one, and a section of nothing else.
+    for ([_]u16{ 1, 9, 100, 900 }) |variety| {
+        var states: [cells]u16 = undefined;
+        for (&states, 0..) |*state, at| state.* = @intCast(at % variety);
+        try sections.load(0, 0, pack(&states, space));
+        sections.unload(0);
+        states[cells - 1] = marks.len;
+        try testing.expectError(error.Corrupt, sections.load(0, 0, pack(&states, space)));
+        @memset(&states, std.math.maxInt(u16));
+        try testing.expectError(error.Corrupt, sections.load(0, 0, pack(&states, space)));
+        try testing.expect(!sections.isLoaded(0, 0));
+        try testing.expectEqual(pool.pageCount(), pool.freeCount());
+    }
+    try sections.load(0, 1, .{ .blocks = .{ .uniform = 3 } });
+    const stamp = sections.stamp;
+    try testing.expectError(error.Corrupt, sections.set(0, 1, 5, marks.len));
+    try testing.expectEqual(stamp, sections.stamp);
+    try testing.expectEqual(@as(?u16, 3), sections.view(0, 1).uniform());
 }
