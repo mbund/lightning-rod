@@ -354,7 +354,13 @@ test "each connection is given exactly what is for it, in order, however far beh
                 number += 1;
             }
             var cut: [connections]Handle = undefined;
-            for (cut[0..log.finishTick(&cut)]) |handle| {
+            const gone = cut[0..log.finishTick(&cut)];
+            // Those cut off come furthest behind first, and nobody who lags is left while room is short.
+            for (gone, 0..) |handle, at| if (at > 0) try testing.expect(log.cursor(gone[at - 1]) <= log.cursor(handle));
+            if (log.pool.freeCount() + log.pending() < log.reserve) for (log.slots) |*slot| {
+                if (slot.open and !slot.cut.load(.monotonic)) try testing.expect(slot.cursor.load(.monotonic) / Pages.page_bytes >= log.end / Pages.page_bytes);
+            };
+            for (gone) |handle| {
                 cuts += 1;
                 // Whoever is cut off is the furthest behind.
                 for (&clients, 0..) |*client, index| if (client.open and !log.slots[index].cut.load(.monotonic)) try testing.expect(log.cursor(handle) <= log.slots[index].cursor.load(.monotonic));
