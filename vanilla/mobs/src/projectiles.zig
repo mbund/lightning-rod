@@ -486,7 +486,7 @@ pub const Projectiles = struct {
         self.* = .{
             .deps = deps,
             .records = try .init(allocator, deps.entities),
-            .index = try store.Index.init(allocator, bound * keys_per_projectile),
+            .index = try store.Index.init(allocator, &deps.entities.pool),
             .frozen_columns = frozen_columns,
             .tick_order = &deps.entities.places.order,
             .kinds = .{},
@@ -718,7 +718,7 @@ pub const Projectiles = struct {
                     older.saved_run = 0;
                     older.kept_as = .legacy;
                 }
-                if (bytes[@offsetOf(Projectile, "kept_as")] > @intFromEnum(KeptAs.resident)) return error.Corrupt;
+                if (bytes[@offsetOf(Projectile, "kept_as")] > @backingInt(KeptAs.resident)) return error.Corrupt;
                 const column = entities.durable.columnOf(&key);
                 storedOf(self, bytes).* = .{ .world = column.world, .x = column.x, .z = column.z, .stored = true };
                 const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);

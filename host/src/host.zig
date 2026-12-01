@@ -28,7 +28,7 @@ test {
 /// it stops cleanly rather than fails.
 pub fn boundReached(err: anyerror) bool {
     return switch (err) {
-        error.EntitiesFull, error.EntityMemoryExhausted, error.DiskFull, error.NetworkIdsExhausted, error.NetworkIdsUnavailable => true,
+        error.EntitiesFull, error.MemoryExhausted, error.DiskFull, error.NetworkIdsExhausted, error.NetworkIdsUnavailable => true,
         else => false,
     };
 }

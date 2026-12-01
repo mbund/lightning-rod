@@ -107,7 +107,6 @@ pub const BoatReplication = struct {
         }
         try self.sync.finish();
     }
-
 };
 
 /// The entity data packet's entries for a boat, the same in every release.

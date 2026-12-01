@@ -260,7 +260,7 @@ pub const ItemReplication = struct {
                 .impulse = self.vanilla_sync and dropped.needs_sync.contains(slot),
                 // A sleeper moves only when it wakes, which stirs it. Vanilla's sends its moves of
                 // nothing all the same.
-                .resting = !self.vanilla_sync and dropped.asleep_ids.contains(self.deps.entities.directory.entry(slot).id),
+                .resting = !self.vanilla_sync and dropped.asleep_slots.contains(slot),
             });
         }
     }

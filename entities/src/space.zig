@@ -2797,7 +2797,6 @@ test "a rest keeps its place, comes due by the wheel, and goes with its place" {
     try testing.expectEqual(@as(usize, 0), found);
 }
 
-
 test "a rest for good is in no turn, yet found as resting, and may rest until a tick again" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -105,7 +105,6 @@ pub const ProjectileReplication = struct {
         try self.sync.finish();
     }
 
-
     fn writeData(_: *ProjectileReplication, entries: *entity_sync.Entries, data: ArrowData, changes: Sync.DataChanges) !void {
         if (changes.contains(.critical)) try entries.putByte(8, @intFromBool(data.critical));
         if (changes.contains(.pierce)) try entries.putByte(9, @intCast(data.pierce));

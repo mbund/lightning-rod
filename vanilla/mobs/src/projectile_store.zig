@@ -24,7 +24,50 @@ pub const key_bytes = 1 + 4 + 4 + 4 + 1 + 4 + 8;
 /// Blocks a side of a stuck cell, as a shift.
 pub const cell_shift = 2;
 
-pub const Index = entities.SortedKeys(key_bytes);
+/// Keys as numbers: their bytes in order, zeros after the shorter ones, so they order as bytes do.
+const Number = @Int(.unsigned, key_bytes * 8);
+
+pub const Index = struct {
+    const Keys = entities.pool.Pages;
+    const Tree = @import("storage").system.Sorted(Keys, Number, u8);
+
+    tree: Tree,
+
+    pub fn init(allocator: std.mem.Allocator, pool: *entities.Pool) !Index {
+        return .{ .tree = try .init(allocator, pool) };
+    }
+
+    fn number(bytes: []const u8) Number {
+        var padded: [key_bytes]u8 = @splat(0);
+        @memcpy(padded[0..bytes.len], bytes);
+        return std.mem.readInt(Number, &padded, .big);
+    }
+
+    pub fn insert(self: *Index, bytes: []const u8) !void {
+        _ = try self.tree.add(number(bytes), @intCast(bytes.len));
+    }
+
+    pub fn remove(self: *Index, bytes: []const u8) void {
+        _ = self.tree.remove(number(bytes));
+    }
+
+    pub fn clear(self: *Index) void {
+        while (self.tree.first(0)) |entry| _ = self.tree.remove(entry.key);
+    }
+
+    /// Up to `output.len` keys after one, in order: copies, so the index may change before the
+    /// next call.
+    fn after(self: *Index, bytes: []const u8, output: []Key) []Key {
+        var walk = self.tree.range(number(bytes) + 1, std.math.maxInt(Number));
+        var count: usize = 0;
+        while (count < output.len) : (count += 1) {
+            const found = walk.next() orelse break;
+            std.mem.writeInt(Number, &output[count].bytes, found.key, .big);
+            output[count].len = found.value.*;
+        }
+        return output[0..count];
+    }
+};
 
 pub const Key = struct {
     bytes: [key_bytes]u8 = undefined,
@@ -134,31 +177,25 @@ pub fn under(kind: Prefix) Key {
 /// index may change between batches; a key added behind the pass is not seen.
 pub const Pass = struct {
     pub const batch = 64;
-    index: *const Index,
+    index: *Index,
     within: Key,
     after: Key,
     done: bool = false,
-    found: [batch]Index.Key = undefined,
     keys: [batch]Key = undefined,
 
-    pub fn init(index: *const Index, within: Key) Pass {
+    pub fn init(index: *Index, within: Key) Pass {
         return .{ .index = index, .within = within, .after = within };
     }
 
     /// The next keys under the prefix, none once past it.
     pub fn next(self: *Pass) ![]const Key {
         if (self.done) return &.{};
-        const found = self.index.after(self.after.slice(), &self.found);
+        const found = self.index.after(self.after.slice(), &self.keys);
         var count: usize = 0;
-        for (found) |entry| {
-            if (!std.mem.startsWith(u8, entry.slice(), self.within.slice())) {
-                self.done = true;
-                break;
-            }
-            self.keys[count] = .{ .len = entry.len };
-            @memcpy(self.keys[count].bytes[0..entry.len], entry.slice());
-            count += 1;
-        }
+        while (count < found.len) : (count += 1) if (!std.mem.startsWith(u8, found[count].slice(), self.within.slice())) {
+            self.done = true;
+            break;
+        };
         if (found.len < batch) self.done = true;
         if (count > 0) self.after = self.keys[count - 1];
         return self.keys[0..count];

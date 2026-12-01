@@ -37,7 +37,7 @@ pub fn Records(comptime T: type) type {
                     break :index self.free.at(self.free_count).*;
                 }
                 try self.free.ensure(self.values.len + 1);
-                break :index @intCast(self.values.grow() catch return error.EntityMemoryExhausted);
+                break :index @intCast(self.values.grow() catch return error.MemoryExhausted);
             };
             self.values.at(index).* = value;
             self.count += 1;

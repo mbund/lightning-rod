@@ -1,5 +1,5 @@
 //! One kind's entities, a row each: the columns of a row side by side in blocks of the entities'
-//! pool, each block one page holding a power of two of rows, every field a column of its own.
+//! pool, each block one page holding as many rows as fit, every field a column of its own.
 //!
 //! Two parts. The ticking part holds the entities in the tick order, in its sequence: its blocks
 //! are kept in that order and so are the rows in each, so going down the order goes down the
@@ -43,11 +43,11 @@ pub const Layout = struct {
 
     pub const ColumnAt = struct { offset: usize, size: usize };
 
-    /// The layout for rows of `Row`: the most rows, a power of two, whose columns fit a page.
+    /// The layout for rows of `Row`: the most rows whose columns fit a page.
     pub fn of(comptime Row: type) Layout {
         @setEvalBranchQuota(100_000);
         var count: u32 = 4096;
-        while (count > 1 and bytesFor(Row, count) > page_bytes) count /= 2;
+        while (count > 1 and bytesFor(Row, count) > page_bytes) count = @max(1, @min(count - 1, count * page_bytes / bytesFor(Row, count)));
         if (bytesFor(Row, count) > page_bytes) @compileError("a row of " ++ @typeName(Row) ++ " does not fit a page");
         const words: u32 = (count + 63) / 64;
         const alive = 8;
@@ -166,7 +166,7 @@ pub const Core = struct {
     }
 
     fn fresh(self: *Core) !u32 {
-        const number = self.pool.take() catch return error.EntityMemoryExhausted;
+        const number = self.pool.take() catch return error.MemoryExhausted;
         const block = self.page(number);
         counter(block).* = 0;
         for (0..self.layout.words) |at| {

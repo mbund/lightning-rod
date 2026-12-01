@@ -10,8 +10,6 @@ const records = @import("records");
 
 const assert = std.debug.assert;
 
-pub const table = @import("table.zig");
-pub const Table = table.Table;
 pub const order = @import("order.zig");
 pub const Order = order.Order;
 pub const space = @import("space.zig");
@@ -27,15 +25,7 @@ pub const Places = places.Places;
 pub const durable = @import("durable.zig");
 pub const residency = @import("residency.zig");
 pub const Residency = residency.Residency;
-pub const sorted_keys = @import("sorted_keys.zig");
-pub const SortedKeys = sorted_keys.SortedKeys;
-pub const schedule = @import("schedule.zig");
-pub const Schedule = schedule.Schedule;
 pub const extras = @import("extras.zig");
-pub const slab = @import("slab.zig");
-pub const Slab = slab.Slab;
-pub const id_set = @import("id_set.zig");
-pub const IdSet = id_set.IdSet;
 pub const pool = @import("pool.zig");
 pub const Pool = pool.Pool;
 pub const Array = pool.Array;
@@ -480,7 +470,7 @@ pub const Entities = struct {
         return self.directory.add(entity, kind) catch |err| switch (err) {
             error.DirectoryFull => error.EntitiesFull,
             error.NetworkIdsExhausted => error.NetworkIdsExhausted,
-            error.EntityMemoryExhausted => error.EntityMemoryExhausted,
+            error.MemoryExhausted => error.MemoryExhausted,
         };
     }
 
@@ -573,7 +563,7 @@ pub const Entities = struct {
         self.stopping = if (capacity - self.directory.count() < @min(capacity / 2, @max(64, capacity / 256)))
             error.EntitiesFull
         else if (self.pool.freeCount() < self.reservePages())
-            error.EntityMemoryExhausted
+            error.MemoryExhausted
         else if (self.directory.high() - self.directory.free_count + entity_ids_after > std.math.maxInt(i32))
             error.NetworkIdsExhausted
         else
@@ -671,7 +661,7 @@ test "memory near full stops the server cleanly at the next tick's start" {
     // Entities come until what is left is less than a tick's room.
     while (held.pool.freeCount() >= held.reservePages()) _ = try held.pool.take();
     try held.settle();
-    try std.testing.expectEqual(@as(?anyerror, error.EntityMemoryExhausted), held.stopReason());
+    try std.testing.expectEqual(@as(?anyerror, error.MemoryExhausted), held.stopReason());
 }
 
 test "network ids of players and entities never meet, and entities keep the phases their slots have" {

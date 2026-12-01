@@ -4,11 +4,11 @@
 //! a time. Slots let go are taken again first in, first out: a slot, and so a network id, comes
 //! back as late as it can.
 //!
-//! Finding a slot by id goes through `ids`, which pages ids in order, without hashing.
+//! Finding a slot by id goes through `ids`, which keeps ids in order, without hashing.
 
 const std = @import("std");
 const pool_module = @import("pool.zig");
-const IdIndex = @import("id_index.zig").IdIndex;
+const Ids = @import("storage").system.Sorted(pool_module.Pages, Id, u32);
 
 const assert = std.debug.assert;
 
@@ -58,7 +58,7 @@ pub const Directory = struct {
     free_head: u32 = none,
     free_tail: u32 = none,
     free_count: usize = 0,
-    ids: IdIndex,
+    ids: Ids,
     /// Entities in memory at most.
     room: usize,
 
@@ -77,11 +77,11 @@ pub const Directory = struct {
     }
 
     pub fn count(self: *const Directory) usize {
-        return self.ids.count;
+        return self.ids.len;
     }
 
     pub fn slotOf(self: *const Directory, entity: Id) ?u32 {
-        return @constCast(&self.ids).get(entity);
+        return if (@constCast(&self.ids).get(entity)) |slot| slot.* else null;
     }
 
     pub fn entry(self: *const Directory, slot: u32) *Entry {
@@ -100,8 +100,8 @@ pub const Directory = struct {
 
     /// A slot for a new entity in memory: the one let go longest ago, or a new one.
     pub fn add(self: *Directory, entity: Id, kind: u32) !u32 {
-        assert(entity != 0 and !@constCast(&self.ids).contains(entity));
-        if (self.ids.count == self.room) return error.DirectoryFull;
+        assert(entity != 0 and @constCast(&self.ids).get(entity) == null);
+        if (self.ids.len == self.room) return error.DirectoryFull;
         const slot: u32 = slot: {
             if (self.free_head != none) {
                 const slot = self.free_head;
@@ -114,13 +114,13 @@ pub const Directory = struct {
             if (self.entries.len == std.math.maxInt(i32) - 1) return error.NetworkIdsExhausted;
             break :slot @intCast(self.entries.grow() catch return error.DirectoryFull);
         };
-        self.ids.put(entity, slot) catch {
+        _ = self.ids.add(entity, slot) catch {
             // The slot goes back, unused.
             self.entries.at(slot).* = .{};
             if (self.free_tail == none) self.free_head = slot else self.entries.at(self.free_tail).next_free = slot;
             self.free_tail = slot;
             self.free_count += 1;
-            return error.EntityMemoryExhausted;
+            return error.MemoryExhausted;
         };
         self.entries.at(slot).* = .{ .id = entity, .kind = kind };
         return slot;
@@ -130,7 +130,7 @@ pub const Directory = struct {
     pub fn remove(self: *Directory, slot: u32) void {
         const gone = self.entries.at(slot);
         assert(!gone.held and !gone.retired);
-        assert(self.ids.remove(gone.id));
+        _ = self.ids.remove(gone.id).?;
         self.free(slot);
     }
 
@@ -139,7 +139,7 @@ pub const Directory = struct {
     pub fn retire(self: *Directory, slot: u32) void {
         const gone = self.entries.at(slot);
         assert(gone.held and !gone.retired);
-        assert(self.ids.remove(gone.id));
+        _ = self.ids.remove(gone.id).?;
         self.unride(slot);
         gone.* = .{ .held = true, .retired = true };
     }

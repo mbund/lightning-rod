@@ -164,11 +164,11 @@ test "lists hold what was appended in order, and give their blocks back" {
     // Out of memory, what was held stays, and what is given back can be had again.
     var filled: usize = 0;
     while (true) : (filled += 1) lists.append(0, .{ .owner = 0, .number = 0, .tail = 0 }) catch |err| {
-        try std.testing.expectEqual(error.EntityMemoryExhausted, err);
+        try std.testing.expectEqual(error.MemoryExhausted, err);
         break;
     };
     try std.testing.expectEqual(filled, lists.count(0));
-    try std.testing.expectError(error.EntityMemoryExhausted, lists.append(1, .{ .owner = 1, .number = 0, .tail = 0 }));
+    try std.testing.expectError(error.MemoryExhausted, lists.append(1, .{ .owner = 1, .number = 0, .tail = 0 }));
     try std.testing.expectEqual(@as(usize, 0), lists.count(1));
     lists.reset(0);
     try lists.append(1, .{ .owner = 1, .number = 5, .tail = 0 });

@@ -217,7 +217,7 @@ pub const ItemEntities = struct {
     places: *entities.Places,
     residency: entities.Residency,
     /// The items asleep, their ids side by side: what walks over sleepers each tick reads.
-    asleep_ids: entities.IdSet,
+    asleep_slots: entities.pool.IndexSet,
     /// Room for the slots of sleepers due at once, which the space's wheel gives.
     due_slots: []u32,
     /// Room to copy ids into, for passes that change what they pass over.
@@ -305,7 +305,7 @@ pub const ItemEntities = struct {
             .dirty_slots = try .init(allocator, bound),
             .needs_sync = try .init(allocator, bound),
             .items = try .init(allocator, deps.entities, kinds),
-            .asleep_ids = try .init(allocator, &deps.entities.pool, bound),
+            .asleep_slots = try .init(allocator, &deps.entities.pool),
             .due_slots = try allocator.alloc(u32, bound),
             .scratch = try allocator.alloc(entities.Id, bound),
             .merge_nearby = try allocator.alloc(entities.space.Entry, 1024),
@@ -340,7 +340,7 @@ pub const ItemEntities = struct {
         if (self.sleepOf(entity)) |sleep| {
             if (sleep.asleep) {
                 _ = self.places.space.unrest(self.deps.entities.directory.slotOf(entity).?);
-                self.asleep_ids.remove(entity);
+                self.asleep_slots.remove(self.deps.entities.directory.slotOf(entity).?);
             }
             sleep.asleep = false;
             sleep.until = @min(sleep.until, self.clock.tick);
@@ -606,7 +606,7 @@ pub const ItemEntities = struct {
 
     /// How many items sleep.
     pub fn asleepCount(self: *const ItemEntities) usize {
-        return self.asleep_ids.count();
+        return self.asleep_slots.count;
     }
 
     /// The sleep of the item in a slot, while its state is behind.
@@ -624,7 +624,7 @@ pub const ItemEntities = struct {
         // A record kept of it asleep replays a sleep it no longer has.
         self.markDirty(at);
         self.items.ptr(at).sleep = null;
-        self.asleep_ids.remove(self.deps.entities.directory.entry(at).id);
+        self.asleep_slots.remove(at);
     }
 
     pub fn asleep(self: *const ItemEntities, entity: entities.Id) ?Sleep {
@@ -648,7 +648,7 @@ pub const ItemEntities = struct {
         const mergeable = canMerge(metadata);
         self.items.ptr(at).sleep = .{ .since = self.clock.tick, .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
         self.markDirty(at);
-        self.asleep_ids.insert(entity);
+        try self.asleep_slots.insert(at);
         self.places.order.sleep(entity);
         // Awake, it heard of no arrivals: it looks once more, at its next merge check.
         try self.schedule(entity, metadata.ticks, metadata.age, true);
@@ -814,7 +814,7 @@ pub const ItemEntities = struct {
         _ = self.places.space.unrest(self.deps.entities.directory.slotOf(entity).?);
         sleep.asleep = false;
         sleep.asked = false;
-        self.asleep_ids.remove(entity);
+        self.asleep_slots.remove(self.deps.entities.directory.slotOf(entity).?);
         sleep.until = until;
         self.markDirty(self.deps.entities.directory.slotOf(entity).?);
         try self.places.order.wake(entity);
