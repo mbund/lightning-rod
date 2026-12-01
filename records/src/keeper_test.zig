@@ -282,6 +282,7 @@ test "a log is left out once another program committed to the store it continues
         var copy: World = undefined;
         try copy.open(io, copies.dir);
         defer copy.close();
+        try testing.expectEqual(other_commits, copy.keeper.left_out);
         // Theirs goes on, and where they changed nothing the log does.
         try testing.expectEqual(@as(u64, if (other_commits) 12 else 40), copy.store.lastTick());
         try expectHolds(&copy.tables, if (other_commits) &theirs else &model);
@@ -293,5 +294,17 @@ test "a log is left out once another program committed to the store it continues
         try expectHolds(&copy.tables, if (other_commits) &theirs else &model);
         world.keeper.stop();
         try world.keeper.check();
+        // A server commits once more after it stopped the keeper. The log was empty by then.
+        try write(&world.tables, &model, prng.random(), &count);
+        try world.store.waitDurable(try world.store.commit(42));
+        var stopped_directory = testing.tmpDir(.{ .iterate = true });
+        defer stopped_directory.cleanup();
+        try copyFiles(io, temporary.dir, stopped_directory.dir);
+        var stopped: World = undefined;
+        try stopped.open(io, stopped_directory.dir);
+        defer stopped.close();
+        try testing.expect(!stopped.keeper.left_out);
+        try testing.expectEqual(@as(u64, 42), stopped.store.lastTick());
+        try expectHolds(&stopped.tables, &model);
     }
 }

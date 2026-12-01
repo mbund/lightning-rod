@@ -210,16 +210,22 @@ pub const Recovery = struct {
     last: u64 = 0,
     end: Position = 0,
     found: bool = false,
+    /// Anything was written into some segment past its header.
+    written: bool = false,
 
     /// Segments there are, by number, and any file that looks like one.
     pub fn open(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, name: []const u8, identity: [16]u8) !Recovery {
         var least: ?u64 = null;
+        var written = false;
         var iterator = directory.iterate();
         while (try iterator.next(io)) |entry| {
             const number = numberOf(entry.name, name) orelse continue;
             least = if (least) |before| @min(before, number) else number;
+            const file = try directory.openFile(io, entry.name, .{});
+            defer file.close(io);
+            written = written or (try file.stat(io)).size > header_bytes;
         }
-        return .{ .io = io, .directory = directory, .name = name, .identity = identity, .allocator = allocator, .next = least orelse 0, .found = least != null };
+        return .{ .io = io, .directory = directory, .name = name, .identity = identity, .allocator = allocator, .next = least orelse 0, .found = least != null, .written = written };
     }
 
     fn numberOf(file: []const u8, name: []const u8) ?u64 {

@@ -101,6 +101,8 @@ pub const Keeper = struct {
     since_settled: u64 = 0,
     settling: ?struct { commit: storage.CommitId, segment: u64 } = null,
     last_tick: u64,
+    /// What the log held was left out as it was opened.
+    left_out: bool,
 
     thread: ?std.Thread = null,
     thread_id: std.atomic.Value(std.Thread.Id) = .init(0),
@@ -134,8 +136,10 @@ pub const Keeper = struct {
         var recovery = try log_module.Recovery.open(allocator, io, store.directory, store.name, identity);
         // A store committed to since is another program's, as of one that knows no logs: what the log
         // holds is of a time that ended, and must not come over what that one wrote.
+        // A clean stop commits once more after the log was emptied, which leaves nothing out.
         const continues = control.commit == @backingInt(store.lastCommit());
-        if (!continues and recovery.found) std.log.warn("event=log_left_out reason=store_committed_since commit={d} expected={d}", .{ @backingInt(store.lastCommit()), control.commit });
+        const left_out = !continues and recovery.written;
+        if (left_out) std.log.warn("event=log_left_out reason=store_committed_since commit={d} expected={d}", .{ @backingInt(store.lastCommit()), control.commit });
         const recovered: Replayed = if (continues) try replay(allocator, &recovery, store, resources, control) else .{};
         const tick = @max(recovered.tick orelse 0, store.lastTick());
         const next: Control = .{
@@ -156,6 +160,7 @@ pub const Keeper = struct {
             .resources = resources,
             .space = space,
             .root = root,
+            .left_out = left_out,
             .log = try Log.create(allocator, io, store.directory, store.name, identity, next.run, next.segment, next.position, configuration.buffer_bytes),
             .journal = .{ .context = self, .owned = owned, .commit = journalCommit, .wait = journalWait, .state = journalState },
             .ring = try allocator.alignedAlloc(u8, .@"8", configuration.ring_bytes),
