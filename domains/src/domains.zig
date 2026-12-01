@@ -194,6 +194,11 @@ pub const Domains = struct {
             self.view.move(slot, .{ .world = player.world, .x = center[0], .z = center[1], .radius = players.config.render_distance });
             at += 1;
         }
+        self.update();
+    }
+
+    /// Moves the areas to where their sources were told to be, and what runs with them.
+    pub fn update(self: *Domains) void {
         self.simulation.update();
         self.view.update();
         self.follow();
@@ -345,8 +350,7 @@ test "columns run while reached and the columns around them are there, however t
                 });
             }
             const before = domains.revision;
-            domains.simulation.update();
-            domains.follow();
+            domains.update();
             for (domains.simulation.stopped(.readable)) |change| {
                 _ = there.remove(change.column);
                 _ = coming.remove(change.column);

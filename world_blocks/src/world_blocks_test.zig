@@ -1,0 +1,219 @@
+const std = @import("std");
+const chunks = @import("chunks");
+const metrics = @import("metrics");
+const records = @import("records");
+const storage = @import("storage");
+const Domains = @import("domains").domains.Domains;
+const Players = @import("players").players.Players;
+const Worlds = @import("worlds").Worlds;
+const module = @import("world_blocks.zig");
+const WorldBlocks = module.WorldBlocks;
+
+const testing = std.testing;
+const states = 4096;
+
+/// What a world is made of before anyone edits it: some sections of one state, some of many, some
+/// with biomes.
+const Source = struct {
+    fn stateAt(section: chunks.Section, cell: usize) u16 {
+        const seed = std.hash.Wyhash.hash(@as(u32, @bitCast(section.y)) ^ section.world, std.mem.asBytes(&[2]i32{ section.x, section.z }));
+        return switch (seed % 5) {
+            0 => 0,
+            1 => @intCast(seed >> 8 & 1023),
+            2 => @intCast(1 + (cell * 7 + (seed >> 8)) % 9),
+            3 => @intCast((cell * 13 + (seed >> 8)) % 180),
+            else => @intCast((cell * 31 + (seed >> 8)) % 3000),
+        };
+    }
+
+    fn biomeAt(section: chunks.Section, cell: usize) ?u16 {
+        if (@mod(section.x + section.z, 2) == 0) return null;
+        return @intCast(@mod(section.x * 3 + section.y, 50) + @as(i32, @intCast(cell % 4)));
+    }
+
+    fn read(_: *Source, _: std.Io, batch: chunks.Source.Batch) void {
+        for (batch.requests) |*request| {
+            var at: usize = 0;
+            if (biomeAt(request.section, 0) != null) {
+                request.output[0] = 3;
+                for (0..64) |cell| std.mem.writeInt(u16, request.output[1 + cell * 2 ..][0..2], biomeAt(request.section, cell).?, .little);
+                at = 129;
+            }
+            request.output[at] = 1;
+            for (0..4096) |cell| std.mem.writeInt(u16, request.output[at + 1 + cell * 2 ..][0..2], stateAt(request.section, cell), .little);
+            request.result = at + 8193;
+        }
+    }
+};
+
+const Fixture = struct {
+    arena: std.heap.ArenaAllocator,
+    store: storage.Store,
+    registry: metrics.Registry,
+    source: Source = .{},
+    terrain: *chunks.Chunks,
+    reader: chunks.Chunks.Client,
+    players: Players,
+    player_records: [2]Players.Player = @splat(.{}),
+    domains: *Domains,
+    blocks: *WorldBlocks,
+
+    fn init(self: *Fixture, path: []const u8, memory: usize) !void {
+        self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
+        const allocator = self.arena.allocator();
+        self.store = try storage.Store.init(testing.allocator, testing.io, .{ .path = path });
+        self.registry = try metrics.Registry.init(allocator, testing.io, .{ .enabled = false });
+        self.terrain = try chunks.Chunks.init(allocator, testing.io, .{ .edit_sections = 2, .simulation_sections = 2, .cache_sections = 80 }, .{
+            .metrics = &self.registry,
+            .storage = try self.store.openSpace(chunks.Chunks.id),
+            .record_workspaces = try records.Workspaces.init(allocator, testing.io, .{}),
+        });
+        self.terrain.setSource(chunks.Source.init(&self.source, Source.read));
+        self.reader = try self.terrain.simulation(1);
+        const worlds = try Worlds.allocate(allocator, .{ .maximum = 2 });
+        for ([_][]const u8{ "test:a", "test:b" }) |name| _ = try worlds.create(.{ .name = name, .dimension = .{ .name = "test:dimension", .minimum_section = -1, .section_count = 3 } });
+        self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
+        try self.players.initIndexes(allocator);
+        self.domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = &self.players });
+        self.blocks = try WorldBlocks.init(allocator, .{ .memory = memory, .states = states }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = worlds });
+        self.terrain.attach();
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.terrain.stop();
+        self.store.deinit();
+        self.arena.deinit();
+    }
+
+    fn step(self: *Fixture) !void {
+        self.domains.update();
+        try self.blocks.tick();
+    }
+
+    /// The terrain thread's work, done here.
+    fn terrainTurn(self: *Fixture) !void {
+        _ = try self.terrain.generation.processBatch(testing.io);
+        try self.terrain.poll();
+    }
+};
+
+const Edited = std.AutoHashMapUnmanaged(struct { world: u32, x: i32, y: i32, z: i32 }, u16);
+
+fn truth(edited: *const Edited, world: u32, position: chunks.Position) u16 {
+    if (edited.get(.{ .world = world, .x = position.x, .y = position.y, .z = position.z })) |state| return state;
+    return Source.stateAt(chunks.sectionAt(world, position), chunks.localIndex(position));
+}
+
+test "blocks in memory are the chunks' as players move and blocks change, and the list tells of every change" {
+    for (0..4) |seed| {
+        var directory = testing.tmpDir(.{});
+        defer directory.cleanup();
+        var path: [256]u8 = undefined;
+        var fixture: Fixture = undefined;
+        try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/blocks", .{directory.sub_path}), 8 * 1024 * 1024);
+        defer fixture.deinit();
+        const allocator = fixture.arena.allocator();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var edited: Edited = .empty;
+        // What following the list gives, from what the world was.
+        var followed: Edited = .empty;
+        var cursor = fixture.blocks.changes.now();
+        var seen: usize = 0;
+        var ran: usize = 0;
+        for (0..220) |_| {
+            for (0..2) |slot| {
+                if (random.uintLessThan(u8, 6) != 0) continue;
+                fixture.domains.simulation.move(slot, if (random.uintLessThan(u8, 8) == 0) null else .{ .world = random.uintLessThan(u32, 2), .x = random.intRangeAtMost(i32, -2, 2), .z = random.intRangeAtMost(i32, -2, 2), .radius = 1 });
+            }
+            try fixture.step();
+            if (random.uintLessThan(u8, 4) != 0) for (0..random.uintLessThan(usize, 6)) |_| try fixture.terrainTurn();
+            for (0..random.uintLessThan(usize, 5)) |_| {
+                const world = random.uintLessThan(u32, 2);
+                const position: chunks.Position = .{ .x = random.intRangeAtMost(i32, -80, 95), .y = random.intRangeAtMost(i32, -16, 31), .z = random.intRangeAtMost(i32, -80, 95) };
+                const state = random.uintLessThan(u16, 3500);
+                try fixture.terrain.setBlock(world, position, state);
+                try edited.put(allocator, .{ .world = world, .x = position.x, .y = position.y, .z = position.z }, state);
+            }
+            while (true) {
+                const changes = fixture.blocks.changes.next(&cursor);
+                if (changes.len == 0) break;
+                for (changes) |change| {
+                    try testing.expectEqual(truth(&followed, change.world, change.position()), change.old);
+                    try followed.put(allocator, .{ .world = change.world, .x = change.x, .y = change.y, .z = change.z }, change.new);
+                }
+            }
+            var all = edited.iterator();
+            while (all.next()) |entry| {
+                const key = entry.key_ptr.*;
+                try testing.expectEqual(entry.value_ptr.*, truth(&followed, key.world, .{ .x = key.x, .y = key.y, .z = key.z }));
+                const found = fixture.blocks.get(key.world, .{ .x = key.x, .y = key.y, .z = key.z }) orelse continue;
+                try testing.expectEqual(entry.value_ptr.*, found);
+            }
+            for (0..60) |_| {
+                const world = random.uintLessThan(u32, 2);
+                const position: chunks.Position = .{ .x = random.intRangeAtMost(i32, -80, 95), .y = random.intRangeAtMost(i32, -20, 40), .z = random.intRangeAtMost(i32, -80, 95) };
+                const column: Domains.Change = .{ .column = .{ .world = world, .x = position.x >> 4, .z = position.z >> 4 }, .row = 0 };
+                const found = fixture.blocks.get(world, position);
+                const inside = position.y >= -16 and position.y < 32;
+                try testing.expectEqual(found != null, fixture.blocks.holds(column.column) and inside);
+                if (found) |state| {
+                    seen += 1;
+                    try testing.expectEqual(truth(&edited, world, position), state);
+                    const section = chunks.sectionAt(world, position);
+                    const quart: [3]i32 = .{ position.x >> 2, position.y >> 2, position.z >> 2 };
+                    const cell: usize = @intCast(((quart[1] & 3) * 4 + (quart[2] & 3)) * 4 + (quart[0] & 3));
+                    try testing.expectEqual(Source.biomeAt(section, cell), fixture.blocks.biome(world, quart));
+                }
+                // Whatever runs has all the blocks around it.
+                if (fixture.domains.ticks(column.column)) {
+                    ran += 1;
+                    for (0..5) |dx| for (0..5) |dz| try testing.expect(fixture.blocks.holds(.{ .world = world, .x = column.column.x + @as(i32, @intCast(dx)) - 2, .z = column.column.z + @as(i32, @intCast(dz)) - 2 }));
+                }
+            }
+        }
+        try testing.expect(seen > 500 and ran > 20);
+        // Nobody left, nothing stays but pages the free list keeps for what comes next.
+        for (0..2) |slot| fixture.domains.simulation.move(slot, null);
+        try fixture.step();
+        for (fixture.blocks.rows) |row| try testing.expectEqual(.absent, row.state);
+        try testing.expectEqual(@as(usize, 0), fixture.blocks.sections.four.entries.len + fixture.blocks.sections.eight.entries.len + fixture.blocks.sections.sixteen.entries.len);
+        try testing.expectEqual(fixture.blocks.biomes.len, fixture.blocks.biome_free.len);
+    }
+}
+
+test "with no memory left columns wait, and come once others go" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    var fixture: Fixture = undefined;
+    // Less than both players' columns take, as each is asked for with room for the widest.
+    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/full", .{directory.sub_path}), 34 * 64 * 1024);
+    defer fixture.deinit();
+    fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+    fixture.domains.simulation.move(1, .{ .world = 1, .x = 0, .z = 0, .radius = 1 });
+    for (0..300) |_| {
+        try fixture.step();
+        try fixture.terrainTurn();
+    }
+    var there: usize = 0;
+    var waiting: usize = 0;
+    for (fixture.blocks.rows) |row| switch (row.state) {
+        .there => there += 1,
+        .waiting => waiting += 1,
+        else => {},
+    };
+    try testing.expect(there > 0 and waiting > 0);
+    try testing.expect(fixture.blocks.pool.freeCount() > 0);
+    // Edits still find room.
+    for (0..200) |at| try fixture.terrain.setBlock(0, .{ .x = @intCast(at % 48), .y = @intCast(at % 20), .z = @intCast(at % 31) }, @intCast(at));
+    try fixture.step();
+    // One goes, and the other's come.
+    fixture.domains.simulation.move(0, null);
+    for (0..300) |_| {
+        try fixture.step();
+        try fixture.terrainTurn();
+    }
+    for (fixture.blocks.rows) |row| try testing.expect(row.state == .absent or row.state == .there);
+    try testing.expect(fixture.domains.ticks(.{ .world = 1, .x = 0, .z = 0 }));
+}
