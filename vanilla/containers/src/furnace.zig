@@ -60,7 +60,7 @@ pub fn tick(self: *containers.Containers) !void {
         var count: usize = 0;
         for (self.active[begin..end]) |resident| {
             const key = resident.key;
-            if (!self.deps.domains.ticks(.{ .world = key.world, .x = key.position.x >> 4, .z = key.position.z >> 4 })) continue;
+            if (!self.deps.domains.ticksBlocks(.{ .world = key.world, .x = key.position.x >> 4, .z = key.position.z >> 4 })) continue;
             keys[count] = key;
             sections[count] = chunks.sectionAt(key.world, key.position);
             count += 1;

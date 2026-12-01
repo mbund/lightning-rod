@@ -91,7 +91,7 @@ const Fixture = struct {
         try players.rebuildIndexes();
         // Kinds size their resident columns by the loaded domain, so the domain comes first.
         const domains = try Domains.init(allocator, .{}, .{ .players = players });
-        _ = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
+        const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
         const gameplay_definitions = try vanilla_content.prepare(allocator);
         const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players });
         const player_states = try PlayerStates.init(allocator, .{ .gamemode = .survival }, .{ .record_workspaces = workspaces, .players = players, .input = input, .packets = encoding, .storage = try store.openSpace(PlayerStates.id), .worlds = dimensions, .vanilla_worlds = undefined, .world_border = world_border });
@@ -116,6 +116,7 @@ const Fixture = struct {
         const experience = try Experience.init(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .dimensions = gameplay_definitions.dimensions, .players = players, .player_states = player_states, .world_border = world_border, .entities = bodies, .physics = physics, .block_edits = try test_levels.blockEdits(allocator, physics, players), .inventories = ownership, .inventory = menus, .storage = try store.openSpace("experience"), .record_workspaces = workspaces });
         // Orbs hear of the columns that tick from the first tick on.
         domains.tick();
+        try entity_columns.tick();
         const mining = try Mining.allocate(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .block_definitions = gameplay_definitions.blocks, .attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = players, .player_states = player_states, .items = items, .enchantments = gameplay_definitions.enchantments, .client = gameplay_definitions.client }), .definitions = gameplay_definitions.mining, .visibility = try Visibility.init(allocator, .{}, .{ .players = players }), .metrics = registry, .storage = try store.openSpace("mining"), .players = players, .player_states = player_states, .world_border = world_border, .input = input, .inventories = ownership, .items = items, .durability = try Durability.init(allocator, .{ .items = items, .inventories = ownership, .enchantments = gameplay_definitions.enchantments }), .worlds = dimensions, .chunks = terrain, .menus = menus, .loot = try BlockLoot.init(allocator, .{ .loot = gameplay_definitions.loot }), .experience = experience, .dropped = dropped, .blocks = blocks, .actions = try BlockActions.init(allocator, .{}) });
         const tool: inventories.Stack = .{ .item = try items.define("minecraft:diamond_pickaxe"), .count = 1 };
         for (players.records) |player| try std.testing.expect(try ownership.set(.{ .owner = player.uuid, .index = 36 }, 0, tool));

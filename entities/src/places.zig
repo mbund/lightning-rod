@@ -27,11 +27,8 @@ pub const Stopped = struct {
 pub const Places = struct {
     space: Space,
     order: Order,
-    /// Columns starting, sorted to start in order; those a resync finds starting and stopping;
-    /// and a starting column's entities, sorted to join.
+    /// Columns starting, sorted to start in order, and a starting column's entities, sorted to join.
     joining: pool_module.Array(Column),
-    entering: pool_module.Array(Column),
-    stopping: pool_module.Array(Column),
     starting: pool_module.Array(space_module.Entry),
     /// Told when entities of their kinds stop.
     stopped: [max_watchers]Watcher = undefined,
@@ -58,8 +55,6 @@ pub const Places = struct {
             .space = try .init(allocator, pool, directory),
             .order = try .init(allocator, pool, directory),
             .joining = try .init(allocator, pool),
-            .entering = try .init(allocator, pool),
-            .stopping = try .init(allocator, pool),
             .starting = try .init(allocator, pool),
         };
     }
@@ -154,35 +149,6 @@ pub const Places = struct {
             self.ticking_revision += 1;
             try self.startTicking(column);
         }
-    }
-
-    /// Takes the ticking columns afresh from what ticks now, as when more changed at once than
-    /// could be told.
-    pub fn resyncTicking(self: *Places, now: anytype) !void {
-        for (0..self.space.columnCount()) |at| self.space.columnAt(at).mark = false;
-        var starting: usize = 0;
-        while (now.next()) |found| {
-            const column: Column = .{ .world = found.world, .x = found.x, .z = found.z };
-            if (self.space.indexOf(column)) |index| {
-                const held = self.space.data(index);
-                held.mark = true;
-                if (held.ticking) continue;
-            }
-            try self.entering.ensure(starting + 1);
-            self.entering.at(starting).* = column;
-            starting += 1;
-        }
-        var stopping: usize = 0;
-        for (0..self.space.columnCount()) |at| {
-            const held = self.space.columnAt(at);
-            if (!held.ticking or held.mark) continue;
-            try self.stopping.ensure(stopping + 1);
-            self.stopping.at(stopping).* = held.column;
-            stopping += 1;
-        }
-        for (0..stopping) |at| try self.changeTicking(&.{}, &.{self.stopping.at(at).*});
-        sortColumns(&self.entering, starting);
-        for (0..starting) |at| try self.changeTicking(&.{self.entering.at(at).*}, &.{});
     }
 
     fn sortColumns(columns: *pool_module.Array(Column), count: usize) void {

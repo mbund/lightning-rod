@@ -93,7 +93,7 @@ pub fn benchmark() !void {
         var players: Players = .{ .deps = undefined, .config = .{}, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
         try players.initIndexes(allocator);
         const domains = try Domains.init(allocator, .{}, .{ .players = &players });
-        _ = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
+        const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
         const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players) });
 
         try players.rebuildIndexes();
@@ -111,6 +111,7 @@ pub fn benchmark() !void {
             const reads = ownership.cache.metrics.reads.value();
             {
                 domains.tick();
+                try entity_columns.tick();
                 try tick.deps.entities.tickAll();
             }
             try std.testing.expectEqual(slots, ownership.cache.metrics.acquired.value());
@@ -125,8 +126,8 @@ pub fn benchmark() !void {
         // A restart: every entity's memory afresh, items coming back from the store.
         const restored_bodies = try entities.Entities.init(allocator, io, .{}, bodies.deps);
         // The columns ticking now; the player stands still, so they stay.
-        var ticking = domains.tickingColumns();
-        try restored_bodies.places.resyncTicking(&ticking);
+        var ticking = domains.simulation.iterator(.entities);
+        while (ticking.next()) |change| try restored_bodies.places.changeTicking(&.{change.column}, &.{});
         var restored_deps = dropped.deps;
         restored_deps.entities = restored_bodies;
         const restored = try ItemEntities.init(allocator, io, .{}, restored_deps);
@@ -138,6 +139,7 @@ pub fn benchmark() !void {
         const restored_acquisitions = ownership.items.metrics.acquired.value();
         {
             domains.tick();
+            try entity_columns.tick();
             try tick.deps.entities.tickAll();
         }
         // Restored, the stack limits merging asks of are read again: once a kind at most.

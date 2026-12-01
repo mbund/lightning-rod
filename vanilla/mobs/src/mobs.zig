@@ -270,8 +270,6 @@ pub const Mobs = struct {
     holder_counts: [max_species]usize = @splat(0),
     /// Set while Debug checks an idle tick against the full one, which then plays no sound.
     muted: bool = false,
-    /// Rises whenever columns start or stop ticking.
-    domain_revision: u64 = 0,
     /// Worlds' levels found this tick, kept only while mobs tick.
     views: [8]WorldView = undefined,
     view_count: usize = 0,
@@ -351,7 +349,6 @@ pub const Mobs = struct {
         try self.readTags();
         try deps.items.deps.definitions.registry.onChange(self, readTags);
         try deps.chunks.observe(.init(self, blocksChanged));
-        try deps.domains.observe(.init(Mobs, self, domainsChanged));
         try deps.client.registry.onChange(self, readTags);
         // Mobs take their turns in the one tick order, as many as fill a pass's run, each species'
         // kind added as it registers.
@@ -1027,11 +1024,11 @@ pub const Mobs = struct {
                 .started => tracking.idling = false,
             }
         }
-        if (tracking.dormant_revision == self.domain_revision) return;
+        if (tracking.dormant_revision == self.deps.domains.revision) return;
         const mob = try self.inSlot(index);
         if (mob.entity.removed) return;
         if (!self.columnTicks(index, mob, &context.ticking)) {
-            tracking.dormant_revision = self.domain_revision;
+            tracking.dormant_revision = self.deps.domains.revision;
             return;
         }
         // An awake mob reads the blocks around it many times over, so they are read once. A resting
@@ -1160,13 +1157,9 @@ pub const Mobs = struct {
 
     fn knownTicks(self: *Mobs, tracking: *Tracking, world: u32, chunk: [2]i32, ticking: *TickingMemo) bool {
         const known = &tracking.column;
-        if (known.revision == self.domain_revision and known.world == world and std.meta.eql(known.chunk, chunk)) return known.ticks;
-        known.* = .{ .revision = self.domain_revision, .world = world, .chunk = chunk, .ticks = ticking.ticks(self, world, chunk) };
+        if (known.revision == self.deps.domains.revision and known.world == world and std.meta.eql(known.chunk, chunk)) return known.ticks;
+        known.* = .{ .revision = self.deps.domains.revision, .world = world, .chunk = chunk, .ticks = ticking.ticks(self, world, chunk) };
         return known.ticks;
-    }
-
-    fn domainsChanged(self: *Mobs, _: []const @import("domains").domains.Column, _: []const @import("domains").domains.Column) void {
-        self.domain_revision += 1;
     }
 
     /// ServerLevel.sendBlockUpdated, first half. Edits come here after they apply, a batch at a

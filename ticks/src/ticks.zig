@@ -8,7 +8,6 @@ const std = @import("std");
 const records = @import("records");
 const storage = @import("storage");
 const Domains = @import("domains").domains.Domains;
-const DomainColumn = @import("domains").domains.Column;
 const queue = @import("queue.zig");
 
 const assert = std.debug.assert;
@@ -81,8 +80,6 @@ pub const Ticks = struct {
     names_dirty: bool = false,
     /// Columns that began ticking and whose saved ticks are not read yet.
     loading: []Column,
-    loading_count: u32 = 0,
-    overflow: bool = false,
     due: []Event,
     record: []u8,
     pending: []queue.Pending,
@@ -93,8 +90,8 @@ pub const Ticks = struct {
         if (config.per_tick == 0 or config.column_events == 0 or config.kinds == 0) return error.InvalidConfiguration;
         const self = try allocator.create(Ticks);
         errdefer allocator.destroy(self);
-        // Every column Domains may tick can enter in one tick, as when players spread out join.
-        const ticking = deps.domains.capacity();
+        // Every column Domains may reach can enter in one tick, as when players spread out join.
+        const ticking = deps.domains.simulation.capacity();
         if (ticking + config.columns > std.math.maxInt(u32)) return error.InvalidConfiguration;
         self.* = .{
             .deps = deps,
@@ -107,7 +104,6 @@ pub const Ticks = struct {
             .record = try allocator.alloc(u8, 1 + 4 + @as(usize, config.column_events) * entry_bytes),
             .pending = try allocator.alloc(queue.Pending, config.column_events),
         };
-        try deps.domains.observe(.init(Ticks, self, changed));
         return self;
     }
 
@@ -158,38 +154,27 @@ pub const Ticks = struct {
         return self.queue.now;
     }
 
-    fn changed(self: *Ticks, entered: []const DomainColumn, left: []const DomainColumn) void {
-        for (left) |at| self.queue.park(.{ .world = at.world, .x = at.x, .z = at.z });
-        for (entered) |at| {
-            const column: Column = .{ .world = at.world, .x = at.x, .z = at.z };
+    /// Columns whose ticks stopped running keep them, and those that began bring theirs.
+    fn followDomains(self: *Ticks) !void {
+        const simulation = &self.deps.domains.simulation;
+        for (simulation.stopped(.blocks)) |change| self.queue.park(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z });
+        var count: usize = 0;
+        for (simulation.started(.blocks)) |change| {
+            const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
             if (self.queue.columnState(column) != null) {
                 self.queue.unpark(column);
                 continue;
             }
-            if (self.loading_count == self.loading.len) {
-                self.overflow = true;
-                continue;
-            }
-            self.loading[self.loading_count] = column;
-            self.loading_count += 1;
+            self.loading[count] = column;
+            count += 1;
         }
+        if (count > 0) try self.loadColumns(self.loading[0..count], false);
     }
 
-    /// Ticks after Domains, so the domain is current, and before what reacts to block changes.
+    /// Ticks after Domains, so they are current, and before what reacts to block changes.
     pub fn tick(self: *Ticks) !void {
         self.started = true;
-        if (self.overflow) return error.ColumnCapacity;
-        if (self.loading_count != 0) {
-            // A column may have left again before its ticks were read.
-            var kept: u32 = 0;
-            for (self.loading[0..self.loading_count]) |column| {
-                if (!self.deps.domains.ticks(.{ .world = column.world, .x = column.x, .z = column.z }) or self.queue.columnState(column) != null) continue;
-                self.loading[kept] = column;
-                kept += 1;
-            }
-            try self.loadColumns(self.loading[0..kept], false);
-            self.loading_count = 0;
-        }
+        try self.followDomains();
         self.queue.advance();
         // ServerWorld.tick runs the block scheduler and then the fluid one, each taking what is
         // due before it runs any, at most 65536 by default.

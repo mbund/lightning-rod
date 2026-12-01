@@ -304,8 +304,6 @@ pub const ColumnData = struct {
     tile: u32 = none,
     /// Whether its entities tick, as the domains say.
     ticking: bool = false,
-    /// For whoever walks the columns, to tell those seen.
-    mark: bool = false,
 };
 
 /// Columns of a box's on each axis at most.

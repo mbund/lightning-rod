@@ -429,12 +429,6 @@ pub const Projectiles = struct {
     moved: std.DynamicBitSetUnmanaged,
     /// The last tick an arrow landed: until it stops shaking, everyone looks for pickups.
     landed_at: u64 = 0,
-    /// Columns that began and stopped ticking since the last tick, as the domains told: where
-    /// projectiles freeze, as vanilla's do outside entity-ticking chunks, and thaw.
-    entered: []DomainColumn,
-    entered_count: usize = 0,
-    left: []DomainColumn,
-    left_count: usize = 0,
     effects: world_effects.Effects,
     random: std.Random.DefaultPrng,
     scratch: std.heap.FixedBufferAllocator,
@@ -494,7 +488,7 @@ pub const Projectiles = struct {
             .dirty = try allocator.alloc(u64, bound),
             .gone = try allocator.alloc(Gone, bound),
             .id_scratch = try allocator.alloc(u64, bound),
-            .restart_columns = try allocator.alloc(entities.Column, deps.domains.loadedCapacity()),
+            .restart_columns = try allocator.alloc(entities.Column, deps.domains.view.capacity()),
             .runs = try .init(allocator, records.Table.init(deps.storage, deps.record_workspaces.resources), run_prefix, entities.durable.Runs.room),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .record_bytes = record_bytes,
@@ -523,8 +517,6 @@ pub const Projectiles = struct {
             .impulses = try .init(allocator, deps.entities.directory.capacity()),
             .uncertain = try .init(allocator, deps.entities.directory.capacity()),
             .pickups = try allocator.alloc(Taken, pickups_max),
-            .entered = try allocator.alloc(DomainColumn, deps.domains.capacity()),
-            .left = try allocator.alloc(DomainColumn, deps.domains.capacity()),
         };
         @memset(self.seen, .{});
         self.kinds = .of(&self.entity_types);
@@ -537,20 +529,9 @@ pub const Projectiles = struct {
         try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumn, unloadColumn));
         try self.records.register(&self.entity_types);
         try deps.chunks.observe(.init(self, blocksChanged));
-        try deps.domains.observe(.init(Projectiles, self, ticksChanged));
         // Mobs shoot through the projectiles once they start.
         deps.mobs.projectiles = self;
         return self;
-    }
-
-    /// The domains tick before projectiles each tick: what they tell is taken in at its start.
-    fn ticksChanged(self: *Projectiles, entered: []const DomainColumn, left: []const DomainColumn) void {
-        // A column every tick tells of at most once, and none goes untaken between ticks.
-        assert(self.entered_count + entered.len <= self.entered.len and self.left_count + left.len <= self.left.len);
-        @memcpy(self.entered[self.entered_count..][0..entered.len], entered);
-        self.entered_count += entered.len;
-        @memcpy(self.left[self.left_count..][0..left.len], left);
-        self.left_count += left.len;
     }
 
     fn ticksAt(self: *const Projectiles, world: u32, position: [3]f64) bool {
@@ -561,12 +542,10 @@ pub const Projectiles = struct {
     /// sleepers whose way crosses one wake to freeze where they are. Columns that started: the
     /// stuck arrows in them take up their time where it stood.
     fn thaw(self: *Projectiles) !void {
-        defer {
-            self.entered_count = 0;
-            self.left_count = 0;
-        }
         if (self.count == 0) return;
-        for (self.left[0..self.left_count]) |column| {
+        const simulation = &self.deps.domains.simulation;
+        for (simulation.stopped(.entities)) |change| {
+            const column = change.column;
             // Only stuck arrows keep time, and none can come to be stuck where nothing ticks.
             if (self.columnHoldsStuck(column)) {
                 if (!self.frozen_columns.contains(column) and self.frozen_columns.count() >= self.frozen_limit) return error.FrozenColumnsFull;
@@ -576,7 +555,8 @@ pub const Projectiles = struct {
             const low: [3]f64 = .{ @floatFromInt(column.x * 16), -2.0e7, @floatFromInt(column.z * 16) };
             self.rouseMeeting(column.world, .{ .low = low, .high = .{ low[0] + 16, 2.0e7, low[2] + 16 } }, 0);
         }
-        for (self.entered[0..self.entered_count]) |column| {
+        for (simulation.started(.entities)) |change| {
+            const column = change.column;
             const stopped_at = (self.frozen_columns.fetchRemove(column) orelse continue).value;
             self.frozen_changed = true;
             try self.resumeColumn(column, self.now - stopped_at);

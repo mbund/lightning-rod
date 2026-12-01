@@ -142,10 +142,9 @@ pub const LocalDifficulty = struct {
             // A player who moves far is counted into a new circle before leaving the old one.
             .near = try .init(allocator, 2 * circles),
             .pending = try .init(allocator, configuration.pending),
-            .dirty = try allocator.alloc(Column, 2 * circles + 2 * deps.domains.capacity()),
+            .dirty = try allocator.alloc(Column, 2 * circles + 2 * deps.domains.simulation.capacity()),
         };
         @memset(self.views, .{});
-        try deps.domains.observe(.init(LocalDifficulty, self, ticking));
         return self;
     }
 
@@ -168,12 +167,6 @@ pub const LocalDifficulty = struct {
         return total;
     }
 
-    fn ticking(self: *LocalDifficulty, entered: []const Column, left: []const Column) void {
-        for ([2][]const Column{ entered, left }) |columns| for (columns) |column| {
-            if (self.near.get(column) != null) self.mark(column);
-        };
-    }
-
     fn mark(self: *LocalDifficulty, column: Column) void {
         assert(self.dirty_count < self.dirty.len);
         self.dirty[self.dirty_count] = column;
@@ -182,6 +175,10 @@ pub const LocalDifficulty = struct {
 
     /// After the clock advances, as ServerChunkCache.tickChunks follows ServerLevel.tickTime.
     pub fn tick(self: *LocalDifficulty) !void {
+        const simulation = &self.deps.domains.simulation;
+        for ([_][]const Domains.Simulation.Change{ simulation.stopped(.entities), simulation.started(.entities) }) |changes| for (changes) |change| {
+            if (self.near.get(change.column) != null) self.mark(change.column);
+        };
         const players = self.deps.players;
         // Players who left, became spectators, changed world or moved far enough.
         var index: usize = 0;

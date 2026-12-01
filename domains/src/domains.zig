@@ -1,132 +1,91 @@
-//! Domains say which columns the server works on. The ticking domain is every column within
-//! simulation distance of a player in a world, plus forced columns. Systems that change the world
-//! on their own, such as random ticks, run there and read one column further. A player counts
-//! from the moment they are placed in a world, as vanilla adds the player ticket then. The view domain
-//! is each player's render distance, a circle as vanilla measures it. The loaded domain is the
-//! square of each player's render distance and one more, or the simulation distance if further, plus
-//! forced columns: the columns whose entities are in
-//! memory, as vanilla keeps those of loaded chunks.
+//! Domains say which columns the server works on, as vanilla's two levels of chunk tickets do.
+//! Simulation: within simulation distance of a player entities and random ticks run, one column
+//! further scheduled ticks and block entities, and one more those may read and write. View: within
+//! the view distance entities are in the tick order, and one column further in memory. Both are
+//! squares around the player's column, and reach forced columns too. A player counts from the
+//! moment they are placed in a world, as vanilla adds the player ticket then. What a client shows is
+//! a circle, as vanilla measures it.
+//!
+//! They move at their turn in the tick, and whoever keeps something by column reads what began and
+//! what stopped at its own turn after that: what stopped first, as a column may do both.
 
 const std = @import("std");
 const Players = @import("players").players.Players;
-const ticking = @import("ticking.zig");
+const area = @import("area.zig");
 const IndexSet = @import("lightning_rod").system.IndexSet;
 
 const assert = std.debug.assert;
 
-pub const Column = ticking.Column;
+pub const Column = area.Column;
+pub const none = area.none;
+
+/// What runs in a column simulated, each a column further out than the one before it.
+pub const Simulated = enum(u2) { entities, blocks, readable };
+/// What of a column in view is kept, the second a column further out than the first.
+pub const Viewed = enum(u1) { ordered, loaded };
 
 pub const Domains = struct {
     pub const id = "lightning_rod:domains";
     pub const Configuration = struct {
-        /// Columns commands and plugins may force to tick at once.
+        /// Columns commands and plugins may force at once.
         forced: usize = 256,
-        observers: usize = 8,
     };
     pub const Dependencies = struct { players: *Players };
-
-    /// Told once per tick which columns began and stopped ticking. Columns are borrowed for the
-    /// call. A column that did both in one tick is in neither.
-    pub const Observer = struct {
-        context: *anyopaque,
-        changed: *const fn (*anyopaque, []const Column, []const Column) void,
-
-        pub fn init(comptime Context: type, context: *Context, comptime changed: fn (*Context, []const Column, []const Column) void) Observer {
-            const Adapter = struct {
-                fn call(raw: *anyopaque, entered: []const Column, left: []const Column) void {
-                    changed(@ptrCast(@alignCast(raw)), entered, left);
-                }
-            };
-            return .{ .context = context, .changed = Adapter.call };
-        }
-    };
+    pub const Simulation = area.Area(Simulated);
+    pub const View = area.Area(Viewed);
 
     deps: Dependencies,
-    simulation: ticking.Ticking,
+    simulation: Simulation,
+    view: View,
     /// Players in a world, and those that were until the domains heard they left.
     followed: IndexSet,
-    observers: []Observer,
-    observer_count: usize = 0,
-    loaded: ticking.Ticking,
-    /// Told of columns coming into the loaded domain before they tick, and of those leaving it
-    /// after they stop.
-    loaded_observers: []Observer,
-    loaded_observer_count: usize = 0,
+    /// Rises whenever a column began or stopped being simulated.
+    revision: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Domains {
-        if (config.observers == 0) return error.InvalidConfiguration;
         // The domains follow the players indexed as there: without an index they would see none.
-        std.debug.assert(deps.players.connected.positions.len == deps.players.records.len);
+        assert(deps.players.connected.positions.len == deps.players.records.len);
         const self = try allocator.create(Domains);
-        errdefer allocator.destroy(self);
-        var simulation = try ticking.Ticking.init(allocator, .{
-            .sources = deps.players.records.len,
-            .maximum_radius = deps.players.config.simulation_distance,
-            .forced = config.forced,
-        });
-        errdefer simulation.deinit(allocator);
-        const loaded = try ticking.Ticking.init(allocator, .{
-            .sources = deps.players.records.len,
-            .maximum_radius = @max(deps.players.config.render_distance + 1, deps.players.config.simulation_distance),
-            .forced = config.forced,
-        });
-        self.* = .{ .deps = deps, .simulation = simulation, .followed = try .init(allocator, deps.players.records.len), .observers = try allocator.alloc(Observer, config.observers), .loaded = loaded, .loaded_observers = try allocator.alloc(Observer, config.observers) };
+        const players = deps.players.config;
+        const sources = deps.players.records.len;
+        self.* = .{
+            .deps = deps,
+            .simulation = try .init(allocator, .{ .sources = sources, .maximum_radius = players.simulation_distance, .forced = config.forced }),
+            .view = try .init(allocator, .{ .sources = sources, .maximum_radius = players.render_distance, .forced = config.forced }),
+            .followed = try .init(allocator, sources),
+        };
         return self;
     }
 
-    pub fn observe(self: *Domains, observer: Observer) !void {
-        if (self.observer_count == self.observers.len) return error.ObserverCapacity;
-        // Observers register before anything ticks, so none misses a column already ticking.
-        assert(self.simulation.columns() == 0);
-        self.observers[self.observer_count] = observer;
-        self.observer_count += 1;
+    /// Whether entities tick in a column this tick, and blocks tick randomly.
+    pub fn ticks(self: *const Domains, column: Column) bool {
+        return self.simulation.reached(column, .entities);
     }
 
-    /// Tells `observer` of columns coming into and leaving the loaded domain.
-    pub fn observeLoaded(self: *Domains, observer: Observer) !void {
-        if (self.loaded_observer_count == self.loaded_observers.len) return error.ObserverCapacity;
-        assert(self.loaded.columns() == 0);
-        self.loaded_observers[self.loaded_observer_count] = observer;
-        self.loaded_observer_count += 1;
+    /// Whether scheduled ticks and block entities run in a column, as they do one column past
+    /// where entities tick.
+    pub fn ticksBlocks(self: *const Domains, column: Column) bool {
+        return self.simulation.reached(column, .blocks);
     }
 
-    /// Columns that may be loaded at once.
-    pub fn loadedCapacity(self: *const Domains) usize {
-        return self.loaded.capacity;
+    /// Columns that ticking systems may read.
+    pub fn readable(self: *const Domains, column: Column) bool {
+        return self.simulation.find(column) != none;
     }
 
     /// Whether a column's entities are in memory.
     pub fn loads(self: *const Domains, column: Column) bool {
-        return self.loaded.contains(column);
-    }
-
-    /// Columns that may tick at once: every player's simulation distance and the forced ones.
-    pub fn capacity(self: *const Domains) usize {
-        return self.simulation.capacity;
-    }
-
-    /// Whether systems that change the world run in a column this tick.
-    pub fn ticks(self: *const Domains, column: Column) bool {
-        return self.simulation.contains(column);
-    }
-
-    /// Ticking columns and their neighbours, which ticking systems may read.
-    pub fn readable(self: *const Domains, column: Column) bool {
-        return self.simulation.readable(column);
-    }
-
-    pub fn tickingColumns(self: *const Domains) ticking.Ticking.Iterator {
-        return self.simulation.iterator();
+        return self.view.reached(column, .loaded);
     }
 
     pub fn force(self: *Domains, column: Column) !void {
         try self.simulation.force(column);
-        try self.loaded.force(column);
+        try self.view.force(column);
     }
 
     pub fn unforce(self: *Domains, column: Column) !void {
         try self.simulation.unforce(column);
-        try self.loaded.unforce(column);
+        try self.view.unforce(column);
     }
 
     /// Whether a player's client shows a column: vanilla's view distance from the nearest edge of
@@ -138,7 +97,7 @@ pub const Domains = struct {
         return viewContains(self.deps.players.viewDistanceOf(player), playerColumn(player), .{ column.x, column.z });
     }
 
-    /// Players are positioned by the time plugins after Players tick, so the domain moves first.
+    /// Players are positioned by the time plugins after Players tick, so the domains move first.
     pub fn tick(self: *Domains) void {
         const players = self.deps.players;
         for (players.activeSlots()) |slot| self.followed.insert(slot);
@@ -146,23 +105,24 @@ pub const Domains = struct {
         while (at < self.followed.count) {
             const slot = self.followed.indices[at];
             const player = &players.records[slot];
-            const source: ?ticking.Source = if (player.inWorld()) source: {
-                const center = playerColumn(player.*);
-                break :source .{ .world = player.world, .x = center[0], .z = center[1], .radius = players.config.simulation_distance };
-            } else null;
-            self.simulation.update(slot, source);
-            self.loaded.update(slot, if (source) |ticking_source| .{ .world = ticking_source.world, .x = ticking_source.x, .z = ticking_source.z, .radius = @max(players.viewDistanceOf(player.*) + 1, players.config.simulation_distance) } else null);
-            if (source == null) self.followed.remove(slot) else at += 1;
+            if (!player.inWorld()) {
+                self.simulation.move(slot, null);
+                self.view.move(slot, null);
+                self.followed.remove(slot);
+                continue;
+            }
+            const center = playerColumn(player.*);
+            self.simulation.move(slot, .{ .world = player.world, .x = center[0], .z = center[1], .radius = players.config.simulation_distance });
+            self.view.move(slot, .{ .world = player.world, .x = center[0], .z = center[1], .radius = players.config.render_distance });
+            at += 1;
         }
-        // Loaded before they tick, and ticking no more before they unload.
-        const loading = self.loaded.drain();
-        for (self.loaded_observers[0..self.loaded_observer_count]) |observer| if (loading.entered.len > 0) observer.changed(observer.context, loading.entered, &.{});
-        const changes = self.simulation.drain();
-        if (changes.entered.len > 0 or changes.left.len > 0) for (self.observers[0..self.observer_count]) |observer| observer.changed(observer.context, changes.entered, changes.left);
-        for (self.loaded_observers[0..self.loaded_observer_count]) |observer| if (loading.left.len > 0) observer.changed(observer.context, &.{}, loading.left);
+        self.simulation.update();
+        self.view.update();
+        for (std.enums.values(Simulated)) |level| {
+            if (self.simulation.started(level).len + self.simulation.stopped(level).len > 0) self.revision += 1;
+        }
     }
 };
-
 fn playerColumn(player: Players.Player) [2]i32 {
     return .{ @intFromFloat(@floor(player.position.x / 16)), @intFromFloat(@floor(player.position.z / 16)) };
 }

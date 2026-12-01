@@ -13,7 +13,6 @@
 const std = @import("std");
 const chunks = @import("chunks");
 const Domains = @import("domains").domains.Domains;
-const DomainColumn = @import("domains").domains.Column;
 const Worlds = @import("worlds").Worlds;
 
 const assert = std.debug.assert;
@@ -199,7 +198,6 @@ pub const RandomTicks = struct {
         /// the next hit.
         recount: u32 = 0,
         live: bool = false,
-        next_free: u32 = none,
     };
 
     const SectionSlot = struct {
@@ -218,9 +216,8 @@ pub const RandomTicks = struct {
     topology: *Topology,
     client: chunks.Chunks.Client,
     random: std.Random.DefaultPrng,
+    /// By the column's row in the domains.
     column_states: []ColumnState,
-    column_free: u32 = 0,
-    by_column: []u32,
     slots: []SectionSlot,
     slot_free: u32 = 0,
     heap: []u32,
@@ -254,17 +251,14 @@ pub const RandomTicks = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*RandomTicks {
         if (config.speed == 0 or config.sections == 0 or config.requests == 0) return error.InvalidConfiguration;
-        // Every column Domains may tick, as players spread out can bring all of them at once.
-        const columns = deps.domains.capacity();
+        const columns = deps.domains.simulation.capacity();
         if (columns >= none) return error.InvalidConfiguration;
         try deps.registry.seal();
         const self = try allocator.create(RandomTicks);
         const column_states = try allocator.alloc(ColumnState, columns);
-        for (column_states, 0..) |*state, index| state.* = .{ .world = 0, .x = 0, .z = 0, .next_free = if (index + 1 < column_states.len) @intCast(index + 1) else none };
+        @memset(column_states, .{ .world = 0, .x = 0, .z = 0 });
         const slots = try allocator.alloc(SectionSlot, config.sections);
         for (slots, 0..) |*slot, index| slot.* = .{ .column = none, .offset = 0, .next = 0, .heap = none, .next_free = if (index + 1 < slots.len) @intCast(index + 1) else none };
-        const by_column = try allocator.alloc(u32, try std.math.ceilPowerOfTwo(usize, 2 * columns));
-        @memset(by_column, none);
         self.* = .{
             .deps = deps,
             .config = config,
@@ -272,7 +266,6 @@ pub const RandomTicks = struct {
             .client = try deps.chunks.simulation(27),
             .random = .init(config.seed),
             .column_states = column_states,
-            .by_column = by_column,
             .slots = slots,
             .heap = try allocator.alloc(u32, config.sections),
             .unasked = try allocator.alloc(u32, columns),
@@ -280,29 +273,22 @@ pub const RandomTicks = struct {
             .workspace = try allocator.create(layer.Workspace),
             .answer_masks = try allocator.create([sections_max]chunks.topology.Mask),
         };
-        try deps.domains.observe(.init(RandomTicks, self, domainChanged));
         try deps.chunks.observe(.init(self, blocksChanged));
         return self;
     }
 
-    fn domainChanged(self: *RandomTicks, entered: []const DomainColumn, left: []const DomainColumn) void {
-        for (left) |column| if (self.find(column.world, column.x, column.z)) |at| self.dropColumn(at);
-        for (entered) |column| {
-            if (self.find(column.world, column.x, column.z) != null) continue;
+    fn followDomains(self: *RandomTicks) void {
+        const simulation = &self.deps.domains.simulation;
+        for (simulation.stopped(.entities)) |change| if (self.column_states[change.row].live) self.dropColumn(change.row);
+        for (simulation.started(.entities)) |change| {
+            const column = change.column;
             const world = self.deps.worlds.get(column.world) orelse continue;
             const count = world.dimension.sectionCount();
             if (count == 0 or count > sections_max) continue;
-            const index = self.column_free;
-            if (index == none) {
-                self.overflow = true;
-                continue;
-            }
-            self.column_free = self.column_states[index].next_free;
-            self.column_states[index] = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = world.dimension.minimumSection(), .count = @intCast(count), .asking = true, .live = true };
-            var at = self.home(column.world, column.x, column.z);
-            while (self.by_column[at] != none) at = (at + 1) & (self.by_column.len - 1);
-            self.by_column[at] = index;
-            self.pushUnasked(index);
+            const state = &self.column_states[change.row];
+            assert(!state.live);
+            state.* = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = world.dimension.minimumSection(), .count = @intCast(count), .asking = true, .live = true };
+            self.pushUnasked(change.row);
         }
     }
 
@@ -355,8 +341,7 @@ pub const RandomTicks = struct {
     /// Marks the sections from `from` to `to` of a column to count again here. A column still
     /// waiting for its first count is asked for again instead, as that answer may miss the edit.
     fn markRecount(self: *RandomTicks, world: u32, x: i32, z: i32, from: i32, to: i32) void {
-        const at = self.find(world, x, z) orelse return;
-        const index = self.by_column[at];
+        const index = self.find(world, x, z) orelse return;
         const state = &self.column_states[index];
         if (state.asking) {
             state.answer_stale = true;
@@ -427,6 +412,7 @@ pub const RandomTicks = struct {
 
     pub fn tick(self: *RandomTicks) !void {
         if (self.overflow) return error.RandomTickCapacity;
+        self.followDomains();
         self.collect();
         // Edits since the last tick, by anyone, before the first hit.
         try self.recount();
@@ -470,8 +456,7 @@ pub const RandomTicks = struct {
     fn apply(self: *RandomTicks, answer: chunks.topology.Answer) void {
         const column = answer.column;
         // The column may have left the domain, and maybe come back, since it was asked for.
-        const at = self.find(column.world, column.x, column.z) orelse return;
-        const index = self.by_column[at];
+        const index = self.find(column.world, column.x, column.z) orelse return;
         const state = &self.column_states[index];
         if (!state.asking) return;
         if (state.answer_stale or answer.result == .unavailable) {
@@ -586,8 +571,7 @@ pub const RandomTicks = struct {
         unreachable;
     }
 
-    fn dropColumn(self: *RandomTicks, at: usize) void {
-        const index = self.by_column[at];
+    fn dropColumn(self: *RandomTicks, index: u32) void {
         const state = &self.column_states[index];
         for (state.slots) |slot_index| if (slot_index != none) self.freeSlot(slot_index);
         // An answer still coming finds no column and is dropped.
@@ -602,10 +586,7 @@ pub const RandomTicks = struct {
             break;
         };
         state.recount = 0;
-        self.removeIndex(at);
         state.live = false;
-        state.next_free = self.column_free;
-        self.column_free = index;
     }
 
     fn setCount(self: *RandomTicks, column: u32, offset: u8, count: u16, pick: u64) void {
@@ -661,36 +642,13 @@ pub const RandomTicks = struct {
         self.slot_free = slot_index;
     }
 
-    fn home(self: *const RandomTicks, world: u32, x: i32, z: i32) usize {
-        var bytes: [12]u8 = undefined;
-        std.mem.writeInt(u32, bytes[0..4], world, .little);
-        std.mem.writeInt(i32, bytes[4..8], x, .little);
-        std.mem.writeInt(i32, bytes[8..12], z, .little);
-        return @intCast(std.hash.Wyhash.hash(0x726e64, &bytes) & (self.by_column.len - 1));
-    }
-
-    fn find(self: *const RandomTicks, world: u32, x: i32, z: i32) ?usize {
-        var at = self.home(world, x, z);
-        while (self.by_column[at] != none) : (at = (at + 1) & (self.by_column.len - 1)) {
-            const state = self.column_states[self.by_column[at]];
-            if (state.world == world and state.x == x and state.z == z) return at;
-        }
-        return null;
-    }
-
-    fn removeIndex(self: *RandomTicks, start: usize) void {
-        const mask = self.by_column.len - 1;
-        var hole = start;
-        var at = (start + 1) & mask;
-        while (self.by_column[at] != none) : (at = (at + 1) & mask) {
-            const state = self.column_states[self.by_column[at]];
-            const origin = self.home(state.world, state.x, state.z);
-            if ((at -% origin) & mask >= (at -% hole) & mask) {
-                self.by_column[hole] = self.by_column[at];
-                hole = at;
-            }
-        }
-        self.by_column[hole] = none;
+    /// The row of a column whose random ticks run. Domains may have moved on since this plugin's
+    /// turn, and given the row to another column.
+    fn find(self: *const RandomTicks, world: u32, x: i32, z: i32) ?u32 {
+        const row = self.deps.domains.simulation.find(.{ .world = world, .x = x, .z = z });
+        if (row == none) return null;
+        const state = &self.column_states[row];
+        return if (state.live and state.world == world and state.x == x and state.z == z) row else null;
     }
 
     fn place(self: *RandomTicks, at: u32, index: u32) void {

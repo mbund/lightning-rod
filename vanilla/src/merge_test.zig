@@ -81,11 +81,12 @@ test "resident merge candidates filter metadata and conserve item ownership with
         try players.initIndexes(allocator);
         try players.rebuildIndexes();
         const domains = try Domains.init(allocator, .{}, .{ .players = &players });
-        _ = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
+        const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
         const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players) });
         const slots = ownership.cache.metrics.acquired.value();
         {
             domains.tick();
+            try entity_columns.tick();
             try tick.deps.entities.tickAll();
         }
         // Items apart read no stacks to merge.
@@ -226,11 +227,12 @@ test "items burn in lava and fire unless they resist it, and blocks hold, lift a
     try players.initIndexes(allocator);
     try players.rebuildIndexes();
     const domains = try Domains.init(allocator, .{}, .{ .players = &players });
-    _ = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
+    const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
     const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players) });
 
     {
         domains.tick();
+        try entity_columns.tick();
         try tick.deps.entities.tickAll();
     }
     const metadata = struct {
@@ -271,12 +273,14 @@ test "items burn in lava and fire unless they resist it, and blocks hold, lift a
 
     {
         domains.tick();
+        try entity_columns.tick();
         try tick.deps.entities.tickAll();
     }
     try std.testing.expect(!(try metadata(dropped, ids[@backingInt(Spot.lava)])).alive);
     // Fire hurts each tick the item moves, which on the ground is every fourth.
     for (0..40) |_| {
         domains.tick();
+        try entity_columns.tick();
         try tick.deps.entities.tickAll();
     }
     try std.testing.expect(!(try metadata(dropped, ids[@backingInt(Spot.fire)])).alive);

@@ -677,7 +677,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
     const resources = try records.Workspaces.init(allocator, std.testing.io, .{});
     const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 64, .cache_sections = 96, .cache_groups = 4 }, .{ .storage = try store.openSpace("chunks"), .metrics = registry, .record_workspaces = resources });
     const domains = try Domains.init(allocator, .{}, .{ .players = fixture.players });
-    _ = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = fixture.bodies });
+    const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = fixture.bodies });
     // Orbs make sounds, which go to the players near them.
     const sender = try packets.Packets.init(allocator, .{ .sessions = fixture.service });
     fixture.players.deps.packets = sender;
@@ -698,6 +698,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
     });
     // Orbs hear of the columns that load, and of those that tick, from the first tick on.
     domains.tick();
+    try entity_columns.tick();
     return Containers.init(allocator, std.testing.io, .{ .active_furnaces = 8 }, .{
         .definitions = fixture.definitions.blocks,
         .furnaces = fixture.definitions.furnaces,
