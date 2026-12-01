@@ -261,6 +261,7 @@ pub const Workspace = struct {
     nodes: [nodes_max]Volume = undefined,
     scratch: [2]Volume = undefined,
     masks: [27][64]u64 = undefined,
+    tables: [27]Table = undefined,
 
     fn fillCenter(self: *Workspace, layer: *const Layer, center: ?Source) !void {
         for (0..sets_max) |set| {
@@ -273,7 +274,80 @@ pub const Workspace = struct {
         }
     }
 
+    /// What sets each block of a section is in, by what its cells hold: read a row at a time.
+    const Table = struct {
+        cells: Cells = undefined,
+        /// All of it is in these sets, or it is told by its palette.
+        uniform: ?u8 = null,
+        members: [256]u8 = undefined,
+
+        fn init(self: *Table, layer: *const Layer, section: ?Source) void {
+            const cells = if (section) |source| source.cells else {
+                self.uniform = layer.properties[0];
+                return;
+            };
+            self.cells = cells;
+            self.uniform = null;
+            switch (cells) {
+                .uniform => |state| self.uniform = layer.properties[state],
+                inline .four, .eight => |entry| for (entry.palette, self.members[0..entry.palette.len]) |state, *member| {
+                    member.* = layer.properties[state];
+                },
+                .sixteen => {},
+            }
+        }
+
+        fn row(self: *const Table, layer: *const Layer, y: u4, z: u4) @Vector(16, u8) {
+            if (self.uniform) |sets| return @splat(sets);
+            var sets: [16]u8 = undefined;
+            const index = @as(usize, y) << 4 | z;
+            switch (self.cells) {
+                .uniform => unreachable,
+                .four => |four| {
+                    const word = four.words[index];
+                    for (&sets, 0..) |*set, x| set.* = self.members[@as(u4, @truncate(word >> @intCast(x * 4)))];
+                },
+                .eight => |eight| for (&sets, eight.bytes[index << 4 ..][0..16]) |*set, byte| {
+                    set.* = self.members[byte];
+                },
+                .sixteen => |sixteen| for (&sets, sixteen.states[index << 4 ..][0..16]) |*set, state| {
+                    set.* = layer.properties[state];
+                },
+            }
+            return sets;
+        }
+    };
+
+    /// As `fill`, of sections as the tick keeps them: only the rows rules reach, every set at once.
+    fn fillCells(self: *Workspace, layer: *const Layer, sections: *const Neighbourhood) void {
+        for (&self.tables, sections) |*table, section| table.init(layer, section);
+        var y: i32 = -@as(i32, halo[1]);
+        while (y < 16 + @as(i32, halo[1])) : (y += 1) {
+            var z: i32 = -@as(i32, halo[2]);
+            while (z < 16 + @as(i32, halo[2])) : (z += 1) {
+                const first = neighbour(-1, @intCast(@divFloor(y, 16)), @intCast(@divFloor(z, 16)));
+                var lines: [3]@Vector(16, u8) = undefined;
+                for (&lines, self.tables[first..][0..3]) |*line, *table| line.* = table.row(layer, @intCast(@mod(y, 16)), @intCast(@mod(z, 16)));
+                const at = rowIndex(y, z);
+                for (0..sets_max) |set| {
+                    const bit: @Vector(16, u8) = @splat(@as(u8, 1) << @intCast(set));
+                    if (layer.used & bit[0] == 0) continue;
+                    const none: @Vector(16, u8) = @splat(0);
+                    const left: u32 = @as(u16, @bitCast((lines[0] & bit) != none));
+                    const middle: u32 = @as(u16, @bitCast((lines[1] & bit) != none));
+                    const right: u32 = @as(u16, @bitCast((lines[2] & bit) != none));
+                    comptime assert(halo[0] == 8);
+                    self.sets[set][at] = (left >> 8) | (middle << 8) | ((right & 0xff) << 24);
+                }
+            }
+        }
+    }
+
     fn fill(self: *Workspace, layer: *const Layer, sections: *const Neighbourhood) !void {
+        const in_memory = for (sections) |section| {
+            if (section) |source| if (source == .encoded) break false;
+        } else true;
+        if (in_memory) return self.fillCells(layer, sections);
         for (0..sets_max) |set| {
             if (layer.used & (@as(u8, 1) << @intCast(set)) == 0) continue;
             for (sections, &self.masks) |section, *mask| mask.* = try sectionMask(layer, section, @intCast(set));
@@ -512,7 +586,8 @@ test "sections as the tick keeps them act as the same sections stored do" {
     var prng: std.Random.DefaultPrng = .init(11);
     const random = prng.random();
     var found: usize = 0;
-    for (0..60) |round| {
+    var widest: usize = 0;
+    for (0..240) |round| {
         var stored: [27]Section = undefined;
         var encoded: Neighbourhood = undefined;
         var kept: Neighbourhood = undefined;
@@ -532,6 +607,11 @@ test "sections as the tick keeps them act as the same sections stored do" {
                 space.sixteen.states = states;
                 other.* = .{ .cells = .{ .sixteen = &space.sixteen } };
             } else other.* = .{ .cells = packer.pack(&states, space).blocks };
+            // What is past the world is not there, and holds air.
+            if (index != 13 and random.uintLessThan(u8, 8) == 0) {
+                section.* = .filled(air);
+                other.* = null;
+            }
         }
         var workspace: Workspace = .{};
         var one: [64]u64 = undefined;
@@ -539,7 +619,13 @@ test "sections as the tick keeps them act as the same sections stored do" {
         const count = try layer.evaluate(&workspace, &encoded, &one);
         try std.testing.expectEqual(count, try layer.evaluate(&workspace, &kept, &other));
         try std.testing.expectEqualSlices(u64, &one, &other);
+        // All that rules could reach, whether these do or not.
+        var other_workspace: Workspace = .{};
+        try workspace.fill(&layer, &encoded);
+        try other_workspace.fill(&layer, &kept);
+        for (0..sets_max) |set| if (layer.used & (@as(u8, 1) << @intCast(set)) != 0) try std.testing.expectEqualSlices(u32, &workspace.sets[set], &other_workspace.sets[set]);
+        widest = @max(widest, count);
         found += @intFromBool(count > 0);
     }
-    try std.testing.expect(found > 20);
+    try std.testing.expect(found > 80 and widest > 100);
 }
