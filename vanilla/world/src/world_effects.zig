@@ -50,6 +50,15 @@ pub const Effects = struct {
         return count;
     }
 
+    /// ClientboundBlockEventPacket, to the players within 64 blocks.
+    pub fn blockEvent(self: *Effects, world: u32, position: chunks.Position, block: u16, a: u8, b: u8) void {
+        const at: minecraft.Position = .{ .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) };
+        const count = self.gather(world, at, 64, null);
+        if (count == 0) return;
+        self.players.deps.packets.fanout(writeBlockEvent, self.targets[0..count], .{ position, block, a, b }, 64, self.deliveries[0..count]) catch |err|
+            std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
+    }
+
     pub fn worldEvent(self: *Effects, world: u32, position: chunks.Position, event: i32, data: i32) void {
         self.worldEventExcept(world, position, event, data, null);
     }
@@ -150,6 +159,10 @@ fn writeWorldEvent(cursor: wire_1_21_5.play.toClient.packet_world_event.Writer, 
     const packet = try cursor.effectId(event);
     const located = try packet.location(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) });
     return (try (try located.data(data)).global(false)).finish();
+}
+
+fn writeBlockEvent(packet: wire_1_21_5.play.toClient.packet_block_action.Writer, registry: packets.Registry, position: chunks.Position, block: u16, a: u8, b: u8) ![]u8 {
+    return (try (try (try (try packet.location(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) })).byte1(a)).byte2(b)).blockId(try registry.blockId(block))).finish();
 }
 
 fn writeSound(packet: wire_1_21_5.play.toClient.packet_sound_effect.Writer, mapping: packets.Registry, name: []const u8, category: u8, at: minecraft.Position, volume: f32, pitch: f32, seed: i64) ![]u8 {

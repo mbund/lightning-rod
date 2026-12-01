@@ -308,3 +308,106 @@ test "a handler that sets without end fails instead of using up the stack" {
     try testing.expectError(error.ReactionsTooDeep, fixture.blocks.set(0, &.{.{ .position = .{ .x = 0, .y = 0, .z = 0 }, .state = 4 }}, .{}));
     try testing.expectEqual(@as(usize, 0), fixture.blocks.depth + fixture.blocks.updates.count);
 }
+
+const Event = @import("block_events.zig").Event;
+
+/// ServerLevel.runBlockEvents over an ObjectLinkedOpenHashSet, line by line, and the same handlers for
+/// both: what one adds, and whether it did anything, go by the event and how many ran before it.
+const EventLevel = struct {
+    const Seen = struct { event: Event, told: bool };
+
+    allocator: std.mem.Allocator,
+    blocks: *WorldBlocks,
+    set: std.ArrayList(Event) = .empty,
+    expected: std.ArrayList(Seen) = .empty,
+    found: std.ArrayList(Seen) = .empty,
+    blocked: i32 = 0,
+    seed: u64 = 0,
+
+    fn ticksAt(self: *const EventLevel, event: Event) bool {
+        return event.position.x != self.blocked;
+    }
+
+    fn does(self: *const EventLevel, event: Event, ran: usize) struct { did: bool, added: ?Event } {
+        const hash = std.hash.Wyhash.hash(self.seed +% ran, std.mem.asBytes(&[4]i32{ event.position.x, event.position.y, event.a, event.b }));
+        var added = event;
+        added.position.x = @intCast(hash >> 8 & 3);
+        added.b = @intCast(hash >> 16 & 3);
+        // What is added again and again ends.
+        return .{ .did = hash & 1 == 0, .added = if (hash & 6 == 0 and ran < 200) added else null };
+    }
+
+    fn add(self: *EventLevel, event: Event) !void {
+        for (self.set.items) |waiting| if (std.meta.eql(waiting, event)) return;
+        try self.set.append(self.allocator, event);
+    }
+
+    fn run(self: *EventLevel) !void {
+        var reschedule: std.ArrayList(Event) = .empty;
+        while (self.set.items.len > 0) {
+            const event = self.set.orderedRemove(0);
+            if (self.ticksAt(event)) {
+                const state = (try self.blocks.read(1, 0, .{event.position}))[0];
+                if (state / 2 != event.block) continue;
+                const done = self.does(event, self.expected.items.len);
+                try self.expected.append(self.allocator, .{ .event = event, .told = done.did });
+                if (done.added) |added| try self.add(added);
+            } else try reschedule.append(self.allocator, event);
+        }
+        for (reschedule.items) |event| try self.add(event);
+    }
+
+    fn ticking(self: *EventLevel, event: Event) !bool {
+        return self.ticksAt(event);
+    }
+
+    fn handle(self: *EventLevel, event: Event) !bool {
+        const done = self.does(event, self.found.items.len);
+        try self.found.append(self.allocator, .{ .event = event, .told = false });
+        if (done.added) |added| try self.blocks.addEvents(&.{added});
+        return done.did;
+    }
+
+    fn tell(self: *EventLevel, event: Event) !bool {
+        const last = &self.found.items[self.found.items.len - 1];
+        try testing.expectEqual(last.event, event);
+        last.told = true;
+        return true;
+    }
+};
+
+test "block events run as ServerLevel.runBlockEvents runs them" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    var fixture: base.Fixture = undefined;
+    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/events", .{directory.sub_path}), 8 * 1024 * 1024);
+    defer fixture.deinit();
+    var level: EventLevel = .{ .allocator = fixture.arena.allocator(), .blocks = fixture.blocks };
+    for (1..3) |block| try fixture.blocks.onEvent(@intCast(block), .init(EventLevel, &level, EventLevel.handle));
+    try testing.expectError(error.DuplicateHandler, fixture.blocks.onEvent(1, .init(EventLevel, &level, EventLevel.handle)));
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    for (0..4) |x| try fixture.blocks.set(0, &.{.{ .position = .{ .x = @intCast(x), .y = 0, .z = 0 }, .state = @intCast(2 + x) }}, .quiet);
+    var waited: usize = 0;
+    var gone: usize = 0;
+    for (0..600) |round| {
+        level.seed = round * 31;
+        level.blocked = random.intRangeAtMost(i32, -1, 3);
+        for (0..random.uintLessThan(usize, 8)) |_| {
+            const event: Event = .{ .world = 0, .position = .{ .x = random.intRangeAtMost(i32, 0, 3), .y = 0, .z = 0 }, .block = random.intRangeAtMost(u16, 1, 2), .a = random.uintLessThan(u8, 2), .b = random.uintLessThan(u8, 4) };
+            gone += @intFromBool((@as(u16, @intCast(event.position.x)) + 2) / 2 != event.block);
+            try fixture.blocks.addEvents(&.{event});
+            try level.add(event);
+        }
+        level.expected.clearRetainingCapacity();
+        level.found.clearRetainingCapacity();
+        try level.run();
+        try fixture.blocks.runEvents(.init(EventLevel, &level, EventLevel.ticking), .init(EventLevel, &level, EventLevel.tell));
+        try testing.expectEqual(level.expected.items.len, level.found.items.len);
+        for (level.expected.items, level.found.items) |expected, found| try testing.expectEqual(expected, found);
+        try testing.expectEqual(level.set.items.len, fixture.blocks.events.count());
+        waited += level.set.items.len;
+    }
+    try testing.expect(waited > 100 and gone > 300);
+}

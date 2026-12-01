@@ -5,6 +5,8 @@ const recipes = @import("vanilla_crafting").recipes;
 const recipe_placement = @import("vanilla_crafting").recipe_placement;
 const std = @import("std");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const Event = @import("world_blocks").block_events.Event;
+const ticks = @import("ticks").ticks;
 const lightning_rod = @import("lightning_rod");
 const storage = @import("storage");
 const records = @import("records");
@@ -63,6 +65,8 @@ pub const Key = struct {
     }
 };
 
+const chest_block = game_data.registry.block_state_to_block[game_data.registry.block_chest_default_state];
+
 pub const Containers = struct {
     pub const id = "minecraft:containers";
     pub const minimum_inventory_cache_slots = menu_click.maximum_slots;
@@ -79,6 +83,7 @@ pub const Containers = struct {
         inventories: *inventories.Inventories,
         chunks: *chunks.Chunks,
         world_blocks: *WorldBlocks,
+        ticks: *ticks.Ticks,
         actions: *BlockActions,
         dropped: *ItemEntities,
         sessions: *sessions.Service,
@@ -144,7 +149,6 @@ pub const Containers = struct {
     content_memory: std.heap.ArenaAllocator,
     deps: Dependencies,
     /// Reads block sections from the simulation budget, at most 32 at once.
-    chunk_client: chunks.Chunks.Client,
     states: blocks.States,
     table: records.Table,
     rewards: records.Cache,
@@ -160,11 +164,9 @@ pub const Containers = struct {
     views: []View,
     opened: lightning_rod.system.IndexSet,
     watches: []Watch,
+    chest_tick: ticks.Kind = undefined,
     watch_index: std.AutoArrayHashMapUnmanaged(u128, usize) = .empty,
     observer: *inventories.Inventories.Observer,
-    lids: std.AutoArrayHashMapUnmanaged(Key, u8) = .empty,
-    targets: []sessions.Service.Target,
-    deliveries: []sessions.Service.Delivery,
 
     fn fuelProperties(self: *Containers, key: Key, stacks: [3]?inventories.Stack) !fuel.Properties {
         self.deps.inventory.scratch.reset();
@@ -204,7 +206,6 @@ pub const Containers = struct {
             .allocator = allocator,
             .content_memory = .init(allocator),
             .deps = deps,
-            .chunk_client = try deps.chunks.simulation(32),
             .states = try .init(),
             .table = .{ .space = deps.storage, .root_offset = 8, .resources = deps.record_workspaces.resources },
             .rewards = try records.Cache.init(allocator, io, .{ .space = deps.storage, .root_offset = 16, .resources = deps.record_workspaces.resources }, .{
@@ -222,17 +223,16 @@ pub const Containers = struct {
             .views = try allocator.alloc(View, deps.players.records.len),
             .opened = try lightning_rod.system.IndexSet.init(allocator, deps.players.records.len),
             .watches = try allocator.alloc(Watch, try std.math.mul(usize, deps.players.records.len, 3)),
-            .targets = try allocator.alloc(sessions.Service.Target, deps.players.records.len),
-            .deliveries = try allocator.alloc(sessions.Service.Delivery, deps.players.records.len),
             .observer = try deps.inventories.observe(allocator, try std.math.mul(usize, deps.players.records.len, 3)),
         };
         try self.definitionsChanged();
         try deps.furnaces.registry.onChange(self, definitionsChanged);
         @memset(self.views, .{});
         @memset(self.watches, .{});
-        try self.lids.ensureTotalCapacity(allocator, try std.math.mul(usize, deps.players.records.len, 4));
         try self.watch_index.ensureTotalCapacity(allocator, @intCast(self.watches.len));
         try self.active_index.ensureTotalCapacity(allocator, @intCast(self.active.len));
+        self.chest_tick = try deps.ticks.register("minecraft:chest", .block, .init(Containers, self, recheckOpeners));
+        try deps.world_blocks.onEvent(chest_block, .init(Containers, self, lidMoved));
         for ([_]u16{ self.states.chests[0][0][0], self.states.furnaces[0][0], self.states.crafting }) |state| {
             const block = game_data.registry.blocks[game_data.registry.block_state_to_block[state]];
             try deps.actions.register(BlockActions.Handler.init(self, @intCast(block.min_state), @intCast(block.max_state), applyBlock));
@@ -544,7 +544,6 @@ pub const Containers = struct {
             view.container_slots = 54;
             view.partner = partner;
         };
-        if (view.kind == .chest and !self.canQueueLids(view.*)) return;
         view.watches[0] = self.watch(player.uuid, true, 0);
         view.watch_count = 1;
         if (view.kind != .crafting) {
@@ -557,7 +556,7 @@ pub const Containers = struct {
         }
         self.deps.inventory.states[index].external = true;
         self.opened.insert(index);
-        if (view.kind == .chest) self.queueLids(view.*);
+        if (view.kind == .chest) try self.moveLids(view.*);
     }
 
     /// Player.openMenu for a container an entity carries, a chest of 27 slots without a lid.
@@ -590,10 +589,6 @@ pub const Containers = struct {
 
     fn close(self: *Containers, index: usize, notify: bool) !bool {
         const view = &self.views[index];
-        if (view.kind == .chest and view.entity == null and !self.canQueueLids(view.*)) {
-            view.closing = true;
-            return false;
-        }
         if (notify and self.deps.players.records[index].handle != null and self.deps.players.records[index].handle.?.generation == view.generation) if (self.deps.players.records[index].handle) |handle| {
             self.deps.packets.sendPacket(writeClose, self.deps.players.records[index].protocol, handle, .{view.window}, 16) catch |err| switch (err) {
                 error.Backpressured => {
@@ -607,7 +602,7 @@ pub const Containers = struct {
         for (view.watches[0..view.watch_count]) |watched| self.unwatch(watched);
         view.watch_count = 0;
         self.opened.remove(index);
-        if (view.kind == .chest and view.entity == null) self.queueLids(view.*);
+        if (view.kind == .chest and view.entity == null) try self.moveLids(view.*);
         const state = &self.deps.inventory.states[index];
         if (state.generation == view.generation and state.life == view.life) {
             // Return cursor and crafting inputs after block drops have been allocated.
@@ -789,46 +784,31 @@ pub const Containers = struct {
             offset += 1;
         }
         for (self.watch_index.values()) |watched| self.watches[watched].dirty = 0;
-        try self.flushLids();
     }
 
-    fn canQueueLids(self: *Containers, view: View) bool {
-        var missing: usize = @intFromBool(!self.lids.contains(view.key));
-        if (view.partner) |position| missing += @intFromBool(!self.lids.contains(.{ .world = view.key.world, .position = position }));
-        return missing <= self.lids.capacity() - self.lids.count();
-    }
-
-    fn queueLids(self: *Containers, view: View) void {
+    /// ContainerOpenersCounter: a chest's lid follows how many look into it, each half's its own.
+    fn moveLids(self: *Containers, view: View) !void {
         const keys = [_]Key{ view.key, .{ .world = view.key.world, .position = view.partner orelse view.key.position } };
-        for (keys[0..if (view.partner == null) @as(usize, 1) else 2]) |key| {
-            const count = if (self.watch_index.get(key.owner())) |watched| self.watches[watched].users else 0;
-            self.lids.putAssumeCapacity(key, @intCast(@min(count, 127)));
-        }
+        for (keys[0..if (view.partner == null) @as(usize, 1) else 2]) |key| try self.moveLid(key);
     }
 
-    fn flushLids(self: *Containers) !void {
-        var index: usize = 0;
-        while (index < self.lids.count()) {
-            const key = self.lids.keys()[index];
-            var nearby = self.deps.players.nearby(key.world, .{ .x = @floatFromInt(key.position.x), .y = @floatFromInt(key.position.y), .z = @floatFromInt(key.position.z) }, self.deps.players.config.render_distance);
-            var count: usize = 0;
-            while (nearby.next()) |player_index| {
-                const player = self.deps.players.records[player_index];
-                const handle = player.handle orelse continue;
-                if (player.stage != .ready) continue;
-                if (!self.deps.players.sees(player, .{ .x = @floatFromInt(key.position.x), .y = @floatFromInt(key.position.y), .z = @floatFromInt(key.position.z) })) continue;
-                self.targets[count] = .{ .handle = handle, .protocol = player.protocol };
-                count += 1;
-            }
-            try self.deps.packets.fanout(writeLid, self.targets[0..count], .{ key.position, self.lids.values()[index] }, 64, self.deliveries[0..count]);
-            var blocked = false;
-            for (self.targets[0..count], self.deliveries[0..count]) |target, delivery| switch (delivery) {
-                .backpressured => blocked = true,
-                .unsupported => self.deps.sessions.disconnect(target.handle),
-                .queued, .closed => {},
-            };
-            if (blocked) index += 1 else self.lids.swapRemoveAt(index);
-        }
+    fn moveLid(self: *Containers, key: Key) !void {
+        const count: usize = if (self.watch_index.get(key.owner())) |watched| self.watches[watched].users else 0;
+        try self.deps.world_blocks.addEvents(&.{.{ .world = key.world, .position = key.position, .block = chest_block, .a = 1, .b = @intCast(@min(count, 127)) }});
+        if (count > 0) try self.deps.ticks.schedule(.{ .world = key.world, .position = .{ .x = key.position.x, .y = key.position.y, .z = key.position.z }, .kind = self.chest_tick }, 5);
+    }
+
+    /// ContainerOpenersCounter.recheckOpeners: told again while anyone looks in, changed or not, so
+    /// the lid is right for whoever was sent the chest since.
+    fn recheckOpeners(self: *Containers, event: ticks.Event) !void {
+        const key: Key = .{ .world = event.world, .position = .{ .x = event.position.x, .y = event.position.y, .z = event.position.z } };
+        const state = (try self.deps.world_blocks.read(1, key.world, .{key.position}))[0];
+        if (game_data.registry.block_state_to_block[state] == chest_block) try self.moveLid(key);
+    }
+
+    /// ChestBlockEntity.triggerEvent.
+    fn lidMoved(_: *Containers, event: Event) !bool {
+        return event.a == 1;
     }
 
     fn synchronize(self: *Containers, index: usize) !void {
@@ -970,11 +950,6 @@ fn writeOpen(packet: wire.play.toClient.packet_open_window.Writer, window: i32, 
     try writer.writeAll(title);
     try writer.writeByte(0);
     return (try (try (try packet.windowId(window)).inventoryType(kind)).windowTitle(writer.buffered())).finish();
-}
-
-fn writeLid(packet: wire.play.toClient.packet_block_action.Writer, registry: packets.Registry, position: chunks.Position, viewers: u8) ![]u8 {
-    const canonical = game_data.registry.block_state_to_block[game_data.registry.block_chest_default_state];
-    return (try (try (try (try packet.location(.{ .x = position.x, .y = @intCast(position.y), .z = position.z })).byte1(1)).byte2(@intCast(viewers))).blockId(try registry.blockId(@intCast(canonical)))).finish();
 }
 
 fn writeClose(packet: wire.play.toClient.packet_close_window.Writer, window: i32) ![]u8 {

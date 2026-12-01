@@ -13,6 +13,7 @@ const std = @import("std");
 const chunks = @import("chunks");
 const system = @import("lightning_rod").system;
 const reactions = @import("reactions.zig");
+const block_events = @import("block_events.zig");
 const domains_module = @import("domains").domains;
 const Worlds = @import("worlds").Worlds;
 
@@ -61,6 +62,8 @@ pub const WorldBlocks = struct {
         changes: usize = 1_000_000,
         /// Updates one change may set off, as vanilla bounds them. More are not run.
         updates: usize = 1_000_000,
+        /// Memory block events wait in, an owner's budget: more than it holds in a tick fail the tick.
+        events: usize = 2 * 1024 * 1024,
         /// By state, the block it is of, as the registry has them.
         blocks_of: []const u16,
     };
@@ -111,6 +114,10 @@ pub const WorldBlocks = struct {
     blocks_of: []const u16,
     handlers: reactions.Handlers,
     updates: reactions.Updates,
+    events: block_events.Queue,
+    /// Those not run this tick, as their columns do not tick.
+    put_back: std.ArrayList(block_events.Event) = .empty,
+    event_handlers: []?block_events.Handler,
     /// Sets within handlers of sets.
     depth: usize = 0,
 
@@ -120,6 +127,8 @@ pub const WorldBlocks = struct {
         if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.changes == 0 or configuration.updates == 0) return error.InvalidConfiguration;
         const self = try allocator.create(WorldBlocks);
         const capacity = deps.domains.simulation.capacity();
+        var blocks: usize = 0;
+        for (configuration.blocks_of) |block| blocks = @max(blocks, block + 1);
         self.* = .{
             .deps = deps,
             .pool = try .init(allocator, configuration.memory),
@@ -138,7 +147,11 @@ pub const WorldBlocks = struct {
             .blocks_of = configuration.blocks_of,
             .handlers = try .init(allocator, configuration.blocks_of.len),
             .updates = try .init(allocator, configuration.updates),
+            .events = try .init(allocator, configuration.events),
+            .event_handlers = try allocator.alloc(?block_events.Handler, blocks),
         };
+        @memset(self.event_handlers, null);
+        try self.put_back.ensureTotalCapacity(allocator, self.events.most());
         const marks = try allocator.alloc(u8, configuration.blocks_of.len);
         @memset(marks, 0);
         self.sections = try .init(allocator, &self.pool, marks, capacity, sections_max);
@@ -212,6 +225,36 @@ pub const WorldBlocks = struct {
     /// Startup only: who is told of what happens to blocks of these states.
     pub fn on(self: *WorldBlocks, kind: reactions.Kind, states: []const u16, handler: reactions.Handler) !void {
         for (states) |state| try self.handlers.add(kind, state, handler);
+    }
+
+    /// Startup only: who does what events of a block ask, whether it did anything.
+    pub fn onEvent(self: *WorldBlocks, block: u16, handler: block_events.Handler) !void {
+        if (self.event_handlers[block] != null) return error.DuplicateHandler;
+        self.event_handlers[block] = handler;
+    }
+
+    /// Blocks are to do something later in the tick: ServerLevel.blockEvent. One that already waits
+    /// keeps its place.
+    pub fn addEvents(self: *WorldBlocks, events: []const block_events.Event) !void {
+        for (events) |event| try self.events.add(event);
+    }
+
+    /// ServerLevel.runBlockEvents: those added meanwhile run as well, and those whose columns do not
+    /// tick wait for the next time, in their order. Whoever is told is told of each that did something.
+    pub fn runEvents(self: *WorldBlocks, ticks: block_events.Handler, tell_near: block_events.Handler) !void {
+        assert(self.put_back.items.len == 0);
+        while (self.events.take()) |event| {
+            if (!try ticks.run(ticks.context, event)) {
+                self.put_back.appendAssumeCapacity(event);
+                continue;
+            }
+            const state = (try self.read(1, event.world, .{event.position}))[0];
+            if (self.blocks_of[state] != event.block) continue;
+            const handler = self.event_handlers[event.block] orelse continue;
+            if (try handler.run(handler.context, event)) _ = try tell_near.run(tell_near.context, event);
+        }
+        try self.addEvents(self.put_back.items);
+        self.put_back.clearRetainingCapacity();
     }
 
     /// Sets blocks in order, each with all that comes of it before the next, as Level.setBlock. Within

@@ -137,6 +137,7 @@ pub const Boats = @import("vanilla_mobs").boats.Boats;
 pub const BoatItems = @import("vanilla_mobs").boat_items.BoatItems;
 pub const BoatReplication = @import("vanilla_mobs").boat_replication.BoatReplication;
 pub const Placement = @import("vanilla_blocks").placement.Placement;
+pub const BlockEvents = @import("vanilla_blocks").block_events.BlockEvents;
 pub const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 pub const container_storage = @import("vanilla_containers").containers;
 pub const furnace_state = @import("vanilla_containers").furnace;
@@ -255,6 +256,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Buckets, Buckets.Configuration{}),
     lightning_rod.plugin.configured(ToolActions, .{}),
     lightning_rod.plugin.configured(RandomTicks, RandomTicks.Configuration{}),
+    lightning_rod.plugin.configured(BlockEvents, .{}),
     lightning_rod.plugin.configured(Mobs, Mobs.Configuration{}),
     lightning_rod.plugin.configured(Cow, .{}),
     lightning_rod.plugin.configured(Sheep, .{}),
