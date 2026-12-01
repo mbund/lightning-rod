@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 pub const testing = @import("testing.zig");
 pub const patch = @import("patch.zig");
 pub const light_store = @import("light_store.zig");
+pub const world_light = @import("world_light.zig");
 pub const section_views = @import("section_views.zig");
 const reference = testing.reference;
 
@@ -2190,5 +2191,6 @@ test "an engine whose rules change lights by the new rules as a fresh engine doe
 
 test {
     _ = light_store;
+    _ = world_light;
     _ = section_views;
 }

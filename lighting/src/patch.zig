@@ -11,6 +11,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const lighting = @import("lighting.zig");
+const Cells = @import("chunks").section_tables.Cells;
 
 /// Light sections a column may have, one beyond each end of its world sections.
 pub const sections_max = 26;
@@ -32,6 +33,7 @@ pub const Light = union(enum) {
 pub const States = union(enum) {
     uniform: u16,
     dense: *const [4096]u16,
+    cells: Cells,
 };
 
 /// An edited cell of the centre column, by world section.
@@ -351,6 +353,7 @@ pub const Patcher = struct {
         const result = switch (states) {
             .uniform => |value| value,
             .dense => |values| values[at.local],
+            .cells => |cells| cells.get(@intCast(at.local)),
         };
         assert(result < self.registry.states.len);
         return result;
