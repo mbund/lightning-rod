@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const encoding = @import("encoding.zig");
+const Cells = @import("sections.zig").Cells;
 const assert = std.debug.assert;
 
 pub const sets_max = 8;
@@ -34,8 +35,14 @@ pub const Node = union(enum) {
 /// Cells in `selected` act where the last node holds, or everywhere without nodes.
 pub const Rule = struct { selected: Set, nodes: []const Node = &.{} };
 
+/// A section's blocks, as stored or as the tick keeps them.
+pub const Source = union(enum) {
+    encoded: []const u8,
+    cells: Cells,
+};
+
 /// The sections around the one evaluated, by `neighbour`. A null section holds air, state 0.
-pub const Neighbourhood = [27]?[]const u8;
+pub const Neighbourhood = [27]?Source;
 
 pub fn neighbour(x: i2, y: i2, z: i2) usize {
     return @as(usize, @intCast(@as(i8, y) + 1)) * 9 + @as(usize, @intCast(@as(i8, z) + 1)) * 3 + @as(usize, @intCast(@as(i8, x) + 1));
@@ -178,20 +185,36 @@ pub const Layer = struct {
 
     /// Which rules have selected cells in the section, and whether any of them needs the
     /// sections around it. Sections without candidates act nowhere.
-    pub fn candidates(self: *const Layer, center: ?[]const u8) !Candidates {
+    pub fn candidates(self: *const Layer, center: ?Source) !Candidates {
         var result: Candidates = .{};
         for (0..self.count) |index| {
             const rule = self.ruleAt(index);
             const bit = @as(u8, 1) << rule.selected;
-            const present = if (center) |bytes| present: {
-                const known = try encoding.classify(bytes, self.properties, bit);
-                break :present known.common & bit != 0 or !std.mem.allEqual(u64, &known.selected, 0);
+            const present = if (center) |section| switch (section) {
+                .encoded => |bytes| present: {
+                    const known = try encoding.classify(bytes, self.properties, bit);
+                    break :present known.common & bit != 0 or !std.mem.allEqual(u64, &known.selected, 0);
+                },
+                .cells => |cells| self.mayHold(cells, bit),
             } else self.properties[0] & bit != 0;
             if (!present) continue;
             result.rules |= @as(u8, 1) << @intCast(index);
             if (self.spread & (@as(u8, 1) << @intCast(index)) != 0) result.neighbours = true;
         }
         return result;
+    }
+
+    /// Whether a section may hold a state with a bit, by its palette where it has one.
+    fn mayHold(self: *const Layer, cells: Cells, bit: u8) bool {
+        return switch (cells) {
+            .uniform => |state| self.properties[state] & bit != 0,
+            inline .four, .eight => |entry| for (entry.palette) |state| {
+                if (self.properties[state] & bit != 0) break true;
+            } else false,
+            .sixteen => |entry| for (entry.states) |state| {
+                if (self.properties[state] & bit != 0) break true;
+            } else false,
+        };
     }
 
     /// The cells of the center section that act, and how many. Neighbours are read only for
@@ -239,7 +262,7 @@ pub const Workspace = struct {
     scratch: [2]Volume = undefined,
     masks: [27][64]u64 = undefined,
 
-    fn fillCenter(self: *Workspace, layer: *const Layer, center: ?[]const u8) !void {
+    fn fillCenter(self: *Workspace, layer: *const Layer, center: ?Source) !void {
         for (0..sets_max) |set| {
             if (layer.used & (@as(u8, 1) << @intCast(set)) == 0) continue;
             const mask = try sectionMask(layer, center, @intCast(set));
@@ -338,11 +361,21 @@ pub const Workspace = struct {
     }
 };
 
-fn sectionMask(layer: *const Layer, section: ?[]const u8, set: Set) ![64]u64 {
+fn sectionMask(layer: *const Layer, section: ?Source, set: Set) ![64]u64 {
     const bit = @as(u8, 1) << set;
-    const bytes = section orelse return if (layer.properties[0] & bit != 0) @splat(std.math.maxInt(u64)) else @splat(0);
-    const known = try encoding.classify(bytes, layer.properties, bit);
-    return known.selected;
+    const source = section orelse return if (layer.properties[0] & bit != 0) @splat(std.math.maxInt(u64)) else @splat(0);
+    switch (source) {
+        .encoded => |bytes| return (try encoding.classify(bytes, layer.properties, bit)).selected,
+        .cells => |cells| {
+            if (!layer.mayHold(cells, bit)) return @splat(0);
+            if (cells == .uniform) return @splat(std.math.maxInt(u64));
+            var mask: [64]u64 = @splat(0);
+            for (0..256) |row| for (cells.row(@intCast(row)), 0..) |state, x| {
+                if (layer.properties[state] & bit != 0) mask[row >> 2] |= @as(u64, 1) << @intCast((row & 3) * 16 + x);
+            };
+            return mask;
+        },
+    }
 }
 
 fn maskRow(mask: *const [64]u64, y: u4, z: u4) u16 {
@@ -414,9 +447,9 @@ test "a grass field acts nowhere, and exposed dirt and cover wake only the grass
     var neighbours: [27]Section = undefined;
     for (&neighbours, &around, 0..) |*section, *slot, index| {
         section.* = if (index / 9 == 1) flat() else .filled(if (index / 9 == 0) dirt else air);
-        slot.* = &section.bytes;
+        slot.* = .{ .encoded = &section.bytes };
     }
-    around[13] = &field.bytes;
+    around[13] = .{ .encoded = &field.bytes };
     try std.testing.expectEqual(@as(u16, 0), try layer.evaluate(&workspace, &around, &mask));
 
     // Dirt at the surface wakes the eight grass cells around it.
@@ -441,7 +474,7 @@ test "rules read across section borders" {
     var around: Neighbourhood = undefined;
     for (&neighbours, &around, 0..) |*section, *slot, index| {
         section.* = if (index / 9 == 1) flat() else .filled(if (index / 9 == 0) dirt else air);
-        slot.* = &section.bytes;
+        slot.* = .{ .encoded = &section.bytes };
     }
     // Exposed dirt at x 0 of the section to the east wakes the grass at x 15 here.
     neighbours[neighbour(1, 0, 0)].put(0, 4, 7, dirt);
@@ -450,7 +483,7 @@ test "rules read across section borders" {
     // to the sky. Dirt in its walls is open only sideways, which grass cannot spread onto.
     var step = flat();
     for (0..16) |z| for (2..5) |y| step.put(6, @intCast(y), @intCast(z), air);
-    around[13] = &step.bytes;
+    around[13] = .{ .encoded = &step.bytes };
     neighbours[neighbour(1, 0, 0)] = flat();
     try std.testing.expectEqual(@as(u16, 32), try layer.evaluate(&workspace, &around, &mask));
 }
@@ -462,8 +495,51 @@ test "rules without nodes act on every selected cell and need no neighbours" {
     var mask: [64]u64 = undefined;
     var field = flat();
     var around: Neighbourhood = @splat(null);
-    around[13] = &field.bytes;
-    try std.testing.expect(!(try layer.candidates(&field.bytes)).neighbours);
+    around[13] = .{ .encoded = &field.bytes };
+    try std.testing.expect(!(try layer.candidates(.{ .encoded = &field.bytes })).neighbours);
     try std.testing.expectEqual(@as(u16, 4 * 256), try layer.evaluate(&workspace, &around, &mask));
     try std.testing.expectError(error.LayerReach, layer.add(.{ .selected = 0, .nodes = &.{ .{ .set = 1 }, .{ .offset = .{ .of = 0, .by = .{ 0, 5, 0 } } } } }));
+}
+
+test "sections as the tick keeps them act as the same sections stored do" {
+    const sections = @import("sections.zig");
+    const layer = try testLayer();
+    const packer = try std.testing.allocator.create(sections.Packer);
+    defer std.testing.allocator.destroy(packer);
+    packer.* = .{};
+    const spaces = try std.testing.allocator.create([27]sections.Packed.Space);
+    defer std.testing.allocator.destroy(spaces);
+    var prng: std.Random.DefaultPrng = .init(11);
+    const random = prng.random();
+    var found: usize = 0;
+    for (0..60) |round| {
+        var stored: [27]Section = undefined;
+        var encoded: Neighbourhood = undefined;
+        var kept: Neighbourhood = undefined;
+        for (&stored, &encoded, &kept, spaces, 0..) |*section, *one, *other, *space, index| {
+            section.* = if (random.uintLessThan(u8, 3) == 0) .filled(random.uintLessThan(u16, 4)) else if (index / 9 == 1) flat() else .filled(air);
+            for (0..random.uintLessThan(usize, 200)) |_| section.set(random.int(u12), random.uintLessThan(u16, 4));
+            one.* = .{ .encoded = &section.bytes };
+            var states: [4096]u16 = undefined;
+            for (&states, 0..) |*state, cell| state.* = std.mem.readInt(u16, section.bytes[1 + cell * 2 ..][0..2], .little);
+            // The same blocks at a width they need not take: what is not needed must not show.
+            if (round % 3 == 1) {
+                space.eight.palette = @splat(0);
+                for (0..4) |state| space.eight.palette[state] = @intCast(state);
+                for (&space.eight.bytes, states) |*byte, state| byte.* = @intCast(state);
+                other.* = .{ .cells = .{ .eight = &space.eight } };
+            } else if (round % 3 == 2) {
+                space.sixteen.states = states;
+                other.* = .{ .cells = .{ .sixteen = &space.sixteen } };
+            } else other.* = .{ .cells = packer.pack(&states, space).blocks };
+        }
+        var workspace: Workspace = .{};
+        var one: [64]u64 = undefined;
+        var other: [64]u64 = undefined;
+        const count = try layer.evaluate(&workspace, &encoded, &one);
+        try std.testing.expectEqual(count, try layer.evaluate(&workspace, &kept, &other));
+        try std.testing.expectEqualSlices(u64, &one, &other);
+        found += @intFromBool(count > 0);
+    }
+    try std.testing.expect(found > 20);
 }

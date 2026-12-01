@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     const module = b.addModule("random_ticks", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
     module.addImport("domains", b.dependency("domains", .{ .target = target, .optimize = optimize }).module("domains"));
     module.addImport("chunks", b.dependency("chunks", .{ .target = target, .optimize = optimize }).module("chunks"));
+    module.addImport("world_blocks", b.dependency("world_blocks", .{ .target = target, .optimize = optimize }).module("world_blocks"));
     module.addImport("worlds", b.dependency("worlds", .{ .target = target, .optimize = optimize }).module("worlds"));
 
     // Standalone development selects every supported release, as a server does by default.

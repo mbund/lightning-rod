@@ -11,6 +11,7 @@
         .players = .{ .path = "../players" },
         .chunks = .{ .path = "../chunks" },
         .records = .{ .path = "../records" },
+        .world_blocks = .{ .path = "../world_blocks" },
         .worlds = .{ .path = "../worlds" },
         .storage = .{ .path = "../storage" },
         .protocols = .{ .path = "../protocols", .lazy = true },

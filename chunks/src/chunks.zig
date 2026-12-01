@@ -1301,7 +1301,7 @@ pub const Chunks = struct {
                         defer lease.release();
                         if (lease.read()) |bytes| {
                             @memcpy(queue.around_bytes[place][0..bytes.len], bytes);
-                            around[place] = queue.around_bytes[place][0..bytes.len];
+                            around[place] = .{ .encoded = queue.around_bytes[place][0..bytes.len] };
                         }
                         continue;
                     }
@@ -1315,7 +1315,7 @@ pub const Chunks = struct {
         if (stored == 0) return true;
         try self.cache.backend.store.decodeBatch(reads[0..stored], lengths[0..stored]);
         for (slots[0..stored], lengths[0..stored]) |place, length| {
-            if (length) |n| around[place] = queue.around_bytes[place][0..n];
+            if (length) |n| around[place] = .{ .encoded = queue.around_bytes[place][0..n] };
         }
         return true;
     }

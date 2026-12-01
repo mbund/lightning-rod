@@ -8,10 +8,12 @@
 //! something. A hit on any other cell would do nothing in vanilla, so leaving those out keeps
 //! every acting cell's rate. Counts come from a topology the chunk store keeps in the derived
 //! cache, so a column entering the ticking domain costs one record read, and edits ask again for
-//! the columns they reach. The terrain thread does every block read counting takes.
+//! the columns they reach. The terrain thread does every block read counting takes then, and what
+//! edits change is counted again here, from the blocks in memory.
 
 const std = @import("std");
 const chunks = @import("chunks");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Domains = @import("domains").domains.Domains;
 const Worlds = @import("worlds").Worlds;
 
@@ -27,43 +29,7 @@ pub const Hit = struct {
     world: u32,
     position: chunks.Position,
     state: u16,
-    /// The sections around the hit, read once for every hit on its section.
-    blocks: *const Blocks,
 };
-
-/// The sections around a hit section, leased for its hits. A read is null outside them. Writes
-/// wait until the hit ends and then apply together, as an edit cannot change a section while
-/// it is leased. Reads see the hit's own writes.
-pub const Blocks = struct {
-    owner: *RandomTicks,
-    center: chunks.Section,
-
-    pub fn get(self: *const Blocks, position: chunks.Position) ?u16 {
-        var index = self.owner.writes_count;
-        while (index > 0) {
-            index -= 1;
-            const write = self.owner.writes[index];
-            if (std.meta.eql(write.position, position)) return write.state;
-        }
-        // Another plugin may have edited blocks during the hit, behind the leased copies.
-        if (self.owner.edited) return null;
-        const x = @divFloor(position.x, 16) - self.center.x;
-        const y = @divFloor(position.y, 16) - self.center.y;
-        const z = @divFloor(position.z, 16) - self.center.z;
-        if (@abs(x) > 1 or @abs(y) > 1 or @abs(z) > 1) return null;
-        const lease = self.owner.around[layer.neighbour(@intCast(x), @intCast(y), @intCast(z))] orelse return null;
-        return lease.get(chunks.localIndex(position));
-    }
-
-    pub fn set(self: *const Blocks, position: chunks.Position, state: u16) !void {
-        const owner = self.owner;
-        if (owner.writes_count == owner.writes.len) return error.HitWriteCapacity;
-        owner.writes[owner.writes_count] = .{ .position = position, .state = state };
-        owner.writes_count += 1;
-    }
-};
-
-const Write = struct { position: chunks.Position, state: u16 };
 
 pub const Handler = struct {
     context: *anyopaque,
@@ -172,6 +138,7 @@ pub const RandomTicks = struct {
     pub const Dependencies = struct {
         domains: *Domains,
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         worlds: *Worlds,
         registry: *Registry,
     };
@@ -214,7 +181,6 @@ pub const RandomTicks = struct {
     deps: Dependencies,
     config: Configuration,
     topology: *Topology,
-    client: chunks.Chunks.Client,
     random: std.Random.DefaultPrng,
     /// By the column's row in the domains.
     column_states: []ColumnState,
@@ -233,16 +199,6 @@ pub const RandomTicks = struct {
     recount_mask: chunks.topology.Mask = undefined,
     /// The masks of the answer being taken.
     answer_masks: *[sections_max]chunks.topology.Mask,
-    /// The sections around the section being hit, by `layer.neighbour`. The section itself is
-    /// always leased. The others only when memory holds them already.
-    around: [27]?chunks.Lease = @splat(null),
-    held: [27]chunks.Lease = undefined,
-    held_count: usize = 0,
-    /// Writes of the hit being run, applied when it ends.
-    writes: [64]Write = undefined,
-    writes_count: usize = 0,
-    /// Set by every edit, so a hit knows its leased copies may be out of date.
-    edited: bool = false,
     /// The game tick whose picks come next.
     tick_count: u64 = 0,
     /// The next pick not drawn yet. Counts that change draw their next hit from here.
@@ -263,7 +219,6 @@ pub const RandomTicks = struct {
             .deps = deps,
             .config = config,
             .topology = try deps.chunks.openTopology(allocator, &deps.registry.layer, id, config.requests, config.masks),
-            .client = try deps.chunks.simulation(27),
             .random = .init(config.seed),
             .column_states = column_states,
             .slots = slots,
@@ -304,7 +259,6 @@ pub const RandomTicks = struct {
     /// Asks again for the columns the edits can change what acts in. Only cells whose sets
     /// changed matter, and only as far as the layer reaches.
     fn blocksChanged(self: *RandomTicks, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
-        self.edited = true;
         const properties = self.deps.registry.properties;
         var low: [3]i32 = @splat(16);
         var high: [3]i32 = @splat(-1);
@@ -370,43 +324,27 @@ pub const RandomTicks = struct {
             var pending = state.recount;
             state.recount = 0;
             if (!state.live or state.asking) continue;
-            while (pending != 0) : (pending &= pending - 1) {
-                if (try self.recountSection(index, @intCast(@ctz(pending)))) continue;
-                state.asking = true;
-                self.pushUnasked(index);
-                break;
-            }
+            while (pending != 0) : (pending &= pending - 1) try self.recountSection(index, @intCast(@ctz(pending)));
         }
     }
 
-    fn recountSection(self: *RandomTicks, index: u32, offset: u8) !bool {
+    /// Counts a section's acting cells from the blocks in memory, which every column about one whose
+    /// random ticks run has its own in.
+    fn recountSection(self: *RandomTicks, index: u32, offset: u8) !void {
         const state = self.column_states[index];
-        const center: chunks.Section = .{ .world = state.world, .x = state.x, .z = state.z, .y = state.minimum + offset };
-        try self.leaseAround(center, state.minimum, state.count);
-        defer self.releaseAround();
-        const middle = layer.neighbour(0, 0, 0);
+        const loaded = self.deps.world_blocks;
         var sections: layer.Neighbourhood = @splat(null);
-        // A section with no stored record holds air, as terrain reads it.
-        sections[middle] = self.around[middle].?.record.bytes;
-        const registry_layer = &self.deps.registry.layer;
-        const wanted = try registry_layer.candidates(sections[middle]);
-        if (wanted.neighbours) for (0..27) |at| {
-            if (at == middle) continue;
-            const y = center.y + @as(i32, @intCast(at / 9)) - 1;
-            // Past the world's height and the coordinate range there is only air.
-            if (y < state.minimum or y >= state.minimum + @as(i32, state.count)) continue;
-            _ = std.math.add(i32, center.x, @as(i32, @intCast(at % 3)) - 1) catch continue;
-            _ = std.math.add(i32, center.z, @as(i32, @intCast(at / 3 % 3)) - 1) catch continue;
-            const lease = self.around[at] orelse return false;
-            sections[at] = lease.record.bytes;
-        };
-        const count = try registry_layer.evaluate(self.workspace, &sections, &self.recount_mask);
+        for (&sections, 0..) |*section, at| {
+            const found = loaded.place(state.world, state.x +| (@as(i32, @intCast(at % 3)) - 1), state.minimum + offset + @as(i32, @intCast(at / 9)) - 1, state.z +| (@as(i32, @intCast(at / 3 % 3)) - 1)) orelse continue;
+            section.* = .{ .cells = loaded.view(found).blocks };
+        }
+        assert(sections[layer.neighbour(0, 0, 0)] != null);
+        const count = try self.deps.registry.layer.evaluate(self.workspace, &sections, &self.recount_mask);
         self.setCount(index, offset, count, self.cursor);
         if (count != 0) {
             const slot = self.column_states[index].slots[offset];
             if (slot != none) self.slots[slot].mask = self.recount_mask;
         }
-        return true;
     }
 
     pub fn tick(self: *RandomTicks) !void {
@@ -475,39 +413,12 @@ pub const RandomTicks = struct {
         assert(mask == answer.masks);
     }
 
-    /// Leases the section, and the sections around it that memory holds already.
-    fn leaseAround(self: *RandomTicks, center: chunks.Section, minimum: i32, count: u8) !void {
-        assert(self.held_count == 0);
-        self.held[0] = try self.client.acquire(center);
-        self.held_count = 1;
-        self.around[layer.neighbour(0, 0, 0)] = self.held[0];
-        for (0..27) |at| {
-            if (at == layer.neighbour(0, 0, 0)) continue;
-            const y = center.y + @as(i32, @intCast(at / 9)) - 1;
-            if (y < minimum or y >= minimum + @as(i32, count)) continue;
-            const x = std.math.add(i32, center.x, @as(i32, @intCast(at % 3)) - 1) catch continue;
-            const z = std.math.add(i32, center.z, @as(i32, @intCast(at / 3 % 3)) - 1) catch continue;
-            const section: chunks.Section = .{ .world = center.world, .x = x, .y = y, .z = z };
-            if (!self.client.acquireCached(&.{section}, self.held[self.held_count..][0..1])) continue;
-            self.around[at] = self.held[self.held_count];
-            self.held_count += 1;
-        }
-    }
-
-    fn releaseAround(self: *RandomTicks) void {
-        self.deps.chunks.releaseMany(self.held[0..self.held_count]);
-        self.held_count = 0;
-        self.around = @splat(null);
-    }
-
-    /// Runs every hit due this tick on one section, reading its sections once.
+    /// Runs every hit due this tick on one section.
     fn hitSection(self: *RandomTicks, slot_index: u32, end: u64) !void {
         const column = self.slots[slot_index].column;
         const offset = self.slots[slot_index].offset;
         const state = self.column_states[column];
-        const center: chunks.Section = .{ .world = state.world, .x = state.x, .z = state.z, .y = state.minimum + offset };
-        var leased = false;
-        defer if (leased) self.releaseAround();
+        const y = state.minimum + offset;
         while (true) {
             const slot = &self.slots[slot_index];
             // A hit may have left the section without acting cells, which frees its slot.
@@ -515,19 +426,13 @@ pub const RandomTicks = struct {
             const pick = slot.next;
             if (pick >= end) return;
             self.cursor = pick + 1;
-            if (!leased) {
-                try self.leaseAround(center, state.minimum, state.count);
-                leased = true;
-            }
             const cell = self.pickCell(&slot.mask, self.column_states[column].counts[offset]);
-            const blocks: Blocks = .{ .owner = self, .center = center };
+            const found = self.deps.world_blocks.place(state.world, state.x, y, state.z).?;
             const hit: Hit = .{
                 .world = state.world,
-                .position = .{ .x = state.x * 16 + (cell & 15), .y = center.y * 16 + (cell >> 8), .z = state.z * 16 + ((cell >> 4) & 15) },
-                .state = self.around[layer.neighbour(0, 0, 0)].?.get(cell),
-                .blocks = &blocks,
+                .position = .{ .x = state.x * 16 + (cell & 15), .y = y * 16 + (cell >> 8), .z = state.z * 16 + ((cell >> 4) & 15) },
+                .state = self.deps.world_blocks.view(found).get(cell),
             };
-            self.edited = false;
             // An edit the answer has not caught up with yet may have left the cell idle.
             const rule = self.deps.registry.by_state[hit.state];
             if (rule != Registry.none) {
@@ -536,22 +441,9 @@ pub const RandomTicks = struct {
             }
             const after = self.slots[slot_index];
             if (after.column == column and after.offset == offset and after.heap != none and after.next == pick) self.reschedule(slot_index, pick + 1);
-            if (self.writes_count != 0 or self.edited) {
-                // Edits wait for the leases to go, and the hits left read the blocks again.
-                self.releaseAround();
-                leased = false;
-                try self.applyWrites(state.world);
-                self.edited = false;
-                // What the writes changed acts, or stops, from the next hit on.
-                try self.recount();
-            }
+            // What the hit changed acts, or stops, from the next one on.
+            try self.recount();
         }
-    }
-
-    fn applyWrites(self: *RandomTicks, world: u32) !void {
-        assert(self.held_count == 0);
-        defer self.writes_count = 0;
-        for (self.writes[0..self.writes_count]) |write| try self.deps.chunks.setBlock(world, write.position, write.state);
     }
 
     /// One acting cell of `mask`, uniformly.

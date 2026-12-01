@@ -168,8 +168,6 @@ pub const Growth = struct {
     snow: []bool,
     loot_scratch: std.heap.FixedBufferAllocator,
     random: std.Random.DefaultPrng,
-    /// The sections around the random tick being run, read once for its section.
-    hit_blocks: ?*const random_ticks.Blocks = null,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Growth {
         ensureTables();
@@ -273,14 +271,11 @@ pub const Growth = struct {
         return registry.block_state_to_block[state];
     }
 
-    /// During a random tick, writes wait for the hit to end, so they apply together.
     fn set(self: *Growth, world: u32, position: chunks.Position, state: u16) !void {
-        if (self.hit_blocks) |blocks| return blocks.set(position, state);
         try self.deps.chunks.setBlock(world, position, state);
     }
 
     fn get(self: *Growth, world: u32, position: chunks.Position) !u16 {
-        if (self.hit_blocks) |blocks| if (blocks.get(position)) |state| return state;
         return (try self.deps.world_blocks.read(1, world, .{position}))[0];
     }
 
@@ -338,8 +333,6 @@ pub const Growth = struct {
     }
 
     fn grassRandomTick(self: *Growth, hit: random_ticks.Hit) !void {
-        self.hit_blocks = hit.blocks;
-        defer self.hit_blocks = null;
         const world = hit.world;
         const position = hit.position;
         if (!try self.canStayAlive(world, hit.state, position)) {
@@ -395,8 +388,6 @@ pub const Growth = struct {
     }
 
     fn leavesRandomTick(self: *Growth, hit: random_ticks.Hit) !void {
-        self.hit_blocks = hit.blocks;
-        defer self.hit_blocks = null;
         try self.dropLoot(hit.world, hit.position, hit.state);
         // A waterlogged leaf leaves its water behind.
         try self.set(hit.world, hit.position, if (tables.waterlogged[hit.state]) tables.water else 0);
@@ -426,8 +417,6 @@ pub const Growth = struct {
     }
 
     fn sugarCaneRandomTick(self: *Growth, hit: random_ticks.Hit) !void {
-        self.hit_blocks = hit.blocks;
-        defer self.hit_blocks = null;
         const world = hit.world;
         const position = hit.position;
         const up = offset(position, 0, 1, 0);
