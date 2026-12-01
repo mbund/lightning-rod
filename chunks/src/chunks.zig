@@ -8,7 +8,8 @@ const records = @import("records");
 const storage = @import("storage");
 pub const encoding = @import("encoding.zig");
 pub const patch = @import("patch.zig");
-pub const Sections = @import("sections.zig").Sections;
+pub const section_tables = @import("sections.zig");
+pub const Sections = section_tables.Sections;
 pub const Generation = @import("generation.zig").Generation;
 pub const GenerationPriority = @import("generation.zig").Priority;
 pub const Light = @import("light.zig");
@@ -1816,7 +1817,7 @@ pub const View = union(enum) {
     dense: *const [8192]u8,
     palette: encoding.Packed,
 
-    pub fn fromBytes(value: ?[]const u8) View {
+    fn fromBytes(value: ?[]const u8) View {
         const stored = value orelse return .{ .uniform = 0 };
         const bytes = stored[encoding.blockOffset(stored)..];
         assert(encoding.valid(stored));

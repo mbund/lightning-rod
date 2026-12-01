@@ -7,21 +7,23 @@ const std = @import("std");
 const chunks = @import("chunks.zig");
 const classification = @import("classification.zig");
 const encoding = @import("encoding.zig");
+const sections_module = @import("sections.zig");
+const Packed = sections_module.Packed;
 
 const assert = std.debug.assert;
 
 pub const Column = classification.Column;
 pub const sections_max = 32;
-/// Columns on their way at once: each has room for all its sections, and its leases while it is
-/// copied are the client's whole budget.
-pub const room = 8;
+/// Columns on their way at once. Each has room for all its sections, packed as the tick keeps them.
+pub const room = 64;
 /// Whose generation it is: no player, so none that moves away cancels it.
 const generation_owner = std.math.maxInt(usize);
 
 pub const Loaded = struct {
     column: Column,
-    /// A section's bytes as encoded, none for one that holds only air.
-    sections: [sections_max]?[]const u8,
+    sections: []const Packed,
+    /// By section, its biome cells by (y * 4 + z) * 4 + x, none for one kept without them.
+    biomes: []const ?[encoding.biome_cells]u16,
     slot: u8,
 };
 
@@ -32,8 +34,9 @@ const Slot = struct {
     /// Slots are answered in the order their columns were asked for.
     order: u64 = 0,
     column: Column = undefined,
-    sections: [sections_max]?[]const u8 = @splat(null),
-    bytes: *[sections_max][encoding.maximum_decoded_bytes]u8,
+    sections: [sections_max]Packed = undefined,
+    biomes: [sections_max]?[encoding.biome_cells]u16 = undefined,
+    spaces: *[sections_max]Packed.Space,
 };
 
 pub const Loader = struct {
@@ -43,12 +46,14 @@ pub const Loader = struct {
     slots: [room]Slot,
     asked: u64 = 0,
     failure: ?anyerror = null,
+    /// The terrain thread's, for one section at a time.
+    states: [sections_module.cells]u16 = undefined,
 
     /// Startup only.
     pub fn init(allocator: std.mem.Allocator, owner: *chunks.Chunks) !*Loader {
         const self = try allocator.create(Loader);
         self.* = .{ .client = try owner.client(.{ .name = "column loads", .sections = sections_max }), .io = owner.io, .slots = undefined };
-        for (&self.slots) |*slot| slot.* = .{ .bytes = try allocator.create([sections_max][encoding.maximum_decoded_bytes]u8) };
+        for (&self.slots) |*slot| slot.* = .{ .spaces = try allocator.create([sections_max]Packed.Space) };
         assert(owner.column_loader == null);
         owner.column_loader = self;
         return self;
@@ -83,7 +88,7 @@ pub const Loader = struct {
         const at = self.first(.ready) orelse return null;
         const slot = &self.slots[at];
         slot.state = .taken;
-        return .{ .column = slot.column, .sections = slot.sections, .slot = @intCast(at) };
+        return .{ .column = slot.column, .sections = slot.sections[0..slot.column.count], .biomes = slot.biomes[0..slot.column.count], .slot = @intCast(at) };
     }
 
     pub fn release(self: *Loader, loaded: Loaded) void {
@@ -144,11 +149,15 @@ pub const Loader = struct {
         try self.client.prepareMany(&.{.{ .sections = sections[0..count], .leases = leases[0..count], .priority = .{ .urgency = .occupied, .player = generation_owner } }}, &complete);
         if (!complete[0]) return false;
         defer self.client.chunks.releaseMany(leases[0..count]);
-        slot.sections = @splat(null);
-        for (leases[0..count], slot.sections[0..count], slot.bytes[0..count]) |lease, *section, *bytes| {
-            const held = lease.record.read() orelse continue;
-            @memcpy(bytes[0..held.len], held);
-            section.* = bytes[0..held.len];
+        for (leases[0..count], slot.sections[0..count], slot.biomes[0..count], slot.spaces[0..count]) |lease, *section, *biomes, *space| {
+            const view = lease.view();
+            for (0..sections_module.cells / 16) |row| self.states[row * 16 ..][0..16].* = view.row(@intCast(row));
+            section.* = sections_module.pack(&self.states, space);
+            biomes.* = if (lease.biomes()) |found| cells: {
+                var cells: [encoding.biome_cells]u16 = undefined;
+                for (&cells, 0..) |*cell, at| cell.* = found.get(@intCast(at));
+                break :cells cells;
+            } else null;
         }
         return true;
     }

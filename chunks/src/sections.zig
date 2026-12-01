@@ -13,17 +13,6 @@ const assert = std.debug.assert;
 pub const Pages = system.Pages(64 * 1024);
 pub const cells = 4096;
 
-/// What vanilla counts a section's blocks by: LevelChunkSection's nonEmptyBlockCount,
-/// tickingBlockCount and tickingFluidCount.
-pub const Properties = packed struct(u8) {
-    filled: bool = false,
-    ticks_randomly: bool = false,
-    fluid_ticks_randomly: bool = false,
-    padding: u5 = 0,
-};
-
-pub const Counts = extern struct { filled: u16 = 0, ticking: u16 = 0, ticking_fluids: u16 = 0 };
-
 const Four = extern struct { palette: [16]u16, words: [cells / 16]u64 };
 const Eight = extern struct { palette: [256]u16, bytes: [cells]u8 };
 const Sixteen = extern struct { states: [cells]u16 };
@@ -41,23 +30,27 @@ const Ref = packed struct(u32) {
     }
 };
 
-/// A section's blocks where they lie, until the next set.
-pub const View = struct {
-    owner: *const Sections,
-    stamp: u64,
-    blocks: union(Width) { uniform: u16, four: *const Four, eight: *const Eight, sixteen: *const Sixteen },
+/// A section's blocks at whichever width they are kept.
+pub const Cells = union(Width) {
+    uniform: u16,
+    four: *const Four,
+    eight: *const Eight,
+    sixteen: *const Sixteen,
 
-    pub fn get(self: View, index: u12) u16 {
-        self.check();
-        return self.at(index);
+    pub fn get(self: Cells, index: u12) u16 {
+        return switch (self) {
+            .uniform => |state| state,
+            .four => |four| four.palette[@as(u4, @truncate(four.words[index >> 4] >> (@as(u6, @as(u4, @truncate(index))) * 4)))],
+            .eight => |eight| eight.palette[eight.bytes[index]],
+            .sixteen => |sixteen| sixteen.states[index],
+        };
     }
 
     /// The sixteen blocks along x at a row: `y << 4 | z`.
-    pub fn row(self: View, index: u8) [16]u16 {
-        self.check();
+    pub fn row(self: Cells, index: u8) [16]u16 {
         var states: [16]u16 = undefined;
         const first = @as(usize, index) << 4;
-        switch (self.blocks) {
+        switch (self) {
             .uniform => |state| states = @splat(state),
             .four => |four| {
                 const word = four.words[index];
@@ -70,11 +63,72 @@ pub const View = struct {
         }
         return states;
     }
+};
+
+/// A section ready to be brought in, packed as narrowly as its blocks allow, wherever that was done.
+pub const Packed = struct {
+    blocks: Cells,
+    /// How much of its palette is used.
+    palette: u16 = 0,
+
+    /// Room to pack a section in.
+    pub const Space = extern union { four: Four, eight: Eight, sixteen: Sixteen };
+};
+
+pub fn pack(states: *const [cells]u16, space: *Packed.Space) Packed {
+    // The states it holds, in the order met, as far as one byte tells them apart.
+    var palette: [256]u16 = undefined;
+    var count: u16 = 0;
+    var previous: ?u16 = null;
+    const narrow = for (states) |state| {
+        if (state == previous) continue;
+        previous = state;
+        if (std.mem.indexOfScalar(u16, palette[0..count], state) != null) continue;
+        if (count == palette.len) break false;
+        palette[count] = state;
+        count += 1;
+    } else true;
+    if (!narrow) {
+        space.sixteen.states = states.*;
+        return .{ .blocks = .{ .sixteen = &space.sixteen } };
+    }
+    if (count == 1) return .{ .blocks = .{ .uniform = palette[0] } };
+    if (count <= 16) {
+        space.four.palette = @splat(0);
+        @memcpy(space.four.palette[0..count], palette[0..count]);
+        for (&space.four.words, 0..) |*word, group| {
+            word.* = 0;
+            for (states[group * 16 ..][0..16], 0..) |state, x| word.* |= @as(u64, std.mem.indexOfScalar(u16, palette[0..count], state).?) << @intCast(x * 4);
+        }
+        return .{ .blocks = .{ .four = &space.four }, .palette = count };
+    }
+    space.eight.palette = @splat(0);
+    @memcpy(space.eight.palette[0..count], palette[0..count]);
+    for (&space.eight.bytes, states) |*byte, state| byte.* = @intCast(std.mem.indexOfScalar(u16, palette[0..count], state).?);
+    return .{ .blocks = .{ .eight = &space.eight }, .palette = count };
+}
+
+/// A section's blocks where they lie, until the next set.
+pub const View = struct {
+    owner: *const Sections,
+    stamp: u64,
+    blocks: Cells,
+
+    pub fn get(self: View, index: u12) u16 {
+        self.check();
+        return self.blocks.get(index);
+    }
+
+    /// The sixteen blocks along x at a row: `y << 4 | z`.
+    pub fn row(self: View, index: u8) [16]u16 {
+        self.check();
+        return self.blocks.row(index);
+    }
 
     /// Every block, for what takes a section whole.
     pub fn copy(self: View, output: *[cells]u16) void {
         self.check();
-        for (0..cells / 16) |index| output[index * 16 ..][0..16].* = self.row(@intCast(index));
+        for (0..cells / 16) |index| output[index * 16 ..][0..16].* = self.blocks.row(@intCast(index));
     }
 
     /// The one state the section is made of, if it is known to be.
@@ -86,15 +140,6 @@ pub const View = struct {
     fn check(self: View) void {
         // A set since moved or changed what this points at.
         assert(self.stamp == self.owner.stamp);
-    }
-
-    fn at(self: View, index: u12) u16 {
-        return switch (self.blocks) {
-            .uniform => |state| state,
-            .four => |four| four.palette[@as(u4, @truncate(four.words[index >> 4] >> (@as(u6, @as(u4, @truncate(index))) * 4)))],
-            .eight => |eight| eight.palette[eight.bytes[index]],
-            .sixteen => |sixteen| sixteen.states[index],
-        };
     }
 };
 
@@ -109,11 +154,15 @@ pub const Sections = struct {
         };
     }
 
-    /// By state.
-    properties: []const Properties,
+    /// By state, bits whoever reads wants to know a section may hold. By section, those it may: those
+    /// of every state in it since it came in, so a bit stays while its column does.
+    marks: []const u8,
+    marked: []u8,
+    /// By section, the stamp of its last change: what was read of it then reads the same now while it
+    /// is the same.
+    stamps: []u64,
     sections_max: usize,
     refs: []Ref,
-    counts: []Counts,
     four: Table(Four),
     eight: Table(Eight),
     sixteen: Table(Sixteen),
@@ -121,21 +170,23 @@ pub const Sections = struct {
     stamp: u64 = 1,
 
     /// For columns of at most `sections_max` sections, each with a row below `rows`.
-    pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, properties: []const Properties, rows: usize, sections_max: usize) !Sections {
-        if (properties.len == 0 or properties.len > std.math.maxInt(u16) + 1 or rows == 0 or sections_max == 0) return error.InvalidConfiguration;
+    pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, marks: []const u8, rows: usize, sections_max: usize) !Sections {
+        if (marks.len == 0 or marks.len > std.math.maxInt(u16) + 1 or rows == 0 or sections_max == 0) return error.InvalidConfiguration;
         const total = try std.math.mul(usize, rows, sections_max);
         if (total > std.math.maxInt(u32)) return error.InvalidConfiguration;
         const self: Sections = .{
-            .properties = properties,
+            .marks = marks,
+            .marked = try allocator.alloc(u8, total),
+            .stamps = try allocator.alloc(u64, total),
             .sections_max = sections_max,
             .refs = try allocator.alloc(Ref, total),
-            .counts = try allocator.alloc(Counts, total),
             .four = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
             .eight = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
             .sixteen = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
         };
         @memset(self.refs, .unloaded);
-        @memset(self.counts, .{});
+        @memset(self.marked, 0);
+        @memset(self.stamps, 0);
         return self;
     }
 
@@ -155,65 +206,48 @@ pub const Sections = struct {
         } };
     }
 
-    pub fn countsOf(self: *const Sections, row: u32, section: usize) Counts {
-        return self.counts[self.refOf(row, section)];
+    /// The bits a section may hold.
+    pub fn marksOf(self: *const Sections, row: u32, section: usize) u8 {
+        return self.marked[self.refOf(row, section)];
     }
 
-    /// Brings a section in, packed as narrowly as its blocks allow.
-    pub fn load(self: *Sections, row: u32, section: usize, states: *const [cells]u16) !void {
-        const at = self.refOf(row, section);
+    pub fn stampOf(self: *const Sections, row: u32, section: usize) u64 {
+        return self.stamps[self.refOf(row, section)];
+    }
+
+    /// Brings a section in.
+    pub fn load(self: *Sections, row: u32, section: usize, given: Packed) !void {
+        const at: u32 = @intCast(self.refOf(row, section));
         assert(self.refs[at] == Ref.unloaded);
+        var marked: u8 = 0;
+        const ref: Ref = switch (given.blocks) {
+            .uniform => |state| ref: {
+                marked = self.marks[state];
+                break :ref .of(state);
+            },
+            .four => |entry| ref: {
+                for (entry.palette[0..given.palette]) |state| marked |= self.marks[state];
+                const index = try add(Four, &self.four, at, given.palette);
+                self.four.entries.at(index).* = entry.*;
+                break :ref .{ .at = @intCast(index), .width = .four };
+            },
+            .eight => |entry| ref: {
+                for (entry.palette[0..given.palette]) |state| marked |= self.marks[state];
+                const index = try add(Eight, &self.eight, at, given.palette);
+                self.eight.entries.at(index).* = entry.*;
+                break :ref .{ .at = @intCast(index), .width = .eight };
+            },
+            .sixteen => |entry| ref: {
+                for (entry.states) |state| marked |= self.marks[state];
+                const index = try add(Sixteen, &self.sixteen, at, 0);
+                self.sixteen.entries.at(index).* = entry.*;
+                break :ref .{ .at = @intCast(index), .width = .sixteen };
+            },
+        };
         self.stamp += 1;
-        // The states it holds, in the order met, as far as one byte tells them apart.
-        var palette: [256]u16 = undefined;
-        var count: usize = 0;
-        var previous: ?u16 = null;
-        const narrow = for (states) |state| {
-            assert(state < self.properties.len);
-            if (state == previous) continue;
-            previous = state;
-            if (std.mem.indexOfScalar(u16, palette[0..count], state) != null) continue;
-            if (count == palette.len) break false;
-            palette[count] = state;
-            count += 1;
-        } else true;
-        if (narrow and count == 1) {
-            self.refs[at] = .of(palette[0]);
-        } else if (narrow and count <= 16) {
-            const index = try add(Four, &self.four, @intCast(at), @intCast(count));
-            const entry = self.four.entries.at(index);
-            entry.palette = @splat(0);
-            @memcpy(entry.palette[0..count], palette[0..count]);
-            for (&entry.words, 0..) |*word, group| {
-                word.* = 0;
-                for (states[group * 16 ..][0..16], 0..) |state, x| word.* |= @as(u64, std.mem.indexOfScalar(u16, palette[0..count], state).?) << @intCast(x * 4);
-            }
-            self.refs[at] = .{ .at = @intCast(index), .width = .four };
-        } else if (narrow) {
-            const index = try add(Eight, &self.eight, @intCast(at), @intCast(count));
-            const entry = self.eight.entries.at(index);
-            entry.palette = @splat(0);
-            @memcpy(entry.palette[0..count], palette[0..count]);
-            for (&entry.bytes, states) |*byte, state| byte.* = @intCast(std.mem.indexOfScalar(u16, palette[0..count], state).?);
-            self.refs[at] = .{ .at = @intCast(index), .width = .eight };
-        } else {
-            const index = try add(Sixteen, &self.sixteen, @intCast(at), 0);
-            self.sixteen.entries.at(index).states = states.*;
-            self.refs[at] = .{ .at = @intCast(index), .width = .sixteen };
-        }
-        var counts: Counts = .{};
-        for (states) |state| self.tally(&counts, state, 1);
-        self.counts[at] = counts;
-    }
-
-    /// Brings in a section of one state.
-    pub fn loadUniform(self: *Sections, row: u32, section: usize, state: u16) void {
-        const at = self.refOf(row, section);
-        assert(self.refs[at] == Ref.unloaded and state < self.properties.len);
-        self.stamp += 1;
-        self.refs[at] = .of(state);
-        self.counts[at] = .{};
-        self.tally(&self.counts[at], state, cells);
+        self.stamps[at] = self.stamp;
+        self.refs[at] = ref;
+        self.marked[at] = marked;
     }
 
     /// A column's sections go.
@@ -223,20 +257,20 @@ pub const Sections = struct {
             const at = self.refOf(row, section);
             self.drop(self.refs[at]);
             self.refs[at] = .unloaded;
-            self.counts[at] = .{};
+            self.marked[at] = 0;
         }
     }
 
     /// Sets a block of a loaded section, and gives what it was. Memory used up changes nothing.
     pub fn set(self: *Sections, row: u32, section: usize, index: u12, state: u16) !u16 {
-        assert(state < self.properties.len);
+        assert(state < self.marks.len);
         const at = self.refOf(row, section);
-        const old = self.view(row, section).at(index);
+        const old = self.view(row, section).blocks.get(index);
         if (old == state) return old;
         try self.write(at, index, state);
         self.stamp += 1;
-        self.tally(&self.counts[at], old, -1);
-        self.tally(&self.counts[at], state, 1);
+        self.stamps[at] = self.stamp;
+        self.marked[at] |= self.marks[state];
         return old;
     }
 
@@ -331,13 +365,6 @@ pub const Sections = struct {
         table.owners.pop();
     }
 
-    fn tally(self: *const Sections, counts: *Counts, state: u16, by: i32) void {
-        const of = self.properties[state];
-        if (of.filled) counts.filled = @intCast(@as(i32, counts.filled) + by);
-        if (of.ticks_randomly) counts.ticking = @intCast(@as(i32, counts.ticking) + by);
-        if (of.fluid_ticks_randomly) counts.ticking_fluids = @intCast(@as(i32, counts.ticking_fluids) + by);
-    }
-
     fn refOf(self: *const Sections, row: u32, section: usize) usize {
         assert(section < self.sections_max);
         return @as(usize, row) * self.sections_max + section;
@@ -346,22 +373,26 @@ pub const Sections = struct {
 
 const testing = std.testing;
 
-fn testProperties() [1024]Properties {
-    var properties: [1024]Properties = undefined;
-    for (&properties, 0..) |*of, state| of.* = .{ .filled = state != 0, .ticks_randomly = state % 5 == 2, .fluid_ticks_randomly = state % 7 == 3 };
-    return properties;
+fn testMarks() [1024]u8 {
+    var marks: [1024]u8 = undefined;
+    for (&marks, 0..) |*of, state| of.* = @as(u8, 1) << @intCast(state % 8);
+    return marks;
 }
 
 test "sections hold what a plain array holds, at every width, and entries move whole" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const properties = testProperties();
+    const marks = testMarks();
     var pool = try Pages.Pool.init(arena.allocator(), 64 * Pages.page_bytes);
     const rows = 6;
     const per_column = 3;
-    var sections = try Sections.init(arena.allocator(), &pool, &properties, rows, per_column);
+    var sections = try Sections.init(arena.allocator(), &pool, &marks, rows, per_column);
+    const space = try arena.allocator().create(Packed.Space);
     const plain = try arena.allocator().create([rows][per_column]?[cells]u16);
     plain.* = @splat(@splat(null));
+    // What each may hold, and the stamp at which it last changed.
+    var marked: [rows][per_column]u8 = @splat(@splat(0));
+    var stamps: [rows][per_column]u64 = @splat(@splat(0));
     var prng: std.Random.DefaultPrng = .init(3);
     const random = prng.random();
     var widths: [4]usize = @splat(0);
@@ -375,16 +406,24 @@ test "sections hold what a plain array holds, at every width, and entries move w
             const first = random.uintLessThan(u16, 1024 - variety + 1);
             for (&states, 0..) |*state, at| state.* = first + if (at < variety) @as(u16, @intCast(at)) else random.uintLessThan(u16, variety);
             random.shuffle(u16, &states);
-            if (variety == 1 and random.boolean()) sections.loadUniform(row, section, first) else try sections.load(row, section, &states);
+            try sections.load(row, section, pack(&states, space));
             held.* = states;
+            marked[row][section] = 0;
+            for (states) |state| marked[row][section] |= marks[state];
+            stamps[row][section] = sections.stamp;
         } else if (random.uintLessThan(u8, 24) == 0) {
             sections.unload(row);
             plain[row] = @splat(null);
+            marked[row] = @splat(0);
         } else for (0..1 + random.uintLessThan(usize, 300)) |_| {
             const index = random.int(u12);
             // Often one of a few states, sometimes any.
             const state = if (random.uintLessThan(u8, 4) != 0) random.uintLessThan(u16, 12) else random.uintLessThan(u16, 1024);
             try testing.expectEqual(held.*.?[index], try sections.set(row, section, index, state));
+            if (held.*.?[index] != state) {
+                marked[row][section] |= marks[state];
+                stamps[row][section] = sections.stamp;
+            }
             held.*.?[index] = state;
         }
         if (step % 5 != 0) continue;
@@ -398,9 +437,8 @@ test "sections hold what a plain array holds, at every width, and entries move w
             try testing.expectEqualSlices(u16, states, &found);
             const one = random.int(u12);
             try testing.expectEqual(states[one], view.get(one));
-            var counts: Counts = .{};
-            for (states) |state| sections.tally(&counts, state, 1);
-            try testing.expectEqual(counts, sections.countsOf(@intCast(row_at), section_at));
+            try testing.expectEqual(marked[row_at][section_at], sections.marksOf(@intCast(row_at), section_at));
+            try testing.expectEqual(stamps[row_at][section_at], sections.stampOf(@intCast(row_at), section_at));
         };
     }
     for (widths) |count| try testing.expect(count > 20);
@@ -411,17 +449,17 @@ test "sections hold what a plain array holds, at every width, and entries move w
 test "memory used up fails the set and changes nothing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const properties = testProperties();
+    const marks = testMarks();
     // Room for one page of entries and one of their owners.
     var pool = try Pages.Pool.init(arena.allocator(), 2 * Pages.page_bytes);
-    var sections = try Sections.init(arena.allocator(), &pool, &properties, 1, 64);
-    for (0..64) |section| sections.loadUniform(0, section, 4);
+    var sections = try Sections.init(arena.allocator(), &pool, &marks, 1, 64);
+    for (0..64) |section| try sections.load(0, section, .{ .blocks = .{ .uniform = 4 } });
     const per_page = Pages.page_bytes / @sizeOf(Four);
     for (0..per_page) |section| _ = try sections.set(0, section, 7, 9);
     try testing.expectError(error.MemoryExhausted, sections.set(0, per_page, 7, 9));
     const full = sections.view(0, per_page);
     try testing.expectEqual(@as(?u16, 4), full.uniform());
-    try testing.expectEqual(Counts{ .filled = cells }, sections.countsOf(0, per_page));
+    try testing.expectEqual(marks[4], sections.marksOf(0, per_page));
     // The palette of one runs out, and there is no page for a wider entry.
     for (0..14) |at| _ = try sections.set(0, 0, @intCast(at), @intCast(100 + at));
     try testing.expectError(error.MemoryExhausted, sections.set(0, 0, 20, 500));

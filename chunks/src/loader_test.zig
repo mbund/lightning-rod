@@ -31,8 +31,8 @@ const Source = struct {
     }
 };
 
-fn viewOf(bytes: ?[]const u8) chunks.View {
-    return chunks.View.fromBytes(bytes);
+fn stateOf(section: chunks.section_tables.Packed, cell: u12) u16 {
+    return section.blocks.get(cell);
 }
 
 const World = struct {
@@ -86,10 +86,10 @@ test "columns asked for arrive whole, however many there are and whatever genera
     var world: World = undefined;
     try world.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/loads", .{directory.sub_path}));
     defer world.deinit();
-    var asked: [20]chunks.loader.Column = undefined;
+    var asked: [70]chunks.loader.Column = undefined;
     for (&asked, 0..) |*column, at| column.* = columnAt(@intCast(at % 5), @as(i32, @intCast(at / 5)) - 2);
     var sent: usize = 0;
-    var arrived: [20]bool = @splat(false);
+    var arrived: [70]bool = @splat(false);
     // No player moving away takes them back.
     for (0..4) |player| world.owner.generation.update(player, null);
     // There is room for no more until one is taken and let go of.
@@ -105,10 +105,9 @@ test "columns asked for arrive whole, however many there are and whatever genera
         arrived[at] = true;
         for (0..loaded.column.count) |offset| {
             const section: chunks.Section = .{ .world = 0, .x = loaded.column.x, .z = loaded.column.z, .y = loaded.column.minimum + @as(i32, @intCast(offset)) };
-            const view = viewOf(loaded.sections[offset]);
-            for ([_]u12{ 0, 1, 2, 777, 4095 }) |cell| try testing.expectEqual(Source.stateAt(section, cell), view.get(cell));
+            for ([_]u12{ 0, 1, 2, 777, 4095 }) |cell| try testing.expectEqual(Source.stateAt(section, cell), stateOf(loaded.sections[offset], cell));
         }
-        for (loaded.sections[loaded.column.count..]) |section| try testing.expectEqual(null, section);
+        try testing.expectEqual(@as(usize, loaded.column.count), loaded.sections.len);
         world.loader.release(loaded);
         sent += world.loader.request(asked[sent..]);
     }
@@ -130,10 +129,10 @@ test "what is asked for after an edit has it" {
     // Taken, its bytes are its own: the edit waits for nothing and changes nothing in them.
     try world.owner.setBlock(0, .{ .x = 3 * 16 + 5, .y = 9, .z = 16 + 2 }, 77);
     const index = chunks.localIndex(.{ .x = 5, .y = 9, .z = 2 });
-    try testing.expectEqual(Source.stateAt(.{ .world = 0, .x = 3, .y = 0, .z = 1 }, index), viewOf(first.sections[4]).get(index));
+    try testing.expectEqual(Source.stateAt(.{ .world = 0, .x = 3, .y = 0, .z = 1 }, index), stateOf(first.sections[4], index));
     try testing.expectEqual(@as(usize, 1), world.loader.request(&.{column}));
     const second = try world.next();
-    try testing.expectEqual(@as(u16, 77), viewOf(second.sections[4]).get(index));
+    try testing.expectEqual(@as(u16, 77), stateOf(second.sections[4], index));
     world.loader.release(first);
     world.loader.release(second);
 }
