@@ -68,6 +68,7 @@ pub const WorldBlocks = struct {
         state: enum { absent, waiting, loading, there } = .absent,
         minimum: i32 = 0,
         count: u8 = 0,
+        distance: u16 = 0,
     };
 
     /// A column asked for and not taken yet, and whether it changed since.
@@ -183,9 +184,13 @@ pub const WorldBlocks = struct {
             const world = self.deps.worlds.get(change.column.world) orelse continue;
             const count = world.dimension.sectionCount();
             if (count == 0 or count > sections_max) return error.WorldTooTall;
-            self.rows[change.row] = .{ .state = .waiting, .minimum = world.dimension.minimumSection(), .count = @intCast(count) };
-            self.want(change.row);
+            self.rows[change.row] = .{ .state = .waiting, .minimum = world.dimension.minimumSection(), .count = @intCast(count), .distance = change.distance };
         }
+        // Of what is wanted from now on, the nearest to whoever wants it first.
+        const furthest: usize = @intCast(simulation.maximum_radius + 2);
+        if (simulation.started(.readable).len > 0) for (0..furthest + 1) |distance| for (simulation.started(.readable)) |change| {
+            if (change.distance == distance and self.rows[change.row].state == .waiting) self.want(change.row);
+        };
         try self.arrive();
         self.ask();
     }
@@ -272,7 +277,7 @@ pub const WorldBlocks = struct {
             if (held.state == .waiting) {
                 const column = self.deps.domains.simulation.columnOf(row);
                 // Asked for before it went and come back since: that comes first, for nobody.
-                if (self.loader.request(&.{.{ .world = column.world, .x = column.x, .z = column.z, .minimum = held.minimum, .count = held.count }}) == 0) return;
+                if (self.loader.request(&.{.{ .column = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = held.minimum, .count = held.count }, .distance = held.distance }}) == 0) return;
                 self.asked[self.asked_count] = .{ .column = column, .row = row };
                 self.asked_count += 1;
                 held.state = .loading;

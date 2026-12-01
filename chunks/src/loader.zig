@@ -19,6 +19,9 @@ pub const room = 64;
 /// Whose generation it is: no player, so none that moves away cancels it.
 const generation_owner = std.math.maxInt(usize);
 
+/// A column asked for, and how far it is from whoever wants it, which says what is generated first.
+pub const Request = struct { column: Column, distance: u32 = 0 };
+
 pub const Loaded = struct {
     column: Column,
     sections: []const Packed,
@@ -34,6 +37,7 @@ const Slot = struct {
     /// Slots are answered in the order their columns were asked for.
     order: u64 = 0,
     column: Column = undefined,
+    distance: u32 = 0,
     sections: [sections_max]Packed = undefined,
     biomes: [sections_max]?[encoding.biome_cells]u16 = undefined,
     spaces: *[sections_max]Packed.Space,
@@ -48,6 +52,7 @@ pub const Loader = struct {
     failure: ?anyerror = null,
     /// The terrain thread's, for one section at a time.
     states: [sections_module.cells]u16 = undefined,
+    packer: sections_module.Packer = .{},
 
     /// Startup only.
     pub fn init(allocator: std.mem.Allocator, owner: *chunks.Chunks) !*Loader {
@@ -60,19 +65,21 @@ pub const Loader = struct {
     }
 
     /// Asks for columns, in order, and gives how many there was room for.
-    pub fn request(self: *Loader, columns: []const Column) usize {
+    pub fn request(self: *Loader, requests: []const Request) usize {
         var count: usize = 0;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             for (&self.slots) |*slot| {
-                if (count == columns.len) break;
+                if (count == requests.len) break;
                 if (slot.state != .free) continue;
-                assert(columns[count].count > 0 and columns[count].count <= sections_max);
+                const asked = requests[count];
+                assert(asked.column.count > 0 and asked.column.count <= sections_max);
                 self.asked += 1;
                 slot.state = .asked;
                 slot.order = self.asked;
-                slot.column = columns[count];
+                slot.column = asked.column;
+                slot.distance = asked.distance;
                 count += 1;
             }
         }
@@ -106,37 +113,28 @@ pub const Loader = struct {
         return found;
     }
 
-    /// Terrain thread. Prepares what was asked for, and says whether any column is ready that was
-    /// not. One whose sections are still generated stays, and the next pass looks again: whichever
-    /// is done first is answered first.
+    /// Terrain thread. Prepares the column asked for first, and says whether it is ready, when there is
+    /// more to look at. One at a time, as what its client may hold is one column's sections, and as
+    /// whatever else the terrain thread does takes its turn between.
     pub fn poll(self: *Loader) bool {
-        var progressed = false;
-        var passed: u64 = 0;
-        while (true) {
-            const at = next: {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                if (self.failure != null) return progressed;
-                var found: ?usize = null;
-                for (&self.slots, 0..) |*slot, at| if (slot.state == .asked and slot.order > passed) {
-                    if (found == null or slot.order < self.slots[found.?].order) found = at;
-                };
-                break :next found orelse return progressed;
-            };
-            const slot = &self.slots[at];
-            passed = slot.order;
-            const done = self.prepare(slot) catch |err| {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                self.failure = err;
-                return progressed;
-            };
-            if (!done) continue;
+        const at = next: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            slot.state = .ready;
-            progressed = true;
-        }
+            if (self.failure != null) return false;
+            break :next self.first(.asked) orelse return false;
+        };
+        const slot = &self.slots[at];
+        const done = self.prepare(slot) catch |err| {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.failure = err;
+            return false;
+        };
+        if (!done) return false;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        slot.state = .ready;
+        return true;
     }
 
     fn prepare(self: *Loader, slot: *Slot) !bool {
@@ -146,13 +144,15 @@ pub const Loader = struct {
         const count = column.count;
         for (sections[0..count], 0..) |*section, offset| section.* = .{ .world = column.world, .x = column.x, .z = column.z, .y = column.minimum + @as(i32, @intCast(offset)) };
         var complete: [1]bool = .{false};
-        try self.client.prepareMany(&.{.{ .sections = sections[0..count], .leases = leases[0..count], .priority = .{ .urgency = .occupied, .player = generation_owner } }}, &complete);
+        try self.client.prepareMany(&.{.{ .sections = sections[0..count], .leases = leases[0..count], .priority = .{ .urgency = if (slot.distance == 0) .occupied else .streaming, .distance = slot.distance, .player = generation_owner } }}, &complete);
         if (!complete[0]) return false;
         defer self.client.chunks.releaseMany(leases[0..count]);
         for (leases[0..count], slot.sections[0..count], slot.biomes[0..count], slot.spaces[0..count]) |lease, *section, *biomes, *space| {
             const view = lease.view();
-            for (0..sections_module.cells / 16) |row| self.states[row * 16 ..][0..16].* = view.row(@intCast(row));
-            section.* = sections_module.pack(&self.states, space);
+            section.* = if (view == .uniform) .{ .blocks = .{ .uniform = view.uniform } } else section: {
+                for (0..sections_module.cells / 16) |row| self.states[row * 16 ..][0..16].* = view.row(@intCast(row));
+                break :section self.packer.pack(&self.states, space);
+            };
             biomes.* = if (lease.biomes()) |found| cells: {
                 var cells: [encoding.biome_cells]u16 = undefined;
                 for (&cells, 0..) |*cell, at| cell.* = found.get(@intCast(at));

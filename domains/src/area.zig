@@ -42,6 +42,8 @@ pub fn Area(comptime Level: type) type {
         pub const Change = struct {
             column: Column,
             row: u32,
+            /// How far it was from the source that brought it in, for one that began.
+            distance: u16 = 0,
 
             fn before(_: void, a: Change, b: Change) bool {
                 return columnBefore({}, a.column, b.column);
@@ -262,7 +264,7 @@ pub fn Area(comptime Level: type) type {
                     const kept = if (other) |held| firstLevel(held, column) else levels;
                     if (kept <= first) continue;
                     switch (direction) {
-                        .enter => self.enter(column, first, kept),
+                        .enter => self.enter(column, first, kept, @intCast(@max(@abs(@as(i64, x) - from.x), @abs(@as(i64, z) - from.z)))),
                         .leave => self.leave(column, first, kept),
                     }
                 }
@@ -277,7 +279,7 @@ pub fn Area(comptime Level: type) type {
             return @intCast(@min(distance -| radius, levels));
         }
 
-        fn enter(self: *Self, column: Column, first: usize, end: usize) void {
+        fn enter(self: *Self, column: Column, first: usize, end: usize, distance: u16) void {
             if (!inBounds(column)) return;
             const key = keyOf(column);
             var tile = self.tileOf(key);
@@ -295,7 +297,7 @@ pub fn Area(comptime Level: type) type {
                 row.sources[level] += 1;
                 if (row.sources[level] != 1) continue;
                 const change = &self.changes[level];
-                change.started[change.started_count] = .{ .column = column, .row = cell.* };
+                change.started[change.started_count] = .{ .column = column, .row = cell.*, .distance = distance };
                 change.started_count += 1;
             }
         }

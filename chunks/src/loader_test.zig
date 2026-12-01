@@ -66,7 +66,7 @@ const World = struct {
 
     /// The next column that arrives, the terrain thread's work done here.
     fn next(self: *World) !chunks.loader.Loaded {
-        for (0..500) |_| {
+        for (0..5_000) |_| {
             if (try self.loader.take()) |loaded| return loaded;
             _ = try self.owner.generation.processBatch(testing.io);
             try self.owner.poll();
@@ -75,8 +75,8 @@ const World = struct {
     }
 };
 
-fn columnAt(x: i32, z: i32) chunks.loader.Column {
-    return .{ .world = 0, .x = x, .z = z, .minimum = -4, .count = 24 };
+fn columnAt(x: i32, z: i32) chunks.loader.Request {
+    return .{ .column = .{ .world = 0, .x = x, .z = z, .minimum = -4, .count = 24 }, .distance = @intCast(@abs(x)) };
 }
 
 test "columns asked for arrive whole, however many there are and whatever generation holds at once" {
@@ -86,7 +86,7 @@ test "columns asked for arrive whole, however many there are and whatever genera
     var world: World = undefined;
     try world.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/loads", .{directory.sub_path}));
     defer world.deinit();
-    var asked: [70]chunks.loader.Column = undefined;
+    var asked: [70]chunks.loader.Request = undefined;
     for (&asked, 0..) |*column, at| column.* = columnAt(@intCast(at % 5), @as(i32, @intCast(at / 5)) - 2);
     var sent: usize = 0;
     var arrived: [70]bool = @splat(false);
@@ -99,7 +99,7 @@ test "columns asked for arrive whole, however many there are and whatever genera
     for (0..asked.len) |_| {
         const loaded = try world.next();
         const at = for (asked, 0..) |column, at| {
-            if (std.meta.eql(column, loaded.column)) break at;
+            if (std.meta.eql(column.column, loaded.column)) break at;
         } else return error.TestUnexpectedResult;
         try testing.expect(!arrived[at]);
         arrived[at] = true;

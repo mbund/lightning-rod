@@ -85,38 +85,51 @@ pub const Packed = struct {
     }
 };
 
-pub fn pack(states: *const [cells]u16, space: *Packed.Space) Packed {
-    // The states it holds, in the order met, as far as one byte tells them apart.
-    var palette: [256]u16 = undefined;
-    var count: u16 = 0;
-    var previous: ?u16 = null;
-    const narrow = for (states) |state| {
-        if (state == previous) continue;
-        previous = state;
-        if (std.mem.indexOfScalar(u16, palette[0..count], state) != null) continue;
-        if (count == palette.len) break false;
-        palette[count] = state;
-        count += 1;
-    } else true;
-    if (!narrow) {
-        space.sixteen.states = states.*;
-        return .{ .blocks = .{ .sixteen = &space.sixteen } };
-    }
-    if (count == 1) return .{ .blocks = .{ .uniform = palette[0] } };
-    if (count <= 16) {
-        space.four.palette = @splat(0);
-        @memcpy(space.four.palette[0..count], palette[0..count]);
-        for (&space.four.words, 0..) |*word, group| {
-            word.* = 0;
-            for (states[group * 16 ..][0..16], 0..) |state, x| word.* |= @as(u64, std.mem.indexOfScalar(u16, palette[0..count], state).?) << @intCast(x * 4);
+/// Where each state is in the palette being made, as of a section: what a packer keeps between them.
+pub const Packer = struct {
+    /// The section a state was last seen in, and its place in that one's palette.
+    seen: [std.math.maxInt(u16) + 1]u32 = @splat(0),
+    place: [std.math.maxInt(u16) + 1]u8 = undefined,
+    section: u32 = 0,
+
+    pub fn pack(self: *Packer, states: *const [cells]u16, space: *Packed.Space) Packed {
+        if (self.section == std.math.maxInt(u32)) {
+            @memset(&self.seen, 0);
+            self.section = 0;
         }
-        return .{ .blocks = .{ .four = &space.four }, .palette = count };
+        self.section += 1;
+        // The states it holds, in the order met, as far as one byte tells them apart.
+        var palette: [256]u16 = undefined;
+        var count: u16 = 0;
+        const narrow = for (states) |state| {
+            if (self.seen[state] == self.section) continue;
+            if (count == palette.len) break false;
+            self.seen[state] = self.section;
+            self.place[state] = @intCast(count);
+            palette[count] = state;
+            count += 1;
+        } else true;
+        if (!narrow) {
+            space.sixteen.states = states.*;
+            return .{ .blocks = .{ .sixteen = &space.sixteen } };
+        }
+        if (count == 1) return .{ .blocks = .{ .uniform = palette[0] } };
+        if (count <= 16) {
+            space.four.palette = @splat(0);
+            @memcpy(space.four.palette[0..count], palette[0..count]);
+            for (&space.four.words, 0..) |*word, group| {
+                var packed_row: u64 = 0;
+                for (states[group * 16 ..][0..16], 0..) |state, x| packed_row |= @as(u64, self.place[state]) << @intCast(x * 4);
+                word.* = packed_row;
+            }
+            return .{ .blocks = .{ .four = &space.four }, .palette = count };
+        }
+        space.eight.palette = @splat(0);
+        @memcpy(space.eight.palette[0..count], palette[0..count]);
+        for (&space.eight.bytes, states) |*byte, state| byte.* = self.place[state];
+        return .{ .blocks = .{ .eight = &space.eight }, .palette = count };
     }
-    space.eight.palette = @splat(0);
-    @memcpy(space.eight.palette[0..count], palette[0..count]);
-    for (&space.eight.bytes, states) |*byte, state| byte.* = @intCast(std.mem.indexOfScalar(u16, palette[0..count], state).?);
-    return .{ .blocks = .{ .eight = &space.eight }, .palette = count };
-}
+};
 
 /// A section's blocks where they lie, until the next set.
 pub const View = struct {
@@ -397,6 +410,8 @@ test "sections hold what a plain array holds, at every width, and entries move w
     const per_column = 3;
     var sections = try Sections.init(arena.allocator(), &pool, &marks, rows, per_column);
     const space = try arena.allocator().create(Packed.Space);
+    const packer = try arena.allocator().create(Packer);
+    packer.* = .{};
     const plain = try arena.allocator().create([rows][per_column]?[cells]u16);
     plain.* = @splat(@splat(null));
     // What each may hold, and the stamp at which it last changed.
@@ -415,7 +430,7 @@ test "sections hold what a plain array holds, at every width, and entries move w
             const first = random.uintLessThan(u16, 1024 - variety + 1);
             for (&states, 0..) |*state, at| state.* = first + if (at < variety) @as(u16, @intCast(at)) else random.uintLessThan(u16, variety);
             random.shuffle(u16, &states);
-            try sections.load(row, section, pack(&states, space));
+            try sections.load(row, section, packer.pack(&states, space));
             held.* = states;
             marked[row][section] = 0;
             for (states) |state| marked[row][section] |= marks[state];
@@ -486,16 +501,18 @@ test "a state there is none of is refused, loaded or set, and changes nothing" {
     var pool = try Pages.Pool.init(arena.allocator(), 16 * Pages.page_bytes);
     var sections = try Sections.init(arena.allocator(), &pool, &marks, 1, 2);
     const space = try arena.allocator().create(Packed.Space);
+    const packer = try arena.allocator().create(Packer);
+    packer.* = .{};
     // At every width, with the last cell the bad one, and a section of nothing else.
     for ([_]u16{ 1, 9, 100, 900 }) |variety| {
         var states: [cells]u16 = undefined;
         for (&states, 0..) |*state, at| state.* = @intCast(at % variety);
-        try sections.load(0, 0, pack(&states, space));
+        try sections.load(0, 0, packer.pack(&states, space));
         sections.unload(0);
         states[cells - 1] = marks.len;
-        try testing.expectError(error.Corrupt, sections.load(0, 0, pack(&states, space)));
+        try testing.expectError(error.Corrupt, sections.load(0, 0, packer.pack(&states, space)));
         @memset(&states, std.math.maxInt(u16));
-        try testing.expectError(error.Corrupt, sections.load(0, 0, pack(&states, space)));
+        try testing.expectError(error.Corrupt, sections.load(0, 0, packer.pack(&states, space)));
         try testing.expect(!sections.isLoaded(0, 0));
         try testing.expectEqual(pool.pageCount(), pool.freeCount());
     }

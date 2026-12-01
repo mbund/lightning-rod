@@ -127,7 +127,7 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
                 fixture.domains.simulation.move(slot, if (random.uintLessThan(u8, 8) == 0) null else .{ .world = random.uintLessThan(u32, 2), .x = random.intRangeAtMost(i32, -2, 2), .z = random.intRangeAtMost(i32, -2, 2), .radius = 1 });
             }
             try fixture.step();
-            if (random.uintLessThan(u8, 4) != 0) for (0..random.uintLessThan(usize, 6)) |_| try fixture.terrainTurn();
+            if (random.uintLessThan(u8, 4) != 0) for (0..random.uintLessThan(usize, 48)) |_| try fixture.terrainTurn();
             for (0..random.uintLessThan(usize, 5)) |_| {
                 const world = random.uintLessThan(u32, 2);
                 const position: chunks.Position = .{ .x = random.intRangeAtMost(i32, -80, 95), .y = random.intRangeAtMost(i32, -16, 31), .z = random.intRangeAtMost(i32, -80, 95) };
@@ -192,7 +192,7 @@ test "with no memory left columns wait, and come once others go" {
     defer fixture.deinit();
     fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
     fixture.domains.simulation.move(1, .{ .world = 1, .x = 0, .z = 0, .radius = 1 });
-    for (0..300) |_| {
+    for (0..900) |_| {
         try fixture.step();
         try fixture.terrainTurn();
     }
@@ -210,7 +210,7 @@ test "with no memory left columns wait, and come once others go" {
     try fixture.step();
     // One goes, and the other's come.
     fixture.domains.simulation.move(0, null);
-    for (0..300) |_| {
+    for (0..900) |_| {
         try fixture.step();
         try fixture.terrainTurn();
     }
