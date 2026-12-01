@@ -94,6 +94,7 @@ test {
     _ = @import("prepared.zig");
     _ = @import("store_test.zig");
     _ = @import("patch_test.zig");
+    _ = @import("sections.zig");
 }
 
 test "generation capacity is independent of retained terrain and drains larger demand batches" {
