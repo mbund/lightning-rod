@@ -133,6 +133,7 @@ pub const Order = struct {
         self.member_count -= 1;
         entry.sequence = 0;
         entry.awake = false;
+        entry.paused = false;
         if (self.coreOf(slot)) |core| core.goDormant(slot);
     }
 
@@ -173,13 +174,31 @@ pub const Order = struct {
         if (self.coreOf(slot)) |core| core.goDormant(slot);
     }
 
+    /// The entity's turns are passed over from now on, its place kept, whatever sleeps or wakes it.
+    pub fn pauseSlot(self: *Order, slot: u32) void {
+        const entry = self.directory.entry(slot);
+        if (entry.sequence == 0 or entry.paused) return;
+        if (entry.awake) self.awake_count -= 1;
+        entry.awake = false;
+        entry.paused = true;
+        if (self.coreOf(slot)) |core| core.goDormant(slot);
+    }
+
+    /// It takes its turns again, awake.
+    pub fn resumeSlot(self: *Order, slot: u32) !void {
+        const entry = self.directory.entry(slot);
+        if (!entry.paused) return;
+        entry.paused = false;
+        try self.wakeSlot(slot);
+    }
+
     pub fn wake(self: *Order, entity: Id) !void {
         try self.wakeSlot(self.slotOf(entity) orelse return);
     }
 
     pub fn wakeSlot(self: *Order, slot: u32) !void {
         const entry = self.directory.entry(slot);
-        if (entry.sequence == 0 or entry.awake) return;
+        if (entry.sequence == 0 or entry.awake or entry.paused) return;
         entry.awake = true;
         self.awake_count += 1;
         const core = self.coreOf(slot) orelse return;
@@ -573,7 +592,7 @@ test "random joins, leaves, sleeps and wakes keep the pass in place order and th
     try order.addTable(0, &table.core);
     var prng = std.Random.DefaultPrng.init(7);
     const random = prng.random();
-    const Model = struct { present: bool = false, sequence: u64 = 0, awake: bool = false };
+    const Model = struct { present: bool = false, sequence: u64 = 0, awake: bool = false, paused: bool = false };
     var model: [700]Model = @splat(.{});
     var expected: [700]Id = undefined;
     var seen: [700]Id = undefined;
@@ -589,7 +608,17 @@ test "random joins, leaves, sleeps and wakes keep the pass in place order and th
             }
             try table.add(slot, .{ .value = entity, .wide = @splat(@truncate(entity)) }, random.uintLessThan(u8, 8) == 0);
             state.present = true;
-        } else switch (random.uintLessThan(u8, 7)) {
+        } else switch (random.uintLessThan(u8, 9)) {
+            7 => {
+                order.pauseSlot(directory.slotOf(entity).?);
+                if (state.sequence != 0) state.paused = true;
+                state.awake = false;
+            },
+            8 => {
+                try order.resumeSlot(directory.slotOf(entity).?);
+                if (state.paused) state.awake = true;
+                state.paused = false;
+            },
             0 => {
                 const slot = directory.slotOf(entity).?;
                 order.leaveSlot(slot);
@@ -605,6 +634,7 @@ test "random joins, leaves, sleeps and wakes keep the pass in place order and th
                 order.leave(entity);
                 state.sequence = 0;
                 state.awake = false;
+                state.paused = false;
             },
             3 => {
                 order.sleep(entity);
@@ -616,7 +646,7 @@ test "random joins, leaves, sleeps and wakes keep the pass in place order and th
             },
             else => {
                 try order.wake(entity);
-                if (state.sequence != 0) state.awake = true;
+                if (state.sequence != 0 and !state.paused) state.awake = true;
             },
         }
         if (step % 37 != 0) continue;

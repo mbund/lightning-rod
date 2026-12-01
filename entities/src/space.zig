@@ -279,7 +279,7 @@ fn cellSpan(low: f64, high: f64) ?[2]usize {
     return .{ from / cell_side, to / cell_side };
 }
 
-/// A column holding entities, boxes or ticking: its runs, how many it holds, and its revision.
+/// A column holding entities or boxes: its runs, how many it holds, and its revision.
 pub const ColumnData = struct {
     column: Column,
     first_run: u32 = none,
@@ -302,8 +302,6 @@ pub const ColumnData = struct {
     live_at: u32 = 0,
     /// Its tile's dense index.
     tile: u32 = none,
-    /// Whether its entities tick, as the domains say.
-    ticking: bool = false,
 };
 
 /// Columns of a box's on each axis at most.
@@ -825,11 +823,11 @@ pub const Space = struct {
         return index;
     }
 
-    /// A column that neither holds entities or boxes nor ticks lets its index go.
+    /// A column that holds neither entities nor boxes lets its index go.
     pub fn releaseColumn(self: *Space, index: u32) void {
         const held = self.columns.at(index);
         // Listed as emptied, it goes when the list is.
-        if (held.count != 0 or held.ticking or held.box_count != 0 or held.emptied) return;
+        if (held.count != 0 or held.box_count != 0 or held.emptied) return;
         const key = keyOf(held.column);
         // The last live column takes its place in the list.
         const last = self.live.at(self.live.len - 1).*;
@@ -849,7 +847,7 @@ pub const Space = struct {
     /// again within a tick keeps its index.
     fn letGo(self: *Space, index: u32) void {
         const held = self.columns.at(index);
-        if (held.count != 0 or held.ticking or held.box_count != 0 or held.emptied) return;
+        if (held.count != 0 or held.box_count != 0 or held.emptied) return;
         _ = self.emptied.append(index) catch return self.releaseColumn(index);
         held.emptied = true;
     }

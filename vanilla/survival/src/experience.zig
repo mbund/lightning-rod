@@ -32,9 +32,6 @@ pub const Experience = struct {
     pub const Configuration = struct {
         seed: u64 = 0x657870657269656e,
         keep_inventory: bool = false,
-        /// Columns holding orbs beyond those the loaded domain brings in, as for orbs made where no
-        /// player loads the world. The loaded domain's own come from the players' configuration.
-        held_columns: usize = 1024,
     };
     pub const Dependencies = struct {
         enchantments: *EnchantmentRegistry,
@@ -176,16 +173,8 @@ pub const Experience = struct {
     orbs: entities.BodyTable(Stored),
     /// Where every entity in memory is, and the order they tick in, shared by every kind.
     places: *entities.Places,
-    residency: entities.Residency,
     /// Room to copy ids and name columns into, for passes that change what they pass over.
     scratch: []entities.Id,
-    centers: []entities.residency.Center,
-    /// What the last refresh went by: while all of it stands, so does what is in memory.
-    last_centers: []entities.residency.Center,
-    last_center_count: usize = 0,
-    last_radius: i32 = 0,
-    last_ticking: u64 = std.math.maxInt(u64),
-    last_held: u64 = std.math.maxInt(u64),
     random: Random,
     table: records.Table,
     deaths: []Death,
@@ -213,10 +202,7 @@ pub const Experience = struct {
             .allocator = allocator,
             .orbs = try .init(allocator, deps.entities, kinds),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, "orbs", deps.entities.resident_columns + config.held_columns, &deps.entities.columns_followed),
             .scratch = try allocator.alloc(entities.Id, bound),
-            .centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
-            .last_centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
             .deaths = try allocator.alloc(Death, deps.players.records.len),
             .pickups = try allocator.alloc(Pickup, deps.players.records.len),
             .sounds = try allocator.alloc(Sound, deps.players.records.len),
@@ -231,7 +217,7 @@ pub const Experience = struct {
         @memset(self.sounds, .{});
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
         try deps.entities.addTicker(.init(Experience, self, kinds, batch_max));
-        try deps.entities.addColumnHolder(.init(Experience, self, columnLoaded, columnUnloaded));
+        try deps.entities.addColumnHolder(.init(Experience, self, loadColumn, unloadColumn));
         try self.orbs.register();
         return self;
     }
@@ -452,7 +438,6 @@ pub const Experience = struct {
         const created = try self.deps.entities.reserveIds(1);
         assert(created == expected);
         try self.orbs.add(expected, body, .{ .orb = .{ .value = value } }, shape);
-        try self.residency.hold(entities.space.columnOf(world, body.position));
     }
 
     /// An orb went: its body and place go now, its record when no client knows of it.
@@ -505,7 +490,6 @@ pub const Experience = struct {
         // Orbs hurt to death between ticks.
         try self.forgetRetired();
         // Where nothing follows the loaded domain, orbs follow the players themselves.
-        if (!self.deps.entities.columns_followed) try self.refresh();
     }
 
     /// Orbs next in the tick order, held together as they tick, as a merge may take another.
@@ -540,41 +524,6 @@ pub const Experience = struct {
     /// Orbs a run holds at once.
     const batch_max = 16;
 
-    /// Orbs in memory are those near players, out to their view and one more, and those of
-    /// the columns that tick.
-    pub fn refresh(self: *Experience) !void {
-        var center_count: usize = 0;
-        var radius: i32 = 1;
-        for (self.deps.players.activeSlots()) |at| {
-            const player = self.deps.players.records[at];
-            if (player.stage != .ready) continue;
-            const column = entities.space.columnOf(player.world, .{ player.position.x, player.position.y, player.position.z });
-            self.centers[center_count] = .{ .world = column.world, .x = column.x, .z = column.z };
-            center_count += 1;
-            radius = @max(radius, self.deps.players.viewDistanceOf(player) + 1);
-        }
-        const centers = self.centers[0..center_count];
-        if (radius == self.last_radius and self.places.ticking_revision == self.last_ticking and self.residency.held == self.last_held and
-            std.mem.eql(u8, std.mem.sliceAsBytes(centers), std.mem.sliceAsBytes(self.last_centers[0..self.last_center_count]))) return;
-        @memcpy(self.last_centers[0..center_count], centers);
-        self.last_center_count = center_count;
-        self.last_radius = radius;
-        self.last_ticking = self.places.ticking_revision;
-        try self.residency.refresh(centers, radius, self.places.tickingColumns(), self, unloadColumn, loadColumn);
-        self.last_held = self.residency.held;
-    }
-
-    /// The loaded domain brought a column in: its orbs come back from the store.
-    fn columnLoaded(self: *Experience, column: entities.Column) anyerror!void {
-        if (try self.residency.enter(column)) try self.loadColumn(column);
-    }
-
-    /// The loaded domain let a column go: its orbs go to the store.
-    fn columnUnloaded(self: *Experience, column: entities.Column) anyerror!void {
-        try self.unloadColumn(column);
-        _ = self.residency.leave(column);
-    }
-
     fn unloadColumn(self: *Experience, column: entities.Column) anyerror!void {
         var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
         var leaving_count: usize = 0;
@@ -599,10 +548,12 @@ pub const Experience = struct {
             const found = try reader.next(&rows);
             if (found.len == 0) break;
             for (found) |row| {
+                // Still in memory, moved to another column since it was saved: its record was left behind.
+                if (self.orbs.contains(row.id)) continue;
                 if (row.value.len != record_bytes and row.value.len != entities.encoded_bytes + Orb.encoded_size_3) return error.CorruptExperienceOrb;
                 const body = try entities.decode(row.value[0..entities.encoded_bytes]);
                 const orb = try Orb.decode(row.value[entities.encoded_bytes..]);
-                if (self.orbs.contains(row.id) or body.kind != kind) return error.CorruptExperienceOrb;
+                if (body.kind != kind) return error.CorruptExperienceOrb;
                 if (!entities.valid(body)) return error.InvalidEntity;
                 try self.orbs.add(row.id, body, .{ .orb = orb, .stored = column, .dirty = false }, shape);
             }

@@ -1,7 +1,7 @@
-//! Entities follow the domains. Those of columns simulated tick, and those of every column loaded
-//! are in memory: a column coming in has its entities read from the store before it ticks, and one
-//! leaving has them written there after it stops. Columns change only as the domains move, before
-//! any entity ticks.
+//! Entities follow the domains. Those of every column loaded are in memory: a column coming in has
+//! them read from the store, and one leaving has them written there. Those of the columns in view
+//! are in the tick order, and take their turns where columns are simulated. Columns change only as
+//! the domains move, before any entity ticks.
 
 const std = @import("std");
 const entities = @import("entities");
@@ -21,26 +21,29 @@ pub const EntityColumns = struct {
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*EntityColumns {
         const self = try allocator.create(EntityColumns);
         self.* = .{ .deps = deps };
-        deps.entities.columns_followed = true;
-        // Kinds size their resident columns by the loaded domain, so they start after this does.
-        // Kinds already started hold the default: enough, as a test with few players has it, or
-        // too few for the columns players load.
-        const loaded = deps.domains.view.capacity();
-        if (deps.entities.holder_count != 0) {
-            if (loaded > deps.entities.resident_columns) return error.EntityColumnsAfterKinds;
-        } else deps.entities.resident_columns = loaded;
+        deps.entities.places.reaching = .{ .context = deps.domains, .function = reach };
         return self;
+    }
+
+    fn reach(context: *anyopaque, column: entities.Column) entities.Reach {
+        const domains: *const Domains = @ptrCast(@alignCast(context));
+        if (!domains.view.reached(column, .ordered)) return .out;
+        return if (domains.ticks(column)) .simulated else .ordered;
     }
 
     pub fn tick(self: *EntityColumns) !void {
         const simulation = &self.deps.domains.simulation;
         const view = &self.deps.domains.view;
         const places = &self.deps.entities.places;
-        // Ticking no more before they unload, and loaded before they tick.
-        for (simulation.stopped(.entities)) |change| try places.changeTicking(&.{}, &.{change.column});
+        for (simulation.stopped(.entities)) |change| try places.simulateColumns(&.{change.column}, false);
+        for (view.stopped(.ordered)) |change| try places.orderColumns(&.{change.column}, false);
         for (view.stopped(.loaded)) |change| try self.deps.entities.columnsChanged(&.{}, &.{change.column});
+        // Whatever kinds a column holds, its entities join together, once all are there.
+        places.arriving = true;
         for (view.started(.loaded)) |change| try self.deps.entities.columnsChanged(&.{change.column}, &.{});
-        for (simulation.started(.entities)) |change| try places.changeTicking(&.{change.column}, &.{});
+        places.arriving = false;
+        for (view.started(.ordered)) |change| try places.orderColumns(&.{change.column}, true);
+        for (simulation.started(.entities)) |change| try places.simulateColumns(&.{change.column}, true);
         try self.sweep();
     }
 

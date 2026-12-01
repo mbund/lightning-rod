@@ -197,7 +197,7 @@ pub const Core = struct {
     pub fn addRow(self: *Core, slot: u32, dormant: bool) !Spot {
         const entry = self.directory.entry(slot);
         assert(entry.block == none);
-        if (dormant or entry.sequence == 0) {
+        if (dormant or entry.paused or entry.sequence == 0) {
             // Awake in the order, it comes back at its place at `maintain`.
             const back = entry.sequence != 0 and entry.awake;
             const at = try self.appendDormant(slot, entry.sequence, back);

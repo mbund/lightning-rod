@@ -18,6 +18,14 @@ pub const Shape = space_module.Shape;
 pub const Kinds = space_module.Kinds;
 pub const Order = order_module.Order;
 
+/// Whether a column's entities are in the tick order, and whether they take their turns.
+pub const Reach = enum { out, ordered, simulated };
+
+pub const Reaching = struct {
+    context: *anyopaque,
+    function: *const fn (*anyopaque, Column) Reach,
+};
+
 /// Told of an entity that stopped ticking, as its column did or it moved out of one that ticks.
 pub const Stopped = struct {
     context: *anyopaque,
@@ -27,14 +35,15 @@ pub const Stopped = struct {
 pub const Places = struct {
     space: Space,
     order: Order,
-    /// Columns starting, sorted to start in order, and a starting column's entities, sorted to join.
-    joining: pool_module.Array(Column),
+    /// A column's entities, sorted to join the order.
     starting: pool_module.Array(space_module.Entry),
     /// Told when entities of their kinds stop.
     stopped: [max_watchers]Watcher = undefined,
     stopped_count: usize = 0,
-    /// Rises whenever a column starts or stops ticking.
-    ticking_revision: u64 = 0,
+    /// How far columns are reached, every one simulated without.
+    reaching: ?Reaching = null,
+    /// While a column's entities come into memory: they join once all are there, in their order.
+    arriving: bool = false,
     /// The kinds whose entities join and leave the tick order as their columns start and stop
     /// ticking. Kinds that keep their own turns, as projectiles do, and subjects that only are
     /// somewhere, as players are, are not among them.
@@ -54,44 +63,29 @@ pub const Places = struct {
         return .{
             .space = try .init(allocator, pool, directory),
             .order = try .init(allocator, pool, directory),
-            .joining = try .init(allocator, pool),
             .starting = try .init(allocator, pool),
         };
     }
 
+    fn reach(self: *const Places, column: Column) Reach {
+        const reaching = self.reaching orelse return .simulated;
+        return reaching.function(reaching.context, column);
+    }
+
+    /// Whether a column's entities take their turns.
     pub fn ticks(self: *const Places, column: Column) bool {
-        const index = self.space.indexOf(column) orelse return false;
-        return self.space.data(index).ticking;
+        return self.reach(column) == .simulated;
     }
 
-    /// The columns whose entities tick, in order.
-    pub fn tickingColumns(self: *const Places) TickingColumns {
-        return .{ .space = &self.space };
-    }
-
-    pub const TickingColumns = struct {
-        space: *const Space,
-        at: usize = 0,
-
-        pub fn next(self: *TickingColumns) ?Column {
-            while (self.at < self.space.columnCount()) {
-                const held = self.space.columnAt(self.at);
-                self.at += 1;
-                if (held.ticking) return held.column;
-            }
-            return null;
-        }
-    };
-
-    /// A new entity, or one come into memory: placed, and in a ticking column it ticks from
+    /// A new entity, or one come into memory: placed, and in an ordered column it has a place from
     /// the next tick on.
     pub fn insert(self: *Places, entity: Id, world: u32, position: [3]f64, shape: Shape) !void {
         try self.space.insert(entity, world, position, shape);
-        if (self.ticks(space_module.columnOf(world, position))) _ = try self.order.join(entity);
+        if (!self.arriving) try self.settle(self.space.directory.slotOf(entity).?, self.reach(space_module.columnOf(world, position)));
     }
 
-    /// An entity moved. Into a column that does not tick, it stops at once; back into one, it
-    /// joins last.
+    /// An entity moved. Out of the ordered columns it leaves the order, and back in one it joins
+    /// last. Where columns are not simulated its turns are passed over.
     pub fn moveById(self: *Places, entity: Id, world: u32, position: [3]f64) !void {
         return self.move(self.space.directory.slotOf(entity) orelse return error.NotPlaced, world, position);
     }
@@ -100,15 +94,26 @@ pub const Places = struct {
     pub fn move(self: *Places, slot: u32, world: u32, position: [3]f64) !void {
         const entry = self.space.directory.entry(slot);
         if (entry.space_column == directory_module.none) return error.NotPlaced;
-        const entity = entry.id;
         const was = self.space.data(entry.space_column).column;
-        const ticked = self.ticks(was);
         try self.space.move(slot, world, position);
         const to = space_module.columnOf(world, position);
         if (std.meta.eql(was, to)) return;
-        const ticking_now = self.ticks(to);
-        if (ticking_now == ticked) return;
-        if (ticking_now) _ = try self.order.join(entity) else self.stopOne(entity);
+        try self.settle(slot, self.reach(to));
+    }
+
+    /// Gives an entity the place in the order that the reach of its column asks for.
+    fn settle(self: *Places, slot: u32, to: Reach) !void {
+        switch (to) {
+            .out => self.stopOne(slot),
+            .ordered => {
+                _ = try self.order.joinSlot(slot);
+                self.pauseOne(slot);
+            },
+            .simulated => {
+                _ = try self.order.joinSlot(slot);
+                try self.order.resumeSlot(slot);
+            },
+        }
     }
 
     /// A kind keeps its own turns: its entities are left out of the columns' ticking.
@@ -124,79 +129,57 @@ pub const Places = struct {
         self.space.remove(entity);
     }
 
-    /// Columns began and stopped ticking, as the domains say. Entities of one that stops leave
-    /// the order; those of one that starts join it at the end, by section and then as they
-    /// entered it, as vanilla's chunks do. Vanilla's order across chunks that start together is
-    /// not fixed; this one is.
-    pub fn changeTicking(self: *Places, entered: []const Column, left: []const Column) !void {
-        for (left) |column| {
-            const index = self.space.indexOf(column) orelse continue;
-            if (!self.space.data(index).ticking) continue;
+    /// Columns' entities are in the order from now on, joined by section and then as they entered it,
+    /// as vanilla's chunks do, or out of it. Vanilla's order across chunks that start together is
+    /// not fixed; this one is the order given.
+    pub fn orderColumns(self: *Places, columns: []const Column, on: bool) !void {
+        for (columns) |column| {
+            if (self.space.indexOf(column) == null) continue;
             var walk = self.space.entries(column, self.following);
-            while (walk.next()) |entry| self.stopOne(entry.id);
-            self.space.data(index).ticking = false;
-            self.space.releaseColumn(index);
-            self.ticking_revision += 1;
+            if (!on) {
+                while (walk.next()) |entry| self.stopOne(entry.slot);
+                continue;
+            }
+            var held: usize = 0;
+            while (walk.next()) |entry| {
+                try self.starting.ensure(held + 1);
+                self.starting.at(held).* = entry;
+                held += 1;
+            }
+            const Sort = struct {
+                values: *pool_module.Array(space_module.Entry),
+                pub fn lessThan(sort: @This(), a: usize, b: usize) bool {
+                    return space_module.before(sort.values.at(a).*, sort.values.at(b).*);
+                }
+                pub fn swap(sort: @This(), a: usize, b: usize) void {
+                    std.mem.swap(space_module.Entry, sort.values.at(a), sort.values.at(b));
+                }
+            };
+            std.sort.pdqContext(0, held, Sort{ .values = &self.starting });
+            const to = self.reach(column);
+            for (0..held) |at| try self.settle(self.starting.at(at).slot, to);
         }
-        try self.joining.ensure(entered.len);
-        for (entered, 0..) |column, at| self.joining.at(at).* = column;
-        sortColumns(&self.joining, entered.len);
-        for (0..entered.len) |at| {
-            const column = self.joining.at(at).*;
-            const index = try self.space.ensureColumn(column);
-            if (self.space.data(index).ticking) continue;
-            self.space.data(index).ticking = true;
-            self.ticking_revision += 1;
-            try self.startTicking(column);
+    }
+
+    /// Columns' entities take their turns from now on, or are passed over at them.
+    pub fn simulateColumns(self: *Places, columns: []const Column, on: bool) !void {
+        for (columns) |column| {
+            if (self.space.indexOf(column) == null) continue;
+            var walk = self.space.entries(column, self.following);
+            while (walk.next()) |entry| if (on) try self.order.resumeSlot(entry.slot) else self.pauseOne(entry.slot);
         }
     }
 
-    fn sortColumns(columns: *pool_module.Array(Column), count: usize) void {
-        if (columns.run(0, count)) |values| return std.sort.pdq(Column, values, {}, columnBefore);
-        const Sort = struct {
-            values: *pool_module.Array(Column),
-            pub fn lessThan(sort: @This(), a: usize, b: usize) bool {
-                return columnBefore({}, sort.values.at(a).*, sort.values.at(b).*);
-            }
-            pub fn swap(sort: @This(), a: usize, b: usize) void {
-                std.mem.swap(Column, sort.values.at(a), sort.values.at(b));
-            }
-        };
-        std.sort.pdqContext(0, count, Sort{ .values = columns });
+    fn stopOne(self: *Places, slot: u32) void {
+        self.pauseOne(slot);
+        self.order.leaveSlot(slot);
     }
 
-    fn columnBefore(_: void, a: Column, b: Column) bool {
-        if (a.world != b.world) return a.world < b.world;
-        if (a.x != b.x) return a.x < b.x;
-        return a.z < b.z;
-    }
-
-    fn startTicking(self: *Places, column: Column) !void {
-        var held: usize = 0;
-        var walk = self.space.entries(column, self.following);
-        while (walk.next()) |entry| {
-            try self.starting.ensure(held + 1);
-            self.starting.at(held).* = entry;
-            held += 1;
-        }
-        const Sort = struct {
-            values: *pool_module.Array(space_module.Entry),
-            pub fn lessThan(sort: @This(), a: usize, b: usize) bool {
-                return space_module.before(sort.values.at(a).*, sort.values.at(b).*);
-            }
-            pub fn swap(sort: @This(), a: usize, b: usize) void {
-                std.mem.swap(space_module.Entry, sort.values.at(a), sort.values.at(b));
-            }
-        };
-        std.sort.pdqContext(0, held, Sort{ .values = &self.starting });
-        for (0..held) |at| _ = try self.order.join(self.starting.at(at).id);
-    }
-
-    fn stopOne(self: *Places, entity: Id) void {
-        if (self.order.sequenceOf(entity) == null) return;
-        self.order.leave(entity);
-        const kind = self.space.get(entity).?.shape.kind;
-        for (self.stopped[0..self.stopped_count]) |watcher| if (watcher.kinds.has(kind)) watcher.hook.function(watcher.hook.context, entity);
+    fn pauseOne(self: *Places, slot: u32) void {
+        const entry = self.space.directory.entry(slot);
+        if (entry.sequence == 0 or entry.paused) return;
+        self.order.pauseSlot(slot);
+        for (self.stopped[0..self.stopped_count]) |watcher| if (watcher.kinds.has(entry.kind)) watcher.hook.function(watcher.hook.context, entry.id);
     }
 };
 
@@ -219,7 +202,16 @@ fn passIds(places: *Places, table: *TestTable, output: []Id) ![]Id {
     return output[0..n];
 }
 
-test "entities tick in their columns' order as columns start, and stop as they move out" {
+const TestReach = struct {
+    columns: [2]Reach = @splat(.out),
+
+    fn of(context: *anyopaque, column: Column) Reach {
+        const self: *TestReach = @ptrCast(@alignCast(context));
+        return if (column.x >= 0 and column.x < 2) self.columns[@intCast(column.x)] else .out;
+    }
+};
+
+test "entities join in their columns' order, keep their place while passed over, and leave as they move out" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var pool = try pool_module.Pool.init(arena.allocator(), 64 * pool_module.page_bytes);
@@ -227,6 +219,8 @@ test "entities tick in their columns' order as columns start, and stop as they m
     var places = try Places.init(arena.allocator(), &pool, &directory);
     var table = try TestTable.init(arena.allocator(), &pool, &directory);
     try places.order.addTable(item.kind, &table.core);
+    var reach: TestReach = .{};
+    places.reaching = .{ .context = &reach, .function = TestReach.of };
     const a: Column = .{ .world = 0, .x = 0, .z = 0 };
     const b: Column = .{ .world = 0, .x = 1, .z = 0 };
     // Section 4 entered before section 0: section 0 comes first when the column starts.
@@ -237,16 +231,43 @@ test "entities tick in their columns' order as columns start, and stop as they m
     }
     var buffer: [8]Id = undefined;
     try testing.expectEqualSlices(Id, &.{}, try passIds(&places, &table, &buffer));
-    try places.changeTicking(&.{ b, a }, &.{});
+    reach.columns = .{ .ordered, .simulated };
+    try places.orderColumns(&.{ a, b }, true);
+    try testing.expectEqualSlices(Id, &.{3}, try passIds(&places, &table, &buffer));
+    // Only passed over, those of the first column joined before that one.
+    reach.columns[0] = .simulated;
+    try places.simulateColumns(&.{a}, true);
     try testing.expectEqualSlices(Id, &.{ 2, 1, 3 }, try passIds(&places, &table, &buffer));
-    // Into a column that does not tick it stops; back, it joins last.
+    // Passed over, waking changes nothing and the place stays.
+    reach.columns[0] = .ordered;
+    try places.simulateColumns(&.{a}, false);
+    try places.order.wake(2);
+    try testing.expectEqualSlices(Id, &.{3}, try passIds(&places, &table, &buffer));
+    try places.moveById(2, 0, .{ 18, 3, 1 });
+    try testing.expectEqualSlices(Id, &.{ 2, 3 }, try passIds(&places, &table, &buffer));
+    try places.moveById(2, 0, .{ 2, 3, 1 });
+    reach.columns[0] = .simulated;
+    try places.simulateColumns(&.{a}, true);
+    try testing.expectEqualSlices(Id, &.{ 2, 1, 3 }, try passIds(&places, &table, &buffer));
+    // Out of the ordered columns it leaves, and back it joins last.
     try places.moveById(2, 0, .{ 90, 3, 1 });
     try testing.expectEqualSlices(Id, &.{ 1, 3 }, try passIds(&places, &table, &buffer));
     try places.moveById(2, 0, .{ 2, 3, 1 });
     try testing.expectEqualSlices(Id, &.{ 1, 3, 2 }, try passIds(&places, &table, &buffer));
-    try places.changeTicking(&.{}, &.{a});
+    reach.columns[0] = .out;
+    try places.orderColumns(&.{a}, false);
     try testing.expectEqualSlices(Id, &.{3}, try passIds(&places, &table, &buffer));
+    // Arriving, nothing joins until its column does, whichever kind came first.
+    places.arriving = true;
+    const slot = try directory.add(4, item.kind);
+    try places.insert(4, 0, .{ 3, 0, 3 }, item);
+    try table.add(slot, .{ .value = 0 }, false);
+    places.arriving = false;
+    try testing.expectEqual(null, places.order.sequenceOf(4));
+    reach.columns[0] = .simulated;
+    try places.orderColumns(&.{a}, true);
+    try testing.expectEqualSlices(Id, &.{ 3, 2, 4, 1 }, try passIds(&places, &table, &buffer));
     places.remove(3);
-    try testing.expectEqualSlices(Id, &.{}, try passIds(&places, &table, &buffer));
-    try testing.expectEqual(@as(usize, 2), places.space.count());
+    try testing.expectEqualSlices(Id, &.{ 2, 4, 1 }, try passIds(&places, &table, &buffer));
+    try testing.expectEqual(@as(usize, 3), places.space.count());
 }

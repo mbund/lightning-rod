@@ -28,6 +28,8 @@ pub const Entry = struct {
     sequence: u64 = 0,
     awake: bool = false,
     slept: u32 = 0,
+    /// Whether its turns are passed over where it is, its place kept: it neither sleeps nor wakes.
+    paused: bool = false,
     /// Where it is in the space: its column's index, and the block and row there, the column
     /// none while it is not placed.
     space_column: u32 = none,

@@ -357,7 +357,6 @@ pub const Projectiles = struct {
     /// Columns that stopped ticking with stuck arrows in them, and the tick they stopped on.
     frozen_columns: std.AutoHashMapUnmanaged(DomainColumn, u64),
     /// Whether every projectile kept was brought in at once, where nothing follows the loaded domain.
-    loaded_all: bool = false,
     frozen_limit: usize,
     frozen_changed: bool = false,
     /// The runs before this one, oldest first, and the tick this one began at.
@@ -661,12 +660,6 @@ pub const Projectiles = struct {
         };
     }
 
-    /// Where nothing follows the loaded domain, every projectile kept comes into memory at once.
-    fn loadAll(self: *Projectiles) !void {
-        var reader: entities.durable.ColumnReader(@sizeOf(Projectile)) = .all(self.table, record_prefix);
-        try self.loadRows(&reader);
-    }
-
     /// A column came into memory: its projectiles come back from the store, in id order, as each
     /// joined when shot. One still in memory, its record left behind, is passed over.
     fn loadColumn(self: *Projectiles, column: entities.Column) anyerror!void {
@@ -787,9 +780,8 @@ pub const Projectiles = struct {
     /// where nothing does.
     pub fn forgetAll(self: *Projectiles) !void {
         const columns = self.restart_columns;
-        const followed = self.deps.entities.columns_followed;
         var column_count: usize = 0;
-        if (followed) for (self.recordIds()) |entity| {
+        for (self.recordIds()) |entity| {
             const kept = (try self.records.get(entity)).?;
             const projectile: *const Projectile = @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
             const column = entities.space.columnOf(projectile.world, projectile.position);
@@ -800,7 +792,7 @@ pub const Projectiles = struct {
                 columns[column_count] = column;
                 column_count += 1;
             }
-        };
+        }
         try self.checkpoint(self.deps.storage);
         self.records.clear();
         self.index.clear();
@@ -819,7 +811,6 @@ pub const Projectiles = struct {
 
     /// A restart's second half: what `forgetAll` let go comes back from the store.
     pub fn loadAgain(self: *Projectiles) !void {
-        if (!self.deps.entities.columns_followed) return self.loadAll();
         const columns = self.restart_columns[0..self.restart_count];
         std.sort.pdq(entities.Column, columns, {}, columnBefore);
         for (columns) |column| try self.loadColumn(column);
@@ -1123,8 +1114,6 @@ pub const Projectiles = struct {
     /// went, came due or were woken by edits are seen to; sleepers due this tick wake to take
     /// their turns.
     pub fn prepareTick(self: *Projectiles) !void {
-        if (!self.loaded_all and !self.deps.entities.columns_followed) try self.loadAll();
-        self.loaded_all = true;
         self.active = false;
         self.now += 1;
         self.height_world = null;

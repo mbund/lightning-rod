@@ -125,15 +125,16 @@ pub fn benchmark() !void {
         failing.fail_index = std.math.maxInt(usize);
         // A restart: every entity's memory afresh, items coming back from the store.
         const restored_bodies = try entities.Entities.init(allocator, io, .{}, bodies.deps);
-        // The columns ticking now; the player stands still, so they stay.
-        var ticking = domains.simulation.iterator(.entities);
-        while (ticking.next()) |change| try restored_bodies.places.changeTicking(&.{change.column}, &.{});
+        restored_bodies.places.reaching = bodies.places.reaching;
         var restored_deps = dropped.deps;
         restored_deps.entities = restored_bodies;
         const restored = try ItemEntities.init(allocator, io, .{}, restored_deps);
         tick.deps.dropped = restored;
         tick.deps.entities = restored_bodies;
         try restored_bodies.addTicker(tick.ticker());
+        // The player stands still, so the columns loaded stay: their items come back from the store.
+        var loaded = domains.view.iterator(.loaded);
+        while (loaded.next()) |change| try restored_bodies.columnsChanged(&.{change.column}, &.{});
         failing.fail_index = failing.alloc_index;
         const restored_reads = ownership.items.metrics.reads.value();
         const restored_acquisitions = ownership.items.metrics.acquired.value();

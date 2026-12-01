@@ -22,9 +22,8 @@ pub const Feet = space.Feet;
 pub const Boxed = space.Boxed;
 pub const places = @import("places.zig");
 pub const Places = places.Places;
+pub const Reach = places.Reach;
 pub const durable = @import("durable.zig");
-pub const residency = @import("residency.zig");
-pub const Residency = residency.Residency;
 pub const extras = @import("extras.zig");
 pub const pool = @import("pool.zig");
 pub const Pool = pool.Pool;
@@ -200,14 +199,9 @@ pub const Entities = struct {
     tickers: [max_tickers]Ticker = undefined,
     ticker_count: usize = 0,
     ticker_of: [Kinds.max_kinds]u8 = @splat(no_ticker),
-    /// The kinds whose entities follow the loaded columns, and whether anything tells them of the
-    /// loaded domain, as `EntityColumns` does.
+    /// The kinds whose entities come into memory and leave it with their columns.
     holders: [max_holders]ColumnHolder = undefined,
     holder_count: usize = 0,
-    columns_followed: bool = false,
-    /// Columns whose entities may be in memory at once: as many as the loaded domain holds, which
-    /// `EntityColumns` sets before any kind sizes its tables by it.
-    resident_columns: usize = 16384,
 
     const max_tickers = 8;
     const no_ticker = std.math.maxInt(u8);

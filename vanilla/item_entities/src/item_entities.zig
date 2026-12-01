@@ -26,9 +26,6 @@ pub const ItemEntities = struct {
         /// Whether resting items sleep. Off, every one ticks every tick, which sleeping must
         /// match.
         sleep: bool = true,
-        /// Columns holding items beyond those the loaded domain brings in, as for items made where no
-        /// player loads the world. The loaded domain's own come from the players' configuration.
-        held_columns: usize = 1024,
     };
 
     pub const Column = entities.Column;
@@ -215,7 +212,6 @@ pub const ItemEntities = struct {
     /// Where every entity in memory is, the order they tick in, and the columns that tick,
     /// shared by every kind.
     places: *entities.Places,
-    residency: entities.Residency,
     /// The items asleep, their ids side by side: what walks over sleepers each tick reads.
     asleep_slots: entities.pool.IndexSet,
     /// Room for the slots of sleepers due at once, which the space's wheel gives.
@@ -235,8 +231,8 @@ pub const ItemEntities = struct {
     /// The runs before this one, oldest first, and the tick this one began at.
     sessions: entities.durable.Runs,
     session_start: u64 = 0,
-    /// Room for the columns held, for a restart to load again.
-    restart_columns: []Column,
+    /// Room for the columns holding any, for a restart to load again.
+    restart_columns: entities.Array(Column),
 
     const record_prefix = 0x30;
     /// Each run of the server's span of the items' clock, kept under the tick it began at with the tick of
@@ -309,16 +305,15 @@ pub const ItemEntities = struct {
             .due_slots = try allocator.alloc(u32, bound),
             .scratch = try allocator.alloc(entities.Id, bound),
             .merge_nearby = try allocator.alloc(entities.space.Entry, 1024),
-            .restart_columns = try allocator.alloc(Column, deps.entities.resident_columns + config.held_columns),
+            .restart_columns = try .init(allocator, &deps.entities.pool),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, "items", deps.entities.resident_columns + config.held_columns, &deps.entities.columns_followed),
             .sleep = config.sleep,
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .sessions = try .init(allocator, records.Table.init(deps.storage, deps.record_workspaces.resources), session_prefix, entities.durable.Runs.room),
         };
         try deps.entities.declare(.{ .kinds = kinds, .sleeps = true, .tracking_range = 6 * 16 });
         try self.places.watchStopping(kinds, .{ .context = self, .function = stoppedTicking });
-        try deps.entities.addColumnHolder(.init(ItemEntities, self, columnLoaded, columnUnloaded));
+        try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumn, unloadColumn));
         try self.items.register();
         return self;
     }
@@ -395,7 +390,6 @@ pub const ItemEntities = struct {
             // Made in a ticking chunk, it ticks from the next tick on.
             try self.items.add(entity.*, body, .{ .metadata = request.metadata }, shape);
             self.markDirty(self.items.slotOf(entity.*).?);
-            try self.residency.hold(entities.space.columnOf(request.world, request.position));
             self.changes.insert(self.items.slotOf(entity.*).?);
             try self.arrived(entity.*, request.world, request.position, request.metadata);
         }
@@ -871,23 +865,6 @@ pub const ItemEntities = struct {
         if (item.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
     }
 
-    /// Keeps in memory the items of the columns near the centers, out to `radius`, and of the
-    /// others named; the rest go to the store, and come back as they come near.
-    pub fn refresh(self: *ItemEntities, centers: []const entities.residency.Center, radius: i32, also: anytype) !void {
-        try self.residency.refresh(centers, radius, also, self, unloadColumn, loadColumn);
-    }
-
-    /// The loaded domain brought a column in: its items come back from the store.
-    fn columnLoaded(self: *ItemEntities, column: entities.Column) anyerror!void {
-        if (try self.residency.enter(column)) try self.loadColumn(column);
-    }
-
-    /// The loaded domain let a column go: its items go to the store.
-    fn columnUnloaded(self: *ItemEntities, column: entities.Column) anyerror!void {
-        try self.unloadColumn(column);
-        _ = self.residency.leave(column);
-    }
-
     fn unloadColumn(self: *ItemEntities, column: Column) anyerror!void {
         return self.dropColumn(column, true);
     }
@@ -923,23 +900,12 @@ pub const ItemEntities = struct {
     /// held let go unwritten, the clock read back, and the columns loaded again from the store.
     pub fn restart(self: *ItemEntities) !void {
         try self.checkpoint(self.deps.storage);
-        var held_count: usize = 0;
-        var held = self.residency.loaded.keyIterator();
-        while (held.next()) |column| {
-            self.restart_columns[held_count] = column.*;
-            held_count += 1;
-        }
-        const columns = self.restart_columns[0..held_count];
-        std.sort.pdq(Column, columns, {}, columnBefore);
-        for (columns) |column| try self.dropColumn(column, false);
+        self.restart_columns.reset();
+        for (0..self.places.space.columnCount()) |at| _ = try self.restart_columns.append(self.places.space.columnAt(at).column);
+        const held = self.restart_columns.len;
+        for (0..held) |at| try self.dropColumn(self.restart_columns.at(at).*, false);
         try self.recover();
-        for (columns) |column| try self.loadColumn(column);
-    }
-
-    fn columnBefore(_: void, a: Column, b: Column) bool {
-        if (a.world != b.world) return a.world < b.world;
-        if (a.x != b.x) return a.x < b.x;
-        return a.z < b.z;
+        for (0..held) |at| try self.loadColumn(self.restart_columns.at(at).*);
     }
 
     fn loadColumn(self: *ItemEntities, column: Column) anyerror!void {
@@ -949,6 +915,8 @@ pub const ItemEntities = struct {
             const found = try reader.next(&found_rows);
             if (found.len == 0) break;
             for (found) |row| {
+                // Still in memory, moved to another column since it was saved: its record was left behind.
+                if (self.items.contains(row.id)) continue;
                 const slept = row.value.len == stored_bytes;
                 if (!slept and row.value.len != record_bytes and row.value.len != entities.encoded_bytes + Metadata.encoded_size_3) return error.Corrupt;
                 var body = try entities.decode(row.value[0..entities.encoded_bytes]);
@@ -960,7 +928,6 @@ pub const ItemEntities = struct {
                     if (through < tail.since) return error.Corrupt;
                     restFor(&body, &metadata, tail.given, tail.speed, tail.friction, through - tail.since);
                 }
-                if (self.items.contains(row.id)) return error.Corrupt;
                 if (!entities.valid(body)) return error.InvalidEntity;
                 try self.items.add(row.id, body, .{ .metadata = metadata, .stored = column, .dirty = false }, shape);
                 self.changes.insert(self.items.slotOf(row.id).?);

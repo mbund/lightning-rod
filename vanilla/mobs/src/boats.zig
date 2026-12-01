@@ -41,9 +41,6 @@ pub const Boats = struct {
     pub const id = "minecraft:boats";
     pub const Configuration = struct {
         seed: u64 = 0x626f617473,
-        /// Columns holding boats beyond those the loaded domain brings in, as for boats made where no
-        /// player loads the world. The loaded domain's own come from the players' configuration.
-        held_columns: usize = 1024,
     };
     pub const Dependencies = struct {
         entities: *entities.Entities,
@@ -226,15 +223,8 @@ pub const Boats = struct {
     kinds: entities.Kinds,
     boats: entities.BodyTable(Stored),
     places: *entities.Places,
-    residency: entities.Residency,
     /// Room to copy ids into, for passes that change what they pass over.
     scratch: []entities.Id,
-    centers: []entities.residency.Center,
-    last_centers: []entities.residency.Center,
-    last_center_count: usize = 0,
-    last_radius: i32 = 0,
-    last_ticking: u64 = std.math.maxInt(u64),
-    last_held: u64 = std.math.maxInt(u64),
     /// Seeds for new boats' randoms, as RandomSupport.generateUniqueSeed gives each entity its own.
     seeds: std.Random.DefaultPrng,
     table: records.Table,
@@ -282,10 +272,7 @@ pub const Boats = struct {
             .kinds = kinds,
             .boats = try .init(allocator, deps.entities, kinds),
             .places = &deps.entities.places,
-            .residency = try .init(allocator, "boats", deps.entities.resident_columns + config.held_columns, &deps.entities.columns_followed),
             .scratch = try allocator.alloc(entities.Id, bound),
-            .centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
-            .last_centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
             .seeds = .init(config.seed),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .retired = try allocator.alloc(entities.Id, bound),
@@ -298,7 +285,7 @@ pub const Boats = struct {
         // EntityType's clientTrackingRange of 10 chunks.
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
         try deps.entities.addTicker(.init(Boats, self, kinds, 1));
-        try deps.entities.addColumnHolder(.init(Boats, self, columnLoaded, columnUnloaded));
+        try deps.entities.addColumnHolder(.init(Boats, self, loadColumn, unloadColumn));
         try self.boats.register();
         // AbstractBoat: canBeCollidedWith, isPushable and isPickable while it is in the world, and
         // its own push.
@@ -350,7 +337,6 @@ pub const Boats = struct {
         assert(created == entity);
         const boat: Boat = .{ .random = JavaRandom.init(@bitCast(self.seeds.next())), .old_position = request.position };
         try self.boats.add(entity, state, .{ .boat = boat, .model = request.model }, shapeOf(kind));
-        try self.residency.hold(entities.space.columnOf(request.world, request.position));
         self.replicated.insert(self.boats.slotOf(entity).?);
         return entity;
     }
@@ -521,7 +507,6 @@ pub const Boats = struct {
         errdefer self.deps.storage.fail();
         self.now += 1;
         try self.forgetRetired();
-        if (!self.deps.entities.columns_followed) try self.refresh();
     }
 
     /// One boat at a time, as a boat's tick pushes others of its kind.
@@ -1185,39 +1170,6 @@ pub const Boats = struct {
         return sum;
     }
 
-    /// Boats in memory are those near players, out to their view and one more, and those of the
-    /// columns that tick.
-    pub fn refresh(self: *Boats) !void {
-        var center_count: usize = 0;
-        var radius: i32 = 1;
-        for (self.deps.players.activeSlots()) |at| {
-            const player = self.deps.players.records[at];
-            if (player.stage != .ready) continue;
-            const column = entities.space.columnOf(player.world, .{ player.position.x, player.position.y, player.position.z });
-            self.centers[center_count] = .{ .world = column.world, .x = column.x, .z = column.z };
-            center_count += 1;
-            radius = @max(radius, self.deps.players.viewDistanceOf(player) + 1);
-        }
-        const centers = self.centers[0..center_count];
-        if (radius == self.last_radius and self.places.ticking_revision == self.last_ticking and self.residency.held == self.last_held and
-            std.mem.eql(u8, std.mem.sliceAsBytes(centers), std.mem.sliceAsBytes(self.last_centers[0..self.last_center_count]))) return;
-        @memcpy(self.last_centers[0..center_count], centers);
-        self.last_center_count = center_count;
-        self.last_radius = radius;
-        self.last_ticking = self.places.ticking_revision;
-        try self.residency.refresh(centers, radius, self.places.tickingColumns(), self, unloadColumn, loadColumn);
-        self.last_held = self.residency.held;
-    }
-
-    fn columnLoaded(self: *Boats, column: entities.Column) anyerror!void {
-        if (try self.residency.enter(column)) try self.loadColumn(column);
-    }
-
-    fn columnUnloaded(self: *Boats, column: entities.Column) anyerror!void {
-        try self.unloadColumn(column);
-        _ = self.residency.leave(column);
-    }
-
     fn unloadColumn(self: *Boats, column: entities.Column) anyerror!void {
         var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
         var leaving_count: usize = 0;
@@ -1251,10 +1203,12 @@ pub const Boats = struct {
             const found = try reader.next(&rows);
             if (found.len == 0) break;
             for (found) |row| {
+                // Still in memory, moved to another column since it was saved: its record was left behind.
+                if (self.boats.contains(row.id)) continue;
                 if (row.value.len != record_bytes) return error.CorruptBoat;
                 const state = try entities.decode(row.value[0..entities.encoded_bytes]);
                 const saved = try Saved.decode(row.value[entities.encoded_bytes..]);
-                if (self.boats.contains(row.id) or !std.meta.eql(self.modelOf(state.kind), saved.model)) return error.CorruptBoat;
+                if (!std.meta.eql(self.modelOf(state.kind), saved.model)) return error.CorruptBoat;
                 if (!entities.valid(state)) return error.InvalidEntity;
                 const boat: Boat = .{
                     .random = JavaRandom.init(@bitCast(self.seeds.next())),

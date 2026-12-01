@@ -50,14 +50,6 @@ pub const ItemTick = struct {
     };
 
     deps: Dependencies,
-    /// Room to name the players' columns, for what stays in memory.
-    centers: []entities.residency.Center,
-    /// What the last refresh went by: while all of it stands, so does what is in memory.
-    last_centers: []entities.residency.Center,
-    last_center_count: usize = 0,
-    last_radius: i32 = 0,
-    last_ticking: u64 = std.math.maxInt(u64),
-    last_held: u64 = std.math.maxInt(u64),
     /// What went wrong waking sleepers from inside a block notification, told at the next tick.
     failure: ?anyerror = null,
     stepped: u64 = 0,
@@ -80,8 +72,6 @@ pub const ItemTick = struct {
         const self = try allocator.create(ItemTick);
         self.* = .{
             .deps = deps,
-            .centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
-            .last_centers = try allocator.alloc(entities.residency.Center, deps.players.records.len),
             .hazards = try .init(allocator, .{
                 .blocks = deps.physics.deps.blocks,
                 .items = deps.items,
@@ -196,8 +186,6 @@ pub const ItemTick = struct {
     pub fn prepareTick(self: *ItemTick) !void {
         const dropped = self.deps.dropped;
         if (self.failure) |err| return err;
-        // Where nothing follows the loaded domain, items follow the players themselves.
-        if (!self.deps.entities.columns_followed) try self.refresh();
         self.now = dropped.clock.tick + 1;
         // Items tick in the tick order: others reading one know from this whether it has had
         // this tick.
@@ -233,31 +221,6 @@ pub const ItemTick = struct {
 
     pub fn finishTick(self: *ItemTick) !void {
         self.deps.dropped.clock.running = false;
-    }
-
-    /// Items in memory are those near players, out to their view and one more, and those of
-    /// the columns that tick.
-    fn refresh(self: *ItemTick) !void {
-        const dropped = self.deps.dropped;
-        var center_count: usize = 0;
-        var radius: i32 = 1;
-        for (self.deps.players.activeSlots()) |at| {
-            const player = self.deps.players.records[at];
-            if (player.stage != .ready) continue;
-            const column = entities.space.columnOf(player.world, .{ player.position.x, player.position.y, player.position.z });
-            self.centers[center_count] = .{ .world = column.world, .x = column.x, .z = column.z };
-            center_count += 1;
-            radius = @max(radius, self.deps.players.viewDistanceOf(player) + 1);
-        }
-        const centers = self.centers[0..center_count];
-        if (radius == self.last_radius and dropped.places.ticking_revision == self.last_ticking and dropped.residency.held == self.last_held and
-            std.mem.eql(u8, std.mem.sliceAsBytes(centers), std.mem.sliceAsBytes(self.last_centers[0..self.last_center_count]))) return;
-        @memcpy(self.last_centers[0..center_count], centers);
-        self.last_center_count = center_count;
-        self.last_radius = radius;
-        self.last_ticking = dropped.places.ticking_revision;
-        try dropped.refresh(centers, radius, dropped.places.tickingColumns());
-        self.last_held = dropped.residency.held;
     }
 
     fn tickOne(self: *ItemTick, entity: entities.Id, at: u32, sequence: u64) !void {

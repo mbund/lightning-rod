@@ -205,7 +205,6 @@ pub const Mobs = struct {
     effects: world_effects.Effects,
     table: records.Table,
     /// Whether every kept mob was brought in at once, where nothing follows the loaded domain.
-    loaded_all: bool = false,
     air_state: u16,
     /// The working memory of path searches, one at a time on the simulation thread.
     search: pathfinding.Search,
@@ -750,8 +749,6 @@ pub const Mobs = struct {
     /// and what idle mobs look for is noted.
     pub fn prepareTick(self: *Mobs) !void {
         if (self.failure) |err| return err;
-        if (!self.loaded_all and !self.deps.entities.columns_followed) try self.loadAll();
-        self.loaded_all = true;
         self.tickViews(true);
         try self.noteHeldFood();
         try self.answerEdits();
@@ -2371,17 +2368,6 @@ pub const Mobs = struct {
         if (self.deps.worlds.get(restored.motion.world) == null) return error.CorruptMob;
         _ = try self.insert(restored);
         self.trackingOf(self.slotOf(entity).?).stored = .{ .column = column, .kept = true };
-    }
-
-    /// Where nothing follows the loaded domain, every mob kept comes into memory at once.
-    fn loadAll(self: *Mobs) !void {
-        var reader: entities.durable.ColumnReader(encoded_size) = .all(self.table, record_prefix);
-        var rows: [16]entities.durable.ColumnReader(encoded_size).Row = undefined;
-        while (true) {
-            const found = try reader.next(&rows);
-            if (found.len == 0) return;
-            for (found, reader.keys[0..found.len]) |row, key| try self.loadRow(entities.durable.columnOf(&key), row.id, row.value);
-        }
     }
 
     /// A column left memory: its mobs are saved under it and go, told to their viewers as gone
