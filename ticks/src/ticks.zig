@@ -1,14 +1,16 @@
 //! Scheduled block ticks: systems schedule an event at a block for a later game tick, and their
-//! handler runs then, in vanilla's order. Ticks run only in the ticking domain. A column that
-//! leaves it parks its ticks, which are saved with the delay they had left and dropped from
-//! memory at the next checkpoint, and loaded again when the column ticks once more. Memory holds
-//! the ticks of ticking columns and of columns that left since the last checkpoint.
+//! handler runs then, in vanilla's order. A column's are in memory with its row of the domains, and
+//! run where the domains say blocks tick. Times are ticks of one clock: what came due while a column
+//! did not run is run when it does. Only while vanilla would have the column unloaded do its delays
+//! stand still, so a column that leaves memory is saved with the tick it was unloaded at, or as
+//! still loaded, when that follows as it leaves the view.
 
 const std = @import("std");
 const records = @import("records");
 const storage = @import("storage");
 const Domains = @import("domains").domains.Domains;
 const queue = @import("queue.zig");
+const system = @import("lightning_rod").system;
 
 const assert = std.debug.assert;
 
@@ -23,11 +25,8 @@ pub const Ticks = struct {
     pub const id = "lightning_rod:ticks";
 
     pub const Configuration = struct {
-        /// Ticks scheduled or parked at once.
-        events: u32 = 1 << 16,
-        /// Columns kept in memory past ticking, waiting for a checkpoint. Room for every column that
-        /// may tick comes from Domains.
-        columns: u32 = 1 << 12,
+        /// Memory scheduled ticks live in.
+        memory: usize = 16 * 1024 * 1024,
         /// Ticks run in one game tick. Vanilla runs at most 65536.
         per_tick: u32 = 1 << 16,
         /// Ticks one column may save.
@@ -58,11 +57,20 @@ pub const Ticks = struct {
 
     const KindEntry = struct { name: []const u8, scheduler: Scheduler, handler: Handler, saved: ?u16 = null };
 
-    /// Saved bytes per tick: local x and z, y, saved kind, priority and delay.
-    const entry_bytes = 1 + 4 + 2 + 1 + 4;
-    const record_version = 1;
-    /// The key of the record naming saved kinds. Column keys are twelve bytes.
+    /// Saved bytes per tick: local x and z, y, saved kind, priority, trigger and place.
+    const entry_bytes = 1 + 4 + 2 + 1 + 8 + 8;
+    /// Before them: the version, the tick the column was unloaded at, `still_loaded` if it was not, and
+    /// the run of the server that wrote it, then how many.
+    const header_bytes = 1 + 8 + 4 + 4;
+    const record_version = 2;
+    /// As kept before, with the delay each had left and in the order they were scheduled.
+    const delays_version = 1;
+    const delay_bytes = 1 + 4 + 2 + 1 + 4;
+    const still_loaded = std.math.maxInt(u64);
+    /// The keys of what is no column's, whose keys are twelve bytes: the kinds saved, and the clock
+    /// with the run. A run's end is kept under its number.
     const kinds_key = "kinds";
+    const clock_key = "clock";
     const names_max = 64 * 64;
 
     deps: Dependencies,
@@ -78,8 +86,15 @@ pub const Ticks = struct {
     names: [names_max]u8 = undefined,
     names_length: usize = 0,
     names_dirty: bool = false,
-    /// Columns that began ticking and whose saved ticks are not read yet.
-    loading: []Column,
+    pool: queue.Pages.Pool,
+    /// Columns saved as still loaded, as they are in view but no more in memory.
+    away: system.Sorted(queue.Pages, u96, void),
+    /// This run of the server, the clock it began at, and whether that is saved.
+    run: u32 = 0,
+    begun: u64 = 0,
+    clock_loaded: bool = false,
+    run_saved: bool = false,
+    saved_now: u64 = 0,
     due: []Event,
     record: []u8,
     pending: []queue.Pending,
@@ -89,21 +104,20 @@ pub const Ticks = struct {
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Ticks {
         if (config.per_tick == 0 or config.column_events == 0 or config.kinds == 0) return error.InvalidConfiguration;
         const self = try allocator.create(Ticks);
-        errdefer allocator.destroy(self);
-        // Every column Domains may reach can enter in one tick, as when players spread out join.
-        const ticking = deps.domains.simulation.capacity();
-        if (ticking + config.columns > std.math.maxInt(u32)) return error.InvalidConfiguration;
         self.* = .{
             .deps = deps,
             .config = config,
-            .queue = try queue.Queue.init(allocator, .{ .events = config.events, .columns = @intCast(ticking + config.columns) }),
+            .queue = undefined,
+            .pool = try .init(allocator, config.memory),
+            .away = undefined,
             .kinds = try allocator.alloc(KindEntry, config.kinds),
             .saved_kinds = try allocator.alloc(?Kind, config.kinds),
-            .loading = try allocator.alloc(Column, ticking),
             .due = try allocator.alloc(Event, config.per_tick),
-            .record = try allocator.alloc(u8, 1 + 4 + @as(usize, config.column_events) * entry_bytes),
+            .record = try allocator.alloc(u8, header_bytes + @as(usize, config.column_events) * entry_bytes),
             .pending = try allocator.alloc(queue.Pending, config.column_events),
         };
+        self.queue = try .init(allocator, &self.pool, deps.domains.simulation.capacity());
+        self.away = try .init(allocator, &self.pool);
         return self;
     }
 
@@ -124,55 +138,64 @@ pub const Ticks = struct {
         return self.kind_count - 1;
     }
 
-    /// Schedules a tick `delay` game ticks from now. A tick of the same kind already scheduled
-    /// at the block keeps its time, as in vanilla. Ticks in columns that do not tick wait for
-    /// them to.
+    /// Schedules a tick `delay` game ticks from now. A tick of the same kind already scheduled at the
+    /// block keeps its time, as in vanilla. In a column not in memory it goes to the store.
     pub fn schedule(self: *Ticks, event: Event, delay: u32) !void {
         assert(event.kind < self.kind_count);
-        const column = Column.of(event.world, event.position);
-        if (self.queue.columnState(column) == null) {
-            // Ticks may be scheduled at the edge of the domain, where vanilla's chunks are
-            // loaded but do not tick. The column's saved ticks come first.
-            try self.loadColumns(&.{column}, true);
-        }
         var queued = event;
         queued.scheduler = self.kinds[event.kind].scheduler;
-        _ = self.queue.schedule(queued, delay) catch |err| switch (err) {
-            error.EventCapacity => {
-                self.dropped += 1;
-                return error.TickCapacity;
-            },
-            error.Untracked => unreachable,
+        const row = self.rowOf(Column.of(event.world, event.position)) orelse return self.scheduleAway(queued, delay);
+        self.queue.schedule(row, queued, delay) catch {
+            self.dropped += 1;
+            return error.TickCapacity;
         };
     }
 
-    pub fn scheduled(self: *const Ticks, event: Event) bool {
-        return self.queue.scheduled(event);
+    /// Whether a tick of its kind is scheduled at a block, and not taken to be run.
+    pub fn scheduled(self: *Ticks, event: Event) bool {
+        var queued = event;
+        queued.scheduler = self.kinds[event.kind].scheduler;
+        const row = self.rowOf(Column.of(event.world, event.position)) orelse return false;
+        return self.queue.scheduled(row, queued);
+    }
+
+    /// The row a column's ticks are in memory under. The domains may have moved on since.
+    fn rowOf(self: *const Ticks, column: Column) ?u32 {
+        const row = self.deps.domains.simulation.find(.{ .world = column.world, .x = column.x, .z = column.z });
+        if (row == std.math.maxInt(u32)) return null;
+        const state = &self.queue.rows[row];
+        return if (state.live and std.meta.eql(state.column, column)) row else null;
     }
 
     pub fn now(self: *const Ticks) u64 {
         return self.queue.now;
     }
 
-    /// Columns whose ticks stopped running keep them, and those that began bring theirs.
+    /// Columns that went are saved, those that came bring theirs, and those that run are told apart.
     fn followDomains(self: *Ticks) !void {
-        for (self.deps.domains.stopped(.blocks)) |change| self.queue.park(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z });
-        var count: usize = 0;
-        for (self.deps.domains.started(.blocks)) |change| {
+        const domains = self.deps.domains;
+        for (domains.stopped(.blocks)) |change| if (self.queue.rows[change.row].live) self.queue.setRunning(change.row, false);
+        for (domains.simulation.stopped(.readable)) |change| if (self.queue.rows[change.row].live) try self.leave(change.row, domains.view.reached(change.column, .loaded));
+        for (domains.view.stopped(.loaded)) |change| {
             const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
-            if (self.queue.columnState(column) != null) {
-                self.queue.unpark(column);
-                continue;
-            }
-            self.loading[count] = column;
-            count += 1;
+            if (self.away.remove(awayKey(column)) != null) try self.unloaded(column);
         }
-        if (count > 0) try self.loadColumns(self.loading[0..count], false);
+        for (domains.simulation.started(.readable)) |change| {
+            const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
+            self.queue.open(change.row, column);
+            try self.load(change.row, column, self.away.remove(awayKey(column)) != null);
+        }
+        for (domains.view.started(.loaded)) |change| {
+            const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
+            if (self.rowOf(column) == null) try self.entered(column);
+        }
+        for (domains.started(.blocks)) |change| self.queue.setRunning(change.row, true);
     }
 
     /// Ticks after Domains, so they are current, and before what reacts to block changes.
     pub fn tick(self: *Ticks) !void {
         self.started = true;
+        try self.loadClock();
         try self.followDomains();
         self.queue.advance();
         // ServerWorld.tick runs the block scheduler and then the fluid one, each taking what is
@@ -183,43 +206,142 @@ pub const Ticks = struct {
         }
     }
 
-    fn loadColumns(self: *Ticks, columns: []const Column, parked: bool) !void {
-        try self.loadNames();
-        const table = records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
-        for (columns) |column| {
-            const state = try self.queue.track(column, parked);
-            const key = columnKey(column);
-            const length = try table.get(&key, self.record) orelse continue;
-            try self.decode(column, self.record[0..length]);
-            // What was just read is what is saved.
-            state.dirty = false;
-        }
+    fn table(self: *const Ticks) records.Table {
+        return records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
     }
 
-    fn decode(self: *Ticks, column: Column, bytes: []const u8) !void {
-        if (bytes.len < 5 or bytes[0] != record_version) return error.CorruptTicks;
-        const count = std.mem.readInt(u32, bytes[1..5], .little);
-        if (bytes.len != 5 + @as(usize, count) * entry_bytes) return error.CorruptTicks;
-        for (0..count) |index| {
-            const entry = bytes[5 + index * entry_bytes ..][0..entry_bytes];
-            const saved = std.mem.readInt(u16, entry[5..7], .little);
-            if (saved >= self.saved_kind_count) return error.CorruptTicks;
-            // Ticks of a kind no plugin registers any more are dropped.
-            const kind = self.saved_kinds[saved] orelse continue;
-            const priority: i8 = @bitCast(entry[7]);
-            if (priority < -3 or priority > 3) return error.CorruptTicks;
-            const event: Event = .{
-                .world = column.world,
-                .position = .{ .x = column.x * 16 + (entry[0] & 15), .y = std.mem.readInt(i32, entry[1..5], .little), .z = column.z * 16 + (entry[0] >> 4) },
-                .kind = kind,
-                .priority = @fromBackingInt(@intCast(priority)),
-                .scheduler = self.kinds[kind].scheduler,
-            };
-            _ = self.queue.schedule(event, std.mem.readInt(u32, entry[8..12], .little)) catch |err| switch (err) {
-                error.EventCapacity => return error.TickCapacity,
-                error.Untracked => unreachable,
-            };
+    /// A column's saved ticks come into memory, moved on by as long as it was unloaded.
+    fn load(self: *Ticks, row: u32, column: Column, was_away: bool) !void {
+        try self.loadNames();
+        const count = try self.read(column);
+        for (self.pending[0..count]) |found| self.queue.restore(row, found.event, found.trigger, found.order) catch {
+            self.dropped += 1;
+            return error.TickCapacity;
+        };
+        // What is saved says it left, or is of an earlier run, unless it was only out of memory.
+        self.queue.rows[row].dirty = count > 0 and !was_away;
+    }
+
+    /// How long a column's delays stood still, saved as unloaded at a tick or as loaded by a run.
+    fn stoodStill(self: *Ticks, left: u64, run: u32) !u64 {
+        if (left != still_loaded) return self.queue.now -| left;
+        if (run == self.run) return 0;
+        // The server went down with it loaded: from when that run ended.
+        var end: [8]u8 = undefined;
+        const found = try self.table().get(&runKey(run), &end);
+        return self.queue.now -| if (found == 8) std.mem.readInt(u64, &end, .little) else self.begun;
+    }
+
+    /// A column's ticks as they lie in its record.
+    const Saved = struct {
+        owner: *Ticks,
+        bytes: []const u8,
+        at: usize,
+        older: bool,
+        left: u64,
+        run: u32,
+
+        fn init(owner: *Ticks, bytes: []const u8) !Saved {
+            if (bytes.len < 5) return error.CorruptTicks;
+            if (bytes[0] == delays_version) {
+                if (bytes.len != 5 + @as(usize, std.mem.readInt(u32, bytes[1..5], .little)) * delay_bytes) return error.CorruptTicks;
+                return .{ .owner = owner, .bytes = bytes, .at = 5, .older = true, .left = owner.queue.now, .run = 0 };
+            }
+            if (bytes[0] != record_version or bytes.len < header_bytes) return error.CorruptTicks;
+            if (bytes.len != header_bytes + @as(usize, std.mem.readInt(u32, bytes[13..17], .little)) * entry_bytes) return error.CorruptTicks;
+            return .{ .owner = owner, .bytes = bytes, .at = header_bytes, .older = false, .left = std.mem.readInt(u64, bytes[1..9], .little), .run = std.mem.readInt(u32, bytes[9..13], .little) };
         }
+
+        fn next(self: *Saved, column: Column) !?queue.Pending {
+            while (self.at < self.bytes.len) {
+                const entry = self.bytes[self.at..];
+                self.at += if (self.older) delay_bytes else entry_bytes;
+                const saved = std.mem.readInt(u16, entry[5..7], .little);
+                if (saved >= self.owner.saved_kind_count) return error.CorruptTicks;
+                // Ticks of a kind no plugin registers any more are dropped.
+                const kind = self.owner.saved_kinds[saved] orelse continue;
+                const priority: i8 = @bitCast(entry[7]);
+                const y = std.mem.readInt(i32, entry[1..5], .little);
+                if (priority < -3 or priority > 3 or y < -4096 or y >= 4096) return error.CorruptTicks;
+                var found: queue.Pending = .{
+                    .event = .{
+                        .world = column.world,
+                        .position = .{ .x = column.x * 16 + (entry[0] & 15), .y = y, .z = column.z * 16 + (entry[0] >> 4) },
+                        .kind = kind,
+                        .priority = @fromBackingInt(@intCast(priority)),
+                        .scheduler = self.owner.kinds[kind].scheduler,
+                    },
+                    .trigger = undefined,
+                    .order = undefined,
+                };
+                if (self.older) {
+                    found.trigger = self.owner.queue.now + std.mem.readInt(u32, entry[8..12], .little);
+                    found.order = self.owner.queue.takeOrder();
+                } else {
+                    found.trigger = std.mem.readInt(u64, entry[8..16], .little);
+                    found.order = std.mem.readInt(u64, entry[16..24], .little);
+                }
+                return found;
+            }
+            return null;
+        }
+    };
+
+    /// A column leaves memory. Vanilla has it loaded as long as it is in view.
+    fn leave(self: *Ticks, row: u32, in_view: bool) !void {
+        const state = &self.queue.rows[row];
+        const column = state.column;
+        if (state.dirty or state.count > 0) try self.save(row, if (in_view) still_loaded else self.queue.now);
+        if (in_view and state.count > 0) _ = try self.away.add(awayKey(column), {});
+        self.queue.close(row);
+    }
+
+    /// A column in view but not in memory left the view: its delays stand still from now.
+    fn unloaded(self: *Ticks, column: Column) !void {
+        const key = columnKey(column);
+        const length = try self.table().get(&key, self.record) orelse return;
+        if (length < header_bytes or self.record[0] != record_version) return error.CorruptTicks;
+        std.mem.writeInt(u64, self.record[1..9], self.queue.now, .little);
+        try self.saveClock();
+        try self.table().put(&key, self.record[0..length]);
+    }
+
+    /// A column came into view and not into memory: its delays run on from now, as vanilla has it
+    /// loaded.
+    fn entered(self: *Ticks, column: Column) !void {
+        try self.loadNames();
+        const count = try self.read(column);
+        if (count == 0) return;
+        try self.write(column, self.pending[0..count], still_loaded);
+        _ = try self.away.add(awayKey(column), {});
+    }
+
+    /// A column's saved ticks, moved on by as long as it was unloaded, in `pending`.
+    fn read(self: *Ticks, column: Column) !usize {
+        const length = try self.table().get(&columnKey(column), self.record) orelse return 0;
+        var saved: Saved = try .init(self, self.record[0..length]);
+        const still = try self.stoodStill(saved.left, saved.run);
+        var count: usize = 0;
+        while (try saved.next(column)) |found| : (count += 1) {
+            if (count == self.pending.len) return error.CorruptTicks;
+            self.pending[count] = found;
+            self.pending[count].trigger += still;
+        }
+        return count;
+    }
+
+    /// Schedules in a column that is not in memory, in its record.
+    fn scheduleAway(self: *Ticks, event: Event, delay: u32) !void {
+        try self.loadClock();
+        try self.loadNames();
+        const column = Column.of(event.world, event.position);
+        const count = try self.read(column);
+        for (self.pending[0..count]) |held| if (held.event.kind == event.kind and std.meta.eql(held.event.position, event.position)) return;
+        if (count == self.pending.len) return error.TickCapacity;
+        self.pending[count] = .{ .event = event, .trigger = self.queue.now + delay, .order = self.queue.takeOrder() };
+        const in_view = self.deps.domains.view.reached(.{ .world = column.world, .x = column.x, .z = column.z }, .loaded);
+        if (in_view) _ = try self.away.add(awayKey(column), {});
+        try self.write(column, self.pending[0 .. count + 1], if (in_view) still_loaded else self.queue.now);
     }
 
     /// Reads the names of saved kinds once, and gives each registered kind its saved index.
@@ -227,9 +349,8 @@ pub const Ticks = struct {
         if (self.names_loaded) return;
         self.names_loaded = true;
         @memset(self.saved_kinds, null);
-        const table = records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
         const bytes = &self.names;
-        if (try table.get(kinds_key, bytes)) |length| {
+        if (try self.table().get(kinds_key, bytes)) |length| {
             self.names_length = length;
             var at: usize = 0;
             while (at < length) {
@@ -258,41 +379,87 @@ pub const Ticks = struct {
         };
     }
 
-    pub fn checkpoint(self: *Ticks, space: storage.Space) !void {
-        try self.loadNames();
-        const table = records.Table.init(space, self.deps.record_workspaces.resources);
-        // Names of kinds no plugin registers any more stay, so their saved ticks keep their kind.
-        if (self.names_dirty) {
-            try table.put(kinds_key, self.names[0..self.names_length]);
-            self.names_dirty = false;
+    /// Reads the clock once. A run begins at the tick the last one saved.
+    fn loadClock(self: *Ticks) !void {
+        if (self.clock_loaded) return;
+        self.clock_loaded = true;
+        var bytes: [12]u8 = undefined;
+        if (try self.table().get(clock_key, &bytes)) |length| {
+            if (length != bytes.len) return error.CorruptTicks;
+            self.queue.resumeAt(std.mem.readInt(u64, bytes[0..8], .little));
+            self.run = std.mem.readInt(u32, bytes[8..12], .little) + 1;
         }
-        // Every tracked column with changes, ticking or parked, is written. Parked columns are
-        // then dropped, as their ticks are saved, so memory holds ticking columns only.
-        for (self.queue.column_states) |*state| {
-            if (!state.live) continue;
-            if (state.dirty) try self.save(table, state.column);
-            state.dirty = false;
-            if (state.parked) self.queue.forget(state.column);
-        }
+        self.begun = self.queue.now;
+        self.saved_now = self.queue.now;
     }
 
-    fn save(self: *Ticks, table: records.Table, column: Column) !void {
-        const count = self.queue.pending(column, self.pending);
-        if (count > self.pending.len) return error.ColumnTickCapacity;
-        const key = columnKey(column);
-        if (count == 0) return table.put(&key, null);
-        self.record[0] = record_version;
-        std.mem.writeInt(u32, self.record[1..5], @intCast(count), .little);
-        for (self.pending[0..count], 0..) |item, index| {
-            const entry = self.record[5 + index * entry_bytes ..][0..entry_bytes];
-            const event = item.event;
-            entry[0] = @intCast((event.position.x & 15) | ((event.position.z & 15) << 4));
-            std.mem.writeInt(i32, entry[1..5], event.position.y, .little);
-            std.mem.writeInt(u16, entry[5..7], self.kinds[event.kind].saved.?, .little);
-            entry[7] = @bitCast(@backingInt(event.priority));
-            std.mem.writeInt(u32, entry[8..12], std.math.cast(u32, item.delay) orelse std.math.maxInt(u32), .little);
+    pub fn checkpoint(self: *Ticks, _: storage.Space) !void {
+        try self.loadClock();
+        try self.loadNames();
+        if (self.names_dirty) {
+            // Names of kinds no plugin registers any more stay, so their saved ticks keep their kind.
+            try self.table().put(kinds_key, self.names[0..self.names_length]);
+            self.names_dirty = false;
         }
-        try table.put(&key, self.record[0 .. 5 + count * entry_bytes]);
+        for (self.queue.rows, 0..) |*state, row| if (state.live and state.dirty) try self.save(@intCast(row), still_loaded);
+        // The clock is saved while anything goes by it.
+        if (self.queue.used > 0 or self.away.len > 0 or self.run_saved) try self.saveClock();
+    }
+
+    /// Once a tick at most, with whatever goes by it, so what a crash leaves is never of a later time
+    /// than the clock it left.
+    fn saveClock(self: *Ticks) !void {
+        if (self.run_saved and self.saved_now == self.queue.now) return;
+        if (!self.run_saved and self.run > 0) {
+            var end: [8]u8 = undefined;
+            std.mem.writeInt(u64, &end, self.begun, .little);
+            try self.table().put(&runKey(self.run - 1), &end);
+        }
+        var bytes: [12]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], self.queue.now, .little);
+        std.mem.writeInt(u32, bytes[8..12], self.run, .little);
+        try self.table().put(clock_key, &bytes);
+        self.run_saved = true;
+        self.saved_now = self.queue.now;
+    }
+
+    fn save(self: *Ticks, row: u32, left: u64) !void {
+        const count = self.queue.pending(row, self.pending);
+        if (count > self.pending.len) return error.ColumnTickCapacity;
+        try self.write(self.queue.rows[row].column, self.pending[0..count], left);
+        self.queue.rows[row].dirty = false;
+    }
+
+    /// Writes a column's record, or takes it out if nothing is scheduled there.
+    fn write(self: *Ticks, column: Column, held: []const queue.Pending, left: u64) !void {
+        try self.loadNames();
+        const key = columnKey(column);
+        if (held.len == 0) return self.table().put(&key, null);
+        try self.saveClock();
+        self.record[0] = record_version;
+        std.mem.writeInt(u64, self.record[1..9], left, .little);
+        std.mem.writeInt(u32, self.record[9..13], self.run, .little);
+        std.mem.writeInt(u32, self.record[13..17], @intCast(held.len), .little);
+        for (held, 0..) |item, index| {
+            const entry = self.record[header_bytes + index * entry_bytes ..][0..entry_bytes];
+            entry[0] = @intCast((item.event.position.x & 15) | ((item.event.position.z & 15) << 4));
+            std.mem.writeInt(i32, entry[1..5], item.event.position.y, .little);
+            std.mem.writeInt(u16, entry[5..7], self.kinds[item.event.kind].saved.?, .little);
+            entry[7] = @bitCast(@backingInt(item.event.priority));
+            std.mem.writeInt(u64, entry[8..16], item.trigger, .little);
+            std.mem.writeInt(u64, entry[16..24], item.order, .little);
+        }
+        try self.table().put(&key, self.record[0 .. header_bytes + held.len * entry_bytes]);
+    }
+
+    fn awayKey(column: Column) u96 {
+        return @as(u96, column.world) << 64 | @as(u96, @as(u32, @bitCast(column.x))) << 32 | @as(u32, @bitCast(column.z));
+    }
+
+    fn runKey(run: u32) [7]u8 {
+        var key: [7]u8 = "end\x00\x00\x00\x00".*;
+        std.mem.writeInt(u32, key[3..7], run, .big);
+        return key;
     }
 
     fn columnKey(column: Column) [12]u8 {

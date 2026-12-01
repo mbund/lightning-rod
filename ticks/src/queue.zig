@@ -1,12 +1,17 @@
-//! Scheduled block ticks: an event at a block that runs on a later game tick, in vanilla's order
-//! (trigger tick, then priority, then the order they were scheduled). Every event belongs to its
-//! column. A column that stops ticking parks its events with the delay they had left, as vanilla
-//! freezes the ticks of a chunk that unloads, and they run again once it ticks. Memory is fixed:
-//! events, columns and the indexes over them are allocated once.
+//! Scheduled block ticks: an event at a block that runs on a later game tick, in vanilla's order.
+//! What is scheduled where is one sorted set, a column's together, and what is due comes from a heap
+//! of the columns that run.
+//!
+//! As LevelTicks drains: each column's events go by trigger, priority and the order they were
+//! scheduled in. The column whose head comes first by priority and order alone, whatever it waited,
+//! is the next to give one.
 
 const std = @import("std");
+const system = @import("lightning_rod").system;
 
 const assert = std.debug.assert;
+
+pub const Pages = system.Pages(64 * 1024);
 
 pub const Column = struct {
     world: u32,
@@ -15,14 +20,6 @@ pub const Column = struct {
 
     pub fn of(world: u32, position: Position) Column {
         return .{ .world = world, .x = position.x >> 4, .z = position.z >> 4 };
-    }
-
-    fn hash(self: Column) u64 {
-        var bytes: [12]u8 = undefined;
-        std.mem.writeInt(u32, bytes[0..4], self.world, .little);
-        std.mem.writeInt(i32, bytes[4..8], self.x, .little);
-        std.mem.writeInt(i32, bytes[8..12], self.z, .little);
-        return std.hash.Wyhash.hash(0x636f6c756d6e, &bytes);
     }
 };
 
@@ -52,523 +49,582 @@ pub const Event = struct {
     priority: Priority = .normal,
     /// Set from the kind by Ticks.
     scheduler: Scheduler = .block,
-
-    fn hash(self: Event) u64 {
-        var bytes: [18]u8 = undefined;
-        std.mem.writeInt(u32, bytes[0..4], self.world, .little);
-        std.mem.writeInt(i32, bytes[4..8], self.position.x, .little);
-        std.mem.writeInt(i32, bytes[8..12], self.position.y, .little);
-        std.mem.writeInt(i32, bytes[12..16], self.position.z, .little);
-        std.mem.writeInt(u16, bytes[16..18], self.kind, .little);
-        return std.hash.Wyhash.hash(0x7469636b, &bytes);
-    }
-
-    /// Vanilla keeps one tick of a kind at a block, whatever its priority.
-    fn same(self: Event, other: Event) bool {
-        return self.world == other.world and self.kind == other.kind and std.meta.eql(self.position, other.position);
-    }
 };
 
-/// A parked or scheduled event with the ticks left until it runs.
-pub const Pending = struct { event: Event, delay: u64 };
-
-pub const Configuration = struct {
-    /// Events scheduled or parked at once.
-    events: u32,
-    /// Columns with events in memory at once, ticking or parked.
-    columns: u32,
-};
+/// A scheduled event, when it runs, and its place among all ever scheduled.
+pub const Pending = struct { event: Event, trigger: u64, order: u64 };
 
 pub const Queue = struct {
     const none = std.math.maxInt(u32);
+    /// Sixteen million places a tick, for two thousand years of ticks.
+    const order_bits = 24;
 
     const Slot = struct {
-        event: Event,
-        /// The trigger tick while the column ticks, the delay left while it is parked.
-        time: u64,
-        sequence: u64,
-        /// Place in the heap, or `none` while parked or free.
+        trigger: u64,
+        order: u64,
+        row: u32,
+        cell: u21,
+        kind: Kind,
+        priority: Priority,
+        scheduler: Scheduler,
+        /// Its place in the heap, `none` while its column does not run. The next free slot of one.
         heap: u32,
-        column: u32,
-        /// The column's list of events. A free slot links the free list through `next`.
-        next: u32,
-        previous: u32,
     };
 
-    pub const ColumnState = struct {
-        column: Column,
-        head: u32 = none,
-        count: u32 = 0,
-        parked: bool,
-        /// Events changed since the column was read or saved, so its record is out of date.
+    pub const Row = struct {
+        column: Column = undefined,
+        /// Its events are in memory.
+        live: bool = false,
+        running: bool = false,
+        /// They changed since it was read or saved.
         dirty: bool = false,
-        /// False while the state is free.
-        live: bool = true,
-        next_free: u32 = none,
+        count: u32 = 0,
     };
 
-    slots: []Slot,
-    free: u32,
+    rows: []Row,
+    slots: Pages.Array(Slot),
+    free: u32 = none,
     used: u32 = 0,
-    /// One heap per scheduler.
-    heaps: [2][]u32,
+    /// By row, scheduler, kind and cell, the event's slot.
+    places: system.Sorted(Pages, u64, u32),
+    /// By scheduler, the events of columns that run, by trigger, priority and order.
+    heaps: [2]Pages.Array(u32),
     heap_counts: [2]u32 = .{ 0, 0 },
-    /// Open addressing by event, linear probing, backward shift deletion. Holds slot indices.
-    by_event: []u32,
-    column_states: []ColumnState,
-    column_free: u32,
-    column_count: u32 = 0,
-    /// Open addressing by column. Holds column state indices.
-    by_column: []u32,
+    /// What is due, and where each column's begin while they are drained.
+    due: Pages.Array(u32),
+    runs: Pages.Array(Run),
     now: u64 = 0,
-    sequence: u64 = 0,
+    /// The place the next event scheduled takes: the tick and a count within it, so that places only
+    /// rise though none is saved but with what took it.
+    next_order: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, config: Configuration) !Queue {
-        if (config.events == 0 or config.columns == 0 or config.events >= none / 2 or config.columns >= none / 2) return error.InvalidConfiguration;
-        const slots = try allocator.alloc(Slot, config.events);
-        errdefer allocator.free(slots);
-        const block_heap = try allocator.alloc(u32, config.events);
-        errdefer allocator.free(block_heap);
-        const fluid_heap = try allocator.alloc(u32, config.events);
-        errdefer allocator.free(fluid_heap);
-        const by_event = try allocator.alloc(u32, try std.math.ceilPowerOfTwo(usize, 2 * @as(usize, config.events)));
-        errdefer allocator.free(by_event);
-        const column_states = try allocator.alloc(ColumnState, config.columns);
-        errdefer allocator.free(column_states);
-        const by_column = try allocator.alloc(u32, try std.math.ceilPowerOfTwo(usize, 2 * @as(usize, config.columns)));
-        @memset(by_event, none);
-        @memset(by_column, none);
-        for (slots, 0..) |*slot, index| slot.next = if (index + 1 < slots.len) @intCast(index + 1) else none;
-        for (column_states, 0..) |*state, index| state.* = .{
-            .column = .{ .world = 0, .x = 0, .z = 0 },
-            .parked = true,
-            .live = false,
-            .next_free = if (index + 1 < column_states.len) @intCast(index + 1) else none,
+    const Run = struct { at: u32, end: u32 };
+
+    pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, rows: usize) !Queue {
+        if (rows == 0 or rows > 1 << 24) return error.InvalidConfiguration;
+        const self: Queue = .{
+            .rows = try allocator.alloc(Row, rows),
+            .slots = try .init(allocator, pool),
+            .places = try .init(allocator, pool),
+            .heaps = .{ try .init(allocator, pool), try .init(allocator, pool) },
+            .due = try .init(allocator, pool),
+            .runs = try .init(allocator, pool),
         };
-        return .{ .slots = slots, .free = 0, .heaps = .{ block_heap, fluid_heap }, .by_event = by_event, .column_states = column_states, .column_free = 0, .by_column = by_column };
+        @memset(self.rows, .{});
+        return self;
     }
 
-    pub fn deinit(self: *Queue, allocator: std.mem.Allocator) void {
-        allocator.free(self.slots);
-        for (self.heaps) |heap| allocator.free(heap);
-        allocator.free(self.by_event);
-        allocator.free(self.column_states);
-        allocator.free(self.by_column);
-        self.* = undefined;
+    /// A column's events are kept from now on, none yet.
+    pub fn open(self: *Queue, row: u32, column: Column) void {
+        assert(!self.rows[row].live);
+        self.rows[row] = .{ .column = column, .live = true };
     }
 
-    /// The column's state, if it has events or was tracked.
-    pub fn columnState(self: *const Queue, column: Column) ?*ColumnState {
-        const at = self.findColumn(column) orelse return null;
-        return &self.column_states[self.by_column[at]];
+    /// They go from memory, as once they are saved.
+    pub fn close(self: *Queue, row: u32) void {
+        assert(self.rows[row].live);
+        while (self.places.first(rowKey(row))) |found| {
+            if (found.key >= rowKey(row + 1)) break;
+            self.remove(found.value);
+        }
+        assert(self.rows[row].count == 0);
+        self.rows[row] = .{};
     }
 
-    /// Starts keeping events for a column, ticking or parked. A tracked column stays until `forget`.
-    pub fn track(self: *Queue, column: Column, parked: bool) error{ColumnCapacity}!*ColumnState {
-        if (self.columnState(column)) |state| return state;
-        const index = self.column_free;
-        if (index == none) return error.ColumnCapacity;
-        self.column_free = self.column_states[index].next_free;
-        self.column_states[index] = .{ .column = column, .parked = parked };
-        self.column_count += 1;
-        var at = self.columnHome(column);
-        while (self.by_column[at] != none) at = (at + 1) & (self.by_column.len - 1);
-        self.by_column[at] = index;
-        return &self.column_states[index];
+    /// Whether an event of its kind is scheduled at its block, and not taken to be run.
+    pub fn scheduled(self: *Queue, row: u32, event: Event) bool {
+        return self.places.get(keyOf(row, event)) != null;
     }
 
-    /// Drops a column and its events, as once they are saved.
-    pub fn forget(self: *Queue, column: Column) void {
-        const at = self.findColumn(column) orelse return;
-        const index = self.by_column[at];
-        const state = &self.column_states[index];
-        while (state.head != none) self.remove(state.head);
-        assert(state.count == 0);
-        self.removeColumnIndex(at);
-        state.live = false;
-        state.next_free = self.column_free;
-        self.column_free = index;
-        self.column_count -= 1;
+    /// Schedules an event in a column in memory, `delay` ticks from now. One of the same kind at the
+    /// same block keeps its time, as in vanilla. Memory used up changes nothing.
+    pub fn schedule(self: *Queue, row: u32, event: Event, delay: u64) !void {
+        try self.restore(row, event, self.now + delay, self.next_order);
+        _ = self.takeOrder();
+        self.rows[row].dirty = true;
     }
 
-    /// Whether a tick of this kind is scheduled at the block, ticking or parked.
-    pub fn scheduled(self: *const Queue, event: Event) bool {
-        return self.findEvent(event) != null;
-    }
-
-    pub const Scheduled = enum { added, present };
-
-    /// Schedules an event in a tracked column `delay` ticks from now. An event of the same kind at
-    /// the same block keeps its time, as in vanilla.
-    pub fn schedule(self: *Queue, event: Event, delay: u64) error{ Untracked, EventCapacity }!Scheduled {
-        const column = Column.of(event.world, event.position);
-        const column_at = self.findColumn(column) orelse return error.Untracked;
-        if (self.findEvent(event) != null) return .present;
-        const index = self.free;
-        if (index == none) return error.EventCapacity;
-        self.free = self.slots[index].next;
+    /// As `schedule`, for an event read back, at its time and place.
+    pub fn restore(self: *Queue, row: u32, event: Event, trigger: u64, order: u64) !void {
+        const state = &self.rows[row];
+        assert(state.live and std.meta.eql(state.column, Column.of(event.world, event.position)));
+        const key = keyOf(row, event);
+        if (self.places.get(key) != null) return;
+        // Room for it everywhere first, to be due as well, so failing leaves nothing half done and
+        // nothing that takes events or lets a column run ever lacks any.
+        for (&self.heaps) |*heap| try heap.ensure(self.used + 1);
+        try self.due.ensure(self.used + 1);
+        try self.runs.ensure(self.used + 1);
+        const slot = if (self.free != none) self.free else made: {
+            const at = try self.slots.append(undefined);
+            self.slots.at(at).heap = none;
+            self.free = @intCast(at);
+            break :made self.free;
+        };
+        const next_free = self.slots.at(slot).heap;
+        _ = try self.places.add(key, slot);
+        self.free = next_free;
+        self.slots.at(slot).* = .{ .trigger = trigger, .order = order, .row = row, .cell = cellOf(event.position), .kind = event.kind, .priority = event.priority, .scheduler = event.scheduler, .heap = none };
         self.used += 1;
-        const column_index = self.by_column[column_at];
-        const state = &self.column_states[column_index];
-        self.slots[index] = .{
-            .event = event,
-            .time = if (state.parked) delay else self.now + delay,
-            .sequence = self.sequence,
-            .heap = none,
-            .column = column_index,
-            .next = state.head,
-            .previous = none,
-        };
-        self.sequence += 1;
-        if (state.head != none) self.slots[state.head].previous = index;
-        state.head = index;
         state.count += 1;
-        state.dirty = true;
-        var at = self.eventHome(event);
-        while (self.by_event[at] != none) at = (at + 1) & (self.by_event.len - 1);
-        self.by_event[at] = index;
-        if (!state.parked) self.push(index);
-        return .added;
+        if (state.running) self.push(slot);
+    }
+
+    /// Whether a column runs. What came due while it did not is run when it does.
+    pub fn setRunning(self: *Queue, row: u32, running: bool) void {
+        const state = &self.rows[row];
+        assert(state.live);
+        if (state.running == running) return;
+        state.running = running;
+        var walk = self.places.range(rowKey(row), rowKey(row + 1));
+        while (walk.next()) |found| {
+            const slot = self.slots.at(found.value.*);
+            if (running) self.push(found.value.*) else self.heapRemove(slot.scheduler, slot.heap);
+        }
     }
 
     /// Advances the game tick. Events whose time has come are due after this.
     pub fn advance(self: *Queue) void {
         self.now += 1;
+        self.next_order = @max(self.next_order, self.now << order_bits);
     }
 
-    /// Takes the scheduler's due events in run order, at most `output.len`. Events not taken stay
-    /// due.
+    /// The clock goes on from where it was.
+    pub fn resumeAt(self: *Queue, now: u64) void {
+        assert(self.used == 0);
+        self.now = now;
+        self.next_order = now + 1 << order_bits;
+    }
+
+    pub fn takeOrder(self: *Queue) u64 {
+        self.next_order += 1;
+        return self.next_order - 1;
+    }
+
+    /// Takes a scheduler's due events in the order they run, at most `output.len`. Those left stay
+    /// due. One taken may be scheduled again at once.
     pub fn takeDue(self: *Queue, scheduler: Scheduler, output: []Event) usize {
         const heap = @backingInt(scheduler);
         var count: usize = 0;
-        while (count < output.len and self.heap_counts[heap] != 0) {
-            const top = self.heaps[heap][0];
-            if (self.slots[top].time > self.now) break;
-            output[count] = self.slots[top].event;
+        var late = false;
+        while (self.heap_counts[heap] != 0) {
+            const top = self.heaps[heap].at(0).*;
+            const slot = self.slots.at(top);
+            if (slot.trigger > self.now) break;
+            // All due on this very tick, the heap gives them in the order they run.
+            late = late or slot.trigger != self.now;
+            if (!late and count == output.len) break;
+            self.heapRemove(scheduler, 0);
+            self.due.at(count).* = top;
             count += 1;
-            self.remove(top);
         }
+        if (!late) {
+            for (0..count) |at| output[at] = self.take(self.due.at(at).*);
+            return count;
+        }
+        return self.drain(count, output);
+    }
+
+    /// Takes what is due as LevelTicks.drainContainers does: always the next of the column whose head
+    /// comes first. That a column goes on while its head does is the same. What there is no room for
+    /// goes back.
+    fn drain(self: *Queue, count: usize, output: []Event) usize {
+        std.sort.pdqContext(0, count, ByColumn{ .queue = self });
+        var runs: usize = 0;
+        for (0..count) |at| {
+            if (at > 0 and self.slots.at(self.due.at(at - 1).*).row == self.slots.at(self.due.at(at).*).row) {
+                self.runs.at(runs - 1).end = @intCast(at + 1);
+                continue;
+            }
+            self.runs.at(runs).* = .{ .at = @intCast(at), .end = @intCast(at + 1) };
+            runs += 1;
+        }
+        var at = runs / 2;
+        while (at > 0) {
+            at -= 1;
+            self.siftRun(at, runs);
+        }
+        var taken: usize = 0;
+        while (runs > 0 and taken < output.len) {
+            const run = self.runs.at(0);
+            output[taken] = self.take(self.due.at(run.at).*);
+            taken += 1;
+            run.at += 1;
+            if (run.at == run.end) {
+                runs -= 1;
+                run.* = self.runs.at(runs).*;
+            }
+            if (runs > 0) self.siftRun(0, runs);
+        }
+        for (0..runs) |left| {
+            const run = self.runs.at(left).*;
+            for (run.at..run.end) |place| self.push(self.due.at(place).*);
+        }
+        return taken;
+    }
+
+    const ByColumn = struct {
+        queue: *Queue,
+        pub fn lessThan(sort: @This(), a: usize, b: usize) bool {
+            const one = sort.queue.due.at(a).*;
+            const other = sort.queue.due.at(b).*;
+            const row = sort.queue.slots.at(one).row;
+            const other_row = sort.queue.slots.at(other).row;
+            return if (row != other_row) row < other_row else sort.queue.before(one, other);
+        }
+        pub fn swap(sort: @This(), a: usize, b: usize) void {
+            std.mem.swap(u32, sort.queue.due.at(a), sort.queue.due.at(b));
+        }
+    };
+
+    /// ScheduledTick.INTRA_TICK_DRAIN_ORDER between what is due at two places.
+    fn headBefore(self: *Queue, a: u32, b: u32) bool {
+        const one = self.slots.at(self.due.at(a).*);
+        const other = self.slots.at(self.due.at(b).*);
+        if (one.priority != other.priority) return @backingInt(one.priority) < @backingInt(other.priority);
+        return one.order < other.order;
+    }
+
+    fn siftRun(self: *Queue, start: usize, count: usize) void {
+        var at = start;
+        while (true) {
+            var best = at;
+            for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
+                if (child < count and self.headBefore(self.runs.at(child).at, self.runs.at(best).at)) best = child;
+            }
+            if (best == at) return;
+            std.mem.swap(Run, self.runs.at(at), self.runs.at(best));
+            at = best;
+        }
+    }
+
+    /// A column's events, in the order they were scheduled. How many there are, which may be more
+    /// than `output` holds.
+    pub fn pending(self: *Queue, row: u32, output: []Pending) usize {
+        const state = &self.rows[row];
+        if (state.count > output.len) return state.count;
+        var count: usize = 0;
+        var walk = self.places.range(rowKey(row), rowKey(row + 1));
+        while (walk.next()) |found| : (count += 1) {
+            const slot = self.slots.at(found.value.*);
+            output[count] = .{ .event = self.eventOf(slot), .trigger = slot.trigger, .order = slot.order };
+        }
+        assert(count == state.count);
+        std.sort.pdq(Pending, output[0..count], {}, struct {
+            fn before(_: void, a: Pending, b: Pending) bool {
+                return a.order < b.order;
+            }
+        }.before);
         return count;
     }
 
-    /// The column stops ticking. Its events keep the delay they had left.
-    pub fn park(self: *Queue, column: Column) void {
-        const state = self.columnState(column) orelse return;
-        if (state.parked) return;
-        state.parked = true;
-        var index = state.head;
-        while (index != none) : (index = self.slots[index].next) {
-            const slot = &self.slots[index];
-            self.heapRemove(slot.event.scheduler, slot.heap);
-            slot.time -|= self.now;
-        }
+    fn eventOf(self: *const Queue, slot: *const Slot) Event {
+        const column = self.rows[slot.row].column;
+        return .{
+            .world = column.world,
+            .position = .{ .x = column.x * 16 + @as(i32, slot.cell & 15), .y = @as(i32, slot.cell >> 8) - y_offset, .z = column.z * 16 + @as(i32, slot.cell >> 4 & 15) },
+            .kind = slot.kind,
+            .priority = slot.priority,
+            .scheduler = slot.scheduler,
+        };
     }
 
-    /// The column ticks again. Its events run their delay from now.
-    pub fn unpark(self: *Queue, column: Column) void {
-        const state = self.columnState(column) orelse return;
-        if (!state.parked) return;
-        state.parked = false;
-        var index = state.head;
-        while (index != none) : (index = self.slots[index].next) {
-            self.slots[index].time += self.now;
-            self.push(index);
-        }
-    }
-
-    /// Lists a column's events with the delay each has left, in the order they were scheduled.
-    /// Returns how many there are, which may be more than `output` holds.
-    pub fn pending(self: *const Queue, column: Column, output: []Pending) usize {
-        const state = self.columnState(column) orelse return 0;
-        // The list runs newest first. Filling from the back keeps scheduling order.
-        var index = state.head;
-        var remaining: usize = state.count;
-        while (index != none) : (index = self.slots[index].next) {
-            remaining -= 1;
-            const slot = self.slots[index];
-            if (remaining < output.len) output[remaining] = .{ .event = slot.event, .delay = if (state.parked) slot.time else slot.time -| self.now };
-        }
-        assert(remaining == 0);
-        return state.count;
+    fn take(self: *Queue, index: u32) Event {
+        const event = self.eventOf(self.slots.at(index));
+        self.remove(index);
+        return event;
     }
 
     fn remove(self: *Queue, index: u32) void {
-        const slot = &self.slots[index];
-        if (slot.heap != none) self.heapRemove(slot.event.scheduler, slot.heap);
-        const state = &self.column_states[slot.column];
-        if (slot.previous != none) self.slots[slot.previous].next = slot.next else state.head = slot.next;
-        if (slot.next != none) self.slots[slot.next].previous = slot.previous;
+        const slot = self.slots.at(index);
+        if (slot.heap != none) self.heapRemove(slot.scheduler, slot.heap);
+        const state = &self.rows[slot.row];
+        assert(self.places.remove(keyOf(slot.row, self.eventOf(slot))).? == index);
         state.count -= 1;
         state.dirty = true;
-        self.removeEventIndex(self.findEvent(slot.event).?);
-        slot.next = self.free;
+        slot.heap = self.free;
         self.free = index;
         self.used -= 1;
     }
 
-    fn eventHome(self: *const Queue, event: Event) usize {
-        return @intCast(event.hash() & (self.by_event.len - 1));
+    /// Heights reach this far below zero, and as far above.
+    const y_offset = 1 << 12;
+
+    fn cellOf(position: Position) u21 {
+        assert(position.y >= -y_offset and position.y < y_offset);
+        return @intCast(@as(u32, @intCast(position.y + y_offset)) << 8 | @as(u32, @intCast(position.z & 15)) << 4 | @as(u32, @intCast(position.x & 15)));
     }
 
-    fn columnHome(self: *const Queue, column: Column) usize {
-        return @intCast(column.hash() & (self.by_column.len - 1));
+    fn rowKey(row: u32) u64 {
+        return @as(u64, row) << 38;
     }
 
-    fn findEvent(self: *const Queue, event: Event) ?usize {
-        var at = self.eventHome(event);
-        while (self.by_event[at] != none) : (at = (at + 1) & (self.by_event.len - 1)) {
-            if (self.slots[self.by_event[at]].event.same(event)) return at;
-        }
-        return null;
-    }
-
-    fn findColumn(self: *const Queue, column: Column) ?usize {
-        var at = self.columnHome(column);
-        while (self.by_column[at] != none) : (at = (at + 1) & (self.by_column.len - 1)) {
-            if (std.meta.eql(self.column_states[self.by_column[at]].column, column)) return at;
-        }
-        return null;
-    }
-
-    fn removeEventIndex(self: *Queue, start: usize) void {
-        const mask = self.by_event.len - 1;
-        var hole = start;
-        var at = (start + 1) & mask;
-        while (self.by_event[at] != none) : (at = (at + 1) & mask) {
-            const home = self.eventHome(self.slots[self.by_event[at]].event);
-            // An entry moves back into the hole unless its home lies between the hole and it.
-            if ((at -% home) & mask >= (at -% hole) & mask) {
-                self.by_event[hole] = self.by_event[at];
-                hole = at;
-            }
-        }
-        self.by_event[hole] = none;
-    }
-
-    fn removeColumnIndex(self: *Queue, start: usize) void {
-        const mask = self.by_column.len - 1;
-        var hole = start;
-        var at = (start + 1) & mask;
-        while (self.by_column[at] != none) : (at = (at + 1) & mask) {
-            const home = self.columnHome(self.column_states[self.by_column[at]].column);
-            if ((at -% home) & mask >= (at -% hole) & mask) {
-                self.by_column[hole] = self.by_column[at];
-                hole = at;
-            }
-        }
-        self.by_column[hole] = none;
+    fn keyOf(row: u32, event: Event) u64 {
+        return rowKey(row) | @as(u64, @backingInt(event.scheduler)) << 37 | @as(u64, event.kind) << 21 | cellOf(event.position);
     }
 
     fn before(self: *const Queue, a: u32, b: u32) bool {
-        const first = &self.slots[a];
-        const second = &self.slots[b];
-        if (first.time != second.time) return first.time < second.time;
-        if (first.event.priority != second.event.priority) return @backingInt(first.event.priority) < @backingInt(second.event.priority);
-        return first.sequence < second.sequence;
+        const first = self.slots.at(a);
+        const second = self.slots.at(b);
+        if (first.trigger != second.trigger) return first.trigger < second.trigger;
+        if (first.priority != second.priority) return @backingInt(first.priority) < @backingInt(second.priority);
+        return first.order < second.order;
     }
 
-    fn place(self: *Queue, at: u32, index: u32) void {
-        self.heaps[@backingInt(self.slots[index].event.scheduler)][at] = index;
-        self.slots[index].heap = at;
+    fn put(self: *Queue, heap: u1, at: u32, index: u32) void {
+        self.heaps[heap].at(at).* = index;
+        self.slots.at(index).heap = at;
     }
 
+    /// There is room: whoever schedules saw to it.
     fn push(self: *Queue, index: u32) void {
-        const heap = @backingInt(self.slots[index].event.scheduler);
-        assert(self.slots[index].heap == none and self.heap_counts[heap] < self.heaps[heap].len);
+        const heap = @backingInt(self.slots.at(index).scheduler);
+        assert(self.slots.at(index).heap == none);
         self.heap_counts[heap] += 1;
-        self.place(self.heap_counts[heap] - 1, index);
-        self.siftUp(heap, self.heap_counts[heap] - 1);
+        self.put(heap, self.heap_counts[heap] - 1, index);
+        self.rise(heap, self.heap_counts[heap] - 1);
     }
 
     fn heapRemove(self: *Queue, scheduler: Scheduler, at: u32) void {
         const heap = @backingInt(scheduler);
         assert(at < self.heap_counts[heap]);
-        const removed = self.heaps[heap][at];
-        self.slots[removed].heap = none;
+        self.slots.at(self.heaps[heap].at(at).*).heap = none;
         self.heap_counts[heap] -= 1;
         if (at == self.heap_counts[heap]) return;
-        self.place(at, self.heaps[heap][self.heap_counts[heap]]);
-        self.siftDown(heap, at);
-        self.siftUp(heap, self.slots[self.heaps[heap][at]].heap);
+        const moved = self.heaps[heap].at(self.heap_counts[heap]).*;
+        self.put(heap, at, moved);
+        self.sift(heap, at);
+        self.rise(heap, self.slots.at(moved).heap);
     }
 
-    fn siftUp(self: *Queue, heap: u1, start: u32) void {
-        const entries = self.heaps[heap];
+    fn rise(self: *Queue, heap: u1, start: u32) void {
         var at = start;
         while (at > 0) {
             const parent = (at - 1) / 2;
-            if (!self.before(entries[at], entries[parent])) break;
-            const moved = entries[parent];
-            self.place(parent, entries[at]);
-            self.place(at, moved);
+            const one = self.heaps[heap].at(at).*;
+            const other = self.heaps[heap].at(parent).*;
+            if (!self.before(one, other)) return;
+            self.put(heap, parent, one);
+            self.put(heap, at, other);
             at = parent;
         }
     }
 
-    fn siftDown(self: *Queue, heap: u1, start: u32) void {
-        const entries = self.heaps[heap];
+    fn sift(self: *Queue, heap: u1, start: u32) void {
         var at = start;
         while (true) {
             var best = at;
             for ([_]u32{ 2 * at + 1, 2 * at + 2 }) |child| {
-                if (child < self.heap_counts[heap] and self.before(entries[child], entries[best])) best = child;
+                if (child < self.heap_counts[heap] and self.before(self.heaps[heap].at(child).*, self.heaps[heap].at(best).*)) best = child;
             }
             if (best == at) return;
-            const moved = entries[best];
-            self.place(best, entries[at]);
-            self.place(at, moved);
+            const one = self.heaps[heap].at(at).*;
+            self.put(heap, at, self.heaps[heap].at(best).*);
+            self.put(heap, best, one);
             at = best;
         }
     }
 };
 
-fn eventAt(world: u32, x: i32, y: i32, z: i32, kind: Kind) Event {
-    return .{ .world = world, .position = .{ .x = x, .y = y, .z = z }, .kind = kind };
-}
+const testing = std.testing;
 
-test "due events run in trigger, priority and scheduling order and duplicates keep their time" {
-    var queue = try Queue.init(std.testing.allocator, .{ .events = 8, .columns = 2 });
-    defer queue.deinit(std.testing.allocator);
-    _ = try queue.track(.{ .world = 0, .x = 0, .z = 0 }, false);
-    try std.testing.expectEqual(Queue.Scheduled.added, try queue.schedule(eventAt(0, 1, 0, 0, 0), 2));
-    var urgent = eventAt(0, 2, 0, 0, 0);
-    urgent.priority = .high;
-    try std.testing.expectEqual(Queue.Scheduled.added, try queue.schedule(urgent, 2));
-    try std.testing.expectEqual(Queue.Scheduled.added, try queue.schedule(eventAt(0, 3, 0, 0, 0), 1));
-    try std.testing.expectEqual(Queue.Scheduled.added, try queue.schedule(eventAt(0, 4, 0, 0, 0), 2));
-    // The same kind at the same block keeps the first time.
-    try std.testing.expectEqual(Queue.Scheduled.present, try queue.schedule(eventAt(0, 3, 0, 0, 0), 5));
-    try std.testing.expectError(error.Untracked, queue.schedule(eventAt(0, 16, 0, 0, 0), 1));
-    var due: [8]Event = undefined;
-    try std.testing.expectEqual(@as(usize, 0), queue.takeDue(.block, &due));
-    queue.advance();
-    try std.testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &due));
-    try std.testing.expectEqual(@as(i32, 3), due[0].position.x);
-    queue.advance();
-    try std.testing.expectEqual(@as(usize, 3), queue.takeDue(.block, &due));
-    try std.testing.expectEqual([3]i32{ 2, 1, 4 }, .{ due[0].position.x, due[1].position.x, due[2].position.x });
-    try std.testing.expectEqual(@as(u32, 0), queue.used);
-}
+/// Vanilla's LevelTicks and LevelChunkTicks, kept as plain lists.
+const Model = struct {
+    const Tick = struct { event: Event, trigger: u64, order: u64 };
+    const rows = 6;
 
-test "parked columns keep the delay they had left and resume from it" {
-    var queue = try Queue.init(std.testing.allocator, .{ .events = 4, .columns = 2 });
-    defer queue.deinit(std.testing.allocator);
-    const column: Column = .{ .world = 0, .x = 0, .z = 0 };
-    _ = try queue.track(column, false);
-    _ = try queue.schedule(eventAt(0, 1, 0, 0, 0), 5);
-    queue.advance();
-    queue.advance();
-    queue.park(column);
-    for (0..100) |_| queue.advance();
-    var due: [4]Event = undefined;
-    try std.testing.expectEqual(@as(usize, 0), queue.takeDue(.block, &due));
-    var listed: [4]Pending = undefined;
-    try std.testing.expectEqual(@as(usize, 1), queue.pending(column, &listed));
-    try std.testing.expectEqual(@as(u64, 3), listed[0].delay);
-    // Scheduling into a parked column counts its delay from when the column resumes.
-    _ = try queue.schedule(eventAt(0, 2, 0, 0, 0), 1);
-    queue.unpark(column);
-    queue.advance();
-    try std.testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &due));
-    try std.testing.expectEqual(@as(i32, 2), due[0].position.x);
-    queue.advance();
-    queue.advance();
-    try std.testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &due));
-    try std.testing.expectEqual(@as(i32, 1), due[0].position.x);
-    queue.forget(column);
-    try std.testing.expect(queue.columnState(column) == null);
-}
+    containers: [2][rows]std.ArrayList(Tick) = @splat(@splat(.empty)),
+    live: [rows]bool = @splat(false),
+    running: [rows]bool = @splat(false),
 
-test "a random schedule matches a linear model and never outgrows its memory" {
-    const allocator = std.testing.allocator;
-    var queue = try Queue.init(allocator, .{ .events = 64, .columns = 4 });
-    defer queue.deinit(allocator);
-    const Model = struct { event: Event, time: u64, sequence: u64, parked: bool };
-    var model: [64]Model = undefined;
-    var model_count: usize = 0;
-    var sequence: u64 = 0;
-    var parked: [4]bool = @splat(false);
-    for (0..4) |x| _ = try queue.track(.{ .world = 0, .x = @intCast(x), .z = 0 }, false);
-    var random = std.Random.DefaultPrng.init(0x71636b73);
-    const rng = random.random();
-    for (0..20000) |_| {
-        switch (rng.uintLessThan(u8, 8)) {
-            0, 1, 2 => {
-                var event = eventAt(0, @as(i32, rng.uintLessThan(u8, 64)), rng.intRangeAtMost(i32, -2, 2), 0, rng.uintLessThan(Kind, 2));
-                event.priority = @fromBackingInt(@intCast(rng.intRangeAtMost(i8, -3, 3)));
-                const delay = rng.uintLessThan(u64, 6);
-                const exists = for (model[0..model_count]) |entry| {
-                    if (entry.event.same(event)) break true;
-                } else false;
-                const result = queue.schedule(event, delay) catch |err| {
-                    try std.testing.expectEqual(error.EventCapacity, err);
-                    try std.testing.expect(!exists and model_count == model.len);
-                    continue;
-                };
-                try std.testing.expectEqual(exists, result == .present);
-                if (!exists) {
-                    const column: usize = @intCast(event.position.x >> 4);
-                    model[model_count] = .{ .event = event, .time = if (parked[column]) delay else queue.now + delay, .sequence = sequence, .parked = parked[column] };
-                    model_count += 1;
-                    sequence += 1;
-                }
-            },
-            3 => {
-                const column = rng.uintLessThan(usize, 4);
-                const id: Column = .{ .world = 0, .x = @intCast(column), .z = 0 };
-                if (parked[column]) queue.unpark(id) else queue.park(id);
-                for (model[0..model_count]) |*entry| if (entry.event.position.x >> 4 == column) {
-                    if (parked[column]) entry.time += queue.now else entry.time -|= queue.now;
-                    entry.parked = !parked[column];
-                };
-                parked[column] = !parked[column];
-            },
-            else => {
-                queue.advance();
-                var due: [64]Event = undefined;
-                const limit = rng.uintLessThan(usize, 9);
-                const count = queue.takeDue(.block, due[0..limit]);
-                for (due[0..count]) |event| {
-                    // The model's next is the earliest unparked due event.
-                    var best: ?usize = null;
-                    for (model[0..model_count], 0..) |entry, index| {
-                        if (entry.parked or entry.time > queue.now) continue;
-                        if (best) |other| {
-                            const b = model[other];
-                            if (entry.time > b.time) continue;
-                            if (entry.time == b.time and @backingInt(entry.event.priority) > @backingInt(b.event.priority)) continue;
-                            if (entry.time == b.time and entry.event.priority == b.event.priority and entry.sequence > b.sequence) continue;
-                        }
-                        best = index;
-                    }
-                    try std.testing.expect(model[best.?].event.same(event));
-                    model[best.?] = model[model_count - 1];
-                    model_count -= 1;
-                }
-            },
+    fn drainOrder(_: void, a: Tick, b: Tick) bool {
+        if (a.trigger != b.trigger) return a.trigger < b.trigger;
+        return intra(a, b);
+    }
+
+    fn intra(a: Tick, b: Tick) bool {
+        if (a.event.priority != b.event.priority) return @backingInt(a.event.priority) < @backingInt(b.event.priority);
+        return a.order < b.order;
+    }
+
+    fn add(self: *Model, row: usize, tick: Tick) !void {
+        const container = &self.containers[@backingInt(tick.event.scheduler)][row];
+        for (container.items) |held| if (held.event.kind == tick.event.kind and std.meta.eql(held.event.position, tick.event.position)) return;
+        try container.append(testing.allocator, tick);
+        std.mem.sort(Tick, container.items, {}, drainOrder);
+    }
+
+    /// drainContainers and drainFromCurrentContainer, line by line.
+    fn take(self: *Model, scheduler: Scheduler, now: u64, output: []Event) usize {
+        const containers = &self.containers[@backingInt(scheduler)];
+        var queued: [rows]bool = @splat(false);
+        for (containers, 0..) |container, row| queued[row] = self.running[row] and container.items.len > 0 and container.items[0].trigger <= now;
+        var count: usize = 0;
+        while (count < output.len) {
+            const current = self.first(containers, &queued) orelse break;
+            queued[current] = false;
+            const container = &containers[current];
+            output[count] = container.orderedRemove(0).event;
+            count += 1;
+            const other: ?Tick = if (self.first(containers, &queued)) |row| containers[row].items[0] else null;
+            while (count < output.len and container.items.len > 0) {
+                const head = container.items[0];
+                if (head.trigger > now) break;
+                if (other) |found| if (intra(found, head)) break;
+                output[count] = container.orderedRemove(0).event;
+                count += 1;
+            }
+            if (container.items.len > 0 and container.items[0].trigger <= now and count < output.len) queued[current] = true;
         }
-        try std.testing.expectEqual(model_count, queue.used);
+        return count;
+    }
+
+    fn first(_: *Model, containers: *const [rows]std.ArrayList(Tick), queued: *const [rows]bool) ?usize {
+        var best: ?usize = null;
+        for (queued, 0..) |is, row| if (is and (best == null or intra(containers[row].items[0], containers[best.?].items[0]))) {
+            best = row;
+        };
+        return best;
+    }
+
+    fn deinit(self: *Model) void {
+        for (&self.containers) |*scheduler| for (scheduler) |*container| container.deinit(testing.allocator);
+    }
+};
+
+test "events run as LevelTicks drains its containers, however late columns are and whatever the limit" {
+    for (0..6) |seed| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var pool = try Pages.Pool.init(arena.allocator(), 64 * Pages.page_bytes);
+        var queue = try Queue.init(arena.allocator(), &pool, Model.rows);
+        var model: Model = .{};
+        defer model.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var overdue: usize = 0;
+        var limited: usize = 0;
+        var restored: std.ArrayList(Pending) = .empty;
+        defer restored.deinit(testing.allocator);
+        for (0..4000) |_| {
+            const row = random.uintLessThan(u32, Model.rows);
+            const column: Column = .{ .world = row % 2, .x = @as(i32, @intCast(row)) - 3, .z = 5 - @as(i32, @intCast(row)) };
+            switch (random.uintLessThan(u8, 40)) {
+                0 => if (!model.live[row]) {
+                    queue.open(row, column);
+                    model.live[row] = true;
+                },
+                1 => if (model.live[row]) {
+                    queue.setRunning(row, !model.running[row]);
+                    model.running[row] = !model.running[row];
+                },
+                2 => if (model.live[row]) {
+                    // Saved, gone from memory and back, with what stood still meanwhile moved on.
+                    var saved: [512]Pending = undefined;
+                    const count = queue.pending(row, &saved);
+                    try testing.expectEqual(model.containers[0][row].items.len + model.containers[1][row].items.len, count);
+                    queue.close(row);
+                    const moved = random.uintLessThan(u64, 30);
+                    queue.open(row, column);
+                    for (saved[0..count]) |held| try queue.restore(row, held.event, held.trigger + moved, held.order);
+                    for (0..2) |scheduler| for (model.containers[scheduler][row].items) |*tick| {
+                        tick.trigger += moved;
+                    };
+                    model.running[row] = false;
+                },
+                3...10 => {
+                    queue.advance();
+                    for ([_]Scheduler{ .block, .fluid }) |scheduler| {
+                        var got: [64]Event = undefined;
+                        var expected: [64]Event = undefined;
+                        const limit = if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(usize, 5) else got.len;
+                        for (model.containers[@backingInt(scheduler)], model.running) |container, running| if (running) for (container.items) |tick| {
+                            overdue += @intFromBool(tick.trigger < queue.now);
+                        };
+                        const count = model.take(scheduler, queue.now, expected[0..limit]);
+                        try testing.expectEqual(count, queue.takeDue(scheduler, got[0..limit]));
+                        try testing.expectEqualSlices(Event, expected[0..count], got[0..count]);
+                        limited += @intFromBool(count == limit and limit > 0);
+                        for (got[0..count]) |event| for (model.live, 0..) |_, at| if (queue.rows[at].live and std.meta.eql(queue.rows[at].column, Column.of(event.world, event.position))) {
+                            try testing.expect(!queue.scheduled(@intCast(at), event));
+                        };
+                    }
+                },
+                else => if (model.live[row]) {
+                    const event: Event = .{
+                        .world = column.world,
+                        .position = .{ .x = column.x * 16 + random.intRangeAtMost(i32, 0, 2), .y = random.intRangeAtMost(i32, -64, -62), .z = column.z * 16 + 15 },
+                        .kind = random.uintLessThan(u16, 2),
+                        .priority = @fromBackingInt(random.intRangeAtMost(i8, -3, 3)),
+                        .scheduler = if (random.boolean()) .block else .fluid,
+                    };
+                    const delay = random.uintLessThan(u64, 12);
+                    try model.add(row, .{ .event = event, .trigger = queue.now + delay, .order = queue.next_order });
+                    try queue.schedule(row, event, delay);
+                    try testing.expect(queue.scheduled(row, event));
+                },
+            }
+            var held: usize = 0;
+            for (&model.containers) |*scheduler| for (scheduler) |container| {
+                held += container.items.len;
+            };
+            try testing.expectEqual(held, queue.used);
+            try queue.places.check();
+        }
+        try testing.expect(overdue > 200 and limited > 20);
     }
 }
 
-test "block and fluid ticks are taken apart, each in its own order" {
-    var queue = try Queue.init(std.testing.allocator, .{ .events = 8, .columns = 2 });
-    defer queue.deinit(std.testing.allocator);
-    _ = try queue.track(.{ .world = 0, .x = 0, .z = 0 }, false);
-    var fluid = eventAt(0, 1, 64, 1, 1);
-    fluid.scheduler = .fluid;
-    _ = try queue.schedule(fluid, 1);
-    var block = eventAt(0, 2, 64, 2, 0);
-    block.priority = .low;
-    _ = try queue.schedule(block, 1);
+test "memory used up schedules nothing and loses nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pool = try Pages.Pool.init(arena.allocator(), 12 * Pages.page_bytes);
+    var queue = try Queue.init(arena.allocator(), &pool, 1);
+    queue.open(0, .{ .world = 0, .x = 0, .z = 0 });
+    queue.setRunning(0, true);
+    var count: i32 = 0;
+    while (true) : (count += 1) {
+        const event: Event = .{ .world = 0, .position = .{ .x = count & 15, .y = count >> 8, .z = count >> 4 & 15 }, .kind = 3 };
+        queue.schedule(0, event, 1) catch |err| {
+            try testing.expectEqual(error.MemoryExhausted, err);
+            try testing.expect(!queue.scheduled(0, event));
+            break;
+        };
+    }
+    try testing.expect(count > 500);
+    try testing.expectEqual(@as(u32, @intCast(count)), queue.used);
     queue.advance();
-    var due: [4]Event = undefined;
-    // The block tick comes first even though the fluid tick was scheduled before it.
-    try std.testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &due));
-    try std.testing.expectEqual(@as(Kind, 0), due[0].kind);
-    // A block tick due now, scheduled while block ticks ran, waits for the block scheduler.
-    _ = try queue.schedule(eventAt(0, 3, 64, 3, 0), 0);
-    try std.testing.expectEqual(@as(usize, 1), queue.takeDue(.fluid, &due));
-    try std.testing.expectEqual(@as(Kind, 1), due[0].kind);
-    try std.testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &due));
+    // In batches, so that what is due takes no more than there is.
+    var taken: i32 = 0;
+    while (true) {
+        var output: [100]Event = undefined;
+        const found = queue.takeDue(.block, &output);
+        if (found == 0) break;
+        for (output[0..found]) |event| {
+            try testing.expectEqual(Position{ .x = taken & 15, .y = taken >> 8, .z = taken >> 4 & 15 }, event.position);
+            taken += 1;
+        }
+    }
+    try testing.expectEqual(count, taken);
+}
+
+test "what is taken to be run may be scheduled again at once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pool = try Pages.Pool.init(arena.allocator(), 16 * Pages.page_bytes);
+    var queue = try Queue.init(arena.allocator(), &pool, 1);
+    queue.open(0, .{ .world = 0, .x = -1, .z = -1 });
+    queue.setRunning(0, true);
+    const event: Event = .{ .world = 0, .position = .{ .x = -1, .y = -64, .z = -16 }, .kind = 9 };
+    try queue.schedule(0, event, 1);
+    // Scheduled already, it keeps its time.
+    try queue.schedule(0, event, 5);
+    queue.advance();
+    var output: [4]Event = undefined;
+    try testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &output));
+    try testing.expectEqual(event, output[0]);
+    try queue.schedule(0, event, 0);
+    // Due at once, it runs when next asked, as on vanilla's next tick.
+    try testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &output));
+    try testing.expectEqual(@as(usize, 0), queue.takeDue(.fluid, &output));
 }

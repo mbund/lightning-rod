@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const players = b.dependency("players", .{ .target = target, .optimize = optimize }).module("players");
     const module = b.addModule("ticks", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
     module.addImport("domains", b.dependency("domains", .{ .target = target, .optimize = optimize }).module("domains"));
+    module.addImport("lightning_rod", b.dependency("lightning_rod", .{ .target = target, .optimize = optimize }).module("lightning_rod"));
     module.addImport("records", b.dependency("records", .{ .target = target, .optimize = optimize }).module("records"));
     module.addImport("storage", b.dependency("storage", .{ .target = target, .optimize = optimize }).module("storage"));
 
