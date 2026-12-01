@@ -51,6 +51,8 @@ pub const Keeper = struct {
         run: u64 = 0,
         position: u64 = 0,
         segment: u64 = 0,
+        /// The store's commit it is written in: the log goes on from that one and no other.
+        commit: u64 = 0,
     };
 
     allocator: std.mem.Allocator,
@@ -130,12 +132,17 @@ pub const Keeper = struct {
         const control = try readControl(space, root);
         const identity = store.storeIdentity();
         var recovery = try log_module.Recovery.open(allocator, io, store.directory, store.name, identity);
-        const recovered = try replay(allocator, &recovery, store, resources, control);
+        // A store committed to since is another program's, as of one that knows no logs: what the log
+        // holds is of a time that ended, and must not come over what that one wrote.
+        const continues = control.commit == @backingInt(store.lastCommit());
+        if (!continues and recovery.found) std.log.warn("event=log_left_out reason=store_committed_since commit={d} expected={d}", .{ @backingInt(store.lastCommit()), control.commit });
+        const recovered: Replayed = if (continues) try replay(allocator, &recovery, store, resources, control) else .{};
         const tick = @max(recovered.tick orelse 0, store.lastTick());
         const next: Control = .{
             .run = @max(control.run, recovery.run) + 1,
             .position = @max(control.position, recovered.position),
             .segment = @max(control.segment, recovery.last) + 1,
+            .commit = nextCommit(store),
         };
         try writeControl(space, root, next);
         try store.waitDurable(try store.commit(tick));
@@ -250,6 +257,11 @@ pub const Keeper = struct {
         };
     }
 
+    /// The store's commit what is written now will be in.
+    fn nextCommit(store: *const storage.Store) u64 {
+        return @backingInt(store.lastCommit()) + 1;
+    }
+
     fn readControl(space: storage.Space, root: storage.PageId) !Control {
         var page: storage.Page = undefined;
         try space.readPages(&.{.{ .id = root, .destination = &page }});
@@ -258,6 +270,7 @@ pub const Keeper = struct {
             .run = std.mem.readInt(u64, page[8..16], .little),
             .position = std.mem.readInt(u64, page[16..24], .little),
             .segment = std.mem.readInt(u64, page[24..32], .little),
+            .commit = std.mem.readInt(u64, page[32..40], .little),
         };
     }
 
@@ -267,6 +280,7 @@ pub const Keeper = struct {
         std.mem.writeInt(u64, page[8..16], control.run, .little);
         std.mem.writeInt(u64, page[16..24], control.position, .little);
         std.mem.writeInt(u64, page[24..32], control.segment, .little);
+        std.mem.writeInt(u64, page[32..40], control.commit, .little);
         try space.writePages(&.{.{ .id = root, .source = &page }});
     }
 
@@ -645,7 +659,7 @@ pub const Keeper = struct {
         assert(!self.sync_active and self.synced.load(.monotonic) == self.logged);
         try self.log.roll();
         self.defined = .empty;
-        try writeControl(self.space, self.root, .{ .run = self.log.run, .position = self.log.end(), .segment = self.log.segment });
+        try writeControl(self.space, self.root, .{ .run = self.log.run, .position = self.log.end(), .segment = self.log.segment, .commit = nextCommit(self.store) });
         const id = try self.store.commit(self.last_tick);
         try self.store.submitSync(id);
         self.since_settled = 0;
@@ -666,7 +680,7 @@ pub const Keeper = struct {
         try self.log.flush();
         try self.log.roll();
         self.defined = .empty;
-        try writeControl(self.space, self.root, .{ .run = self.log.run, .position = self.log.end(), .segment = self.log.segment });
+        try writeControl(self.space, self.root, .{ .run = self.log.run, .position = self.log.end(), .segment = self.log.segment, .commit = nextCommit(self.store) });
         self.last_tick = @max(self.last_tick, self.store.lastTick());
         try self.store.waitDurable(try self.store.commit(self.last_tick));
         try self.log.cut(self.log.segment);

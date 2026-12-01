@@ -241,3 +241,57 @@ test "threads hand rows over at once and none is lost" {
     world.keeper.stop();
     try world.keeper.check();
 }
+
+test "a log is left out once another program committed to the store it continues" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |other_commits| {
+        var temporary = testing.tmpDir(.{ .iterate = true });
+        defer temporary.cleanup();
+        var world: World = undefined;
+        try world.open(io, temporary.dir);
+        defer world.close();
+        try world.keeper.start();
+        var model: Model = .{};
+        var count: u32 = 0;
+        var prng: std.Random.DefaultPrng = .init(9);
+        // Settled as it starts, so all of these are in the log alone.
+        for (0..6) |_| try write(&world.tables, &model, prng.random(), &count);
+        try world.store.waitDurable(try world.store.commit(40));
+        var copies = testing.tmpDir(.{ .iterate = true });
+        defer copies.cleanup();
+        try copyFiles(io, temporary.dir, copies.dir);
+        // Killed there, and opened by a program that knows nothing of logs.
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var joined: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&joined, "{s}/world", .{buffer[0..try copies.dir.realPath(io, &buffer)]});
+        var theirs: Model = .{};
+        {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            var store = try storage.Store.init(arena.allocator(), io, .{ .path = path, .maximum_wal_pages = 4096, .checkpoint_bytes = 2 * 1024 * 1024 });
+            defer store.deinit();
+            const resources = try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 });
+            defer resources.deinit();
+            const tables: [2]records.Table = .{ records.Table.init(try store.openSpace("first"), resources), records.Table.init(try store.openSpace("second"), resources) };
+            if (other_commits) {
+                var theirs_count: u32 = 1 << 20;
+                for (0..4) |_| try write(&tables, &theirs, prng.random(), &theirs_count);
+                try store.waitDurable(try store.commit(12));
+            }
+        }
+        var copy: World = undefined;
+        try copy.open(io, copies.dir);
+        defer copy.close();
+        // Theirs goes on, and where they changed nothing the log does.
+        try testing.expectEqual(@as(u64, if (other_commits) 12 else 40), copy.store.lastTick());
+        try expectHolds(&copy.tables, if (other_commits) &theirs else &model);
+        // What was left out stays out.
+        try copy.keeper.start();
+        try copy.store.waitDurable(try copy.store.commit(41));
+        copy.keeper.stop();
+        try copy.keeper.check();
+        try expectHolds(&copy.tables, if (other_commits) &theirs else &model);
+        world.keeper.stop();
+        try world.keeper.check();
+    }
+}
