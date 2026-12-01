@@ -400,3 +400,82 @@ test "edits nobody has light in memory for are told of, so clients get theirs fr
     try fixture.tick();
     try testing.expectEqual(unlit + 1, fixture.unlit);
 }
+
+test "many edits at once are patched a share a tick, and solved once that did as much as a solve" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 12);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    const memory = fixture.memory();
+    const lamp = state("minecraft:glowstone");
+    const solve = 2 * (Fixture.count + 2) * 4096;
+    // Two thousand cells of a column, each twice: a cell is patched once.
+    for (0..2) |_| for (0..2000) |at| try fixture.terrain.setBlock(0, .{ .x = @intCast(at % 16), .y = @intCast(16 + at / 256), .z = @intCast(at / 16 % 16) }, if (at % 3 == 0) lamp else state("minecraft:stone"));
+    const relit = memory.counters.relit;
+    fixture.domains.update();
+    try fixture.blocks.tick();
+    var ticks: usize = 0;
+    while (ticks == 0 or memory.pending.len > 0) : (ticks += 1) {
+        const before = if (ticks == 0) 2001 else memory.pending.len;
+        const start = memory.counters.steps;
+        memory.finishTick();
+        try testing.expect(memory.pending.len < before and memory.pending.len < 2000 and ticks < 100);
+        // No batch begins once the share is spent, so it is passed by the last alone.
+        try testing.expect(memory.pending.len == 0 or memory.counters.steps - start >= memory.patch_steps);
+    }
+    try testing.expectEqual(@as(usize, 2), ticks);
+    try testing.expectEqual(relit, memory.counters.relit);
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    // A column taken apart cell by cell, far more than a solve visits.
+    for (0..12_288) |at| try fixture.terrain.setBlock(0, .{ .x = @intCast(at % 16), .y = @intCast(at / 256), .z = @intCast(at / 16 % 16) }, if (at % 37 == 0) lamp else if (at % 2 == 0) state("minecraft:dirt") else 0);
+    fixture.domains.update();
+    try fixture.blocks.tick();
+    while (memory.counters.relit == relit) : (ticks += 1) {
+        const row = fixture.domains.simulation.find(.{ .world = 0, .x = 0, .z = 0 });
+        const steps = memory.pending_steps[row];
+        const patched = memory.counters.patched;
+        memory.finishTick();
+        // No batch begins once patching did as much as a solve, and until then it goes on.
+        try testing.expect(ticks < 200 and (memory.counters.relit > relit) == (steps >= solve));
+        try testing.expect((memory.counters.patched > patched) == (steps < solve));
+    }
+    try testing.expectEqual(@as(usize, 0), memory.pending.len);
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    for (memory.pending_counts, memory.pending_steps) |held, steps| try testing.expect(held == 0 and steps == 0);
+}
+
+test "what a column that leaves had pending goes with it, and a spent column goes on before those after it" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    const memory = fixture.memory();
+    const lamp = state("minecraft:glowstone");
+    // More than a batch in the first, and one edit in the second.
+    for (0..1500) |at| try fixture.terrain.setBlock(0, .{ .x = @intCast(at % 16), .y = @intCast(16 + at / 256), .z = @intCast(at / 16 % 16) }, if (at % 5 == 0) lamp else state("minecraft:stone"));
+    try fixture.terrain.setBlock(0, .{ .x = 24, .y = 20, .z = 8 }, lamp);
+    const rows = [2]u32{ fixture.domains.simulation.find(.{ .world = 0, .x = 0, .z = 0 }), fixture.domains.simulation.find(.{ .world = 0, .x = 1, .z = 0 }) };
+    fixture.domains.update();
+    try fixture.blocks.tick();
+    for ([_][2]u32{ .{ 476, 1 }, .{ 0, 1 }, .{ 0, 0 } }) |left| {
+        memory.finishTick();
+        for (rows, left) |row, held| try testing.expectEqual(held, memory.pending_counts[row]);
+    }
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    // Pending as everyone leaves, and others come into the rows.
+    for (0..1500) |at| try fixture.terrain.setBlock(0, .{ .x = @intCast(at % 16), .y = @intCast(16 + at / 256), .z = @intCast(at / 16 % 16) }, 0);
+    try fixture.tick();
+    try testing.expect(memory.pending.len > 0);
+    fixture.domains.simulation.move(0, null);
+    try fixture.tick();
+    try testing.expectEqual(@as(usize, 0), memory.pending.len);
+    for (memory.pending_counts) |held| try testing.expectEqual(@as(u32, 0), held);
+    fixture.place(40, 0);
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}

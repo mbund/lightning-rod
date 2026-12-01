@@ -5,6 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .chunks = .{ .path = "../../chunks" },
+        .world_blocks = .{ .path = "../../world_blocks" },
         .entities = .{ .path = "../../entities" },
         .game_data = .{ .path = "../../game_data" },
         .inventories = .{ .path = "../../inventories" },

@@ -6,7 +6,8 @@
 //! Every change goes into one list, with what the block was, in the order they were made. Whoever
 //! follows changes keeps a place in it and reads at its own turn.
 //!
-//! Setting a block tells it, the one it replaces and those around it, as vanilla does, before the set
+//! Setting a block writes it in memory, and the store hears of what a tick changed together, as the
+//! tick ends or columns leave. Setting a block tells it, the one it replaces and those around it, as vanilla does, before the set
 //! returns or goes on to the next.
 
 const std = @import("std");
@@ -45,6 +46,23 @@ pub const Cursor = system.Cursor;
 
 /// A block to set.
 pub const Edit = struct { position: chunks.Position, state: u16 };
+
+/// Blocks of a section that changed one after another, for whoever follows changes as they are made.
+pub const Batch = struct { section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16 };
+
+pub const Follower = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque, Batch) anyerror!void,
+
+    pub fn init(comptime Context: type, context: *Context, comptime run: fn (*Context, Batch) anyerror!void) Follower {
+        const Adapter = struct {
+            fn call(raw: *anyopaque, batch: Batch) anyerror!void {
+                return run(@ptrCast(@alignCast(raw)), batch);
+            }
+        };
+        return .{ .context = context, .run = Adapter.call };
+    }
+};
 
 /// A section in memory.
 pub const Place = struct { row: u32, section: u8 };
@@ -111,6 +129,18 @@ pub const WorldBlocks = struct {
     /// Where the list ended as the last two ticks began: what is before both has been read.
     ends: [2]u64 = @splat(0),
     failure: ?anyerror = null,
+    followers: [followers_max]Follower = undefined,
+    follower_count: usize = 0,
+    /// How far followers have been told, and the store has been written to.
+    told: Cursor = .{},
+    written: Cursor = .{},
+    telling: bool = false,
+    writing: bool = false,
+    batch_edits: [batch_max]chunks.BlockEdit = undefined,
+    batch_previous: [batch_max]u16 = undefined,
+    /// What is written together, sorted by where it is.
+    sorted: []Changed,
+    write_edits: []chunks.BlockEdit,
     blocks_of: []const u16,
     handlers: reactions.Handlers,
     updates: reactions.Updates,
@@ -122,6 +152,10 @@ pub const WorldBlocks = struct {
     depth: usize = 0,
 
     const no_biomes = std.math.maxInt(u32);
+    const followers_max = 8;
+    const batch_max = 4096;
+    const write_max = 4096;
+    const Changed = struct { section: chunks.Section, cell: u12 };
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*WorldBlocks {
         if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.changes == 0 or configuration.updates == 0) return error.InvalidConfiguration;
@@ -148,6 +182,8 @@ pub const WorldBlocks = struct {
             .handlers = try .init(allocator, configuration.blocks_of.len),
             .updates = try .init(allocator, configuration.updates),
             .events = try .init(allocator, configuration.events),
+            .sorted = try allocator.alloc(Changed, write_max),
+            .write_edits = try allocator.alloc(chunks.BlockEdit, write_max),
             .event_handlers = try allocator.alloc(?block_events.Handler, blocks),
         };
         @memset(self.event_handlers, null);
@@ -163,6 +199,10 @@ pub const WorldBlocks = struct {
         deps.domains.waitForBlocks();
         // First of all who hear of edits, so the rest read what is so.
         try deps.chunks.observe(.init(self, changed));
+        deps.chunks.setWriter(.init(WorldBlocks, self, write));
+        // It reads only what is not in memory, where nothing waits to be written.
+        self.client.settles = false;
+        deps.domains.beforeMoving(.init(WorldBlocks, self, finish));
         return self;
     }
 
@@ -266,24 +306,8 @@ pub const WorldBlocks = struct {
     /// As `set`, where shapes follow at most `limit` deep: for what a handler was told with one.
     pub fn setLimited(self: *WorldBlocks, world: u32, edits: []const Edit, flags: reactions.Flags, limit: u16) !void {
         errdefer self.updates.clear();
-        if (flags.known_shape and flags.skip_placed and !flags.neighbours and !flags.moved) return self.setQuiet(world, edits);
         for (edits) |edit| try self.setOne(world, edit, flags, limit);
-    }
-
-    /// Nothing is told of these, so a run of them in a section is one batch.
-    fn setQuiet(self: *WorldBlocks, world: u32, edits: []const Edit) !void {
-        var batch: [256]chunks.BlockEdit = undefined;
-        var at: usize = 0;
-        while (at < edits.len) {
-            const section = chunks.sectionAt(world, edits[at].position);
-            var count: usize = 0;
-            while (at < edits.len and count < batch.len and std.meta.eql(chunks.sectionAt(world, edits[at].position), section)) : (at += 1) {
-                if (!self.inside(world, edits[at].position)) continue;
-                batch[count] = .{ .index = chunks.localIndex(edits[at].position), .state = edits[at].state };
-                count += 1;
-            }
-            if (count > 0) try self.deps.chunks.setBlocks(section, batch[0..count]);
-        }
+        if (self.depth == 0) try self.catchUp();
     }
 
     /// A handler within a handler of a set, this often, is no block vanilla has.
@@ -298,7 +322,7 @@ pub const WorldBlocks = struct {
         if (self.depth == depth_max) return error.ReactionsTooDeep;
         self.depth += 1;
         defer self.depth -= 1;
-        try self.deps.chunks.setBlock(world, position, state);
+        try self.put(world, position, old, state);
         // LevelChunk.setBlockState.
         if (!self.sameBlock(old, state) and (flags.neighbours or flags.moved)) {
             try self.handlers.tell(.removed, .{ .world = world, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
@@ -382,9 +406,115 @@ pub const WorldBlocks = struct {
         try self.handlers.tell(kind, .{ .world = world, .position = position, .state = state, .other = other, .direction = direction, .flags = flags, .limit = limit });
     }
 
+    /// Startup only: who hears of changes, a section's together, once the set that made them is done
+    /// and before anything else in the tick goes on.
+    pub fn follow(self: *WorldBlocks, follower: Follower) !void {
+        if (self.follower_count == followers_max) return error.FollowerCapacity;
+        self.followers[self.follower_count] = follower;
+        self.follower_count += 1;
+    }
+
+    /// Changes made that followers have not been told of: those after the batch they are told now.
+    pub fn untold(self: *const WorldBlocks) Cursor {
+        return self.told;
+    }
+
+    /// Writes a block where it lies, or in the store where nothing is in memory.
+    fn put(self: *WorldBlocks, world: u32, position: chunks.Position, old: u16, state: u16) !void {
+        const at = self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) orelse return self.deps.chunks.setBlock(world, position, state);
+        const was = try self.sections.set(at.row, at.section, chunks.localIndex(position), state);
+        assert(was == old);
+        (try self.changes.add()).* = .{ .x = position.x, .z = position.z, .y = @intCast(position.y), .world = @intCast(world), .old = old, .new = state };
+        // A path found again is found against the world as of its edit: what is told at once is bounded.
+        if (self.changes.end - self.told.at >= write_max) try self.catchUp();
+    }
+
+    /// Followers hear of what they have not yet, as of what was set past this in the store, which is
+    /// told of nowhere else. For those that are about to act on what they follow.
+    pub fn catchUp(self: *WorldBlocks) !void {
+        // What followers change is told once they are done with what they are told now.
+        if (self.telling) return;
+        self.telling = true;
+        defer self.telling = false;
+        while (self.told.at < self.changes.end) {
+            const first = self.changes.at(self.told.at).*;
+            const section = chunks.sectionAt(first.world, first.position());
+            var count: usize = 0;
+            while (count < batch_max and self.told.at < self.changes.end) : (count += 1) {
+                const change = self.changes.at(self.told.at).*;
+                if (!std.meta.eql(chunks.sectionAt(change.world, change.position()), section)) break;
+                self.batch_edits[count] = .{ .index = chunks.localIndex(change.position()), .state = change.new };
+                self.batch_previous[count] = change.old;
+                self.told.at += 1;
+            }
+            const batch: Batch = .{ .section = section, .edits = self.batch_edits[0..count], .previous = self.batch_previous[0..count] };
+            for (self.followers[0..self.follower_count]) |follower| try follower.run(follower.context, batch);
+        }
+    }
+
+    /// What leaves memory is written while it is there.
+    fn finish(self: *WorldBlocks) void {
+        self.write() catch |err| {
+            self.failure = err;
+        };
+        self.catchUp() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    /// Writes to the store what changed in memory since the last time, as it is now, a section's
+    /// together.
+    pub fn write(self: *WorldBlocks) !void {
+        if (self.writing) return;
+        self.writing = true;
+        defer self.writing = false;
+        while (self.written.at < self.changes.end) {
+            var count: usize = 0;
+            while (count < write_max and self.written.at < self.changes.end) : (self.written.at += 1) {
+                const change = self.changes.at(self.written.at).*;
+                const section = chunks.sectionAt(change.world, change.position());
+                // What is not in memory was written as it was set.
+                if (self.place(section.world, section.x, section.y, section.z) == null) continue;
+                self.sorted[count] = .{ .section = section, .cell = chunks.localIndex(change.position()) };
+                count += 1;
+            }
+            std.sort.pdq(Changed, self.sorted[0..count], {}, sortsBefore);
+            var at: usize = 0;
+            while (at < count) {
+                var batch: [32]chunks.SectionEdits = undefined;
+                var sections: usize = 0;
+                var edits: usize = 0;
+                while (sections < batch.len and at < count) : (sections += 1) {
+                    const section = self.sorted[at].section;
+                    const begin = edits;
+                    const view_of = self.view(self.place(section.world, section.x, section.y, section.z).?);
+                    while (at < count and std.meta.eql(self.sorted[at].section, section)) : (at += 1) {
+                        const cell = self.sorted[at].cell;
+                        // Changed more than once, it is written once.
+                        if (edits > begin and self.write_edits[edits - 1].index == cell) continue;
+                        self.write_edits[edits] = .{ .index = cell, .state = view_of.get(cell) };
+                        edits += 1;
+                    }
+                    batch[sections] = .{ .section = section, .edits = self.write_edits[begin..edits] };
+                }
+                try self.deps.chunks.setSections(batch[0..sections]);
+            }
+        }
+    }
+
+    fn sortsBefore(_: void, a: Changed, b: Changed) bool {
+        if (a.section.world != b.section.world) return a.section.world < b.section.world;
+        if (a.section.x != b.section.x) return a.section.x < b.section.x;
+        if (a.section.z != b.section.z) return a.section.z < b.section.z;
+        if (a.section.y != b.section.y) return a.section.y < b.section.y;
+        return a.cell < b.cell;
+    }
+
     /// Follows the domains, which moved before this in the tick.
     pub fn tick(self: *WorldBlocks) !void {
         if (self.failure) |err| return err;
+        // All of it was, before the domains moved.
+        assert(self.written.at == self.changes.end and self.told.at == self.changes.end);
         // Every reader of changes had its turn since: what was there two ticks ago goes.
         self.changes.drop(self.ends[0]);
         self.ends = .{ self.ends[1], self.changes.end };
@@ -498,19 +628,26 @@ pub const WorldBlocks = struct {
         }
     }
 
-    /// Blocks changed, as the chunks keep them.
+    /// Blocks changed in the store, not by way of memory: where none is, and in what sets them directly.
     fn changed(self: *WorldBlocks, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
-        if (self.failure != null) return;
-        self.follow(section, edits, previous) catch |err| {
+        if (self.failure != null or self.writing) return;
+        self.changedOutside(section, edits, previous) catch |err| {
             self.failure = err;
         };
     }
 
-    fn follow(self: *WorldBlocks, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) !void {
+    fn changedOutside(self: *WorldBlocks, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) !void {
+        // The store takes sections past where blocks have positions. No world has them.
+        if (!self.inside(section.world, chunks.sectionOrigin(section) orelse return)) return;
         for (self.asked[0..self.asked_count]) |*asked| {
             if (asked.column.world == section.world and asked.column.x == section.x and asked.column.z == section.z) asked.edited = true;
         }
         const at = self.place(section.world, section.x, section.y, section.z);
+        // The store has these already.
+        const all_written = self.written.at == self.changes.end;
+        defer if (all_written) {
+            self.written.at = self.changes.end;
+        };
         for (edits, previous) |edit, before| {
             const old = if (at) |found| try self.sections.set(found.row, found.section, edit.index, edit.state) else before;
             if (old == edit.state) continue;
@@ -524,5 +661,24 @@ pub const WorldBlocks = struct {
                 .new = edit.state,
             };
         }
+    }
+};
+
+/// Writes what a tick changed to the store, after all else in the tick.
+pub const BlockWrites = struct {
+    pub const id = "lightning_rod:block_writes";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct { world_blocks: *WorldBlocks };
+
+    deps: Dependencies,
+
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*BlockWrites {
+        const self = try allocator.create(BlockWrites);
+        self.* = .{ .deps = deps };
+        return self;
+    }
+
+    pub fn tick(self: *BlockWrites) !void {
+        try self.deps.world_blocks.write();
     }
 };

@@ -14,6 +14,7 @@
 const std = @import("std");
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const Batch = @import("world_blocks").Batch;
 const Domains = @import("domains").domains.Domains;
 const Worlds = @import("worlds").Worlds;
 
@@ -228,7 +229,7 @@ pub const RandomTicks = struct {
             .workspace = try allocator.create(layer.Workspace),
             .answer_masks = try allocator.create([sections_max]chunks.topology.Mask),
         };
-        try deps.chunks.observe(.init(self, blocksChanged));
+        try deps.world_blocks.follow(.init(RandomTicks, self, blocksChanged));
         return self;
     }
 
@@ -258,11 +259,12 @@ pub const RandomTicks = struct {
 
     /// Asks again for the columns the edits can change what acts in. Only cells whose sets
     /// changed matter, and only as far as the layer reaches.
-    fn blocksChanged(self: *RandomTicks, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
+    fn blocksChanged(self: *RandomTicks, batch: Batch) !void {
+        const section = batch.section;
         const properties = self.deps.registry.properties;
         var low: [3]i32 = @splat(16);
         var high: [3]i32 = @splat(-1);
-        for (edits, previous) |edit, old| {
+        for (batch.edits, batch.previous) |edit, old| {
             if (properties[edit.state] == properties[old]) continue;
             const cell = [3]i32{ edit.index & 15, edit.index >> 8, (edit.index >> 4) & 15 };
             for (0..3) |axis| {
@@ -349,6 +351,9 @@ pub const RandomTicks = struct {
 
     pub fn tick(self: *RandomTicks) !void {
         if (self.overflow) return error.RandomTickCapacity;
+        try self.deps.world_blocks.catchUp();
+        // Terrain counts what the store holds.
+        try self.deps.world_blocks.write();
         self.followDomains();
         self.collect();
         // Edits since the last tick, by anyone, before the first hit.

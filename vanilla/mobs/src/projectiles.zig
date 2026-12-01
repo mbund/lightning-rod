@@ -15,6 +15,7 @@ const bit_sets = @import("lightning_rod").system.bit_sets;
 const IndexSet = @import("lightning_rod").system.IndexSet;
 const builtin = @import("builtin");
 const chunks = @import("chunks");
+const Batch = @import("world_blocks").Batch;
 const sessions = @import("sessions");
 const entities = @import("entities");
 const records = @import("records");
@@ -527,7 +528,7 @@ pub const Projectiles = struct {
         try deps.entities.addTicker(.init(Projectiles, self, self.kinds, batch_max));
         try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumn, unloadColumn));
         try self.records.register(&self.entity_types);
-        try deps.chunks.observe(.init(self, blocksChanged));
+        try deps.mobs.deps.world_blocks.follow(.init(Projectiles, self, blocksChanged));
         // Mobs shoot through the projectiles once they start.
         deps.mobs.projectiles = self;
         return self;
@@ -1056,7 +1057,9 @@ pub const Projectiles = struct {
     }
 
     /// A stuck projectile whose block was edited is woken to look at it on the next tick.
-    fn blocksChanged(self: *Projectiles, section: chunks.Section, edits: []const chunks.BlockEdit, _: []const u16) void {
+    fn blocksChanged(self: *Projectiles, batch: Batch) !void {
+        const section = batch.section;
+        const edits = batch.edits;
         self.space.forget(section);
         if (!entities.space.holdsEntities(section.x, section.y, section.z)) return;
         // Sleepers whose path the edited section reaches, within a block, look again.
@@ -1117,6 +1120,7 @@ pub const Projectiles = struct {
         self.now += 1;
         self.height_world = null;
         if (self.failure) |err| return err;
+        try self.deps.mobs.deps.world_blocks.catchUp();
         try self.thaw();
         if (self.count == 0) return;
         self.active = true;

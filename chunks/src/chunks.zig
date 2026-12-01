@@ -335,6 +335,8 @@ pub const Chunks = struct {
     pub const Client = struct {
         chunks: *Chunks,
         index: u8,
+        /// Reads on the thread that sets blocks, so what is set and not written yet is written first.
+        settles: bool = false,
 
         pub fn budget(self: Client) usize {
             return self.chunks.clients[self.index].budget;
@@ -358,6 +360,7 @@ pub const Chunks = struct {
 
         pub fn acquireMany(self: Client, sections: []const Section, output: []Lease) !void {
             const owner = self.chunks;
+            if (self.settles) try owner.settle();
             owner.mutex.lockUncancelable(owner.io);
             defer owner.mutex.unlock(owner.io);
             try owner.acquireLocked(self.index, sections, output, null);
@@ -369,6 +372,7 @@ pub const Chunks = struct {
             const owner = self.chunks;
             assert(sections.len == output.len and sections.len <= 192);
             assert(retention.limit <= self.budget() -| sections.len);
+            if (self.settles) try owner.settle();
             owner.mutex.lockUncancelable(owner.io);
             defer owner.mutex.unlock(owner.io);
             owner.releaseRetained(retention, @min(retention.limit, retention.leases.len));
@@ -378,6 +382,7 @@ pub const Chunks = struct {
         /// Complete results transfer their leases to the caller. Incomplete outputs remain
         /// untouched. Never waits on I/O the batch did not start.
         pub fn prepareMany(self: Client, requests: []const Preparation, completed: []bool) !void {
+            if (self.settles) try self.chunks.settle();
             return self.chunks.prepareMany(self.index, requests, completed);
         }
 
@@ -388,6 +393,7 @@ pub const Chunks = struct {
 
         /// Reads one block, from storage if the section is not in memory.
         pub fn getBlock(self: Client, world: World, pos: Position) !u16 {
+            if (self.settles) try self.chunks.settle();
             if (self.chunks.readResident(sectionAt(world, pos), localIndex(pos))) |state| return state;
             const lease = try self.acquire(sectionAt(world, pos));
             defer lease.release();
@@ -460,10 +466,9 @@ pub const Chunks = struct {
     ready_count: usize = 0,
     observer_count: usize = 0,
     notifying: bool = false,
-    /// While notifying: the sections of the batch after the one told of, applied already, and
-    /// the states their edits replaced.
-    notify_later: []const SectionEdits = &.{},
-    notify_previous: []const u16 = &.{},
+    /// Whoever keeps blocks in memory writes them before the simulation reads here, and before all is
+    /// made durable.
+    writer: ?Writer = null,
     edit_scratch: [encoding.maximum_decoded_bytes]u8 = undefined,
     /// States the cells of one applied batch held before it, kept for its notifications.
     edit_previous: [edit_previous_max]u16 = undefined,
@@ -552,7 +557,7 @@ pub const Chunks = struct {
             std.log.warn("event=chunk_budget_exceeded client=simulation sections={d} requested={d}", .{ state.budget, sections });
             return error.CacheBudgetExceeded;
         }
-        return .{ .chunks = self, .index = simulation_client };
+        return .{ .chunks = self, .index = simulation_client, .settles = true };
     }
 
     /// Sections no budget holds, which further clients may register.
@@ -663,14 +668,6 @@ pub const Chunks = struct {
     }
 
     /// Only the chunk owner may use the encoder. The workspace must not outlive these chunks.
-    /// While notifying, the edits of the batch after the section told of, which the world
-    /// shows already: an observer that answers now sees past them with the states they
-    /// replaced. Sections without a change are among them and replaced nothing.
-    pub fn notifiedLater(self: *const Chunks) struct { sections: []const SectionEdits, previous: []const u16 } {
-        assert(self.notifying);
-        return .{ .sections = self.notify_later, .previous = self.notify_previous };
-    }
-
     /// Stores a block. Nothing is told of it: in a world that ticks, blocks are set with WorldBlocks.set.
     pub fn setBlock(self: *Chunks, world: World, pos: Position, state: u16) !void {
         try self.setBlocks(sectionAt(world, pos), &.{.{ .index = localIndex(pos), .state = state }});
@@ -712,18 +709,14 @@ pub const Chunks = struct {
             }
             self.notifying = true;
             var offset: usize = 0;
-            for (batch, changed[0..count], 0..) |section, did_change, at| {
+            for (batch, changed[0..count]) |section, did_change| {
                 const previous = self.edit_previous[offset..][0..section.edits.len];
                 offset += section.edits.len;
                 if (!did_change) continue;
-                self.notify_later = batch[at + 1 ..];
-                self.notify_previous = self.edit_previous[offset..edits];
                 for (self.observers[0..self.observer_count]) |observer| observer.changed(section.section, section.edits, previous);
             }
             assert(offset == edits);
             self.notifying = false;
-            self.notify_later = &.{};
-            self.notify_previous = &.{};
             start += count;
         }
     }
@@ -1540,7 +1533,33 @@ pub const Chunks = struct {
         }
     };
 
+    pub const Writer = struct {
+        context: *anyopaque,
+        run: *const fn (*anyopaque) anyerror!void,
+
+        pub fn init(comptime Context: type, context: *Context, comptime run: fn (*Context) anyerror!void) Writer {
+            const Adapter = struct {
+                fn call(raw: *anyopaque) anyerror!void {
+                    return run(@ptrCast(@alignCast(raw)));
+                }
+            };
+            return .{ .context = context, .run = Adapter.call };
+        }
+    };
+
+    pub fn setWriter(self: *Chunks, writer: Writer) void {
+        assert(self.writer == null);
+        self.writer = writer;
+    }
+
+    /// What was set in memory and not here is written. Not while edits are told of, when it can't be.
+    fn settle(self: *Chunks) !void {
+        if (self.notifying) return;
+        if (self.writer) |writer| try writer.run(writer.context);
+    }
+
     pub fn checkpoint(self: *Chunks, _: storage.Space) !void {
+        try self.settle();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         assert(!self.checkpointing);
@@ -1712,6 +1731,15 @@ pub fn sectionAt(world: World, pos: Position) Section {
         .x = @divFloor(pos.x, 16),
         .y = @divFloor(pos.y, 16),
         .z = @divFloor(pos.z, 16),
+    };
+}
+
+/// The first block of a section, none of one past where blocks have positions.
+pub fn sectionOrigin(section: Section) ?Position {
+    return .{
+        .x = std.math.mul(i32, section.x, 16) catch return null,
+        .y = std.math.mul(i32, section.y, 16) catch return null,
+        .z = std.math.mul(i32, section.z, 16) catch return null,
     };
 }
 

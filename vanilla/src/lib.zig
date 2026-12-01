@@ -137,6 +137,7 @@ pub const Boats = @import("vanilla_mobs").boats.Boats;
 pub const BoatItems = @import("vanilla_mobs").boat_items.BoatItems;
 pub const BoatReplication = @import("vanilla_mobs").boat_replication.BoatReplication;
 pub const Placement = @import("vanilla_blocks").placement.Placement;
+pub const BlockWrites = @import("world_blocks").BlockWrites;
 pub const BlockEvents = @import("vanilla_blocks").block_events.BlockEvents;
 pub const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 pub const container_storage = @import("vanilla_containers").containers;
@@ -276,6 +277,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(BoatReplication, .{}),
     lightning_rod.plugin.configured(Equipment, Equipment.Configuration{}),
     lightning_rod.plugin.configured(ItemReplication, ItemReplication.Configuration{}),
+    // Last, so what the tick changed is in the store as it ends.
+    lightning_rod.plugin.configured(BlockWrites, .{}),
 });
 
 pub fn plugins() @TypeOf(defaults) {

@@ -3,6 +3,7 @@ const inventories = @import("inventories");
 const entities = @import("entities");
 const worlds = @import("worlds");
 const chunks = @import("chunks");
+const Batch = @import("world_blocks").Batch;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const item_physics = @import("vanilla_item_entities").item_physics;
 const ItemPhysics = item_physics.ItemPhysics;
@@ -85,7 +86,7 @@ pub const ItemTick = struct {
             .nearby = try allocator.alloc(entities.space.Entry, 1024),
             .random = .init(config.seed),
         };
-        try deps.physics.deps.levels.deps.chunks.observe(.init(self, blocksChanged));
+        try deps.physics.deps.levels.deps.world_blocks.follow(.init(ItemTick, self, blocksChanged));
         // A solid entity moving onto a sleeping item wakes it, to be pushed out as vanilla's would.
         if (deps.physics.deps.levels.deps.collisions) |collisions| try collisions.register(ItemEntities.kinds, .{ .context = self, .wake = wakeItem });
         try deps.entities.addTicker(self.ticker());
@@ -100,7 +101,9 @@ pub const ItemTick = struct {
 
     /// Sleepers an edit could change wake on the next tick to look again: the block they rest on
     /// may be gone, and they fall on their own tick of four.
-    fn blocksChanged(self: *ItemTick, section: chunks.Section, edits: []const chunks.BlockEdit, _: []const u16) void {
+    fn blocksChanged(self: *ItemTick, batch: Batch) !void {
+        const section = batch.section;
+        const edits = batch.edits;
         if (!entities.space.holdsEntities(section.x, section.y, section.z)) return;
         const dropped = self.deps.dropped;
         // The sleepers of the sections about it, a section each way, that an edited block is near.
@@ -186,6 +189,7 @@ pub const ItemTick = struct {
     pub fn prepareTick(self: *ItemTick) !void {
         const dropped = self.deps.dropped;
         if (self.failure) |err| return err;
+        try self.deps.physics.deps.levels.deps.world_blocks.catchUp();
         self.now = dropped.clock.tick + 1;
         // Items tick in the tick order: others reading one know from this whether it has had
         // this tick.

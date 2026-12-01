@@ -278,6 +278,10 @@ test "blocks are told what Level and CollectingNeighborUpdater tell them, in the
         told_in_all += level.calls.items.len;
         longest = @max(longest, level.calls.items.len);
     }
+    // The store hears of it as it is written, not before.
+    const first = fixture.blocks.changes.at(fixture.blocks.changes.end - 1).*;
+    try testing.expect(fixture.blocks.written.at < fixture.blocks.changes.end and first.old != first.new);
+    try fixture.blocks.write();
     var walk = level.states.iterator();
     while (walk.next()) |entry| {
         const position = entry.key_ptr.*;
@@ -285,6 +289,24 @@ test "blocks are told what Level and CollectingNeighborUpdater tell them, in the
         try testing.expectEqual(entry.value_ptr.*, try fixture.reader.getBlock(0, position));
     }
     try testing.expect(told_in_all > 100_000 and longest > 1000 and level.too_many);
+}
+
+test "edits past the world are nobody's, however far" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    var fixture: base.Fixture = undefined;
+    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/edge", .{directory.sub_path}), 8 * 1024 * 1024);
+    defer fixture.deinit();
+    const ends = [_]i32{ std.math.minInt(i32), -(1 << 27) - 1, 1 << 27, std.math.maxInt(i32) };
+    for (ends) |x| for (ends) |z| for ([_]i32{ std.math.minInt(i32), -2, 0, 2, std.math.maxInt(i32) }) |y| {
+        try fixture.terrain.setBlocks(.{ .world = 0, .x = x, .y = y, .z = z }, &.{.{ .index = 4095, .state = 1 }});
+    };
+    try fixture.blocks.set(0, &.{ .{ .position = .{ .x = std.math.maxInt(i32), .y = 0, .z = std.math.minInt(i32) }, .state = 1 }, .{ .position = .{ .x = 0, .y = std.math.maxInt(i32), .z = 0 }, .state = 1 } }, .{});
+    try testing.expectEqual(@as(u64, 0), fixture.blocks.changes.end);
+    // The last block there is, and the one after.
+    try fixture.blocks.set(0, &.{ .{ .position = .{ .x = 29_999_999, .y = 31, .z = -30_000_000 }, .state = 1 }, .{ .position = .{ .x = 30_000_000, .y = 31, .z = 0 }, .state = 1 } }, .{});
+    try testing.expectEqual(@as(u64, 1), fixture.blocks.changes.end);
 }
 
 /// Sets the block above whenever it is placed, without end.

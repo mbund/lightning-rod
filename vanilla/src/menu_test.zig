@@ -761,7 +761,7 @@ test "furnaces preserve exact cooking fuel and light transitions across durable 
             try std.testing.expectEqual(@as(u32, 73), value.cook);
             try std.testing.expectEqual(@as(u32, 200), value.duration);
             expected_burn = value.burn_left;
-            try std.testing.expectEqual(north[1], try containers.deps.world_blocks.client.getBlock(key.world, key.position));
+            try std.testing.expectEqual(north[1], (try containers.deps.world_blocks.read(1, key.world, .{key.position}))[0]);
             var encoded = key.encode();
             var bytes: [furnace.encoded_bytes]u8 = undefined;
             var lengths: [1]?usize = undefined;
@@ -786,7 +786,7 @@ test "furnaces preserve exact cooking fuel and light transitions across durable 
             try std.testing.expect((try fixture.ownership.get(.{ .owner = key.owner(), .index = 0 })).stack == null);
             for (0..1201) |_| try furnace.tick(containers);
             try std.testing.expectEqual(@as(usize, 0), containers.active_count);
-            try std.testing.expectEqual(north[0], try containers.deps.world_blocks.client.getBlock(key.world, key.position));
+            try std.testing.expectEqual(north[0], (try containers.deps.world_blocks.read(1, key.world, .{key.position}))[0]);
             try containers.checkpoint(containers.deps.storage);
             try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
             try containers.deps.chunks.checkpoint(try store.openSpace("chunks"));
@@ -892,14 +892,14 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         for ([_]ContainerKey{ first, second }) |key| {
             try std.testing.expectEqual(BlockActions.Result.applied, try blocks.deps.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = key.position, .state = blocks.states.chests[0][0][0] }));
         }
-        const state = try blocks.deps.world_blocks.client.getBlock(first.world, first.position);
+        const state = (try blocks.deps.world_blocks.read(1, first.world, .{first.position}))[0];
         try std.testing.expectEqual(second.position, blocks.states.partner(state, first.position).?);
         try std.testing.expect(try fixture.ownership.set(Containers.slot(first.world, first.position, 0), 0, bread));
         try std.testing.expectEqual(BlockActions.Result.applied, try blocks.deps.actions.apply(.{ .action = .remove, .player = &fixture.players.records[0], .position = first.position, .state = state }));
         try std.testing.expect((try fixture.ownership.get(Containers.slot(first.world, first.position, 0))).stack == null);
         try std.testing.expectEqual(@as(u64, 0), (try fixture.ownership.get(Containers.slot(first.world, first.position, 1))).revision);
-        try std.testing.expectEqual(@as(u16, 0), try blocks.deps.world_blocks.client.getBlock(first.world, first.position));
-        try std.testing.expectEqual(blocks.states.chests[0][0][0], try blocks.deps.world_blocks.client.getBlock(second.world, second.position));
+        try std.testing.expectEqual(@as(u16, 0), (try blocks.deps.world_blocks.read(1, first.world, .{first.position}))[0]);
+        try std.testing.expectEqual(blocks.states.chests[0][0][0], (try blocks.deps.world_blocks.read(1, second.world, .{second.position}))[0]);
         var drops = fixture.dropped.rows();
         const drop = (try drops.next()).?;
         try std.testing.expect((try drops.next()) == null);
@@ -1191,7 +1191,7 @@ test "interrupted container saves recover a complete ownership snapshot" {
             try std.testing.expectEqual(@as(u64, if (complete) 2 else 1), store.lastTick());
             const totals = try countOwned(fixture, &.{ chest_key, furnace_key });
             try std.testing.expectEqualSlices(u64, &.{ 17, 6, 3, if (complete) 1 else 2, if (complete) 1 else 0 }, &totals);
-            try std.testing.expectEqual(complete, (try containers.deps.world_blocks.client.getBlock(chest_key.world, chest_key.position)) == 0);
+            try std.testing.expectEqual(complete, ((try containers.deps.world_blocks.read(1, chest_key.world, .{chest_key.position}))[0]) == 0);
             try std.testing.expectEqual(@as(usize, if (complete) 1 else 0), fixture.dropped.count());
             const counters = containers.furnaceState(furnace_key.world, furnace_key.position);
             try std.testing.expectEqual(@as(u32, if (complete) 0 else 73), counters.cook);

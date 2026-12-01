@@ -6,6 +6,7 @@ const std = @import("std");
 const game_data = @import("game_data");
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const Batch = @import("world_blocks").Batch;
 const entities = @import("entities");
 const records = @import("records");
 const storage = @import("storage");
@@ -349,7 +350,7 @@ pub const Mobs = struct {
         for (&self.holders) |*held| held.* = try allocator.alloc(herd_state.Audience.Player, deps.players.records.len);
         try self.readTags();
         try deps.items.deps.definitions.registry.onChange(self, readTags);
-        try deps.chunks.observe(.init(self, blocksChanged));
+        try deps.world_blocks.follow(.init(Mobs, self, blocksChanged));
         try deps.client.registry.onChange(self, readTags);
         // Mobs take their turns in the one tick order, as many as fill a pass's run, each species'
         // kind added as it registers.
@@ -752,6 +753,7 @@ pub const Mobs = struct {
     pub fn prepareTick(self: *Mobs) !void {
         if (self.failure) |err| return err;
         self.tickViews(true);
+        try self.deps.world_blocks.catchUp();
         try self.noteHeldFood();
         try self.answerEdits();
         try self.wakeTouched();
@@ -1164,7 +1166,10 @@ pub const Mobs = struct {
     /// ServerLevel.sendBlockUpdated, first half. Edits come here after they apply, a batch at a
     /// time, with what they replaced. From the first that changes a collision shape on, every edit
     /// is kept until the next answer, so each path that recomputes can see the world as it stood.
-    fn blocksChanged(self: *Mobs, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
+    fn blocksChanged(self: *Mobs, batch: Batch) !void {
+        const section = batch.section;
+        const edits = batch.edits;
+        const previous = batch.previous;
         if (self.active.count == 0 or !entities.space.holdsEntities(section.x, section.y, section.z)) return;
         // The window around the mob ticking shows edits as they happen.
         if (self.window_view) |window| for (edits) |edit| {
@@ -1249,13 +1254,14 @@ pub const Mobs = struct {
         // Answered early, the edits after the held ones show already: they are undone too.
         if (self.later) |later| {
             layLaterSection(&self.overlay, later.section, later.edits, later.previous);
-            const batch = self.deps.chunks.notifiedLater();
-            var offset: usize = 0;
-            for (batch.sections) |section| {
-                layLaterSection(&self.overlay, section.section, section.edits, batch.previous[offset..][0..section.edits.len]);
-                offset += section.edits.len;
+            var untold = self.deps.world_blocks.untold();
+            while (true) {
+                const changes = self.deps.world_blocks.changes.next(&untold);
+                if (changes.len == 0) break;
+                // More than it holds were set past the blocks at once, as no block or player does.
+                if (self.overlay.states.count() + changes.len > self.overlay.states.capacity()) break;
+                for (changes) |change| self.overlay.layLater(change.world, .{ change.x, change.y, change.z }, change.old);
             }
-            assert(offset == batch.previous.len);
         }
         self.overlay_view = if (self.overlay.states.count() == 0) null else &self.overlay;
     }

@@ -34,8 +34,8 @@ pub const Source = struct {
     }
 
     fn biomeAt(section: chunks.Section, cell: usize) ?u16 {
-        if (@mod(section.x + section.z, 2) == 0) return null;
-        return @intCast(@mod(section.x * 3 + section.y, 50) + @as(i32, @intCast(cell % 4)));
+        if (@mod(section.x +% section.z, 2) == 0) return null;
+        return @intCast(@mod(section.x *% 3 +% section.y, 50) + @as(i32, @intCast(cell % 4)));
     }
 
     fn read(_: *Source, _: std.Io, batch: chunks.Source.Batch) void {
@@ -111,6 +111,36 @@ fn truth(edited: *const Edited, world: u32, position: chunks.Position) u16 {
     return Source.stateAt(chunks.sectionAt(world, position), chunks.localIndex(position));
 }
 
+/// Follows what it is told, a batch at a time, and sets a block of its own now and then, which is told
+/// of after.
+const Listener = struct {
+    allocator: std.mem.Allocator,
+    blocks: *WorldBlocks,
+    followed: Edited = .empty,
+    batches: usize = 0,
+    told: usize = 0,
+    inside: bool = false,
+    /// What it set, for the test to know of.
+    own: std.ArrayList(struct { world: u32, position: chunks.Position, state: u16 }) = .empty,
+
+    fn changed(self: *Listener, batch: module.Batch) !void {
+        try testing.expect(!self.inside and batch.edits.len == batch.previous.len and batch.edits.len > 0);
+        self.inside = true;
+        defer self.inside = false;
+        self.batches += 1;
+        for (batch.edits, batch.previous) |edit, previous| {
+            self.told += 1;
+            const position: chunks.Position = .{ .x = batch.section.x * 16 + (edit.index & 15), .y = batch.section.y * 16 + (edit.index >> 8), .z = batch.section.z * 16 + (edit.index >> 4 & 15) };
+            try testing.expectEqual(truth(&self.followed, batch.section.world, position), previous);
+            try self.followed.put(self.allocator, .{ .world = batch.section.world, .x = position.x, .y = position.y, .z = position.z }, edit.state);
+            if (self.told % 37 != 0 or !self.blocks.inside(batch.section.world, position)) continue;
+            const above: chunks.Position = .{ .x = position.x, .y = -16, .z = position.z };
+            try self.blocks.set(batch.section.world, &.{.{ .position = above, .state = @intCast(self.told % 3000) }}, .quiet);
+            try self.own.append(self.allocator, .{ .world = batch.section.world, .position = above, .state = @intCast(self.told % 3000) });
+        }
+    }
+};
+
 test "blocks in memory are the chunks' as players move and blocks change, and the list tells of every change" {
     for (0..4) |seed| {
         var directory = testing.tmpDir(.{});
@@ -126,6 +156,9 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
         // What following the list gives, from what the world was.
         var followed: Edited = .empty;
         var cursor = fixture.blocks.changes.now();
+        var listener: Listener = .{ .allocator = allocator, .blocks = fixture.blocks };
+        try fixture.blocks.follow(.init(Listener, &listener, Listener.changed));
+        var unwritten: usize = 0;
         var seen: usize = 0;
         var ran: usize = 0;
         for (0..220) |_| {
@@ -139,8 +172,47 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
                 const world = random.uintLessThan(u32, 2);
                 const position: chunks.Position = .{ .x = random.intRangeAtMost(i32, -80, 95), .y = random.intRangeAtMost(i32, -16, 31), .z = random.intRangeAtMost(i32, -80, 95) };
                 const state = random.uintLessThan(u16, 3500);
-                try fixture.terrain.setBlock(world, position, state);
-                try edited.put(allocator, .{ .world = world, .x = position.x, .y = position.y, .z = position.z }, state);
+                if (random.uintLessThan(u8, 3) == 0) {
+                    // Straight into the store, as what knows of no memory.
+                    try fixture.terrain.setBlock(world, position, state);
+                    try edited.put(allocator, .{ .world = world, .x = position.x, .y = position.y, .z = position.z }, state);
+                } else {
+                    // Some near each other, some more than once.
+                    var edits: [12]module.Edit = undefined;
+                    const count = random.intRangeAtMost(usize, 1, edits.len);
+                    for (edits[0..count]) |*edit| {
+                        edit.* = .{ .position = .{ .x = position.x + random.intRangeAtMost(i32, -1, 1), .y = @min(31, position.y + random.intRangeAtMost(i32, 0, 1)), .z = position.z }, .state = random.uintLessThan(u16, 3500) };
+                        try edited.put(allocator, .{ .world = world, .x = edit.position.x, .y = edit.position.y, .z = edit.position.z }, edit.state);
+                    }
+                    try fixture.blocks.set(world, edits[0..count], .quiet);
+                    // All was told of as the set returned.
+                    try testing.expectEqual(fixture.blocks.changes.end, fixture.blocks.told.at);
+                }
+                // What went past the blocks is told of when somebody is about to act on it.
+                try fixture.blocks.catchUp();
+                for (listener.own.items) |set| try edited.put(allocator, .{ .world = set.world, .x = set.position.x, .y = set.position.y, .z = set.position.z }, set.state);
+                listener.own.clearRetainingCapacity();
+                unwritten += @intCast(fixture.blocks.changes.end - fixture.blocks.written.at);
+                switch (random.uintLessThan(u8, 16)) {
+                    // Whoever reads the store on this thread finds what was just set.
+                    0 => {
+                        var latest = edited.iterator();
+                        const entry = latest.next().?;
+                        try testing.expectEqual(entry.value_ptr.*, try fixture.reader.getBlock(entry.key_ptr.world, .{ .x = entry.key_ptr.x, .y = entry.key_ptr.y, .z = entry.key_ptr.z }));
+                        try testing.expectEqual(fixture.blocks.changes.end, fixture.blocks.written.at);
+                    },
+                    1 => {
+                        const lease = try fixture.reader.acquire(chunks.sectionAt(world, position));
+                        defer lease.release();
+                        try testing.expectEqual(truth(&edited, world, position), lease.get(chunks.localIndex(position)));
+                    },
+                    2 => {
+                        try fixture.terrain.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
+                        try testing.expectEqual(fixture.blocks.changes.end, fixture.blocks.written.at);
+                    },
+                    else => {},
+                }
+                if (random.uintLessThan(u8, 6) == 0) try fixture.blocks.write();
             }
             while (true) {
                 const changes = fixture.blocks.changes.next(&cursor);
@@ -154,6 +226,7 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
             while (all.next()) |entry| {
                 const key = entry.key_ptr.*;
                 try testing.expectEqual(entry.value_ptr.*, truth(&followed, key.world, .{ .x = key.x, .y = key.y, .z = key.z }));
+                try testing.expectEqual(entry.value_ptr.*, truth(&listener.followed, key.world, .{ .x = key.x, .y = key.y, .z = key.z }));
                 const found = fixture.blocks.get(key.world, .{ .x = key.x, .y = key.y, .z = key.z }) orelse continue;
                 try testing.expectEqual(entry.value_ptr.*, found);
             }
@@ -179,11 +252,14 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
                 }
             }
         }
-        try testing.expect(seen > 500 and ran > 20);
+        try testing.expect(seen > 500 and ran > 20 and unwritten > 500 and listener.batches > 100 and listener.told > listener.batches);
         // Nobody left, nothing stays but pages the free list keeps for what comes next.
         for (0..2) |slot| fixture.domains.simulation.move(slot, null);
         try fixture.step();
         for (fixture.blocks.rows) |row| try testing.expectEqual(.absent, row.state);
+        // The store has all of it, of columns that went with it unwritten too.
+        var kept = edited.iterator();
+        while (kept.next()) |entry| try testing.expectEqual(entry.value_ptr.*, try fixture.reader.getBlock(entry.key_ptr.world, .{ .x = entry.key_ptr.x, .y = entry.key_ptr.y, .z = entry.key_ptr.z }));
         try testing.expectEqual(@as(usize, 0), fixture.blocks.sections.four.entries.len + fixture.blocks.sections.eight.entries.len + fixture.blocks.sections.sixteen.entries.len);
         try testing.expectEqual(fixture.blocks.biomes.len, fixture.blocks.biome_free.len);
     }

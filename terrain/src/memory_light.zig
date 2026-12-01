@@ -16,6 +16,7 @@ const none = @import("domains").domains.none;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Cursor = @import("world_blocks").Cursor;
 const Pages = chunks.section_tables.Pages;
+const system = @import("lightning_rod").system;
 
 const assert = std.debug.assert;
 const Lighting = lighting_module.Lighting;
@@ -87,8 +88,9 @@ const Results = struct {
     bytes: *[in_flight][capacity][section_bytes]u8,
 };
 
+const Settled = enum { done, spent, waits };
+const PendingEntry = system.Sorted(Pages, u64, void).Entry;
 const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, solving: bool = false };
-const Pending = struct { key: Key, section: u8, local: u12, order: u32 };
 
 pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, frames: u64 = 0, solves: u64 = 0, hits: u64 = 0, misses: u64 = 0 };
 
@@ -98,8 +100,16 @@ pub const MemoryLight = struct {
     domains: *Domains,
     light: world_light.WorldLight,
     cursor: Cursor,
-    /// Edits not patched yet, oldest first.
-    pending: Pages.Array(Pending),
+    /// Edits not patched yet, by row, section and cell, a cell once however often it changed.
+    pending: system.Sorted(Pages, u64, void),
+    /// Rows with some, the one whose first is oldest first, and how many each has.
+    pending_rows: []u32,
+    pending_head: usize = 0,
+    pending_row_count: usize = 0,
+    pending_listed: std.DynamicBitSetUnmanaged,
+    pending_counts: []u32,
+    /// Cells visited for a row's since it last had none.
+    pending_steps: []u64,
     cells: [patch_edits]lighting.patch.Edit = undefined,
     /// Cells one tick of patches may visit. What is left waits for the next, as light lags in vanilla.
     patch_steps: u64,
@@ -137,6 +147,10 @@ pub const MemoryLight = struct {
             .light = try .init(allocator, &blocks.pool, owner.deps.blocks.light, rows, patch_cells),
             .cursor = blocks.changes.now(),
             .pending = try .init(allocator, &blocks.pool),
+            .pending_rows = try allocator.alloc(u32, rows),
+            .pending_listed = try .initEmpty(allocator, rows),
+            .pending_counts = try allocator.alloc(u32, rows),
+            .pending_steps = try allocator.alloc(u64, rows),
             .patch_steps = patch_steps,
             .wanted = try allocator.alloc(u32, rows),
             .listed = try .initEmpty(allocator, rows),
@@ -145,6 +159,8 @@ pub const MemoryLight = struct {
             .frames = try .init(allocator),
             .scratch = try allocator.create([capacity][section_bytes]u8),
         };
+        @memset(self.pending_counts, 0);
+        @memset(self.pending_steps, 0);
         self.results.* = .{ .bytes = try allocator.create([in_flight][capacity][section_bytes]u8) };
         self.taken.* = .{ .bytes = try allocator.create([in_flight][capacity][section_bytes]u8) };
         return self;
@@ -154,10 +170,10 @@ pub const MemoryLight = struct {
     pub fn changeRules(self: *MemoryLight) void {
         self.light.patcher.registry = self.owner.deps.blocks.light;
         for (self.asked[0..self.asked_count]) |*asked| asked.stale = true;
-        self.pending.reset();
         self.cursor = self.blocks.changes.now();
         var rows = self.domains.simulation.iterator(.readable);
         while (rows.next()) |change| {
+            self.dropPending(change.row);
             self.light.unload(change.row);
             self.want(change.row);
         }
@@ -201,8 +217,13 @@ pub const MemoryLight = struct {
 
     /// As a tick ends: light comes in and goes with its columns, and the tick's edits are patched.
     pub fn finishTick(self: *MemoryLight) void {
+        // What is asked of terrain is worked out from the store.
+        self.blocks.write() catch |err| {
+            self.blocks.failure = err;
+        };
         for (self.domains.simulation.stopped(.readable)) |change| {
             self.light.unload(change.row);
+            self.dropPending(change.row);
             for (self.asked[0..self.asked_count]) |*asked| if (asked.row == change.row) {
                 asked.stale = true;
             };
@@ -307,84 +328,68 @@ pub const MemoryLight = struct {
         return true;
     }
 
-    /// Patches the edits since the last time, a column's together, the oldest first.
+    /// Patches the edits since the last time, a column's together, the oldest first, as far as a tick's
+    /// share goes.
     fn settle(self: *MemoryLight) void {
         self.gather();
-        const count = self.pending.len;
-        if (count == 0) return;
-        for (0..count) |at| self.pending.at(at).order = @intCast(at);
-        std.sort.pdqContext(0, count, ByColumn{ .values = &self.pending });
-        // Whose first edit is oldest goes first: told by it, the columns need no list.
         const start = self.counters.steps;
-        var from: ?u32 = null;
-        var spent = false;
-        while (nextColumn(&self.pending, from)) |found| {
-            from = self.pending.at(found).order;
-            if (!spent and self.counters.steps - start >= self.patch_steps) {
-                spent = true;
+        for (0..self.pending_row_count) |_| {
+            if (self.counters.steps - start >= self.patch_steps) {
                 self.counters.deferred += 1;
+                return;
             }
-            if (spent) continue;
-            const end = columnEnd(&self.pending, found);
-            if (self.settleColumn(found, end)) continue;
-            // What waits for memory keeps its edits. The rest are done with.
-            for (found..end) |at| self.pending.at(at).section = done;
+            const row = self.pending_rows[self.pending_head];
+            switch (if (self.pending_counts[row] == 0) Settled.done else self.settleColumn(row, start)) {
+                // It goes on next tick where it is.
+                .spent => {
+                    self.counters.deferred += 1;
+                    return;
+                },
+                .done, .waits => |outcome| {
+                    self.pending_head = (self.pending_head + 1) % self.pending_rows.len;
+                    self.pending_row_count -= 1;
+                    self.pending_listed.unset(row);
+                    if (outcome == .waits) self.queueRow(row);
+                },
+            }
         }
-        self.dropDone();
     }
 
-    const done = std.math.maxInt(u8);
-
-    const ByColumn = struct {
-        values: *Pages.Array(Pending),
-        pub fn lessThan(sort: @This(), a: usize, b: usize) bool {
-            const one = sort.values.at(a);
-            const other = sort.values.at(b);
-            return if (std.meta.eql(one.key, other.key)) one.order < other.order else one.key.before(other.key);
-        }
-        pub fn swap(sort: @This(), a: usize, b: usize) void {
-            std.mem.swap(Pending, sort.values.at(a), sort.values.at(b));
-        }
-    };
-
-    const ByOrder = struct {
-        values: *Pages.Array(Pending),
-        pub fn lessThan(sort: @This(), a: usize, b: usize) bool {
-            return sort.values.at(a).order < sort.values.at(b).order;
-        }
-        pub fn swap(sort: @This(), a: usize, b: usize) void {
-            std.mem.swap(Pending, sort.values.at(a), sort.values.at(b));
-        }
-    };
-
-    fn columnEnd(values: *Pages.Array(Pending), first: usize) usize {
-        var end = first + 1;
-        while (end < values.len and std.meta.eql(values.at(end).key, values.at(first).key)) end += 1;
-        return end;
+    fn queueRow(self: *MemoryLight, row: u32) void {
+        if (self.pending_listed.isSet(row)) return;
+        self.pending_listed.set(row);
+        self.pending_rows[(self.pending_head + self.pending_row_count) % self.pending_rows.len] = row;
+        self.pending_row_count += 1;
     }
 
-    /// Where the edits begin of the column whose first edit is the oldest after one.
-    fn nextColumn(values: *Pages.Array(Pending), after: ?u32) ?usize {
-        var found: ?usize = null;
-        var at: usize = 0;
-        while (at < values.len) : (at = columnEnd(values, at)) {
-            const order = values.at(at).order;
-            if (after) |last| if (order <= last) continue;
-            if (found == null or order < values.at(found.?).order) found = at;
-        }
-        return found;
+    fn rowKey(row: u32) u64 {
+        return @as(u64, row) << 20;
     }
 
-    fn dropDone(self: *MemoryLight) void {
-        var kept: usize = 0;
-        for (0..self.pending.len) |at| {
-            const edit = self.pending.at(at).*;
-            if (edit.section == done) continue;
-            self.pending.at(kept).* = edit;
-            kept += 1;
-        }
-        std.sort.pdqContext(0, kept, ByOrder{ .values = &self.pending });
-        if (kept == 0) self.pending.clear() else self.pending.shrink(kept);
+    fn addPending(self: *MemoryLight, row: u32, section: u8, local: u12) !void {
+        if (!try self.pending.add(rowKey(row) | @as(u64, section) << 12 | local, {})) return;
+        self.pending_counts[row] += 1;
+        self.queueRow(row);
+    }
+
+    /// A column's edits are of no use: it left, or its light comes whole from the blocks as they are.
+    fn dropPending(self: *MemoryLight, row: u32) void {
+        var entries: [64]PendingEntry = undefined;
+        while (self.pending_counts[row] > 0) self.donePending(row, entries[0..self.pending.gather(rowKey(row), rowKey(row + 1), &entries)]);
+    }
+
+    fn donePending(self: *MemoryLight, row: u32, entries: []const PendingEntry) void {
+        assert(entries.len > 0);
+        for (entries) |entry| _ = self.pending.remove(entry.key).?;
+        self.pending_counts[row] -= @intCast(entries.len);
+        if (self.pending_counts[row] == 0) self.pending_steps[row] = 0;
+    }
+
+    /// Whether patching a column's edits has visited as many cells as a solve, which visits both layers
+    /// of every section. What is left is solved then:
+    /// no batch begins after, so what is done in vain is a solve's worth and what one batch may visit.
+    fn solveIsDue(self: *const MemoryLight, row: u32, shape: Shape) bool {
+        return self.pending_steps[row] >= 2 * shape.sections() * 4096;
     }
 
     /// Takes what changed since, as far as it changes light.
@@ -399,56 +404,64 @@ pub const MemoryLight = struct {
                 const shape = self.shapeOf(key.world) orelse continue;
                 const section = (@as(i32, change.y) >> 4) - shape.minimum;
                 if (section < 0 or section >= shape.count) continue;
-                // A state the rules do not know lights nothing a patch could say.
+                // Nothing of it is in memory, or a state the rules do not know, which lights nothing a
+                // patch could say.
                 const known = change.old < registry.states.len and change.new < registry.states.len;
-                if (known) if (self.pending.append(.{ .key = key, .section = @intCast(section), .local = chunks.localIndex(change.position()), .order = 0 })) |_| continue else |_| {};
+                const row = self.rowOf(key);
+                if (known and row != null) if (self.addPending(row.?, @intCast(section), chunks.localIndex(change.position()))) |_| continue else |_| {};
                 self.relight(key);
             }
         }
     }
 
-    /// Patches a column's edits. True if they wait, as there is no memory for what it would light.
-    fn settleColumn(self: *MemoryLight, first: usize, end: usize) bool {
-        const key = self.pending.at(first).key;
-        const row = self.rowOf(key);
-        if (row == null or !self.light.isLit(row.?)) {
-            // No patch starts from no light. What of the columns around it has some has it no more.
+    /// Patches a column's edits. They wait if there is no memory for what they would light, and what is
+    /// left does once the tick's share is spent.
+    fn settleColumn(self: *MemoryLight, row: u32, start: u64) Settled {
+        const column = self.domains.simulation.columnOf(row);
+        const key: Key = .{ .world = column.world, .x = column.x, .z = column.z };
+        const shape = self.shapeOf(key.world).?;
+        // No patch starts from no light: what of the columns around it has some has it no more.
+        if (!self.light.isLit(row)) {
             self.relight(key);
-            return false;
+            return .done;
         }
         var rows: [9]?u32 = undefined;
         var blocks: [9]world_light.Blocks = @splat(@splat(null));
-        const count = self.light.counts[row.?];
+        const count = self.light.counts[row];
         for (&rows, &blocks, 0..) |*held, *cells, index| {
             held.* = if (key.neighbour(index)) |at| self.rowOf(at) else null;
             const at = held.* orelse continue;
             if (!self.blocks.thereRow(at)) continue;
             for (cells[0..count], 0..) |*section, offset| section.* = self.blocks.view(.{ .row = at, .section = @intCast(offset) }).blocks;
         }
-        var at = first;
-        while (at < end) {
-            const edits = @min(patch_edits, end - at);
-            for (self.cells[0..edits], at..) |*cell, place| {
-                const edit = self.pending.at(place);
-                cell.* = .{ .section = edit.section, .local = edit.local };
+        var entries: [patch_edits]PendingEntry = undefined;
+        while (self.pending_counts[row] > 0) {
+            if (self.counters.steps - start >= self.patch_steps) return .spent;
+            if (self.solveIsDue(row, shape)) {
+                self.relight(key);
+                return .done;
             }
+            const edits = self.pending.gather(rowKey(row), rowKey(row + 1), &entries);
+            for (self.cells[0..edits], entries[0..edits]) |*cell, entry| cell.* = .{ .section = @truncate(entry.key >> 12 & 0xff), .local = @truncate(entry.key) };
             const outcome = self.light.settle(rows, &blocks, self.cells[0..edits]);
-            self.counters.steps += self.light.patcher.work.visited + self.light.patcher.work.removed;
+            const steps = self.light.patcher.work.visited + self.light.patcher.work.removed;
+            self.counters.steps += steps;
+            self.pending_steps[row] += steps;
             switch (outcome) {
                 .patched => |changes| {
+                    self.donePending(row, entries[0..edits]);
                     self.counters.patched += 1;
                     if (self.sink) |sink| sink.patched(sink.context, key.world, key.x, key.z, changes.sections);
                 },
                 // Patched again whole when there is, which changes nothing of what was.
-                .no_memory => return true,
+                .no_memory => return .waits,
                 .out_of_reach => {
                     self.relight(key);
-                    return false;
+                    return .done;
                 },
             }
-            at += edits;
         }
-        return false;
+        return .done;
     }
 
     /// The light of the nine columns around an edit no patch could follow goes, and comes solved. What is
@@ -458,6 +471,9 @@ pub const MemoryLight = struct {
         for (0..9) |index| {
             const row = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
             self.light.unload(row);
+            // What its edits reach is all solved from the blocks as they are now. Those of the columns
+            // around it reach further.
+            if (index == 4) self.dropPending(row);
             self.want(row);
         }
         for (self.asked[0..self.asked_count]) |*asked| if (asked.key.near(key)) {

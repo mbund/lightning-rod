@@ -53,6 +53,7 @@ pub const Domains = struct {
     deps: Dependencies,
     simulation: Simulation,
     view: View,
+    before_moving: ?BeforeMoving = null,
     /// Players in a world, and those that were until the domains heard they left.
     followed: IndexSet,
     running: [2]Running,
@@ -98,6 +99,20 @@ pub const Domains = struct {
         self.fresh = try .init(allocator, rows);
         return self;
     }
+
+    pub const BeforeMoving = struct {
+        context: *anyopaque,
+        run: *const fn (*anyopaque) void,
+
+        pub fn init(comptime Context: type, context: *Context, comptime run: fn (*Context) void) BeforeMoving {
+            const Adapter = struct {
+                fn call(raw: *anyopaque) void {
+                    run(@ptrCast(@alignCast(raw)));
+                }
+            };
+            return .{ .context = context, .run = Adapter.call };
+        }
+    };
 
     /// From now on columns wait for their blocks, which whoever brings them in tells of. Startup only.
     pub fn waitForBlocks(self: *Domains) void {
@@ -198,7 +213,14 @@ pub const Domains = struct {
     }
 
     /// Moves the areas to where their sources were told to be, and what runs with them.
+    /// Startup only: what is done before columns move, while every one still has its row.
+    pub fn beforeMoving(self: *Domains, before: BeforeMoving) void {
+        assert(self.before_moving == null);
+        self.before_moving = before;
+    }
+
     pub fn update(self: *Domains) void {
+        if (self.before_moving) |before| before.run(before.context);
         self.simulation.update();
         self.view.update();
         self.follow();
