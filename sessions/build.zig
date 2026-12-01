@@ -31,12 +31,19 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "networking", .module = networking }},
     }) });
     const test_step = b.step("test", "Verify shared packet storage and workspace ownership");
+    const output_log_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/output_log.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "system", .module = system }},
+    }) });
     const handoff_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/handoff_test.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "networking", .module = networking }, .{ .name = "metrics", .module = metrics }, .{ .name = "system", .module = system }, .{ .name = "reload", .module = reload } },
     }) });
+    test_step.dependOn(&b.addRunArtifact(output_log_tests).step);
     test_step.dependOn(&b.addRunArtifact(handoff_tests).step);
     const pipeline_bench = b.addTest(.{ .filters = &.{"operation counts"}, .root_module = b.createModule(.{
         .root_source_file = b.path("src/pipeline_bench.zig"),
