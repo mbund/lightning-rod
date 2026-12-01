@@ -51,7 +51,7 @@ fn selections(content: vanilla.definition_provider.Dependencies, config: IslandC
         lightning_rod.plugin.replace(lightning_rod.plugin.replace(defaults, vanilla.definition_provider.selections(content)), .{
             lightning_rod.plugin.configured(records.Workspaces, .{ .shared = resources }),
             lightning_rod.plugin.configured(Streaming, .{ .delivery_workspace = delivery, .chunk_sections = island_budget }),
-            lightning_rod.plugin.configured(Lighting, .{ .chunk_sections = island_budget }),
+            lightning_rod.plugin.configured(Lighting, .{ .chunk_sections = island_budget, .patch_cells = 1 << 16 }),
             lightning_rod.plugin.configured(Operators, .{ .operators = &operators }),
             lightning_rod.plugin.configured(sessions.World, .{ .endpoint = config.routing.endpoints[config.index] }),
             lightning_rod.plugin.configured(Terrain, .{ .kind = if (config.index == 0) .hub else .island }),

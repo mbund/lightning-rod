@@ -21,6 +21,8 @@
         .records = .{ .path = "../records" },
         .sessions = .{ .path = "../sessions" },
         .storage = .{ .path = "../storage" },
+        .domains = .{ .path = "../domains" },
+        .world_blocks = .{ .path = "../world_blocks" },
         .worlds = .{ .path = "../worlds" },
         .zstandard = .{ .path = "../zstandard" },
         .protocols = .{ .path = "../protocols", .lazy = true },

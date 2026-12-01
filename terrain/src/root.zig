@@ -12,5 +12,6 @@ pub const terrain = @import("terrain.zig");
 pub const test_blocks = @import("test_blocks.zig");
 
 test {
+    _ = @import("memory_light_test.zig");
     std.testing.refAllDecls(@This());
 }

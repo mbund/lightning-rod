@@ -17,7 +17,7 @@ const Cells = @import("chunks").section_tables.Cells;
 pub const sections_max = 26;
 const width = 48;
 const level_cells = width * width;
-const cells_max = level_cells * sections_max * 16;
+pub const cells_max = level_cells * sections_max * 16;
 
 comptime {
     assert(cells_max <= 1 << 20);

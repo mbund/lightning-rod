@@ -571,7 +571,6 @@ fn reservations(process: *Process, output: *std.Io.Writer) !void {
         .{ "Merge section scratch", store.merger.sections.len },
         .{ "Lighting computation engines", lighting_engines },
         .{ "Lighting block snapshots", lighting_states },
-        .{ "Lighting stored light", if (lighting.store) |light| light.memory() else 0 },
         .{ "Stored lighting codec workspaces", lighting.stored_workspace.fragment_baker.memoryBytes() + lighting.stored_workspace.fragment_decoder.frame.len + lighting.stored_workspace.fragment_decoder.codec.memory_bytes },
         .{ "Stored lighting bake buffer", lighting.stored_workspace.raw.len },
         .{ "Stored lighting prepared frames", lighting.prepared.len * lighting.stored_workspace.raw.len },
@@ -620,9 +619,9 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
     try output.print("\nVisibility: columns={d}/{d} classified_sections={d} mixed_sections={d} section_capacity={d} views={d} completed={d}\n", .{ streaming.geometry.lookup.count(), streaming.geometry.tiles.len, classified, mixed, streaming.geometry.tiles.len * streaming.geometry.tiles[0].sections.len, streaming.geometry.views.len, streaming.geometry.completed });
     try output.print("Mixed topology: used={d} peak={d} capacity={d} evictions={d}\n", .{ streaming.geometry.mixed_used, streaming.geometry.mixed_peak, streaming.geometry.mixed.len, streaming.geometry.mixed_evictions });
     const lighting = simulation.get(Lighting);
-    if (lighting.store) |store| {
-        const stored = store.snapshot();
-        try output.print("Lighting: stored_columns={d} overflowed_columns={d} unlit_columns={d} sections={d}/{d} store_bytes={d} patches={d} failures={d} darkened={d} frames={d} restores={d} solves={d} evictions={d} overflows={d} forgotten={d} resets={d} sample_hits={d} sample_misses={d} background_relights={d}\n", .{ stored.resident, stored.overflowed, stored.unlit, stored.sections, store.bytes.len, lighting.storeMemory(), stored.patches, stored.failures, stored.darkened, stored.frames, stored.restores, stored.solves, stored.evictions, stored.overflows, stored.forgotten, stored.resets, stored.hits, stored.misses, lighting.background.work.relights });
+    if (lighting.memory) |memory| {
+        const did = memory.counters;
+        try output.print("Lighting: patched={d} steps={d} relit={d} deferred={d} frames={d} solves={d} sample_hits={d} sample_misses={d} dense_sections={d} background_relights={d}\n", .{ did.patched, did.steps, did.relit, did.deferred, did.frames, did.solves, did.hits, did.misses, memory.light.dense.len, lighting.background.work.relights });
     }
     try output.writeAll("\nPlugin                             reserved MiB\n");
     for (simulation.plugin_metrics) |instrument| {

@@ -375,12 +375,6 @@ pub const Chunks = struct {
             try owner.acquireLocked(self.index, sections, output, retention);
         }
 
-        /// Leases sections only if every one is in memory already. Does no IO and waits for
-        /// nothing but the cache lock. False leases nothing.
-        pub fn acquireCached(self: Client, sections: []const Section, output: []Lease) bool {
-            return self.chunks.acquireCached(self.index, sections, output);
-        }
-
         /// Complete results transfer their leases to the caller. Incomplete outputs remain
         /// untouched. Never waits on I/O the batch did not start.
         pub fn prepareMany(self: Client, requests: []const Preparation, completed: []bool) !void {
@@ -484,17 +478,8 @@ pub const Chunks = struct {
     edit_positions: [192]Section = undefined,
     edit_leases: [192]Lease = undefined,
     edit_indices: [192]usize = undefined,
-    /// Counts batches of edits. The batch being announced has this stamp.
-    edit_stamp: u64 = 0,
-    /// By cache entry, the stamp of the edit batch that made a dirty section dirty.
-    /// Meaningless while the entry is clean.
-    dirty_since: []u64,
     /// Counts batches of dirty sections whose write to storage began.
     write_mark: std.atomic.Value(u64) = .init(0),
-    /// The write mark when the edits being notified were applied.
-    edit_mark: u64 = 0,
-    /// Counts checkpoints that wrote every section dirty when they began.
-    flush_mark: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, configuration: Configuration, deps: Dependencies) !*Chunks {
         const self = try allocate(allocator, io, configuration, deps);
@@ -534,7 +519,6 @@ pub const Chunks = struct {
             .generating = try allocator.alloc(?Cache.Fill, configuration.cache_sections),
             .generating_owner = try allocator.alloc(u8, configuration.cache_sections),
             .writing = try allocator.alloc(bool, configuration.cache_sections),
-            .dirty_since = try allocator.alloc(u64, configuration.cache_sections),
             .checkpoint_leases = try allocator.alloc(Cache.Lease, configuration.cache_sections),
             .read_workspaces = try ReadWorkspace.init(allocator, deps.record_workspaces.resources.readers.slots.len, @min(192, configuration.cache_sections)),
         };
@@ -684,26 +668,6 @@ pub const Chunks = struct {
         return self.cache.backend.store.putLight(column, revisions, frame);
     }
 
-    pub const patched_light_batch_max = ChunkStore.patched_batch_max;
-
-    /// Stores, replaces or with a null value deletes the patched light of several columns
-    /// in the disposable cache, as one write. The bytes mean something only to the
-    /// process that wrote them. False when the cache took none of it.
-    pub fn putPatchedLights(self: *Chunks, columns: []const Light.Column, values: []const ?[]const u8) bool {
-        return self.cache.backend.store.putColumnRecords(.patched, columns, values);
-    }
-
-    /// Reads the patched light of several columns into one buffer. A value is null when
-    /// the cache holds none or the buffer had no room left for it.
-    pub fn patchedLights(self: *Chunks, columns: []const Light.Column, output: *records.PackedRead) void {
-        self.cache.backend.store.columnRecords(.patched, columns, output);
-    }
-
-    /// Deletes patched light records, a batch at a time. True while more may remain.
-    pub fn clearPatchedLights(self: *Chunks) bool {
-        return self.cache.backend.store.clearPatchedLights();
-    }
-
     /// Only the chunk owner may use the encoder. The workspace must not outlive these chunks.
     pub const chain_max = 64;
     pub const chain_stack_max = 1024;
@@ -773,9 +737,7 @@ pub const Chunks = struct {
             {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
-                self.edit_stamp += 1;
                 try self.applySections(batch, changed[0..count], self.edit_previous[0..edits]);
-                self.edit_mark = self.write_mark.load(.monotonic);
             }
             self.notifying = true;
             var offset: usize = 0;
@@ -847,8 +809,6 @@ pub const Chunks = struct {
             }
             offset += section.edits.len;
             if (!did_change.*) continue;
-            // The first unsaved change of a section dates its dirtiness.
-            if (!self.cache.entries[lease.record.index].dirty) self.dirty_since[lease.record.index] = self.edit_stamp;
             const stored = lease.cached().read();
             const bytes = lease.cached().edit();
             const length = if (stored) |encoded| encoded.len else uniform(0, bytes);
@@ -1407,84 +1367,10 @@ pub const Chunks = struct {
         try self.cache.backend.store.classify(reads[0..count], properties, selected);
     }
 
-    /// The stamp of the edit batch being announced. Valid during a change notification only.
-    pub fn editStamp(self: *const Chunks) u64 {
-        assert(self.notifying);
-        return self.edit_stamp;
-    }
-
-    /// A section of a column's neighbourhood with changes no saved record has.
-    pub const Unsaved = struct { section: Section, since: u64 };
-
-    /// What of the nine columns around one has changes in memory only, as of now.
-    pub const UnsavedSnapshot = struct {
-        /// The stamp of the last edit batch applied.
-        stamp: u64,
-        /// The write mark. A different one later means some section was written since.
-        write_mark: u64,
-        count: usize,
-    };
-
-    /// Lists the dirty sections of the nine columns around `column`, each with the stamp
-    /// of the edit batch that made it dirty. A section being written is left out, as its
-    /// changes may be saved by now. Null when more are dirty than `output` holds. Does
-    /// no IO and never waits for anything but the cache lock.
-    pub fn unsavedAround(self: *Chunks, column: Light.Column, minimum: i32, count: usize, output: []Unsaved) ?UnsavedSnapshot {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        var found: usize = 0;
-        for (self.cache.dirty_entries.values()) |slot| {
-            const key = self.cache.keys[slot * self.cache.key_bytes ..][0..16];
-            if (!column.contains(key, minimum, count) or self.writing[slot]) continue;
-            if (found == output.len) return null;
-            output[found] = .{ .section = decodeKey(key), .since = self.dirty_since[slot] };
-            found += 1;
-        }
-        return .{ .stamp = self.edit_stamp, .write_mark = self.write_mark.load(.monotonic), .count = found };
-    }
-
-    fn acquireCached(self: *Chunks, client_index: u8, sections: []const Section, output: []Lease) bool {
-        assert(sections.len == output.len);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const state = &self.clients[client_index];
-        assert(state.held + sections.len <= state.budget);
-        var slots: [192]usize = undefined;
-        assert(sections.len <= slots.len);
-        for (sections, slots[0..sections.len]) |section, *slot| {
-            const key = encodeKey(section);
-            slot.* = self.cache.lookup.get(&key) orelse return false;
-            const entry = &self.cache.entries[slot.*];
-            if (!entry.loaded or entry.filling or self.generating[slot.*] != null) return false;
-        }
-        for (slots[0..sections.len], output) |slot, *out| {
-            const lease = self.cache.pin(slot);
-            // In use like any other lease, so it is the last to be evicted.
-            self.cache.entries[slot].referenced = true;
-            out.* = .{ .owner = self, .client = client_index, .record = .{ .index = lease.index, .generation = lease.generation, .version = lease.revision(), .bytes = lease.read() } };
-        }
-        self.borrowed_count += sections.len;
-        state.held += sections.len;
-        return true;
-    }
-
     /// Counts batches of dirty sections whose write to storage began. While it equals
     /// `editMark`, the edits being notified are in no saved record.
     pub fn writeMark(self: *const Chunks) u64 {
         return self.write_mark.load(.monotonic);
-    }
-
-    /// The write mark when the edits being notified were applied. Valid during a change
-    /// notification only.
-    pub fn editMark(self: *const Chunks) u64 {
-        assert(self.notifying);
-        return self.edit_mark;
-    }
-
-    /// Counts checkpoints that wrote every section dirty when they began. Simulation
-    /// thread. An edit made under a smaller mark is saved.
-    pub fn flushMark(self: *const Chunks) u64 {
-        return self.flush_mark;
     }
 
     fn prepareMany(self: *Chunks, client_index: u8, requests: []const Preparation, completed: []bool) !void {
@@ -1711,7 +1597,6 @@ pub const Chunks = struct {
         };
         self.mutex.lockUncancelable(self.io);
         try result;
-        self.flush_mark += 1;
         self.ready().set(self.io);
     }
 

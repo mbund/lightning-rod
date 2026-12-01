@@ -1,5 +1,7 @@
 const test_blocks = @import("test_blocks.zig");
 const std = @import("std");
+const Domains = @import("domains").domains.Domains;
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const streaming_options = @import("streaming_benchmark_options");
 const chunks = @import("chunks");
 const storage = @import("storage");
@@ -404,14 +406,16 @@ test "edited light reaches every holder exactly and only where it changed" {
         player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8, .y = 70, .z = 8 }, .protocol = catalog.values[0].number };
         service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
     }
-    var players: Players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = radius }, .spawn_world = world, .records = player_records, .dig_handlers = &.{} };
+    var players: Players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = radius, .simulation_distance = radius }, .spawn_world = world, .records = player_records, .dig_handlers = &.{} };
     try players.initIndexes(allocator);
     try players.rebuildIndexes();
     const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache + 144, .cache_groups = 8 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = resources });
     var source: Scene = .{};
     terrain.setSource(chunks.Source.init(&source, Scene.read));
     const light_rules = try test_blocks.vanilla(allocator);
-    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget, .stored = false }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions }) });
+    const domains = try Domains.init(allocator, .{}, .{ .players = &players });
+    const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .changes = 100_000, .states = game_data.registry.block_state_names.len }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget, .stored = false }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
     defer service.unsubscribeOutput(streaming.changed);
     defer terrain.unsubscribeReady(streaming.changed);
     const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
@@ -435,6 +439,8 @@ test "edited light reaches every holder exactly and only where it changed" {
     var delivered = false;
     for (0..2048) |_| {
         service.beginTick();
+        domains.tick();
+        try loaded.tick();
         streaming.endTick(true);
         blocks.endTick(true);
         service.endTick(true);
@@ -522,6 +528,8 @@ test "edited light reaches every holder exactly and only where it changed" {
         var touched_count: usize = 0;
         for (ticks[0..tick_count]) |tick| {
             service.beginTick();
+            domains.tick();
+            try loaded.tick();
             for (tick) |edit| {
                 try terrain.setBlock(world, .{ .x = edit.x, .y = edit.y, .z = edit.z }, edit.state);
                 const column = [2]i32{ @divFloor(edit.x, 16), @divFloor(edit.z, 16) };
@@ -565,6 +573,8 @@ test "edited light reaches every holder exactly and only where it changed" {
             settled = !streaming.pending and streaming.lightSettled();
             if (settled) break;
             service.beginTick();
+            domains.tick();
+            try loaded.tick();
             streaming.endTick(true);
             blocks.endTick(true);
             service.endTick(true);

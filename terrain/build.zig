@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const module = b.addModule("terrain", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
-    inline for (.{ "block_properties", "chunks", "deflate", "game_data", "lighting", "lightning_rod", "metrics", "minecraft_java", "minecraft_packets", "occlusion", "players", "records", "sessions", "storage", "worlds", "zstandard" }) |name|
+    inline for (.{ "domains", "world_blocks", "block_properties", "chunks", "deflate", "game_data", "lighting", "lightning_rod", "metrics", "minecraft_java", "minecraft_packets", "occlusion", "players", "records", "sessions", "storage", "worlds", "zstandard" }) |name|
         module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     module.addImport("protocol_support", b.dependency("protocol_support", .{ .target = target, .optimize = optimize }).module("encoding"));
     module.addImport("wire_1_21_5", b.dependency("protocol_1_21_5", .{ .target = target, .optimize = optimize }).module("wire"));

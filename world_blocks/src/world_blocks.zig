@@ -36,6 +36,7 @@ pub const Change = extern struct {
 };
 
 pub const Changes = system.CursorList(Pages, Change);
+pub const Cursor = system.Cursor;
 
 /// A section in memory.
 pub const Place = struct { row: u32, section: u8 };
@@ -178,6 +179,11 @@ pub const WorldBlocks = struct {
         const ref = self.biome_refs[@as(usize, at.row) * sections_max + at.section];
         if (ref == no_biomes) return null;
         return self.biomes.at(ref)[@intCast(((quart[1] & 3) * 4 + (quart[2] & 3)) * 4 + (quart[0] & 3))];
+    }
+
+    /// Whether the blocks of a row's column are in memory.
+    pub fn thereRow(self: *const WorldBlocks, row: u32) bool {
+        return self.rows[row].state == .there;
     }
 
     /// Whether a column's blocks are in memory.

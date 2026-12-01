@@ -21,7 +21,7 @@ const persistent_records = @import("records");
 
 const lighting = @import("lighting.zig");
 const BlockProperties = @import("block_properties").BlockProperties;
-const light_store = @import("lighting").light_store;
+const memory_light = @import("memory_light.zig");
 const assert = std.debug.assert;
 const geometry_change_capacity = 256;
 
@@ -177,7 +177,7 @@ pub const Streaming = struct {
         /// Changed sections that hold a buffer in the mail. The rest are one level.
         dense: [2]u32,
         /// The level of a uniform section, or the index of its buffer in the mail.
-        slots: [2][light_store.sections_max]u16,
+        slots: [2][memory_light.sections_max]u16,
     };
 
     /// Patched light on its way from the simulation thread to the players who hold the
@@ -189,7 +189,7 @@ pub const Streaming = struct {
         count: usize = 0,
         /// Deltas before this one were dealt with.
         next: usize = 0,
-        bytes: [][light_store.section_bytes]u8,
+        bytes: [][memory_light.section_bytes]u8,
         used: usize = 0,
         /// Columns whose light changed in a way the mail does not carry: an edit no patch
         /// could follow, a patch there was no room for, or one nobody was near. Whoever
@@ -206,7 +206,7 @@ pub const Streaming = struct {
             // for the two largest columns, and what does not fit is solved instead.
             self.* = .{
                 .deltas = try allocator.alloc(LightDelta, 64 + 8 * slots),
-                .bytes = try allocator.alloc([light_store.section_bytes]u8, 2 * light_store.Copy.capacity + 8 * slots),
+                .bytes = try allocator.alloc([memory_light.section_bytes]u8, 2 * 2 * memory_light.sections_max + 8 * slots),
             };
             assert(self.bytes.len <= std.math.maxInt(u16));
             try self.lost.ensureTotalCapacity(allocator, @intCast(1024 + 64 * slots));
@@ -214,7 +214,7 @@ pub const Streaming = struct {
         }
 
         fn memory(self: *const LightMail) usize {
-            return @sizeOf(LightMail) + self.deltas.len * @sizeOf(LightDelta) + self.bytes.len * light_store.section_bytes + self.lost.capacity() * (@sizeOf(LightColumn) + 1);
+            return @sizeOf(LightMail) + self.deltas.len * @sizeOf(LightDelta) + self.bytes.len * memory_light.section_bytes + self.lost.capacity() * (@sizeOf(LightColumn) + 1);
         }
 
         /// Notes a column whose changed light the mail does not carry.
@@ -229,7 +229,7 @@ pub const Streaming = struct {
         }
 
         /// Copies the changed sections of one column in. False without room.
-        fn add(self: *LightMail, world: u32, at: Position, sections: [2]u32, light: *const light_store.Sections) bool {
+        fn add(self: *LightMail, world: u32, at: Position, sections: [2]u32, light: *const memory_light.Sections) bool {
             assert(sections[0] | sections[1] != 0);
             if (self.count == self.deltas.len) return false;
             var needed: usize = 0;
@@ -261,7 +261,7 @@ pub const Streaming = struct {
 
         /// The changed sections of a delta as light packet data reads them. Sections the
         /// delta does not hold are left undefined.
-        fn view(self: *const LightMail, delta: *const LightDelta, output: *light_store.Sections) void {
+        fn view(self: *const LightMail, delta: *const LightDelta, output: *memory_light.Sections) void {
             for (0..2) |layer| {
                 var bits = delta.sections[layer];
                 while (bits != 0) : (bits &= bits - 1) {
@@ -936,7 +936,6 @@ pub const Streaming = struct {
         @memset(self.light_fresh, false);
         @memset(self.urgent_waits, null);
         // Light kept in memory scales with the player limit and with nothing else.
-        try deps.lighting.includeStore(allocator, .forPlayers(deps.players.records.len));
         deps.lighting.setSink(.{ .context = self, .patched = lightPatched, .unlit = lightUnlit, .wanted = lightWanted });
         try deps.sessions.subscribeOutput(self.changed);
         try deps.chunks.subscribeReady(self.changed);
@@ -1044,14 +1043,7 @@ pub const Streaming = struct {
 
     pub fn endTick(self: *Streaming, completed: bool) void {
         if (!completed) {
-            self.deps.lighting.discardUnsettled();
             return;
-        }
-        // The light around each player stays in memory whatever the others do.
-        self.deps.lighting.beginProtection();
-        for (self.deps.players.activeSlots()) |index| {
-            const view = View.capture(self.deps.players.records[index]);
-            if (view.handle != null) self.deps.lighting.protect(view.world, view.center.x, view.center.z);
         }
         // Stored light is patched for the edits of this tick. The sections that changed
         // and the columns no patch could follow arrive through the sink, which puts them
@@ -1061,7 +1053,7 @@ pub const Streaming = struct {
         published.mutex.lockUncancelable(self.native_io);
         defer published.mutex.unlock(self.native_io);
         // Disk work for the light store wakes the terrain thread as well.
-        var changed = self.light_mailed or !self.deps.lighting.storeIdle();
+        var changed = self.light_mailed or !self.deps.lighting.memoryIdle();
         self.light_mailed = false;
         for (self.deps.players.activeSlots()) |index| self.tracked_views.insert(index);
         var view_index: usize = 0;
@@ -2320,8 +2312,7 @@ pub const Streaming = struct {
     /// the mail for the players near it.
     fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2][9]u32) void {
         const self: *Streaming = @ptrCast(@alignCast(raw));
-        const dimension = (self.deps.worlds.get(world) orelse return).dimension;
-        var light: light_store.Sections = undefined;
+        var light: memory_light.Sections = undefined;
         for (0..9) |column| {
             if (sections[0][column] | sections[1][column] == 0) continue;
             const at: Position = .{
@@ -2329,7 +2320,7 @@ pub const Streaming = struct {
                 .z = std.math.add(i32, z, @as(i32, @intCast(column / 3)) - 1) catch continue,
             };
             // The sections are copied only when somebody is near enough to be sent them.
-            const near = self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, dimension, &light);
+            const near = self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, &light);
             const published = self.published;
             published.mutex.lockUncancelable(self.native_io);
             defer published.mutex.unlock(self.native_io);
@@ -2389,7 +2380,7 @@ pub const Streaming = struct {
     /// No patched light waits to be sent, no light update waits for a solve, and
     /// gameplay waits for no column.
     pub fn lightSettled(self: *const Streaming) bool {
-        return self.light_mail.empty() and self.light_pending.words.count == 0 and self.light_resolves.wanted() == null and self.deps.lighting.storeIdle();
+        return self.light_mail.empty() and self.light_pending.words.count == 0 and self.light_resolves.wanted() == null and self.deps.lighting.memoryIdle();
     }
 
     /// Sends the light sections that patches changed, as they were when each patch
@@ -2411,7 +2402,7 @@ pub const Streaming = struct {
         const Plan = struct { world: u32, at: Position, light: lighting.Receipt.Update };
         var plans: [batch_max]Plan = undefined;
         var planned: usize = 0;
-        var sections: light_store.Sections = undefined;
+        var sections: memory_light.Sections = undefined;
         pass: while (mail.next < mail.count and planned < output.len and !full) {
             const delta = &mail.deltas[mail.next];
             const at = delta.at;
@@ -2580,7 +2571,7 @@ pub const Streaming = struct {
         // A tick that begins during a solve voids it. The end of that tick wakes this thread again.
         defer if (!self.lightSettled()) self.deps.sessions.retryBackground(self.epoch);
         // The light store's disk work does not depend on the blocks clients were sent.
-        const stored = try self.deps.lighting.pollStore();
+        const stored = try self.deps.lighting.pollMemory();
         if (stored) self.changed.set(self.io);
         if (self.deps.lighting.background.pending != null and self.pending) return stored;
         if (self.epoch & 1 != 0 or self.epoch != self.deps.sessions.backgroundEpoch()) return stored;
@@ -5225,9 +5216,9 @@ test "light mail carries each patched section as it was and refuses what it has 
     defer arena.deinit();
     const mail = try Streaming.LightMail.create(arena.allocator(), 1);
     try std.testing.expect(mail.empty());
-    var dense: [3][light_store.section_bytes]u8 = undefined;
+    var dense: [3][memory_light.section_bytes]u8 = undefined;
     for (&dense, 0..) |*bytes, index| @memset(bytes, @intCast(index + 1));
-    var light: light_store.Sections = undefined;
+    var light: memory_light.Sections = undefined;
     light.light[0][2] = .{ .dense = &dense[0] };
     light.light[0][5] = .{ .uniform = 7 };
     light.light[1][2] = .{ .dense = &dense[1] };
@@ -5239,7 +5230,7 @@ test "light mail carries each patched section as it was and refuses what it has 
     try std.testing.expect(!mail.empty());
     try std.testing.expectEqual(@as(usize, 3), mail.used);
 
-    var view: light_store.Sections = undefined;
+    var view: memory_light.Sections = undefined;
     const first = &mail.deltas[0];
     mail.view(first, &view);
     try std.testing.expectEqual([2]u32{ 0b100100, 0b100 }, first.sections);
@@ -5250,16 +5241,16 @@ test "light mail carries each patched section as it was and refuses what it has 
     try std.testing.expectEqual(@as(u8, 3), view.light[1][0].dense[2047]);
 
     // Without room for every dense section of a column nothing of it is taken.
-    var everything: light_store.Sections = undefined;
-    for (0..2) |layer| for (0..light_store.sections_max) |section| {
+    var everything: memory_light.Sections = undefined;
+    for (0..2) |layer| for (0..memory_light.sections_max) |section| {
         everything.light[layer][section] = .{ .dense = &dense[1] };
     };
-    const all = (@as(u32, 1) << light_store.sections_max) - 1;
+    const all = (@as(u32, 1) << memory_light.sections_max) - 1;
     var taken: usize = 0;
     while (mail.add(0, .{ .x = @intCast(taken), .z = 0 }, .{ all, all }, &everything)) taken += 1;
     try std.testing.expect(taken >= 1);
     try std.testing.expectEqual(@as(usize, 2 + taken), mail.count);
-    try std.testing.expectEqual(@as(usize, 3 + taken * 2 * light_store.sections_max), mail.used);
+    try std.testing.expectEqual(@as(usize, 3 + taken * 2 * memory_light.sections_max), mail.used);
     // Uniform sections need none, so they still fit until the list of columns is full.
     try std.testing.expect(mail.add(0, .{ .x = 0, .z = 1 }, .{ 0b100000, 0 }, &light));
     while (mail.add(0, .{ .x = 0, .z = 2 }, .{ 0b100000, 0 }, &light)) {}

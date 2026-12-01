@@ -1,0 +1,402 @@
+const std = @import("std");
+const chunks = @import("chunks");
+const game_data = @import("game_data");
+const lighting = @import("lighting");
+const metrics = @import("metrics");
+const records = @import("records");
+const storage = @import("storage");
+const worlds = @import("worlds");
+const Domains = @import("domains").domains.Domains;
+const Players = @import("players").players.Players;
+const WorldBlocks = @import("world_blocks").WorldBlocks;
+const lighting_module = @import("lighting.zig");
+const memory_light = @import("memory_light.zig");
+const test_blocks = @import("test_blocks.zig");
+const Lighting = lighting_module.Lighting;
+const Workspace = lighting_module.Workspace;
+
+const testing = std.testing;
+
+/// A world of three sections over a floor of stone, a player in it, and a terrain thread played here.
+const Fixture = struct {
+    const count = 3;
+    const Ground = struct {
+        stone: u16,
+
+        fn read(self: *Ground, _: std.Io, batch: chunks.Source.Batch) void {
+            for (batch.requests) |*request| request.result = chunks.uniform(if (request.section.y == 0) self.stone else 0, request.output);
+        }
+    };
+    const Ask = struct { x: i32, z: i32, stamp: u64 };
+
+    directory: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    registry: metrics.Registry,
+    database: storage.Store,
+    terrain: *chunks.Chunks,
+    dimension: worlds.Worlds.Dimension,
+    players: Players,
+    records: [1]Players.Player = @splat(.{}),
+    domains: *Domains,
+    blocks: *WorldBlocks,
+    service: *Lighting,
+    reference: *Workspace,
+    ground: Ground,
+    commits: u64 = 0,
+    path: [256]u8 = undefined,
+    asks: [512]Ask = undefined,
+    ask_count: usize = 0,
+    patched: usize = 0,
+    unlit: usize = 0,
+    /// Whether the terrain thread answers what it was asked to solve.
+    solving: bool = true,
+
+    fn init(self: *Fixture, patch_steps: u64) !void {
+        const io = testing.io;
+        self.* = .{ .directory = testing.tmpDir(.{}), .arena = .init(testing.allocator), .registry = undefined, .database = undefined, .terrain = undefined, .dimension = undefined, .players = undefined, .domains = undefined, .blocks = undefined, .service = undefined, .reference = undefined, .ground = undefined };
+        const allocator = self.arena.allocator();
+        self.registry = try metrics.Registry.init(testing.allocator, io, .{ .enabled = false });
+        self.database = try storage.Store.init(testing.allocator, io, .{ .path = try std.fmt.bufPrint(&self.path, ".zig-cache/tmp/{s}/memory-light", .{self.directory.sub_path}) });
+        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 160 }, .{
+            .metrics = &self.registry,
+            .storage = try self.database.openSpace("chunks"),
+            .record_workspaces = try records.Workspaces.init(allocator, io, .{}),
+        });
+        self.ground = .{ .stone = @intCast(game_data.registry.blockStateId("minecraft:stone").?) };
+        self.terrain.setSource(chunks.Source.init(&self.ground, Ground.read));
+        const catalog = try worlds.Worlds.allocate(allocator, .{});
+        self.dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = count, .skylight = true };
+        std.debug.assert(try catalog.create(.{ .name = "test:lit", .dimension = self.dimension }) == 0);
+        self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.records, .dig_handlers = &.{} };
+        try self.players.initIndexes(allocator);
+        self.domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = &self.players });
+        self.blocks = try WorldBlocks.init(allocator, .{ .memory = 24 * 1024 * 1024, .loads = 8, .changes = 100_000, .states = game_data.registry.block_state_names.len }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = catalog });
+        const properties = try test_blocks.vanilla(allocator);
+        self.service = try Lighting.init(allocator, .{ .chunk_sections = 48, .patch_cells = 1 << 18, .patch_steps = patch_steps }, .{ .metrics = &self.registry, .blocks = properties, .chunks = self.terrain, .worlds = catalog, .world_blocks = self.blocks });
+        self.service.setSink(.{ .context = self, .patched = onPatched, .unlit = onUnlit, .wanted = onWanted });
+        self.reference = try Workspace.init(allocator, try self.terrain.client(.{ .name = "reference", .sections = 48 }), properties.light);
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.database.deinit();
+        self.registry.deinit();
+        self.arena.deinit();
+        self.directory.cleanup();
+    }
+
+    fn onPatched(raw: *anyopaque, _: u32, _: i32, _: i32, _: [2][9]u32) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.patched += 1;
+    }
+
+    fn onUnlit(raw: *anyopaque, _: u32, _: i32, _: i32, _: [9]u64) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.unlit += 1;
+    }
+
+    fn onWanted(raw: *anyopaque, _: u32, x: i32, z: i32, stamp: u64) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        for (self.asks[0..self.ask_count]) |*known| if (known.x == x and known.z == z) {
+            known.stamp = stamp;
+            return;
+        };
+        self.asks[self.ask_count] = .{ .x = x, .z = z, .stamp = stamp };
+        self.ask_count += 1;
+    }
+
+    fn memory(self: *Fixture) *memory_light.MemoryLight {
+        return self.service.memory.?;
+    }
+
+    fn place(self: *Fixture, x: i32, z: i32) void {
+        self.domains.simulation.move(0, .{ .world = 0, .x = x, .z = z, .radius = 1 });
+    }
+
+    /// A tick, then what the terrain thread does before the next.
+    fn tick(self: *Fixture) !void {
+        self.domains.update();
+        try self.blocks.tick();
+        self.service.finishTick();
+        for (0..8) |_| {
+            _ = try self.terrain.generation.processBatch(testing.io);
+            try self.terrain.poll();
+        }
+        _ = try self.service.pollMemory();
+        if (!self.solving) return;
+        for (self.asks[0..self.ask_count]) |ask| {
+            try self.solve(self.service.background, ask.x, ask.z);
+            try testing.expect(self.service.offer(ask.stamp));
+        }
+        self.ask_count = 0;
+    }
+
+    /// Ticks until nothing is asked for, on its way or waiting.
+    fn settle(self: *Fixture) !void {
+        for (0..800) |_| {
+            try self.tick();
+            if (self.service.memoryIdle() and self.ask_count == 0 and self.allThere()) return;
+        }
+        return error.TestLightDidNotSettle;
+    }
+
+    fn allThere(self: *Fixture) bool {
+        var rows = self.domains.simulation.iterator(.readable);
+        while (rows.next()) |change| if (!self.blocks.thereRow(change.row) or !self.memory().light.isLit(change.row)) return false;
+        return true;
+    }
+
+    fn checkpoint(self: *Fixture) !void {
+        try self.terrain.checkpoint(try self.database.openSpace("chunks"));
+        self.commits += 1;
+        try self.database.waitDurable(try self.database.commit(self.commits));
+    }
+
+    fn solve(self: *Fixture, workspace: *Workspace, x: i32, z: i32) !void {
+        for (0..256) |_| {
+            if (try workspace.prepare(self.terrain, 0, x, z, self.dimension, 0)) return;
+            while (try self.terrain.generation.processOne(testing.io)) {}
+            try self.terrain.poll();
+        }
+        return error.TestSolveDidNotFinish;
+    }
+
+    /// Bakes the frame of a column as a delivery does, if its blocks are saved.
+    fn bake(self: *Fixture, x: i32, z: i32) !bool {
+        try self.solve(self.service.background, x, z);
+        return self.service.persistBackground();
+    }
+
+    fn expectExact(self: *Fixture, x: i32, z: i32) !void {
+        try self.solve(self.reference, x, z);
+        var held: memory_light.Sections = .{};
+        try testing.expect(self.service.storedLight(0, x, z, &held));
+        var truth: [2048]u8 = undefined;
+        inline for (.{ lighting.Layer.block, lighting.Layer.sky }, 0..) |layer, index| for (0..count + 2) |section| {
+            self.reference.engine.packSection(layer, .{ 1, section, 1 }, &truth);
+            const same = switch (held.light[index][section]) {
+                .dense => |levels| std.mem.eql(u8, &truth, levels),
+                .uniform => |value| std.mem.allEqual(u8, &truth, @as(u8, value) * 17),
+            };
+            if (same) continue;
+            std.debug.print("light differs column={d},{d} layer={d} section={d}\n", .{ x, z, index, section });
+            return error.TestUnexpectedResult;
+        };
+    }
+
+    /// Every column lit must be exact. Answers how many there were.
+    fn expectAllExact(self: *Fixture) !usize {
+        var seen: usize = 0;
+        var rows = self.domains.simulation.iterator(.readable);
+        while (rows.next()) |change| {
+            if (!self.memory().light.isLit(change.row)) continue;
+            try self.expectExact(change.column.x, change.column.z);
+            seen += 1;
+        }
+        return seen;
+    }
+};
+
+fn state(name: []const u8) u16 {
+    return @intCast(game_data.registry.blockStateId(name).?);
+}
+
+test "light in memory is the blocks' through edits, saves, baked frames and columns coming and going" {
+    for ([_]u64{ 1, 2, 3 }) |seed| {
+        var fixture: Fixture = undefined;
+        try fixture.init(1 << 15);
+        defer fixture.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        const kinds = [_]u16{ 0, state("minecraft:stone"), state("minecraft:glowstone"), state("minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]"), state("minecraft:torch"), state("minecraft:oak_slab[type=bottom,waterlogged=false]"), state("minecraft:water[level=0]") };
+        var at: [2]i32 = .{ 0, 0 };
+        fixture.place(0, 0);
+        try fixture.settle();
+        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+        for (0..24) |_| {
+            for (0..random.uintLessThan(usize, 12)) |_| {
+                // Some beyond what is in memory.
+                const x = at[0] * 16 + random.intRangeAtMost(i32, -72, 87);
+                const z = at[1] * 16 + random.intRangeAtMost(i32, -72, 87);
+                try fixture.terrain.setBlock(0, .{ .x = x, .y = random.intRangeAtMost(i32, 8, 40), .z = z }, kinds[random.uintLessThan(usize, kinds.len)]);
+            }
+            switch (random.uintLessThan(u8, 8)) {
+                0 => try fixture.checkpoint(),
+                1 => _ = try fixture.bake(at[0] + random.intRangeAtMost(i32, -3, 3), at[1] + random.intRangeAtMost(i32, -3, 3)),
+                2 => {
+                    for (&at) |*axis| axis.* += random.intRangeAtMost(i32, -2, 2);
+                    fixture.place(at[0], at[1]);
+                },
+                else => {},
+            }
+            // Sometimes the next edits come before these are done with.
+            if (random.boolean()) {
+                try fixture.tick();
+                continue;
+            }
+            try fixture.settle();
+            try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+        }
+        try fixture.settle();
+        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+        try testing.expect(fixture.patched > 10);
+        // Nobody left, no light is kept.
+        fixture.domains.simulation.move(0, null);
+        for (0..40) |_| try fixture.tick();
+        try testing.expectEqual(@as(usize, 0), fixture.memory().light.dense.len);
+    }
+}
+
+test "light comes from frames baked for the blocks as saved, and never from one an edit made stale" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    for (0..2) |pass| {
+        for (0..9) |x| for (0..9) |z| {
+            const baked = try fixture.bake(@as(i32, @intCast(x)) - 4, @as(i32, @intCast(z)) - 4);
+            if (pass == 1) try testing.expect(baked);
+        };
+        if (pass == 0) try fixture.checkpoint();
+    }
+    fixture.place(0, 0);
+    try fixture.settle();
+    try testing.expectEqual(@as(u64, 49), fixture.memory().counters.frames);
+    try testing.expectEqual(@as(u64, 0), fixture.memory().counters.solves);
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    // Gone, edited while gone, unsaved and then saved: solved both times.
+    for ([_]bool{ false, true }) |saved| {
+        fixture.domains.simulation.move(0, null);
+        for (0..20) |_| try fixture.tick();
+        const solves = fixture.memory().counters.solves;
+        try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state(if (saved) "minecraft:torch" else "minecraft:glowstone"));
+        if (saved) try fixture.checkpoint();
+        fixture.place(0, 0);
+        try fixture.settle();
+        try testing.expect(fixture.memory().counters.solves >= solves + 9);
+        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    }
+}
+
+test "light on its way as a block near it changes is asked for again" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    fixture.solving = false;
+    // What is asked for is solved, as of now, and then a lamp is set before the tick takes it.
+    for (0..60) |_| try fixture.tick();
+    try testing.expect(fixture.ask_count > 0);
+    for (fixture.asks[0..fixture.ask_count]) |ask| {
+        try fixture.solve(fixture.service.background, ask.x, ask.z);
+        try testing.expect(fixture.service.offer(ask.stamp));
+    }
+    fixture.ask_count = 0;
+    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    fixture.solving = true;
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "light solved before an edit and handed over after it is not taken" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    fixture.solving = false;
+    for (0..60) |_| try fixture.tick();
+    const ask = for (fixture.asks[0..fixture.ask_count]) |ask| {
+        if (@abs(ask.x) <= 1 and @abs(ask.z) <= 1) break ask;
+    } else return error.TestUnexpectedResult;
+    // Solved, and held back while a lamp is set and the tick ends.
+    try fixture.solve(fixture.service.background, ask.x, ask.z);
+    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    try fixture.tick();
+    try testing.expect(fixture.service.offer(ask.stamp));
+    for (fixture.asks[0..fixture.ask_count], 0..) |other, at| if (other.stamp == ask.stamp) {
+        fixture.ask_count -= 1;
+        fixture.asks[at] = fixture.asks[fixture.ask_count];
+        break;
+    };
+    // What is taken is never light of other blocks, at any tick on the way.
+    for (0..4) |_| {
+        try fixture.tick();
+        _ = try fixture.expectAllExact();
+    }
+    fixture.solving = true;
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "a tick patches its share, and the rest follow oldest first" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    const before = fixture.patched;
+    for ([_][2]i32{ .{ 24, 8 }, .{ 8, 8 }, .{ -8, 8 } }) |at| try fixture.terrain.setBlock(0, .{ .x = at[0], .y = 20, .z = at[1] }, state("minecraft:glowstone"));
+    for (1..4) |ticks| {
+        try fixture.tick();
+        try testing.expectEqual(before + ticks, fixture.patched);
+        // The first edit's column first, whatever order columns sort in.
+        var samples: [3]?lighting_module.Sample = undefined;
+        try fixture.service.sampleMany(0, &.{ .{ .x = 24, .y = 20, .z = 8 }, .{ .x = 8, .y = 20, .z = 8 }, .{ .x = -8, .y = 20, .z = 8 } }, &samples);
+        for (samples, 0..) |sample, index| try testing.expectEqual(@as(u4, if (index < ticks) 15 else 0), sample.?.block);
+    }
+    try testing.expect(fixture.service.memoryIdle());
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "samples answer from memory, and nothing for what has no light" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    var samples: [2]?lighting_module.Sample = undefined;
+    const positions = [_]chunks.Position{ .{ .x = 5, .y = 20, .z = 5 }, .{ .x = 900, .y = 20, .z = 5 } };
+    try fixture.service.sampleMany(0, &positions, &samples);
+    try testing.expectEqual([2]?lighting_module.Sample{ null, null }, samples);
+    fixture.place(0, 0);
+    try fixture.settle();
+    const acquired = fixture.terrain.cache.metrics.acquired.value();
+    try fixture.service.sampleMany(0, &positions, &samples);
+    try testing.expectEqual([2]?lighting_module.Sample{ .{ .block = 0, .sky = 15 }, null }, samples);
+    try testing.expectEqual(acquired, fixture.terrain.cache.metrics.acquired.value());
+    try testing.expectError(error.InvalidLightingPosition, fixture.service.sampleMany(0, &.{.{ .x = 0, .y = 48, .z = 0 }}, samples[0..1]));
+    try testing.expectError(error.UnknownWorld, fixture.service.sampleMany(9, &positions, &samples));
+}
+
+test "when the light rules change all light comes again by the new ones" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    const glowstone = state("minecraft:glowstone");
+    fixture.place(0, 0);
+    try fixture.settle();
+    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, glowstone);
+    try fixture.settle();
+    var rules = fixture.service.deps.blocks.light;
+    const states = try fixture.arena.allocator().dupe(lighting.Properties, rules.states);
+    states[glowstone].emission = 7;
+    rules.states = states;
+    fixture.service.deps.blocks.changeLight(rules);
+    fixture.reference.forget(rules);
+    try fixture.terrain.setBlock(0, .{ .x = 9, .y = 20, .z = 8 }, glowstone);
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    var samples: [1]?lighting_module.Sample = undefined;
+    try fixture.service.sampleMany(0, &.{.{ .x = 9, .y = 20, .z = 8 }}, &samples);
+    try testing.expectEqual(@as(u4, 7), samples[0].?.block);
+}
+
+test "edits nobody has light in memory for are told of, so clients get theirs from a solve" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    const unlit = fixture.unlit;
+    try fixture.terrain.setBlock(0, .{ .x = 400, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    // Glass lets light through as air does: no light changes.
+    try fixture.terrain.setBlock(0, .{ .x = 404, .y = 20, .z = 8 }, state("minecraft:glass"));
+    try fixture.tick();
+    try testing.expectEqual(unlit + 1, fixture.unlit);
+}
