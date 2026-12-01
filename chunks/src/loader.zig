@@ -1,0 +1,155 @@
+//! Columns brought into memory for the tick. It asks for them, the terrain thread reads or generates
+//! their sections and copies them out whole, and the tick takes them at its turn. What is taken is
+//! the column as it stood some time after it was asked for: an edit in between may or may not be in
+//! it, so whoever asked and edits meanwhile asks again.
+
+const std = @import("std");
+const chunks = @import("chunks.zig");
+const classification = @import("classification.zig");
+const encoding = @import("encoding.zig");
+
+const assert = std.debug.assert;
+
+pub const Column = classification.Column;
+pub const sections_max = 32;
+/// Columns on their way at once: each has room for all its sections, and its leases while it is
+/// copied are the client's whole budget.
+pub const room = 8;
+/// Whose generation it is: no player, so none that moves away cancels it.
+const generation_owner = std.math.maxInt(usize);
+
+pub const Loaded = struct {
+    column: Column,
+    /// A section's bytes as encoded, none for one that holds only air.
+    sections: [sections_max]?[]const u8,
+    slot: u8,
+};
+
+const Slot = struct {
+    const State = enum { free, asked, ready, taken };
+
+    state: State = .free,
+    /// Slots are answered in the order their columns were asked for.
+    order: u64 = 0,
+    column: Column = undefined,
+    sections: [sections_max]?[]const u8 = @splat(null),
+    bytes: *[sections_max][encoding.maximum_decoded_bytes]u8,
+};
+
+pub const Loader = struct {
+    client: chunks.Chunks.Client,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    slots: [room]Slot,
+    asked: u64 = 0,
+    failure: ?anyerror = null,
+
+    /// Startup only.
+    pub fn init(allocator: std.mem.Allocator, owner: *chunks.Chunks) !*Loader {
+        const self = try allocator.create(Loader);
+        self.* = .{ .client = try owner.client(.{ .name = "column loads", .sections = sections_max }), .io = owner.io, .slots = undefined };
+        for (&self.slots) |*slot| slot.* = .{ .bytes = try allocator.create([sections_max][encoding.maximum_decoded_bytes]u8) };
+        assert(owner.column_loader == null);
+        owner.column_loader = self;
+        return self;
+    }
+
+    /// Asks for columns, in order, and gives how many there was room for.
+    pub fn request(self: *Loader, columns: []const Column) usize {
+        var count: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (&self.slots) |*slot| {
+                if (count == columns.len) break;
+                if (slot.state != .free) continue;
+                assert(columns[count].count > 0 and columns[count].count <= sections_max);
+                self.asked += 1;
+                slot.state = .asked;
+                slot.order = self.asked;
+                slot.column = columns[count];
+                count += 1;
+            }
+        }
+        if (count > 0) self.client.chunks.ready().set(self.io);
+        return count;
+    }
+
+    /// A column that arrived, the one asked for first, its bytes borrowed until `release`.
+    pub fn take(self: *Loader) !?Loaded {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.failure) |err| return err;
+        const at = self.first(.ready) orelse return null;
+        const slot = &self.slots[at];
+        slot.state = .taken;
+        return .{ .column = slot.column, .sections = slot.sections, .slot = @intCast(at) };
+    }
+
+    pub fn release(self: *Loader, loaded: Loaded) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        assert(self.slots[loaded.slot].state == .taken);
+        self.slots[loaded.slot].state = .free;
+    }
+
+    fn first(self: *const Loader, state: Slot.State) ?usize {
+        var found: ?usize = null;
+        for (&self.slots, 0..) |*slot, at| if (slot.state == state) {
+            if (found == null or slot.order < self.slots[found.?].order) found = at;
+        };
+        return found;
+    }
+
+    /// Terrain thread. Prepares what was asked for, and says whether any column is ready that was
+    /// not. One whose sections are still generated stays, and the next pass looks again: whichever
+    /// is done first is answered first.
+    pub fn poll(self: *Loader) bool {
+        var progressed = false;
+        var passed: u64 = 0;
+        while (true) {
+            const at = next: {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.failure != null) return progressed;
+                var found: ?usize = null;
+                for (&self.slots, 0..) |*slot, at| if (slot.state == .asked and slot.order > passed) {
+                    if (found == null or slot.order < self.slots[found.?].order) found = at;
+                };
+                break :next found orelse return progressed;
+            };
+            const slot = &self.slots[at];
+            passed = slot.order;
+            const done = self.prepare(slot) catch |err| {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.failure = err;
+                return progressed;
+            };
+            if (!done) continue;
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            slot.state = .ready;
+            progressed = true;
+        }
+    }
+
+    fn prepare(self: *Loader, slot: *Slot) !bool {
+        const column = slot.column;
+        var sections: [sections_max]chunks.Section = undefined;
+        var leases: [sections_max]chunks.Lease = undefined;
+        const count = column.count;
+        for (sections[0..count], 0..) |*section, offset| section.* = .{ .world = column.world, .x = column.x, .z = column.z, .y = column.minimum + @as(i32, @intCast(offset)) };
+        var complete: [1]bool = .{false};
+        try self.client.prepareMany(&.{.{ .sections = sections[0..count], .leases = leases[0..count], .priority = .{ .urgency = .occupied, .player = generation_owner } }}, &complete);
+        if (!complete[0]) return false;
+        defer self.client.chunks.releaseMany(leases[0..count]);
+        slot.sections = @splat(null);
+        for (leases[0..count], slot.sections[0..count], slot.bytes[0..count]) |lease, *section, *bytes| {
+            const held = lease.record.read() orelse continue;
+            @memcpy(bytes[0..held.len], held);
+            section.* = bytes[0..held.len];
+        }
+        return true;
+    }
+};

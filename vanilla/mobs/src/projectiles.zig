@@ -542,8 +542,7 @@ pub const Projectiles = struct {
     /// stuck arrows in them take up their time where it stood.
     fn thaw(self: *Projectiles) !void {
         if (self.count == 0) return;
-        const simulation = &self.deps.domains.simulation;
-        for (simulation.stopped(.entities)) |change| {
+        for (self.deps.domains.stopped(.entities)) |change| {
             const column = change.column;
             // Only stuck arrows keep time, and none can come to be stuck where nothing ticks.
             if (self.columnHoldsStuck(column)) {
@@ -554,7 +553,7 @@ pub const Projectiles = struct {
             const low: [3]f64 = .{ @floatFromInt(column.x * 16), -2.0e7, @floatFromInt(column.z * 16) };
             self.rouseMeeting(column.world, .{ .low = low, .high = .{ low[0] + 16, 2.0e7, low[2] + 16 } }, 0);
         }
-        for (simulation.started(.entities)) |change| {
+        for (self.deps.domains.started(.entities)) |change| {
             const column = change.column;
             const stopped_at = (self.frozen_columns.fetchRemove(column) orelse continue).value;
             self.frozen_changed = true;

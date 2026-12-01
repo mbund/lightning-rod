@@ -175,8 +175,7 @@ pub const LocalDifficulty = struct {
 
     /// After the clock advances, as ServerChunkCache.tickChunks follows ServerLevel.tickTime.
     pub fn tick(self: *LocalDifficulty) !void {
-        const simulation = &self.deps.domains.simulation;
-        for ([_][]const Domains.Simulation.Change{ simulation.stopped(.entities), simulation.started(.entities) }) |changes| for (changes) |change| {
+        for ([_][]const Domains.Change{ self.deps.domains.stopped(.entities), self.deps.domains.started(.entities) }) |changes| for (changes) |change| {
             if (self.near.get(change.column) != null) self.mark(change.column);
         };
         const players = self.deps.players;

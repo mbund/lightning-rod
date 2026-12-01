@@ -278,9 +278,8 @@ pub const RandomTicks = struct {
     }
 
     fn followDomains(self: *RandomTicks) void {
-        const simulation = &self.deps.domains.simulation;
-        for (simulation.stopped(.entities)) |change| if (self.column_states[change.row].live) self.dropColumn(change.row);
-        for (simulation.started(.entities)) |change| {
+        for (self.deps.domains.stopped(.entities)) |change| if (self.column_states[change.row].live) self.dropColumn(change.row);
+        for (self.deps.domains.started(.entities)) |change| {
             const column = change.column;
             const world = self.deps.worlds.get(column.world) orelse continue;
             const count = world.dimension.sectionCount();

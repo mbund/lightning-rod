@@ -32,10 +32,9 @@ pub const EntityColumns = struct {
     }
 
     pub fn tick(self: *EntityColumns) !void {
-        const simulation = &self.deps.domains.simulation;
         const view = &self.deps.domains.view;
         const places = &self.deps.entities.places;
-        for (simulation.stopped(.entities)) |change| try places.simulateColumns(&.{change.column}, false);
+        for (self.deps.domains.stopped(.entities)) |change| try places.simulateColumns(&.{change.column}, false);
         for (view.stopped(.ordered)) |change| try places.orderColumns(&.{change.column}, false);
         for (view.stopped(.loaded)) |change| try self.deps.entities.columnsChanged(&.{}, &.{change.column});
         // Whatever kinds a column holds, its entities join together, once all are there.
@@ -43,7 +42,7 @@ pub const EntityColumns = struct {
         for (view.started(.loaded)) |change| try self.deps.entities.columnsChanged(&.{change.column}, &.{});
         places.arriving = false;
         for (view.started(.ordered)) |change| try places.orderColumns(&.{change.column}, true);
-        for (simulation.started(.entities)) |change| try places.simulateColumns(&.{change.column}, true);
+        for (self.deps.domains.started(.entities)) |change| try places.simulateColumns(&.{change.column}, true);
         try self.sweep();
     }
 

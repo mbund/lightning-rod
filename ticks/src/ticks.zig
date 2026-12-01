@@ -156,10 +156,9 @@ pub const Ticks = struct {
 
     /// Columns whose ticks stopped running keep them, and those that began bring theirs.
     fn followDomains(self: *Ticks) !void {
-        const simulation = &self.deps.domains.simulation;
-        for (simulation.stopped(.blocks)) |change| self.queue.park(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z });
+        for (self.deps.domains.stopped(.blocks)) |change| self.queue.park(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z });
         var count: usize = 0;
-        for (simulation.started(.blocks)) |change| {
+        for (self.deps.domains.started(.blocks)) |change| {
             const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
             if (self.queue.columnState(column) != null) {
                 self.queue.unpark(column);

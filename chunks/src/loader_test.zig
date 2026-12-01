@@ -1,0 +1,139 @@
+const std = @import("std");
+const metrics = @import("metrics");
+const records = @import("records");
+const storage = @import("storage");
+const chunks = @import("chunks.zig");
+const Loader = chunks.Loader;
+
+const testing = std.testing;
+
+/// Every section of one state by its place, but every third of two, and the fifth air.
+const Source = struct {
+    generated: usize = 0,
+
+    fn stateAt(section: chunks.Section, cell: usize) u16 {
+        if (@mod(section.y, 5) == 4) return 0;
+        const base: u16 = @intCast(100 + @mod(section.x * 7 + section.z * 3 + section.y, 50));
+        return if (@mod(section.y, 3) == 0 and cell % 2 == 1) base + 100 else base;
+    }
+
+    fn read(self: *Source, _: std.Io, batch: chunks.Source.Batch) void {
+        self.generated += batch.requests.len;
+        for (batch.requests) |*request| {
+            if (@mod(request.section.y, 3) != 0) {
+                request.result = chunks.uniform(stateAt(request.section, 0), request.output);
+                continue;
+            }
+            request.output[0] = 1;
+            for (0..4096) |cell| std.mem.writeInt(u16, request.output[1 + cell * 2 ..][0..2], stateAt(request.section, cell), .little);
+            request.result = 8193;
+        }
+    }
+};
+
+fn viewOf(bytes: ?[]const u8) chunks.View {
+    return chunks.View.fromBytes(bytes);
+}
+
+const World = struct {
+    arena: std.heap.ArenaAllocator,
+    store: storage.Store,
+    registry: metrics.Registry,
+    owner: *chunks.Chunks,
+    loader: *Loader,
+    source: Source = .{},
+
+    fn init(self: *World, path: []const u8) !void {
+        self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .owner = undefined, .loader = undefined };
+        const allocator = self.arena.allocator();
+        self.store = try storage.Store.init(testing.allocator, testing.io, .{ .path = path });
+        self.registry = try metrics.Registry.init(allocator, testing.io, .{ .enabled = false });
+        self.owner = try chunks.Chunks.init(allocator, testing.io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 40, .generation_slots = 8, .cache_groups = 2 }, .{
+            .metrics = &self.registry,
+            .storage = try self.store.openSpace(chunks.Chunks.id),
+            .record_workspaces = try records.Workspaces.init(allocator, testing.io, .{}),
+        });
+        self.owner.setSource(chunks.Source.init(&self.source, Source.read));
+        self.loader = try Loader.init(allocator, self.owner);
+        self.owner.attach();
+    }
+
+    fn deinit(self: *World) void {
+        self.owner.stop();
+        self.store.deinit();
+        self.arena.deinit();
+    }
+
+    /// The next column that arrives, the terrain thread's work done here.
+    fn next(self: *World) !chunks.loader.Loaded {
+        for (0..500) |_| {
+            if (try self.loader.take()) |loaded| return loaded;
+            _ = try self.owner.generation.processBatch(testing.io);
+            try self.owner.poll();
+        }
+        return error.TestNothingArrived;
+    }
+};
+
+fn columnAt(x: i32, z: i32) chunks.loader.Column {
+    return .{ .world = 0, .x = x, .z = z, .minimum = -4, .count = 24 };
+}
+
+test "columns asked for arrive whole, however many there are and whatever generation holds at once" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    var world: World = undefined;
+    try world.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/loads", .{directory.sub_path}));
+    defer world.deinit();
+    var asked: [20]chunks.loader.Column = undefined;
+    for (&asked, 0..) |*column, at| column.* = columnAt(@intCast(at % 5), @as(i32, @intCast(at / 5)) - 2);
+    var sent: usize = 0;
+    var arrived: [20]bool = @splat(false);
+    // No player moving away takes them back.
+    for (0..4) |player| world.owner.generation.update(player, null);
+    // There is room for no more until one is taken and let go of.
+    sent += world.loader.request(asked[sent..]);
+    try testing.expectEqual(chunks.loader.room, sent);
+    try testing.expectEqual(@as(usize, 0), world.loader.request(asked[sent..]));
+    for (0..asked.len) |_| {
+        const loaded = try world.next();
+        const at = for (asked, 0..) |column, at| {
+            if (std.meta.eql(column, loaded.column)) break at;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(!arrived[at]);
+        arrived[at] = true;
+        for (0..loaded.column.count) |offset| {
+            const section: chunks.Section = .{ .world = 0, .x = loaded.column.x, .z = loaded.column.z, .y = loaded.column.minimum + @as(i32, @intCast(offset)) };
+            const view = viewOf(loaded.sections[offset]);
+            for ([_]u12{ 0, 1, 2, 777, 4095 }) |cell| try testing.expectEqual(Source.stateAt(section, cell), view.get(cell));
+        }
+        for (loaded.sections[loaded.column.count..]) |section| try testing.expectEqual(null, section);
+        world.loader.release(loaded);
+        sent += world.loader.request(asked[sent..]);
+    }
+    try testing.expectEqual(asked.len, sent);
+    try testing.expectEqual(null, try world.loader.take());
+    try testing.expectEqual(asked.len * 24, world.source.generated);
+}
+
+test "what is asked for after an edit has it" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    var world: World = undefined;
+    try world.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/edited", .{directory.sub_path}));
+    defer world.deinit();
+    const column = columnAt(3, 1);
+    try testing.expectEqual(@as(usize, 1), world.loader.request(&.{column}));
+    const first = try world.next();
+    // Taken, its bytes are its own: the edit waits for nothing and changes nothing in them.
+    try world.owner.setBlock(0, .{ .x = 3 * 16 + 5, .y = 9, .z = 16 + 2 }, 77);
+    const index = chunks.localIndex(.{ .x = 5, .y = 9, .z = 2 });
+    try testing.expectEqual(Source.stateAt(.{ .world = 0, .x = 3, .y = 0, .z = 1 }, index), viewOf(first.sections[4]).get(index));
+    try testing.expectEqual(@as(usize, 1), world.loader.request(&.{column}));
+    const second = try world.next();
+    try testing.expectEqual(@as(u16, 77), viewOf(second.sections[4]).get(index));
+    world.loader.release(first);
+    world.loader.release(second);
+}

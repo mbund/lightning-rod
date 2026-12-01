@@ -18,6 +18,8 @@ pub const topology = @import("topology.zig");
 pub const layer = @import("layer.zig");
 pub const occupancy = @import("occupancy.zig");
 pub const Copies = @import("copies.zig").Copies;
+pub const loader = @import("loader.zig");
+pub const Loader = loader.Loader;
 
 const Cache = records.CacheFor(Backend);
 const Backend = struct {
@@ -456,6 +458,8 @@ pub const Chunks = struct {
 
     /// Topologies the simulation thread reads summaries of, answered in `poll`.
     topologies: ?*topology.Topology = null,
+    /// Columns the tick asked for, answered in `poll`.
+    column_loader: ?*Loader = null,
     generation: *Generation,
     observers: []Observer,
     ready_observers: []*std.Io.Event,
@@ -1734,6 +1738,7 @@ pub const Chunks = struct {
         try collected;
         var progressed = try self.cache.backend.store.prepareMerge();
         progressed = self.answerTopologies() or progressed;
+        if (self.column_loader) |queue| progressed = queue.poll() or progressed;
         if (self.writeback_mutex.tryLock()) {
             defer self.writeback_mutex.unlock(self.io);
             progressed = try self.cache.backend.store.publishPrepared() != 0 or progressed;
@@ -1811,7 +1816,7 @@ pub const View = union(enum) {
     dense: *const [8192]u8,
     palette: encoding.Packed,
 
-    fn fromBytes(value: ?[]const u8) View {
+    pub fn fromBytes(value: ?[]const u8) View {
         const stored = value orelse return .{ .uniform = 0 };
         const bytes = stored[encoding.blockOffset(stored)..];
         assert(encoding.valid(stored));
