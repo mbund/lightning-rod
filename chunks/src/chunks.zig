@@ -18,7 +18,6 @@ pub const classification = @import("classification.zig");
 pub const topology = @import("topology.zig");
 pub const layer = @import("layer.zig");
 pub const occupancy = @import("occupancy.zig");
-pub const Copies = @import("copies.zig").Copies;
 pub const loader = @import("loader.zig");
 pub const Loader = loader.Loader;
 
@@ -301,7 +300,7 @@ pub const Chunks = struct {
         generation_work: storage.system.work.Limits = Generation.default_work,
         /// Side length of each persisted base group, measured in sections.
         storage_group_side: u8 = 4,
-        /// Edit observers: block systems and the copies simulation systems read through.
+        /// Edit observers: block systems and the blocks in memory.
         observers: usize = 16,
 
         /// The policy for a server with this many player slots. A vanilla server registers 480

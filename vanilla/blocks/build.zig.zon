@@ -29,6 +29,7 @@
         .vanilla_player = .{ .path = "../player" },
         .vanilla_survival = .{ .path = "../survival" },
         .vanilla_world = .{ .path = "../world" },
+        .world_blocks = .{ .path = "../../world_blocks" },
         .worlds = .{ .path = "../../worlds" },
         .protocols = .{ .path = "../../protocols", .lazy = true },
     },

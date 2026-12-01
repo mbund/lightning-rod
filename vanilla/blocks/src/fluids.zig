@@ -4,11 +4,12 @@
 //! soonest to a drop. Edits schedule the fluids next to them, as vanilla's neighbour updates
 //! do, and lava that touches water hardens.
 //!
-//! Ticks read blocks through copies decoded once and kept as edits change them, so the flood
-//! fill of a spreading fluid is array lookups rather than a lease per block.
+//! Ticks read the blocks in memory where they lie, so the flood fill of a spreading fluid leases
+//! nothing.
 
 const std = @import("std");
 const chunks = @import("chunks");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const game_data = @import("game_data");
 const entities = @import("entities");
 const inventories = @import("inventories");
@@ -428,13 +429,12 @@ pub const Fluids = struct {
         /// The waterSourceConversion and lavaSourceConversion game rules.
         water_source_conversion: bool = true,
         lava_source_conversion: bool = false,
-        /// Sections fluid ticks keep decoded, 8 KiB each.
-        copies: u32 = 256,
         loot_scratch_bytes: usize = 16 * 1024,
         seed: u64 = 0x666c756964,
     };
     pub const Dependencies = struct {
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         ticks: *ticks.Ticks,
         worlds: *Worlds,
         dimensions: *Dimensions,
@@ -448,7 +448,6 @@ pub const Fluids = struct {
 
     deps: Dependencies,
     config: Configuration,
-    copies: *chunks.Copies,
     /// Reads a changed section and the six around it, for the edit observer.
     window_client: chunks.Chunks.Client,
     /// Tick kinds by variant: still water, flowing water, still lava, flowing lava.
@@ -469,7 +468,6 @@ pub const Fluids = struct {
         self.* = .{
             .deps = deps,
             .config = configuration,
-            .copies = try chunks.Copies.init(allocator, deps.chunks, configuration.copies),
             .window_client = try deps.chunks.simulation(7),
             .kinds = undefined,
             .signs = try allocator.alloc(bool, registry.blocks.len),
@@ -498,11 +496,6 @@ pub const Fluids = struct {
         }
     }
 
-    /// Copies of absent sections last only for the tick.
-    pub fn tick(self: *Fluids) void {
-        self.copies.endTick();
-    }
-
     fn kindOf(self: *const Fluids, fluid: Variant) ticks.Kind {
         assert(fluid.kind != .empty);
         return self.kinds[(@as(usize, @backingInt(fluid.kind)) - 1) * 2 + @intFromBool(!fluid.still)];
@@ -517,12 +510,12 @@ pub const Fluids = struct {
     /// Cells past the top and bottom of the world hold air.
     fn get(self: *Fluids, world: u32, position: chunks.Position) !u16 {
         if (!self.inside(world, position)) return 0;
-        return self.copies.get(world, position);
+        return self.deps.world_blocks.get(world, position) orelse self.window_client.getBlock(world, position);
     }
 
     fn set(self: *Fluids, world: u32, position: chunks.Position, state: u16) !void {
         if (!self.inside(world, position)) return;
-        try self.copies.set(world, position, state);
+        try self.deps.chunks.setBlock(world, position, state);
     }
 
     fn schedule(self: *Fluids, world: u32, position: chunks.Position, fluid: Variant, delay: u32) !void {

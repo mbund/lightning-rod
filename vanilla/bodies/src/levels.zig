@@ -1,12 +1,13 @@
-//! The world as bodies read it, one for every kind that moves: copies of the sections they read,
-//! the classes of their blocks, room to gather colliders in, and for each world a level with its
+//! The world as bodies read it, one for every kind that moves: the blocks in memory, their
+//! classes, room to gather colliders in, and for each world a level with its
 //! height, its border and the entities bodies collide with. Mobs, boats, items and orbs all read
-//! through it, so a section one of them decoded the rest find decoded.
+//! through it.
 
 const std = @import("std");
 const game_data = @import("game_data");
 const chunks = @import("chunks");
 const worlds = @import("worlds");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const body = @import("body.zig");
@@ -16,12 +17,10 @@ const Players = @import("players").players.Players;
 
 pub const Levels = struct {
     pub const id = "minecraft:body_levels";
-    pub const Configuration = struct {
-        /// Sections held decoded at once.
-        copies: u32 = 512,
-    };
+    pub const Configuration = struct {};
     pub const Dependencies = struct {
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         worlds: *worlds.Worlds,
         block_definitions: *Blocks,
         /// The border bodies collide with, and the entities, where the server has them.
@@ -30,24 +29,22 @@ pub const Levels = struct {
     };
 
     deps: Dependencies,
-    copies: *chunks.Copies,
     blocks: *mob_blocks.MobBlocks,
     /// Room to gather colliders in, which every move fills and leaves.
     colliders: *body.Colliders,
     air: u16,
 
-    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Levels {
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Levels {
         const self = try allocator.create(Levels);
         const colliders = try allocator.create(body.Colliders);
         colliders.* = .{};
         self.* = .{
             .deps = deps,
-            .copies = try chunks.Copies.init(allocator, deps.chunks, config.copies),
             .blocks = try mob_blocks.MobBlocks.init(allocator, deps.block_definitions),
             .colliders = colliders,
             .air = @intCast(game_data.registry.blockStateId("minecraft:air").?),
         };
-        self.copies.mark(self.blocks.marks);
+        deps.world_blocks.mark(self.blocks.marks);
         return self;
     }
 
@@ -55,7 +52,7 @@ pub const Levels = struct {
     pub fn level(self: *Levels, world: u32) body.Level {
         const definition = self.deps.worlds.get(world).?;
         return .{
-            .copies = self.copies,
+            .loaded = self.deps.world_blocks,
             .blocks = self.blocks,
             .world = world,
             .minimum_y = definition.dimension.minimumSection() * 16,
@@ -66,10 +63,5 @@ pub const Levels = struct {
             .entities = if (self.deps.collisions) |collisions| collisions.source() else null,
             .biome_zoom_seed = Players.hashed_seed,
         };
-    }
-
-    /// Copies of sections that were absent go at the tick's end, as generation may fill them.
-    pub fn endTick(self: *Levels, _: bool) void {
-        self.copies.endTick();
     }
 };

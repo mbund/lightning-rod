@@ -50,6 +50,7 @@
         .vanilla_difficulty = .{ .path = "difficulty" },
         .vanilla_skeleton = .{ .path = "skeleton" },
         .vanilla_world = .{ .path = "world" },
+        .world_blocks = .{ .path = "../world_blocks" },
         .worlds = .{ .path = "../worlds" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },

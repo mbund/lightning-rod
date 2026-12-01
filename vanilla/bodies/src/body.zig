@@ -7,6 +7,7 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const chunks = @import("chunks");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const mth = @import("mth.zig");
 const mob_blocks = @import("mob_blocks.zig");
 const shape_classes = @import("shape_classes.zig");
@@ -149,13 +150,10 @@ pub const Window = struct {
     states: [width * height * width]u16 = undefined,
     /// What the sections it reads from may hold, by mob_blocks' marks.
     marks: u8 = 0xff,
-    /// The copies' slots it was filled from, each of the up to eight sections it spans that
-    /// `sections` has, with their stamps then: while each is unchanged, so is it. None when it
-    /// was read block by block.
-    sections: u8 = 0,
-    slots: [8]u32 = undefined,
+    /// The stamps of the up to eight sections it spans, 0 for one past the world's height or not in
+    /// memory: while each is unchanged, so is it. Not filled from any when read block by block.
     stamps: [8]u64 = undefined,
-    filled_from_copies: bool = false,
+    stamped: bool = false,
     /// By row, (dy * width + dz), a bit by dx for each cell whose state may have a collision shape,
     /// as MobBlocks.mayCollide has it: what a scan for shapes reads, and air it passes by.
     shaped: [height * width]u8 = undefined,
@@ -169,26 +167,37 @@ pub const Window = struct {
 
     /// Whether every section it was filled from is as it was then, so a fill now would make it
     /// again.
-    pub fn unchanged(self: *const Window, copies: *const chunks.Copies) bool {
-        if (!self.filled_from_copies) return false;
+    pub fn unchanged(self: *const Window, loaded: *const WorldBlocks) bool {
+        if (!self.stamped) return false;
         const base: [3]i32 = .{ @divFloor(self.origin[0], 16), @divFloor(self.origin[1], 16), @divFloor(self.origin[2], 16) };
-        for (0..8) |which| {
-            if (self.sections & (@as(u8, 1) << @intCast(which)) == 0) continue;
-            const key = sectionKey(base, which);
-            if (!copies.unchanged(self.slots[which], self.world, key[0], key[1], key[2], self.stamps[which])) return false;
+        for (self.stamps, 0..) |stamp, which| {
+            const key = self.spanned(base, which) orelse continue;
+            if (stampOf(loaded, self.world, key) != stamp) return false;
         }
         return true;
+    }
+
+    /// One of the eight sections it may reach into, if it does.
+    fn spanned(self: *const Window, base: [3]i32, which: usize) ?[3]i32 {
+        const key = sectionKey(base, which);
+        const last: [3]i32 = .{ self.origin[0] + width - 1, self.origin[1] + height - 1, self.origin[2] + width - 1 };
+        for (key, last) |section, cell_at| if (section > @divFloor(cell_at, 16)) return null;
+        return key;
+    }
+
+    fn stampOf(loaded: *const WorldBlocks, world: u32, key: [3]i32) u64 {
+        const at = loaded.place(world, key[0], key[1], key[2]) orelse return 0;
+        return loaded.sections.stampOf(at.row, at.section);
     }
 
     pub fn fill(self: *Window, level: *const Level, at: [3]i32) !void {
         assert(level.window == null and level.overlay == null);
         self.world = level.world;
         self.origin = .{ at[0] - 2, at[1] - 2, at[2] - 2 };
-        self.filled_from_copies = false;
-        self.sections = 0;
+        self.stamped = false;
         // Classed once whole, so an edit to a window a failed fill left classes nothing.
         self.blocks = null;
-        const copies = level.copies orelse {
+        const loaded = level.loaded orelse {
             // Worlds held in memory, for tests, read block by block, marked by what they hold.
             self.marks = 0;
             for (0..height) |dy| for (0..width) |dz| for (0..width) |dx| {
@@ -198,40 +207,20 @@ pub const Window = struct {
             };
             return self.classifyAll(level.blocks);
         };
-        // The window spans at most two sections along each axis. Each is fetched, then all are
-        // checked still held, as a later fetch may take an earlier one's slot when the copies are
-        // full, and fetched again until none was.
+        // The window spans at most two sections along each axis. One not in memory, as past the world's
+        // height, reads as air, which collides with nothing, as vanilla passes by chunks not loaded.
         const base: [3]i32 = .{ @divFloor(self.origin[0], 16), @divFloor(self.origin[1], 16), @divFloor(self.origin[2], 16) };
-        const top: [3]i32 = .{ @divFloor(self.origin[0] + width - 1, 16), @divFloor(self.origin[1] + height - 1, 16), @divFloor(self.origin[2] + width - 1, 16) };
-        const lowest = @divFloor(level.minimum_y, 16);
-        const highest = @divFloor(level.minimum_y + level.height - 1, 16);
-        var slots: [8]u32 = undefined;
-        var rounds: usize = 0;
-        while (true) : (rounds += 1) {
-            assert(rounds < 3);
-            for (0..8) |which| {
-                const key = sectionKey(base, which);
-                if (key[0] > top[0] or key[1] > top[1] or key[2] > top[2] or key[1] < lowest or key[1] > highest) continue;
-                slots[which] = try copies.sectionSlot(level.world, key[0], key[1], key[2]);
-            }
-            var held = true;
-            for (0..8) |which| {
-                const key = sectionKey(base, which);
-                if (key[0] > top[0] or key[1] > top[1] or key[2] > top[2] or key[1] < lowest or key[1] > highest) continue;
-                if (!copies.holds(slots[which], level.world, key[0], key[1], key[2])) held = false;
-            }
-            if (held) break;
-        }
-        // The sections it is filled from, each as it stands, for whoever keeps it to tell later.
-        for (0..8) |which| {
-            const key = sectionKey(base, which);
-            if (key[0] > top[0] or key[1] > top[1] or key[2] > top[2] or key[1] < lowest or key[1] > highest) continue;
-            self.sections |= @as(u8, 1) << @intCast(which);
-            self.slots[which] = slots[which];
-            self.stamps[which] = copies.stamps[slots[which]];
-        }
-        self.filled_from_copies = true;
+        var cells: [8]?chunks.section_tables.Cells = @splat(null);
         self.marks = 0;
+        for (&cells, &self.stamps, 0..) |*section, *stamp, which| {
+            const key = self.spanned(base, which) orelse continue;
+            stamp.* = stampOf(loaded, level.world, key);
+            if (stamp.* == 0) continue;
+            const place = loaded.place(level.world, key[0], key[1], key[2]).?;
+            section.* = loaded.view(place).blocks;
+            self.marks |= loaded.sections.marksOf(place.row, place.section);
+        }
+        self.stamped = true;
         const split = @min(width, @as(usize, @intCast(16 - @mod(self.origin[0], 16))));
         for (0..height) |dy| {
             const y = self.origin[1] + @as(i32, @intCast(dy));
@@ -240,20 +229,17 @@ pub const Window = struct {
                 const z = self.origin[2] + @as(i32, @intCast(dz));
                 const kz: usize = @intCast(@divFloor(z, 16) - base[2]);
                 const row = self.states[(dy * width + dz) * width ..][0..width];
-                if (y < level.minimum_y or y >= level.minimum_y + level.height) {
-                    @memset(row, level.air);
-                    continue;
-                }
                 const local: usize = @intCast(@mod(y, 16) * 256 + @mod(z, 16) * 16);
                 for (0..2) |kx| {
                     const begin: usize = if (kx == 0) 0 else split;
                     const end: usize = if (kx == 0) split else width;
                     if (begin >= end) continue;
-                    const section_slot = slots[(ky * 2 + kz) * 2 + kx];
-                    self.marks |= copies.marked[section_slot];
-                    const section = &copies.states[section_slot];
+                    const section = cells[(ky * 2 + kz) * 2 + kx] orelse {
+                        @memset(row[begin..end], level.air);
+                        continue;
+                    };
                     const start: usize = local + @as(usize, @intCast(@mod(self.origin[0] + @as(i32, @intCast(begin)), 16)));
-                    for (row[begin..end], section[start..][0 .. end - begin]) |*state, value| state.* = value;
+                    for (row[begin..end], start..) |*state, index| state.* = section.get(@intCast(index));
                 }
             }
         }
@@ -349,7 +335,8 @@ pub const Window = struct {
 
 /// The world as a body reads it.
 pub const Level = struct {
-    copies: ?*chunks.Copies,
+    /// The blocks in memory, none for a level that is a volume.
+    loaded: ?*const WorldBlocks,
     volume: ?*const Volume = null,
     overlay: ?*const Overlay = null,
     window: ?*const Window = null,
@@ -374,7 +361,7 @@ pub const Level = struct {
         if (self.overlay) |overlay| if (overlay.get(self.world, x, y, z)) |earlier| return earlier;
         if (self.window) |window| if (window.get(self.world, x, y, z)) |near| return near;
         if (self.volume) |volume| return volume.get(x, y, z, self.air);
-        return self.copies.?.get(self.world, .{ .x = x, .y = y, .z = z });
+        return self.loaded.?.get(self.world, .{ .x = x, .y = y, .z = z }) orelse self.air;
     }
 
     /// Whether none of the cells from first to last is marked with any of the bits, by the marks
@@ -386,11 +373,10 @@ pub const Level = struct {
     }
 
     /// What the sections holding the cells from first to last may hold, by mob_blocks' marks: the
-    /// window's when it covers them, else each section's copy's, else anything.
+    /// window's when it covers them, else each section's, else anything.
     pub fn marked(self: *const Level, first: [3]i32, last: [3]i32) !u8 {
         if (self.window) |window| if (window.covers(self.world, first, last)) return window.marks;
-        const copies = self.copies orelse return 0xff;
-        if (copies.marks == null) return 0xff;
+        const loaded = self.loaded orelse return 0xff;
         const bottom = @divFloor(self.minimum_y, 16);
         const top = @divFloor(self.minimum_y + self.height - 1, 16);
         var result: u8 = 0;
@@ -399,7 +385,10 @@ pub const Level = struct {
             var z = @divFloor(first[2], 16);
             while (z <= @divFloor(last[2], 16)) : (z += 1) {
                 var x = @divFloor(first[0], 16);
-                while (x <= @divFloor(last[0], 16)) : (x += 1) result |= copies.marked[try copies.sectionSlot(self.world, x, y, z)];
+                while (x <= @divFloor(last[0], 16)) : (x += 1) {
+                    const at = loaded.place(self.world, x, y, z) orelse continue;
+                    result |= loaded.sections.marksOf(at.row, at.section);
+                }
             }
         }
         return result;
@@ -415,10 +404,10 @@ pub const Level = struct {
     /// ChunkAccess.getNoiseBiome: the biome cell at quart coordinates, its height kept within the
     /// world's.
     fn noiseBiome(self: *const Level, quart: [3]i32) !?u16 {
-        const copies = self.copies orelse return null;
+        const loaded = self.loaded orelse return null;
         const lowest = self.minimum_y >> 2;
         const highest = lowest + (self.height >> 2) - 1;
-        return copies.biome(self.world, .{ quart[0], std.math.clamp(quart[1], lowest, highest), quart[2] });
+        return loaded.biome(self.world, .{ quart[0], std.math.clamp(quart[1], lowest, highest), quart[2] });
     }
 
     pub fn fluid(self: *const Level, x: i32, y: i32, z: i32) !game_data.physics_data.State {

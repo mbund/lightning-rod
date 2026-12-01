@@ -87,7 +87,7 @@ pub const Terrain = struct {
     }
 
     pub fn level(self: *const Terrain, blocks: *const mob_blocks.MobBlocks) body.Level {
-        return .{ .copies = null, .volume = &self.volume, .blocks = blocks, .world = 0, .minimum_y = 0, .height = 256, .air = self.air };
+        return .{ .loaded = null, .volume = &self.volume, .blocks = blocks, .world = 0, .minimum_y = 0, .height = 256, .air = self.air };
     }
 
     fn index(x: usize, y: i32, z: usize) usize {

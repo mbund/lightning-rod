@@ -2726,10 +2726,12 @@ pub const Projectiles = struct {
     /// A section's blocks of 4x4x4 that hold what affects projectiles, read once until edited.
     fn occupancy(self: *Projectiles, section: chunks.Section) !u64 {
         if (self.space.get(section)) |mask| return mask;
-        // The section as the levels hold it, decoded, which is the dense view of its states.
-        const copies = self.deps.levels.copies;
-        const slot = try copies.sectionSlot(section.world, section.x, section.y, section.z);
-        const mask = try chunks.occupancy.of(.{ .dense = @ptrCast(&copies.states[slot]) }, self.affecting_states, affecting);
+        const loaded = self.deps.levels.deps.world_blocks;
+        // What is not in memory holds nothing yet, and is looked at again.
+        const place = loaded.place(section.world, section.x, section.y, section.z) orelse return 0;
+        var states: [4096]u16 = undefined;
+        loaded.view(place).copy(&states);
+        const mask = try chunks.occupancy.of(.{ .dense = @ptrCast(&states) }, self.affecting_states, affecting);
         self.space.put(section, mask);
         return mask;
     }

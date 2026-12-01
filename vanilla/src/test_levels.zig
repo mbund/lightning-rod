@@ -1,7 +1,8 @@
-//! Item physics for tests, over levels of their own: the blocks of the test's chunks, read as
-//! every body reads them.
+//! Item physics for tests, over levels of their own: the blocks of the test's chunks, in memory
+//! around the middle of its world, read as every body reads them.
 
 const std = @import("std");
+const game_data = @import("game_data");
 const chunks = @import("chunks");
 const worlds = @import("worlds");
 const storage = @import("storage");
@@ -9,11 +10,39 @@ const Blocks = @import("vanilla_content").blocks.Blocks;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
 const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
+const Domains = @import("domains").domains.Domains;
 const Players = @import("players").players.Players;
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 
 pub fn itemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*ItemPhysics {
-    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .worlds = dimensions, .block_definitions = blocks });
+    const loaded = try worldBlocks(allocator, terrain, dimensions);
+    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks });
+    try bringIn(loaded, dimensions.entries[0].id);
     return ItemPhysics.init(allocator, .{ .blocks = blocks, .levels = levels });
+}
+
+fn worldBlocks(allocator: std.mem.Allocator, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*WorldBlocks {
+    const players = try allocator.create(Players);
+    players.* = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = try allocator.alloc(Players.Player, 1), .dig_handlers = &.{} };
+    players.records[0] = .{};
+    try players.initIndexes(allocator);
+    const domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = players });
+    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .states = game_data.registry.block_state_names.len }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
+}
+
+/// The blocks around the middle of a world come into memory, the terrain thread's work done here.
+fn bringIn(loaded: *WorldBlocks, world: u32) !void {
+    const domains = loaded.deps.domains;
+    const terrain = loaded.deps.chunks;
+    domains.simulation.move(0, .{ .world = world, .x = 0, .z = 0, .radius = 1 });
+    for (0..10_000) |_| {
+        domains.update();
+        try loaded.tick();
+        if (domains.ticks(.{ .world = world, .x = 0, .z = 0 })) return;
+        _ = try terrain.generation.processBatch(terrain.io);
+        try terrain.poll();
+    }
+    return error.TestColumnsNeverCame;
 }
 
 /// A world of sixteen sections from y 0, the first the test makes.

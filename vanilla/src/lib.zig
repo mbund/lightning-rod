@@ -16,6 +16,7 @@ const Packets = @import("minecraft_packets").Packets;
 const Input = @import("players").input.Input;
 const Players = @import("players").players.Players;
 pub const Domains = @import("domains").domains.Domains;
+pub const WorldBlocks = @import("world_blocks").WorldBlocks;
 const game_data = @import("game_data");
 const Ticks = @import("ticks").ticks.Ticks;
 pub const RandomTicks = @import("random_ticks").random_ticks.RandomTicks;
@@ -176,6 +177,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(WorldBorder, WorldBorder.Configuration{}),
     lightning_rod.plugin.configured(PlayerStates, PlayerStates.Configuration{}),
     lightning_rod.plugin.configured(Domains, Domains.Configuration{}),
+    // The blocks of what the domains reach, in memory before anything ticks in them.
+    lightning_rod.plugin.configured(WorldBlocks, WorldBlocks.Configuration{ .states = @intCast(game_data.registry.block_state_names.len) }),
     lightning_rod.plugin.configured(EntityColumns, .{}),
     lightning_rod.plugin.configured(Ticks, Ticks.Configuration{}),
     lightning_rod.plugin.configured(RandomTicks.Registry, RandomTicks.Registry.Configuration{ .states = @intCast(game_data.registry.block_state_names.len) }),

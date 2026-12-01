@@ -79,7 +79,7 @@ const Terrain = struct {
     }
 
     fn level(self: *const Terrain, blocks: *const mob_blocks.MobBlocks, colliders: *body.Colliders) !body.Level {
-        return .{ .copies = null, .volume = &self.volume, .colliders = colliders, .blocks = blocks, .world = 0, .minimum_y = 0, .height = 256, .air = try stateOf("minecraft:air") };
+        return .{ .loaded = null, .volume = &self.volume, .colliders = colliders, .blocks = blocks, .world = 0, .minimum_y = 0, .height = 256, .air = try stateOf("minecraft:air") };
     }
 };
 

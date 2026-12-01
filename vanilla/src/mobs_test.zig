@@ -175,7 +175,7 @@ test "shape scans in a window and supporting blocks from gathered shapes find wh
     var answered: usize = 0;
     for (0..300) |seed| {
         _ = terrain.generate(@intCast(seed));
-        const plain: body.Level = .{ .copies = null, .volume = &terrain.volume, .colliders = colliders, .blocks = blocks, .world = 0, .minimum_y = 0, .height = path_terrain.size_y, .air = terrain.air };
+        const plain: body.Level = .{ .loaded = null, .volume = &terrain.volume, .colliders = colliders, .blocks = blocks, .world = 0, .minimum_y = 0, .height = path_terrain.size_y, .air = terrain.air };
         for (0..20) |_| {
             const at: [3]i32 = .{ random.intRangeAtMost(i32, 3, path_terrain.size_x - 4), random.intRangeAtMost(i32, 2, 6), random.intRangeAtMost(i32, 3, path_terrain.size_z - 4) };
             try window.fill(&plain, at);

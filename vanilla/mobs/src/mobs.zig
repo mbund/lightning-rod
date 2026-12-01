@@ -987,7 +987,7 @@ pub const Mobs = struct {
         const at = mob.blockPosition();
         const kept = &self.windows[index % self.windows.len];
         const around = self.level(mob.motion.world);
-        if (kept.slot == index and kept.window.around(mob.motion.world, at) and kept.window.unchanged(self.deps.levels.copies)) {
+        if (kept.slot == index and kept.window.around(mob.motion.world, at) and kept.window.unchanged(self.deps.levels.deps.world_blocks)) {
             if (@import("builtin").mode == .debug) assert(try kept.window.matches(&around));
             return &kept.window;
         }

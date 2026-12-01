@@ -72,7 +72,7 @@ test "resident merge candidates filter metadata and conserve item ownership with
             }
         };
         var source: Source = .{};
-        const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 24, .cache_groups = 2 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
+        const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 64, .cache_groups = 2 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
         terrain.setSource(chunks.Source.init(&source, Source.read));
         const physics = try test_levels.itemPhysics(allocator, gameplay_definitions.blocks, terrain, dimensions);
         const merging = try ItemMerging.init(allocator);
@@ -187,7 +187,7 @@ test "items burn in lava and fire unless they resist it, and blocks hold, lift a
         }
     };
     var source: Source = .{};
-    const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 32, .cache_groups = 2 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 64, .cache_groups = 2 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
     terrain.setSource(chunks.Source.init(&source, Source.read));
     const state = struct {
         fn of(name: []const u8) u16 {
