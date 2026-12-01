@@ -9,6 +9,7 @@ const IndexSet = @import("lightning_rod").system.IndexSet;
 const Visibility = @import("replication").visibility.Visibility;
 const game_data = @import("game_data");
 const std = @import("std");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const metrics = @import("metrics");
 const wire_1_21_5 = @import("wire_1_21_5");
 const packets = @import("minecraft_packets");
@@ -65,6 +66,7 @@ pub const Mining = struct {
         durability: *Durability,
         worlds: *worlds.Worlds,
         chunks: *Chunks,
+        world_blocks: *WorldBlocks,
         menus: *PlayerInventory,
         loot: *BlockLoot,
         dropped: *ItemEntities,
@@ -106,8 +108,6 @@ pub const Mining = struct {
     };
 
     deps: Dependencies,
-    /// Reads block sections from the simulation budget, at most 17 at once.
-    chunk_client: chunks.Chunks.Client,
     actors: IndexSet,
     spatial_changes: SpatialIndex,
     neighborhoods: SpatialGroups,
@@ -155,7 +155,6 @@ pub const Mining = struct {
             .targets = try allocator.alloc(sessions.Service.Target, states.len),
             .deliveries = try allocator.alloc(sessions.Service.Delivery, states.len),
             .deps = deps,
-            .chunk_client = try deps.chunks.simulation(17),
             .states = states,
             .views = views,
             .observers = observers,
@@ -172,32 +171,14 @@ pub const Mining = struct {
 
     fn lootNeighbors(self: *Mining, world: u32, position: chunks.Position, offsets: []const loot_tables.Offset, output: []loot_tables.Neighbor) !void {
         assert(offsets.len == output.len and offsets.len <= 16);
-        var window = chunks.ReadWindow(8).init(self.chunk_client);
-        defer window.deinit();
-        var cursor: usize = 0;
-        while (cursor < offsets.len) {
-            var positions: [8]chunks.Position = undefined;
-            var sections: [8]chunks.Section = undefined;
-            var indices: [8]usize = undefined;
-            var count: usize = 0;
-            const end = @min(offsets.len, cursor + @min(8, self.deps.chunks.cache.entries.len));
-            for (cursor..end) |index| {
-                const offset = offsets[index];
-                output[index] = .{ .offset = offset, .state = 0 };
-                const at: chunks.Position = .{
-                    .x = std.math.add(i32, position.x, offset.x) catch continue,
-                    .y = std.math.add(i32, position.y, offset.y) catch continue,
-                    .z = std.math.add(i32, position.z, offset.z) catch continue,
-                };
-                indices[count] = index;
-                positions[count] = at;
-                sections[count] = chunks.sectionAt(world, at);
-                count += 1;
-            }
-            var views: [8]chunks.View = undefined;
-            try window.readMany(sections[0..count], views[0..count]);
-            for (views[0..count], positions[0..count], indices[0..count]) |view, at, index| output[index].state = view.get(chunks.localIndex(at));
-            cursor = end;
+        for (offsets, output) |offset, *neighbor| {
+            neighbor.* = .{ .offset = offset, .state = 0 };
+            const at: chunks.Position = .{
+                .x = std.math.add(i32, position.x, offset.x) catch continue,
+                .y = std.math.add(i32, position.y, offset.y) catch continue,
+                .z = std.math.add(i32, position.z, offset.z) catch continue,
+            };
+            neighbor.state = (try self.deps.world_blocks.read(1, world, .{at}))[0];
         }
     }
 
@@ -254,9 +235,9 @@ pub const Mining = struct {
         result.speed *= @floatCast(try self.deps.attributes.value(player_index, "minecraft:block_break_speed"));
         const eye_y = player.position.y + if (player.flags.sneaking) @as(f64, 1.27) else @as(f64, 1.62);
         const eye: chunks.Position = .{ .x = @intFromFloat(@floor(player.position.x)), .y = @intFromFloat(@floor(eye_y)), .z = @intFromFloat(@floor(player.position.z)) };
-        const fluid = self.deps.block_definitions.properties[try self.chunk_client.getBlock(player.world, eye)];
+        const fluid = self.deps.block_definitions.properties[(try self.deps.world_blocks.read(1, player.world, .{eye}))[0]];
         if (fluid.fluid == .water) {
-            const above = self.deps.block_definitions.properties[try self.chunk_client.getBlock(player.world, .{ .x = eye.x, .y = eye.y + 1, .z = eye.z })];
+            const above = self.deps.block_definitions.properties[(try self.deps.world_blocks.read(1, player.world, .{.{ .x = eye.x, .y = eye.y + 1, .z = eye.z }}))[0]];
             const height: f64 = if (above.fluid == .water) 1 else fluid.height();
             if (eye_y < @as(f64, @floatFromInt(eye.y)) + height) result.speed *= @floatCast(try self.deps.attributes.value(player_index, "minecraft:submerged_mining_speed"));
         }
@@ -294,7 +275,7 @@ pub const Mining = struct {
         if (dx * dx + dy * dy + dz * dz > 36) return;
         // ServerPlayerGameMode.handleBlockBreakAction: nothing outside the border starts to break.
         if (action == .start and !self.deps.world_border.containsBlock(player.world, position.x, position.z)) return;
-        const block = try self.chunk_client.getBlock(player.world, .{ .x = position.x, .y = position.y, .z = position.z });
+        const block = (try self.deps.world_blocks.read(1, player.world, .{.{ .x = position.x, .y = position.y, .z = position.z }}))[0];
         if (block == 0 or block >= game_data.registry.block_state_to_block.len) return;
         const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 + @as(u16, status.selected_slot) };
         const held = try self.deps.inventories.get(slot);
@@ -324,8 +305,6 @@ pub const Mining = struct {
             const view = &self.views[index];
             if (players.records[index].handle == null and self.observers[index].generation == 0 and !view.watchers.view().any() and !view.pending.view().any()) self.actors.remove(index) else retiring += 1;
         }
-        var terrain = chunks.ReadWindow(8).init(self.chunk_client);
-        defer terrain.deinit();
         for (self.actors.values()) |index| {
             const player = players.records[index];
             const state = &self.states[index];
@@ -355,9 +334,7 @@ pub const Mining = struct {
             var stage: i8 = -1;
             if (state.active) {
                 const position: chunks.Position = .{ .x = state.position.x, .y = state.position.y, .z = state.position.z };
-                var views: [1]chunks.View = undefined;
-                try terrain.readMany(&.{chunks.sectionAt(player.world, position)}, &views);
-                const block = views[0].get(chunks.localIndex(position));
+                const block = (try self.deps.world_blocks.read(1, player.world, .{position}))[0];
 
                 if (block == 0) state.active = false else {
                     const evaluation = try self.evaluateBlock(&player, state, block, state.position, held.stack);
@@ -369,7 +346,6 @@ pub const Mining = struct {
                     complete = complete or (state.finishing and progress >= 1);
                     stage = if (state.active) @intFromFloat(@min(9, @floor(progress * 10))) else -1;
                     if (complete) {
-                        terrain.deinit();
                         self.loot_scratch.reset();
                         var experience_random = self.random.source;
                         var experience = if (!creative) evaluation.experience.sample(experience_random.random()) else 0;
@@ -413,7 +389,6 @@ pub const Mining = struct {
                             state.stage = -1;
                             continue;
                         }
-                        terrain.deinit();
                         const following_drops = drops.len;
                         var drop_stacks: [loot_tables.maximum_drops]inventories.Stack = undefined;
                         for (drops, drop_stacks[0..drops.len]) |drop, *stack| stack.* = .{ .item = try item_data.define(self.deps.inventories, drop.kind, drop.components), .count = drop.count };
@@ -502,7 +477,6 @@ pub const Mining = struct {
             state.stage = stage;
         }
 
-        terrain.deinit();
 
         const changed = self.scratch.row(0);
         changed.clear();

@@ -49,32 +49,24 @@ pub const State = struct {
 const batch_size = 32;
 
 pub fn tick(self: *containers.Containers) !void {
-    // A batch holds no more sections than the containers client may.
-    const capacity = @min(batch_size, self.active.len, self.deps.inventories.cache.entries.len / 3, self.chunk_client.budget());
+    const capacity = @min(batch_size, self.active.len, self.deps.inventories.cache.entries.len / 3);
     std.debug.assert(capacity > 0);
     var end = self.active_count;
     while (end > 0) {
         const begin = end - @min(end, capacity);
         var keys: [batch_size]containers.Key = undefined;
-        var sections: [batch_size]chunks.Section = undefined;
+
         var count: usize = 0;
         for (self.active[begin..end]) |resident| {
             const key = resident.key;
             if (!self.deps.domains.ticksBlocks(.{ .world = key.world, .x = key.position.x >> 4, .z = key.position.z >> 4 })) continue;
             keys[count] = key;
-            sections[count] = chunks.sectionAt(key.world, key.position);
             count += 1;
         }
         end = begin;
         if (count == 0) continue;
         var block_states: [batch_size]u16 = undefined;
-        {
-            var window = chunks.ReadWindow(batch_size).init(self.chunk_client);
-            defer window.deinit();
-            var views: [batch_size]chunks.View = undefined;
-            try window.readMany(sections[0..count], views[0..count]);
-            for (keys[0..count], views[0..count], block_states[0..count]) |key, view, *state| state.* = view.get(chunks.localIndex(key.position));
-        }
+        for (keys[0..count], block_states[0..count]) |key, *state| state.* = (try self.deps.world_blocks.read(1, key.world, .{key.position}))[0];
         var slots: [batch_size * 3]inventories.Slot = undefined;
         var contents: [batch_size * 3]inventories.Contents = undefined;
         for (keys[0..count], 0..) |key, index| {
@@ -108,7 +100,7 @@ pub fn tick(self: *containers.Containers) !void {
             const block_info = self.states.furnaceInfo(block);
             if (block_info.lit != lit) {
                 const updated = self.states.furnaces[@backingInt(block_info.facing)][@intFromBool(lit)];
-                const section = sections[index];
+                const section = chunks.sectionAt(key.world, key.position);
                 const at = for (changes[0..change_count], 0..) |change, position| {
                     if (std.meta.eql(change.section, section)) break position;
                 } else added: {

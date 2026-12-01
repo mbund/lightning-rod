@@ -1,5 +1,6 @@
 const game_data = @import("game_data");
 const std = @import("std");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const players = @import("players").players;
 const block_sync = @import("terrain").block_sync;
@@ -16,18 +17,17 @@ pub const Doors = struct {
         player_states: *PlayerStates,
         actions: *BlockActions,
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         players: *players.Players,
         worlds: *worlds.Worlds,
         synchronization: *block_sync.BlockSynchronization,
     };
 
     deps: Dependencies,
-    /// Reads block sections from the simulation budget, at most 5 at once.
-    chunk_client: chunks.Chunks.Client,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Doors {
         const self = try allocator.create(Doors);
-        self.* = .{ .deps = deps, .chunk_client = try deps.chunks.simulation(5) };
+        self.* = .{ .deps = deps };
 
         for (game_data.registry.door_state_ranges) |range|
             try deps.actions.register(BlockActions.Handler.init(self, range.minimum, range.maximum, apply));
@@ -72,31 +72,7 @@ pub const Doors = struct {
                     .z = bottom.z - dx * sign,
                 };
             };
-            var neighborhood: [5]chunks.Section = undefined;
-            var mapping: [5]usize = undefined;
-            var needed: usize = 0;
-            for (positions, &mapping) |position, *mapped| {
-                const section = chunks.sectionAt(world, position);
-                mapped.* = for (neighborhood[0..needed], 0..) |present, index| {
-                    if (std.meta.eql(present, section)) break index;
-                } else blk: {
-                    neighborhood[needed] = section;
-                    needed += 1;
-                    break :blk needed - 1;
-                };
-            }
-            var held: [5]chunks.Lease = undefined;
-            var states: [5]u16 = undefined;
-            var iterator = self.chunk_client.iterate(neighborhood[0..needed], &held);
-            defer iterator.deinit();
-            var first: usize = 0;
-            while (try iterator.next()) |batch| {
-                for (positions, mapping, &states) |position, mapped, *state| {
-                    if (mapped >= first and mapped < first + batch.len)
-                        state.* = batch[mapped - first].get(chunks.localIndex(position));
-                }
-                first += batch.len;
-            }
+            const states = try self.deps.world_blocks.read(5, world, positions);
             const below = states[0];
             const support = game_data.registry.collisionLightFace(game_data.registry.block_state_collision_shape[below], 3);
             if (!std.mem.allEqual(u64, &support, std.math.maxInt(u64))) return .denied;
@@ -151,13 +127,7 @@ pub const Doors = struct {
         }
 
         const sections = [_]chunks.Section{ chunks.sectionAt(world, bottom), chunks.sectionAt(world, top) };
-        const count: usize = if (std.meta.eql(sections[0], sections[1])) 1 else 2;
-        var leases: [2]chunks.Lease = undefined;
-        try self.chunk_client.acquireMany(sections[0..count], leases[0..count]);
-        var borrowed = true;
-        defer if (borrowed) self.deps.chunks.releaseMany(leases[0..count]);
-        const lower = leases[0].get(chunks.localIndex(bottom));
-        const upper = leases[count - 1].get(chunks.localIndex(top));
+        const lower, const upper = try self.deps.world_blocks.read(2, world, .{ bottom, top });
 
         switch (request.action) {
             .place => if (lower != 0 or upper != 0) return .denied,
@@ -175,12 +145,10 @@ pub const Doors = struct {
             .{ .index = chunks.localIndex(top), .state = if (request.action == .remove) 0 else minimum + (offset & ~@as(u16, 8)) },
         };
 
-        self.deps.chunks.releaseMany(leases[0..count]);
-        borrowed = false;
 
         if (request.action == .remove and (lower < minimum or lower > minimum + 63 or upper < minimum or upper > minimum + 63)) {
             try self.deps.chunks.setBlock(world, request.position, 0);
-        } else if (count == 1) {
+        } else if (std.meta.eql(sections[0], sections[1])) {
             try self.deps.chunks.setBlocks(sections[0], &edits);
         } else {
             try self.deps.chunks.setSections(&.{

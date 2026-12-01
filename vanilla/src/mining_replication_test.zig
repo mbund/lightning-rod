@@ -117,7 +117,7 @@ const Fixture = struct {
         // Orbs hear of the columns that tick from the first tick on.
         domains.tick();
         try entity_columns.tick();
-        const mining = try Mining.allocate(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .block_definitions = gameplay_definitions.blocks, .attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = players, .player_states = player_states, .items = items, .enchantments = gameplay_definitions.enchantments, .client = gameplay_definitions.client }), .definitions = gameplay_definitions.mining, .visibility = try Visibility.init(allocator, .{}, .{ .players = players }), .metrics = registry, .storage = try store.openSpace("mining"), .players = players, .player_states = player_states, .world_border = world_border, .input = input, .inventories = ownership, .items = items, .durability = try Durability.init(allocator, .{ .items = items, .inventories = ownership, .enchantments = gameplay_definitions.enchantments }), .worlds = dimensions, .chunks = terrain, .menus = menus, .loot = try BlockLoot.init(allocator, .{ .loot = gameplay_definitions.loot }), .experience = experience, .dropped = dropped, .blocks = blocks, .actions = try BlockActions.init(allocator, .{}) });
+        const mining = try Mining.allocate(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .block_definitions = gameplay_definitions.blocks, .attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = players, .player_states = player_states, .items = items, .enchantments = gameplay_definitions.enchantments, .client = gameplay_definitions.client }), .definitions = gameplay_definitions.mining, .visibility = try Visibility.init(allocator, .{}, .{ .players = players }), .metrics = registry, .storage = try store.openSpace("mining"), .players = players, .player_states = player_states, .world_border = world_border, .input = input, .inventories = ownership, .items = items, .durability = try Durability.init(allocator, .{ .items = items, .inventories = ownership, .enchantments = gameplay_definitions.enchantments }), .worlds = dimensions, .chunks = terrain, .world_blocks = physics.deps.levels.deps.world_blocks, .menus = menus, .loot = try BlockLoot.init(allocator, .{ .loot = gameplay_definitions.loot }), .experience = experience, .dropped = dropped, .blocks = blocks, .actions = try BlockActions.init(allocator, .{}) });
         const tool: inventories.Stack = .{ .item = try items.define("minecraft:diamond_pickaxe"), .count = 1 };
         for (players.records) |player| try std.testing.expect(try ownership.set(.{ .owner = player.uuid, .index = 36 }, 0, tool));
         try terrain.setBlock(world, .{ .x = position.x, .y = position.y, .z = position.z }, game_data.registry.block_obsidian_default_state);
@@ -446,7 +446,7 @@ pub fn verifyReadWindow() !void {
     try action.terrain.setBlock(player.world, at, game_data.registry.block_stone_default_state);
     fixture.mining.states[0] = .{ .generation = player.handle.?.generation, .teleport_id = player.teleport_id, .active = true, .complete = true, .position = position };
     _ = try fixture.tick();
-    try std.testing.expectEqual(@as(u16, 0), try fixture.mining.chunk_client.getBlock(player.world, at));
+    try std.testing.expectEqual(@as(u16, 0), (try fixture.mining.deps.world_blocks.read(1, player.world, .{at}))[0]);
     try std.testing.expectEqual(@as(usize, 1), action.calls);
     try std.testing.expectEqual(@as(usize, 1), dropped.count());
     const worn = (try ownership.get(slot)).stack.?;
@@ -661,7 +661,7 @@ pub fn verifyExperience() !void {
         if (ordinal == 0) normal_experience = total;
         if (ordinal == 1) try std.testing.expectEqual(normal_experience, total);
         const refused = case.denied or case.mode == .spectator or case.mode == .adventure;
-        try std.testing.expectEqual(if (refused) state else @as(u16, 0), try fixture.mining.chunk_client.getBlock(world, target));
+        try std.testing.expectEqual(if (refused) state else @as(u16, 0), (try fixture.mining.deps.world_blocks.read(1, world, .{target}))[0]);
         if (refused) {
             try std.testing.expectEqual(tool, (try fixture.mining.deps.inventories.get(slot)).stack);
             try std.testing.expectEqualSlices(u8, &random_before, &fixture.mining.random.encode());

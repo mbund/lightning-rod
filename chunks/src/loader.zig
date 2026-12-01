@@ -14,8 +14,6 @@ const assert = std.debug.assert;
 
 pub const Column = classification.Column;
 pub const sections_max = 32;
-/// Columns on their way at once. Each has room for all its sections, packed as the tick keeps them.
-pub const room = 64;
 /// Whose generation it is: no player, so none that moves away cancels it.
 const generation_owner = std.math.maxInt(usize);
 
@@ -47,18 +45,20 @@ pub const Loader = struct {
     client: chunks.Chunks.Client,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
-    slots: [room]Slot,
+    slots: []Slot,
     asked: u64 = 0,
     failure: ?anyerror = null,
     /// The terrain thread's, for one section at a time.
     states: [sections_module.cells]u16 = undefined,
     packer: sections_module.Packer = .{},
 
-    /// Startup only.
-    pub fn init(allocator: std.mem.Allocator, owner: *chunks.Chunks) !*Loader {
+    /// Startup only. Columns on their way at once, `room`, each have room for all their sections, packed
+    /// as the tick keeps them.
+    pub fn init(allocator: std.mem.Allocator, owner: *chunks.Chunks, room: usize) !*Loader {
+        if (room == 0 or room > std.math.maxInt(u8)) return error.InvalidConfiguration;
         const self = try allocator.create(Loader);
-        self.* = .{ .client = try owner.client(.{ .name = "column loads", .sections = sections_max }), .io = owner.io, .slots = undefined };
-        for (&self.slots) |*slot| slot.* = .{ .spaces = try allocator.create([sections_max]Packed.Space) };
+        self.* = .{ .client = try owner.client(.{ .name = "column loads", .sections = sections_max }), .io = owner.io, .slots = try allocator.alloc(Slot, room) };
+        for (self.slots) |*slot| slot.* = .{ .spaces = try allocator.create([sections_max]Packed.Space) };
         assert(owner.column_loader == null);
         owner.column_loader = self;
         return self;
@@ -70,7 +70,7 @@ pub const Loader = struct {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            for (&self.slots) |*slot| {
+            for (self.slots) |*slot| {
                 if (count == requests.len) break;
                 if (slot.state != .free) continue;
                 const asked = requests[count];
@@ -107,7 +107,7 @@ pub const Loader = struct {
 
     fn first(self: *const Loader, state: Slot.State) ?usize {
         var found: ?usize = null;
-        for (&self.slots, 0..) |*slot, at| if (slot.state == state) {
+        for (self.slots, 0..) |*slot, at| if (slot.state == state) {
             if (found == null or slot.order < self.slots[found.?].order) found = at;
         };
         return found;

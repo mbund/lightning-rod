@@ -4,6 +4,7 @@
 //! baseline: SpreadableBlock, LeavesBlock and SugarCaneBlock.
 
 const std = @import("std");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const chunks = @import("chunks");
 const game_data = @import("game_data");
 const entities = @import("entities");
@@ -142,6 +143,7 @@ pub const Growth = struct {
     pub const Configuration = struct { loot_scratch_bytes: usize = 16 * 1024, seed: u64 = 0x67726f777468 };
     pub const Dependencies = struct {
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         ticks: *ticks.Ticks,
         random_ticks: *random_ticks.RandomTicks.Registry,
         lighting: *Lighting,
@@ -156,7 +158,6 @@ pub const Growth = struct {
 
     deps: Dependencies,
     /// Reads blocks one at a time from the simulation budget.
-    chunk_client: chunks.Chunks.Client,
     /// Reads a changed section and the six around it, nested in plugins that hold none.
     window_client: chunks.Chunks.Client,
     leaves_tick: ticks.Kind,
@@ -175,7 +176,6 @@ pub const Growth = struct {
         const self = try allocator.create(Growth);
         self.* = .{
             .deps = deps,
-            .chunk_client = try deps.chunks.simulation(1),
             .window_client = try deps.chunks.simulation(7),
             .leaves_tick = undefined,
             .sugar_cane_tick = undefined,
@@ -281,7 +281,7 @@ pub const Growth = struct {
 
     fn get(self: *Growth, world: u32, position: chunks.Position) !u16 {
         if (self.hit_blocks) |blocks| if (blocks.get(position)) |state| return state;
-        return self.chunk_client.getBlock(world, position);
+        return (try self.deps.world_blocks.read(1, world, .{position}))[0];
     }
 
     fn physics(self: *Growth, state: u16) game_data.physics_data.State {

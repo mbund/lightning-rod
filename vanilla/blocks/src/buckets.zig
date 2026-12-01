@@ -3,6 +3,7 @@
 //! the item use packet, as vanilla's buckets pass the use on a block and act on the item use.
 
 const std = @import("std");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const chunks = @import("chunks");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
@@ -59,6 +60,7 @@ pub const Buckets = struct {
         inventories: *inventories.Inventories,
         items: *Items,
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         worlds: *Worlds,
         dimensions: *Dimensions,
         fluids: *fluids.Fluids,
@@ -69,7 +71,6 @@ pub const Buckets = struct {
     const Bucket = enum { empty, water, lava };
 
     deps: Dependencies,
-    chunk_client: chunks.Chunks.Client,
     effects: Effects,
     random: std.Random.DefaultPrng,
     bucket: u32,
@@ -85,7 +86,6 @@ pub const Buckets = struct {
         const self = try allocator.create(Buckets);
         self.* = .{
             .deps = deps,
-            .chunk_client = try deps.chunks.simulation(1),
             .effects = try .init(allocator, deps.players),
             .random = .init(configuration.seed),
             .bucket = try item("minecraft:bucket"),
@@ -118,7 +118,7 @@ pub const Buckets = struct {
         const definition = self.deps.worlds.get(world) orelse return 0;
         const bottom = definition.dimension.minimumSection() * 16;
         if (position.y < bottom or position.y >= bottom + @as(i32, @intCast(definition.dimension.sectionCount() * 16))) return 0;
-        return self.chunk_client.getBlock(world, position);
+        return (try self.deps.world_blocks.read(1, world, .{position}))[0];
     }
 
     /// BucketItem.use. Buckets act on the item use only: on a block, the client sends that

@@ -10,6 +10,8 @@ const custom_data = @import("vanilla_content").custom_data;
 const item_data = @import("vanilla_items").item_data;
 const game_data = @import("game_data");
 const std = @import("std");
+const test_levels = @import("test_levels.zig");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const storage = @import("storage");
 const metrics = @import("metrics");
 const sessions = @import("sessions");
@@ -77,11 +79,7 @@ test "recipe book packets encode loaded recipes for every selected protocol" {
         .inventory = fixture.menus,
         .inventories = fixture.ownership,
         .items = fixture.items,
-        .chunks = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 17, .cache_groups = 1 }, .{
-            .metrics = &registry,
-            .storage = try store.openSpace("recipe_chunks"),
-            .record_workspaces = fixture.players.deps.record_workspaces,
-        }),
+        .world_blocks = try blocksOf(allocator, try chunksOf(allocator, &store, &registry, fixture), &store),
         .input = fixture.input,
         .packets = sender,
         .storage = try store.openSpace("recipe_book"),
@@ -144,11 +142,7 @@ test "recipe unlocks settings and revocation persist by name across recipe inser
             .inventory = fixture.menus,
             .inventories = fixture.ownership,
             .items = fixture.items,
-            .chunks = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 17, .cache_groups = 1 }, .{
-                .metrics = &registry,
-                .storage = try store.openSpace("recipe_chunks"),
-                .record_workspaces = fixture.players.deps.record_workspaces,
-            }),
+            .world_blocks = try blocksOf(allocator, try chunksOf(allocator, &store, &registry, fixture), &store),
             .input = fixture.input,
             .packets = sender,
             .storage = try store.openSpace("recipe_book"),
@@ -306,11 +300,7 @@ test "inventory discovery unlocks recipes without retaining definition leases or
         .inventory = fixture.menus,
         .inventories = fixture.ownership,
         .items = fixture.items,
-        .chunks = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 17, .cache_groups = 1 }, .{
-            .metrics = &registry,
-            .storage = try store.openSpace("recipe_chunks"),
-            .record_workspaces = fixture.players.deps.record_workspaces,
-        }),
+        .world_blocks = try blocksOf(allocator, try chunksOf(allocator, &store, &registry, fixture), &store),
         .input = fixture.input,
         .packets = sender,
         .storage = try store.openSpace("recipe_book"),
@@ -464,14 +454,10 @@ test "native item defaults reach every client while explicit components take pre
     }
 }
 
-test "block discovery batches samples and invalidates only occupied edits without allocation" {
+test "what players stand in unlocks recipes, where blocks are in memory, as they move and it changes" {
     const Source = struct {
-        generated: usize = 0,
-        fn read(self: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
-            for (batch.requests) |*request| {
-                self.generated += 1;
-                request.result = chunks.uniform(game_data.registry.block_air_default_state, request.output);
-            }
+        fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
+            for (batch.requests) |*request| request.result = chunks.uniform(game_data.registry.block_air_default_state, request.output);
         }
     };
     var directory = std.testing.tmpDir(.{});
@@ -496,13 +482,14 @@ test "block discovery batches samples and invalidates only occupied edits withou
     fixture.players.records[1].uuid = 2;
     fixture.players.records[1].handle = .{ .index = 1, .generation = 1 };
     try fixture.players.rebuildIndexes();
-    const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 17, .cache_groups = 1 }, .{
-        .metrics = &registry,
-        .storage = try store.openSpace("recipe_chunks"),
-        .record_workspaces = fixture.players.deps.record_workspaces,
-    });
+    const terrain = try chunksOf(allocator, &store, &registry, fixture);
     var source: Source = .{};
     terrain.setSource(chunks.Source.init(&source, Source.read));
+    const loaded = try blocksOf(allocator, terrain, &store);
+    const world = loaded.deps.worlds.entries[0].id;
+    try test_levels.bringIn(loaded, world, 0);
+    for (fixture.players.records[0..2]) |*player| player.world = world;
+    try fixture.players.rebuildIndexes();
     const content = try RecipeBookRegistry.init(allocator, .{}, fixture.definitions.book.deps);
     try content.addDefinitions(&.{
         .{ .name = "test:stone", .criteria = &.{.{ .name = "entered", .trigger = .{ .block = game_data.registry.block_state_to_block[game_data.registry.block_stone_default_state] } }}, .requirements = &.{&.{0}}, .recipes = &.{"minecraft:oak_planks"} },
@@ -514,7 +501,7 @@ test "block discovery batches samples and invalidates only occupied edits withou
         .inventory = fixture.menus,
         .inventories = fixture.ownership,
         .items = fixture.items,
-        .chunks = terrain,
+        .world_blocks = loaded,
         .input = fixture.input,
         .packets = try packets.Packets.init(allocator, .{ .sessions = fixture.service }),
         .storage = try store.openSpace("recipe_book"),
@@ -522,95 +509,71 @@ test "block discovery batches samples and invalidates only occupied edits withou
     });
     const planks = book.recipeId("minecraft:oak_planks").?;
     const pickaxe = book.recipeId("minecraft:iron_pickaxe").?;
-    const initial = terrain.cache.metrics.acquired.value();
     bounded.fail_index = bounded.alloc_index;
-    try book.tick();
-    try std.testing.expectEqual(initial + 1, terrain.cache.metrics.acquired.value());
-    const stable = terrain.cache.metrics.acquired.value();
-    for (0..8) |_| try book.tick();
+    const stone = game_data.registry.block_stone_default_state;
+    const honey = game_data.registry.block_honey_block_default_state;
+    for (0..4) |_| try look(book, terrain);
     fixture.players.records[0].position.x = 0.75;
-    try book.tick();
-    try std.testing.expectEqual(stable, terrain.cache.metrics.acquired.value());
-    const generated = source.generated;
-    fixture.players.records[0].position.x = 32.25;
-    fixture.players.records[1].position.x = 64.25;
-    try book.tick();
-    try std.testing.expectEqual(generated + 2, source.generated);
-    const separated = terrain.cache.metrics.acquired.value();
-    try book.tick();
-    try std.testing.expectEqual(separated, terrain.cache.metrics.acquired.value());
-    fixture.players.records[0].position.x = 0.25;
-    fixture.players.records[1].position.x = 0.25;
-    try book.tick();
-    const reunited = terrain.cache.metrics.acquired.value();
-    try book.tick();
-    try std.testing.expectEqual(reunited, terrain.cache.metrics.acquired.value());
-    try terrain.setBlock(fixture.players.records[0].world, .{ .x = 1, .y = 0, .z = 0 }, game_data.registry.block_stone_default_state);
-    const unrelated = terrain.cache.metrics.acquired.value();
-    try book.tick();
-    try std.testing.expectEqual(unrelated, terrain.cache.metrics.acquired.value());
+    try look(book, terrain);
+    // An edit beside a player unlocks nothing, until the player stands there.
+    try terrain.setBlock(world, .{ .x = 1, .y = 0, .z = 0 }, stone);
+    try look(book, terrain);
     try std.testing.expect(!try book.knows(0, planks));
     fixture.players.records[0].position.x = 1.25;
-    try book.tick();
-    try std.testing.expectEqual(unrelated + 1, terrain.cache.metrics.acquired.value());
-    try std.testing.expect(try book.knows(0, planks));
-    try std.testing.expect(!try book.knows(1, planks));
+    try look(book, terrain);
+    try std.testing.expect(try book.knows(0, planks) and !try book.knows(1, planks));
+    // Out of memory nothing is found, not even by whoever stands in it.
+    try terrain.setBlock(world, .{ .x = 128, .y = 0, .z = 0 }, stone);
     fixture.players.records[1].position.x = 128.25;
-    try fixture.players.rebuildIndexes();
-    try terrain.setBlock(fixture.players.records[1].world, .{ .x = 0, .y = 0, .z = 0 }, game_data.registry.block_stone_default_state);
+    try look(book, terrain);
+    try std.testing.expect(!try book.knows(1, planks));
     fixture.players.records[1].position.x = 0.25;
-    try fixture.players.rebuildIndexes();
-    const occupied = terrain.cache.metrics.acquired.value();
-    try book.tick();
-    try std.testing.expectEqual(occupied + 1, terrain.cache.metrics.acquired.value());
-    try std.testing.expect(try book.knows(1, planks));
-    try terrain.setBlock(111, .{ .x = 1, .y = 0, .z = 0 }, game_data.registry.block_honey_block_default_state);
-    const other_world = terrain.cache.metrics.acquired.value();
-    try book.tick();
-    try std.testing.expectEqual(other_world, terrain.cache.metrics.acquired.value());
-    try std.testing.expect(!try book.knows(0, pickaxe));
-    fixture.players.records[0].world = 111;
-    try book.tick();
-    try std.testing.expectEqual(other_world + 1, terrain.cache.metrics.acquired.value());
-    try std.testing.expect(try book.knows(0, pickaxe));
-    fixture.players.records[1].position.x = -0.5;
-    try book.tick();
-    try std.testing.expect(!try book.knows(1, pickaxe));
+    try look(book, terrain);
+    // An edit where a player stands unlocks at once, and only in their world.
+    try terrain.setBlock(111, .{ .x = 0, .y = 0, .z = 0 }, honey);
+    try terrain.setBlock(world, .{ .x = 0, .y = 0, .z = 0 }, stone);
+    try look(book, terrain);
+    try std.testing.expect(try book.knows(1, planks) and !try book.knows(1, pickaxe));
+    // Gone and back, and another in the same place.
     fixture.players.records[1].handle = null;
     try fixture.players.rebuildIndexes();
-    try book.tick();
-    try std.testing.expectEqual(@as(usize, 0), book.block_watches.count());
+    try look(book, terrain);
+    try terrain.setBlock(world, .{ .x = -1, .y = 0, .z = 0 }, honey);
+    fixture.players.records[1].position.x = -0.5;
     fixture.players.records[1].handle = .{ .index = 1, .generation = 2 };
     try fixture.players.rebuildIndexes();
-    const reconnect = terrain.cache.metrics.acquired.value();
-    try book.tick();
-    try std.testing.expectEqual(reconnect + 1, terrain.cache.metrics.acquired.value());
-    try terrain.setBlock(fixture.players.records[1].world, .{ .x = -1, .y = 0, .z = 0 }, game_data.registry.block_honey_block_default_state);
-    const negative = terrain.cache.metrics.acquired.value();
-    try book.tick();
-    try std.testing.expectEqual(negative + 1, terrain.cache.metrics.acquired.value());
+    try look(book, terrain);
     try std.testing.expect(try book.knows(1, pickaxe));
-    try std.testing.expectEqual(@as(usize, 0), book.block_watches.count());
-    try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-    try book.tick();
-    try std.testing.expectEqual(negative + 1, terrain.cache.metrics.acquired.value());
     fixture.players.records[1].uuid = 3;
     try fixture.players.rebuildIndexes();
-    try book.tick();
-    try std.testing.expect(!try book.knows(1, planks));
-    try std.testing.expect(try book.knows(1, pickaxe));
-    try std.testing.expectEqual(@as(usize, 1), book.block_watches.count());
+    try look(book, terrain);
+    try std.testing.expect(!try book.knows(1, planks) and try book.knows(1, pickaxe));
     fixture.players.records[1].uuid = 2;
     try fixture.players.rebuildIndexes();
-    const restored = terrain.cache.metrics.acquired.value();
-    try book.tick();
-    try std.testing.expect(try book.knows(1, planks));
-    try std.testing.expect(try book.knows(1, pickaxe));
-    try std.testing.expectEqual(restored, terrain.cache.metrics.acquired.value());
-    try std.testing.expectEqual(@as(usize, 0), book.block_watches.count());
+    try look(book, terrain);
+    try std.testing.expect(try book.knows(1, planks) and try book.knows(1, pickaxe));
     for (fixture.players.records) |*player| player.handle = null;
     try fixture.players.rebuildIndexes();
-    try book.tick();
-    try std.testing.expectEqual(@as(usize, 0), book.block_watches.count());
+    try look(book, terrain);
+    try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
     try std.testing.expectEqual(bounded.fail_index, bounded.alloc_index);
+}
+
+fn chunksOf(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, fixture: InventoryFixture) !*chunks.Chunks {
+    return chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 64, .cache_groups = 1 }, .{
+        .metrics = registry,
+        .storage = try store.openSpace("recipe_chunks"),
+        .record_workspaces = fixture.players.deps.record_workspaces,
+    });
+}
+
+fn blocksOf(allocator: std.mem.Allocator, terrain: *chunks.Chunks, store: *storage.Store) !*WorldBlocks {
+    return test_levels.worldBlocks(allocator, terrain, try test_levels.testWorlds(allocator, try store.openSpace("recipe_worlds")));
+}
+
+/// A tick, in which looking at what players stand in leases nothing.
+fn look(book: *RecipeBook, terrain: *chunks.Chunks) !void {
+    const acquired = terrain.cache.metrics.acquired.value();
+    try book.tick();
+    try std.testing.expectEqual(acquired, terrain.cache.metrics.acquired.value());
 }

@@ -5,6 +5,7 @@
 //! one lookup.
 
 const std = @import("std");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const chunks = @import("chunks");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
@@ -68,6 +69,7 @@ pub const ToolActions = struct {
         inventories: *inventories.Inventories,
         items: *Items,
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         durability: *Durability,
         dropped: *ItemEntities,
     };
@@ -75,7 +77,6 @@ pub const ToolActions = struct {
     const changes_max = 4096;
 
     deps: Dependencies,
-    chunk_client: chunks.Chunks.Client,
     effects: Effects,
     random: std.Random.DefaultPrng,
     scratch: std.heap.FixedBufferAllocator,
@@ -92,7 +93,6 @@ pub const ToolActions = struct {
         const self = try allocator.create(ToolActions);
         self.* = .{
             .deps = deps,
-            .chunk_client = try deps.chunks.simulation(1),
             .effects = try .init(allocator, deps.players),
             .random = .init(configuration.seed),
             .scratch = .init(try allocator.alloc(u8, 1024)),
@@ -185,7 +185,7 @@ pub const ToolActions = struct {
         const player = context.player;
         const slot = player.handle.?.index;
         const position: chunks.Position = .{ .x = hit.position.x, .y = hit.position.y, .z = hit.position.z };
-        const current = try self.chunk_client.getBlock(player.world, position);
+        const current = (try self.deps.world_blocks.read(1, player.world, .{position}))[0];
         if (tool == .shears and current == self.pumpkin) return self.carve(context, position, @intCast(hit.face));
         if (tool == .axe and context.hand == .main and !player.flags.sneaking and try self.offhandBlocks(slot)) return .pass;
         const change = self.changes.get(.{ .tool = tool, .state = current }) orelse return .pass;
@@ -214,7 +214,7 @@ pub const ToolActions = struct {
     }
 
     fn airAbove(self: *ToolActions, world: u32, position: chunks.Position) !bool {
-        const above = try self.chunk_client.getBlock(world, .{ .x = position.x, .y = position.y + 1, .z = position.z });
+        const above = (try self.deps.world_blocks.read(1, world, .{.{ .x = position.x, .y = position.y + 1, .z = position.z }}))[0];
         return std.mem.indexOfScalar(u16, &self.air, above) != null;
     }
 
@@ -251,7 +251,7 @@ pub const ToolActions = struct {
     fn otherHalf(self: *ToolActions, world: u32, position: chunks.Position, kind: Kind) !void {
         for ([_]i32{ 1, -1 }) |dy| {
             const other: chunks.Position = .{ .x = position.x, .y = position.y + dy, .z = position.z };
-            const neighbor = try self.chunk_client.getBlock(world, other);
+            const neighbor = (try self.deps.world_blocks.read(1, world, .{other}))[0];
             const change = self.changes.get(.{ .tool = .axe, .state = neighbor }) orelse continue;
             if (change.door and change.kind == kind) try self.deps.chunks.setBlock(world, other, change.target);
         }

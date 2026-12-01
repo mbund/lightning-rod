@@ -1,5 +1,6 @@
 const vanilla_content = @import("vanilla_definitions").defaults;
 const std = @import("std");
+const test_levels = @import("test_levels.zig");
 const storage = @import("storage");
 const records = @import("records");
 const metrics = @import("metrics");
@@ -121,7 +122,8 @@ const Fixture = struct {
             .worlds = dimensions,
         }, .{ .delta_sections = 16, .queued_sections = 32 });
         const actions = try BlockActions.init(allocator, .{});
-        _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
+        const loaded = try test_levels.worldBlocks(allocator, terrain, dimensions);
+        _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
         _ = try Placement.init(allocator, .{
             .item_actions = try ItemActions.init(allocator, .{}, .{ .player_states = player_states, .items = items }),
             .definitions = gameplay_definitions.placement,
@@ -134,6 +136,7 @@ const Fixture = struct {
             .items = items,
             .worlds = dimensions,
             .chunks = terrain,
+            .world_blocks = loaded,
             .blocks = blocks,
             .actions = actions,
         });

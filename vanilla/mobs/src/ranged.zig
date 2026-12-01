@@ -3,6 +3,7 @@
 //! enchantments, from Power to Loyalty, come through the enchantment effects.
 
 const std = @import("std");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const game_data = @import("game_data");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
@@ -43,12 +44,12 @@ pub const Ranged = struct {
         enchantments: *EnchantmentRegistry,
         damage: *PlayerDamage,
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
     };
     /// Item.getUseDuration of a bow and a trident.
     const use_duration = 72000;
 
     deps: Dependencies,
-    chunk_client: chunks.Chunks.Client,
     effects: world_effects.Effects,
     random: std.Random.DefaultPrng,
     scratch: std.heap.FixedBufferAllocator,
@@ -61,7 +62,6 @@ pub const Ranged = struct {
         const self = try allocator.create(Ranged);
         self.* = .{
             .deps = deps,
-            .chunk_client = try deps.chunks.simulation(1),
             .effects = try .init(allocator, deps.players),
             .random = .init(configuration.seed),
             .scratch = .init(try allocator.alloc(u8, 16 * 1024)),
@@ -221,7 +221,7 @@ pub const Ranged = struct {
         const player = &self.deps.players.records[slot];
         for ([_]f64{ 0, 1.62 }) |height| {
             const at: @import("chunks").Position = .{ .x = @intFromFloat(@floor(player.position.x)), .y = @intFromFloat(@floor(player.position.y + height)), .z = @intFromFloat(@floor(player.position.z)) };
-            if (self.deps.projectiles.watery.isSet(try self.chunk_client.getBlock(player.world, at))) return true;
+            if (self.deps.projectiles.watery.isSet((try self.deps.world_blocks.read(1, player.world, .{at}))[0])) return true;
         }
         return false;
     }

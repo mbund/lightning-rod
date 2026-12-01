@@ -3,6 +3,7 @@ const item_data = @import("vanilla_items").item_data;
 const PlacementRegistry = @import("placement_registry.zig").PlacementRegistry;
 const game_data = @import("game_data");
 const std = @import("std");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const wire_1_21_5 = @import("wire_1_21_5");
 const block_actions = @import("block_actions.zig");
 const inventories = @import("inventories");
@@ -40,18 +41,17 @@ pub const Placement = struct {
         items: *Items,
         worlds: *worlds.Worlds,
         chunks: *Chunks,
+        world_blocks: *WorldBlocks,
         blocks: *BlockSynchronization,
         actions: *block_actions.BlockActions,
         item_actions: *ItemActions,
     };
 
     deps: Dependencies,
-    /// Reads block sections from the simulation budget, at most 1 at once.
-    chunk_client: chunks.Chunks.Client,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Placement {
         const self = try allocator.create(Placement);
-        self.* = .{ .deps = deps, .chunk_client = try deps.chunks.simulation(1) };
+        self.* = .{ .deps = deps };
         try deps.input.on(.block_place, self, onPlace);
         return self;
     }
@@ -101,7 +101,7 @@ pub const Placement = struct {
                 .action = .use,
                 .player = &player,
                 .position = clicked,
-                .state = try self.chunk_client.getBlock(player.world, clicked),
+                .state = (try self.deps.world_blocks.read(1, player.world, .{clicked}))[0],
                 .hit = place,
             });
             if (used != .pass) {
@@ -122,7 +122,7 @@ pub const Placement = struct {
         // ItemPlacementContext: a block that gives way is replaced where it is, and otherwise the
         // block goes against the clicked face.
         var position = place.position;
-        if (!replaceable.canReplace(try self.chunk_client.getBlock(player.world, clicked), placing orelse std.math.maxInt(u16))) {
+        if (!replaceable.canReplace((try self.deps.world_blocks.read(1, player.world, .{clicked}))[0], placing orelse std.math.maxInt(u16))) {
             const offset = [_][3]i32{ .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 } };
             position.x += offset[@intCast(place.face)][0];
             position.y += offset[@intCast(place.face)][1];
@@ -136,7 +136,7 @@ pub const Placement = struct {
         if (dx * dx + dy * dy + dz * dz > 36) return;
 
         const pos: chunks.Position = .{ .x = position.x, .y = position.y, .z = position.z };
-        const previous = try self.chunk_client.getBlock(player.world, pos);
+        const previous = (try self.deps.world_blocks.read(1, player.world, .{pos}))[0];
         var block: u16 = 0;
         var remaining = held.stack;
         if (held.stack) |stack| {

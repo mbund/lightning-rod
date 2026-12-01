@@ -21,7 +21,7 @@ pub fn itemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chun
     return ItemPhysics.init(allocator, .{ .blocks = blocks, .levels = levels });
 }
 
-fn worldBlocks(allocator: std.mem.Allocator, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*WorldBlocks {
+pub fn worldBlocks(allocator: std.mem.Allocator, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*WorldBlocks {
     const players = try allocator.create(Players);
     players.* = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = try allocator.alloc(Players.Player, 1), .dig_handlers = &.{} };
     players.records[0] = .{};

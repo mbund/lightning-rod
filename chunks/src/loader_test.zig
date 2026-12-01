@@ -6,6 +6,7 @@ const chunks = @import("chunks.zig");
 const Loader = chunks.Loader;
 
 const testing = std.testing;
+const room = 9;
 
 /// Every section of one state by its place, but every third of two, and the fifth air.
 const Source = struct {
@@ -54,7 +55,7 @@ const World = struct {
             .record_workspaces = try records.Workspaces.init(allocator, testing.io, .{}),
         });
         self.owner.setSource(chunks.Source.init(&self.source, Source.read));
-        self.loader = try Loader.init(allocator, self.owner);
+        self.loader = try Loader.init(allocator, self.owner, room);
         self.owner.attach();
     }
 
@@ -94,7 +95,7 @@ test "columns asked for arrive whole, however many there are and whatever genera
     for (0..4) |player| world.owner.generation.update(player, null);
     // There is room for no more until one is taken and let go of.
     sent += world.loader.request(asked[sent..]);
-    try testing.expectEqual(chunks.loader.room, sent);
+    try testing.expectEqual(room, sent);
     try testing.expectEqual(@as(usize, 0), world.loader.request(asked[sent..]));
     for (0..asked.len) |_| {
         const loaded = try world.next();

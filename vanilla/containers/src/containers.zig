@@ -4,6 +4,7 @@ const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
 const recipes = @import("vanilla_crafting").recipes;
 const recipe_placement = @import("vanilla_crafting").recipe_placement;
 const std = @import("std");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const lightning_rod = @import("lightning_rod");
 const storage = @import("storage");
 const records = @import("records");
@@ -77,6 +78,7 @@ pub const Containers = struct {
         inventory: *PlayerInventory,
         inventories: *inventories.Inventories,
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         actions: *BlockActions,
         dropped: *ItemEntities,
         sessions: *sessions.Service,
@@ -431,7 +433,7 @@ pub const Containers = struct {
                     const right = blocks.rightOf(face);
                     for ([_]i32{ -1, 1 }) |sign| {
                         const neighbor: chunks.Position = .{ .x = key.position.x + sign * right[0], .y = key.position.y, .z = key.position.z + sign * right[1] };
-                        const other = try self.chunk_client.getBlock(key.world, neighbor);
+                        const other = (try self.deps.world_blocks.read(1, key.world, .{neighbor}))[0];
                         if (self.states.kind(other) != .chest or self.states.chestType(other) != .single or self.states.facing(other) != face) continue;
                         state = self.states.chest(state, if (sign == 1) .left else .right);
                         neighbor_position = neighbor;
@@ -464,7 +466,7 @@ pub const Containers = struct {
                 if (kind == .chest) {
                     var above = key.position;
                     above.y += 1;
-                    if (self.blocksLid(try self.chunk_client.getBlock(key.world, above))) return .denied;
+                    if (self.blocksLid((try self.deps.world_blocks.read(1, key.world, .{above}))[0])) return .denied;
                 }
                 try self.open(request.player.handle.?.index, key, request.state);
                 return .applied;
@@ -499,7 +501,7 @@ pub const Containers = struct {
                 }
                 if (kind == .chest) {
                     if (self.states.partner(request.state, key.position)) |partner| {
-                        const other = try self.chunk_client.getBlock(key.world, partner);
+                        const other = (try self.deps.world_blocks.read(1, key.world, .{partner}))[0];
                         if (self.states.kind(other) == .chest) try self.deps.chunks.setBlock(key.world, partner, self.states.chest(other, .single));
                     }
                 } else {
@@ -534,11 +536,11 @@ pub const Containers = struct {
         };
         view.owners[0] = if (view.kind == .crafting) player.uuid else key.owner();
         if (view.kind == .chest) if (self.states.partner(state, key.position)) |partner| {
-            const other = try self.chunk_client.getBlock(key.world, partner);
+            const other = (try self.deps.world_blocks.read(1, key.world, .{partner}))[0];
             if (self.states.kind(other) != .chest or self.states.facing(other) != self.states.facing(state)) return;
             var above = partner;
             above.y += 1;
-            if (self.blocksLid(try self.chunk_client.getBlock(key.world, above))) return;
+            if (self.blocksLid((try self.deps.world_blocks.read(1, key.world, .{above}))[0])) return;
             const partner_owner = (Key{ .world = key.world, .position = partner }).owner();
             view.owners = if (self.states.chestType(state) == .right) .{ key.owner(), partner_owner } else .{ partner_owner, key.owner() };
             view.container_slots = 54;

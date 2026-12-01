@@ -710,6 +710,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .domains = domains,
         .inventories = fixture.ownership,
         .chunks = terrain,
+        .world_blocks = physics.deps.levels.deps.world_blocks,
         .actions = try BlockActions.init(allocator, .{}),
         .dropped = fixture.dropped,
         .sessions = fixture.service,

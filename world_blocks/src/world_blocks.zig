@@ -47,6 +47,10 @@ pub const WorldBlocks = struct {
         /// Memory blocks in memory live in, an owner's budget. With none left columns wait for some,
         /// and where nothing ticks then is where they wait.
         memory: usize = 256 * 1024 * 1024,
+        /// Columns on their way from the terrain thread at once, each with room for its widest sections.
+        loads: usize = 64,
+        /// Changes one tick may make, at least as many as vanilla lets updates chain: more fail the tick.
+        changes: usize = 1_000_000,
         /// The states blocks may have, as many as the registry holds.
         states: usize,
     };
@@ -57,8 +61,6 @@ pub const WorldBlocks = struct {
         worlds: *Worlds,
     };
 
-    /// Changes one tick may make: vanilla's limit on chained updates.
-    const changes_max = 1_000_000;
     const sections_max = loader_module.sections_max;
     const biome_cells = chunks.encoding.biome_cells;
     /// Pages a column may take at the most: its sections at their widest, and a page each begun.
@@ -82,7 +84,9 @@ pub const WorldBlocks = struct {
     biome_free: Pages.Array(u32),
     rows: []Row,
     loader: *Loader,
-    asked: [loader_module.room]Asked = undefined,
+    /// Reads what is not in memory.
+    client: chunks.Chunks.Client,
+    asked: []Asked,
     asked_count: usize = 0,
     /// Rows to ask for, oldest first, those that went since among them.
     wanted: []u32,
@@ -98,7 +102,7 @@ pub const WorldBlocks = struct {
     const no_biomes = std.math.maxInt(u32);
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*WorldBlocks {
-        if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.states == 0) return error.InvalidConfiguration;
+        if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.states == 0 or configuration.changes == 0) return error.InvalidConfiguration;
         const self = try allocator.create(WorldBlocks);
         const capacity = deps.domains.simulation.capacity();
         self.* = .{
@@ -109,10 +113,12 @@ pub const WorldBlocks = struct {
             .biomes = undefined,
             .biome_free = undefined,
             .rows = try allocator.alloc(Row, capacity),
-            .loader = try .init(allocator, deps.chunks),
+            .loader = try .init(allocator, deps.chunks, configuration.loads),
+            .asked = try allocator.alloc(Asked, configuration.loads),
+            .client = try deps.chunks.simulation(1),
             .wanted = try allocator.alloc(u32, capacity),
             .wanted_listed = try .initEmpty(allocator, capacity),
-            .change_pool = try .init(allocator, std.mem.alignForward(usize, changes_max * @sizeOf(Change), Pages.page_bytes) + 2 * Pages.page_bytes),
+            .change_pool = try .init(allocator, std.mem.alignForward(usize, configuration.changes * @sizeOf(Change), Pages.page_bytes) + 2 * Pages.page_bytes),
             .changes = undefined,
         };
         const marks = try allocator.alloc(u8, configuration.states);
@@ -155,6 +161,14 @@ pub const WorldBlocks = struct {
     pub fn get(self: *const WorldBlocks, world: u32, position: chunks.Position) ?u16 {
         const at = self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) orelse return null;
         return self.view(at).get(chunks.localIndex(position));
+    }
+
+    /// Blocks, in the order given, from memory where they are, else from the chunks, which may read or
+    /// generate them first.
+    pub fn read(self: *WorldBlocks, comptime count: usize, world: u32, positions: [count]chunks.Position) ![count]u16 {
+        var states: [count]u16 = undefined;
+        for (positions, &states) |position, *state| state.* = self.get(world, position) orelse try self.client.getBlock(world, position);
+        return states;
     }
 
     /// A biome by quart coordinates, a block in four on each axis, none where nothing is in memory
