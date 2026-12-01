@@ -3,7 +3,6 @@ const e2e = @import("e2e");
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
-const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 const Stack = @import("inventories").Stack;
 
@@ -38,7 +37,7 @@ const Scene = struct {
     pub const Kind = enum { arrows, water, ocean, blocks };
     pub const Configuration = struct { kind: Kind = .arrows };
     pub const Dependencies = struct {
-        chunks: *Chunks,
+        world_blocks: *vanilla.WorldBlocks,
         worlds: *vanilla.VanillaWorlds,
         players: *Players,
         dropped: *vanilla.ItemEntities,
@@ -62,22 +61,22 @@ const Scene = struct {
         switch (config.kind) {
             .arrows => {},
             .water => {
-                for (2..10) |x| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = 64, .z = 20 }, 0);
-                try deps.chunks.setBlock(world, .{ .x = 2, .y = 64, .z = 20 }, water);
+                for (2..10) |x| try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = 64, .z = 20 }, .state = 0 }}, .{});
+                try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 2, .y = 64, .z = 20 }, .state = water }}, .{});
             },
             .blocks => for (pads, 0..) |pad, index| {
                 const x: i32 = @intCast(2 + 4 * index);
                 for (0..3) |offset| {
                     const at: i32 = x + @as(i32, @intCast(offset));
-                    try deps.chunks.setBlock(world, .{ .x = at, .y = pad.y, .z = 4 }, @intCast(protocols.registry.blockStateId(pad.block) orelse return error.UnknownBlockState));
-                    if (pad.under) |under| try deps.chunks.setBlock(world, .{ .x = at, .y = pad.y - 1, .z = 4 }, @intCast(protocols.registry.blockStateId(under) orelse return error.UnknownBlockState));
+                    try deps.world_blocks.set(world, &.{.{ .position = .{ .x = at, .y = pad.y, .z = 4 }, .state = @intCast(protocols.registry.blockStateId(pad.block) orelse return error.UnknownBlockState) }}, .{});
+                    if (pad.under) |under| try deps.world_blocks.set(world, &.{.{ .position = .{ .x = at, .y = pad.y - 1, .z = 4 }, .state = @intCast(protocols.registry.blockStateId(under) orelse return error.UnknownBlockState) }}, .{});
                 }
             },
             .ocean => {
                 const sand: u16 = @intCast(protocols.registry.blockStateId("minecraft:sand") orelse return error.UnknownBlockState);
                 for (20..26) |x| for (20..26) |z| {
-                    try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = 44, .z = @intCast(z) }, sand);
-                    for (45..65) |y| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = @intCast(z) }, water);
+                    try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = 44, .z = @intCast(z) }, .state = sand }}, .{});
+                    for (45..65) |y| try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = @intCast(y), .z = @intCast(z) }, .state = water }}, .{});
                 };
             },
         }

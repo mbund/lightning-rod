@@ -11,11 +11,18 @@ const WorldBlocks = module.WorldBlocks;
 
 const testing = std.testing;
 const states = 4096;
+/// Two states a block.
+const blocks_of = blocks: {
+    @setEvalBranchQuota(10_000);
+    var of: [states]u16 = undefined;
+    for (&of, 0..) |*block, state| block.* = state / 2;
+    break :blocks of;
+};
 
 /// What a world is made of before anyone edits it: some sections of one state, some of many, some
 /// with biomes.
-const Source = struct {
-    fn stateAt(section: chunks.Section, cell: usize) u16 {
+pub const Source = struct {
+    pub fn stateAt(section: chunks.Section, cell: usize) u16 {
         const seed = std.hash.Wyhash.hash(@as(u32, @bitCast(section.y)) ^ section.world, std.mem.asBytes(&[2]i32{ section.x, section.z }));
         return switch (seed % 5) {
             0 => 0,
@@ -46,7 +53,7 @@ const Source = struct {
     }
 };
 
-const Fixture = struct {
+pub const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     store: storage.Store,
     registry: metrics.Registry,
@@ -58,7 +65,7 @@ const Fixture = struct {
     domains: *Domains,
     blocks: *WorldBlocks,
 
-    fn init(self: *Fixture, path: []const u8, memory: usize) !void {
+    pub fn init(self: *Fixture, path: []const u8, memory: usize) !void {
         self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
         const allocator = self.arena.allocator();
         self.store = try storage.Store.init(testing.allocator, testing.io, .{ .path = path });
@@ -75,23 +82,23 @@ const Fixture = struct {
         self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
         try self.players.initIndexes(allocator);
         self.domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = &self.players });
-        self.blocks = try WorldBlocks.init(allocator, .{ .memory = memory, .states = states }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = worlds });
+        self.blocks = try WorldBlocks.init(allocator, .{ .memory = memory, .blocks_of = &blocks_of, .updates = 4096 }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = worlds });
         self.terrain.attach();
     }
 
-    fn deinit(self: *Fixture) void {
+    pub fn deinit(self: *Fixture) void {
         self.terrain.stop();
         self.store.deinit();
         self.arena.deinit();
     }
 
-    fn step(self: *Fixture) !void {
+    pub fn step(self: *Fixture) !void {
         self.domains.update();
         try self.blocks.tick();
     }
 
     /// The terrain thread's work, done here.
-    fn terrainTurn(self: *Fixture) !void {
+    pub fn terrainTurn(self: *Fixture) !void {
         _ = try self.terrain.generation.processBatch(testing.io);
         try self.terrain.poll();
     }

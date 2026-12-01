@@ -205,7 +205,7 @@ pub const Placement = struct {
             return;
         }
 
-        if (custom == .pass) try self.deps.chunks.setBlock(player.world, pos, block);
+        if (custom == .pass) try self.deps.world_blocks.set(player.world, &.{.{ .position = pos, .state = block }}, .{});
 
         if (!std.meta.eql(held.stack, remaining)) {
             const changed = try self.deps.inventories.set(slot, held.revision, remaining);

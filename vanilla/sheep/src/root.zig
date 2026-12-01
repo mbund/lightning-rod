@@ -296,7 +296,7 @@ fn eatTick(context: *anyopaque, mobs: *Mobs, mob: Mob) !void {
     if (mobs.mobGriefing()) {
         // Its break effect, then dirt, which tells viewers and no neighbour.
         mobs.effects.worldEvent(mob.motion.world, .{ .x = below[0], .y = below[1], .z = below[2] }, 2001, self.grass_block);
-        try mobs.deps.chunks.setBlock(mob.motion.world, .{ .x = below[0], .y = below[1], .z = below[2] }, self.dirt);
+        try mobs.deps.world_blocks.set(mob.motion.world, &.{.{ .position = .{ .x = below[0], .y = below[1], .z = below[2] }, .state = self.dirt }}, .{ .neighbours = false });
     }
     try mobs.ate(mob);
 }

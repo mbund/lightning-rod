@@ -1,15 +1,13 @@
 //! Water and lava flow on scheduled fluid ticks, as vanilla 1.21.8 does: FlowableFluid,
 //! WaterFluid, LavaFluid, FluidBlock and Waterloggable. A fluid tick works out the level the
 //! cell should hold from the cells around it, then flows down, or to the sides that lead
-//! soonest to a drop. Edits schedule the fluids next to them, as vanilla's neighbour updates
-//! do, and lava that touches water hardens.
-//!
-//! Ticks read the blocks in memory where they lie, so the flood fill of a spreading fluid leases
-//! nothing.
+//! soonest to a drop. Fluids are told of what changes around them, tick again, and lava that
+//! touches water hardens.
 
 const std = @import("std");
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const Reaction = @import("world_blocks").reactions.Reaction;
 const game_data = @import("game_data");
 const entities = @import("entities");
 const inventories = @import("inventories");
@@ -433,7 +431,6 @@ pub const Fluids = struct {
         seed: u64 = 0x666c756964,
     };
     pub const Dependencies = struct {
-        chunks: *chunks.Chunks,
         world_blocks: *WorldBlocks,
         ticks: *ticks.Ticks,
         worlds: *Worlds,
@@ -448,8 +445,6 @@ pub const Fluids = struct {
 
     deps: Dependencies,
     config: Configuration,
-    /// Reads a changed section and the six around it, for the edit observer.
-    window_client: chunks.Chunks.Client,
     /// Tick kinds by variant: still water, flowing water, still lava, flowing lava.
     kinds: [4]ticks.Kind,
     /// By block, membership of the sign tag.
@@ -468,7 +463,6 @@ pub const Fluids = struct {
         self.* = .{
             .deps = deps,
             .config = configuration,
-            .window_client = try deps.chunks.simulation(7),
             .kinds = undefined,
             .signs = try allocator.alloc(bool, registry.blocks.len),
             .loot_scratch = .init(try allocator.alloc(u8, configuration.loot_scratch_bytes)),
@@ -480,8 +474,29 @@ pub const Fluids = struct {
         for ([_][]const u8{ "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava" }, &self.kinds) |name, *kind| {
             kind.* = try deps.ticks.register(name, .fluid, .init(Fluids, self, fluidTick));
         }
-        try deps.chunks.observe(.init(self, blocksChanged));
+        for (0..registry.block_state_names.len) |index| {
+            const state = [1]u16{@intCast(index)};
+            if (tables.liquid[index]) {
+                try deps.world_blocks.on(.placed, &state, .init(Fluids, self, touched));
+                try deps.world_blocks.on(.neighbour, &state, .init(Fluids, self, touched));
+            }
+            if (!tables.fluid[index].empty()) try deps.world_blocks.on(.shape, &state, .init(Fluids, self, shapeChanged));
+        }
         return self;
+    }
+
+    /// LiquidBlock.onPlace and neighborChanged.
+    fn touched(self: *Fluids, reaction: Reaction) !void {
+        const fluid = tables.fluid[reaction.state];
+        if (try self.touchWater(reaction.world, reaction.position, fluid)) return;
+        try self.schedule(reaction.world, reaction.position, variant(fluid), self.tickRate(reaction.world, fluid.kind));
+    }
+
+    /// LiquidBlock.updateShape, and that of blocks that hold water.
+    fn shapeChanged(self: *Fluids, reaction: Reaction) !void {
+        const fluid = tables.fluid[reaction.state];
+        if (tables.liquid[reaction.state] and !fluid.still() and !tables.fluid[reaction.other].still()) return;
+        try self.schedule(reaction.world, reaction.position, variant(fluid), self.tickRate(reaction.world, fluid.kind));
     }
 
     fn readTags(self: *Fluids) !void {
@@ -510,12 +525,12 @@ pub const Fluids = struct {
     /// Cells past the top and bottom of the world hold air.
     fn get(self: *Fluids, world: u32, position: chunks.Position) !u16 {
         if (!self.inside(world, position)) return 0;
-        return self.deps.world_blocks.get(world, position) orelse self.window_client.getBlock(world, position);
+        return (try self.deps.world_blocks.read(1, world, .{position}))[0];
     }
 
     fn set(self: *Fluids, world: u32, position: chunks.Position, state: u16) !void {
         if (!self.inside(world, position)) return;
-        try self.deps.chunks.setBlock(world, position, state);
+        try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = state }}, .{});
     }
 
     fn schedule(self: *Fluids, world: u32, position: chunks.Position, fluid: Variant, delay: u32) !void {
@@ -751,119 +766,30 @@ pub const Fluids = struct {
         return true;
     }
 
-    /// FluidBlock.receiveNeighborFluids, in the neighbour update of an edit: lava next to water
-    /// becomes obsidian where it is a source and cobblestone where it flows, and lava over soul
-    /// soil next to blue ice basalt. The change chains on the edit, as in vanilla.
-    fn touchWater(self: *Fluids, world: u32, position: chunks.Position) !void {
-        const state = try self.get(world, position);
-        const fluid = tables.fluid[state];
-        if (fluid.kind != .lava or !tables.liquid[state]) return;
+    /// LiquidBlock.shouldSpreadLiquid: lava next to water becomes obsidian where it is a source and
+    /// cobblestone where it flows, and lava over soul soil next to blue ice basalt. Whether it did.
+    fn touchWater(self: *Fluids, world: u32, position: chunks.Position, fluid: Fluid) !bool {
+        if (fluid.kind != .lava) return false;
         const on_soul_soil = try self.get(world, offset(position, .down)) == tables.soul_soil;
         for (contact_order) |direction| {
             const neighbour = try self.get(world, offset(position, direction.opposite()));
-            if (tables.fluid[neighbour].kind == .water) {
-                try self.deps.chunks.chain(world, position, if (fluid.still()) tables.obsidian else tables.cobblestone);
-                try self.extinguished(world, position);
-                return;
-            }
-            if (on_soul_soil and neighbour == tables.blue_ice) {
-                try self.deps.chunks.chain(world, position, tables.basalt);
-                try self.extinguished(world, position);
-                return;
-            }
+            const hard = if (tables.fluid[neighbour].kind == .water)
+                if (fluid.still()) tables.obsidian else tables.cobblestone
+            else if (on_soul_soil and neighbour == tables.blue_ice)
+                tables.basalt
+            else
+                continue;
+            try self.set(world, position, hard);
+            try self.extinguished(world, position);
+            return true;
         }
+        return false;
     }
 
     /// WorldEvents.LAVA_EXTINGUISHED, which clients play as a hiss and smoke. World events reach
     /// the players within 64 blocks, as ServerWorld.syncWorldEvent sends them.
     fn extinguished(self: *Fluids, world: u32, position: chunks.Position) !void {
         self.effects.worldEvent(world, position, 1501, 0);
-    }
-
-    fn blocksChanged(self: *Fluids, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
-        self.reactToChanges(section, edits, previous) catch |err| std.log.warn("event=fluid_update_failed reason={t}", .{err});
-    }
-
-    /// The neighbour updates of an edit: fluids it touches tick again, a fluid placed ticks, and
-    /// lava it touches checks for water.
-    fn reactToChanges(self: *Fluids, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) !void {
-        // Sections can lie past the last block position, where no block has neighbours to react.
-        const origin: chunks.Position = .{
-            .x = std.math.mul(i32, section.x, 16) catch return,
-            .y = std.math.mul(i32, section.y, 16) catch return,
-            .z = std.math.mul(i32, section.z, 16) catch return,
-        };
-        // The section and the six around it, read once. Most edits touch no fluid, and a large
-        // batch then costs seven palette checks rather than a read per cell.
-        const steps = [_][3]i32{ .{ 0, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 } };
-        var sections: [7]chunks.Section = undefined;
-        var slots: [7]?u8 = @splat(null);
-        var count: u8 = 0;
-        for (steps, 0..) |step, at| {
-            const neighbour: chunks.Section = .{
-                .world = section.world,
-                .x = std.math.add(i32, section.x, step[0]) catch continue,
-                .y = std.math.add(i32, section.y, step[1]) catch continue,
-                .z = std.math.add(i32, section.z, step[2]) catch continue,
-            };
-            const corner: chunks.Position = .{ .x = 0, .y = std.math.mul(i32, neighbour.y, 16) catch continue, .z = 0 };
-            if (!self.inside(section.world, corner)) continue;
-            sections[count] = neighbour;
-            slots[at] = count;
-            count += 1;
-        }
-        var window = chunks.ReadWindow(7).init(self.window_client);
-        defer window.deinit();
-        var views: [7]chunks.View = undefined;
-        try window.readMany(sections[0..count], views[0..count]);
-        const any = for (views[0..count]) |view| {
-            if (holdsFluid(view)) break true;
-        } else false;
-        if (!any) return;
-        for (edits, previous) |edit, old| {
-            if (edit.state == old) continue;
-            const local = [3]i32{ edit.index & 15, edit.index >> 8, (edit.index >> 4) & 15 };
-            const position = chunks.Position{ .x = origin.x + local[0], .y = origin.y + local[1], .z = origin.z + local[2] };
-            // FluidBlock.onBlockAdded.
-            if (tables.liquid[edit.state] and registry.block_state_to_block[edit.state] != registry.block_state_to_block[old]) {
-                try self.schedule(section.world, position, variant(tables.fluid[edit.state]), self.tickRate(section.world, tables.fluid[edit.state].kind));
-                if (tables.fluid[edit.state].kind == .lava) try self.touchWater(section.world, position);
-            }
-            for (std.enums.values(Direction)) |direction| {
-                const step = direction.step();
-                const cell = [3]i32{ local[0] + step[0], local[1] + step[1], local[2] + step[2] };
-                // Which of the seven sections the neighbour lies in.
-                const at: usize = if (cell[1] < 0) 1 else if (cell[1] > 15) 2 else if (cell[2] < 0) 3 else if (cell[2] > 15) 4 else if (cell[0] < 0) 5 else if (cell[0] > 15) 6 else 0;
-                const slot = slots[at] orelse continue;
-                const index: u12 = @intCast(@mod(cell[1], 16) * 256 + @mod(cell[2], 16) * 16 + @mod(cell[0], 16));
-                const state = views[slot].get(index);
-                const fluid = tables.fluid[state];
-                if (fluid.empty()) continue;
-                const neighbour: chunks.Position = .{
-                    .x = std.math.add(i32, origin.x, cell[0]) catch continue,
-                    .y = std.math.add(i32, origin.y, cell[1]) catch continue,
-                    .z = std.math.add(i32, origin.z, cell[2]) catch continue,
-                };
-                // FluidBlock.neighborUpdate and getStateForNeighborUpdate, and the waterlogged
-                // blocks' own getStateForNeighborUpdate.
-                try self.schedule(section.world, neighbour, variant(fluid), self.tickRate(section.world, fluid.kind));
-                if (fluid.kind == .lava and tables.liquid[state]) try self.touchWater(section.world, neighbour);
-            }
-        }
-    }
-
-    fn holdsFluid(view: chunks.View) bool {
-        switch (view) {
-            .uniform => |state| return !tables.fluid[state].empty(),
-            .palette => |palette| {
-                for (0..palette.paletteCount()) |rank| if (!tables.fluid[palette.state(rank)].empty()) return true;
-                return false;
-            },
-            .dense => {
-                for (0..4096) |index| if (!tables.fluid[view.get(@intCast(index))].empty()) return true;
-                return false;
-            },
-        }
     }
 
     /// What a block drops when it breaks without a tool, Block.dropStacks.

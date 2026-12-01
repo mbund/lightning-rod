@@ -178,7 +178,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(PlayerStates, PlayerStates.Configuration{}),
     lightning_rod.plugin.configured(Domains, Domains.Configuration{}),
     // The blocks of what the domains reach, in memory before anything ticks in them.
-    lightning_rod.plugin.configured(WorldBlocks, WorldBlocks.Configuration{ .states = @intCast(game_data.registry.block_state_names.len) }),
+    lightning_rod.plugin.configured(WorldBlocks, WorldBlocks.Configuration{ .blocks_of = game_data.registry.block_state_to_block }),
     lightning_rod.plugin.configured(EntityColumns, .{}),
     lightning_rod.plugin.configured(Ticks, Ticks.Configuration{}),
     lightning_rod.plugin.configured(RandomTicks.Registry, RandomTicks.Registry.Configuration{ .states = @intCast(game_data.registry.block_state_names.len) }),

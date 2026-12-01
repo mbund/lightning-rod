@@ -30,10 +30,10 @@ const Change = struct { kind: Kind, target: u16, door: bool = false };
 
 /// Logs and wood that strip: each becomes its stripped form.
 const strippable = [_][]const u8{
-    "oak_wood",      "oak_log",      "dark_oak_wood", "dark_oak_log",   "pale_oak_wood",  "pale_oak_log",
-    "acacia_wood",   "acacia_log",   "cherry_wood",   "cherry_log",     "birch_wood",     "birch_log",
-    "jungle_wood",   "jungle_log",   "spruce_wood",   "spruce_log",     "mangrove_wood",  "mangrove_log",
-    "warped_stem",   "warped_hyphae", "crimson_stem", "crimson_hyphae", "bamboo_block",
+    "oak_wood",    "oak_log",       "dark_oak_wood", "dark_oak_log",   "pale_oak_wood", "pale_oak_log",
+    "acacia_wood", "acacia_log",    "cherry_wood",   "cherry_log",     "birch_wood",    "birch_log",
+    "jungle_wood", "jungle_log",    "spruce_wood",   "spruce_log",     "mangrove_wood", "mangrove_log",
+    "warped_stem", "warped_hyphae", "crimson_stem",  "crimson_hyphae", "bamboo_block",
 };
 
 /// WeatheringCopper's families, each from unaffected to oxidized.
@@ -222,7 +222,7 @@ pub const ToolActions = struct {
     /// tilled rooted dirt, and the other half of a door.
     fn apply(self: *ToolActions, slot: usize, position: chunks.Position, change: Change, face: u3) !void {
         const player = &self.deps.players.records[slot];
-        try self.deps.chunks.setBlock(player.world, position, change.target);
+        try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = change.target }}, .{});
         if (change.door) try self.otherHalf(player.world, position, change.kind);
         const seed: i64 = @bitCast(self.random.next());
         switch (change.kind) {
@@ -253,7 +253,7 @@ pub const ToolActions = struct {
             const other: chunks.Position = .{ .x = position.x, .y = position.y + dy, .z = position.z };
             const neighbor = (try self.deps.world_blocks.read(1, world, .{other}))[0];
             const change = self.changes.get(.{ .tool = .axe, .state = neighbor }) orelse continue;
-            if (change.door and change.kind == kind) try self.deps.chunks.setBlock(world, other, change.target);
+            if (change.door and change.kind == kind) try self.deps.world_blocks.set(world, &.{.{ .position = other, .state = change.target }}, .{});
         }
     }
 
@@ -277,7 +277,7 @@ pub const ToolActions = struct {
         const steps = [_][2]f64{ .{ 0, -1 }, .{ 0, 1 }, .{ -1, 0 }, .{ 1, 0 } };
         const step = steps[facing];
         self.effects.blockSound(player.world, position, "minecraft:block.pumpkin.carve", .blocks, 1, 1, @bitCast(self.random.next()), null);
-        try self.deps.chunks.setBlock(player.world, position, self.carved[facing]);
+        try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = self.carved[facing] }}, .{});
         const random = self.random.random();
         // The ItemEntity draws a velocity of its own before this one replaces it.
         _ = random.float(f64);

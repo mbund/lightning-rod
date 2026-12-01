@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
-const chunks = @import("chunks");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Players = @import("players").players.Players;
 const world_effects = @import("vanilla_world").world_effects;
 const Levels = @import("levels.zig").Levels;
@@ -13,7 +13,7 @@ pub const BlockEdits = struct {
     pub const id = "minecraft:body_block_edits";
     pub const Configuration = struct {};
     pub const Dependencies = struct {
-        chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         players: *Players,
         levels: *Levels,
     };
@@ -48,7 +48,7 @@ pub const BlockEdits = struct {
         if (physics.air) return;
         self.effects.worldEvent(world, .{ .x = position[0], .y = position[1], .z = position[2] }, 2001, state);
         const left = if (physics.fluid == .water and physics.amount == 8 and !physics.falling) self.water else level.air;
-        try self.deps.chunks.setBlock(world, .{ .x = position[0], .y = position[1], .z = position[2] }, left);
+        try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = left }}, .{});
     }
 
     /// LayeredCauldronBlock.handleEntityOnFireInside: something burning takes a level of water,
@@ -59,6 +59,6 @@ pub const BlockEdits = struct {
         if (entry.flags.level == 0) return;
         const remaining = entry.flags.level - 1;
         const lowered = if (remaining == 0) self.cauldron else self.water_cauldron[remaining - 1];
-        try self.deps.chunks.setBlock(world, .{ .x = position[0], .y = position[1], .z = position[2] }, lowered);
+        try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = lowered }}, .{});
     }
 };

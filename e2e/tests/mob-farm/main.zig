@@ -3,7 +3,6 @@ const e2e = @import("e2e");
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
-const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 
 pub fn main(init: std.process.Init) !void {
@@ -21,22 +20,22 @@ pub fn main(init: std.process.Init) !void {
 const Scene = struct {
     pub const id = "e2e:mob_farm_scene";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { chunks: *Chunks, worlds: *vanilla.VanillaWorlds };
+    pub const Dependencies = struct { world_blocks: *vanilla.WorldBlocks, worlds: *vanilla.VanillaWorlds };
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Scene {
         const self = try allocator.create(Scene);
         self.* = .{};
         const trapdoor: u16 = @intCast(protocols.registry.blockStateId("minecraft:oak_trapdoor[facing=north,half=bottom,open=true,powered=false,waterlogged=false]") orelse return error.UnknownBlockState);
         const world = deps.worlds.overworld;
-        try deps.chunks.setBlock(world, .{ .x = 12, .y = 64, .z = 8 }, trapdoor);
-        try deps.chunks.setBlock(world, .{ .x = 12, .y = 63, .z = 8 }, 0);
-        try deps.chunks.setBlock(world, .{ .x = 12, .y = 62, .z = 8 }, 0);
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 12, .y = 64, .z = 8 }, .state = trapdoor }}, .{});
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 12, .y = 63, .z = 8 }, .state = 0 }}, .{});
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 12, .y = 62, .z = 8 }, .state = 0 }}, .{});
         // A lane a block wide, walled in: over the trapdoor is the only way across, wherever the
         // cow and its calf strolled before.
         const stone: u16 = protocols.registry.block_stone_default_state;
         for (5..19) |x| for (65..67) |y| {
-            for ([_]i32{ 7, 9 }) |z| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = z }, stone);
-            if (x == 5 or x == 18) try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = 8 }, stone);
+            for ([_]i32{ 7, 9 }) |z| try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = @intCast(y), .z = z }, .state = stone }}, .{});
+            if (x == 5 or x == 18) try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = @intCast(y), .z = 8 }, .state = stone }}, .{});
         };
         return self;
     }

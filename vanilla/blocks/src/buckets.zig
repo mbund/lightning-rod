@@ -159,20 +159,20 @@ pub const Buckets = struct {
         const fluid = fluids.fluidOf(state);
         if (fluids.isLiquid(state)) {
             if (!fluid.still()) return null;
-            try self.deps.chunks.setBlock(world, position, 0);
+            try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = 0 }}, .{});
             return if (fluid.kind == .water) self.water_bucket else self.lava_bucket;
         }
         if (fluids.fillableOf(state) == .waterloggable) {
             if (!fluids.isWaterlogged(state)) return null;
-            try self.deps.chunks.setBlock(world, position, fluids.dryOf(state));
+            try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = fluids.dryOf(state) }}, .{});
             return self.water_bucket;
         }
         if (block(state) == self.bubble_column) {
-            try self.deps.chunks.setBlock(world, position, 0);
+            try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = 0 }}, .{});
             return self.water_bucket;
         }
         if (block(state) == self.powder_snow) {
-            try self.deps.chunks.setBlock(world, position, 0);
+            try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = 0 }}, .{});
             self.effects.worldEvent(world, position, 2001, @intCast(state));
             return self.powder_snow_bucket;
         }
@@ -211,12 +211,12 @@ pub const Buckets = struct {
             // World.breakBlock with drops.
             try self.deps.fluids.dropLoot(world, position, state);
             self.effects.worldEvent(world, position, 2001, @intCast(state));
-            try self.deps.chunks.setBlock(world, position, 0);
+            try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = 0 }}, .{});
         }
         const source = fluids.sourceOf(kind);
         const before = try self.get(world, position);
         if (before == source and !fluids.fluidOf(state).still()) return false;
-        if (before != source) try self.deps.chunks.setBlock(world, position, source);
+        if (before != source) try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = source }}, .{});
         self.emptied(player, kind, position);
         return true;
     }

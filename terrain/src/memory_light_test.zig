@@ -70,7 +70,7 @@ const Fixture = struct {
         self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.records, .dig_handlers = &.{} };
         try self.players.initIndexes(allocator);
         self.domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = &self.players });
-        self.blocks = try WorldBlocks.init(allocator, .{ .memory = 24 * 1024 * 1024, .loads = 8, .changes = 100_000, .states = game_data.registry.block_state_names.len }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = catalog });
+        self.blocks = try WorldBlocks.init(allocator, .{ .memory = 24 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = catalog });
         const properties = try test_blocks.vanilla(allocator);
         self.service = try Lighting.init(allocator, .{ .chunk_sections = 48, .patch_cells = 1 << 18, .patch_steps = patch_steps }, .{ .metrics = &self.registry, .blocks = properties, .chunks = self.terrain, .worlds = catalog, .world_blocks = self.blocks });
         self.service.setSink(.{ .context = self, .patched = onPatched, .unlit = onUnlit, .wanted = onWanted });

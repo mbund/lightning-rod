@@ -414,7 +414,7 @@ test "edited light reaches every holder exactly and only where it changed" {
     terrain.setSource(chunks.Source.init(&source, Scene.read));
     const light_rules = try test_blocks.vanilla(allocator);
     const domains = try Domains.init(allocator, .{}, .{ .players = &players });
-    const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .changes = 100_000, .states = game_data.registry.block_state_names.len }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
+    const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
     const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget, .stored = false }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
     defer service.unsubscribeOutput(streaming.changed);
     defer terrain.unsubscribeReady(streaming.changed);

@@ -456,10 +456,10 @@ pub const Containers = struct {
                     }
                 }
                 if (neighbor_position) |position| {
-                    const sections = [_]chunks.Section{ chunks.sectionAt(key.world, key.position), chunks.sectionAt(key.world, position) };
-                    const edits = [_]chunks.BlockEdit{ .{ .index = chunks.localIndex(key.position), .state = state }, .{ .index = chunks.localIndex(position), .state = neighbor_state } };
-                    if (std.meta.eql(sections[0], sections[1])) try self.deps.chunks.setBlocks(sections[0], &edits) else try self.deps.chunks.setSections(&.{ .{ .section = sections[0], .edits = edits[0..1] }, .{ .section = sections[1], .edits = edits[1..2] } });
-                } else try self.deps.chunks.setBlock(key.world, key.position, state);
+                    // The partner takes its side in the shape update of the chest placed.
+                    try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
+                    try self.deps.world_blocks.set(key.world, &.{.{ .position = position, .state = neighbor_state }}, .{ .neighbours = false });
+                } else try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
                 return .applied;
             },
             .use => {
@@ -499,15 +499,13 @@ pub const Containers = struct {
                     const committed = try self.deps.inventories.editMany(edits[0..drops]);
                     assert(committed);
                 }
-                if (kind == .chest) {
-                    if (self.states.partner(request.state, key.position)) |partner| {
-                        const other = (try self.deps.world_blocks.read(1, key.world, .{partner}))[0];
-                        if (self.states.kind(other) == .chest) try self.deps.chunks.setBlock(key.world, partner, self.states.chest(other, .single));
-                    }
-                } else {
-                    self.deactivate(key);
-                }
-                try self.deps.chunks.setBlock(key.world, key.position, 0);
+                if (kind != .chest) self.deactivate(key);
+                const partner = if (kind == .chest) self.states.partner(request.state, key.position) else null;
+                const other = if (partner) |position| (try self.deps.world_blocks.read(1, key.world, .{position}))[0] else 0;
+                try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = 0 }}, .{});
+                if (partner) |position| if (self.states.kind(other) == .chest) {
+                    try self.deps.world_blocks.set(key.world, &.{.{ .position = position, .state = self.states.chest(other, .single) }}, .{ .neighbours = false });
+                };
                 if (reward_plan) |plan| try self.claim(key, .{ @as(f64, @floatFromInt(key.position.x)) + 0.5, @as(f64, @floatFromInt(key.position.y)) + 0.5, @as(f64, @floatFromInt(key.position.z)) + 0.5 }, plan);
                 return .applied;
             },

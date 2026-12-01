@@ -5,10 +5,14 @@
 //!
 //! Every change goes into one list, with what the block was, in the order they were made. Whoever
 //! follows changes keeps a place in it and reads at its own turn.
+//!
+//! Setting a block tells it, the one it replaces and those around it, as vanilla does, before the set
+//! returns or goes on to the next.
 
 const std = @import("std");
 const chunks = @import("chunks");
 const system = @import("lightning_rod").system;
+const reactions = @import("reactions.zig");
 const domains_module = @import("domains").domains;
 const Worlds = @import("worlds").Worlds;
 
@@ -38,6 +42,9 @@ pub const Change = extern struct {
 pub const Changes = system.CursorList(Pages, Change);
 pub const Cursor = system.Cursor;
 
+/// A block to set.
+pub const Edit = struct { position: chunks.Position, state: u16 };
+
 /// A section in memory.
 pub const Place = struct { row: u32, section: u8 };
 
@@ -52,8 +59,10 @@ pub const WorldBlocks = struct {
         loads: usize = 64,
         /// Changes one tick may make, at least as many as vanilla lets updates chain: more fail the tick.
         changes: usize = 1_000_000,
-        /// The states blocks may have, as many as the registry holds.
-        states: usize,
+        /// Updates one change may set off, as vanilla bounds them. More are not run.
+        updates: usize = 1_000_000,
+        /// By state, the block it is of, as the registry has them.
+        blocks_of: []const u16,
     };
 
     pub const Dependencies = struct {
@@ -99,11 +108,16 @@ pub const WorldBlocks = struct {
     /// Where the list ended as the last two ticks began: what is before both has been read.
     ends: [2]u64 = @splat(0),
     failure: ?anyerror = null,
+    blocks_of: []const u16,
+    handlers: reactions.Handlers,
+    updates: reactions.Updates,
+    /// Sets within handlers of sets.
+    depth: usize = 0,
 
     const no_biomes = std.math.maxInt(u32);
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*WorldBlocks {
-        if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.states == 0 or configuration.changes == 0) return error.InvalidConfiguration;
+        if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.changes == 0 or configuration.updates == 0) return error.InvalidConfiguration;
         const self = try allocator.create(WorldBlocks);
         const capacity = deps.domains.simulation.capacity();
         self.* = .{
@@ -121,8 +135,11 @@ pub const WorldBlocks = struct {
             .wanted_listed = try .initEmpty(allocator, capacity),
             .change_pool = try .init(allocator, std.mem.alignForward(usize, configuration.changes * @sizeOf(Change), Pages.page_bytes) + 2 * Pages.page_bytes),
             .changes = undefined,
+            .blocks_of = configuration.blocks_of,
+            .handlers = try .init(allocator, configuration.blocks_of.len),
+            .updates = try .init(allocator, configuration.updates),
         };
-        const marks = try allocator.alloc(u8, configuration.states);
+        const marks = try allocator.alloc(u8, configuration.blocks_of.len);
         @memset(marks, 0);
         self.sections = try .init(allocator, &self.pool, marks, capacity, sections_max);
         self.biomes = try .init(allocator, &self.pool);
@@ -190,6 +207,136 @@ pub const WorldBlocks = struct {
     pub fn holds(self: *const WorldBlocks, column: Column) bool {
         const row = self.deps.domains.simulation.find(column);
         return row != domains_module.none and self.rows[row].state == .there;
+    }
+
+    /// Startup only: who is told of what happens to blocks of these states.
+    pub fn on(self: *WorldBlocks, kind: reactions.Kind, states: []const u16, handler: reactions.Handler) !void {
+        for (states) |state| try self.handlers.add(kind, state, handler);
+    }
+
+    /// Sets blocks in order, each with all that comes of it before the next, as Level.setBlock. Within
+    /// a handler what comes of it waits for that to return, as in vanilla.
+    pub fn set(self: *WorldBlocks, world: u32, edits: []const Edit, flags: reactions.Flags) !void {
+        return self.setLimited(world, edits, flags, 512);
+    }
+
+    /// As `set`, where shapes follow at most `limit` deep: for what a handler was told with one.
+    pub fn setLimited(self: *WorldBlocks, world: u32, edits: []const Edit, flags: reactions.Flags, limit: u16) !void {
+        errdefer self.updates.clear();
+        if (flags.known_shape and flags.skip_placed and !flags.neighbours and !flags.moved) return self.setQuiet(world, edits);
+        for (edits) |edit| try self.setOne(world, edit, flags, limit);
+    }
+
+    /// Nothing is told of these, so a run of them in a section is one batch.
+    fn setQuiet(self: *WorldBlocks, world: u32, edits: []const Edit) !void {
+        var batch: [256]chunks.BlockEdit = undefined;
+        var at: usize = 0;
+        while (at < edits.len) {
+            const section = chunks.sectionAt(world, edits[at].position);
+            var count: usize = 0;
+            while (at < edits.len and count < batch.len and std.meta.eql(chunks.sectionAt(world, edits[at].position), section)) : (at += 1) {
+                if (!self.inside(world, edits[at].position)) continue;
+                batch[count] = .{ .index = chunks.localIndex(edits[at].position), .state = edits[at].state };
+                count += 1;
+            }
+            if (count > 0) try self.deps.chunks.setBlocks(section, batch[0..count]);
+        }
+    }
+
+    /// A handler within a handler of a set, this often, is no block vanilla has.
+    const depth_max = 64;
+
+    fn setOne(self: *WorldBlocks, world: u32, edit: Edit, flags: reactions.Flags, limit: u16) !void {
+        const position = edit.position;
+        const state = edit.state;
+        if (!self.inside(world, position)) return;
+        const old = (try self.read(1, world, .{position}))[0];
+        if (old == state) return;
+        if (self.depth == depth_max) return error.ReactionsTooDeep;
+        self.depth += 1;
+        defer self.depth -= 1;
+        try self.deps.chunks.setBlock(world, position, state);
+        // LevelChunk.setBlockState.
+        if (!self.sameBlock(old, state) and (flags.neighbours or flags.moved)) {
+            try self.handlers.tell(.removed, .{ .world = world, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
+        }
+        if (!self.sameBlock((try self.read(1, world, .{position}))[0], state)) return;
+        if (!flags.skip_placed) try self.handlers.tell(.placed, .{ .world = world, .position = position, .state = state, .other = old, .flags = flags, .limit = limit });
+        // Level.setBlock.
+        if ((try self.read(1, world, .{position}))[0] != state) return;
+        if (flags.neighbours) try self.updateNeighbours(world, position, self.blocks_of[old], .none);
+        if (!flags.known_shape and limit > 0) {
+            var onward = flags;
+            onward.neighbours = false;
+            onward.suppress_drops = false;
+            for (reactions.shape_order) |direction| try self.updateShape(world, direction.from(position), direction.opposite(), state, onward, limit - 1);
+        }
+    }
+
+    fn sameBlock(self: *const WorldBlocks, a: u16, b: u16) bool {
+        return self.blocks_of[a] == self.blocks_of[b];
+    }
+
+    /// Whether blocks can be there: Level.isInValidBounds.
+    pub fn inside(self: *const WorldBlocks, world: u32, position: chunks.Position) bool {
+        const edge = 30_000_000;
+        if (position.x < -edge or position.x >= edge or position.z < -edge or position.z >= edge) return false;
+        const definition = self.deps.worlds.get(world) orelse return false;
+        const bottom = definition.dimension.minimumSection() * 16;
+        return position.y >= bottom and position.y < bottom + @as(i32, @intCast(definition.dimension.sectionCount() * 16));
+    }
+
+    /// The six blocks around one are told that it changed, all but one if `skip` says so.
+    pub fn updateNeighbours(self: *WorldBlocks, world: u32, position: chunks.Position, source: u16, skip: reactions.Direction) !void {
+        try self.update(.{ .x = position.x, .y = position.y, .z = position.z, .world = world, .other = source, .kind = .neighbours, .skip = skip, .at = if (skip == reactions.neighbour_order[0]) 1 else 0 });
+    }
+
+    /// One block is told that a neighbour changed.
+    pub fn updateNeighbour(self: *WorldBlocks, world: u32, position: chunks.Position, source: u16) !void {
+        try self.update(.{ .x = position.x, .y = position.y, .z = position.z, .world = world, .other = source, .kind = .neighbour });
+    }
+
+    /// A block is told that its neighbour towards `direction` is of a state now.
+    pub fn updateShape(self: *WorldBlocks, world: u32, position: chunks.Position, direction: reactions.Direction, neighbour: u16, flags: reactions.Flags, limit: u16) !void {
+        try self.update(.{ .x = position.x, .y = position.y, .z = position.z, .world = world, .other = neighbour, .kind = .shape, .at = @backingInt(direction), .flags = @bitCast(flags), .limit = limit });
+    }
+
+    fn update(self: *WorldBlocks, added: reactions.Updates.Update) !void {
+        if (!self.updates.add(added)) return;
+        defer self.updates.clear();
+        while (self.updates.top()) |top| {
+            // Until what it set off has to run first, or it is done.
+            while (self.updates.layer == 0) {
+                const done = try self.runNext(top);
+                if (!done) continue;
+                self.updates.pop();
+                break;
+            }
+        }
+    }
+
+    /// Runs the next of an update. Whether that was its last.
+    fn runNext(self: *WorldBlocks, top: *reactions.Updates.Update) !bool {
+        const position: chunks.Position = .{ .x = top.x, .y = top.y, .z = top.z };
+        switch (top.kind) {
+            .neighbours => {
+                const told = reactions.neighbour_order[top.at];
+                top.at += 1;
+                if (top.at < 6 and reactions.neighbour_order[top.at] == top.skip) top.at += 1;
+                const done = top.at >= 6;
+                try self.tell(.neighbour, top.world, told.from(position), top.other, .none, .{}, 0);
+                return done;
+            },
+            .neighbour => try self.tell(.neighbour, top.world, position, top.other, .none, .{}, 0),
+            .shape => try self.tell(.shape, top.world, position, top.other, @fromBackingInt(top.at), @bitCast(top.flags), top.limit),
+        }
+        return true;
+    }
+
+    fn tell(self: *WorldBlocks, kind: reactions.Kind, world: u32, position: chunks.Position, other: u16, direction: reactions.Direction, flags: reactions.Flags, limit: u16) !void {
+        if (!self.inside(world, position)) return;
+        const state = (try self.read(1, world, .{position}))[0];
+        try self.handlers.tell(kind, .{ .world = world, .position = position, .state = state, .other = other, .direction = direction, .flags = flags, .limit = limit });
     }
 
     /// Follows the domains, which moved before this in the tick.

@@ -3,7 +3,6 @@ const e2e = @import("e2e");
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
-const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 const Operators = @import("commands").operators.Operators;
 
@@ -30,7 +29,7 @@ const Scene = struct {
     /// aboard, or a diamond dropped onto it.
     pub const Arrival = enum { nothing, cow, diamond };
     pub const Configuration = struct { arrival: Arrival = .nothing };
-    pub const Dependencies = struct { chunks: *Chunks, worlds: *vanilla.VanillaWorlds, boats: *vanilla.Boats, mobs: *vanilla.Mobs, cow: *vanilla.Cow, items: *vanilla.Items, dropped: *vanilla.ItemEntities };
+    pub const Dependencies = struct { world_blocks: *vanilla.WorldBlocks, worlds: *vanilla.VanillaWorlds, boats: *vanilla.Boats, mobs: *vanilla.Mobs, cow: *vanilla.Cow, items: *vanilla.Items, dropped: *vanilla.ItemEntities };
 
     deps: Dependencies,
     config: Configuration,
@@ -43,7 +42,7 @@ const Scene = struct {
         self.* = .{ .deps = deps, .config = config };
         const world = deps.worlds.overworld;
         const water: u16 = @intCast(protocols.registry.blockStateId("minecraft:water[level=0]") orelse return error.UnknownBlockState);
-        for (3..9) |x| for (63..65) |y| for (3..9) |z| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = @intCast(z) }, water);
+        for (3..9) |x| for (63..65) |y| for (3..9) |z| try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = @intCast(y), .z = @intCast(z) }, .state = water }}, .{});
         return self;
     }
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const inventories = @import("inventories");
 const item_data = @import("vanilla_items").item_data;
 const containers = @import("containers.zig");
-const chunks = @import("chunks");
+const Edit = @import("world_blocks").Edit;
 
 pub const encoded_bytes = 85;
 pub const State = struct {
@@ -76,9 +76,9 @@ pub fn tick(self: *containers.Containers) !void {
         try self.deps.inventories.getMany(slots[0 .. count * 3], contents[0 .. count * 3]);
         var edits: [batch_size * 3]inventories.Edit = undefined;
         var edited: usize = 0;
-        var changes: [batch_size]chunks.SectionEdits = undefined;
-        var block_edits: [batch_size][batch_size]chunks.BlockEdit = undefined;
-        var change_count: usize = 0;
+        var lit_worlds: [batch_size]u32 = undefined;
+        var lit_edits: [batch_size]Edit = undefined;
+        var lit_count: usize = 0;
         errdefer self.deps.storage.fail();
         for (0..count) |offset| {
             const index = count - 1 - offset;
@@ -100,17 +100,9 @@ pub fn tick(self: *containers.Containers) !void {
             const block_info = self.states.furnaceInfo(block);
             if (block_info.lit != lit) {
                 const updated = self.states.furnaces[@backingInt(block_info.facing)][@intFromBool(lit)];
-                const section = chunks.sectionAt(key.world, key.position);
-                const at = for (changes[0..change_count], 0..) |change, position| {
-                    if (std.meta.eql(change.section, section)) break position;
-                } else added: {
-                    changes[change_count] = .{ .section = section, .edits = block_edits[change_count][0..0] };
-                    change_count += 1;
-                    break :added change_count - 1;
-                };
-                const length = changes[at].edits.len;
-                block_edits[at][length] = .{ .index = chunks.localIndex(key.position), .state = updated };
-                changes[at].edits = block_edits[at][0 .. length + 1];
+                lit_worlds[lit_count] = key.world;
+                lit_edits[lit_count] = .{ .position = key.position, .state = updated };
+                lit_count += 1;
             }
             state.active = lit or state.cook != 0;
             if (state.active) self.active[self.active_index.get(key).?].state = state else self.deactivate(key);
@@ -119,7 +111,7 @@ pub fn tick(self: *containers.Containers) !void {
             const committed = try self.deps.inventories.editMany(edits[0..edited]);
             std.debug.assert(committed);
         }
-        if (change_count != 0) try self.deps.chunks.setSections(changes[0..change_count]);
+        for (lit_worlds[0..lit_count], lit_edits[0..lit_count]) |world, edit| try self.deps.world_blocks.set(world, &.{edit}, .{});
     }
 }
 

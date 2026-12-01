@@ -3,7 +3,6 @@ const e2e = @import("e2e");
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
-const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 
 pub fn main(init: std.process.Init) !void {
@@ -20,13 +19,13 @@ pub fn main(init: std.process.Init) !void {
 const Scene = struct {
     pub const id = "e2e:buckets_scene";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { chunks: *Chunks, worlds: *vanilla.VanillaWorlds };
+    pub const Dependencies = struct { world_blocks: *vanilla.WorldBlocks, worlds: *vanilla.VanillaWorlds };
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Scene {
         const self = try allocator.create(Scene);
         self.* = .{};
         const water: u16 = @intCast(protocols.registry.blockStateId("minecraft:water[level=0]") orelse return error.UnknownBlockState);
-        try deps.chunks.setBlock(deps.worlds.overworld, .{ .x = 4, .y = 65, .z = 4 }, water);
+        try deps.world_blocks.set(deps.worlds.overworld, &.{.{ .position = .{ .x = 4, .y = 65, .z = 4 }, .state = water }}, .{});
         return self;
     }
 };

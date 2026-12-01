@@ -3,7 +3,6 @@ const e2e = @import("e2e");
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
-const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 
 pub fn main(init: std.process.Init) !void {
@@ -24,7 +23,7 @@ const Scene = struct {
     pub const id = "e2e:water_currents_scene";
     pub const Configuration = struct {};
     pub const Dependencies = struct {
-        chunks: *Chunks,
+        world_blocks: *vanilla.WorldBlocks,
         worlds: *vanilla.VanillaWorlds,
         players: *Players,
         mobs: *vanilla.Mobs,
@@ -40,14 +39,14 @@ const Scene = struct {
         const self = try allocator.create(Scene);
         self.* = .{ .deps = deps };
         const world = deps.worlds.overworld;
-        for (4..12) |x| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = 64, .z = 8 }, 0);
-        for (58..65) |y| try deps.chunks.setBlock(world, .{ .x = 12, .y = @intCast(y), .z = 8 }, 0);
-        try deps.chunks.setBlock(world, .{ .x = 4, .y = 64, .z = 8 }, @intCast(protocols.registry.blockStateId("minecraft:water[level=0]") orelse return error.UnknownBlockState));
+        for (4..12) |x| try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = 64, .z = 8 }, .state = 0 }}, .{});
+        for (58..65) |y| try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 12, .y = @intCast(y), .z = 8 }, .state = 0 }}, .{});
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 4, .y = 64, .z = 8 }, .state = @intCast(protocols.registry.blockStateId("minecraft:water[level=0]") orelse return error.UnknownBlockState) }}, .{});
         // Walled in, as a cow strolls up out of a trench a block deep.
         const stone: u16 = protocols.registry.block_stone_default_state;
         for (3..14) |x| for (65..67) |y| {
-            for ([_]i32{ 7, 9 }) |z| try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = z }, stone);
-            if (x == 3 or x == 13) try deps.chunks.setBlock(world, .{ .x = @intCast(x), .y = @intCast(y), .z = 8 }, stone);
+            for ([_]i32{ 7, 9 }) |z| try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = @intCast(y), .z = z }, .state = stone }}, .{});
+            if (x == 3 or x == 13) try deps.world_blocks.set(world, &.{.{ .position = .{ .x = @intCast(x), .y = @intCast(y), .z = 8 }, .state = stone }}, .{});
         };
         return self;
     }

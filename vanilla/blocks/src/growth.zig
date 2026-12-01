@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const reactions = @import("world_blocks").reactions;
 const chunks = @import("chunks");
 const game_data = @import("game_data");
 const entities = @import("entities");
@@ -142,7 +143,6 @@ pub const Growth = struct {
     pub const id = "minecraft:growth";
     pub const Configuration = struct { loot_scratch_bytes: usize = 16 * 1024, seed: u64 = 0x67726f777468 };
     pub const Dependencies = struct {
-        chunks: *chunks.Chunks,
         world_blocks: *WorldBlocks,
         ticks: *ticks.Ticks,
         random_ticks: *random_ticks.RandomTicks.Registry,
@@ -157,9 +157,6 @@ pub const Growth = struct {
     };
 
     deps: Dependencies,
-    /// Reads blocks one at a time from the simulation budget.
-    /// Reads a changed section and the six around it, nested in plugins that hold none.
-    window_client: chunks.Chunks.Client,
     leaves_tick: ticks.Kind,
     sugar_cane_tick: ticks.Kind,
     /// By block, membership of the tags the rules read.
@@ -174,7 +171,6 @@ pub const Growth = struct {
         const self = try allocator.create(Growth);
         self.* = .{
             .deps = deps,
-            .window_client = try deps.chunks.simulation(7),
             .leaves_tick = undefined,
             .sugar_cane_tick = undefined,
             .logs = try allocator.alloc(bool, registry.blocks.len),
@@ -188,7 +184,18 @@ pub const Growth = struct {
         self.leaves_tick = try deps.ticks.register("minecraft:leaves", .block, .init(Growth, self, leavesTick));
         self.sugar_cane_tick = try deps.ticks.register("minecraft:sugar_cane", .block, .init(Growth, self, sugarCaneTick));
         try self.registerRandomTicks(deps.random_ticks);
-        try deps.chunks.observe(.init(self, blocksChanged));
+        for (tables.kinds, 0..) |kind, index| {
+            const state = [1]u16{@intCast(index)};
+            switch (kind) {
+                .other => {},
+                .grass => try deps.world_blocks.on(.shape, &state, .init(Growth, self, grassShape)),
+                .leaves => {
+                    try deps.world_blocks.on(.placed, &state, .init(Growth, self, leavesPlaced));
+                    try deps.world_blocks.on(.shape, &state, .init(Growth, self, leavesShape));
+                },
+                .sugar_cane => try deps.world_blocks.on(.shape, &state, .init(Growth, self, sugarCaneShape)),
+            }
+        }
         return self;
     }
 
@@ -272,7 +279,7 @@ pub const Growth = struct {
     }
 
     fn set(self: *Growth, world: u32, position: chunks.Position, state: u16) !void {
-        try self.deps.chunks.setBlock(world, position, state);
+        try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = state }}, .{});
     }
 
     fn get(self: *Growth, world: u32, position: chunks.Position) !u16 {
@@ -434,100 +441,34 @@ pub const Growth = struct {
         } else try self.set(world, position, hit.state + 1);
     }
 
-    // Neighbour changes, as vanilla's updateShape.
+    // Neighbours' shapes, as vanilla's updateShape.
 
     const directions = [_][3]i32{ .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 } };
 
-    fn blocksChanged(self: *Growth, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
-        self.reactToChanges(section, edits, previous) catch |err| std.log.warn("event=growth_update_failed reason={t}", .{err});
+    /// SnowyDirtBlock.updateShape.
+    fn grassShape(self: *Growth, reaction: reactions.Reaction) !void {
+        if (reaction.direction != .up) return;
+        var flags = reaction.flags;
+        flags.suppress_drops = false;
+        try self.deps.world_blocks.setLimited(reaction.world, &.{.{ .position = reaction.position, .state = tables.grass[@intFromBool(self.snow[block(reaction.other)])] }}, flags, reaction.limit);
     }
 
-    /// Whether a section holds any block whose neighbours' changes it reacts to.
-    fn reactive(view: chunks.View) bool {
-        switch (view) {
-            .uniform => |state| return tables.kinds[state] == .leaves or tables.kinds[state] == .sugar_cane,
-            .palette => |palette| {
-                for (0..palette.paletteCount()) |rank| {
-                    const kind = tables.kinds[palette.state(rank)];
-                    if (kind == .leaves or kind == .sugar_cane) return true;
-                }
-                return false;
-            },
-            .dense => {
-                for (0..4096) |index| {
-                    const kind = tables.kinds[view.get(@intCast(index))];
-                    if (kind == .leaves or kind == .sugar_cane) return true;
-                }
-                return false;
-            },
-        }
+    /// A leaf placed or grown finds its own distance a tick later, as vanilla's placement does at
+    /// once.
+    fn leavesPlaced(self: *Growth, reaction: reactions.Reaction) !void {
+        if (block(reaction.state) == block(reaction.other)) return;
+        try self.schedule(reaction.world, reaction.position, self.leaves_tick);
     }
 
-    fn reactToChanges(self: *Growth, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) !void {
-        // Sections can lie past the last block position, where no block has neighbours to react.
-        const origin: chunks.Position = .{
-            .x = std.math.mul(i32, section.x, 16) catch return,
-            .y = std.math.mul(i32, section.y, 16) catch return,
-            .z = std.math.mul(i32, section.z, 16) catch return,
-        };
-        // A leaf placed or grown finds its own distance a tick later, as vanilla's placement
-        // does at once.
-        for (edits, previous) |edit, old| {
-            if (tables.kinds[edit.state] != .leaves or block(edit.state) == block(old)) continue;
-            try self.schedule(section.world, .{ .x = origin.x + (edit.index & 15), .y = origin.y + (edit.index >> 8), .z = origin.z + ((edit.index >> 4) & 15) }, self.leaves_tick);
-        }
-        // The section and the six around it, read once. Most edits touch none that react, and
-        // a large batch then costs seven palette checks rather than a read per cell.
-        var sections: [7]chunks.Section = undefined;
-        var slots: [7]?u8 = @splat(null);
-        var count: u8 = 0;
-        for ([_][3]i32{ .{ 0, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 } }, 0..) |step, at| {
-            const neighbour: chunks.Section = .{
-                .world = section.world,
-                .x = std.math.add(i32, section.x, step[0]) catch continue,
-                .y = std.math.add(i32, section.y, step[1]) catch continue,
-                .z = std.math.add(i32, section.z, step[2]) catch continue,
-            };
-            const corner: chunks.Position = .{ .x = 0, .y = std.math.mul(i32, neighbour.y, 16) catch continue, .z = 0 };
-            if (!self.inside(section.world, corner)) continue;
-            sections[count] = neighbour;
-            slots[at] = count;
-            count += 1;
-        }
-        var window = chunks.ReadWindow(7).init(self.window_client);
-        defer window.deinit();
-        var views: [7]chunks.View = undefined;
-        try window.readMany(sections[0..count], views[0..count]);
-        const any = for (views[0..count]) |view| {
-            if (reactive(view)) break true;
-        } else false;
-        if (!any) return;
-        for (edits, previous) |edit, old| {
-            if (edit.state == old) continue;
-            const local = [3]i32{ edit.index & 15, edit.index >> 8, (edit.index >> 4) & 15 };
-            const hop = self.distanceAt(edit.state) + 1;
-            for (directions) |direction| {
-                const cell = [3]i32{ local[0] + direction[0], local[1] + direction[1], local[2] + direction[2] };
-                // Which of the seven sections the neighbour lies in.
-                const at: usize = if (cell[1] < 0) 1 else if (cell[1] > 15) 2 else if (cell[2] < 0) 3 else if (cell[2] > 15) 4 else if (cell[0] < 0) 5 else if (cell[0] > 15) 6 else 0;
-                const slot = slots[at] orelse continue;
-                const index: u12 = @intCast(@mod(cell[1], 16) * 256 + @mod(cell[2], 16) * 16 + @mod(cell[0], 16));
-                const state = views[slot].get(index);
-                const kind = tables.kinds[state];
-                if (kind != .leaves and kind != .sugar_cane) continue;
-                const neighbour: chunks.Position = .{
-                    .x = std.math.add(i32, origin.x, cell[0]) catch continue,
-                    .y = std.math.add(i32, origin.y, cell[1]) catch continue,
-                    .z = std.math.add(i32, origin.z, cell[2]) catch continue,
-                };
-                switch (kind) {
-                    .leaves => if (hop != 1 or tables.distance[state] != 1) try self.schedule(section.world, neighbour, self.leaves_tick),
-                    // The tick checks whether the cane still stands, as vanilla's does.
-                    .sugar_cane => try self.schedule(section.world, neighbour, self.sugar_cane_tick),
-                    else => unreachable,
-                }
-            }
-        }
+    /// LeavesBlock.updateShape.
+    fn leavesShape(self: *Growth, reaction: reactions.Reaction) !void {
+        const hop = self.distanceAt(reaction.other) + 1;
+        if (hop != 1 or tables.distance[reaction.state] != 1) try self.schedule(reaction.world, reaction.position, self.leaves_tick);
+    }
+
+    /// SugarCaneBlock.updateShape.
+    fn sugarCaneShape(self: *Growth, reaction: reactions.Reaction) !void {
+        if (!try self.canSurvive(reaction.world, reaction.position)) try self.schedule(reaction.world, reaction.position, self.sugar_cane_tick);
     }
 
     fn schedule(self: *Growth, world: u32, position: chunks.Position, kind: ticks.Kind) !void {

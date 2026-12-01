@@ -3,7 +3,6 @@ const e2e = @import("e2e");
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
-const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 
 pub fn main(init: std.process.Init) !void {
@@ -24,7 +23,7 @@ pub fn main(init: std.process.Init) !void {
 const Scene = struct {
     pub const id = "e2e:growth_scene";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { chunks: *Chunks, worlds: *vanilla.VanillaWorlds };
+    pub const Dependencies = struct { world_blocks: *vanilla.WorldBlocks, worlds: *vanilla.VanillaWorlds };
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Scene {
         const self = try allocator.create(Scene);
@@ -36,17 +35,17 @@ const Scene = struct {
             }
         };
         // Sugar cane on sand beside water grows to three tall.
-        try deps.chunks.setBlock(world, .{ .x = 4, .y = 64, .z = 6 }, try state.of("minecraft:sand"));
-        try deps.chunks.setBlock(world, .{ .x = 5, .y = 64, .z = 6 }, try state.of("minecraft:water[level=0]"));
-        try deps.chunks.setBlock(world, .{ .x = 4, .y = 65, .z = 6 }, try state.of("minecraft:sugar_cane[age=0]"));
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 4, .y = 64, .z = 6 }, .state = try state.of("minecraft:sand") }}, .{});
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 5, .y = 64, .z = 6 }, .state = try state.of("minecraft:water[level=0]") }}, .{});
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 4, .y = 65, .z = 6 }, .state = try state.of("minecraft:sugar_cane[age=0]") }}, .{});
         // Bare dirt among grass is grown over.
-        try deps.chunks.setBlock(world, .{ .x = 8, .y = 64, .z = 8 }, try state.of("minecraft:dirt"));
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 8, .y = 64, .z = 8 }, .state = try state.of("minecraft:dirt") }}, .{});
         // Grass under stone dies.
-        try deps.chunks.setBlock(world, .{ .x = 12, .y = 65, .z = 4 }, try state.of("minecraft:stone"));
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 12, .y = 65, .z = 4 }, .state = try state.of("minecraft:stone") }}, .{});
         // Leaves no log holds decay, and a leaf on a log stays.
-        try deps.chunks.setBlock(world, .{ .x = 10, .y = 70, .z = 10 }, try state.of("minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]"));
-        try deps.chunks.setBlock(world, .{ .x = 14, .y = 66, .z = 14 }, try state.of("minecraft:oak_log[axis=y]"));
-        try deps.chunks.setBlock(world, .{ .x = 15, .y = 66, .z = 14 }, try state.of("minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]"));
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 10, .y = 70, .z = 10 }, .state = try state.of("minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]") }}, .{});
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 14, .y = 66, .z = 14 }, .state = try state.of("minecraft:oak_log[axis=y]") }}, .{});
+        try deps.world_blocks.set(world, &.{.{ .position = .{ .x = 15, .y = 66, .z = 14 }, .state = try state.of("minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]") }}, .{});
         return self;
     }
 };

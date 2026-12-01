@@ -5,6 +5,7 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const chunks = @import("chunks");
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const entities = @import("entities");
 const records = @import("records");
 const storage = @import("storage");
@@ -136,6 +137,7 @@ pub const Mobs = struct {
 
     pub const Dependencies = struct {
         chunks: *chunks.Chunks,
+        world_blocks: *WorldBlocks,
         worlds: *worlds.Worlds,
         block_definitions: *Blocks,
         dimensions: *Dimensions,
@@ -2093,7 +2095,7 @@ pub const Mobs = struct {
 
     /// FarmBlock.turnToDirt.
     pub fn trampleFarmland(self: *Mobs, world: u32, position: [3]i32, _: u16) !void {
-        try self.deps.chunks.setBlock(world, .{ .x = position[0], .y = position[1], .z = position[2] }, self.dirt_state);
+        try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = self.dirt_state }}, .{});
     }
 
     /// TurtleEggBlock.decreaseEggs: the crack sound, then one egg fewer, or none left.
@@ -2104,7 +2106,7 @@ pub const Mobs = struct {
         const eggs = propertyValue(name, "eggs") orelse return;
         if (eggs.len != 1 or eggs[0] <= '1') return self.deps.block_edits.destroyBlock(world, position);
         const fewer = withProperty(state, "eggs", &.{eggs[0] - 1}) orelse return;
-        try self.deps.chunks.setBlock(world, .{ .x = position[0], .y = position[1], .z = position[2] }, fewer);
+        try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = fewer }}, .{ .neighbours = false });
         self.effects.worldEvent(world, .{ .x = position[0], .y = position[1], .z = position[2] }, 2001, state);
     }
 
@@ -2140,7 +2142,7 @@ pub const Mobs = struct {
         }
         // FluidState.createLegacyBlock: a waterlogged block leaves its water.
         const left: u16 = if (physics.fluid == .water and physics.amount == 8 and !physics.falling) @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?) else self.air_state;
-        try self.deps.chunks.setBlock(world, .{ .x = position[0], .y = position[1], .z = position[2] }, left);
+        try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = left }}, .{});
     }
 
     // Saving.

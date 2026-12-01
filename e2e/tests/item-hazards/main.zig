@@ -3,7 +3,6 @@ const e2e = @import("e2e");
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const vanilla = @import("vanilla");
-const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 
 pub fn main(init: std.process.Init) !void {
@@ -24,7 +23,7 @@ const Scene = struct {
     pub const id = "e2e:item_hazards_scene";
     pub const Configuration = struct {};
     pub const Dependencies = struct {
-        chunks: *Chunks,
+        world_blocks: *vanilla.WorldBlocks,
         worlds: *vanilla.VanillaWorlds,
         players: *Players,
         dropped: *vanilla.ItemEntities,
@@ -44,9 +43,9 @@ const Scene = struct {
         const self = try allocator.create(Scene);
         self.* = .{ .deps = deps };
         const lava: u16 = @intCast(protocols.registry.blockStateId("minecraft:lava[level=0]") orelse return error.UnknownBlockState);
-        for ([_]i32{ 8, 12 }) |x| try deps.chunks.setBlock(deps.worlds.overworld, .{ .x = x, .y = 64, .z = 8 }, lava);
+        for ([_]i32{ 8, 12 }) |x| try deps.world_blocks.set(deps.worlds.overworld, &.{.{ .position = .{ .x = x, .y = 64, .z = 8 }, .state = lava }}, .{});
         const fire: u16 = @intCast(protocols.registry.blockStateId("minecraft:fire[age=0,east=false,north=false,south=false,up=false,west=false]") orelse return error.UnknownBlockState);
-        try deps.chunks.setBlock(deps.worlds.overworld, .{ .x = 16, .y = 65, .z = 8 }, fire);
+        try deps.world_blocks.set(deps.worlds.overworld, &.{.{ .position = .{ .x = 16, .y = 65, .z = 8 }, .state = fire }}, .{});
         return self;
     }
 

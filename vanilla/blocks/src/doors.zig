@@ -1,6 +1,7 @@
 const game_data = @import("game_data");
 const std = @import("std");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const Edit = @import("world_blocks").Edit;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const players = @import("players").players;
 const block_sync = @import("terrain").block_sync;
@@ -50,7 +51,7 @@ pub const Doors = struct {
         const maximum_y = minimum_y + @as(i32, @intCast(dimension.sectionCount() * 16));
         if (bottom.y < minimum_y or top.y >= maximum_y) {
             if (request.action != .remove) return .denied;
-            try self.deps.chunks.setBlock(world, request.position, 0);
+            try self.deps.world_blocks.set(world, &.{.{ .position = request.position, .state = 0 }}, .{});
             return .applied;
         }
 
@@ -126,7 +127,6 @@ pub const Doors = struct {
             }
         }
 
-        const sections = [_]chunks.Section{ chunks.sectionAt(world, bottom), chunks.sectionAt(world, top) };
         const lower, const upper = try self.deps.world_blocks.read(2, world, .{ bottom, top });
 
         switch (request.action) {
@@ -140,23 +140,16 @@ pub const Doors = struct {
             .remove => {},
         }
 
-        const edits = [_]chunks.BlockEdit{
-            .{ .index = chunks.localIndex(bottom), .state = if (request.action == .remove) 0 else minimum + (offset | 8) },
-            .{ .index = chunks.localIndex(top), .state = if (request.action == .remove) 0 else minimum + (offset & ~@as(u16, 8)) },
+        const edits = [_]Edit{
+            .{ .position = bottom, .state = if (request.action == .remove) 0 else minimum + (offset | 8) },
+            .{ .position = top, .state = if (request.action == .remove) 0 else minimum + (offset & ~@as(u16, 8)) },
         };
-
-
         if (request.action == .remove and (lower < minimum or lower > minimum + 63 or upper < minimum or upper > minimum + 63)) {
-            try self.deps.chunks.setBlock(world, request.position, 0);
-        } else if (std.meta.eql(sections[0], sections[1])) {
-            try self.deps.chunks.setBlocks(sections[0], &edits);
+            try self.deps.world_blocks.set(world, &.{.{ .position = request.position, .state = 0 }}, .{});
         } else {
-            try self.deps.chunks.setSections(&.{
-                .{ .section = sections[0], .edits = edits[0..1] },
-                .{ .section = sections[1], .edits = edits[1..2] },
-            });
+            // DoorBlock.useWithoutItem tells no neighbour.
+            try self.deps.world_blocks.set(world, &edits, .{ .neighbours = request.action != .use });
         }
-
         return .applied;
     }
 };

@@ -27,7 +27,7 @@ pub fn worldBlocks(allocator: std.mem.Allocator, terrain: *chunks.Chunks, dimens
     players.records[0] = .{};
     try players.initIndexes(allocator);
     const domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = players });
-    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .states = game_data.registry.block_state_names.len }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
+    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
 }
 
 /// The blocks around a column come into memory, the terrain thread's work done here.
@@ -55,5 +55,5 @@ pub fn testWorlds(allocator: std.mem.Allocator, space: storage.Space) !*worlds.W
 /// What bodies do to blocks, over the levels `physics` reads.
 pub fn blockEdits(allocator: std.mem.Allocator, physics: *ItemPhysics, players: *Players) !*BlockEdits {
     const levels = physics.deps.levels;
-    return BlockEdits.init(allocator, .{ .chunks = levels.deps.chunks, .players = players, .levels = levels });
+    return BlockEdits.init(allocator, .{ .world_blocks = levels.deps.world_blocks, .players = players, .levels = levels });
 }

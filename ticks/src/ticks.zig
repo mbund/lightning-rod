@@ -129,7 +129,7 @@ pub const Ticks = struct {
     /// Registers a kind of tick while the server starts. The name keeps saved ticks of the kind
     /// across restarts that register kinds in another order.
     pub fn register(self: *Ticks, name: []const u8, scheduler: Scheduler, handler: Handler) !Kind {
-        assert(!self.started);
+        assert(!self.started and !self.names_loaded);
         if (name.len == 0 or name.len > 64) return error.InvalidName;
         for (self.kinds[0..self.kind_count]) |entry| if (std.mem.eql(u8, entry.name, name)) return error.DuplicateKind;
         if (self.kind_count == self.kinds.len) return error.KindCapacity;
