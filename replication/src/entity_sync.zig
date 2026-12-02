@@ -1398,7 +1398,10 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 .both => try self.queue(slot, known, .{ .move_look = .{ .id = id, .delta = short, .yaw = yaw, .pitch = pitch, .on_ground = subject.on_ground } }),
             }
             // What follows goes to those that took the move, or fell behind by it.
-            if (sent_position) view.base = subject.position;
+            if (sent_position) {
+                view.base = subject.position;
+                self.deps.tracking.history.record(id, subject.position);
+            }
             if (changes.any()) {
                 try self.queue(slot, known, .{ .metadata = .{ .id = id, .data = now, .changes = changes } });
                 view.data = now;

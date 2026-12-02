@@ -409,7 +409,10 @@ pub const Replication = struct {
             if (next.yaw != subject.yaw) motion.turned = true;
             // Subjects take turns, so half of them update on each tick.
             if ((self.ticks + index) % self.update_interval == 0) {
-                if (motion.moved) movement_changed.insert(index);
+                if (motion.moved) {
+                    movement_changed.insert(index);
+                    self.deps.tracking.history.record(@intCast(index + 1), .{ player.position.x, player.position.y, player.position.z });
+                }
                 if (motion.turned) head_changed.insert(index);
                 motion.* = .{};
             }

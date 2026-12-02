@@ -9,6 +9,7 @@ pub const block_lists = @import("block_lists.zig");
 pub const delivery = @import("delivery.zig");
 pub const visit = @import("visit.zig");
 pub const models = @import("models.zig");
+pub const history = @import("history.zig");
 pub const entity_sync = @import("entity_sync.zig");
 pub const entity_sync_test = @import("entity_sync_test.zig");
 pub const models_test = @import("models_test.zig");

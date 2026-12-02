@@ -36,6 +36,7 @@ const bit_sets = lightning_rod.system.bit_sets;
 const Entities = entities_module.Entities;
 const Array = entities_module.Array;
 const BlockLists = @import("block_lists.zig").BlockLists;
+const History = @import("history.zig").History;
 const Records = entities_module.extras.Records;
 const Entry = entities_module.space.Entry;
 const Feet = entities_module.space.Feet;
@@ -59,6 +60,8 @@ pub const Tracking = struct {
         work: u32 = 65536,
         /// Tiles of columns tracking keeps masks for at most.
         tiles: u32 = 4096,
+        /// Where entities were sent, kept for an owner's checks (an anticheat): none by default.
+        history: History.Budget = .{},
     };
 
     pub const Dependencies = struct {
@@ -240,6 +243,8 @@ pub const Tracking = struct {
 
     deps: Dependencies,
     config: Configuration,
+    /// Where entities were sent, tick by tick, for as long as configured.
+    history: History,
     changes: PlayerChanges,
     trackers: [max_trackers]Tracker = undefined,
     tracker_count: usize = 0,
@@ -371,6 +376,7 @@ pub const Tracking = struct {
         self.* = .{
             .deps = deps,
             .config = config,
+            .history = try .init(allocator, config.history),
             .changes = try .init(allocator, count, true),
             .words = words,
             .row_words = std.math.divCeil(usize, count, 64) catch unreachable,
@@ -1977,6 +1983,7 @@ pub const Tracking = struct {
     /// Works out every change of audience since the last tick. Run after players were heard,
     /// before kinds send.
     pub fn tick(self: *Tracking) !void {
+        self.history.begin();
         return self.pass(true);
     }
 
