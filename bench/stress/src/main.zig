@@ -30,7 +30,6 @@ const Workload = struct {
     metrics_export: bool,
     prefetch: u2,
     /// Keep columns until they leave client storage instead of the delivery radius.
-    retain: bool,
     /// Blocks each player flies along +x before turning back. Zero bounces in a box.
     round_trip: u32,
     /// Per-stage CPU timers read the clock in hot loops, so they stay off for throughput runs.
@@ -75,7 +74,7 @@ const Process = host.Process(@TypeOf(plugins), Network);
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--server")) {
-        if (args.len != 22) return error.InvalidServerArguments;
+        if (args.len != 21) return error.InvalidServerArguments;
         return server(init, args[2], args[3], try std.fmt.parseInt(i32, args[4], 10), .{
             .ticks = try std.fmt.parseInt(usize, args[5], 10),
             .warmup = try std.fmt.parseInt(usize, args[6], 10),
@@ -83,16 +82,15 @@ pub fn main(init: std.process.Init) !void {
             .burst_slots = try std.fmt.parseInt(usize, args[8], 10),
             .metrics_export = try parseBoolean(args[9]),
             .prefetch = try std.fmt.parseInt(u2, args[10], 10),
-            .retain = try parseBoolean(args[11]),
-            .round_trip = try std.fmt.parseInt(u32, args[12], 10),
-            .detailed_timers = try parseBoolean(args[13]),
-            .speed = try std.fmt.parseInt(u32, args[14], 10),
-            .columns = try std.fmt.parseInt(usize, args[15], 10),
-            .spacing = .{ try std.fmt.parseInt(u32, args[16], 10), try std.fmt.parseInt(u32, args[17], 10) },
-            .edit_interval = try std.fmt.parseInt(u32, args[18], 10),
-            .edit_lead = try std.fmt.parseInt(u32, args[19], 10),
-            .edit_size = try std.fmt.parseInt(u32, args[20], 10),
-            .edit_block = args[21],
+            .round_trip = try std.fmt.parseInt(u32, args[11], 10),
+            .detailed_timers = try parseBoolean(args[12]),
+            .speed = try std.fmt.parseInt(u32, args[13], 10),
+            .columns = try std.fmt.parseInt(usize, args[14], 10),
+            .spacing = .{ try std.fmt.parseInt(u32, args[15], 10), try std.fmt.parseInt(u32, args[16], 10) },
+            .edit_interval = try std.fmt.parseInt(u32, args[17], 10),
+            .edit_lead = try std.fmt.parseInt(u32, args[18], 10),
+            .edit_size = try std.fmt.parseInt(u32, args[19], 10),
+            .edit_block = args[20],
         });
     }
     var world: ?[]const u8 = null;
@@ -103,7 +101,6 @@ pub fn main(init: std.process.Init) !void {
     var burst_slots: usize = 8;
     var metrics_export = true;
     var prefetch: u2 = 3;
-    var retain = true;
     var round_trip: u32 = 0;
     var detailed_timers = false;
     var speed: u32 = 80;
@@ -116,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
     var index: usize = 1;
     while (index < args.len) : (index += 2) {
         if (index + 1 == args.len) return error.MissingArgument;
-        if (std.mem.eql(u8, args[index], "--world")) world = args[index + 1] else if (std.mem.eql(u8, args[index], "--output")) directory = args[index + 1] else if (std.mem.eql(u8, args[index], "--ticks")) ticks = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--warmup-ticks")) warmup = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--players")) player_count = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--burst-slots")) burst_slots = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--metrics-export")) metrics_export = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--prefetch")) prefetch = try std.fmt.parseInt(u2, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--retain")) retain = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--round-trip")) round_trip = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--detailed-timers")) detailed_timers = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--speed")) speed = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--columns")) columns = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-x")) spacing[0] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-z")) spacing[1] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-interval")) edit_interval = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-lead")) edit_lead = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-size")) edit_size = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-block")) edit_block = args[index + 1] else return error.UnknownArgument;
+        if (std.mem.eql(u8, args[index], "--world")) world = args[index + 1] else if (std.mem.eql(u8, args[index], "--output")) directory = args[index + 1] else if (std.mem.eql(u8, args[index], "--ticks")) ticks = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--warmup-ticks")) warmup = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--players")) player_count = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--burst-slots")) burst_slots = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--metrics-export")) metrics_export = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--prefetch")) prefetch = try std.fmt.parseInt(u2, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--round-trip")) round_trip = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--detailed-timers")) detailed_timers = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--speed")) speed = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--columns")) columns = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-x")) spacing[0] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-z")) spacing[1] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-interval")) edit_interval = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-lead")) edit_lead = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-size")) edit_size = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-block")) edit_block = args[index + 1] else return error.UnknownArgument;
     }
     if (speed == 0 or speed > 400) return error.InvalidSpeed;
     if (columns == 0 or columns > maximum) return error.InvalidGrid;
@@ -157,7 +154,7 @@ pub fn main(init: std.process.Init) !void {
     defer result.close(io);
     var executable: [std.fs.max_path_bytes]u8 = undefined;
     const name = executable[0..try std.process.executablePath(io, &executable)];
-    var child = try std.process.spawn(io, .{ .argv = &.{ name, "--server", copy, directory, fd, try std.fmt.allocPrint(allocator, "{d}", .{ticks}), try std.fmt.allocPrint(allocator, "{d}", .{warmup}), try std.fmt.allocPrint(allocator, "{d}", .{player_count}), try std.fmt.allocPrint(allocator, "{d}", .{burst_slots}), if (metrics_export) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{prefetch}), if (retain) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{round_trip}), if (detailed_timers) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{speed}), try std.fmt.allocPrint(allocator, "{d}", .{columns}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[0]}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[1]}), try std.fmt.allocPrint(allocator, "{d}", .{edit_interval}), try std.fmt.allocPrint(allocator, "{d}", .{edit_lead}), try std.fmt.allocPrint(allocator, "{d}", .{edit_size}), edit_block }, .stdin = .ignore, .stdout = .{ .file = result }, .stderr = .{ .file = log }, .inherit_files = &.{.{ .handle = listener.socket.handle, .flags = .{ .nonblocking = false } }} });
+    var child = try std.process.spawn(io, .{ .argv = &.{ name, "--server", copy, directory, fd, try std.fmt.allocPrint(allocator, "{d}", .{ticks}), try std.fmt.allocPrint(allocator, "{d}", .{warmup}), try std.fmt.allocPrint(allocator, "{d}", .{player_count}), try std.fmt.allocPrint(allocator, "{d}", .{burst_slots}), if (metrics_export) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{prefetch}), try std.fmt.allocPrint(allocator, "{d}", .{round_trip}), if (detailed_timers) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{speed}), try std.fmt.allocPrint(allocator, "{d}", .{columns}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[0]}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[1]}), try std.fmt.allocPrint(allocator, "{d}", .{edit_interval}), try std.fmt.allocPrint(allocator, "{d}", .{edit_lead}), try std.fmt.allocPrint(allocator, "{d}", .{edit_size}), edit_block }, .stdin = .ignore, .stdout = .{ .file = result }, .stderr = .{ .file = log }, .inherit_files = &.{.{ .handle = listener.socket.handle, .flags = .{ .nonblocking = false } }} });
     listener.deinit(io);
     listener_open = false;
     var clients: [maximum]client.Client = undefined;
@@ -260,7 +257,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     const gameplay = lightning_rod.plugin.replace(plugins, .{
         lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = player_count, .spawn = .{ .x = 0.5, .y = 150, .z = 0.5 } }),
         lightning_rod.plugin.configured(Chunks, chunk_configuration),
-        lightning_rod.plugin.configured(Streaming, Streaming.Configuration{ .prefetch = workload.prefetch, .retain_client_storage = workload.retain }),
+        lightning_rod.plugin.configured(Streaming, Streaming.Configuration{ .prefetch = workload.prefetch }),
     });
     const process = try Process.init(&memory, init, .{
         .plugins = gameplay,

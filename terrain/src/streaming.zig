@@ -34,9 +34,6 @@ pub const Streaming = struct {
         chunk_sections: usize = section_visibility_world.World.batch_max,
         delivery_workspace: ?*delivery_cache.Workspace = null,
         prefetch: u2 = 0,
-        /// Keep delivered columns loaded until they leave the client chunk storage, so turning
-        /// back within it costs no resend. Off unloads at the delivery radius.
-        retain_client_storage: bool = true,
         occlusion: bool = true,
         /// Replace hidden blocks in delivered terrain, sending true states within one section of
         /// each player and whenever an edit exposes them.
@@ -821,7 +818,7 @@ pub const Streaming = struct {
             if (config.occlusion_columns) |columns| if (columns < (visibility_side + 2) * (visibility_side + 2)) return error.VisibilityCacheTooSmall;
         }
         // Per-column state covers every column the client may still hold, not only those delivered.
-        const grid = chunk_horizon.Index.init(if (config.retain_client_storage) keepRadiusFor(deps.players.config.render_distance) * 2 + 1 else @intCast(side));
+        const grid = chunk_horizon.Index.init(@intCast(side));
         assert(grid.width >= side);
         const words = grid.words;
         const sent = try allocator.alloc(u64, streams.len * words);
@@ -1298,7 +1295,6 @@ pub const Streaming = struct {
                     // Visible edits arrive as deltas. Concealed edits invalidate retained terrain.
                     if (!self.sectionVisible(index, section)) self.invalidateSection(index, section);
                 }
-                self.forgetKept(section);
             }
             if (geometry_overflow) {
                 @memset(self.stale, std.math.maxInt(u32));
@@ -1471,7 +1467,7 @@ pub const Streaming = struct {
                     stream.target = center;
                     stream.target_view_distance = view_distance;
                     // Columns stay loaded until they leave the client storage, not the delivery radius.
-                    stream.departing = .resized(stream.center, self.keepFor(stream.view_distance), center, self.keepFor(view_distance));
+                    stream.departing = .resized(stream.center, self.deliveryFor(stream.view_distance), center, self.deliveryFor(view_distance));
                     stream.setup = .unloading;
                 }
 
@@ -2761,7 +2757,7 @@ pub const Streaming = struct {
             }
             const bit = (word % self.grid.words) * 64 + @ctz(bits);
             const side: i32 = @intCast(self.grid.width);
-            const radius = self.keepRadius();
+            const radius = self.deliveryRadius();
             const left = stream.center.x - radius;
             const top = stream.center.z - radius;
             const at: Position = .{
@@ -3049,48 +3045,6 @@ pub const Streaming = struct {
     /// The radius the player's stream delivers around its center.
     fn streamRadius(self: *const Streaming, index: usize) i32 {
         return self.deliveryFor(self.streams[index].view_distance);
-    }
-
-    /// How far a stream of this view distance keeps what it sent: the client's storage when
-    /// columns are retained, otherwise the delivery radius. Never past the grid.
-    fn keepFor(self: *const Streaming, view_distance: i32) i32 {
-        const keep = if (self.config.retain_client_storage) keepRadiusFor(self.viewDistance(view_distance)) else self.deliveryFor(view_distance);
-        assert(keep <= self.keepRadius());
-        return keep;
-    }
-
-    /// The vanilla client keeps columns within max(2, view distance) + 3 chunks of its view
-    /// center (ClientChunkCache.calculateStorageRange), so a column it was sent stays usable
-    /// until then. Keeping it that long saves a full resend when the player turns back.
-    /// Columns stay loaded out to the radius the per-column grid covers, which `init` sizes
-    /// to the client storage. A grid sized to the delivery radius keeps no extra band.
-    fn keepRadius(self: *const Streaming) i32 {
-        const result: i32 = @intCast((self.grid.width - 1) / 2);
-        assert(result >= self.deliveryRadius());
-        return result;
-    }
-
-    fn keepRadiusFor(view_distance: i32) i32 {
-        return @max(2, view_distance) + 3;
-    }
-
-    /// Columns kept past the delivery radius receive no deltas, so an edit in one, or in a
-    /// neighbor whose light reaches it, leaves the client copy stale. Forgetting the column
-    /// here resends it in full if the player returns. The client drops its copy on its own.
-    fn forgetKept(self: *Streaming, section: chunks.Section) void {
-        if (self.keepRadius() == self.deliveryRadius()) return;
-        var nearby = self.observers_index.query(.{ .world = section.world, .x = section.x, .z = section.z }, self.keepRadius() + 1);
-        while (nearby.next()) |index| {
-            if (self.views[index].world != section.world) continue;
-            const center = self.streams[index].center;
-            const delivery = self.streamRadius(index);
-            const keep = self.keepFor(self.streams[index].view_distance);
-            for (0..9) |neighbor| {
-                const at: Position = .{ .x = section.x + @as(i32, @intCast(neighbor % 3)) - 1, .z = section.z + @as(i32, @intCast(neighbor / 3)) - 1 };
-                if (chunk_horizon.contains(delivery, center, at) or !chunk_horizon.contains(keep, center, at)) continue;
-                if (self.hasSent(index, at)) self.markSent(index, at, false);
-            }
-        }
     }
 
     /// How far the player's visibility is solved: what its stream delivers, or is about to as
@@ -5312,62 +5266,6 @@ fn setVisibilitySnapshot(world: *section_visibility_world.World, index: usize, o
     view.origin = origin.*;
     view.ready = true;
     @memset(view.masks, mask);
-}
-
-test "columns stay loaded out to the client storage until an edit there makes them stale" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    // Matches ClientChunkCache.calculateStorageRange: max(2, view distance) + 3.
-    try std.testing.expectEqual(@as(i32, 5), Streaming.keepRadiusFor(1));
-    try std.testing.expectEqual(@as(i32, 35), Streaming.keepRadiusFor(32));
-    // View distance 1 keeps columns out to radius 5, an 11 by 11 grid.
-    const side = 11;
-    const columns = side * side;
-    try std.testing.expectEqual(@as(i32, side), Streaming.keepRadiusFor(1) * 2 + 1);
-    var records: [1]players.Players.Player = @splat(.{});
-    var subjects: players.Players = .{ .deps = undefined, .config = .{ .maximum = 1, .render_distance = 1 }, .spawn_world = 0, .records = &records, .dig_handlers = &.{} };
-    var streams: [1]Streaming.Stream = @splat(.{ .generation = 1, .setup = .streaming });
-    var views: [1]Streaming.View = .{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 772, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 } }};
-    var masks: [5][columns]u32 = @splat(@splat(0));
-    var receipts: [columns]lighting.Receipt = @splat(.{});
-    var sent: [(columns + 63) / 64]u64 = @splat(0);
-    var refresh = sent;
-    var streaming: Streaming = undefined;
-    streaming.config = .{};
-    streaming.deps = .{ .metrics = undefined, .players = &subjects, .chunks = undefined, .sessions = undefined, .packets = undefined, .worlds = undefined, .lighting = undefined, .blocks = undefined };
-    streaming.streams = &streams;
-    streaming.views = &views;
-    streaming.grid = .init(side);
-    streaming.order = try chunk_horizon.Order.init(std.testing.allocator, streaming.deliveryRadius(), 4);
-    defer std.testing.allocator.free(streaming.order.ranks);
-    streaming.occluded = &masks[0];
-    streaming.stale = &masks[1];
-    streaming.disclosed = &masks[2];
-    streaming.biome_disclosed = &masks[3];
-    streaming.painted = &masks[4];
-    streaming.light_receipts = .{ .entries = &receipts, .rules = @splat(1) };
-    streaming.sent = &sent;
-    streaming.refresh_bits = &refresh;
-    streaming.dirty_words = try .initEmpty(arena.allocator(), sent.len);
-    streaming.observers_index = try SpatialIndex.init(std.testing.allocator, views.len);
-    defer streaming.observers_index.deinit(std.testing.allocator);
-    streaming.tile = null;
-    const column: Streaming.Position = .{ .x = 1, .z = 0 };
-    streaming.markSent(0, column, true);
-    // Moving four chunks east takes the column out of delivery but not out of client storage.
-    const east: Streaming.Position = .{ .x = 4, .z = 0 };
-    var departing = chunk_horizon.Difference.init(streams[0].center, east, streaming.keepRadius());
-    while (departing.next()) |at| try std.testing.expect(!std.meta.eql(at, column));
-    streams[0].center = east;
-    views[0].center = east;
-    streaming.updateAudience(0);
-    try std.testing.expect(!chunk_horizon.contains(streaming.deliveryRadius(), east, column) and streaming.hasSent(0, column));
-    // Edits whose light cannot reach the column leave the client copy usable.
-    streaming.forgetKept(.{ .world = 0, .x = 4, .y = 0, .z = 0 });
-    try std.testing.expect(streaming.hasSent(0, column));
-    // An edit next to it may change its light, and it receives no deltas, so it is forgotten.
-    streaming.forgetKept(.{ .world = 0, .x = 2, .y = 0, .z = 0 });
-    try std.testing.expect(!streaming.hasSent(0, column));
 }
 
 test "light mail carries each patched section as it was and refuses what it has no room for" {
