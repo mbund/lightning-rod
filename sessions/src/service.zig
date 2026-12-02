@@ -31,6 +31,11 @@ pub const Instrumentation = struct {
     }
 };
 
+/// The most a packet holds decoded, as vanilla's clients take it (CompressionDecoder's
+/// MAXIMUM_UNCOMPRESSED_LENGTH). A packet past a page, as a chest of large items is, is written in
+/// a tick lane's room for one such, and goes into the log over several pages.
+pub const packet_bytes_max = 8 * 1024 * 1024;
+
 pub const Configuration = struct {
     connections: usize = 32,
     pages: usize = 32,
@@ -197,8 +202,8 @@ pub const Service = struct {
             const made = try allocator.create(staging_module.Staging);
             errdefer allocator.destroy(made);
             made.* = try .init(allocator, .{ .lanes = &.{
-                .{ .bytes = config.tick_pages * config.page_bytes, .role = .tick },
-                .{ .bytes = batch_max * config.page_bytes, .role = .background },
+                .{ .bytes = config.tick_pages * config.page_bytes + packet_bytes_max, .role = .tick },
+                .{ .bytes = batch_max * config.page_bytes + packet_bytes_max, .role = .background },
             } });
             break :owned made;
         } else null;
@@ -514,7 +519,7 @@ pub const Service = struct {
 
     pub fn reserve(self: *Service, length: usize) SendError!Packet {
         if (self.stopping.load(.acquire)) return error.Closed;
-        if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
+        if (length == 0 or length > packet_bytes_max) return error.InvalidPacketSize;
 
         return self.stage(.tick, length);
     }
@@ -551,7 +556,13 @@ pub const Service = struct {
     pub fn reserveBatch(self: *Service, lengths: []const usize, packets: []Packet) SendError!usize {
         assert(lengths.len == packets.len and packets.len <= batch_max);
         if (self.stopping.load(.acquire)) return error.Closed;
-        for (lengths) |length| if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
+        var large: usize = 0;
+        for (lengths) |length| {
+            if (length == 0 or length > packet_bytes_max) return error.InvalidPacketSize;
+            large += @intFromBool(length > self.config.page_bytes);
+        }
+        // A background lane holds a batch of a page each and one larger.
+        assert(large <= 1);
         for (lengths, packets) |length, *packet| packet.* = self.stage(.background, length);
         return packets.len;
     }
@@ -811,14 +822,22 @@ pub const Service = struct {
 
     pub fn send(self: *Service, comptime implementations: anytype, comptime Encoder: type, protocol: i32, recipient: network.Handle, arguments: anytype, maximum_bytes: usize) !void {
         try self.checkRecipients(&.{recipient});
-        var packet = try self.reserve(maximum_bytes);
-        defer packet.cancel();
         inline for (implementations) |Version| {
             if (protocol == Version.protocol_number) {
-                const bytes = try Encoder.write(Version, packet.bytes, arguments);
-                assert(bytes.ptr == packet.bytes.ptr);
-                assert(bytes.len <= packet.bytes.len);
-                return packet.publish(bytes.len, &.{recipient});
+                var capacity = maximum_bytes;
+                while (true) {
+                    var packet = try self.reserve(capacity);
+                    defer packet.cancel();
+                    const bytes = Encoder.write(Version, packet.bytes, arguments) catch |err| {
+                        // More than its sender thought it could be: written again with room for the most.
+                        if (err != error.EndOfStream or capacity == packet_bytes_max) return err;
+                        capacity = packet_bytes_max;
+                        continue;
+                    };
+                    assert(bytes.ptr == packet.bytes.ptr);
+                    assert(bytes.len <= packet.bytes.len);
+                    return packet.publish(bytes.len, &.{recipient});
+                }
             }
         }
         return error.UnsupportedProtocol;
@@ -1110,7 +1129,7 @@ pub const Service = struct {
             self.log.dropBefore(self.taken);
             return null;
         };
-        if (self.take_scratch.len == 0) self.take_scratch = self.log_arena.allocator().alloc(u8, self.config.page_bytes) catch unreachable;
+        if (self.take_scratch.len < packet_bytes_max) self.take_scratch = self.log_arena.allocator().alloc(u8, packet_bytes_max) catch unreachable;
         return .{ .bytes = entry.bytes.whole(self.take_scratch), .recipients = .{ .handles = entry.recipients, .len = entry.recipients.len }, .meta = entry.meta };
     }
 

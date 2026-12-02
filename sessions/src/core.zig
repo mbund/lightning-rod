@@ -104,7 +104,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                 const lanes = try owned.alloc(@typeInfo(@FieldType(sessions.Staging.Configuration, "lanes")).pointer.child, config.tick_threads + config.background_threads);
                 defer owned.free(lanes);
                 // A background batch holds a batch of packets of a page each.
-                for (lanes, 0..) |*lane, at| lane.* = if (at < config.tick_threads) .{ .bytes = config.tick_pages * maximum_packet, .role = .tick } else .{ .bytes = sessions.Service.batch_max * maximum_packet, .role = .background };
+                for (lanes, 0..) |*lane, at| lane.* = if (at < config.tick_threads) .{ .bytes = config.tick_pages * maximum_packet + sessions.packet_bytes_max, .role = .tick } else .{ .bytes = sessions.Service.batch_max * maximum_packet + sessions.packet_bytes_max, .role = .background };
                 self.staging = try .init(owned, .{ .lanes = lanes });
             }
             errdefer self.staging.deinit(owned);

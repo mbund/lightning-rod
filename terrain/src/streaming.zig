@@ -1835,10 +1835,19 @@ pub const Streaming = struct {
             const framed = if (record) |bound| bound + lighting.Data.maximumEncodedSize(@intCast(sections)) else null;
             // A column that outgrew what its frame declared reserves what it needed then.
             const needed = self.outgrown_needs.get(.{ .world = item.world, .x = item.at.x, .z = item.at.z });
-            const declared: ?usize = if (framed) |bound| @max(bound, needed orelse 0) else null;
+            const declared: ?usize = if (framed) |bound| @max(bound, needed orelse 0) else needed;
             if (declared == null) self.deliveries.page_reservations.add(1);
-            size.* = @min(service.config.page_bytes, declared orelse service.config.page_bytes);
+            size.* = @min(sessions.packet_bytes_max, declared orelse service.config.page_bytes);
             assert(size.* > 0);
+        }
+        // A lane holds a page a column and one past that: a column larger than a page goes alone.
+        for (reservation_sizes[0..count], 0..) |size, at| {
+            if (size <= service.config.page_bytes) continue;
+            pending[0] = pending[at];
+            reservation_sizes[0] = size;
+            self.deliveries.deferred_cold.add(count - 1);
+            count = 1;
+            break;
         }
         reserved = service.reserveBatch(reservation_sizes[0..count], reservations[0..count]) catch |err| switch (err) {
             error.Closed => return progressed,
@@ -2050,14 +2059,14 @@ pub const Streaming = struct {
                 if (fits) packet.limit(prepared.maximumSize());
                 break :encode prepared.writePacket(self.deps.packets, item.protocol, packet, definition) catch |err| {
                     if (fits) return err;
-                    if (outgrown(prepared.maximumSize(), packet.bytes.len, service.config.page_bytes) == .retry) {
+                    if (outgrown(prepared.maximumSize(), packet.bytes.len, sessions.packet_bytes_max) == .retry) {
                         self.deliveries.outgrown_reservations.add(1);
                         self.rememberNeed(item.world, item.at, prepared.maximumSize());
                         continue :columns;
                     }
-                    // Not even a whole page holds it, and no reservation is larger: the client
-                    // cannot be sent this column, so it cannot play here. Retried, it would be
-                    // read and encoded every tick for nothing.
+                    // Not even the most a client takes holds it: the client cannot be sent this
+                    // column, so it cannot play here. Retried, it would be read and encoded every
+                    // tick for nothing.
                     self.deliveries.oversized_columns.add(1);
                     std.log.warn("event=column_exceeds_page world={d} x={d} z={d} bound={d} page={d} error={t}", .{ item.world, item.at.x, item.at.z, prepared.maximumSize(), packet.bytes.len, err });
                     service.disconnect(self.views[item.owner].handle.?);

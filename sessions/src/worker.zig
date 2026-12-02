@@ -145,7 +145,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 }
 
                 for (endpoints[0..i]) |previous| if (previous == endpoint) return error.InvalidConfiguration;
-                maximum = @max(maximum, endpoint.framedBound(endpoint.config.page_bytes));
+                maximum = @max(maximum, endpoint.framedBound(@max(endpoint.config.page_bytes, @import("service.zig").packet_bytes_max)));
             }
 
             const instrumentation = try Instrumentation.init(config.metrics, "session.worker");

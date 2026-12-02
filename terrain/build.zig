@@ -82,6 +82,9 @@ pub fn build(b: *std.Build) void {
     const edit_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"edited light"} }));
     b.step("test-streaming-edits", "Verify light updates after block edits against a client model").dependOn(&edit_tests.step);
     test_step.dependOn(&edit_tests.step);
+    const large_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"a column larger than a page"} }));
+    b.step("test-streaming-large", "Verify a column past a page reaches its player").dependOn(&large_tests.step);
+    test_step.dependOn(&large_tests.step);
     const streaming_run = std.Build.Step.Run.create(b, "imported world streaming");
     b.step("build-streaming", "Compile the imported world streaming benchmark").dependOn(&streaming_bench.step);
     streaming_run.addArtifactArg(streaming_bench);

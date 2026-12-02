@@ -19,6 +19,7 @@ pub const LoginStep = protocol.LoginStep;
 pub const ConfigurationStep = protocol.ConfigurationStep;
 pub const PhaseScope = protocol.PhaseScope;
 pub const Configuration = service.Configuration;
+pub const packet_bytes_max = service.packet_bytes_max;
 pub const Event = service.Event;
 pub const Handle = networking.Handle;
 pub const Protocol = engine.Protocol;

@@ -522,3 +522,32 @@ test "input lent before a tick grows until the tick takes it" {
     try std.testing.expectEqual(@as(u32, 1), endpoint.releases[0].swap(0, .acquire));
     try std.testing.expect(!endpoint.extendInput(0, 4));
 }
+
+test "a packet past a page is written again with room for the most a client takes, and goes whole" {
+    var hooks: Hooks = .{};
+    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
+    defer endpoint.deinit();
+    const handle: network.Handle = .{ .index = 0, .generation = 1 };
+    endpoint.credit[0].store((@as(u64, 1) << 32) | service_module.Service.active, .release);
+    const Version = struct {
+        pub const protocol_number: i32 = 1;
+    };
+    const Large = struct {
+        pub fn write(comptime _: type, bytes: []u8, arguments: anytype) ![]u8 {
+            if (bytes.len < arguments.length) return error.EndOfStream;
+            for (bytes[0..arguments.length], 0..) |*byte, at| byte.* = @truncate(at *% 7);
+            return bytes[0..arguments.length];
+        }
+    };
+    // Three of the output log's pages, against a reservation of one packet page.
+    const length = 3 * 64 * 1024 + 5;
+    endpoint.beginTick();
+    try endpoint.send(.{Version}, Large, 1, handle, .{ .length = length }, 128);
+    try std.testing.expectError(error.EndOfStream, endpoint.send(.{Version}, Large, 1, handle, .{ .length = service_module.packet_bytes_max + 1 }, 128));
+    endpoint.endTick(true);
+    endpoint.flush();
+    const taken = endpoint.take().?;
+    try std.testing.expectEqual(@as(usize, length), taken.bytes.len);
+    for (taken.bytes, 0..) |byte, at| try std.testing.expectEqual(@as(u8, @truncate(at *% 7)), byte);
+    try std.testing.expect(endpoint.take() == null);
+}
