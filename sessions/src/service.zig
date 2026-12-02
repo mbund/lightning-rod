@@ -833,11 +833,6 @@ pub const Service = struct {
         return packets.len;
     }
 
-    /// Nobody lags as sends go: whoever is behind is sent everything in its turn.
-    pub fn lagging(_: *const Service, _: network.Handle) bool {
-        return false;
-    }
-
     pub fn send(self: *Service, comptime implementations: anytype, comptime Encoder: type, protocol: i32, recipient: network.Handle, arguments: anytype, maximum_bytes: usize) !void {
         try self.checkRecipients(&.{recipient});
         var packet = try self.reserve(maximum_bytes);

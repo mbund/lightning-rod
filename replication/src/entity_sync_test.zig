@@ -179,8 +179,7 @@ const Fixture = struct {
     /// The packets clients got, into what each knows.
     fn read(self: *Fixture) !void {
         while (self.service.take()) |packet| {
-            defer {
-            }
+            defer {}
             var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
             while (pieces.next()) |bytes| {
                 const header = try Client.readHeader(bytes);

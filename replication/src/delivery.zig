@@ -18,12 +18,10 @@ pub const Delivery = struct {
     /// Room for every player at once.
     targets: []sessions.Service.Target,
     deliveries: []sessions.Service.Delivery,
-    /// The players the last send was queued for or whose session closed, and those whose output
-    /// was full: as many as `reachedPlayers` and `missedPlayers` give.
+    /// The players the last send was queued for or whose session closed: as many as
+    /// `reachedPlayers` gives.
     reached: []usize,
     reached_count: usize = 0,
-    missed: []usize,
-    missed_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, players: *const Players, packets: *minecraft_packets.Packets, service: *sessions.Service) !Delivery {
         const count = players.records.len;
@@ -34,7 +32,6 @@ pub const Delivery = struct {
             .targets = try allocator.alloc(sessions.Service.Target, count),
             .deliveries = try allocator.alloc(sessions.Service.Delivery, count),
             .reached = try allocator.alloc(usize, count),
-            .missed = try allocator.alloc(usize, count),
         };
     }
 
@@ -50,7 +47,6 @@ pub const Delivery = struct {
             count += 1;
         }
         self.reached_count = 0;
-        self.missed_count = 0;
         return self.targets[0..count];
     }
 
@@ -87,18 +83,9 @@ pub const Delivery = struct {
         return self.reached[0..self.reached_count];
     }
 
-    /// Whom the last send missed, their output full: they are owed the state whole.
-    pub fn missedPlayers(self: *const Delivery) []const usize {
-        return self.missed[0..self.missed_count];
-    }
-
     /// The last send's reached players set in a row of words, one bit a player.
     pub fn markReached(self: *const Delivery, row: []usize) void {
         for (self.reachedPlayers()) |player| row[player / 64] |= @as(usize, 1) << @intCast(player % 64);
-    }
-
-    pub fn markMissed(self: *const Delivery, row: []usize) void {
-        for (self.missedPlayers()) |player| row[player / 64] |= @as(usize, 1) << @intCast(player % 64);
     }
 };
 
