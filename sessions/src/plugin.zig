@@ -18,13 +18,4 @@ pub const World = struct {
         if (Contract != *sessions.Service) @compileError("unsupported session endpoint service");
         return self.endpoint;
     }
-    pub fn beginTick(self: *World) void {
-        self.endpoint.beginTick();
-    }
-    pub fn endTick(self: *World, completed: bool) void {
-        self.endpoint.endTick(completed);
-    }
-    pub fn publish(self: *World) void {
-        self.endpoint.flush();
-    }
 };

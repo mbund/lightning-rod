@@ -369,7 +369,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         lightning_rod.plugin.configured(tps.Tps, .{}),
         lightning_rod.plugin.configured(Policy, .{}),
     });
-    const simulation = try Simulation.init(backing, io, &store, .{ .autosave = .{ .ticks = options.autosave }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation } });
+    const simulation = try Simulation.init(backing, io, &store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, service, sessions.Service.beginTick, sessions.Service.endAndFlush), .autosave = .{ .ticks = options.autosave }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation } });
     try simulation.initialize(plugins, .{ .metrics = &simulation.metrics });
     defer {
         simulation.close(.{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + 5 * std.time.ns_per_s } }) catch @panic("benchmark shutdown failed");

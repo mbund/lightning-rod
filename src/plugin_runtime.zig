@@ -46,23 +46,6 @@ pub fn initialize(comptime reserve: bool, instances: anytype, selections: @TypeO
     for (instruments, allocator.plugin_bytes) |instrument, bytes| instrument.persistent_bytes.set(bytes);
 }
 
-pub fn beginTick(instances: anytype) void {
-    const Selections = @TypeOf(instances.*).selections;
-    inline for (0..comptime selection.selectedCount(Selections)) |index| {
-        const Plugin = selection.selectedPlugin(selection.selectedType(Selections, index));
-        if (@hasDecl(Plugin, "beginTick")) instances.get(Plugin).beginTick();
-    }
-}
-
-pub fn endTick(instances: anytype, success: bool) void {
-    const Selections = @TypeOf(instances.*).selections;
-    inline for (0..comptime selection.selectedCount(Selections)) |offset| {
-        const index = comptime selection.selectedCount(Selections) - offset - 1;
-        const Plugin = selection.selectedPlugin(selection.selectedType(Selections, index));
-        if (@hasDecl(Plugin, "endTick")) instances.get(Plugin).endTick(success);
-    }
-}
-
 /// Why a plugin wants the server to stop after this tick, as one whose bounds are nearly reached:
 /// stopping between ticks checkpoints what the next might not finish. The first plugin's asking.
 pub fn stopReason(instances: anytype) ?anyerror {
@@ -72,14 +55,6 @@ pub fn stopReason(instances: anytype) ?anyerror {
         if (@hasDecl(Plugin, "stopReason")) if (instances.get(Plugin).stopReason()) |reason| return reason;
     }
     return null;
-}
-
-pub fn publish(instances: anytype) void {
-    const Selections = @TypeOf(instances.*).selections;
-    inline for (0..comptime selection.selectedCount(Selections)) |index| {
-        const Plugin = selection.selectedPlugin(selection.selectedType(Selections, index));
-        if (@hasDecl(Plugin, "publish")) instances.get(Plugin).publish();
-    }
 }
 
 pub fn tick(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instruments: []Instruments, io: std.Io, transaction: storage.Transaction) !void {

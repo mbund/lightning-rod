@@ -101,3 +101,26 @@ pub const ThreadedTerrain = struct {
         }
     }
 };
+
+/// What the terrain thread is handed as a tick ends: the views, the block changes and the light the
+/// tick made, then the thread woken. Last in the tick, after what the tick changed is written.
+pub const TickEnd = struct {
+    pub const id = "lightning_rod:terrain_tick_end";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct { streaming: *Streaming, blocks: *BlockSynchronization };
+
+    deps: Dependencies,
+
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*TickEnd {
+        const self = try allocator.create(TickEnd);
+        self.* = .{ .deps = deps };
+        return self;
+    }
+
+    pub fn tick(self: *TickEnd) void {
+        self.deps.blocks.endTick(true);
+        self.deps.streaming.endTick(true);
+        self.deps.streaming.publish();
+        self.deps.blocks.publish();
+    }
+};

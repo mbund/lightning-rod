@@ -1318,6 +1318,12 @@ pub const Service = struct {
         self.instruments.input_pending.set(0);
     }
 
+    /// The tick's end, as the simulation's boundary: what it sent may be read.
+    pub fn endAndFlush(self: *Service, completed: bool) void {
+        self.endTick(completed);
+        self.flush();
+    }
+
     pub fn endTick(self: *Service, completed: bool) void {
         assert(self.tick_active);
 

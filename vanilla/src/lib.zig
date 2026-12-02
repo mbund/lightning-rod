@@ -35,6 +35,7 @@ const ChatCommands = commands.chat_commands.ChatCommands;
 const Lighting = @import("terrain").lighting.Lighting;
 const Streaming = @import("terrain").streaming.Streaming;
 const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
+pub const TerrainTickEnd = @import("terrain").terrain.TickEnd;
 const RecordWorkspaces = records.Workspaces;
 
 pub const smelting = @import("vanilla_crafting").smelting;
@@ -282,6 +283,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(ItemReplication, ItemReplication.Configuration{}),
     // Last, so what the tick changed is in the store as it ends.
     lightning_rod.plugin.configured(BlockWrites, .{}),
+    // The terrain thread is handed what the tick made once it is all written.
+    lightning_rod.plugin.configured(TerrainTickEnd, .{}),
 });
 
 pub fn plugins() @TypeOf(defaults) {

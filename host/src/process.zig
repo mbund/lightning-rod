@@ -140,6 +140,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             self.descriptors = try allocator.alloc(i32, self.network.core.worker.engine.connections.len + 1);
             errdefer allocator.free(self.descriptors);
             var configuration = options.simulation;
+            configuration.boundary = lightning_rod.Boundary.init(sessions.Service, self.network.core.routing.endpoints[0], sessions.Service.beginTick, sessions.Service.endAndFlush);
             configuration.metrics.parent = registry;
             const simulation_allocator = self.simulation_allocator;
             self.simulation = try Simulation.init(simulation_allocator, process_init.io, self.store, configuration);

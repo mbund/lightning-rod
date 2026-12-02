@@ -120,6 +120,7 @@ pub const Island = struct {
                 const plugins = try selections(self.content, .{ .catalog = self.catalog, .routing = self.routing, .index = self.index }, self.chat, self.record_resources, self.delivery, self.wakeup, &self.request);
                 self.simulation = try Simulation.init(allocator, self.io, self.worlds.space.store, .{
                     .scratch = scratch,
+                    .boundary = lightning_rod.Boundary.init(sessions.Service, self.routing.endpoints[self.index], sessions.Service.beginTick, sessions.Service.endAndFlush),
                     .scope = &self.scope.?,
                 });
                 const simulation = self.simulation.?;

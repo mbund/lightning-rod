@@ -17,8 +17,29 @@ pub const Autosave = struct {
     ticks: ?u32 = 20,
 };
 
+/// What a tick lies between, outside the plugins: whoever sends takes the tick's input as it begins,
+/// and sends what it made as it ends, whether it was done or failed.
+pub const Boundary = struct {
+    context: *anyopaque,
+    begin: *const fn (*anyopaque) void,
+    end: *const fn (*anyopaque, bool) void,
+
+    pub fn init(comptime Context: type, context: *Context, comptime begin: fn (*Context) void, comptime end: fn (*Context, bool) void) Boundary {
+        const Adapter = struct {
+            fn beginning(raw: *anyopaque) void {
+                begin(@ptrCast(@alignCast(raw)));
+            }
+            fn ending(raw: *anyopaque, completed: bool) void {
+                end(@ptrCast(@alignCast(raw)), completed);
+            }
+        };
+        return .{ .context = context, .begin = Adapter.beginning, .end = Adapter.ending };
+    }
+};
+
 pub const Configuration = struct {
     autosave: Autosave = .{},
+    boundary: ?Boundary = null,
     /// The caller commits scoped simulations together after staging every checkpoint.
     scope: ?*storage.Scope = null,
     memory_bytes: usize = std.math.maxInt(usize),
@@ -59,6 +80,7 @@ pub fn Simulation(comptime Selections: type) type {
         completed_tick: u64,
         saved_tick: u64,
         autosave: Autosave,
+        boundary: ?Boundary,
         save_requested: Checkpoint = .{},
         closing: lifecycle.Closing = undefined,
         closing_slots: [closing_tokens]std.atomic.Value(bool) = undefined,
@@ -100,6 +122,7 @@ pub fn Simulation(comptime Selections: type) type {
                 .completed_tick = if (configuration.scope) |scope| scope.tick else store.lastTick(),
                 .saved_tick = if (configuration.scope) |scope| scope.tick else store.lastTick(),
                 .autosave = configuration.autosave,
+                .boundary = configuration.boundary,
             };
             errdefer self.metrics.deinit();
             errdefer self.permanent.deinit();
@@ -155,9 +178,9 @@ pub fn Simulation(comptime Selections: type) type {
             const next_tick = try std.math.add(u64, self.completed_tick, 1);
 
             self.temporary.reset();
-            runtime.beginTick(&self.instances);
+            if (self.boundary) |boundary| boundary.begin(boundary.context);
             var tick_finished = false;
-            defer if (!tick_finished) runtime.endTick(&self.instances, false);
+            defer if (!tick_finished) if (self.boundary) |boundary| boundary.end(boundary.context, false);
             try runtime.tick(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction);
             try transaction.progress();
             const scheduled = if (self.autosave.ticks) |interval| next_tick - self.saved_tick >= interval else false;
@@ -166,9 +189,8 @@ pub fn Simulation(comptime Selections: type) type {
                 self.save_requested.requested = true;
                 if (self.scope == null) try self.checkpoint(next_tick, true);
             }
-            runtime.endTick(&self.instances, true);
+            if (self.boundary) |boundary| boundary.end(boundary.context, true);
             tick_finished = true;
-            runtime.publish(&self.instances);
             self.temporary.reset();
             self.state = .ready;
             assert((if (self.scope) |scope| scope.tick else self.storage.lastTick()) == self.saved_tick);
@@ -203,7 +225,6 @@ pub fn Simulation(comptime Selections: type) type {
                 self.state = .failed;
             }
             try self.transaction.progress();
-            runtime.publish(&self.instances);
         }
 
         pub fn checkpointNow(self: *Self) !void {

@@ -140,6 +140,8 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         .inherited_listener = try host.inheritedListener(init),
         .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = args.port } },
         .endpoints = &endpoint_configurations,
+        // The worlds tick on this thread, and each has a terrain thread of its own that sends.
+        .background_threads = plugins.len,
     }, .{ .memory = &memory, .metrics = &network_registry });
     defer network.deinit();
     var network_exporter = try lightning_rod.metrics.Exporter.init(allocator, init.io, &network_registry, metrics_export, plugins.len, &.{});
@@ -178,7 +180,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         errdefer if (initialized <= index) registries[index].deinit();
         stores[index] = try .init(allocator, init.io, .{ .path = paths[index], .metrics = &registries[index] });
         errdefer if (initialized <= index) stores[index].deinit();
-        worlds[index] = try Simulation.init(allocator, init.io, &stores[index], .{ .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .parent = &registries[index] }, .autosave = config.autosave });
+        worlds[index] = try Simulation.init(allocator, init.io, &stores[index], .{ .boundary = lightning_rod.Boundary.init(sessions.Service, endpoints[index], sessions.Service.beginTick, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .parent = &registries[index] }, .autosave = config.autosave });
         const world = worlds[index];
         errdefer if (initialized <= index) {
             world.close(host.timing.shutdownDeadline(init.io)) catch {};
