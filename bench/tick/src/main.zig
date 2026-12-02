@@ -69,6 +69,8 @@ const Options = struct {
     samples: usize = 3,
     instrumentation: bool = true,
     detail: bool = false,
+    /// Ticks between checkpoints, none if null, as the server autosaves.
+    autosave: ?u32 = null,
     paced: bool = false,
     /// Cows on a grid around the players, settled before measuring.
     cows: usize = 0,
@@ -367,7 +369,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         lightning_rod.plugin.configured(tps.Tps, .{}),
         lightning_rod.plugin.configured(Policy, .{}),
     });
-    const simulation = try Simulation.init(backing, io, &store, .{ .autosave = .{ .ticks = null }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation } });
+    const simulation = try Simulation.init(backing, io, &store, .{ .autosave = .{ .ticks = options.autosave }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation } });
     try simulation.initialize(plugins, .{ .metrics = &simulation.metrics });
     defer {
         simulation.close(.{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + 5 * std.time.ns_per_s } }) catch @panic("benchmark shutdown failed");
@@ -736,7 +738,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             if (operations != 0) try writer.print("  {s} {d:.2} /tick\n", .{ after.name, @as(f64, @floatFromInt(operations)) / @as(f64, @floatFromInt(ticks)) });
             continue;
         }
-        if (after.kind != .timer or !std.mem.endsWith(u8, after.name, ".tick")) continue;
+        if (after.kind != .timer or !(std.mem.endsWith(u8, after.name, ".tick") or std.mem.endsWith(u8, after.name, ".checkpoint"))) continue;
         const calls = after.count - previous.count;
         if (calls == 0) continue;
         try writer.print("  {s} {d:.2} us/tick\n", .{ after.name, @as(f64, @floatFromInt(after.total - previous.total)) / @as(f64, @floatFromInt(ticks)) / 1000 });
@@ -897,6 +899,8 @@ pub fn main(init: std.process.Init) !void {
             options.vanilla_item_sync = true;
         } else if (std.mem.eql(u8, argument, "--relative-digests")) {
             options.relative_digests = true;
+        } else if (std.mem.startsWith(u8, argument, "--autosave=")) {
+            options.autosave = try std.fmt.parseInt(u32, argument[11..], 10);
         } else if (std.mem.startsWith(u8, argument, "--item-checkpoints=")) {
             options.item_checkpoints = try std.fmt.parseInt(usize, argument[19..], 10);
         } else if (std.mem.eql(u8, argument, "--stream")) {
