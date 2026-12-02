@@ -5,6 +5,7 @@ const Edit = @import("world_blocks").Edit;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const players = @import("players").players;
 const block_sync = @import("terrain").block_sync;
+const block_changes = @import("terrain").block_changes;
 const chunks = @import("chunks");
 const worlds = @import("worlds");
 const BlockActions = @import("block_actions.zig").BlockActions;
@@ -21,7 +22,7 @@ pub const Doors = struct {
         world_blocks: *WorldBlocks,
         players: *players.Players,
         worlds: *worlds.Worlds,
-        synchronization: *block_sync.BlockSynchronization,
+        synchronization: *block_changes.BlockChanges,
     };
 
     deps: Dependencies,
@@ -56,7 +57,7 @@ pub const Doors = struct {
         }
 
         if (request.action == .place) {
-            self.deps.synchronization.correct(world, top);
+            try self.deps.synchronization.correct(world, top);
             if (bottom.y == minimum_y) return .denied;
 
             var positions: [5]chunks.Position = undefined;

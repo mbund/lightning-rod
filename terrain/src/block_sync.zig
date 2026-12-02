@@ -8,6 +8,7 @@ const worlds = @import("worlds");
 const wire_1_21_5 = @import("wire_1_21_5");
 const Players = @import("players").players.Players;
 const Streaming = @import("streaming.zig").Streaming;
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const game_data = @import("game_data");
 const section_hull = @import("occlusion").section_hull;
 
@@ -31,6 +32,9 @@ pub const BlockSynchronization = struct {
         sessions: *sessions.Service,
         packets: *packets.Packets,
         worlds: *worlds.Worlds,
+        /// Blocks in memory, whose changes the tick sends to those whose view it had: see
+        /// `block_changes`. Without it every change is sent from here.
+        world_blocks: ?*WorldBlocks = null,
     };
 
     const Observer = struct {
@@ -115,6 +119,8 @@ pub const BlockSynchronization = struct {
     const Delta = struct {
         section: chunks.Section = undefined,
         live: bool = false,
+        /// Changed in memory, so the tick sent it to those it knew held it.
+        told: bool = false,
     };
 
     const Changes = struct {
@@ -124,6 +130,9 @@ pub const BlockSynchronization = struct {
         masks: [][64]u64,
         index: std.AutoHashMapUnmanaged(chunks.Section, usize),
         count: usize = 0,
+        /// The ticks streaming had seen as the tick's sends read what players hold: those it knew of
+        /// were sent what was told.
+        ticks: u64 = std.math.maxInt(u64),
         full_players: bit_sets.Matrix,
         full_states: []State,
         acknowledgments: []Acknowledgment,
@@ -149,6 +158,7 @@ pub const BlockSynchronization = struct {
         fn clear(self: *Changes) void {
             if (self.count != 0) self.index.clearRetainingCapacity();
             self.count = 0;
+            self.ticks = std.math.maxInt(u64);
             self.acknowledging.clear();
             if (!self.full_players.row(0).view().any()) return;
             var dirty = self.dirty_words.iterator(.{});
@@ -157,15 +167,16 @@ pub const BlockSynchronization = struct {
             self.full_players.row(0).clear();
         }
 
-        fn append(self: *Changes, section: chunks.Section, mask: *const [64]u64) bool {
+        fn append(self: *Changes, section: chunks.Section, mask: *const [64]u64, told: bool) bool {
             assert(self.count == self.index.count() and self.count <= self.entries.len);
             if (self.index.get(section)) |at| {
                 for (&self.masks[at], mask) |*target, source| target.* |= source;
+                self.entries[at].told = self.entries[at].told and told;
                 return true;
             }
             if (self.count == self.entries.len) return false;
             const at = self.count;
-            self.entries[at] = .{ .section = section, .live = true };
+            self.entries[at] = .{ .section = section, .live = true, .told = told };
             self.masks[at] = mask.*;
             self.index.putAssumeCapacity(section, at);
             self.count += 1;
@@ -364,13 +375,15 @@ pub const BlockSynchronization = struct {
         if (section.y < minimum or section.y >= minimum + @as(i32, @intCast(world.dimension.sectionCount()))) return;
         var mask: [64]u64 = @splat(0);
         for (edits) |edit| mask[edit.index / 64] |= @as(u64, 1) << @intCast(edit.index % 64);
-        if (self.hull) self.exposeNeighbors(section, edits, &mask);
-        if (!self.staged.append(section, &mask)) self.staged.overflow(section, self.deps.players, self.side);
+        // Told of on the tick's thread as the store is written: whether the tick sent it is known here.
+        const told = if (self.deps.world_blocks) |loaded| loaded.place(section.world, section.x, section.y, section.z) != null else false;
+        if (self.hull) self.exposeNeighbors(section, edits, &mask, told);
+        if (!self.staged.append(section, &mask, told)) self.staged.overflow(section, self.deps.players, self.side);
     }
 
     /// An edit that leaves a non-occluder exposes its six face neighbours, which clients may
     /// hold as hull filler. Their true states join the delta.
-    fn exposeNeighbors(self: *BlockSynchronization, section: chunks.Section, edits: []const chunks.BlockEdit, mask: *[64]u64) void {
+    fn exposeNeighbors(self: *BlockSynchronization, section: chunks.Section, edits: []const chunks.BlockEdit, mask: *[64]u64, told: bool) void {
         var others: [6]Exposed = undefined;
         exposure(section, edits, mask, &others);
         const world = self.deps.worlds.get(section.world) orelse return;
@@ -378,7 +391,7 @@ pub const BlockSynchronization = struct {
         for (&others) |*other| {
             if (!other.used) continue;
             if (other.section.y < minimum or other.section.y >= minimum + @as(i32, @intCast(world.dimension.sectionCount()))) continue;
-            if (!self.staged.append(other.section, &other.mask)) self.staged.overflow(other.section, self.deps.players, self.side);
+            if (!self.staged.append(other.section, &other.mask, told)) self.staged.overflow(other.section, self.deps.players, self.side);
         }
     }
 
@@ -507,7 +520,7 @@ pub const BlockSynchronization = struct {
         self.selections.row(0).insert(index);
     }
 
-    fn changedOwned(self: *BlockSynchronization, section: chunks.Section, mask: *const [64]u64) void {
+    fn changedOwned(self: *BlockSynchronization, section: chunks.Section, mask: *const [64]u64, told: bool, ticks: u64) void {
         const world = self.deps.worlds.get(section.world) orelse return;
         const minimum = world.dimension.minimumSection();
         if (section.y < minimum or section.y >= minimum + @as(i32, @intCast(world.dimension.sectionCount()))) return;
@@ -527,6 +540,8 @@ pub const BlockSynchronization = struct {
             }
 
             assert(player.world == section.world);
+            // The tick sent it to this player, who held the column as far as it knew.
+            if (told and self.deps.streaming.deliveredBy(index, .{ .x = section.x, .z = section.z }, ticks)) continue;
             observer.queue(bit / 64, flag, true);
             self.selections.row(0).insert(index);
             interested = true;
@@ -585,13 +600,16 @@ pub const BlockSynchronization = struct {
         const published = self.published;
         published.mutex.lockUncancelable(self.native_io);
         defer published.mutex.unlock(self.native_io);
+        // What the tick sent of these it sent to those its view, as of this many ticks, held.
+        self.staged.ticks = self.deps.streaming.published.ticks;
         var updated = self.staged.count != 0 or self.staged.full_players.row(0).view().any() or self.staged.acknowledging.count != 0;
         if (published.changes.count == 0 and !published.changes.full_players.row(0).view().any() and published.changes.acknowledging.count == 0) {
             std.mem.swap(Changes, &self.staged, &published.changes);
         } else {
             for (self.staged.entries[0..self.staged.count], self.staged.masks[0..self.staged.count]) |entry, *mask|
-                if (!published.changes.append(entry.section, mask)) published.changes.overflow(entry.section, self.deps.players, self.side);
+                if (!published.changes.append(entry.section, mask, entry.told)) published.changes.overflow(entry.section, self.deps.players, self.side);
             published.changes.merge(&self.staged);
+            published.changes.ticks = @min(published.changes.ticks, self.staged.ticks);
         }
         self.staged.clear();
         for (self.deps.players.activeSlots()) |index| self.tracked_views.insert(index);
@@ -658,7 +676,7 @@ pub const BlockSynchronization = struct {
         defer cpu.end();
         if (!self.receive()) return false;
         for (self.incoming.entries[0..self.incoming.count], self.incoming.masks[0..self.incoming.count]) |entry, *mask|
-            self.changedOwned(entry.section, mask);
+            self.changedOwned(entry.section, mask, entry.told, self.incoming.ticks);
         var dirty = self.incoming.dirty_words.iterator(.{});
         while (dirty.next()) |at| {
             const index = at / self.words;
@@ -1177,12 +1195,12 @@ test "block change overflow retains only affected section bits and merges genera
     const c: chunks.Section = .{ .world = 1, .x = 2, .y = -4, .z = 0 };
     var mask: [64]u64 = @splat(0);
     mask[0] = 1;
-    try std.testing.expect(first.append(a, &mask));
-    try std.testing.expect(first.append(b, &mask));
+    try std.testing.expect(first.append(a, &mask, false));
+    try std.testing.expect(first.append(b, &mask, false));
     mask[0] = 2;
-    try std.testing.expect(first.append(a, &mask));
+    try std.testing.expect(first.append(a, &mask, false));
     try std.testing.expectEqual(@as(u64, 3), first.masks[first.index.get(a).?][0]);
-    try std.testing.expect(!first.append(c, &mask));
+    try std.testing.expect(!first.append(c, &mask, false));
     first.mark(0, .{ .generation = 1, .life = 2, .world = 1 }, 65);
     first.mark(1, .{ .generation = 1, .life = 2, .world = 1 }, 130);
     try std.testing.expectEqual(@as(usize, 2), first.dirty_words.count());
@@ -1220,7 +1238,7 @@ test "a saturated block queue marks only the changed section for matching viewer
     mask[0] = 1;
     for (0..3) |index| {
         const section: chunks.Section = .{ .world = 1, .x = @intCast(index), .y = -4, .z = 0 };
-        if (!changes.append(section, &mask)) changes.overflow(section, &players, side);
+        if (!changes.append(section, &mask, false)) changes.overflow(section, &players, side);
     }
     var marked: usize = 0;
     for (changes.full_bits) |bits| marked += @popCount(bits);
@@ -1245,7 +1263,7 @@ test "block publication waits for visibility from the same completed tick" {
         .epoch = 2,
     };
     const changed: chunks.Section = .{ .world = 0, .x = 1, .y = 3, .z = 1 };
-    try std.testing.expect(published.changes.append(changed, &all_blocks));
+    try std.testing.expect(published.changes.append(changed, &all_blocks, false));
     var blocks: BlockSynchronization = undefined;
     blocks.native_io = std.testing.io;
     blocks.published = &published;
@@ -1264,11 +1282,11 @@ test "block publication waits for visibility from the same completed tick" {
     try std.testing.expectEqual(changed, blocks.incoming.entries[0].section);
 }
 
-const Exposed = struct { section: chunks.Section, mask: [64]u64, used: bool };
+pub const Exposed = struct { section: chunks.Section, mask: [64]u64, used: bool };
 
 /// Adds the face neighbours of every edit that leaves a non-occluder: inside `section` to
 /// `mask`, across a face to the matching entry of `others`.
-fn exposure(section: chunks.Section, edits: []const chunks.BlockEdit, mask: *[64]u64, others: *[6]Exposed) void {
+pub fn exposure(section: chunks.Section, edits: []const chunks.BlockEdit, mask: *[64]u64, others: *[6]Exposed) void {
     for (others) |*other| other.used = false;
     for (edits) |edit| {
         if (game_data.physics.rendering(edit.state).occluder) continue;

@@ -36,6 +36,7 @@ const Lighting = @import("terrain").lighting.Lighting;
 const Streaming = @import("terrain").streaming.Streaming;
 const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 pub const TerrainTickEnd = @import("terrain").terrain.TickEnd;
+pub const BlockChanges = @import("terrain").block_changes.BlockChanges;
 const RecordWorkspaces = records.Workspaces;
 
 pub const smelting = @import("vanilla_crafting").smelting;
@@ -253,6 +254,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(PlayerDamage, .{}),
     lightning_rod.plugin.configured(FallDamage, .{}),
     lightning_rod.plugin.configured(BlockSynchronization, BlockSynchronization.Configuration{}),
+    // What players' packets changed goes out in their tick, as vanilla's step 8 sends it.
+    lightning_rod.plugin.configured(BlockChanges, .{}),
     lightning_rod.plugin.configured(ItemUse, .{}),
     lightning_rod.plugin.configured(Doors, Doors.Configuration{}),
     lightning_rod.plugin.configured(Mining, Mining.Configuration{}),

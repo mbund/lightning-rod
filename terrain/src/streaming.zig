@@ -602,6 +602,9 @@ pub const Streaming = struct {
     disclosed: []u32,
     /// Completed chunk packets per column slot. Hull corrections follow each delivery.
     column_deliveries: []u32,
+    /// The ticks seen as each column was last delivered, which tells whether the tick's view of
+    /// what players hold had it: see `deliveredBy`.
+    delivered_at: []u64,
     painted: []u32,
     biome_disclosed: []u32,
     light_receipts: lighting.Receipts,
@@ -833,6 +836,8 @@ pub const Streaming = struct {
         @memset(disclosed, 0);
         const column_deliveries = try allocator.alloc(u32, occluded.len);
         @memset(column_deliveries, 0);
+        const delivered_at = try allocator.alloc(u64, occluded.len);
+        @memset(delivered_at, 0);
         const biome_disclosed = try allocator.alloc(u32, occluded.len);
         @memset(biome_disclosed, 0);
         const light_receipts = try lighting.Receipts.init(allocator, occluded.len, deps.lighting.rules);
@@ -877,6 +882,7 @@ pub const Streaming = struct {
             .stale = stale,
             .disclosed = disclosed,
             .column_deliveries = column_deliveries,
+            .delivered_at = delivered_at,
             .painted = try allocator.dupe(u32, stale),
             .biome_disclosed = biome_disclosed,
             .light_receipts = light_receipts,
@@ -2139,6 +2145,7 @@ pub const Streaming = struct {
                 self.stale[slot] = 0;
                 self.disclosed[slot] = item.disclosure & ((@as(u32, 1) << @intCast(self.streams[handle.index].section_count)) - 1);
                 self.column_deliveries[slot] +%= 1;
+                self.delivered_at[slot] = self.ticks_seen;
                 self.clearRefresh(handle.index, item.at);
                 self.markSent(handle.index, item.at, true);
                 const stream = &self.streams[handle.index];
@@ -3463,6 +3470,13 @@ pub const Streaming = struct {
             return biome;
         }
         return source.biome orelse self.config.fallback_biome;
+    }
+
+    /// Whether the view of what players hold the tick took as `ticks` was reached had this column for
+    /// the player for certain: a delivery is published after it is sent, and seen at the next capture
+    /// or the one after.
+    pub fn deliveredBy(self: *const Streaming, index: usize, at: Position, ticks: u64) bool {
+        return self.hasSent(index, at) and self.delivered_at[self.columnIndex(index, at)] + 2 <= ticks;
     }
 
     /// Changes whenever a chunk packet for the column completes for this player.

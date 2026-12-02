@@ -18,7 +18,7 @@ const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const Input = @import("players").input.Input;
 const Items = @import("vanilla_items").items.Items;
 const ItemActions = @import("vanilla_items").item_actions.ItemActions;
-const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
+const BlockChanges = @import("terrain").block_changes.BlockChanges;
 const replaceable = @import("replaceable.zig");
 const fluids = @import("fluids.zig");
 
@@ -42,7 +42,7 @@ pub const Placement = struct {
         worlds: *worlds.Worlds,
         chunks: *Chunks,
         world_blocks: *WorldBlocks,
-        blocks: *BlockSynchronization,
+        blocks: *BlockChanges,
         actions: *block_actions.BlockActions,
         item_actions: *ItemActions,
     };
@@ -105,7 +105,7 @@ pub const Placement = struct {
                 .hit = place,
             });
             if (used != .pass) {
-                if (used == .denied) self.deps.blocks.correct(player.world, clicked);
+                if (used == .denied) try self.deps.blocks.correct(player.world, clicked);
                 return;
             }
         }
@@ -200,7 +200,7 @@ pub const Placement = struct {
         };
 
         if (!allowed) {
-            self.deps.blocks.correct(player.world, pos);
+            try self.deps.blocks.correct(player.world, pos);
             self.deps.menus.changed(index);
             return;
         }

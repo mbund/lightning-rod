@@ -2,7 +2,7 @@ const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const protocols = @import("protocols");
 const BlockEdit = @import("chunks").BlockEdit;
-const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
+const BlockChanges = @import("terrain").block_changes.BlockChanges;
 const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 const SectionEdits = @import("chunks").SectionEdits;
@@ -13,7 +13,6 @@ const sessions = @import("sessions");
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(BlockSynchronization, .{ .delta_sections = 2 }),
             lightning_rod.plugin.configured(Streaming, .{ .occlusion = false }),
         }),
         lightning_rod.plugin.configured(Probe, .{}),
@@ -28,16 +27,18 @@ const Probe = struct {
         chunks: *Chunks,
         control: *e2e.Control,
         players: *Players,
-        synchronization: *BlockSynchronization,
+        changes: *BlockChanges,
     };
     const clock_ticks = 64;
 
     deps: Dependencies,
+    burst_blocks: u64 = 0,
+    burst_sections: u64 = 0,
     single_blocks: u64 = 0,
-    single_full: u64 = 0,
+    single_sections: u64 = 0,
     clock_left: u16 = 0,
     clock_blocks: u64 = 0,
-    clock_full: u64 = 0,
+    clock_sections: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Probe {
         const self = try allocator.create(Probe);
@@ -51,14 +52,14 @@ const Probe = struct {
         if (player.stage != .ready or !player.loaded) return .unhandled;
         if (std.mem.eql(u8, text, "blocks_clock")) {
             self.clock_left = clock_ticks;
-            self.clock_blocks = self.deps.synchronization.blocks.load(.acquire);
-            self.clock_full = self.deps.synchronization.full_sections.load(.acquire);
+            self.clock_blocks = self.deps.changes.blocks;
+            self.clock_sections = self.deps.changes.sections;
             return .handled;
         }
 
         if (std.mem.eql(u8, text, "blocks_clock_check")) {
-            const sent = self.deps.synchronization.blocks.load(.acquire) - self.clock_blocks;
-            if (self.clock_left != 0 or sent < clock_ticks or sent > 2 * clock_ticks or self.deps.synchronization.full_sections.load(.acquire) != self.clock_full)
+            const sent = self.deps.changes.blocks - self.clock_blocks;
+            if (self.clock_left != 0 or sent < clock_ticks or sent > 2 * clock_ticks or self.deps.changes.sections != self.clock_sections)
                 return error.BlockClockAmplification;
             std.log.info("event=block_clock_verified ticks={d} encoded_blocks={d}", .{ clock_ticks, sent });
             try self.deps.control.send(handle, "Block clock verified");
@@ -66,6 +67,8 @@ const Probe = struct {
         }
 
         if (std.mem.eql(u8, text, "blocks_burst")) {
+            self.burst_blocks = self.deps.changes.blocks;
+            self.burst_sections = self.deps.changes.sections;
             var edits: [4096]BlockEdit = undefined;
             var sections: [125]SectionEdits = undefined;
 
@@ -89,8 +92,8 @@ const Probe = struct {
         }
 
         if (std.mem.eql(u8, text, "blocks_single")) {
-            self.single_blocks = self.deps.synchronization.blocks.load(.acquire);
-            self.single_full = self.deps.synchronization.full_sections.load(.acquire);
+            self.single_blocks = self.deps.changes.blocks;
+            self.single_sections = self.deps.changes.sections;
             try self.deps.chunks.setBlocks(.{ .world = 0, .x = std.math.maxInt(i32), .y = 4, .z = std.math.minInt(i32) }, &.{.{ .index = 0, .state = protocols.registry.block_stone_default_state }});
             const gold: u16 = @intCast(protocols.registry.blockStateId("minecraft:gold_block").?);
 
@@ -99,10 +102,14 @@ const Probe = struct {
         }
 
         if (std.mem.eql(u8, text, "blocks_check")) {
-            const sync = self.deps.synchronization;
-            if (sync.evictions.load(.acquire) == 0 or sync.full_sections.load(.acquire) == 0 or sync.full_sections.load(.acquire) != self.single_full or sync.blocks.load(.acquire) - self.single_blocks > 2)
+            const changes = self.deps.changes;
+            // The burst went as one section update a section, the single edits as one block update.
+            const burst_blocks = self.single_blocks - self.burst_blocks;
+            const burst_sections = self.single_sections - self.burst_sections;
+            const single_blocks = changes.blocks - self.single_blocks;
+            if (burst_blocks < 125 * 4096 or burst_sections < 125 or single_blocks == 0 or single_blocks > 2 or changes.sections != self.single_sections)
                 return error.BlockSynchronizationAccounting;
-            std.log.info("event=block_sync_verified evictions={d} full_sections={d} packets={d} blocks={d} final_edit_blocks={d} backpressured={d}", .{ sync.evictions.load(.acquire), sync.full_sections.load(.acquire), sync.packets.load(.acquire), sync.blocks.load(.acquire), sync.blocks.load(.acquire) - self.single_blocks, sync.backpressured.load(.acquire) });
+            std.log.info("event=block_sync_verified burst_blocks={d} burst_sections={d} single_blocks={d}", .{ burst_blocks, burst_sections, single_blocks });
             try self.deps.control.send(handle, "Block synchronization verified");
             return .handled;
         }

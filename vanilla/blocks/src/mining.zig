@@ -13,7 +13,7 @@ const WorldBlocks = @import("world_blocks").WorldBlocks;
 const metrics = @import("metrics");
 const wire_1_21_5 = @import("wire_1_21_5");
 const packets = @import("minecraft_packets");
-const block_sync = @import("terrain").block_sync;
+const block_changes = @import("terrain").block_changes;
 const block_actions = @import("block_actions.zig");
 const entities = @import("entities");
 const chunks = @import("chunks");
@@ -71,7 +71,7 @@ pub const Mining = struct {
         loot: *BlockLoot,
         dropped: *ItemEntities,
         experience: *Experience,
-        blocks: *block_sync.BlockSynchronization,
+        blocks: *block_changes.BlockChanges,
         actions: *block_actions.BlockActions,
     };
 
@@ -382,7 +382,7 @@ pub const Mining = struct {
                             };
                         }
                         if (!admitted or !self.deps.experience.canAward(experience)) {
-                            self.deps.blocks.correct(player.world, position);
+                            try self.deps.blocks.correct(player.world, position);
                             state.active = false;
                             state.finishing = false;
                             state.complete = false;
@@ -400,7 +400,7 @@ pub const Mining = struct {
                             .state = block,
                         });
                         if (removed == .denied) {
-                            self.deps.blocks.correct(player.world, position);
+                            try self.deps.blocks.correct(player.world, position);
                             state.active = false;
                             state.finishing = false;
                             state.complete = false;

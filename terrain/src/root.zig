@@ -1,6 +1,7 @@
 //! Terrain for players: lighting, chunk encoding and delivery, streaming, block synchronization and generation.
 const std = @import("std");
 
+pub const block_changes = @import("block_changes.zig");
 pub const block_sync = @import("block_sync.zig");
 pub const chunk_encoding = @import("chunk_encoding.zig");
 pub const delivery_cache = @import("delivery_cache.zig");

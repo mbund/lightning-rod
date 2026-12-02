@@ -111,8 +111,8 @@ const Fixture = struct {
         const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .cache_sections = 256, .cache_groups = 8 }, .{ .metrics = registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
         const light = try Lighting.init(allocator, .{ .chunk_sections = 24 }, .{ .metrics = registry, .blocks = &gameplay_definitions.blocks.published, .chunks = terrain, .worlds = dimensions });
         const streaming = try Streaming.init(allocator, std.testing.io, .{ .chunk_sections = 24, .occlusion = false }, .{ .metrics = registry, .players = players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .lighting = light, .blocks = &gameplay_definitions.blocks.published });
-        const blocks = try Blocks.init(allocator, std.testing.io, .{ .metrics = registry, .chunks = terrain, .players = players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{ .delta_sections = 16, .queued_sections = 32 });
         const physics = try test_levels.itemPhysics(allocator, gameplay_definitions.blocks, terrain, dimensions);
+        const blocks = try @import("terrain").block_changes.BlockChanges.init(allocator, .{ .world_blocks = physics.deps.levels.deps.world_blocks, .streaming = streaming, .players = players, .sessions = service, .packets = encoding });
         const experience = try Experience.init(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .dimensions = gameplay_definitions.dimensions, .players = players, .player_states = player_states, .world_border = world_border, .entities = bodies, .physics = physics, .block_edits = try test_levels.blockEdits(allocator, physics, players), .inventories = ownership, .inventory = menus, .storage = try store.openSpace("experience"), .record_workspaces = workspaces });
         // Orbs hear of the columns that tick from the first tick on.
         domains.tick();

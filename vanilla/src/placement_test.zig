@@ -112,17 +112,9 @@ const Fixture = struct {
             .blocks = &gameplay_definitions.blocks.published,
             .lighting = try Lighting.init(allocator, .{ .chunk_sections = 24 }, .{ .metrics = registry, .blocks = &gameplay_definitions.blocks.published, .chunks = terrain, .worlds = dimensions }),
         });
-        const blocks = try BlockSynchronization.init(allocator, io, .{
-            .metrics = registry,
-            .chunks = terrain,
-            .players = players,
-            .streaming = streaming,
-            .sessions = service,
-            .packets = encoding,
-            .worlds = dimensions,
-        }, .{ .delta_sections = 16, .queued_sections = 32 });
         const actions = try BlockActions.init(allocator, .{});
         const loaded = try test_levels.worldBlocks(allocator, terrain, dimensions);
+        const blocks = try @import("terrain").block_changes.BlockChanges.init(allocator, .{ .world_blocks = loaded, .streaming = streaming, .players = players, .sessions = service, .packets = encoding });
         _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
         _ = try Placement.init(allocator, .{
             .item_actions = try ItemActions.init(allocator, .{}, .{ .player_states = player_states, .items = items }),

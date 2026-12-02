@@ -2,6 +2,7 @@ const std = @import("std");
 const chunks = @import("chunks");
 const Streaming = @import("streaming.zig").Streaming;
 const BlockSynchronization = @import("block_sync.zig").BlockSynchronization;
+const BlockChanges = @import("block_changes.zig").BlockChanges;
 
 pub const Terrain = struct {
     chunks: *chunks.Chunks,
@@ -107,7 +108,7 @@ pub const ThreadedTerrain = struct {
 pub const TickEnd = struct {
     pub const id = "lightning_rod:terrain_tick_end";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { streaming: *Streaming, blocks: *BlockSynchronization };
+    pub const Dependencies = struct { streaming: *Streaming, blocks: *BlockSynchronization, changes: *BlockChanges };
 
     deps: Dependencies,
 
@@ -117,7 +118,9 @@ pub const TickEnd = struct {
         return self;
     }
 
-    pub fn tick(self: *TickEnd) void {
+    pub fn tick(self: *TickEnd) !void {
+        // What the tick changed goes out before the terrain thread is told of it.
+        try self.deps.changes.finish();
         self.deps.blocks.endTick(true);
         self.deps.streaming.endTick(true);
         self.deps.streaming.publish();

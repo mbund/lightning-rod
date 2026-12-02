@@ -4,12 +4,12 @@ const wire = @import("wire_1_21_5");
 const Players = @import("players").players.Players;
 const Input = @import("players").input.Input;
 const ItemActions = @import("vanilla_items").item_actions.ItemActions;
-const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
+const BlockChanges = @import("terrain").block_changes.BlockChanges;
 
 pub const ItemUse = struct {
     pub const id = "minecraft:item_use";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { players: *Players, input: *Input, actions: *ItemActions, blocks: *BlockSynchronization };
+    pub const Dependencies = struct { players: *Players, input: *Input, actions: *ItemActions, blocks: *BlockChanges };
     deps: Dependencies,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*ItemUse {
