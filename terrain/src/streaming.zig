@@ -483,10 +483,6 @@ pub const Streaming = struct {
         debug: bool,
     };
     const DeliveryColumn = struct { world: u32, at: Position };
-    const Cold = struct { world: u32, at: Position, protocol: i32, owner: usize };
-    /// Two batches of deferred columns. A full queue drops new entries, which return through
-    /// ordinary selection.
-    const cold_capacity = 2 * batch_max;
     /// Unknown columns classified per source preparation, about 8 ms of work.
     const topology_budget = 16;
     /// Passes before a player whose urgent column waited on generation is tried again.
@@ -588,7 +584,6 @@ pub const Streaming = struct {
     };
 
     geometry_changes: []GeometryChange,
-    biome_sections: []?section_views.Biomes,
     geometry: section_visibility_world.World,
     classifications: []chunks.encoding.Classification,
     column_summaries: []chunks.classification.ColumnSummary,
@@ -646,7 +641,6 @@ pub const Streaming = struct {
         idle: metrics.Counter = .{},
         epoch: metrics.Counter = .{},
         candidates: metrics.Counter = .{},
-        pool: metrics.Counter = .{},
     } = .{},
     deliveries: struct {
         new_columns: metrics.Counter = .{},
@@ -656,14 +650,6 @@ pub const Streaming = struct {
         new_sections: metrics.Counter = .{},
         repeated_sections: metrics.Counter = .{},
         refresh_scans: metrics.Counter = .{},
-        /// Columns without a stored record, which reserve a full page because their size is unknown.
-        page_reservations: metrics.Counter = .{},
-        /// Cold columns moved out of a batch to the baker, or behind an urgent column.
-        deferred_cold: metrics.Counter = .{},
-        /// Stored columns held back while a nearer column of their player bakes.
-        held: metrics.Counter = .{},
-        /// Columns whose rebuilt packet outgrew the declared bound reserved for it.
-        outgrown_reservations: metrics.Counter = .{},
         oversized_columns: metrics.Counter = .{},
         refresh_columns: metrics.Counter = .{},
     } = .{},
@@ -685,7 +671,6 @@ pub const Streaming = struct {
         sources: metrics.Timer = .{},
         metadata: metrics.Timer = .{},
         light_updates: metrics.Timer = .{},
-        bake: metrics.Timer = .{},
     } = .{},
     deps: Dependencies,
     /// Reads block sections to learn occlusion geometry.
@@ -728,14 +713,6 @@ pub const Streaming = struct {
     recipients: []sessions.Handle,
     tile_observers: []usize,
     tile: ?Tile = null,
-    /// Columns deferred from batches because they lack stored light. Each batch bakes one, so
-    /// later deliveries of it read the stored record instead of solving inside a delivery.
-    cold: [cold_capacity]Cold = undefined,
-    cold_count: usize = 0,
-    /// Cold columns whose bake found their neighbourhood edited, so no frame could be stored.
-    /// An edit every tick lands before each bake, so these are solved inline, unstored.
-    unstorable: [cold_capacity]DeliveryColumn = undefined,
-    unstorable_count: usize = 0,
     group_window: *chunks.Chunks.GroupWindow,
     tile_watch: *chunks.Watch,
     tile_revisions: []u64,
@@ -763,26 +740,9 @@ pub const Streaming = struct {
     light_fresh: []bool,
     /// Simulation thread. Something was put in the published mail during this tick.
     light_mailed: bool = false,
-    /// The last batch sent its stored columns ahead of a column that must be solved
-    /// inline. That column has the next batch to itself.
-    urgent_deferred: bool = false,
-    /// The bound the last stored column declared, as a guess at the next one of a
-    /// player nothing was reserved for yet.
-    /// Columns whose packet outgrew the bound their frame declared, and what they needed: their
-    /// next reservation is that large. Bounded; past room it starts over.
-    outgrown_needs: std.AutoHashMapUnmanaged(OutgrownKey, usize) = .empty,
     changed: *std.Io.Event,
     wake_pending: bool = false,
     debug_slots: []streaming_debug.Slot = &.{},
-
-    const OutgrownKey = struct { world: u32, x: i32, z: i32 };
-    const outgrown_capacity = 1024;
-
-    /// What a column that outgrew its reservation needed, for its next one.
-    fn rememberNeed(self: *Streaming, world: u32, at: Position, bytes: usize) void {
-        if (self.outgrown_needs.count() == outgrown_capacity) self.outgrown_needs.clearRetainingCapacity();
-        self.outgrown_needs.putAssumeCapacity(.{ .world = world, .x = at.x, .z = at.z }, bytes);
-    }
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Streaming {
         const self = try allocate(allocator, io, config, deps);
@@ -865,7 +825,6 @@ pub const Streaming = struct {
         self.* = .{
             .classification = metadata,
             .geometry_changes = try allocator.alloc(GeometryChange, geometry_change_capacity),
-            .biome_sections = try allocator.alloc(?section_views.Biomes, 9 * section_views.maximum_sections),
             .column_summaries = try allocator.alloc(chunks.classification.ColumnSummary, chunks.classification.column_batch_max),
             .classifications = try allocator.alloc(chunks.encoding.Classification, section_visibility_world.World.batch_max),
             .classification_requests = try allocator.alloc(chunks.Chunks.ClassificationRequest, section_visibility_world.World.batch_max),
@@ -927,17 +886,12 @@ pub const Streaming = struct {
                 .idle = try deps.metrics.counter(.{ .name = "streaming.stalls.idle", .description = "Batches with no pending work" }),
                 .epoch = try deps.metrics.counter(.{ .name = "streaming.stalls.epoch", .description = "Batches stopped by a simulation tick boundary" }),
                 .candidates = try deps.metrics.counter(.{ .name = "streaming.stalls.candidates", .description = "Batches that found no deliverable column" }),
-                .pool = try deps.metrics.counter(.{ .name = "streaming.stalls.pool", .description = "Batches that could not reserve shared output" }),
             },
             .deliveries = .{
                 .new_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.new_columns", .description = "First deliveries to a recipient" }),
                 .replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.replacements", .description = "Column replacements delivered to a recipient" }),
                 .biome_only_replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.biome_only_replacements", .description = "Column replacements without new terrain sections" }),
                 .reused = try deps.metrics.counter(.{ .name = "streaming.delivery.reused", .description = "Refreshes satisfied by previously delivered terrain" }),
-                .page_reservations = try deps.metrics.counter(.{ .name = "streaming.delivery.page_reservations", .description = "Columns reserving a full page because no stored record declares their size" }),
-                .deferred_cold = try deps.metrics.counter(.{ .name = "streaming.delivery.deferred_cold", .description = "Cold columns deferred to a batch of their own" }),
-                .held = try deps.metrics.counter(.{ .name = "streaming.delivery.held", .description = "Stored columns held back while a nearer column of their player bakes" }),
-                .outgrown_reservations = try deps.metrics.counter(.{ .name = "streaming.delivery.outgrown_reservations", .description = "Columns retried because their rebuilt packet outgrew the declared bound" }),
                 .oversized_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.oversized_columns", .description = "Columns no page could hold, whose clients were disconnected" }),
                 .new_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.new_sections", .description = "Sections first disclosed or replaced after a world edit" }),
                 .repeated_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.repeated_sections", .description = "Unchanged known sections repeated in column replacements" }),
@@ -962,7 +916,6 @@ pub const Streaming = struct {
                 .sources = try deps.metrics.timer(.{ .name = "streaming.sources.cpu", .description = "Prepare source sections and shared visibility queries", .clock = .thread_cpu, .detailed = true }),
                 .metadata = try deps.metrics.timer(.{ .name = "streaming.metadata.cpu", .description = "Install baked classification results into visibility caches", .clock = .thread_cpu, .detailed = true }),
                 .light_updates = try deps.metrics.timer(.{ .name = "streaming.light_updates.cpu", .description = "Deliver incremental light changes", .clock = .thread_cpu, .detailed = true }),
-                .bake = try deps.metrics.timer(.{ .name = "streaming.bake.cpu", .description = "Solve and compile cold columns outside delivery", .clock = .thread_cpu, .detailed = true }),
             },
             .encoding = try chunk_encoding.Workspace.init(allocator, deps.sessions.config.page_bytes, deps.sessions.config.protocols, deps.blocks),
             .delivery = config.delivery_workspace orelse try delivery_cache.Workspace.init(allocator, deps.sessions.config.protocols.len),
@@ -1031,7 +984,6 @@ pub const Streaming = struct {
             .transient_compiles = try deps.metrics.counter(.{ .name = "streaming.delivery.transient_compiles", .description = "Compiles from unbaked sections that cannot be stored" }),
             .unbaked_uniform = try deps.metrics.counter(.{ .name = "streaming.delivery.unbaked_uniform", .description = "Unbaked columns delivered without a record because disclosed sections are uniform" }),
         };
-        try self.outgrown_needs.ensureTotalCapacity(allocator, outgrown_capacity);
         return self;
     }
 
@@ -1399,17 +1351,9 @@ pub const Streaming = struct {
         const batch_limit = maximum_items;
         var pending: [batch_max]Pending = undefined;
         var count: usize = 0;
-        var reserved: usize = 0;
-        var released: usize = 0;
         var reservations: [batch_max]sessions.Service.Packet = undefined;
-        defer for (reservations[released..reserved]) |*packet| packet.cancel();
         var progressed = false;
         var setup_progress = false;
-        // Baked records turn queued cold columns into hits. Queued columns are skipped during
-        // selection, so baking cannot wait for a batch that selected something. A column whose
-        // inputs are still loading is not progress: its loads wake the thread when they land,
-        // and asking again before then spins without letting them finish.
-        if (self.cold_count != 0) progressed = try self.bakeCold();
         self.passes += 1;
         for (self.urgent_waits, 0..) |*waited, index| {
             const since = waited.* orelse continue;
@@ -1722,9 +1666,6 @@ pub const Streaming = struct {
         }
         count = needing_data;
         if (count == 0) return progressed;
-        // Stored records are read before output is reserved, so each column reserves the bound
-        // its record declares. A full page per column let one batch claim the whole shared pool
-        // and hold it through lighting and encoding while packets of 3 KB were in flight.
         var delivery_requests: [batch_max]delivery_cache.Request = undefined;
         for (pending[0..count], delivery_requests[0..count]) |item, *request| request.* = .{ .column = .{ .world = item.world, .x = item.at.x, .z = item.at.z }, .protocol = item.protocol };
         const cache_read = try self.delivery.begin(&self.delivery_catalog, delivery_requests[0..count]);
@@ -1753,121 +1694,14 @@ pub const Streaming = struct {
             }
             try self.deps.lighting.prepareDeliveries(deliveries[0..distinct], cache_read);
         }
-        // A column without stored light needs a neighbourhood solve, and the batch stops before
-        // that solve so ready packets publish first. Mixed into a batch, it discarded the
-        // neighbourhood and every frame read after it, so cold columns leave the batch.
-        var stored_count: usize = 0;
-        // A cold column a player occupies is solved inline ahead of everything else, since the
-        // client cannot collide with terrain it does not have.
-        var urgent: ?Pending = null;
-        for (pending[0..count]) |item| {
-            const stored = self.deps.lighting.deliveryStored(item.world, item.at.x, item.at.z);
-            stored_count += @intFromBool(stored);
-            if (stored or urgent != null) continue;
-            const dimension = self.deps.worlds.get(item.world).?.dimension;
-            const column: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = dimension.minimumSection() };
-            // A dirty or generating neighbourhood cannot be stored, so baking it would be wasted.
-            const clean = self.deps.chunks.lightClean(.{ .world = item.world, .x = item.at.x, .z = item.at.z }, dimension.minimumSection(), dimension.sectionCount());
-            if (!clean or self.unstorablePending(item.world, item.at) or self.missingSections(item.owner, item.at, self.collisionMask(item.owner, column, dimension.sectionCount())) != 0) urgent = item;
-        }
-        if (urgent != null and stored_count != 0 and !self.urgent_deferred) {
-            // The stored columns of this batch were read and decoded already. They go out
-            // first, and the urgent column leads the batch after. It waits one batch at most.
-            self.urgent_deferred = true;
-            var kept: usize = 0;
-            for (pending[0..count]) |item| {
-                if (!self.deps.lighting.deliveryStored(item.world, item.at.x, item.at.z)) continue;
-                pending[kept] = item;
-                kept += 1;
-            }
-            assert(kept == stored_count);
-            self.deliveries.deferred_cold.add(count - kept);
-            count = kept;
-        } else if (urgent) |first| {
-            self.urgent_deferred = false;
-            self.clearUnstorable(first.world, first.at);
-            // The urgent column gets the batch to itself. The rest return through selection.
-            var kept: usize = 0;
-            for (pending[0..count]) |item| {
-                if (item.world != first.world or !std.meta.eql(item.at, first.at)) continue;
-                pending[kept] = item;
-                kept += 1;
-            }
-            assert(kept > 0 and kept <= count);
-            self.deliveries.deferred_cold.add(count - kept);
-            count = kept;
-        } else if (stored_count != count) {
-            // Storable cold columns wait for the baker, which takes the queued column nearest
-            // its last solve. Solving one inline here would start a fresh neighbourhood.
-            var kept: usize = 0;
-            for (pending[0..count]) |item| {
-                if (!self.deps.lighting.deliveryStored(item.world, item.at.x, item.at.z)) {
-                    self.queueCold(item);
-                    continue;
-                }
-                pending[kept] = item;
-                kept += 1;
-            }
-            assert(kept == stored_count);
-            self.deliveries.deferred_cold.add(count - kept);
-            count = kept;
-            // A batch of only cold columns still made progress when it queued work for the baker.
-            if (count == 0) return true;
-        }
-        {
-            // Vanilla makes a column's packet as it sends it, so a player gets its columns nearest
-            // first. Baking is ours: a stored column waits while a nearer one of its player bakes.
-            var kept: usize = 0;
-            for (pending[0..count]) |item| {
-                if (self.deps.lighting.deliveryStored(item.world, item.at.x, item.at.z) and self.nearerBaking(item)) {
-                    self.deliveries.held.add(1);
-                    continue;
-                }
-                pending[kept] = item;
-                kept += 1;
-            }
-            count = kept;
-            // The baker runs at the start of every pass while columns are queued.
-            if (count == 0) return true;
-        }
-        var reservation_sizes: [batch_max]usize = undefined;
-        for (pending[0..count], reservation_sizes[0..count]) |item, *size| {
-            // A stored frame declares the bound of the saved blocks it was baked from. A column
-            // built from live sections can be larger, and its packet is stored nowhere, so
-            // a retry would read the same bound again. It gets a whole page.
-            const stored = self.deps.lighting.deliveryStored(item.world, item.at.x, item.at.z);
-            const frame = if (stored) self.delivery.storedFrame(.{ .world = item.world, .x = item.at.x, .z = item.at.z }) else null;
-            const record = if (frame) |bytes| self.encoding.frameBound(bytes) else null;
-            // Frames bound their terrain without light, which changes after they are kept, so
-            // the reservation adds the most light a column of this height carries.
-            const sections = self.deps.worlds.get(item.world).?.dimension.sectionCount();
-            const framed = if (record) |bound| bound + lighting.Data.maximumEncodedSize(@intCast(sections)) else null;
-            // A column that outgrew what its frame declared reserves what it needed then.
-            const needed = self.outgrown_needs.get(.{ .world = item.world, .x = item.at.x, .z = item.at.z });
-            const declared: ?usize = if (framed) |bound| @max(bound, needed orelse 0) else needed;
-            if (declared == null) self.deliveries.page_reservations.add(1);
-            size.* = @min(sessions.packet_bytes_max, declared orelse service.config.page_bytes);
-            assert(size.* > 0);
-        }
-        // A lane holds a page a column and one past that: a column larger than a page goes alone.
-        for (reservation_sizes[0..count], 0..) |size, at| {
-            if (size <= service.config.page_bytes) continue;
-            pending[0] = pending[at];
-            reservation_sizes[0] = size;
-            self.deliveries.deferred_cold.add(count - 1);
-            count = 1;
-            break;
-        }
-        reserved = service.reserveBatch(reservation_sizes[0..count], reservations[0..count]) catch |err| switch (err) {
-            error.Closed => return progressed,
-            else => return err,
-        };
-        for (reservations[0..reserved]) |*packet| packet.epoch = self.epoch;
-        if (reserved == 0) {
-            self.stalls.pool.add(1);
-            return progressed;
-        }
-        count = reserved;
+        // Every packet is made one way, from the column's frame. A column without a stored one is
+        // baked first, a neighbourhood solve, so as vanilla sends a player's columns nearest first,
+        // the batch is the stored columns before the first to bake, or else the first of them that
+        // bakes: one still generating holds back no other.
+        var stored: usize = 0;
+        while (stored < count and self.deps.lighting.deliveryStored(pending[stored].world, pending[stored].at.x, pending[stored].at.z)) stored += 1;
+        var bakes: usize = if (stored == 0) 1 else 0;
+        if (stored != 0) count = stored;
         const last_owner = pending[count - 1].owner;
         assert(self.background_players.contains(last_owner));
         self.next_player = (self.background_players.positions[last_owner] + 1) % self.background_players.count;
@@ -1875,18 +1709,20 @@ pub const Streaming = struct {
         var publications: [batch_max]sessions.Service.Publication = undefined;
         var accepted: [batch_max]usize = undefined;
         var encoded_count: usize = 0;
-        var encoded_slots: [batch_max]bool = @splat(false);
+        var published = false;
+        defer if (!published) for (publications[0..encoded_count]) |publication| publication.packet.cancel();
         var encoded_indices: [batch_max]usize = undefined;
         var light_updates: [batch_max]lighting.Receipt.Update = undefined;
         var recipient_counts: [batch_max]usize = undefined;
+        // A lane holds a page a column and one packet past that.
+        var large = false;
         {
             const cpu = self.cpu.recipients.start();
             defer cpu.end();
             self.planRecipients(pending[0..count], recipient_counts[0..count]);
         }
         columns: for (pending[0..count], recipient_counts[0..count], 0..) |*item, recipient_count, i| {
-            if (encoded_count == reserved) break;
-            const packet = &reservations[i];
+            if (stored == 0 and bakes == 0) break;
             var recipients = recipient_count;
             const targets = self.recipients[i * self.views.len ..][0..self.views.len];
             const dimension = self.deps.worlds.get(item.world).?.dimension;
@@ -1915,18 +1751,23 @@ pub const Streaming = struct {
                 },
                 .deferred => continue,
             }
-            const needs_light = !self.deps.lighting.delivery_prepared;
-            // Commit ready packets before a cold lighting solve can cross a tick boundary.
-            if (needs_light and encoded_count != 0) break;
+            bakes -|= 1;
+            const frame = self.deps.lighting.deliveryFrame().?;
+            const light_column: chunks.Light.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z };
+            // Baked now, it serves the deliveries after it too, if what it was made from is known.
+            if (self.deps.lighting.delivery_storable) self.encoding.storeFrame(self.delivery, light_column, frame, @intCast(self.config.fallback_biome)) catch |err| switch (err) {
+                error.DeliveryDeferred => {},
+                else => return err,
+            };
             {
                 const cpu = self.cpu.geometry.start();
                 defer cpu.end();
                 if (self.config.occlusion) {
                     var learned = false;
-                    if (self.deps.lighting.deliveryFrame()) |frame| if (frame.metadata) |metadata| {
+                    if (frame.metadata) |metadata| {
                         assert(std.mem.eql(u8, &metadata.identity, &self.classification.identity));
                         learned = try self.geometry.learnPreparedColumn(column, dimension.sectionCount(), metadata.bytes);
-                    };
+                    }
                     if (!learned) self.geometry.learnConstants(column, self.deps.lighting.deliveryMetadata());
                 }
             }
@@ -1981,121 +1822,99 @@ pub const Streaming = struct {
                 }
             }
             const stone = self.geometry.stoneMask(column, dimension.sectionCount());
-            {
-                const timing = self.lighting_duration.start();
-                defer timing.end();
-                const cpu = self.lighting_cpu.start();
-                defer cpu.end();
-                const all = (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1;
-                if (self.deps.lighting.deliveryCoverage() != all) {
-                    var selection = item.disclosure;
-                    var nearby = self.candidateObservers(item.world, item.at);
-                    while (nearby.next()) |index| {
-                        if (!self.canDeliverColumn(index, .{ .world = item.world, .at = item.at })) continue;
-                        const desired = self.disclosureMasks(index, column, dimension.sectionCount()).disclosure;
-                        const retained = self.columnIndex(index, item.at);
-                        selection |= desired | (self.disclosed[retained] & ~self.stale[retained]);
-                    }
-                    try self.deps.lighting.lightDelivery(selection & all & ~stone);
-                } else try self.deps.lighting.lightDelivery(all);
-                assert(item.disclosure & ((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1) & ~stone & ~self.deps.lighting.deliveryCoverage() == 0);
-            }
-            if (service.backgroundEpoch() != self.epoch) {
-                break;
-            }
+            // A frame holds the light of every section.
+            assert(self.deps.lighting.deliveryCoverage() == (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1);
             self.acquired_chunks.add(1);
-            const encoded = encode: {
-                const encoding = self.encoding_duration.start();
-                defer encoding.end();
-                const cpu = self.cpu.encoding.start();
-                defer cpu.end();
-                var light = self.deps.lighting.deliveryData();
-                light.disclosure &= item.disclosure & ~stone;
-                if (self.hasSent(item.owner, item.at)) {
-                    const disclosed = item.disclosure & ((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1);
-                    const changed = self.missingSections(item.owner, item.at, disclosed);
-                    light.selection = changed | (changed << 1) | (changed << 2);
+            const encoding = self.encoding_duration.start();
+            defer encoding.end();
+            const cpu = self.cpu.encoding.start();
+            defer cpu.end();
+            var light = self.deps.lighting.deliveryData();
+            light.disclosure &= item.disclosure & ~stone;
+            if (self.hasSent(item.owner, item.at)) {
+                const disclosed = item.disclosure & ((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1);
+                const changed = self.missingSections(item.owner, item.at, disclosed);
+                light.selection = changed | (changed << 1) | (changed << 2);
+            }
+            const biome_source = self.deps.lighting.deliveryBiomes();
+            const available = biome_source.available(dimension.sectionCount());
+            item.biome = disclosedBiome(biome_source, dimension.sectionCount(), item.biome_disclosure & available[4]);
+            const neighbors: chunk_encoding.BiomeNeighborhood = .{
+                .source = biome_source,
+                .count = dimension.sectionCount(),
+                .disclosed = self.biomeMasks(item.owner, item.at, item.biome_disclosure, &available),
+            };
+            const sample = item.biome orelse neighbors.first();
+            const biome = self.coverBiome(item.owner, sample);
+            if (recipients > 1 and item.biome_disclosure != (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1) {
+                matching = 1;
+                for (targets[1..recipients]) |handle| {
+                    const masks = self.biomeMasks(handle.index, item.at, item.biome_disclosure, &available);
+                    if (!std.mem.eql(u32, &masks, &neighbors.disclosed)) continue;
+                    const other = self.coverBiome(handle.index, sample);
+                    if (other != biome) continue;
+                    targets[matching] = handle;
+                    matching += 1;
                 }
-                const biome_source = self.deps.lighting.deliveryBiomes(self.biome_sections[0 .. 9 * dimension.sectionCount()]);
-                const available = biome_source.available(dimension.sectionCount());
-                item.biome = disclosedBiome(biome_source, dimension.sectionCount(), item.biome_disclosure & available[4]);
-                const neighbors: chunk_encoding.BiomeNeighborhood = .{
-                    .source = biome_source,
-                    .count = dimension.sectionCount(),
-                    .disclosed = self.biomeMasks(item.owner, item.at, item.biome_disclosure, &available),
-                };
-                const sample = item.biome orelse neighbors.first();
-                const biome = self.coverBiome(item.owner, sample);
-                if (recipients > 1 and item.biome_disclosure != (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1) {
-                    matching = 1;
-                    for (targets[1..recipients]) |handle| {
-                        const masks = self.biomeMasks(handle.index, item.at, item.biome_disclosure, &available);
-                        if (!std.mem.eql(u32, &masks, &neighbors.disclosed)) continue;
-                        const other = self.coverBiome(handle.index, sample);
-                        if (other != biome) continue;
-                        targets[matching] = handle;
-                        matching += 1;
-                    }
-                    recipients = matching;
-                    assert(recipients != 0 and targets[0].index == item.owner);
-                }
-                light_updates[i] = self.retainLight(item.at, targets[0..recipients], &light);
-                const chunk: chunk_encoding.Chunk = .{
-                    .world = item.world,
-                    .x = item.at.x,
-                    .z = item.at.z,
-                    .sections = self.deps.lighting.deliveryTerrain(item.disclosure),
-                    .biome = biome,
-                    .minimum_section = dimension.minimumSection(),
-                    .workspace = self.encoding,
-                    .light = light,
-                    .disclosure = item.disclosure,
-                    .biome_disclosure = item.biome_disclosure,
-                    .biome_neighbors = if (self.config.occlusion) &neighbors else null,
-                    .concealment = 0,
-                    .frontier = item.frontier,
-                };
-                const definition = try self.deps.packets.definition(item.protocol);
-                const prepared = self.encoding.prepareDelivery(self.delivery, chunk, item.protocol) catch |err| switch (err) {
-                    error.DeliveryDeferred => continue :columns,
-                    else => return err,
-                };
-                // A record can rebuild into a larger bound than the frame its reservation was sized
-                // from. The bound is only an upper one: the packet is written into what was
-                // reserved, and only where it truly does not fit is the column tried again, with
-                // room for its bound.
-                const fits = prepared.maximumSize() <= packet.bytes.len;
-                if (fits) packet.limit(prepared.maximumSize());
-                break :encode prepared.writePacket(self.deps.packets, item.protocol, packet, definition) catch |err| {
-                    if (fits) return err;
-                    if (outgrown(prepared.maximumSize(), packet.bytes.len, sessions.packet_bytes_max) == .retry) {
-                        self.deliveries.outgrown_reservations.add(1);
-                        self.rememberNeed(item.world, item.at, prepared.maximumSize());
-                        continue :columns;
-                    }
-                    // Not even the most a client takes holds it: the client cannot be sent this
-                    // column, so it cannot play here. Retried, it would be read and encoded every
-                    // tick for nothing.
-                    self.deliveries.oversized_columns.add(1);
-                    std.log.warn("event=column_exceeds_page world={d} x={d} z={d} bound={d} page={d} error={t}", .{ item.world, item.at.x, item.at.z, prepared.maximumSize(), packet.bytes.len, err });
-                    service.disconnect(self.views[item.owner].handle.?);
-                    continue :columns;
-                };
+                recipients = matching;
+                assert(recipients != 0 and targets[0].index == item.owner);
+            }
+            light_updates[i] = self.retainLight(item.at, targets[0..recipients], &light);
+            const chunk: chunk_encoding.Chunk = .{
+                .world = item.world,
+                .x = item.at.x,
+                .z = item.at.z,
+                .sections = self.deps.lighting.deliveryTerrain(item.disclosure),
+                .biome = biome,
+                .minimum_section = dimension.minimumSection(),
+                .workspace = self.encoding,
+                .light = light,
+                .disclosure = item.disclosure,
+                .biome_disclosure = item.biome_disclosure,
+                .biome_neighbors = if (self.config.occlusion) &neighbors else null,
+                .concealment = 0,
+                .frontier = item.frontier,
+            };
+            const definition = try self.deps.packets.definition(item.protocol);
+            const prepared = self.encoding.prepareDelivery(self.delivery, chunk, item.protocol) catch |err| switch (err) {
+                error.DeliveryDeferred => continue :columns,
+                else => return err,
+            };
+            // The packet's size is known before it is written, so exactly that is reserved.
+            const size = prepared.maximumSize();
+            if (size > sessions.packet_bytes_max) {
+                // Not even the most a client takes holds it: the client cannot be sent this column,
+                // so it cannot play here.
+                self.deliveries.oversized_columns.add(1);
+                std.log.warn("event=column_exceeds_packet world={d} x={d} z={d} bound={d} maximum={d}", .{ item.world, item.at.x, item.at.z, size, sessions.packet_bytes_max });
+                service.disconnect(self.views[item.owner].handle.?);
+                continue;
+            }
+            if (size > service.config.page_bytes) {
+                if (large) break;
+                large = true;
+            }
+            const packet = &reservations[i];
+            _ = service.reserveBatch(&.{size}, reservations[i..][0..1]) catch |err| switch (err) {
+                error.Closed => break,
+                else => return err,
+            };
+            packet.epoch = self.epoch;
+            const encoded = prepared.writePacket(self.deps.packets, item.protocol, packet, definition) catch |err| {
+                packet.cancel();
+                return err;
             };
             self.concealed_sections.add(@popCount(~item.disclosure & ((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1)));
             self.encoded_bytes.add(encoded.len);
             self.encoded_packets.add(1);
             encoded_indices[encoded_count] = i;
-            encoded_slots[i] = true;
             publications[encoded_count] = .{ .packet = packet, .length = encoded.len, .recipients = targets[0..recipients] };
             encoded_count += 1;
             if (service.backgroundEpoch() != self.epoch) {
                 self.next_player = self.background_players.positions[item.owner];
                 break;
             }
-            if (needs_light) break;
         }
-        for (reservations[0..reserved], encoded_slots[0..reserved]) |*packet, encoded| if (!encoded) packet.cancel();
         {
             const publication = self.publication.start();
             defer publication.end();
@@ -2111,7 +1930,7 @@ pub const Streaming = struct {
             });
             self.closeBatches(opened);
         }
-        released = reserved;
+        published = true;
         const completion = self.cpu.completion.start();
         defer completion.end();
         for (encoded_indices[0..encoded_count], publications[0..encoded_count], accepted[0..encoded_count]) |item_index, publication, admitted| {
@@ -2157,112 +1976,11 @@ pub const Streaming = struct {
             progressed = progressed or admitted != 0;
         }
 
-        assert(released == reserved);
-        assert(encoded_count <= reserved and reserved <= count);
+        assert(encoded_count <= count);
         assert(count <= maximum_items);
         if (encoded_count == 0) self.releaseTile();
         try self.delivery.finish(self.deps.chunks);
         return progressed;
-    }
-
-    /// Queued columns wait for their stored record instead of being read every batch.
-    fn coldPending(self: *const Streaming, world: u32, at: Position) bool {
-        for (self.cold[0..self.cold_count]) |queued| {
-            if (queued.world == world and std.meta.eql(queued.at, at)) return true;
-        }
-        return false;
-    }
-
-    fn nearestCold(cold: []const Cold, last: ?lighting.Workspace.Region) usize {
-        assert(cold.len > 0);
-        const previous = last orelse return 0;
-        var best: usize = 0;
-        var best_distance: u64 = std.math.maxInt(u64);
-        for (cold, 0..) |entry, index| {
-            if (entry.world != previous.world) continue;
-            const dx = @abs(@as(i64, entry.at.x) - previous.x);
-            const dz = @abs(@as(i64, entry.at.z) - previous.z);
-            // A diagonal step brings five new columns into the neighbourhood, a straight one three.
-            const distance = @max(dx, dz) * 2 + @intFromBool(dx != 0 and dz != 0);
-            if (distance >= best_distance) continue;
-            best = index;
-            best_distance = distance;
-        }
-        return best;
-    }
-
-    fn markUnstorable(self: *Streaming, world: u32, at: Position) void {
-        assert(self.unstorable_count <= self.unstorable.len);
-        if (self.unstorablePending(world, at)) return;
-        // A full list drops the column, which then waits for the baker as before.
-        if (self.unstorable_count == self.unstorable.len) return;
-        self.unstorable[self.unstorable_count] = .{ .world = world, .at = at };
-        self.unstorable_count += 1;
-    }
-
-    fn unstorablePending(self: *const Streaming, world: u32, at: Position) bool {
-        for (self.unstorable[0..self.unstorable_count]) |column| {
-            if (column.world == world and std.meta.eql(column.at, at)) return true;
-        }
-        return false;
-    }
-
-    fn clearUnstorable(self: *Streaming, world: u32, at: Position) void {
-        for (self.unstorable[0..self.unstorable_count], 0..) |column, index| {
-            if (column.world != world or !std.meta.eql(column.at, at)) continue;
-            self.unstorable[index] = self.unstorable[self.unstorable_count - 1];
-            self.unstorable_count -= 1;
-            return;
-        }
-    }
-
-    fn queueCold(self: *Streaming, item: Pending) void {
-        assert(self.cold_count <= self.cold.len);
-        if (self.coldPending(item.world, item.at)) return;
-        if (self.cold_count == self.cold.len) return;
-        self.cold[self.cold_count] = .{ .world = item.world, .at = item.at, .protocol = item.protocol, .owner = item.owner };
-        self.cold_count += 1;
-    }
-
-    /// Bakes a deferred column into the delivery cache without sending it. A column whose
-    /// inputs are still loading leaves the queue and returns through ordinary selection. Tells
-    /// whether anything changed that selection could act on now.
-    fn bakeCold(self: *Streaming) !bool {
-        assert(self.cold_count > 0 and self.cold_count <= self.cold.len);
-        const cpu = self.cpu.bake.start();
-        defer cpu.end();
-        // A column next to the last solve scrolls the neighbourhood, so lighting reads and
-        // solves one new strip instead of all nine columns. Ties keep the oldest.
-        const choice = nearestCold(self.cold[0..self.cold_count], self.deps.lighting.background.solved);
-        const cold = self.cold[choice];
-        std.mem.copyForwards(Cold, self.cold[choice .. self.cold_count - 1], self.cold[choice + 1 .. self.cold_count]);
-        self.cold_count -= 1;
-        const dimension = self.deps.worlds.get(cold.world).?.dimension;
-        const frame = switch (try self.deps.lighting.bakeDelivery(cold.world, cold.at.x, cold.at.z, dimension, cold.owner)) {
-            .loading => return false,
-            .unstorable => {
-                // The neighbourhood changed after selection checked it. Waiting for it to settle
-                // would wait forever beside a block edited every tick, so selection solves it inline.
-                self.markUnstorable(cold.world, cold.at);
-                return true;
-            },
-            .baked => |view| view,
-        };
-        const column: chunks.Light.Column = .{ .world = cold.world, .x = cold.at.x, .z = cold.at.z };
-        const requests = [1]delivery_cache.Request{.{ .column = column, .protocol = cold.protocol }};
-        _ = try self.delivery.begin(&self.delivery_catalog, &requests);
-        self.encoding.storeFrame(self.delivery, column, &frame, @intCast(self.config.fallback_biome)) catch |err| switch (err) {
-            error.DeliveryDeferred => {
-                self.delivery.cancel();
-                return true;
-            },
-            else => {
-                self.delivery.cancel();
-                return err;
-            },
-        };
-        try self.delivery.finish(self.deps.chunks);
-        return true;
     }
 
     fn unloadBatch(self: *Streaming, index: usize) !bool {
@@ -2377,15 +2095,6 @@ pub const Streaming = struct {
     }
 
     /// Whether a column nearer to `item`'s player than it waits for the baker.
-    fn nearerBaking(self: *const Streaming, item: Pending) bool {
-        const distance = self.distanceSquared(item);
-        for (self.cold[0..self.cold_count]) |cold| {
-            if (cold.owner != item.owner or cold.world != item.world) continue;
-            if (self.distanceSquared(.{ .world = cold.world, .at = cold.at, .protocol = cold.protocol, .owner = cold.owner }) < distance) return true;
-        }
-        return false;
-    }
-
     fn nearerFirst(self: *const Streaming, a: Pending, b: Pending) bool {
         return self.distanceSquared(a) < self.distanceSquared(b);
     }
@@ -3378,7 +3087,6 @@ pub const Streaming = struct {
         const stream = self.streams[index];
         if (!view.ready or view.world != column.world or stream.setup != .streaming or stream.generation != handle.generation) return false;
         if (!chunk_horizon.contains(self.streamRadius(index), stream.center, column.at)) return false;
-        if (self.coldPending(column.world, column.at)) return false;
         const ready = self.deliveryReady(index, column.at);
         // Vanilla sends a column once. Clients of 1.21.5 and later wait on their loading screen
         // for the column they stand in and do not move where they have none, so no column goes
@@ -3542,7 +3250,7 @@ pub const Streaming = struct {
         var unresolved: [chunks.classification.column_batch_max]chunks.classification.Column = undefined;
         var unresolved_count: usize = 0;
         var learned = false;
-        if (self.deps.lighting.config.stored and self.deps.lighting.classification != null) {
+        if (self.deps.lighting.classification != null) {
             var requests: [chunks.classification.column_batch_max]chunks.Light.PrefixRequest = undefined;
             var snapshots: [chunks.classification.column_batch_max]chunks.Light.PrefixSnapshot = undefined;
             for (columns, self.column_prefixes[0..columns.len], requests[0..columns.len]) |column, *buffer, *request| request.* = .{ .column = .{ .world = column.world, .x = column.x, .z = column.z }, .minimum = column.minimum, .count = column.count, .destination = buffer };
@@ -4036,7 +3744,8 @@ test "stored topology supplies adjacent mixed sections without decoding block gr
     streaming.chunk_client = try terrain.client(.{ .name = "streaming", .sections = 24 });
     streaming.deps.worlds = catalog;
     var delivery: lighting.Lighting = undefined;
-    delivery.config = .{ .stored = false };
+    delivery.config = .{};
+    delivery.classification = null;
     streaming.deps.lighting = &delivery;
     var player_records = [_]players.Players.Player{.{ .world = world }};
     var subjects: players.Players = .{ .deps = undefined, .config = .{ .render_distance = 1 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
@@ -4454,19 +4163,6 @@ test "teleports wait for the matching destination terrain without waiting for co
 /// What a column whose packet may need `bound` bytes and did not fit in `reserved` of them does,
 /// when no reservation is larger than `page`: it fits; it is retried, and reserves its bound
 /// then; or, as it had a whole page, it cannot be sent at all.
-fn outgrown(bound: usize, reserved: usize, page: usize) enum { fits, retry, whole_page } {
-    if (bound <= reserved) return .fits;
-    if (reserved < page) return .retry;
-    return .whole_page;
-}
-
-test "a column bound past every reservation is written into a page, never retried forever" {
-    try std.testing.expectEqual(.fits, outgrown(3000, 4096, 32768));
-    try std.testing.expectEqual(.retry, outgrown(5000, 4096, 32768));
-    // Retried, it reserves what its bound says, a page at most: past that there is no more room.
-    try std.testing.expectEqual(.whole_page, outgrown(44107, @min(44107, 32768), 32768));
-}
-
 /// Whether the build selected every one of these protocols, which a single release does not.
 fn selectsProtocols(numbers: []const i32) bool {
     for (numbers) |number| {

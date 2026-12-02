@@ -55,7 +55,6 @@ pub fn build(b: *std.Build) void {
     streaming_options.addOption(usize, "spacing", b.option(usize, "streaming-spacing", "Chunk spacing between surface observers, zero shares the same source") orelse 0);
     streaming_options.addOption(bool, "encryption", b.option(bool, "streaming-encryption", "Encrypt each recipient's stream with the production cipher") orelse false);
     streaming_options.addOption(bool, "detailed_timers", b.option(bool, "streaming-detailed-timers", "Collect per-stage CPU timings instead of measuring normal production throughput") orelse false);
-    streaming_options.addOption(bool, "stored_lighting", b.option(bool, "streaming-stored-lighting", "Use lighting baked into the chunk store") orelse true);
     streaming_options.addOption(?bool, "occlusion", b.option(bool, "streaming-occlusion", "Run only the selected occlusion mode"));
     streaming_options.addOption(?[]const u8, "corpus", b.option([]const u8, "streaming-corpus", "Export encoded packets and frames for isolated component benchmarks"));
     streaming_options.addOption(bool, "movement", b.option(bool, "streaming-movement", "Measure sustained flight after initial streaming") orelse false);

@@ -508,7 +508,6 @@ pub const Sample = packed struct(u8) { block: u4, sky: u4 };
 pub const Lighting = struct {
     pub const id = "minecraft:lighting";
     pub const Configuration = struct {
-        stored: bool = true,
         /// Sections the solver reads at once on the terrain thread, generation it waits for included.
         chunk_sections: usize = 192,
         /// Cells of a layer one patch may change, every one a patch can reach unless said otherwise.
@@ -538,13 +537,7 @@ pub const Lighting = struct {
     };
 
     pub const Delivery = struct { world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, selection: u32 = std.math.maxInt(u32) };
-    const Hull = struct {
-        table: section_hull.Table,
-        /// Hulled copies of loaded center sections, borrowed by the latest delivery.
-        states: [maximum_sections][section_hull.volume]u16 = undefined,
-        sections: [maximum_sections]Section = undefined,
-        generation: u64 = 0,
-    };
+    const Hull = struct { table: section_hull.Table };
     const Prepared = struct {
         region: ?Workspace.Region = null,
         clean: bool = false,
@@ -573,16 +566,18 @@ pub const Lighting = struct {
     delivery_prepared: bool = false,
     delivery_metadata_ready: bool = false,
     delivery_active: bool = false,
+    /// The frame prepared was baked now from a neighbourhood with nothing waiting to be written, so
+    /// the revisions it records say what it was made from and it may be kept.
+    delivery_storable: bool = false,
     delivery_sections: [maximum_sections]Section = undefined,
     /// Present when hidden blocks are replaced before terrain reaches clients.
     hull: ?*Hull = null,
     stored_hits: metrics.Counter,
     stored_decodes: metrics.Counter,
     stored_misses: metrics.Counter,
-    /// Why a delivery-time solve was or was not baked into a reusable frame.
+    /// Frames baked for a delivery, and those of them that could not be kept.
     baked_frames: metrics.Counter,
     unbaked_dirty: metrics.Counter,
-    unbaked_frame: metrics.Counter,
     bake_timers: struct { solve: metrics.Timer, frame: metrics.Timer },
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Lighting {
@@ -602,9 +597,8 @@ pub const Lighting = struct {
             .stored_hits = try deps.metrics.counter(.{ .name = "lighting.stored.hits", .description = "Chunk deliveries using persisted lighting" }),
             .stored_decodes = try deps.metrics.counter(.{ .name = "lighting.stored.decodes", .description = "Persisted lighting frames decoded" }),
             .stored_misses = try deps.metrics.counter(.{ .name = "lighting.stored.misses", .description = "Chunk deliveries requiring lighting reconstruction" }),
-            .baked_frames = try deps.metrics.counter(.{ .name = "lighting.delivery.baked", .description = "Delivery solves baked into a reusable frame" }),
-            .unbaked_dirty = try deps.metrics.counter(.{ .name = "lighting.delivery.unbaked_dirty", .description = "Delivery solves not baked because the neighbourhood was dirty or generating" }),
-            .unbaked_frame = try deps.metrics.counter(.{ .name = "lighting.delivery.unbaked_frame", .description = "Delivery solves not baked because the frame could not be built or changed" }),
+            .baked_frames = try deps.metrics.counter(.{ .name = "lighting.delivery.baked", .description = "Frames baked for a delivery" }),
+            .unbaked_dirty = try deps.metrics.counter(.{ .name = "lighting.delivery.unbaked_dirty", .description = "Frames baked for a delivery and not kept, their neighbourhood still being written" }),
             .bake_timers = .{
                 .solve = try deps.metrics.timer(.{ .name = "lighting.bake.solve.cpu", .description = "Acquire and light a cold column neighbourhood", .clock = .thread_cpu, .detailed = true }),
                 .frame = try deps.metrics.timer(.{ .name = "lighting.bake.frame.cpu", .description = "Encode a solved column into a stored frame", .clock = .thread_cpu, .detailed = true }),
@@ -698,7 +692,7 @@ pub const Lighting = struct {
         errdefer for (&self.prepared) |*entry| {
             entry.region = null;
         };
-        if (!self.config.stored or deliveries.len == 0) {
+        if (deliveries.len == 0) {
             cache.submitted = true;
             return;
         }
@@ -731,9 +725,8 @@ pub const Lighting = struct {
     }
 
     /// Whether the batch read found a usable stored frame for this column, so delivering it
-    /// needs no neighbourhood solve. Without stored lighting every column is solved alike.
+    /// needs no neighbourhood solve.
     pub fn deliveryStored(self: *const Lighting, world: u32, x: i32, z: i32) bool {
-        if (!self.config.stored) return true;
         for (&self.prepared) |*entry| {
             const region = entry.region orelse continue;
             if (region.world != world or region.x != x or region.z != z) continue;
@@ -781,6 +774,8 @@ pub const Lighting = struct {
 
     pub const DeliveryStatus = enum { ready, pending, deferred };
 
+    /// The column's frame, which every delivery is made from: the one the batch read, or else baked
+    /// now from its neighbourhood, solved. Pending while its inputs load or generate.
     pub fn prepareDelivery(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !DeliveryStatus {
         const count = dimension.sectionCount();
         if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
@@ -789,66 +784,91 @@ pub const Lighting = struct {
         assert(self.delivery_generation < std.math.maxInt(u64));
         self.delivery_generation += 1;
         self.delivery_prepared = false;
+        self.delivery_storable = false;
         const region: Workspace.Region = .{ .world = world, .x = x, .z = z, .minimum = dimension.minimumSection(), .count = count, .skylight = dimension.skylight };
-        if (self.config.stored) {
-            var valid = self.stored_region != null and std.meta.eql(self.stored_region.?, region) and self.stored_watch.unchanged();
-            if (!valid) {
-                self.stored_region = null;
-                self.stored_view = null;
-                var prepared: ?*Prepared = null;
-                for (&self.prepared) |*entry| {
-                    if (entry.region == null or !std.meta.eql(entry.region.?, region) or !entry.watch.unchanged()) continue;
-                    if (!entry.complete) return .deferred;
-                    self.stored_watch = entry.watch;
-                    prepared = entry;
-                    break;
-                }
-                var clean = false;
-                const decoded: ?*const chunks.Light.View = if (prepared) |entry| prefetched: {
-                    clean = entry.clean;
-                    break :prefetched if (entry.view) |*view| view else null;
-                } else fallback: {
-                    self.stored_watch = self.fallback_watch;
-                    try watchDelivery(self.stored_watch, region);
-                    var frames: [1]?[]const u8 = undefined;
-                    var complete: [1]bool = undefined;
-                    var cleanliness: [1]bool = undefined;
-                    var batch: chunks.Light.FrameBatch = .{ .bytes = self.stored_workspace.raw, .frames = &frames, .complete = &complete, .clean = &cleanliness };
-                    try self.deps.chunks.lightFrames(&.{.{ .column = .{ .world = world, .x = x, .z = z }, .minimum = region.minimum, .count = count }}, &batch);
-                    assert(complete[0]);
-                    clean = cleanliness[0];
-                    const frame = frames[0] orelse break :fallback null;
-                    self.stored_decodes.add(1);
-                    self.fallback_view = self.stored_workspace.decode(frame) catch break :fallback null;
-                    break :fallback &self.fallback_view;
-                };
-                if (decoded) |view| {
-                    valid = self.validStored(view, clean, self.stored_watch, region);
-                    if (valid) {
-                        self.stored_region = region;
-                        self.stored_view = view;
-                    }
-                }
+        var valid = self.stored_region != null and std.meta.eql(self.stored_region.?, region) and self.stored_watch.unchanged();
+        if (!valid) {
+            self.stored_region = null;
+            self.stored_view = null;
+            var prepared: ?*Prepared = null;
+            for (&self.prepared) |*entry| {
+                if (entry.region == null or !std.meta.eql(entry.region.?, region) or !entry.watch.unchanged()) continue;
+                if (!entry.complete) return .deferred;
+                self.stored_watch = entry.watch;
+                prepared = entry;
+                break;
             }
-            if (valid) {
-                const view = self.stored_view.?;
-                var uniform = view.header.uniform;
-                while (uniform != 0) : (uniform &= uniform - 1) {
-                    if (view.header.states[@ctz(uniform)] >= self.deps.blocks.light.states.len) return error.Corrupt;
+            var clean = false;
+            const decoded: ?*const chunks.Light.View = if (prepared) |entry| prefetched: {
+                clean = entry.clean;
+                break :prefetched if (entry.view) |*view| view else null;
+            } else fallback: {
+                self.stored_watch = self.fallback_watch;
+                try watchDelivery(self.stored_watch, region);
+                var frames: [1]?[]const u8 = undefined;
+                var complete: [1]bool = undefined;
+                var cleanliness: [1]bool = undefined;
+                var batch: chunks.Light.FrameBatch = .{ .bytes = self.stored_workspace.raw, .frames = &frames, .complete = &complete, .clean = &cleanliness };
+                try self.deps.chunks.lightFrames(&.{.{ .column = .{ .world = world, .x = x, .z = z }, .minimum = region.minimum, .count = count }}, &batch);
+                assert(complete[0]);
+                clean = cleanliness[0];
+                const frame = frames[0] orelse break :fallback null;
+                self.stored_decodes.add(1);
+                self.fallback_view = self.stored_workspace.decode(frame) catch break :fallback null;
+                break :fallback &self.fallback_view;
+            };
+            if (decoded) |view| {
+                valid = self.validStored(view, clean, self.stored_watch, region);
+                if (valid) {
+                    self.stored_region = region;
+                    self.stored_view = view;
                 }
-                self.delivery_prepared = true;
-                self.delivery_active = true;
-                self.stored_hits.add(1);
-                return .ready;
             }
         }
-        self.stored_misses.add(1);
-        return if (try self.background.prepareInputsMode(self.deps.chunks, world, x, z, dimension, priority)) .ready else .pending;
+        if (!valid) {
+            self.stored_misses.add(1);
+            return self.bakeDelivery(region, dimension, priority);
+        }
+        const view = self.stored_view.?;
+        var uniform = view.header.uniform;
+        while (uniform != 0) : (uniform &= uniform - 1) {
+            if (view.header.states[@ctz(uniform)] >= self.deps.blocks.light.states.len) return error.Corrupt;
+        }
+        self.delivery_prepared = true;
+        self.delivery_active = true;
+        self.stored_hits.add(1);
+        return .ready;
+    }
+
+    /// Solves the column's neighbourhood and bakes its frame. Edits that come while it is made are
+    /// told after it, as for a stored frame, so it is sent even then: only kept it is not.
+    fn bakeDelivery(self: *Lighting, region: Workspace.Region, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !DeliveryStatus {
+        self.stored_watch = self.fallback_watch;
+        try watchDelivery(self.fallback_watch, region);
+        {
+            const cpu = self.bake_timers.solve.start();
+            defer cpu.end();
+            if (!try self.background.prepareInputsMode(self.deps.chunks, region.world, region.x, region.z, dimension, priority)) return .pending;
+            try self.background.solve(std.math.maxInt(u32));
+        }
+        const cpu = self.bake_timers.frame.start();
+        defer cpu.end();
+        const inputs = try self.frameInputs(self.background);
+        assert(try self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs));
+        self.fallback_view = try self.stored_workspace.decode(try self.stored_workspace.finish());
+        self.stored_view = &self.fallback_view;
+        self.stored_region = region;
+        self.delivery_prepared = true;
+        self.delivery_active = true;
+        self.delivery_metadata_ready = false;
+        self.delivery_storable = inputs.clean and self.background.current(self.deps.chunks, region.world, region.x, region.z, dimension) and self.fallback_watch.unchanged();
+        self.baked_frames.add(1);
+        if (!self.delivery_storable) self.unbaked_dirty.add(1);
+        return .ready;
     }
 
     pub fn validateDelivery(self: *Lighting) bool {
-        if (!self.delivery_prepared) return true;
-        assert(self.delivery_active and bakedSelection(self.stored_view.?, std.math.maxInt(u32)));
+        assert(self.delivery_prepared and self.delivery_active and bakedSelection(self.stored_view.?, std.math.maxInt(u32)));
         if (self.stored_watch.unchanged()) return true;
         self.releaseDelivery();
         return false;
@@ -864,32 +884,12 @@ pub const Lighting = struct {
     }
 
     pub fn deliveryTerrain(self: *Lighting, selection: u32) chunk_encoding.Sections {
-        if (!self.delivery_prepared) return .{ .loaded = self.hulledSections(self.background.sections()) };
-        assert(self.delivery_active and bakedSelection(self.stored_view.?, selection));
+        assert(self.delivery_prepared and self.delivery_active and bakedSelection(self.stored_view.?, selection));
         return .{ .baked = .{ .view = self.stored_view.? } };
     }
 
-    /// Hulled copies of loaded center sections, borrowed until the next call.
-    fn hulledSections(self: *Lighting, sections: []const Section) []const Section {
-        const hull = self.hull orelse return sections;
-        for (sections, 0..) |section, index| {
-            const target = &hull.sections[index];
-            target.* = section;
-            if (section.view == .uniform) continue;
-            const states = &hull.states[index];
-            for (states, 0..) |*state, cell| state.* = section.view.get(@intCast(cell));
-            const faces = self.background.hullFaces(hull.table, index);
-            if (section_hull.apply(states, &faces, hull.table) == 0) continue;
-            hull.generation += 1;
-            target.view = .{ .dense = states };
-            target.stamp = .{ .generation = hull.generation, .index = index, .storage = .hulled };
-        }
-        return hull.sections[0..sections.len];
-    }
-
     pub fn deliveryMetadata(self: *Lighting) []const Section {
-        if (!self.delivery_prepared) return self.background.sections();
-        assert(self.delivery_active);
+        assert(self.delivery_prepared and self.delivery_active);
         const count = self.stored_region.?.count;
         if (!self.delivery_metadata_ready) {
             const view = self.stored_view.?;
@@ -908,89 +908,25 @@ pub const Lighting = struct {
         return self.delivery_sections[0..count];
     }
 
-    pub fn deliveryBiomes(self: *const Lighting, output: []?Biomes) chunk_encoding.BiomeNeighborhood.Source {
-        if (self.delivery_prepared) return .{ .baked = self.stored_view.? };
-        const count = (self.background.pending orelse self.background.region.?).count;
-        assert(output.len == 9 * count);
-        for (0..9) |column| for (0..count) |section| {
-            const index = column * maximum_sections + section;
-            output[column * count + section] = if (self.background.biome_present[index]) .{ .values = &self.background.biome_values[index] } else null;
-        };
-        return .{ .loaded = output };
+    pub fn deliveryBiomes(self: *const Lighting) chunk_encoding.BiomeNeighborhood.Source {
+        assert(self.delivery_prepared);
+        return .{ .baked = self.stored_view.? };
     }
 
     pub fn deliveryCoverage(self: *const Lighting) u32 {
-        if (self.delivery_prepared) return self.stored_view.?.header.coverage;
-        return if (self.background.pending == null and self.background.engine.lit) self.background.coverage else 0;
+        assert(self.delivery_prepared);
+        return self.stored_view.?.header.coverage;
     }
 
     pub fn deliveryData(self: *const Lighting) Data {
-        if (!self.delivery_prepared) return self.background.data();
+        assert(self.delivery_prepared);
         const view = self.stored_view.?;
         return .{ .source = .{ .stored = view }, .count = @as(usize, view.header.count) + 2, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = view.header.coverage };
-    }
-
-    pub fn lightDelivery(self: *Lighting, selection: u32) !void {
-        if (self.delivery_prepared) {
-            const all = (@as(u32, 1) << @intCast(self.stored_view.?.header.count)) - 1;
-            assert(selection & all & ~self.stored_view.?.header.coverage == 0);
-            return;
-        }
-        const region = self.background.pending orelse self.background.region.?;
-        const persist = self.config.stored and self.deps.chunks.lightClean(.{ .world = region.world, .x = region.x, .z = region.z }, region.minimum, region.count);
-        const requested = if (persist) (@as(u32, 1) << @intCast(region.count)) - 1 else selection;
-        try self.background.solve(requested);
-        if (persist) {
-            try watchDelivery(self.fallback_watch, region);
-            if (try self.prepareBackgroundFrame() and self.fallback_watch.unchanged()) {
-                self.fallback_view = try self.stored_workspace.decode(try self.stored_workspace.finish());
-                self.stored_view = &self.fallback_view;
-                self.stored_region = region;
-                self.stored_watch = self.fallback_watch;
-                self.delivery_prepared = true;
-                self.delivery_active = true;
-                self.delivery_metadata_ready = false;
-                self.baked_frames.add(1);
-            } else self.unbaked_frame.add(1);
-        } else if (self.config.stored) self.unbaked_dirty.add(1);
     }
 
     pub fn bake(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !bool {
         if (!try self.background.prepare(self.deps.chunks, world, x, z, dimension, 0)) return false;
         return self.persistBackground();
-    }
-
-    pub const Bake = union(enum) { loading, unstorable, baked: chunks.Light.View };
-
-    /// Solves and bakes a column with no stored frame outside any delivery, publishing its light
-    /// as a delivery solve would. The frame borrows the baker until its next bake. Unstorable
-    /// means the neighbourhood is dirty or generating, so only an inline delivery can serve it.
-    pub fn bakeDelivery(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, player: usize) !Bake {
-        assert(!self.delivery_active);
-        // The bake replaces the background workspace and stored frame of any earlier delivery.
-        self.delivery_prepared = false;
-        self.stored_region = null;
-        self.stored_view = null;
-        {
-            const cpu = self.bake_timers.solve.start();
-            defer cpu.end();
-            if (!try self.background.prepare(self.deps.chunks, world, x, z, dimension, player)) return .loading;
-        }
-        const cpu = self.bake_timers.frame.start();
-        defer cpu.end();
-        if (!try self.prepareBackgroundFrame()) {
-            self.unbaked_frame.add(1);
-            return .unstorable;
-        }
-        self.baked_frames.add(1);
-        return .{ .baked = try self.stored_workspace.decode(try self.stored_workspace.finish()) };
-    }
-
-    /// The frame borrows the baker until its next bake.
-    pub fn bakeFrame(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !?chunks.Light.View {
-        if (!try self.background.prepare(self.deps.chunks, world, x, z, dimension, 0)) return null;
-        if (!try self.prepareBackgroundFrame()) return null;
-        return try self.stored_workspace.decode(try self.stored_workspace.finish());
     }
 
     pub fn persistBackground(self: *Lighting) !bool {
@@ -1000,22 +936,22 @@ pub const Lighting = struct {
         return self.deps.chunks.putLight(.{ .world = region.world, .x = region.x, .z = region.z }, try chunks.Light.Prefix.revisions(frame), frame);
     }
 
-    /// Store facts a stored frame records, read while the workspace inputs are current.
+    /// Store facts a stored frame records, read while the workspace inputs are current. Revisions
+    /// say what the frame was made from only when nothing in the neighbourhood waited to be written.
     const FrameInputs = struct {
+        clean: bool,
         revisions: [9]u64,
         metadata_length: usize = 0,
         metadata: [chunks.Light.maximum_metadata]u8 = undefined,
     };
 
-    /// Null when the neighbourhood is dirty or generating, so a frame would not be storable.
-    fn frameInputs(self: *Lighting, workspace: *const Workspace) !?FrameInputs {
+    fn frameInputs(self: *Lighting, workspace: *const Workspace) !FrameInputs {
         assert(self.deps.chunks.ownsCurrentThread() and workspace.input_ready);
         const region = workspace.pending orelse workspace.region.?;
         const column: chunks.Light.Column = .{ .world = region.world, .x = region.x, .z = region.z };
         var snapshots: [1]chunks.Light.Dependencies = undefined;
         try self.deps.chunks.lightDependencies(&.{.{ .column = column, .minimum = region.minimum, .count = region.count }}, &snapshots);
-        if (!snapshots[0].clean) return null;
-        var inputs: FrameInputs = .{ .revisions = snapshots[0].revisions };
+        var inputs: FrameInputs = .{ .clean = snapshots[0].clean, .revisions = snapshots[0].revisions };
         if (self.classification) |index| {
             var summaries: [1]chunks.classification.ColumnSummary = undefined;
             try self.deps.chunks.summarize(&.{.{ .world = region.world, .x = region.x, .z = region.z, .minimum = region.minimum, .count = @intCast(region.count) }}, &summaries, index.properties, index.selected);
@@ -1090,7 +1026,8 @@ pub const Lighting = struct {
         if (self.background.coverage != (@as(u32, 1) << @intCast(region.count)) - 1) return false;
         const definition = self.deps.worlds.get(region.world).?.dimension;
         if (!self.background.current(self.deps.chunks, region.world, region.x, region.z, definition)) return false;
-        const inputs = (try self.frameInputs(self.background)) orelse return false;
+        const inputs = try self.frameInputs(self.background);
+        if (!inputs.clean) return false;
         self.stored_region = null;
         self.stored_view = null;
         return self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs);
@@ -2019,7 +1956,6 @@ const LightingWorker = struct {
 
     fn deliveredState(self: *LightingWorker, terrain: chunk_encoding.Sections, section: usize) !u16 {
         const cell = 8 * 256 + 8 * 16 + 8;
-        if (terrain == .loaded) return terrain.loaded[section].view.get(cell);
         const baked = terrain.baked;
         if (baked.view.header.uniform & (@as(u32, 1) << @intCast(section)) != 0) return baked.view.header.states[section];
         var words: [8192]u8 = undefined;
@@ -2067,7 +2003,6 @@ const LightingWorker = struct {
                     self.baked_delivery = terrain == .baked;
                     self.states[index] = try self.deliveredState(terrain, 0);
                     if (command.additional != null) self.states[index + 2] = try self.deliveredState(terrain, 1);
-                    try fixture.service.lightDelivery(command.selection);
                 }
             },
             .prepare => _ = try fixture.service.prepare(command.world, command.x, 0, dimension, 0),
@@ -2093,7 +2028,6 @@ const LightingWorker = struct {
                             for (0..dimension.sectionCount()) |index| {
                                 if (selection & (@as(u32, 1) << @intCast(index)) != 0) self.states[index] = try self.deliveredState(terrain, index);
                             }
-                            try fixture.service.lightDelivery(command.selection);
                         }
                         return;
                     }
@@ -2163,7 +2097,7 @@ test "lighting windows retain settled overlap and rebuild after an overlapping e
     try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
 }
 
-test "stored lighting matches computed packets and rejects dirty or persisted neighboring edits" {
+test "stored lighting matches computed packets, and a dirty neighbourhood is baked again and not kept" {
     var fixture: ConcurrentLighting = .{};
     try fixture.init();
     defer fixture.deinit();
@@ -2202,7 +2136,8 @@ test "stored lighting matches computed packets and rejects dirty or persisted ne
     try std.testing.expect(!dirty[0].clean);
     try worker.begin(.{ .mode = .delivery });
     try worker.finish();
-    try std.testing.expect(!fixture.service.delivery_prepared);
+    // The stored frame is older than the edit, so the column is baked from what it holds now.
+    try std.testing.expect(fixture.service.delivery_prepared and !fixture.service.delivery_storable);
     try std.testing.expectEqual(@as(u8, 0), fixture.service.background.engine.get(.block, stateIndex(4, 0, 8 * 256 + 8 * 16)));
     try worker.begin(.{ .mode = .bake });
     try std.testing.expectError(error.LightDependenciesDirty, worker.finish());
@@ -2311,7 +2246,7 @@ test "stored delivery selects prepared sections without borrowing voxel groups" 
     try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
 }
 
-test "hull replacement hides an enclosed ore in loaded and stored terrain until it is exposed" {
+test "hull replacement hides an enclosed ore in baked and stored terrain until it is exposed" {
     var fixture: ConcurrentLighting = .{};
     try fixture.initHeight(1);
     defer fixture.deinit();
@@ -2326,7 +2261,6 @@ test "hull replacement hides an enclosed ore in loaded and stored terrain until 
     for ([_][3]i32{ .{ 7, 8, 8 }, .{ 9, 8, 8 }, .{ 8, 7, 8 }, .{ 8, 9, 8 }, .{ 8, 8, 7 }, .{ 8, 8, 9 } }) |at| try fixture.terrain.setBlock(0, .{ .x = at[0], .y = at[1], .z = at[2] }, stone);
     try worker.begin(.{ .mode = .delivery, .selection = 1 });
     try worker.finish();
-    try std.testing.expect(!worker.baked_delivery);
     try std.testing.expectEqual(stone, worker.states[0]);
     try worker.begin(.{ .mode = .snapshot });
     try worker.finish();

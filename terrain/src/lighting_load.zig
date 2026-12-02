@@ -176,7 +176,7 @@ test "cold lighting streams do not block a ready player behind a paused generato
         terrain.setSource(chunks.Source.init(&source, Scene.read));
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const block_properties = try test_blocks.vanilla(allocator);
-        const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget, .stored = false }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
+        const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
         defer service.unsubscribeOutput(streaming.changed);
         defer terrain.unsubscribeReady(streaming.changed);
         terrain.attach();
@@ -420,7 +420,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     const light_rules = try test_blocks.vanilla(allocator);
     const domains = try Domains.init(allocator, .{}, .{ .players = &players });
     const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
-    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget, .stored = false }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
     defer service.unsubscribeOutput(streaming.changed);
     defer terrain.unsubscribeReady(streaming.changed);
     const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
@@ -687,7 +687,6 @@ test "a column larger than a page goes alone with room for it, and its player st
     } else return error.ColumnNeverSent;
     try std.testing.expect(largest > page_bytes);
     try std.testing.expectEqual(@as(u64, 0), streaming.deliveries.oversized_columns.value());
-    try std.testing.expect(streaming.deliveries.outgrown_reservations.value() > 0);
     try std.testing.expectEqual(@as(u32, 0), service.disconnects[0].load(.acquire));
 }
 
@@ -1166,7 +1165,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         }
     }
     const block_properties = try test_blocks.vanilla(allocator);
-    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = concealment, .prefetch = prefetch, .occlusion_columns = workload.visibility_columns }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget, .stored = streaming_options.stored_lighting }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = concealment, .prefetch = prefetch, .occlusion_columns = workload.visibility_columns }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
     defer service.unsubscribeOutput(streaming.changed);
     defer terrain.unsubscribeReady(streaming.changed);
     const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
@@ -1320,7 +1319,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         try output.interface.print("{d} {d:.2} {d:.2} {d:.2} {d:.2}\n", .{ index, @as(f64, @floatFromInt(player_progress.milestones[0])) / std.time.ns_per_ms, @as(f64, @floatFromInt(player_progress.milestones[1])) / std.time.ns_per_ms, @as(f64, @floatFromInt(player_progress.milestones[2])) / std.time.ns_per_ms, @as(f64, @floatFromInt(player_progress.wire_bytes)) / (1024 * 1024) });
     }
     try output.interface.print("Idle simulation snapshot exchange: {d} ns/tick over {d} ticks, excluding other gameplay\n", .{ snapshot_ns, snapshot_samples });
-    try output.interface.print("Stored lighting: enabled={} hits={d} misses={d} decodes={d}\n", .{ streaming_options.stored_lighting, streaming.deps.lighting.stored_hits.value(), streaming.deps.lighting.stored_misses.value(), streaming.deps.lighting.stored_decodes.value() });
+    try output.interface.print("Stored lighting: hits={d} misses={d} decodes={d}\n", .{ streaming.deps.lighting.stored_hits.value(), streaming.deps.lighting.stored_misses.value(), streaming.deps.lighting.stored_decodes.value() });
     try output.interface.print("Terrain section reads: {d}\n", .{terrain.cache.metrics.reads.value()});
     const groups = &terrain.cache.backend.store.bases;
     try output.interface.print("Terrain group cache: capacity={d} pipeline_capacity={d} hits={d} misses={d} reads={d} layouts={d} decoded_MiB={d:.2} resident_slots={d} used_KiB={d:.2} peak_KiB={d:.2}\n", .{ groups.capacity, groups.physical_capacity - groups.capacity, groups.metrics.hits.value(), groups.metrics.misses.value(), groups.metrics.reads.value(), terrain.cache.backend.store.layout_builds, @as(f64, @floatFromInt(groups.backend.decoded_bytes.value())) / (1024 * 1024), groups.entries.len, @as(f64, @floatFromInt(groups.value_storage.used_bytes)) / 1024, @as(f64, @floatFromInt(groups.value_storage.peak_bytes)) / 1024 });
