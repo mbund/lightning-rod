@@ -105,6 +105,12 @@ pub const Service = struct {
     events: []Event,
     /// What is sent, in order, until every connection it is for has it.
     log: output_log.OutputLog,
+    /// What threads other than the tick's prepare, spliced into `log` as the tick ends: the tick
+    /// alone sends. Held under `publication`.
+    background: output_log.OutputLog,
+    /// Slots whose player went to another world or life this tick: what was prepared for them
+    /// before is not sent, and nothing more until the tick ends. Held under `publication`.
+    forgotten: []bool,
     log_arena: std.heap.ArenaAllocator,
     owned_memory: ?*output_log.Memory,
 
@@ -124,6 +130,7 @@ pub const Service = struct {
     tick_active: bool = false,
     published_since_flush: std.atomic.Value(usize) = .init(0),
     publication: std.Io.Mutex = .init,
+    /// Which tick's state background work is made from: it rises as each tick ends.
     epoch: std.atomic.Value(u64) = .init(0),
     background_retry: std.atomic.Value(bool) = .init(false),
 
@@ -230,6 +237,10 @@ pub const Service = struct {
             break :owned memory;
         } else null;
         const log = try output_log.OutputLog.init(log_arena.allocator(), config.connections, config.output_memory orelse owned_memory.?, config.output_reserve);
+        // What the background adds lands in the room kept for what a tick sends.
+        const background = try output_log.OutputLog.initSide(log_arena.allocator(), config.output_memory orelse owned_memory.?, config.output_reserve);
+        const forgotten = try log_arena.allocator().alloc(bool, config.connections);
+        @memset(forgotten, false);
         // Whoever takes packets in a test may have counted what is allocated.
         const take_scratch: []u8 = if (@import("builtin").is_test) try log_arena.allocator().alloc(u8, config.page_bytes) else &.{};
         const disconnects = try allocator.alloc(std.atomic.Value(u32), config.connections);
@@ -277,6 +288,8 @@ pub const Service = struct {
             .owned_staging = owned_staging,
             .events = events,
             .log = log,
+            .background = background,
+            .forgotten = forgotten,
             .log_arena = log_arena,
             .owned_memory = owned_memory,
             .log_recipients = log_recipients,
@@ -470,10 +483,14 @@ pub const Service = struct {
             self.owner.publication.lockUncancelable(self.owner.io);
             defer self.owner.publication.unlock(self.owner.io);
             if (self.epoch) |epoch| {
-                if (epoch & 1 != 0 or self.owner.epoch.load(.acquire) != epoch) return error.Stale;
+                if (self.owner.epoch.load(.acquire) != epoch) return error.Stale;
             }
             for (recipients) |handle| if (!self.owner.reaches(handle)) return error.Closed;
-            try self.owner.append(recipients, metaOf(self), self.bytes[0..length]);
+            self.owner.appendTo(self.role, recipients, metaOf(self), self.bytes[0..length]) catch |err| switch (err) {
+                // The background's room is taken until the tick splices it in.
+                error.OutputExhausted => if (self.role == .background) return error.Stale else return err,
+                else => return err,
+            };
         }
 
         /// Consumes the packet. Compacts recipients to exactly those admitted.
@@ -590,7 +607,7 @@ pub const Service = struct {
     /// Whether background work is past the tick it was made for.
     fn isStale(self: *const Service, packet: *const Packet) bool {
         const epoch = packet.epoch orelse return false;
-        return epoch & 1 != 0 or self.epoch.load(.acquire) != epoch;
+        return self.epoch.load(.acquire) != epoch;
     }
 
     /// Whether a connection is there to be sent anything.
@@ -606,20 +623,58 @@ pub const Service = struct {
 
     /// Puts a packet in the log for connections there, each once, holding `publication`.
     pub fn append(self: *Service, recipients: []const network.Handle, meta: output_log.Meta, bytes: []const u8) SendError!void {
+        return self.appendTo(.tick, recipients, meta, bytes);
+    }
+
+    /// The tick's packets go in the log, the background's in the side log the tick splices in.
+    fn appendTo(self: *Service, role: staging_module.Staging.Role, recipients: []const network.Handle, meta: output_log.Meta, bytes: []const u8) SendError!void {
         if (self.stopping.load(.acquire)) return error.Closed;
         const kept = self.log_recipients[0..recipients.len];
+        var count: usize = 0;
         var ascending = true;
-        for (recipients, kept, 0..) |handle, *entry, at| {
-            entry.* = .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
-            ascending = ascending and (at == 0 or kept[at - 1].index < entry.index);
+        for (recipients) |handle| {
+            if (role == .background and self.forgotten[handle.index]) continue;
+            kept[count] = .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
+            ascending = ascending and (count == 0 or kept[count - 1].index < kept[count].index);
+            count += 1;
         }
-        if (!ascending) std.sort.pdq(output_log.Handle, kept, {}, struct {
-            fn before(_: void, a: output_log.Handle, b: output_log.Handle) bool {
-                return a.index < b.index;
-            }
-        }.before);
-        self.log.append(kept, meta, bytes) catch return error.OutputExhausted;
+        if (count == 0) return;
+        if (role == .background) {
+            const recipients_kept = kept[0..count];
+            if (!ascending) std.sort.pdq(output_log.Handle, recipients_kept, {}, before);
+            self.background.append(recipients_kept, meta, bytes) catch {
+                // The background waits for the tick's end, which splices it and empties the side.
+                self.background_retry.store(true, .release);
+                return error.OutputExhausted;
+            };
+            return;
+        }
+        if (!ascending) std.sort.pdq(output_log.Handle, kept[0..count], {}, before);
+        self.log.append(kept[0..count], meta, bytes) catch return error.OutputExhausted;
         _ = self.published_since_flush.fetchAdd(1, .release);
+    }
+
+    fn before(_: void, a: output_log.Handle, b: output_log.Handle) bool {
+        return a.index < b.index;
+    }
+
+    /// The tick. A player went to another world or life: what the background prepared for their
+    /// slot before is not sent, and what it prepares until the tick ends is not either.
+    pub fn forgetBackground(self: *Service, index: usize) void {
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        self.forgotten[index] = true;
+        self.background.forget(@intCast(index));
+    }
+
+    /// The tick's end: what the background prepared follows what the tick sent.
+    fn splice(self: *Service) void {
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
+        if (self.background.end != 0) _ = self.published_since_flush.fetchAdd(1, .release);
+        self.log.splice(&self.background);
+        @memset(self.forgotten, false);
+        _ = self.epoch.fetchAdd(1, .release);
     }
 
     /// One tick sent more than there is memory for, with everyone behind cut off already.
@@ -673,9 +728,12 @@ pub const Service = struct {
         // Packets past their tick go nowhere, each judged alone, and plain ones with them: those
         // frame packets made for the same tick.
         var stale = false;
+        // Plain packets frame the reserved ones, and go where they go.
+        var role: staging_module.Staging.Role = .tick;
         for (sets) |set| switch (set) {
             .reserved => |reserved| for (reserved.publications) |publication| {
                 stale = stale or self.isStale(publication.packet);
+                role = publication.packet.role;
             },
             .plain => {},
         };
@@ -684,7 +742,7 @@ pub const Service = struct {
             .plain => |plain| {
                 @memset(plain.accepted, 0);
                 if (!stale) for (plain.packets, plain.accepted) |packet, *admitted| {
-                    admitted.* = self.publishPlain(packet) catch |err| {
+                    admitted.* = self.publishPlain(role, packet) catch |err| {
                         self.exhausted(err);
                         continue;
                     };
@@ -693,7 +751,7 @@ pub const Service = struct {
         };
     }
 
-    fn publishPlain(self: *Service, packet: Plain) SendError!usize {
+    fn publishPlain(self: *Service, role: staging_module.Staging.Role, packet: Plain) SendError!usize {
         var recipients: usize = 0;
         for (packet.recipients) |handle| {
             if (!self.reaches(handle)) continue;
@@ -702,7 +760,7 @@ pub const Service = struct {
         }
         if (recipients == 0) return 0;
         const meta: output_log.Meta = .{ .decoded = 0 };
-        try self.append(packet.recipients[0..recipients], meta, packet.bytes);
+        try self.appendTo(role, packet.recipients[0..recipients], meta, packet.bytes);
         return recipients;
     }
 
@@ -721,8 +779,8 @@ pub const Service = struct {
                 recipients += 1;
             }
             if (recipients == 0) continue;
-            self.append(publication.recipients[0..recipients], metaOf(packet), packet.bytes[0..publication.length]) catch |err| {
-                self.exhausted(err);
+            self.appendTo(packet.role, publication.recipients[0..recipients], metaOf(packet), packet.bytes[0..publication.length]) catch |err| {
+                if (packet.role == .tick) self.exhausted(err);
                 continue;
             };
             admitted.* = recipients;
@@ -734,7 +792,7 @@ pub const Service = struct {
     }
 
     pub fn reserveBackground(self: *Service, length: usize, epoch: u64) BackgroundError!Packet {
-        if (epoch & 1 != 0 or self.epoch.load(.acquire) != epoch) return error.Stale;
+        if (self.epoch.load(.acquire) != epoch) return error.Stale;
         if (self.stopping.load(.acquire)) return error.Closed;
         if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
         var packet = self.stage(.background, length);
@@ -940,19 +998,22 @@ pub const Service = struct {
         for (self.output_notifications) |event| if (event) |target| target.set(io);
     }
 
-    /// Retry after a tick invalidates a background publication epoch.
+    /// Background work made from a tick that has ended since is done again, from the next. Work
+    /// made for the state of the tick ending now is done again once it has ended.
     pub fn retryBackground(self: *Service, epoch: u64) void {
         const current = self.epoch.load(.acquire);
-        if (current == epoch and current & 1 == 0) return;
-        // The exchange orders registration against endTick's epoch publication.
+        if (epoch == current) return;
+        if (epoch < current) return self.notifyOutput(self.io);
+        // The exchange orders this against the splice's.
         _ = self.background_retry.swap(true, .acq_rel);
-        if (self.epoch.load(.acquire) & 1 == 0 and self.background_retry.swap(false, .acq_rel)) self.notifyOutput(self.io);
+        if (self.epoch.load(.acquire) >= epoch and self.background_retry.swap(false, .acq_rel)) self.notifyOutput(self.io);
     }
 
+    /// The tick's, after it ends: what it sent may be read.
     pub fn flush(self: *Service) void {
+        if (self.tick_active) return;
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        if (self.epoch.load(.acquire) & 1 != 0) return;
         self.flushLocked();
         // With no worker whoever takes the packets lets go of them.
         if (self.owner == null) return;
@@ -1041,8 +1102,10 @@ pub const Service = struct {
     pub fn take(self: *Service) ?Taken {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        self.log.publish();
         assert(self.owner == null);
+        // Taken between ticks, what the background prepared is sent as if a tick had ended.
+        if (!self.tick_active) self.log.splice(&self.background);
+        self.log.publish();
         const entry = self.log.next(&self.taken) orelse {
             self.log.dropBefore(self.taken);
             return null;
@@ -1084,10 +1147,6 @@ pub const Service = struct {
     /// payloads remain borrowed from Sessions, not copied into Simulation.
     pub fn beginTick(self: *Service) void {
         assert(!self.tick_active and self.staged_move == null);
-        self.publication.lockUncancelable(self.io);
-        const epoch = self.epoch.fetchAdd(1, .acq_rel);
-        assert(epoch & 1 == 0);
-        self.publication.unlock(self.io);
         self.tick_active = true;
         var count: usize = 0;
 
@@ -1297,8 +1356,7 @@ pub const Service = struct {
                 notify = true;
             }
         }
-        const epoch = self.epoch.fetchAdd(1, .release);
-        assert(epoch & 1 != 0);
+        self.splice();
         if (self.background_retry.swap(false, .acq_rel)) self.notifyOutput(self.io);
         if (notify) self.transport.notify(self.io);
         self.instruments.input_pending.set(self.pending_input_count);

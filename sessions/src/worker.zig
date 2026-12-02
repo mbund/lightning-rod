@@ -1108,7 +1108,7 @@ const TestHooks = struct {
         return count;
     }
 };
-test "background publication retry covers both sides of the tick boundary" {
+test "background work made from a tick that ended is done again" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var hooks: TestHooks = .{};
@@ -1121,13 +1121,10 @@ test "background publication retry covers both sides of the tick boundary" {
     const before = service.backgroundEpoch();
     service.retryBackground(before);
     try std.testing.expect(!changed.isSet());
+    // Work made during a tick from the state before it is still good.
     service.beginTick();
     service.retryBackground(before);
     try std.testing.expect(!changed.isSet());
-    service.endTick(true);
-    try std.testing.expect(changed.isSet());
-    changed.reset();
-    service.beginTick();
     service.endTick(true);
     try std.testing.expect(!changed.isSet());
     service.retryBackground(before);
@@ -1135,6 +1132,12 @@ test "background publication retry covers both sides of the tick boundary" {
     changed.reset();
     service.retryBackground(service.backgroundEpoch());
     try std.testing.expect(!changed.isSet());
+    // Made for the state of the tick ending now, it is done again once that tick has ended.
+    service.beginTick();
+    service.retryBackground(service.backgroundEpoch() + 1);
+    try std.testing.expect(!changed.isSet());
+    service.endTick(true);
+    try std.testing.expect(changed.isSet());
 }
 
 /// Everything a service sends, through the worker, into rings that drain at their own pace, against
@@ -1178,6 +1181,10 @@ const OutputTest = struct {
         reads: bool = true,
         expected: std.ArrayList(u8) = .empty,
         given: usize = 0,
+        /// Sent by another thread, it is given after what the tick sent, as the tick ends.
+        background: std.ArrayList(u8) = .empty,
+        /// Gone to another world this tick: what another thread made for it before is not given.
+        forgotten: bool = false,
     };
 
     hooks: TestHooks = .{},
@@ -1215,6 +1222,7 @@ const OutputTest = struct {
         for (&self.clients, 0..) |*client, index| {
             if (client.open) self.leave(index);
             client.expected.deinit(std.testing.allocator);
+            client.background.deinit(std.testing.allocator);
         }
         for (self.owner.engine.connections) |*connection| connection.sending = false;
         self.owner.abort(std.testing.io);
@@ -1236,6 +1244,7 @@ const OutputTest = struct {
         client.open = true;
         client.reads = true;
         client.expected.clearRetainingCapacity();
+        client.background.clearRetainingCapacity();
         client.given = 0;
         const handle = self.handleAt(index);
         const connection = &self.owner.engine.connections[index];
@@ -1376,7 +1385,24 @@ const OutputTest = struct {
         }
     }
 
-    /// What another thread sends between ticks.
+    /// The tick ends: what another thread sent follows what the tick did.
+    fn endTick(self: *OutputTest) !void {
+        self.endpoints[0].endTick(true);
+        for (&self.clients) |*client| {
+            try client.expected.appendSlice(std.testing.allocator, client.background.items);
+            client.background.clearRetainingCapacity();
+            client.forgotten = false;
+        }
+    }
+
+    /// During a tick, a player goes to another world.
+    fn forget(self: *OutputTest, index: usize) void {
+        self.endpoints[0].forgetBackground(index);
+        self.clients[index].forgotten = true;
+        self.clients[index].background.clearRetainingCapacity();
+    }
+
+    /// What another thread sends, during a tick or between.
     fn sendBackground(self: *OutputTest, random: std.Random) !void {
         const service = self.endpoints[0];
         var packets: [3]Service.Packet = undefined;
@@ -1410,11 +1436,11 @@ const OutputTest = struct {
             // Made for a tick that is over, it goes to nobody.
             if (at < 2) for (those, 0..) |to, index| if (to) {
                 expected_count += 1;
-                try self.expect(index, mark, publication.length);
+                const client = &self.clients[index];
+                if (!client.forgotten) for (0..publication.length) |place| try client.background.append(std.testing.allocator, byteOf(mark, client.protocol, place));
             };
             try std.testing.expectEqual(expected_count, count);
         }
-        service.flush();
     }
 };
 
@@ -1442,7 +1468,10 @@ test "each connection is given exactly what was sent to it, in order, whatever i
             }
             service.beginTick();
             for (0..random.uintLessThan(usize, 4)) |_| try output.send(random, &broadcast);
-            service.endTick(true);
+            if (random.uintLessThan(u8, 4) == 0) try output.sendBackground(random);
+            if (random.uintLessThan(u8, 10) == 0) output.forget(random.uintLessThan(usize, OutputTest.connections));
+            if (random.uintLessThan(u8, 4) == 0) try output.sendBackground(random);
+            try output.endTick();
             service.flush();
             if (random.uintLessThan(u8, 3) == 0) try output.sendBackground(random);
             for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
@@ -1456,6 +1485,10 @@ test "each connection is given exactly what was sent to it, in order, whatever i
                 cut += 1;
             };
         }
+        // The last tick ends, and with it goes what another thread sent after the one before.
+        service.beginTick();
+        try output.endTick();
+        service.flush();
         // Everyone reads on, and has it all.
         for (0..4000) |_| {
             try output.owner.deliver(std.testing.io);

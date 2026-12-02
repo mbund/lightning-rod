@@ -1199,7 +1199,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     const snapshot_start = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
     for (0..snapshot_samples) |_| {
         service.beginTick();
-        streaming.tick();
+        streaming.captureVisibility();
         streaming.endTick(true);
         service.endTick(true);
     }
@@ -1208,7 +1208,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     try std.testing.expect(!bounded.has_induced_failure);
     try std.testing.expectEqual(reserved_bytes, bounded.allocated_bytes - bounded.freed_bytes);
     if (concealment) if (streaming_options.hidden) |text| {
-        streaming.tick();
+        streaming.captureVisibility();
         const visibility = streaming.snapshotVisibility();
         var points = std.mem.splitScalar(u8, text, ';');
         while (points.next()) |point| {
@@ -1386,7 +1386,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                 }
                 if (!streaming.pending and streaming.lightSettled()) break;
             }
-            streaming.tick();
+            streaming.captureVisibility();
             const elapsed = std.Io.Clock.now(.cpu_thread, io).nanoseconds - tick_started;
             maximum_tick = @max(maximum_tick, elapsed);
             over_budget_ticks += @intFromBool(elapsed > tick_budget);

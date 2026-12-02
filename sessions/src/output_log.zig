@@ -11,6 +11,9 @@
 //! Whom packets are for is written once where many follow for the same: a packet says where in its
 //! own page its recipients are, so they are there as long as it is. Several logs may draw on one
 //! memory, as those of worlds that tick on threads of their own.
+//!
+//! What another thread prepares goes in a side log of its own, which no connection reads, and the
+//! tick splices it in whole where it chooses: its pages join the log as they are, nothing is copied.
 
 const std = @import("std");
 const system = @import("system");
@@ -21,6 +24,9 @@ pub const Pages = system.Pages(64 * 1024);
 
 /// A connection, as a packet's recipients are kept.
 pub const Handle = extern struct { index: u32, generation: u32 };
+
+/// A recipient a packet is no longer for: no connection has this generation.
+pub const forgotten = std.math.maxInt(u32);
 
 /// A place in the log. Places only rise, so a later one is later sent.
 pub const Position = u64;
@@ -150,6 +156,8 @@ pub const OutputLog = struct {
     published: std.atomic.Value(Position) = .init(0),
     /// Pages kept free for what the next tick may add.
     reserve: usize,
+    /// The most pages a side log may hold.
+    limit: usize = std.math.maxInt(usize),
     /// Recipients written in the page being filled, the last of them, for those that follow.
     audiences: [audiences_max]struct { at: Position, count: u32 } = undefined,
     audience_count: usize = 0,
@@ -171,10 +179,18 @@ pub const OutputLog = struct {
         return self;
     }
 
+    /// A log another thread fills for the tick to splice in, holding at most `limit` bytes.
+    pub fn initSide(allocator: std.mem.Allocator, memory: *Memory, limit: usize) !OutputLog {
+        const pages = std.math.divCeil(usize, limit, page_bytes) catch unreachable;
+        if (pages == 0 or pages > memory.pool.pageCount()) return error.InvalidConfiguration;
+        return .{ .memory = memory, .held = try allocator.alloc(u32, pages), .slots = &.{}, .reserve = 0, .limit = pages };
+    }
+
     /// The tick. A connection reads from here on.
     pub fn open(self: *OutputLog, handle: Handle) void {
         const slot = &self.slots[handle.index];
         assert(!slot.open);
+        assert(handle.generation != forgotten);
         slot.* = .{ .cursor = .init(self.end), .generation = handle.generation, .open = true };
     }
 
@@ -253,6 +269,38 @@ pub const OutputLog = struct {
         }
         self.audiences[self.audience_count] = .{ .at = at, .count = count };
         self.audience_count += 1;
+    }
+
+    /// The tick. What `side` holds follows what this log holds, its pages with it, and `side` is
+    /// empty after. A packet keeps its offset in its page, so it lies as written.
+    pub fn splice(self: *OutputLog, side: *OutputLog) void {
+        assert(side.slots.len == 0 and side.first == 0 and self.slots.len != 0);
+        if (side.end == 0) return;
+        var at = self.end;
+        if (at % page_bytes != 0) {
+            // The rest of the page being written is passed over.
+            const start = std.mem.alignForward(Position, at, 8);
+            if (start % page_bytes != 0 and page_bytes - start % page_bytes >= @sizeOf(Header))
+                self.headerAt(start).* = .{ .length = 0, .recipients = 0, .audience = 0, .protocol = 0, .decoded = 0, .pieces = 0, .kind = .skip };
+            at = std.mem.alignForward(Position, at, page_bytes);
+        }
+        const pages = std.math.divCeil(u64, side.end, page_bytes) catch unreachable;
+        assert(pages <= side.held.len);
+        for (0..pages) |number| self.held[@intCast((at / page_bytes + number) % self.held.len)] = side.held[number];
+        self.end = at + side.end;
+        self.audience_count = 0;
+        side.end = 0;
+        side.audience_count = 0;
+    }
+
+    /// What this log holds is no longer for a connection slot, whatever its generation.
+    pub fn forget(self: *OutputLog, index: u32) void {
+        var at: Position = self.first * page_bytes;
+        while (self.nextBefore(&at, self.end)) |entry| {
+            const recipients = @constCast(entry.recipients);
+            const found = std.sort.lowerBound(Handle, recipients, Handle{ .index = index, .generation = 0 }, order);
+            if (found < recipients.len and recipients[found].index == index) recipients[found].generation = forgotten;
+        }
     }
 
     /// What was appended so far may be read, as by whoever sends between ticks.
@@ -336,7 +384,7 @@ pub const OutputLog = struct {
         if (want <= have) return;
         self.memory.acquire();
         defer self.memory.release();
-        if (want - have > self.memory.pool.freeCount()) return error.MemoryExhausted;
+        if (want > self.limit or want - have > self.memory.pool.freeCount()) return error.MemoryExhausted;
         for (have..want) |number| self.held[number % self.held.len] = self.memory.pool.take() catch unreachable;
     }
 
@@ -363,7 +411,10 @@ pub const OutputLog = struct {
 
     /// The packet at a place, and the place moved past it. Null at the end of what is published.
     pub fn next(self: *const OutputLog, at: *Position) ?Entry {
-        const published = self.published.load(.acquire);
+        return self.nextBefore(at, self.published.load(.acquire));
+    }
+
+    fn nextBefore(self: *const OutputLog, at: *Position, published: Position) ?Entry {
         while (true) {
             const start = std.mem.alignForward(Position, at.*, 8);
             if (start >= published) return null;
@@ -445,6 +496,11 @@ test "each connection is given exactly what is for it, in order, however far beh
         const connections = 6;
         var memory = try Memory.init(allocator, 64 * Pages.page_bytes);
         var log = try OutputLog.init(allocator, connections, &memory, 16 * Pages.page_bytes);
+        // What another thread prepares, spliced in as each tick ends, less what was forgotten.
+        var side = try OutputLog.initSide(allocator, &memory, 8 * Pages.page_bytes);
+        var side_due: [connections]std.ArrayList(u32) = @splat(.empty);
+        var spliced: usize = 0;
+        var forgotten_count: usize = 0;
         var reused: usize = 0;
         var clients: [connections]Client = @splat(.{});
         const buffer = try allocator.alloc(u8, 256 * 1024);
@@ -482,6 +538,32 @@ test "each connection is given exactly what is for it, in order, however far beh
                 try log.append(recipients[0..count], metaOf(number), packet);
                 if (count > 0) reused += @intFromBool(log.end - before < @sizeOf(Header) + count * @sizeOf(Handle) + packet.len);
                 number += 1;
+            }
+            for (0..random.uintLessThan(usize, 6)) |_| {
+                var recipients: [connections]Handle = undefined;
+                var count: usize = 0;
+                for (&clients, 0..) |*client, index| if (client.open and random.boolean()) {
+                    recipients[count] = .{ .index = @intCast(index), .generation = client.generation };
+                    count += 1;
+                };
+                side.append(recipients[0..count], metaOf(number), packetOf(number, buffer)) catch |err| switch (err) {
+                    error.MemoryExhausted => continue,
+                };
+                for (recipients[0..count]) |handle| try side_due[handle.index].append(allocator, number);
+                number += 1;
+            }
+            if (random.uintLessThan(u8, 4) == 0) {
+                const index = random.uintLessThan(u32, connections);
+                side.forget(index);
+                forgotten_count += side_due[index].items.len;
+                side_due[index].clearRetainingCapacity();
+            }
+            spliced += @intFromBool(side.end != 0);
+            log.splice(&side);
+            try testing.expectEqual(@as(Position, 0), side.end);
+            for (&clients, &side_due) |*client, *due| {
+                try client.due.appendSlice(allocator, due.items);
+                due.clearRetainingCapacity();
             }
             var cut: [connections]Handle = undefined;
             const gone = cut[0..log.finishTick(&cut)];
@@ -538,7 +620,7 @@ test "each connection is given exactly what is for it, in order, however far beh
         _ = log.finishTick(&.{});
         // The page being written is all that stays.
         try testing.expect(memory.pool.pageCount() - memory.pool.freeCount() <= 1);
-        try testing.expect(cuts > 0 and spanned > 20 and reused > 500);
+        try testing.expect(cuts > 0 and spanned > 20 and reused > 500 and spliced > 500 and forgotten_count > 100);
     }
 }
 

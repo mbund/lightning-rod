@@ -571,7 +571,7 @@ pub fn benchmarkItemReplication() !void {
             const slots_before = ownership.cache.metrics.acquired.value();
             const definitions_before = ownership.items.metrics.acquired.value();
             service.beginTick();
-            streaming.tick();
+            streaming.captureVisibility();
             try replication.deps.tracking.tick();
             try replication.tick();
             service.endTick(true);
@@ -885,7 +885,7 @@ fn verifyItemMovement(count: usize, capacity: usize, output: *std.Io.Writer) !vo
         const metadata_before = dropped.reads;
         service.credit[connection].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         service.beginTick();
-        streaming.tick();
+        streaming.captureVisibility();
         try replication.deps.tracking.tick();
         try replication.tick();
         service.endTick(true);
@@ -1003,7 +1003,7 @@ pub fn benchmarkItemVisibility() !void {
             const metadata_before = dropped.reads;
             for (0..2) |i| service.credit[i].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             service.beginTick();
-            streaming.tick();
+            streaming.captureVisibility();
             try replication.deps.tracking.tick();
             try replication.tick();
             service.endTick(true);
@@ -1500,7 +1500,7 @@ pub fn benchmarkItemBoundaries() !void {
             const metadata_before = dropped.reads;
             for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             service.beginTick();
-            streaming.tick();
+            streaming.captureVisibility();
             try replication.deps.tracking.tick();
             try replication.tick();
             service.endTick(true);

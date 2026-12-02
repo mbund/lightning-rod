@@ -624,7 +624,7 @@ pub const BlockSynchronization = struct {
         {
             published.mutex.lockUncancelable(self.native_io);
             defer published.mutex.unlock(self.native_io);
-            if (published.epoch != self.deps.sessions.backgroundEpoch() or published.epoch != self.deps.streaming.epoch or published.epoch & 1 != 0) return false;
+            if (published.epoch != self.deps.sessions.backgroundEpoch() or published.epoch != self.deps.streaming.epoch) return false;
             if (self.epoch != published.epoch) std.mem.swap([]Streaming.View, &self.views, &published.views);
             self.epoch = published.epoch;
             std.mem.swap(lightning_rod.system.IndexSet, &self.changed_views, &published.changed_views);
@@ -647,7 +647,6 @@ pub const BlockSynchronization = struct {
         defer self.deps.sessions.retryBackground(self.epoch);
         const progressed = try self.sendBatch(io, self.batch_limit);
         const acknowledged = try self.sendAcknowledgments();
-        self.deps.sessions.flush();
         if (progressed or acknowledged) self.changed_event.set(io);
         return progressed or acknowledged;
     }
@@ -970,7 +969,7 @@ pub const BlockSynchronization = struct {
 
     fn sendAcknowledgments(self: *BlockSynchronization) !bool {
         const service = self.deps.sessions;
-        if (self.epoch & 1 != 0 or self.epoch != service.backgroundEpoch()) return false;
+        if (self.epoch != service.backgroundEpoch()) return false;
         var indices: [8]usize = undefined;
         var recipients: [8][1]sessions.Handle = undefined;
         var count: usize = 0;

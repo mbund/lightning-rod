@@ -287,7 +287,7 @@ test "worker initialization allocation failures release owned buffers" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, initialize, .{});
 }
 
-test "background publication rejects a packet encoded across a gameplay tick" {
+test "background work goes out as the tick ends, unless made from a tick that ended" {
     var hooks: Hooks = .{};
     const endpoint = try createEndpoint(std.testing.allocator, &hooks);
     defer endpoint.deinit();
@@ -297,15 +297,20 @@ test "background publication rejects a packet encoded across a gameplay tick" {
     defer stale.cancel();
     stale.bytes[0] = 1;
     endpoint.beginTick();
-    try std.testing.expectError(error.Stale, endpoint.reserveBackground(8, endpoint.backgroundEpoch()));
+    var tick = try endpoint.reserve(8);
+    defer tick.cancel();
+    tick.bytes[0] = 3;
+    try tick.publish(1, &.{handle});
+    // Made during the tick from the state before it, it follows what the tick sent.
+    var during = try endpoint.reserveBackground(8, endpoint.backgroundEpoch());
+    defer during.cancel();
+    during.bytes[0] = 2;
+    try during.publish(1, &.{handle});
     endpoint.endTick(true);
     try std.testing.expectError(error.Stale, stale.publish(1, &.{handle}));
-    try std.testing.expect(endpoint.take() == null);
-    var current = try endpoint.reserveBackground(8, endpoint.backgroundEpoch());
-    defer current.cancel();
-    current.bytes[0] = 2;
-    try current.publish(1, &.{handle});
+    try std.testing.expectEqual(@as(u8, 3), endpoint.take().?.bytes[0]);
     try std.testing.expectEqual(@as(u8, 2), endpoint.take().?.bytes[0]);
+    try std.testing.expect(endpoint.take() == null);
 }
 
 test "output progress wakes independent producers and detaches their events" {
@@ -405,7 +410,7 @@ test "ending a tick releases the input batch with one notification" {
     const before = hooks.notifications;
     endpoint.endTick(true);
     try std.testing.expectEqual(before + 1, hooks.notifications);
-    try std.testing.expectEqual(@as(u64, 0), endpoint.backgroundEpoch() & 1);
+    try std.testing.expectEqual(@as(u64, 1), endpoint.backgroundEpoch());
     for (endpoint.releases[0..2]) |*release| try std.testing.expectEqual(@as(u32, 1), release.load(.acquire));
     try std.testing.expectEqual(@as(usize, 3), endpoint.activity[0].load(.acquire));
 }

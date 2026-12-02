@@ -1053,9 +1053,6 @@ pub const Streaming = struct {
         self.deps.chunks.unsubscribeReady(self.changed);
     }
 
-    pub fn tick(self: *Streaming) void {
-        self.visibility.capture(self.published, self.native_io);
-    }
 
     fn teleportReady(self: *Streaming, player: *const players.Players.Player) bool {
         const handle = player.handle.?;
@@ -1118,10 +1115,19 @@ pub const Streaming = struct {
         self.debug_slots[index] = .{};
     }
 
+    /// What the clients were sent, as the tick reads it until the next capture.
+    pub fn captureVisibility(self: *Streaming) void {
+        self.visibility.capture(self.published, self.native_io);
+    }
+
     pub fn endTick(self: *Streaming, completed: bool) void {
         if (!completed) {
             return;
         }
+        // What the terrain thread prepared is sent as the tick ends, after what the tick sent. The
+        // next tick sees what the clients were sent by then, as vanilla pairs a column's entities
+        // with a player at the step 9 after it was sent.
+        self.captureVisibility();
         // Stored light is patched for the edits of this tick. The sections that changed
         // and the columns no patch could follow arrive through the sink, which puts them
         // in the published mail.
@@ -1143,6 +1149,9 @@ pub const Streaming = struct {
             var current = View.capture(player);
             current.frontier_debug = std.meta.eql(view.handle, current.handle) and view.frontier_debug;
             if (!std.meta.eql(view.*, current)) {
+                // Prepared for the world and life the player has left, it is not for them now.
+                if (view.handle != null and std.meta.eql(view.handle, current.handle) and (view.world != current.world or view.life != current.life))
+                    self.deps.sessions.forgetBackground(index);
                 view.* = current;
                 published.changed_views.insert(index);
                 changed = true;
@@ -1199,7 +1208,6 @@ pub const Streaming = struct {
         const turn = self.config.work.maximum(1) catch unreachable;
         const progressed = try self.sendBatch(io, turn.operations);
         self.waits_for_ticks.store(self.pending, .release);
-        self.deps.sessions.flush();
         if (progressed) self.changed.set(io);
         return progressed;
     }
@@ -1372,7 +1380,7 @@ pub const Streaming = struct {
             }
             self.deps.chunks.generation.updateMany(updates[0..update_count]);
         }
-        if (self.epoch != self.deps.sessions.backgroundEpoch() or self.epoch & 1 != 0) {
+        if (self.epoch != self.deps.sessions.backgroundEpoch()) {
             self.stalls.epoch.add(1);
             return false;
         }
@@ -2654,7 +2662,6 @@ pub const Streaming = struct {
             }
             progressed = progressed or count != 0;
         }
-        self.deps.sessions.flush();
         // Admission is known now, so the columns the mail lost can claim their holders.
         if (mail.next == mail.count and self.markLostLight()) progressed = true;
         if (progressed or !mail.empty()) self.changed.set(self.io);
@@ -2726,7 +2733,7 @@ pub const Streaming = struct {
         const stored = try self.deps.lighting.pollMemory();
         if (stored) self.changed.set(self.io);
         if (self.deps.lighting.background.pending != null and self.pending) return stored;
-        if (self.epoch & 1 != 0 or self.epoch != self.deps.sessions.backgroundEpoch()) return stored;
+        if (self.epoch != self.deps.sessions.backgroundEpoch()) return stored;
         const patched = (try self.sendLightDeltas()) or stored;
         if (self.light_pending.words.count == 0) return (try self.solveWanted()) or patched;
         // As for deltas, each packet is reserved at the size of the light it was solved for.
@@ -2841,7 +2848,6 @@ pub const Streaming = struct {
             }
             progressed = progressed or count != 0;
         }
-        self.deps.sessions.flush();
         if (progressed) self.changed.set(self.io);
         return progressed;
     }
