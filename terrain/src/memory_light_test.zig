@@ -441,6 +441,12 @@ test "many edits at once are patched a share a tick, and solved once that did as
         try testing.expect(ticks < 200 and (memory.counters.relit > relit) == (steps >= solve));
         try testing.expect((memory.counters.patched > patched) == (steps < solve));
     }
+    // Until their solve comes the nine keep the light they had: none reads dark meanwhile.
+    for (0..9) |index| {
+        const row = fixture.domains.simulation.find(.{ .world = 0, .x = @as(i32, @intCast(index % 3)) - 1, .z = @as(i32, @intCast(index / 3)) - 1 });
+        if (row == @import("domains").domains.none) continue;
+        try testing.expect(memory.light.isLit(row));
+    }
     try testing.expectEqual(@as(usize, 0), memory.pending.len);
     try fixture.settle();
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());

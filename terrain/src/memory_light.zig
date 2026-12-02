@@ -120,6 +120,9 @@ pub const MemoryLight = struct {
     wanted_head: usize = 0,
     wanted_count: usize = 0,
     listed: std.DynamicBitSetUnmanaged,
+    /// Rows whose light is solved again, kept meanwhile as it was: light lags an edit, as vanilla's
+    /// does, and never reads dark.
+    relighting: std.DynamicBitSetUnmanaged,
     stamps: u64 = 0,
     sink: ?Lighting.Sink = null,
     counters: Counters = .{},
@@ -154,6 +157,7 @@ pub const MemoryLight = struct {
             .patch_steps = patch_steps,
             .wanted = try allocator.alloc(u32, rows),
             .listed = try .initEmpty(allocator, rows),
+            .relighting = try .initEmpty(allocator, rows),
             .results = try allocator.create(Results),
             .taken = try allocator.create(Results),
             .frames = try .init(allocator),
@@ -178,6 +182,7 @@ pub const MemoryLight = struct {
         while (rows.next()) |change| {
             self.dropPending(change.row);
             self.light.unload(change.row);
+            self.relighting.unset(change.row);
             self.want(change.row);
         }
     }
@@ -226,6 +231,7 @@ pub const MemoryLight = struct {
         };
         for (self.domains.simulation.stopped(.readable)) |change| {
             self.light.unload(change.row);
+            self.relighting.unset(change.row);
             self.dropPending(change.row);
             for (self.asked[0..self.asked_count]) |*asked| if (asked.row == change.row) {
                 asked.stale = true;
@@ -271,7 +277,7 @@ pub const MemoryLight = struct {
             self.listed.unset(row);
             self.wanted_head = (self.wanted_head + 1) % self.wanted.len;
             self.wanted_count -= 1;
-            if (!self.domains.simulation.reachedRow(row, .readable) or self.light.isLit(row)) continue;
+            if (!self.domains.simulation.reachedRow(row, .readable) or (self.light.isLit(row) and !self.relighting.isSet(row))) continue;
             const column = self.domains.simulation.columnOf(row);
             const key: Key = .{ .world = column.world, .x = column.x, .z = column.z };
             const shape = self.shapeOf(key.world) orelse continue;
@@ -318,17 +324,22 @@ pub const MemoryLight = struct {
             self.asked[at] = self.asked[self.asked_count];
             // Gone since, or edited near: what comes now is not the light of its blocks.
             const kept = entry.kind == .lit and !answered.stale and self.keep(answered, entry, place);
-            if (!kept and self.rowOf(answered.key) == answered.row and !self.light.isLit(answered.row)) self.want(answered.row);
+            if (!kept and self.rowOf(answered.key) == answered.row and (!self.light.isLit(answered.row) or self.relighting.isSet(answered.row))) self.want(answered.row);
         }
     }
 
     fn keep(self: *MemoryLight, asked: Asked, entry: *const Result, place: usize) bool {
-        if (self.rowOf(asked.key) != asked.row or self.light.isLit(asked.row)) return true;
+        if (self.rowOf(asked.key) != asked.row or (self.light.isLit(asked.row) and !self.relighting.isSet(asked.row))) return true;
         var sections: Sections = .{};
         for (0..2) |layer| for (0..entry.shape.sections()) |section| {
             const slot = entry.slots[layer][section];
             sections.light[layer][section] = if (entry.dense[layer] & (@as(u32, 1) << @intCast(section)) == 0) .{ .uniform = @intCast(slot) } else .{ .dense = &self.taken.bytes[place][slot] };
         };
+        // The light kept while it was solved again gives way.
+        if (self.relighting.isSet(asked.row)) {
+            self.light.unload(asked.row);
+            self.relighting.unset(asked.row);
+        }
         self.light.load(asked.row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
         self.domains.lightCame(asked.row);
         return true;
@@ -476,7 +487,8 @@ pub const MemoryLight = struct {
         self.counters.relit += 1;
         for (0..9) |index| {
             const row = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
-            self.light.unload(row);
+            // What it had stays until the solve comes, if it had any.
+            if (self.light.isLit(row)) self.relighting.set(row);
             // What its edits reach is all solved from the blocks as they are now. Those of the columns
             // around it reach further.
             if (index == 4) self.dropPending(row);
