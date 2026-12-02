@@ -227,16 +227,13 @@ test "markers catch up after readiness backpressure and connection reuse" {
         .protocols = &.{.{ .number = protocol }},
     });
     defer {
-        while (service.output.takeReady()) |packet| {
-            _ = service.preparing.fetchSub(1, .release);
-            std.debug.assert(service.output.releaseReady(packet.page, packet.generation));
-        }
+        while (service.take()) |_| {}
         service.deinit();
     }
     const alice: sessions.Handle = .{ .index = 0, .generation = 1 };
     const bob: sessions.Handle = .{ .index = 1, .generation = 1 };
     for ([_]sessions.Handle{ alice, bob }) |handle|
-        service.credit[handle.index].store((@as(u64, handle.generation) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[handle.index].store((@as(u64, handle.generation) << 32) | sessions.Service.active, .release);
 
     var records: [2]Players.Player = .{
         .{ .handle = alice, .protocol = protocol, .stage = .ready },
@@ -258,29 +255,20 @@ test "markers catch up after readiness backpressure and connection reuse" {
     records[1].stage = .ready;
     try control.tick();
     try std.testing.expectEqual(@as(usize, 1), control.cursors[1].next);
-    const replay = service.output.takeReady().?;
+    const replay = service.take().?;
     try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "mark alice.ready") != null);
     try std.testing.expect(replay.recipients.eqlSlice(&.{alice}));
-    _ = service.preparing.fetchSub(1, .release);
-    try std.testing.expect(service.output.releaseReady(replay.page, replay.generation));
-    const catchup = service.output.takeReady().?;
+    const catchup = service.take().?;
     try std.testing.expect(std.mem.indexOf(u8, catchup.bytes, "mark alice.ready") != null);
     try std.testing.expect(catchup.recipients.eqlSlice(&.{bob}));
-    _ = service.preparing.fetchSub(1, .release);
-    try std.testing.expect(service.output.releaseReady(catchup.page, catchup.generation));
 
-    service.credit[1].store((@as(u64, bob.generation) << 32) | sessions.Service.active, .release);
     try control.receive(alice, "mark alice.observed", std.testing.allocator);
     try control.tick();
-    try std.testing.expectEqual(@as(usize, 2), control.cursors[0].next);
-    try std.testing.expectEqual(@as(usize, 1), control.cursors[1].next);
-    service.credit[1].store((@as(u64, bob.generation) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
-    try control.tick();
-    try std.testing.expectEqual(@as(usize, 2), control.cursors[1].next);
+    for (control.cursors) |cursor| try std.testing.expectEqual(@as(usize, 2), cursor.next);
 
     const reconnected: sessions.Handle = .{ .index = 1, .generation = 2 };
     records[1].handle = reconnected;
-    service.credit[1].store((@as(u64, reconnected.generation) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+    service.credit[1].store((@as(u64, reconnected.generation) << 32) | sessions.Service.active, .release);
     try control.tick();
     try std.testing.expectEqual(reconnected.generation, control.cursors[1].generation);
     try std.testing.expectEqual(@as(usize, 2), control.cursors[1].next);

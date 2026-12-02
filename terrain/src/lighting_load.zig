@@ -33,11 +33,11 @@ const FlightPacket = enum { new_column, replacement, biomes, light, other };
 var prefix_history: [std.compress.flate.max_window_len]u8 = undefined;
 var prefix_bytes: [16]u8 = undefined;
 
-fn packetPrefix(packet: sessions.RawPacket) ![]const u8 {
-    if (packet.decoded_length == 0) return packet.bytes;
+fn packetPrefix(packet: sessions.Service.Taken) ![]const u8 {
+    if (packet.meta.decoded == 0) return packet.bytes;
     var input: std.Io.Reader = .fixed(packet.bytes);
     var inflate: std.compress.flate.Decompress = .init(&input, .zlib, &prefix_history);
-    const length = @min(prefix_bytes.len, packet.decoded_length);
+    const length = @min(prefix_bytes.len, packet.meta.decoded);
     inflate.reader.readSliceAll(prefix_bytes[0..length]) catch return error.InvalidPreparedHeader;
     return prefix_bytes[0..length];
 }
@@ -193,11 +193,9 @@ test "cold lighting streams do not block a ready player behind a paused generato
                 _ = try streaming.poll(io);
                 var output = service.outputBatch();
                 while (output.next()) |packet| {
-                    defer service.recycle(io, &.{packet});
                     const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
                     var recipients = packet.recipients.iterator();
                     while (recipients.next()) |handle| {
-                        takeDelivered(service, handle, packet);
                         if (header.id == chunk_id.?) deliveries[handle.index] += 1;
                     }
                 }
@@ -292,9 +290,6 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
                 while (output_batch.next()) |packet| {
                     packet_count += 1;
                     deliveries += packet.recipients.len;
-                    var recipients = packet.recipients.iterator();
-                    while (recipients.next()) |handle| takeDelivered(service, handle, packet);
-                    service.recycle(io, &.{packet});
                 }
                 try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
             }
@@ -324,9 +319,6 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
         while (output_batch.next()) |packet| {
             packet_count += 1;
             deliveries += packet.recipients.len;
-            var recipients = packet.recipients.iterator();
-            while (recipients.next()) |handle| takeDelivered(service, handle, packet);
-            service.recycle(io, &.{packet});
         }
         settled = streaming.lightSettled();
         if (settled) break;
@@ -448,11 +440,7 @@ test "edited light reaches every holder exactly and only where it changed" {
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
         var output = service.outputBatch();
-        while (output.next()) |packet| {
-            var recipients = packet.recipients.iterator();
-            while (recipients.next()) |handle| takeDelivered(service, handle, packet);
-            service.recycle(io, &.{packet});
-        }
+        while (output.next()) |_| {}
         delivered = true;
         for (streaming.streams) |stream| delivered = delivered and stream.setup == .streaming and stream.cursor == Streaming.Horizon.count(radius);
         if (delivered and !streaming.pending) break;
@@ -552,7 +540,6 @@ test "edited light reaches every holder exactly and only where it changed" {
             try terrain.poll();
             var output = service.outputBatch();
             while (output.next()) |packet| {
-                defer service.recycle(io, &.{packet});
                 const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
                 var body = std.Io.Reader.fixed(header.body);
                 const is_light = header.id == light_id.?;
@@ -561,7 +548,6 @@ test "edited light reaches every holder exactly and only where it changed" {
                 light_packets += @intFromBool(is_light);
                 var recipients = packet.recipients.iterator();
                 while (recipients.next()) |handle| {
-                    takeDelivered(service, handle, packet);
                     if (!is_light) continue;
                     // An update may only name a column around an edit of this round.
                     var near = false;
@@ -641,11 +627,7 @@ test "streaming movement preserves planned owners while delivery catches up" {
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();
-        while (remaining.next()) |packet| {
-            var recipients = packet.recipients.iterator();
-            while (recipients.next()) |handle| takeDelivered(service, handle, packet);
-            service.recycle(io, &.{packet});
-        }
+        while (remaining.next()) |_| {}
         service.deinit();
     }
     var player_records: [2]Players.Player = undefined;
@@ -708,12 +690,13 @@ test "streaming movement preserves planned owners while delivery catches up" {
             try players.rebuildIndexes();
         }
         if (initialized and movements < 32) {
-            service.credit[1].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+            // As much is on its way to it as it may have, so it takes no more.
+            service.outstanding[1].store(service.config.credit_bytes, .release);
             paused = true;
         } else if (paused) {
             try std.testing.expectEqual(@as(usize, 0), service.outputCredit(player_records[1].handle.?));
             try std.testing.expect(streaming.streams[0].center.x != 0 or streaming.streams[0].center.z != 0);
-            service.credit[1].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            service.outstanding[1].store(0, .release);
             paused = false;
         }
         service.beginTick();
@@ -725,11 +708,8 @@ test "streaming movement preserves planned owners while delivery catches up" {
             while (try terrain.generation.processOne(io)) {}
             try terrain.poll();
             var batch = service.outputBatch();
-            while (batch.next()) |packet| {
+            while (batch.next()) |_| {
                 delivered += 1;
-                var recipients = packet.recipients.iterator();
-                while (recipients.next()) |handle| takeDelivered(service, handle, packet);
-                service.recycle(io, &.{packet});
             }
         }
         try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
@@ -971,7 +951,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     defer {
         if (service.tick_active) service.endTick(false);
         var pending = service.outputBatch();
-        while (pending.next()) |packet| service.recycle(io, &.{packet});
+        while (pending.next()) |_| {}
         service.deinit();
     }
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
@@ -1150,17 +1130,16 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         {
             var batch = service.outputBatch();
             while (batch.next()) |packet| {
-                defer service.recycle(io, &.{packet});
-                bytes += if (packet.decoded_length == 0) packet.bytes.len else packet.decoded_length;
+                bytes += if (packet.meta.decoded == 0) packet.bytes.len else packet.meta.decoded;
                 const raw = raw: {
                     const timing = hash_cpu.start();
                     defer timing.end();
-                    break :raw if (packet.decoded_length == 0) packet.bytes else try compression.?.decompressor.decode(packet.bytes, decoded[0..packet.decoded_length]);
+                    break :raw if (packet.meta.decoded == 0) packet.bytes else try compression.?.decompressor.decode(packet.bytes, decoded[0..packet.meta.decoded]);
                 };
                 const frame = frame: {
                     const timing = compression_cpu.start();
                     defer timing.end();
-                    break :frame if (packet.decoded_length == 0) try compression.?.encode(service.output.framingStorage(packet), packet.bytes.len, 256, compressed) else try compression.?.prepared(service.output.framingStorage(packet), packet.bytes.len, packet.decoded_length, 256, compressed);
+                    break :frame if (packet.meta.decoded == 0) try compression.?.encode(service.output.framingStorage(packet), packet.bytes.len, 256, compressed) else try compression.?.prepared(service.output.framingStorage(packet), packet.bytes.len, packet.meta.decoded, 256, compressed);
                 };
                 wire_bytes += frame.len;
                 if (corpus_writer) |*writer| {
@@ -1183,7 +1162,6 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                     deliveries += 1;
                     recipient_bytes += frame.len;
                     progress[handle.index].wire_bytes += frame.len;
-                    takeDelivered(service, handle, packet);
                 }
             }
         }
@@ -1366,12 +1344,11 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                 defer output_timing.end();
                 var batch = service.outputBatch();
                 while (batch.next()) |packet| {
-                    defer service.recycle(io, &.{packet});
                     flight_packets += 1;
                     const frame = frame: {
                         const timing = compression_cpu.start();
                         defer timing.end();
-                        break :frame if (packet.decoded_length == 0) try compression.?.encode(service.output.framingStorage(packet), packet.bytes.len, 256, compressed) else try compression.?.prepared(service.output.framingStorage(packet), packet.bytes.len, packet.decoded_length, 256, compressed);
+                        break :frame if (packet.meta.decoded == 0) try compression.?.encode(service.output.framingStorage(packet), packet.bytes.len, 256, compressed) else try compression.?.prepared(service.output.framingStorage(packet), packet.bytes.len, packet.meta.decoded, 256, compressed);
                     };
                     const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
                     const protocol = player_records[packet.recipients.first().?.index].protocol;
@@ -1402,7 +1379,6 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                         }
                         traffic_counts[@backingInt(kind)] += 1;
                         traffic_bytes[@backingInt(kind)] += frame.len;
-                        takeDelivered(service, handle, packet);
                     }
                 }
                 if (!streaming.pending and streaming.lightSettled()) break;
@@ -1490,11 +1466,7 @@ test "streams send each player the view distance it asks for, and follow changes
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();
-        while (remaining.next()) |packet| {
-            var recipients = packet.recipients.iterator();
-            while (recipients.next()) |handle| takeDelivered(service, handle, packet);
-            service.recycle(io, &.{packet});
-        }
+        while (remaining.next()) |_| {}
         service.deinit();
     }
     var player_records: [2]Players.Player = undefined;
@@ -1536,11 +1508,7 @@ test "streams send each player the view distance it asks for, and follow changes
                     while (try context.terrain.generation.processOne(context.io)) {}
                     try context.terrain.poll();
                     var batch = context.service.outputBatch();
-                    while (batch.next()) |packet| {
-                        var recipients = packet.recipients.iterator();
-                        while (recipients.next()) |handle| takeDelivered(context.service, handle, packet);
-                        context.service.recycle(context.io, &.{packet});
-                    }
+                    while (batch.next()) |_| {}
                 }
                 var settled = true;
                 for (context.streaming.streams, expected, 0..) |stream, distance, index| {
@@ -1580,11 +1548,4 @@ test "streams send each player the view distance it asks for, and follow changes
     try Settle.run(context, .{ render_distance, 5 });
     player_records[1].view_distance = players.viewDistance(1);
     try Settle.run(context, .{ render_distance, 2 });
-}
-
-/// A client that takes a packet as it comes: its credit back for exactly what publishing charged
-/// it, as the worker reckons it.
-fn takeDelivered(service: *sessions.Service, handle: sessions.Handle, packet: sessions.RawPacket) void {
-    const charge = if (packet.group.pieces != 0) packet.group.bytes else service.creditCharge(service.chargedLength(packet.bytes.len, packet.decoded_length));
-    service.refund(handle, charge);
 }

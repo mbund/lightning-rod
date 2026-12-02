@@ -6,6 +6,7 @@ const reload = @import("reload");
 const sessions = @import("sessions.zig");
 const handoff = @import("handoff.zig");
 const shared = @import("shared.zig");
+const output_log = @import("output_log.zig");
 const Transport = @import("transport.zig").Transport;
 const Runtime = @import("plugins.zig").Runtime;
 
@@ -57,6 +58,9 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             /// 2,300 at most.
             output_slots: ?usize = null,
             output_unit_bytes: usize = 128,
+            /// What every endpoint's output waits in for the clients furthest behind. Kept free of it for
+            /// what one tick sends is `Service.Configuration.output_reserve`.
+            output_memory_bytes: usize = 32 * 1024 * 1024,
             plugin_memory_bytes: usize = 64 * 1024,
             metrics: metrics.Registry.Configuration = .{},
         };
@@ -70,6 +74,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
         router: Router,
         worker: *Worker,
         output_pool: sessions.OutputPool,
+        output_memory: output_log.Memory,
         /// Every connection's profile while login and configuration fill it in.
         profiles: sessions.Profiles,
         /// Wakes a connection for session plugins whose work finishes on another thread.
@@ -88,7 +93,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
             const owned = options.memory.allocator(id);
-            self.* = .{ .previous = try owned.alloc(Previous, connections), .allocator = owned, .transport = undefined, .hooks = undefined, .router = config.router, .worker = undefined, .output_pool = undefined, .profiles = undefined, .routing = undefined, .config = config, .registry = try metrics.Registry.init(owned, io, config.metrics) };
+            self.* = .{ .previous = try owned.alloc(Previous, connections), .allocator = owned, .transport = undefined, .hooks = undefined, .router = config.router, .worker = undefined, .output_pool = undefined, .output_memory = undefined, .profiles = undefined, .routing = undefined, .config = config, .registry = try metrics.Registry.init(owned, io, config.metrics) };
             errdefer self.registry.deinit();
             try self.registry.attach(options.metrics);
             var maximum_packet: usize = 0;
@@ -106,6 +111,8 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             const audiences = @max(1024, 2 * config.max_players);
             self.output_pool = try sessions.OutputPool.init(owned, .{ .pages = 1, .arena_bytes = @max(output_bytes, shared.storedBytes(maximum_packet)), .slots = output_slots, .page_bytes = maximum_packet, .unit_bytes = config.output_unit_bytes, .recipients_per_page = maximum_recipients, .audiences = audiences });
             errdefer self.output_pool.deinit();
+            self.output_memory = try .init(owned, config.output_memory_bytes);
+            errdefer self.output_memory.pool.deinit(owned);
             self.profiles = try sessions.Profiles.init(owned, connections);
             var inherited: ?i32 = null;
             errdefer if (inherited) |descriptor| {
@@ -143,6 +150,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                     .protocols = &config.protocols.values,
                     .pages = output_slots,
                     .output_pool = &self.output_pool,
+                    .output_memory = &self.output_memory,
                     .page_bytes = endpoint_config.page_bytes,
                     .compression_threshold = compression,
                 });
@@ -176,10 +184,10 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                 try self.worker.restorePlayers(io);
             }
             const allocated = try options.metrics.gauge(.{ .namespace = id, .name = "owned_buffers", .description = "Preallocated endpoint, engine, and protocol plugin buffers", .unit = .bytes });
-            var buffer_bytes = self.hooks.memoryBytes() + self.output_pool.memoryBytes() + self.profiles.memoryBytes();
+            var buffer_bytes = self.hooks.memoryBytes() + self.output_pool.memoryBytes() + config.output_memory_bytes + self.profiles.memoryBytes();
             for (endpoints) |endpoint| buffer_bytes += endpoint.memoryBytes();
             const worker = self.worker;
-            buffer_bytes += worker.compressed.len + worker.backlog_entries.len * @sizeOf(u32) + worker.packets.len * @sizeOf(@TypeOf(worker.packets[0]));
+            buffer_bytes += worker.compressed.len + worker.storage.len + worker.heads.len * @sizeOf(@TypeOf(worker.heads[0])) + worker.partial.len * @sizeOf(@TypeOf(worker.partial[0]));
             const engine = worker.engine;
             buffer_bytes += engine.input.len + engine.output.len + engine.decoded_storage.len + engine.decoded.memoryBytes() + engine.input_bursts.memoryBytes() + engine.configurations.memoryBytes() + engine.control_raw.memoryBytes() + engine.scratch.len + engine.control_storage.len;
             buffer_bytes += engine.packet_bursts.memoryBytes() + engine.control_bursts.memoryBytes();
@@ -223,6 +231,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             }
             std.log.info("event=output_peaks units={d} small_at_peak={d} of={d} unit_bytes={d} slots={d} of={d} payload_bytes={d} largest_reservation={d} audiences={d} of={d} recipients={d} of={d}", .{ pool.peak_units, pool.small_at_peak, pool.units(), pool.unit_bytes, pool.peak_slots, pool.slots.len, pool.peak_payload_bytes, pool.largest_reservation, pool.peak_audiences, pool.audiences.len, peak_recipients, ring_handles });
             for (self.routing.endpoints) |endpoint| endpoint.deinit();
+            self.output_memory.pool.deinit(self.allocator);
             self.output_pool.deinit();
             self.profiles.deinit(self.allocator);
             self.transport.deinit(io);

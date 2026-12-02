@@ -171,10 +171,7 @@ pub fn Batch(comptime Payload: type) type {
             }
             if (count == 0) return .nobody;
             self.recipient_count = count;
-            broadcast.begin(self.recipients[0..count]) catch |err| switch (err) {
-                error.Backpressured => return .backpressured,
-                else => return err,
-            };
+            try broadcast.begin(self.recipients[0..count]);
             for (self.audience, 0..) |*word, at| word.* = audience.wordAt(at);
             return .ready;
         }

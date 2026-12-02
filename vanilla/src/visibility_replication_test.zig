@@ -22,11 +22,8 @@ const Wire = struct {
         try replication.tick();
         self.packets = 0;
         const service = replication.deps.players.deps.sessions;
-        while (service.output.takeReady()) |packet| {
-            defer {
-                std.debug.assert(service.output.releaseReady(packet.page, packet.generation));
-                _ = service.preparing.fetchSub(1, .release);
-            }
+        while (service.take()) |packet| {
+            defer {}
             self.packets += 1;
             const header = try Protocol.play.toClient.readHeader(packet.bytes);
             if (header.id == Protocol.play.toClient.packetId(.player_info)) {
@@ -93,7 +90,7 @@ const Wire = struct {
     }
 };
 
-test "visibility independently reconciles profiles tab listing and entities under backpressure" {
+test "visibility independently reconciles profiles tab listing and entities" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
@@ -129,29 +126,24 @@ test "visibility independently reconciles profiles tab listing and entities unde
     try wire.tick(replication);
     try std.testing.expectEqual(View{ .known = true, .listed = true }, wire.clients[1][0]);
     try std.testing.expectEqual(@as(usize, 0), replication.viewers(0).words[0]);
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
     try vanish.updateMany(&.{.{ .subjects = &.{subject}, .observers = .{ .players = .{ .words = &.{6}, .capacity = records.len } }, .channels = &.{ visibility.player_entity, visibility.tab_list }, .excluded = true }});
     try wire.tick(replication);
-    try std.testing.expect(wire.clients[1][0].known);
-    try std.testing.expectEqual(View{}, wire.clients[2][0]);
+    for (1..3) |client| try std.testing.expectEqual(View{}, wire.clients[client][0]);
     try vanish.updateMany(&.{.{ .subjects = &.{subject}, .observers = .{ .players = .{ .words = &.{6}, .capacity = records.len } }, .channels = &.{ visibility.player_entity, visibility.tab_list }, .excluded = false }});
     try wire.tick(replication);
-    try std.testing.expect(!wire.clients[2][0].spawned and wire.clients[2][0].listed);
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
+    for (1..3) |client| try std.testing.expect(!wire.clients[client][0].spawned and wire.clients[client][0].listed);
     try minigame.updateMany(&.{.{ .subjects = &.{subject}, .observers = .{ .players = .{ .words = &.{6}, .capacity = records.len } }, .channels = &.{visibility.player_entity}, .excluded = false }});
     try wire.tick(replication);
     try std.testing.expectEqual(View{ .known = true, .listed = true, .spawned = true }, wire.clients[1][0]);
     try std.testing.expectEqual(wire.clients[1][0], wire.clients[2][0]);
     try vanish.updateMany(&.{.{ .subjects = &.{subject}, .observers = .{ .players = .{ .words = &.{6}, .capacity = records.len } }, .channels = &.{ visibility.player_entity, visibility.tab_list }, .excluded = true }});
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
     try wire.tick(replication);
-    try std.testing.expect(wire.clients[1][0].spawned);
+    for (1..3) |client| try std.testing.expectEqual(View{}, wire.clients[client][0]);
     try std.testing.expectEqual(@as(usize, 0), replication.viewers(0).words[0]);
     records[0].position.x += 1;
     try players.rebuildIndexes();
     try wire.tick(replication);
     try std.testing.expectEqual(@as(usize, 0), wire.packets);
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
     try wire.tick(replication);
     try std.testing.expectEqual(View{}, wire.clients[1][0]);
     try vanish.updateMany(&.{.{ .subjects = &.{subject}, .observers = .{ .players = .{ .words = &.{6}, .capacity = records.len } }, .channels = &.{visibility.tab_list}, .excluded = false }});
@@ -171,11 +163,8 @@ test "visibility independently reconciles profiles tab listing and entities unde
 
 fn expectAnnouncement(service: *sessions.Service, text: ?[]const u8, audience: usize) !void {
     var count: usize = 0;
-    while (service.output.takeReady()) |packet| {
-        defer {
-            std.debug.assert(service.output.releaseReady(packet.page, packet.generation));
-            _ = service.preparing.fetchSub(1, .release);
-        }
+    while (service.take()) |packet| {
+        defer {}
         const expected = text orelse return error.UnexpectedAnnouncement;
         const header = try Protocol.play.toClient.readHeader(packet.bytes);
         try std.testing.expectEqual(Protocol.play.toClient.packetId(.system_chat), header.id);

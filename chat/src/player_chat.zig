@@ -111,7 +111,7 @@ pub const PlayerChat = struct {
         synced: bool = true,
     };
 
-    const Wait = struct { since: u64, returned: u64 };
+    const Wait = struct { since: u64 };
 
     const Message = struct {
         sender: u128 = 0,
@@ -833,9 +833,8 @@ pub const PlayerChat = struct {
                     .queued, .closed => continue,
                     .backpressured => {},
                 }
-                const returned = service.returnedCredit(target.handle);
                 var wait = before;
-                if (!message.tried or returned != wait.returned) wait = .{ .since = self.ticks, .returned = returned };
+                if (!message.tried) wait = .{ .since = self.ticks };
                 if (self.ticks - wait.since >= patience_ticks) {
                     std.log.warn("event=chat_recipient_disconnected connection={d}:{d} output_credit={d}", .{ target.handle.index, target.handle.generation, service.outputCredit(target.handle) });
                     service.disconnect(target.handle);
@@ -1216,7 +1215,7 @@ test "messages reach each recipient in order, acknowledging by position what it 
 
         fn run(self: *@This(), from: *sessions.Service) !void {
             self.counts = @splat(0);
-            while (from.output.takeReady()) |packet| {
+            while (from.take()) |packet| {
                 const recipient = packet.recipients.first().?.index;
                 const header = try Client.readHeader(packet.bytes);
                 if (header.id == Client.packetId(.player_chat)) {
@@ -1225,8 +1224,6 @@ test "messages reach each recipient in order, acknowledging by position what it 
                     self.received[recipient][self.counts[recipient]] = .{ .global_index = global_index, .len = packet.bytes.len };
                     self.counts[recipient] += 1;
                 }
-                _ = from.output.releaseReady(packet.page, packet.generation);
-                _ = from.preparing.fetchSub(1, .release);
             }
         }
     };

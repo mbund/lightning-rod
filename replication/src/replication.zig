@@ -1204,262 +1204,6 @@ fn fixed(value: f64) i64 {
     return @intFromFloat(@floor(value * 4096.0));
 }
 
-test "movement fanout preserves independent admission and observer baselines" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const selected = comptime definitions: {
-        var result: [protocols.implementations.len]sessions.Protocol = undefined;
-        for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
-        break :definitions result;
-    };
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{
-        .connections = 3,
-        .pages = 128,
-        .page_bytes = 4096,
-        .credit_bytes = 32768,
-        .protocols = &selected,
-    });
-    const packet_service = try packets.Packets.init(allocator, .{ .sessions = service });
-    var records: [3]Players.Player = undefined;
-    for (&records, 0..) |*player, i| {
-        player.* = .{ .handle = .{ .index = @intCast(i), .generation = 1 }, .uuid = i + 1, .protocol = selected[0].number, .name = @splat(0), .name_len = 1, .stage = .ready };
-        player.name[0] = @intCast('a' + i);
-        service.credit[i].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    }
-    var players: Players = .{
-        .deps = .{ .entities = undefined, .sessions = service, .packets = packet_service, .input = undefined, .storage = undefined, .worlds = undefined, .record_workspaces = undefined },
-        .config = .{ .maximum = 3, .render_distance = 2 },
-        .spawn_world = 0,
-        .records = &records,
-        .dig_handlers = &.{},
-    };
-    try players.initIndexes(allocator);
-    try players.rebuildIndexes();
-    const replication = try Replication.init(allocator, .{ .update_interval = 1 }, .{ .players = &players, .visibility = try Visibility.init(allocator, .{}, .{ .players = &players }), .tracking = try Tracking.forTests(allocator, &players) });
-    const Drain = struct {
-        fn run(endpoint: *sessions.Service, recipients: usize) !usize {
-            var count: usize = 0;
-            while (endpoint.output.takeReady()) |packet| {
-                if (recipients != 0) try std.testing.expectEqual(recipients, packet.recipients.len);
-                if (packet.group.count > 1) {
-                    const Client = protocols.implementations[0].Protocol.play.toClient;
-                    const expected: i32 = switch (packet.group.index) {
-                        0, 4 => Client.packetId(.bundle_delimiter),
-                        1 => Client.packetId(.spawn_entity),
-                        2 => Client.packetId(.entity_metadata),
-                        3 => Client.packetId(.entity_head_rotation),
-                        else => return error.UnexpectedSpawnMember,
-                    };
-                    try std.testing.expectEqual(@as(u8, 5), packet.group.count);
-                    try std.testing.expectEqual(expected, (try Client.readHeader(packet.bytes)).id);
-                }
-                try std.testing.expect(endpoint.output.releaseReady(packet.page, packet.generation));
-                _ = endpoint.preparing.fetchSub(1, .release);
-                count += 1;
-            }
-            return count;
-        }
-    };
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    const statuses = try allocator.alloc(u64, service.output.slots.len);
-    for (service.output.slots, statuses) |*slot, *status| status.* = slot.status.load(.acquire);
-    for (0..3) |i| service.credit[i].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
-    for (0..64) |_| {
-        records[0].position.x += 0.01;
-        try players.rebuildIndexes();
-        replication.deps.visibility.tick();
-        try replication.deps.tracking.tick();
-        try replication.tick();
-        try std.testing.expectEqual(@as(usize, 0), try Drain.run(service, 0));
-    }
-    for (service.output.slots, statuses) |*slot, status| try std.testing.expectEqual(status, slot.status.load(.acquire));
-    for (0..3) |i| service.credit[i].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    try std.testing.expectEqual(@as(usize, 1), try Drain.run(service, 2));
-    service.credit[2].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
-    records[0].position.x += 1;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    try std.testing.expectEqual(@as(usize, 1), try Drain.run(service, 1));
-    try std.testing.expect(replication.observed(0, 1).value.position[0] != replication.observed(0, 2).value.position[0]);
-    // The observer that fell behind kept its baseline exactly, however many pairs there are.
-    try std.testing.expectEqual(@as(u3, 1), replication.observed(0, 2).known & 1);
-    service.credit[2].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    records[0].position.x += 1;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    var fallback_packets: usize = 0;
-    var relative_updates: usize = 0;
-    while (service.output.takeReady()) |packet| {
-        try std.testing.expectEqual(@as(usize, 1), packet.recipients.len);
-        if (packet.recipients.first().?.index == 2) {
-            // It catches up from its own baseline with a relative move, not an absolute one.
-            const Client = protocols.implementations[0].Protocol.play.toClient;
-            try std.testing.expectEqual(Client.packetId(.rel_entity_move), (try Client.readHeader(packet.bytes)).id);
-            relative_updates += 1;
-        }
-        try std.testing.expect(service.output.releaseReady(packet.page, packet.generation));
-        _ = service.preparing.fetchSub(1, .release);
-        fallback_packets += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), fallback_packets);
-    try std.testing.expectEqual(@as(usize, 1), relative_updates);
-    try std.testing.expectEqual(replication.observed(0, 1).value.position[0], replication.observed(0, 2).value.position[0]);
-    records[0].position.x += 16;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    try std.testing.expectEqual(@as(usize, 1), try Drain.run(service, 2));
-    if (comptime selected.len > 1) {
-        records[2].protocol = selected[1].number;
-        records[0].position.x += 1;
-        try players.rebuildIndexes();
-        replication.deps.visibility.tick();
-        try replication.deps.tracking.tick();
-        try replication.tick();
-        try std.testing.expectEqual(@as(usize, 2), try Drain.run(service, 1));
-    }
-
-    service.credit[2].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
-    records[0].rotation.yaw = 90;
-    records[0].flags.sneaking = true;
-    records[0].on_ground = true;
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    try std.testing.expectEqual(@as(usize, 3), try Drain.run(service, 1));
-    try std.testing.expectEqual(@as(usize, 4), replication.pending_updates.row(0).view().wordAt(0));
-    service.credit[2].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    try std.testing.expectEqual(@as(usize, 3), try Drain.run(service, 1));
-    try std.testing.expectEqual(@as(usize, 0), replication.pending_updates.row(0).view().wordAt(0));
-    try std.testing.expectEqual(replication.observed(0, 1), replication.observed(0, 2));
-
-    service.credit[2].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
-    records[2].position.x = 1000;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 3), replication.observers[2].pending.view().wordAt(0));
-    service.credit[2].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    try std.testing.expectEqual(@as(usize, 2), try Drain.run(service, 1));
-    try std.testing.expectEqual(@as(usize, 0), replication.observers[2].pending.view().wordAt(0));
-    try std.testing.expectEqual(@as(usize, 2), replication.viewers(0).words[0]);
-    try std.testing.expectEqual(@as(usize, 1), replication.viewers(1).words[0]);
-    try std.testing.expectEqual(@as(usize, 0), replication.viewers(2).words[0]);
-
-    service.credit[2].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
-    records[2].position = records[1].position;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 3), replication.observers[2].pending.view().wordAt(0));
-    service.credit[2].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 0), replication.observers[2].pending.view().wordAt(0));
-    try std.testing.expectEqual(@as(usize, 6), replication.viewers(0).words[0]);
-    try std.testing.expectEqual(@as(usize, 5), replication.viewers(1).words[0]);
-    try std.testing.expectEqual(@as(usize, 3), replication.viewers(2).words[0]);
-    for (service.output.slots, statuses) |*slot, *status| status.* = slot.status.load(.acquire);
-    for (0..64) |_| {
-        replication.deps.visibility.tick();
-        try replication.deps.tracking.tick();
-        try replication.tick();
-        try std.testing.expectEqual(@as(usize, 0), try Drain.run(service, 0));
-    }
-    for (service.output.slots, statuses) |*slot, status| try std.testing.expectEqual(status, slot.status.load(.acquire));
-
-    records[2].handle = null;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 2), replication.viewers(0).words[0]);
-    try std.testing.expectEqual(@as(usize, 1), replication.viewers(1).words[0]);
-    try std.testing.expectEqual(@as(usize, 0), replication.viewers(2).words[0]);
-    records[2].handle = .{ .index = 2, .generation = 2 };
-    try players.rebuildIndexes();
-    service.credit[2].store(@as(u64, 2) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 6), replication.viewers(0).words[0]);
-    try std.testing.expectEqual(@as(usize, 5), replication.viewers(1).words[0]);
-    try std.testing.expectEqual(@as(usize, 3), replication.viewers(2).words[0]);
-    try std.testing.expect(replication.state(2, 0).known and replication.state(2, 0).spawned);
-    try std.testing.expect(replication.state(2, 1).known and replication.state(2, 1).spawned);
-
-    records[2].stage = .respawn;
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 2), replication.viewers(0).words[0]);
-    records[0].position.x += 1;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    try std.testing.expectEqual(@as(usize, 1), try Drain.run(service, 1));
-    records[2].stage = .ready;
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 6), replication.viewers(0).words[0]);
-    try std.testing.expectEqual(replication.observed(0, 1).value.position, replication.observed(0, 2).value.position);
-
-    records[2].world = 1;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 2), replication.viewers(0).words[0]);
-    try std.testing.expectEqual(@as(usize, 0), replication.viewers(2).words[0]);
-    records[2].world = 0;
-    try players.rebuildIndexes();
-    replication.deps.visibility.tick();
-    try replication.deps.tracking.tick();
-    try replication.tick();
-    _ = try Drain.run(service, 0);
-    try std.testing.expectEqual(@as(usize, 6), replication.viewers(0).words[0]);
-    try std.testing.expectEqual(@as(usize, 3), replication.viewers(2).words[0]);
-    for (0..2) |_| {
-        replication.deps.visibility.tick();
-        try replication.deps.tracking.tick();
-        try replication.tick();
-        try std.testing.expectEqual(@as(usize, 0), try Drain.run(service, 0));
-    }
-    try std.testing.expectEqual(@as(usize, 0), replication.dirty_work.count);
-    try std.testing.expectEqual(@as(usize, 0), replication.pending_subjects.count);
-}
-
 test "operation counts for shared player neighborhoods and local spatial invalidation" {
     for ([_]usize{ 16, 64, 256 }) |count| for ([_]bool{ false, true }) |clustered| for ([_]usize{ count, count / 2, 0 }) |moving| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1486,10 +1230,7 @@ test "operation counts for shared player neighborhoods and local spatial invalid
             visibility.tick();
             try replication.deps.tracking.tick();
             try replication.tick();
-            while (endpoint.output.takeReady()) |packet| {
-                try std.testing.expect(endpoint.output.releaseReady(packet.page, packet.generation));
-                _ = endpoint.preparing.fetchSub(1, .release);
-            }
+            while (endpoint.take()) |_| {}
         }
         for (endpoint.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | endpoint.config.credit_bytes, .release);
         for (rows[0..moving]) |*row| row.position.x += 0.2;
@@ -1500,11 +1241,9 @@ test "operation counts for shared player neighborhoods and local spatial invalid
         try replication.tick();
         var outgoing: usize = 0;
         var receivers: usize = 0;
-        while (endpoint.output.takeReady()) |packet| {
+        while (endpoint.take()) |packet| {
             outgoing += 1;
             receivers += packet.recipients.len;
-            try std.testing.expect(endpoint.output.releaseReady(packet.page, packet.generation));
-            _ = endpoint.preparing.fetchSub(1, .release);
         }
         if (clustered and moving > 0) {
             try std.testing.expectEqual(moving, outgoing);
@@ -1548,10 +1287,7 @@ test "operation counts for shared player neighborhoods and local spatial invalid
                 visibility.tick();
                 try replication.deps.tracking.tick();
                 try replication.tick();
-                while (endpoint.output.takeReady()) |packet| {
-                    try std.testing.expect(endpoint.output.releaseReady(packet.page, packet.generation));
-                    _ = endpoint.preparing.fetchSub(1, .release);
-                }
+                while (endpoint.take()) |_| {}
             }
             // Each pair spawned as vanilla's rule says: in the same world, within the view
             // distance measured as a circle, and never itself.
@@ -1601,13 +1337,11 @@ test "players update every second tick with the movement that changed" {
     const drain = struct {
         fn run(endpoint: *sessions.Service) Seen {
             var seen: Seen = .{};
-            while (endpoint.output.takeReady()) |packet| {
+            while (endpoint.take()) |packet| {
                 const id = (Client.readHeader(packet.bytes) catch unreachable).id;
                 if (id == Client.packetId(.rel_entity_move)) seen.shift += 1;
                 if (id == Client.packetId(.entity_look)) seen.look += 1;
                 if (id == Client.packetId(.entity_move_look)) seen.both += 1;
-                _ = endpoint.output.releaseReady(packet.page, packet.generation);
-                _ = endpoint.preparing.fetchSub(1, .release);
             }
             return seen;
         }
@@ -1676,16 +1410,14 @@ test "a teleport within the world spawns nobody again, for the one teleported or
                 replicated.deps.visibility.tick();
                 try replicated.deps.tracking.tick();
                 try replicated.tick();
-                while (endpoint.output.takeReady()) |packet| {
-                    var pieces = sessions.Pieces.of(packet);
+                while (endpoint.take()) |packet| {
+                    var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
                     while (pieces.next()) |bytes| {
                         const id = (try Client.readHeader(bytes)).id;
                         const row: usize = if (id == Client.packetId(.spawn_entity)) 0 else if (id == Client.packetId(.entity_destroy)) 1 else continue;
                         var each = packet.recipients.iterator();
                         while (each.next()) |handle| sent[row][handle.index] += 1;
                     }
-                    try std.testing.expect(endpoint.output.releaseReady(packet.page, packet.generation));
-                    _ = endpoint.preparing.fetchSub(1, .release);
                 }
             }
             return sent;

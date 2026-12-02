@@ -53,11 +53,8 @@ const Fixture = struct {
 
     fn tick(self: *Fixture, told: *[2]Told) !void {
         try self.world_border.tick();
-        while (self.service.output.takeReady()) |packet| {
-            defer {
-                std.debug.assert(self.service.output.releaseReady(packet.page, packet.generation));
-                _ = self.service.preparing.fetchSub(1, .release);
-            }
+        while (self.service.take()) |packet| {
+            defer {}
             const header = try Protocol.play.toClient.readHeader(packet.bytes);
             var recipients = packet.recipients.iterator();
             while (recipients.next()) |recipient| {
@@ -92,7 +89,7 @@ const Fixture = struct {
     }
 };
 
-test "clients hear the whole border as they arrive and each change after, and a blocked one catches up" {
+test "clients hear the whole border as they arrive and each change after" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var fixture: Fixture = undefined;
@@ -134,19 +131,13 @@ test "clients hear the whole border as they arrive and each change after, and a 
     try std.testing.expectEqual(@as(usize, 2), told[1].initialize);
     try std.testing.expectEqual([4]f64{ 16, 0, 32, 32 }, told[1].border);
 
-    // A client with no room for output hears the change once it has room.
-    fixture.service.credit[0].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
+    // Everyone hears of a change in the tick it was made, once.
     border.setWarningBlocks(9);
     border.setWarningTime(30);
     try fixture.tick(&told);
-    try std.testing.expectEqual(@as(usize, 0), told[0].warning_blocks);
-    try std.testing.expectEqual(@as(usize, 1), told[1].warning_blocks);
-    try std.testing.expectEqual(@as(usize, 1), told[1].warning_time);
-    fixture.service.credit[0].store(@as(u64, 1) << 32 | sessions.Service.active | fixture.service.config.credit_bytes, .release);
+    for (told) |client| try std.testing.expectEqual([2]usize{ 1, 1 }, .{ client.warning_blocks, client.warning_time });
     try fixture.tick(&told);
-    try std.testing.expectEqual(@as(usize, 1), told[0].warning_blocks);
-    try std.testing.expectEqual(@as(usize, 1), told[0].warning_time);
-    try std.testing.expectEqual(@as(usize, 1), told[1].warning_blocks);
+    for (told) |client| try std.testing.expectEqual([2]usize{ 1, 1 }, .{ client.warning_blocks, client.warning_time });
 }
 
 test "the worldborder command checks and changes the border as vanilla's does" {

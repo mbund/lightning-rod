@@ -8,6 +8,7 @@ const session_protocol_input = @import("input.zig");
 const Service = @import("service.zig").Service;
 const Event = @import("service.zig").Event;
 const shared = @import("shared.zig");
+const output_log = @import("output_log.zig");
 const Profiles = @import("profiles.zig").Profiles;
 const SingleSimulation = @import("router.zig").SingleSimulation;
 pub const Route = @import("router.zig").Route;
@@ -70,27 +71,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
 
         const Engine = engine.Engine(Endpoint, Self);
 
-        /// A packet a source published, from when this takes it until every recipient's ring
-        /// holds its bytes. Most go out in the pass that takes them. A recipient whose ring cannot
-        /// take one yet has it in its backlog, which the packet waits on.
-        const Packet = struct {
-            raw: shared.RawPacket = undefined,
-            source: ?usize = null,
-            /// The packet as it goes on the wire, framed and compressed in its own storage.
-            framed: []const u8 = &.{},
-            /// What publishing charged each recipient's credit, refunded but for the bytes sent.
-            charge: usize = 0,
-            /// Backlogs holding the packet.
-            waiting: u32 = 0,
-        };
-        /// Where a source's packets are among `packets`. Sources sharing a pool share the range.
-        const Source = struct { packet_base: usize = 0 };
-        /// A connection's packets its ring could not take yet, oldest first, the oldest in part
-        /// when `offset` is not zero.
-        /// What a connection waits to write: a packet larger than its ring, in pieces, and what
-        /// was published behind it. `absorb` is how much more such a packet takes on the wire
-        /// than it charged, which its sent bytes pay back before any credit returns.
-        const Backlog = struct { head: usize = 0, count: usize = 0, offset: usize = 0, absorb: usize = 0 };
+        /// How much of the packet its cursor stands at a connection behind was given.
+        const Behind = struct { offset: usize = 0 };
         const Previous = struct {
             endpoint: *Service,
             handle: network.Handle,
@@ -118,19 +100,16 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         owner_token: Service.Owner = .{},
         bindings: []?Binding,
         selected_routes: []?SelectedRoute,
-        sources: []Source,
-        packets: []Packet,
-        backlogs: []Backlog,
-        /// Each connection's backlog: `backlog_capacity` packet indices.
-        backlog_entries: []u32,
-        backlog_capacity: usize,
-        /// Connections whose backlog is not empty.
-        backlogged: system.IndexSet,
-        /// Where packets compress before they go back into their own storage.
+        /// How far each endpoint's log was read for whoever is not behind.
+        heads: []output_log.Position,
+        /// Connections that read the log by themselves, as their ring had no room when they were to
+        /// be given a packet, and what they were given of the one they stand at.
+        behind: system.IndexSet,
+        partial: []Behind,
+        /// Where a packet is framed, and compressed, and the last one framed, for whoever is behind.
+        storage: []u8,
         compressed: []u8,
-        /// Packets every recipient has, per source, returned to it a batch at a time.
-        recycled: [][Service.batch_max]shared.RawPacket,
-        recycled_counts: []usize,
+        framed: ?struct { endpoint: usize, at: output_log.Position, bytes: []const u8 } = null,
         output_ready: []std.atomic.Value(usize),
         transfers_ready: []std.atomic.Value(usize),
         inputs_ready: []std.atomic.Value(usize),
@@ -182,41 +161,18 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             const selected_routes = try allocator.alloc(?SelectedRoute, config.connections);
             errdefer allocator.free(selected_routes);
             @memset(selected_routes, null);
-            const sources = try allocator.alloc(Source, endpoints.len);
-            errdefer allocator.free(sources);
-            var packet_capacity: usize = 0;
-            for (endpoints, 0..) |endpoint, index| {
-                sources[index] = .{ .packet_base = packet_capacity };
-                for (endpoints[0..index], 0..) |previous, prior| {
-                    if (previous.output.pool == endpoint.output.pool) {
-                        sources[index].packet_base = sources[prior].packet_base;
-                        break;
-                    }
-                } else packet_capacity = try std.math.add(usize, packet_capacity, endpoint.output.slots.len);
-            }
-            if (packet_capacity > std.math.maxInt(u32)) return error.InvalidConfiguration;
-            const packets = try allocator.alloc(Packet, packet_capacity);
-            errdefer allocator.free(packets);
-            @memset(packets, .{});
-            // Only a packet larger than its ring and what was published behind it wait, and each
-            // charges at least the smallest charge, so credit bounds how many.
-            var smallest: usize = std.math.maxInt(usize);
-            for (endpoints) |endpoint| smallest = @min(smallest, endpoint.creditCharge(1));
-            const backlog_capacity = config.output_bytes / smallest + 1;
-            const backlogs = try allocator.alloc(Backlog, config.connections);
-            errdefer allocator.free(backlogs);
-            @memset(backlogs, .{});
-            const backlog_entries = try allocator.alloc(u32, try std.math.mul(usize, config.connections, backlog_capacity));
-            errdefer allocator.free(backlog_entries);
-            var backlogged = try system.IndexSet.init(allocator, config.connections);
-            errdefer backlogged.deinit(allocator);
+            const heads = try allocator.alloc(output_log.Position, endpoints.len);
+            errdefer allocator.free(heads);
+            for (heads, endpoints) |*head, endpoint| head.* = endpoint.log.published.load(.acquire);
+            const partial = try allocator.alloc(Behind, config.connections);
+            errdefer allocator.free(partial);
+            @memset(partial, .{});
+            var behind = try system.IndexSet.init(allocator, config.connections);
+            errdefer behind.deinit(allocator);
+            const storage = try allocator.alloc(u8, maximum + shared.headroom);
+            errdefer allocator.free(storage);
             const compressed = try allocator.alloc(u8, maximum + shared.headroom);
             errdefer allocator.free(compressed);
-            const recycled = try allocator.alloc([Service.batch_max]shared.RawPacket, endpoints.len);
-            errdefer allocator.free(recycled);
-            const recycled_counts = try allocator.alloc(usize, endpoints.len);
-            errdefer allocator.free(recycled_counts);
-            @memset(recycled_counts, 0);
             const words = std.math.divCeil(usize, endpoints.len, @bitSizeOf(usize)) catch unreachable;
             const output_ready = try allocator.alloc(std.atomic.Value(usize), words);
             errdefer allocator.free(output_ready);
@@ -245,15 +201,11 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 .endpoints = endpoints,
                 .bindings = bindings,
                 .selected_routes = selected_routes,
-                .sources = sources,
-                .packets = packets,
-                .backlogs = backlogs,
-                .backlog_entries = backlog_entries,
-                .backlog_capacity = backlog_capacity,
-                .backlogged = backlogged,
+                .heads = heads,
+                .behind = behind,
+                .partial = partial,
+                .storage = storage,
                 .compressed = compressed,
-                .recycled = recycled,
-                .recycled_counts = recycled_counts,
                 .output_ready = output_ready,
                 .transfers_ready = transfers_ready,
                 .inputs_ready = inputs_ready,
@@ -292,7 +244,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     _ = ready.inputs.fetchOr(ready.mask, .release);
                     break;
                 };
-                if (endpoint.visible_output.load(.acquire) != endpoint.output.ready.head.load(.acquire)) _ = ready.output.fetchOr(ready.mask, .release);
+                if (endpoint.log.published.load(.acquire) != heads[index]) _ = ready.output.fetchOr(ready.mask, .release);
                 for (endpoint.committed_moves) |*word| if (word.load(.acquire) != 0) {
                     _ = ready.transfers.fetchOr(ready.mask, .release);
                     break;
@@ -310,20 +262,16 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 endpoint.owner = null;
                 endpoint.readiness = null;
             }
-            for (self.packets) |packet| assert(packet.source == null);
-            assert(self.backlogged.count == 0);
-            self.allocator.free(self.packets);
-            self.allocator.free(self.backlogs);
-            self.allocator.free(self.backlog_entries);
-            self.backlogged.deinit(self.allocator);
+            assert(self.behind.count == 0);
+            self.allocator.free(self.heads);
+            self.allocator.free(self.partial);
+            self.behind.deinit(self.allocator);
+            self.allocator.free(self.storage);
             self.allocator.free(self.compressed);
-            self.allocator.free(self.recycled);
-            self.allocator.free(self.recycled_counts);
             self.allocator.free(self.output_ready);
             self.allocator.free(self.inputs_ready);
             self.allocator.free(self.transfers_ready);
             self.allocator.free(self.progress_ready);
-            self.allocator.free(self.sources);
             self.allocator.free(self.selected_routes);
             self.allocator.free(self.bindings);
             self.allocator.free(self.config.destinations);
@@ -346,7 +294,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             @memset(self.bindings, null);
             @memset(self.selected_routes, null);
             for (self.endpoints) |endpoint| {
-                assert(!endpoint.tick_active and endpoint.preparing.load(.acquire) == 0);
+                assert(!endpoint.tick_active);
+                self.closeOutputs(endpoint);
                 @memset(endpoint.routes, null);
                 for (endpoint.occupied) |*occupied| occupied.store(false, .release);
                 for (endpoint.releases) |*release| release.store(0, .release);
@@ -356,10 +305,10 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         }
 
         /// Producers, packet work, and kernel operations must be stopped before abandoning loans.
-        pub fn abort(self: *Self, io: std.Io) void {
+        pub fn abort(self: *Self, _: std.Io) void {
             for (self.endpoints) |endpoint| assert(!endpoint.tick_active);
             self.discardInputs();
-            while (self.backlogged.count != 0) self.dropBacklog(io, self.backlogged.indices[0]);
+            while (self.behind.count != 0) self.forget(self.behind.indices[0]);
             for (self.engine.connections, 0..) |*connection, index| {
                 connection.receiving = false;
                 connection.sending = false;
@@ -373,15 +322,9 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 }
             }
             assert(self.engine.admitted == 0);
-            assert(self.backlogged.count == 0);
-            for (self.endpoints, 0..) |endpoint, index| {
-                var batch = endpoint.outputBatch();
-                while (batch.next()) |packet| {
-                    endpoint.output.releaseRecipients(packet);
-                    self.recycle(io, index, packet);
-                }
-                self.flushRecycled(io, index);
-                assert(endpoint.preparing.load(.acquire) == 0);
+            assert(self.behind.count == 0);
+            for (self.endpoints) |endpoint| {
+                self.closeOutputs(endpoint);
                 @memset(endpoint.routes, null);
                 for (endpoint.occupied) |*occupied| occupied.store(false, .release);
                 for (endpoint.releases) |*release| release.store(0, .release);
@@ -419,7 +362,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             assert(self.reload_state.load(.acquire) == .parked);
 
             for (self.endpoints) |endpoint| {
-                assert(endpoint.preparing.load(.acquire) == 0 and !endpoint.tick_active);
+                assert(!endpoint.tick_active);
+                self.closeOutputs(endpoint);
                 assert(endpoint.event_read.load(.acquire) == endpoint.event_write.load(.acquire));
 
                 for (endpoint.routes, endpoint.occupied, endpoint.credit) |*route, *occupied, *credit| {
@@ -440,7 +384,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
 
         pub fn drained(self: *const Self) bool {
             for (self.endpoints) |endpoint| {
-                if (endpoint.preparing.load(.acquire) != 0) return false;
+                if (!endpoint.outputDrained()) return false;
 
                 for (endpoint.moves) |*move| if (move.state.load(.acquire) != .idle) return false;
             }
@@ -452,10 +396,10 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             for (self.endpoints) |endpoint| endpoint.discardInputs();
         }
 
-        /// Takes what every source published, frames each packet once and writes it into each
-        /// recipient's ring, then encrypts every ring's new bytes side by side and sends them.
-        /// Credit guarantees the rings room for what was published, but for packets larger than
-        /// a ring, which go out in pieces, and what waits behind them in a backlog.
+        /// Reads what every endpoint sent, frames each packet once and writes it into the ring of each
+        /// connection it is for, then encrypts every ring's new bytes side by side and sends them. A
+        /// connection whose ring has no room stays where it is in the log, and is given what follows
+        /// as its socket takes it.
         fn deliver(self: *Self, io: std.Io) !void {
             for (self.output_ready, 0..) |*word, word_index| {
                 var ready = word.swap(0, .acq_rel);
@@ -463,183 +407,174 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     const index = word_index * @bitSizeOf(usize) + @ctz(ready);
                     ready &= ready - 1;
                     assert(index < self.endpoints.len);
-                    var batch = self.endpoints[index].outputBatch();
-                    while (batch.next()) |packet| self.take(io, index, packet);
+                    self.read(io, index);
                 }
             }
-            self.drainBacklogs(io);
-            for (self.endpoints, 0..) |_, index| self.flushRecycled(io, index);
+            var at: usize = 0;
+            while (at < self.behind.count) {
+                const index = self.behind.indices[at];
+                if (self.catchUp(io, index)) self.behind.remove(index) else at += 1;
+            }
             self.engine.sealPlay(io);
         }
 
-        fn take(self: *Self, io: std.Io, source: usize, raw: shared.RawPacket) void {
-            const endpoint = self.endpoints[source];
-            // Nothing reads its recipients once it is taken, so their room is reused.
-            defer endpoint.output.releaseRecipients(raw);
-            assert(raw.page < endpoint.output.slots.len);
-            const packet_index = self.sources[source].packet_base + raw.page;
-            const packet = &self.packets[packet_index];
-            assert(packet.source == null and packet.waiting == 0);
-            // Packed pieces charged together what publishing them said; anything else its bound.
-            const charge = if (raw.group.pieces != 0) raw.group.bytes else endpoint.creditCharge(endpoint.chargedLength(raw.bytes.len, raw.decoded_length));
-            packet.* = .{ .raw = raw, .source = source, .charge = charge };
-            packet.framed = self.frame(endpoint, raw) catch |err| {
-                std.log.warn("event=session_packet_unframed bytes={d} reason={s}", .{ raw.bytes.len, @errorName(err) });
-                var recipients = raw.recipients.iterator();
-                while (recipients.next()) |handle| endpoint.refund(handle, packet.charge);
-                self.recycle(io, source, raw);
-                packet.* = .{};
-                return;
-            };
-            self.instruments.encoded_packets.add(1);
-            self.instruments.encoded_bytes.add(raw.bytes.len);
-            self.instruments.framed_bytes.add(packet.framed.len);
-            const fanout = self.instruments.fanout.start();
-            defer fanout.end();
-            var recipients = raw.recipients.iterator();
-            while (recipients.next()) |handle| {
-                // A recipient gone since took its credit with it.
-                const credit = endpoint.credit[handle.index].load(.acquire);
-                if (credit >> 32 != handle.generation or credit & Service.active == 0) continue;
-                const native = endpoint.routes[handle.index] orelse continue;
-                const room = self.engine.playRoom(native) orelse {
-                    endpoint.refund(handle, packet.charge);
+        /// What an endpoint sent since, for everyone not behind.
+        fn read(self: *Self, io: std.Io, index: usize) void {
+            const endpoint = self.endpoints[index];
+            const log = &endpoint.log;
+            const start = self.heads[index];
+            var at = start;
+            while (log.next(&at)) |entry| {
+                const framed = self.frame(index, entry) orelse {
+                    for (entry.recipients) |recipient| endpoint.refund(handleOf(recipient), entry.meta.charge);
                     continue;
                 };
-                const backlog = &self.backlogs[native.index];
-                if (backlog.count == 0 and room >= packet.framed.len) {
-                    self.engine.writePlay(io, native, packet.framed);
-                    endpoint.refund(handle, packet.charge - packet.framed.len);
-                    self.instruments.fanout_bytes.add(packet.framed.len);
-                    continue;
+                const fanout = self.instruments.fanout.start();
+                defer fanout.end();
+                for (entry.recipients) |recipient| {
+                    const handle = handleOf(recipient);
+                    const native = endpoint.routes[handle.index] orelse continue;
+                    if (!log.isOpen(recipient) or self.behind.contains(native.index)) continue;
+                    const room = self.engine.playRoom(native) orelse {
+                        endpoint.refund(handle, entry.meta.charge);
+                        continue;
+                    };
+                    if (room < framed.len) {
+                        // It stands here from now on, until its ring took all there is.
+                        log.advance(recipient, entry.at);
+                        self.partial[native.index] = .{};
+                        self.behind.insert(native.index);
+                        continue;
+                    }
+                    self.give(io, endpoint, native, handle, framed, entry.meta.charge);
                 }
-                assert(backlog.count < self.backlog_capacity);
-                // A packet larger than its charge is paid back from its own sent bytes.
-                backlog.absorb += packet.framed.len -| packet.charge;
-                self.backlog_entries[native.index * self.backlog_capacity + (backlog.head + backlog.count) % self.backlog_capacity] = @intCast(packet_index);
-                backlog.count += 1;
-                packet.waiting += 1;
-                self.backlogged.insert(native.index);
             }
-            if (packet.waiting == 0) {
-                self.recycle(io, source, raw);
-                packet.* = .{};
+            self.heads[index] = at;
+            if (at == start) return;
+            for (endpoint.routes, 0..) |route, slot| {
+                const native = route orelse continue;
+                if (self.behind.contains(native.index)) continue;
+                const binding = self.bindings[native.index] orelse continue;
+                if (binding.endpoint != endpoint or binding.handle.index != slot) continue;
+                const recipient = recipientOf(binding.handle);
+                if (log.isOpen(recipient) and log.cursor(recipient) < at) log.advance(recipient, at);
             }
+        }
+
+        fn handleOf(recipient: output_log.Handle) network.Handle {
+            return .{ .index = @intCast(recipient.index), .generation = @intCast(recipient.generation) };
+        }
+
+        fn recipientOf(handle: network.Handle) output_log.Handle {
+            return .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
+        }
+
+        fn give(self: *Self, io: std.Io, endpoint: *Service, native: network.Handle, handle: network.Handle, framed: []const u8, charge: usize) void {
+            self.engine.writePlay(io, native, framed);
+            endpoint.recharge(handle, charge, framed.len);
+            self.instruments.fanout_bytes.add(framed.len);
         }
 
         /// The packet as it goes on the wire: its frame length, and with compression on, its
-        /// decoded length, in the headroom before it, compressing it first when it reaches the
-        /// threshold. Compressed bytes go back into the packet's own storage, which publishing
-        /// reserved room for, as they wait there for every recipient.
-        fn frame(self: *Self, endpoint: *Service, raw: shared.RawPacket) ![]const u8 {
-            const storage = endpoint.output.packetStorage(raw);
-            const number = raw.group.protocol orelse endpoint.config.protocols[0].number;
-            const threshold = self.config.compression_threshold;
+        /// decoded length, before it, compressed when it reaches the threshold. Where it is framed is
+        /// the worker's, good until it frames another.
+        fn frame(self: *Self, index: usize, entry: output_log.Entry) ?[]const u8 {
+            if (self.framed) |last| if (last.endpoint == index and last.at == entry.at) return last.bytes;
+            self.framed = null;
             const compressing = self.instruments.compression.start();
             defer compressing.end();
-            if (raw.group.pieces != 0) return self.framePieces(storage, raw, number, threshold);
-            const framed = if (raw.decoded_length != 0)
-                try Endpoint.preparedFrame(number, &self.engine.workspaces, storage, raw.bytes.len, raw.decoded_length, threshold, self.compressed)
-            else
-                try Endpoint.sharedFrame(number, &self.engine.workspaces, storage, raw.bytes.len, threshold, self.compressed);
-            const start = @intFromPtr(storage.ptr);
-            if (@intFromPtr(framed.ptr) >= start and @intFromPtr(framed.ptr) < start + storage.len) return framed;
-            if (framed.len > storage.len) return error.FrameTooLarge;
-            @memcpy(storage[0..framed.len], framed);
-            return storage[0..framed.len];
+            const endpoint = self.endpoints[index];
+            const length = entry.bytes.length;
+            const number = if (entry.meta.protocol != 0) entry.meta.protocol else endpoint.config.protocols[0].number;
+            const threshold = self.config.compression_threshold;
+            const held = entry.bytes.whole(self.storage[shared.headroom..]);
+            if (held.ptr != self.storage[shared.headroom..].ptr) @memcpy(self.storage[shared.headroom..][0..length], held);
+            const framed = framing: {
+                if (entry.meta.pieces != 0) break :framing self.framePieces(length, entry.meta.pieces, number, threshold);
+                if (entry.meta.decoded != 0) break :framing Endpoint.preparedFrame(number, &self.engine.workspaces, self.storage, length, entry.meta.decoded, threshold, self.compressed);
+                break :framing Endpoint.sharedFrame(number, &self.engine.workspaces, self.storage, length, threshold, self.compressed);
+            } catch |err| {
+                std.log.warn("event=session_packet_unframed bytes={d} reason={s}", .{ length, @errorName(err) });
+                return null;
+            };
+            self.instruments.encoded_packets.add(1);
+            self.instruments.encoded_bytes.add(length);
+            self.instruments.framed_bytes.add(framed.len);
+            self.framed = .{ .endpoint = index, .at = entry.at, .bytes = framed };
+            return framed;
         }
 
-        /// Packed pieces as they go on the wire, one frame after another in the packet's own
-        /// storage, as `shared.framePieces` frames them.
-        fn framePieces(self: *Self, storage: []u8, raw: shared.RawPacket, number: i32, threshold: ?usize) ![]const u8 {
+        /// Packed pieces as they go on the wire, one frame after another where they are, as
+        /// `shared.framePieces` frames them.
+        fn framePieces(self: *Self, length: usize, pieces: u16, number: i32, threshold: ?usize) ![]const u8 {
             const Framing = struct {
                 worker: *Self,
                 number: i32,
                 threshold: ?usize,
-                fn frame(framing: @This(), piece: []u8, length: usize) anyerror![]const u8 {
-                    return Endpoint.sharedFrame(framing.number, &framing.worker.engine.workspaces, piece, length, framing.threshold, framing.worker.compressed);
+                fn frame(framing: @This(), piece: []u8, piece_length: usize) anyerror![]const u8 {
+                    return Endpoint.sharedFrame(framing.number, &framing.worker.engine.workspaces, piece, piece_length, framing.threshold, framing.worker.compressed);
                 }
             };
-            const payload = storage[shared.headroom..][0..raw.bytes.len];
-            return shared.framePieces(payload, raw.group.pieces, threshold, Framing{ .worker = self, .number = number, .threshold = threshold }, Framing.frame);
+            return shared.framePieces(self.storage[shared.headroom..][0..length], pieces, threshold, Framing{ .worker = self, .number = number, .threshold = threshold }, Framing.frame);
         }
 
-        fn drainBacklogs(self: *Self, io: std.Io) void {
-            var at: usize = 0;
-            while (at < self.backlogged.count) {
-                const index = self.backlogged.indices[at];
-                if (self.drain(io, index)) self.backlogged.remove(index) else at += 1;
-            }
-        }
-
-        /// Writes as much of a connection's backlog as its ring takes, true once it is empty.
-        fn drain(self: *Self, io: std.Io, index: usize) bool {
-            const backlog = &self.backlogs[index];
-            // A connection keeps its binding while anything published to it waits, since moving
-            // it waits for all of its credit back.
-            const binding = self.bindings[index] orelse {
-                self.dropBacklog(io, index);
-                return true;
-            };
-            while (backlog.count != 0) {
-                const packet_index = self.backlog_entries[index * self.backlog_capacity + backlog.head];
-                const packet = &self.packets[packet_index];
-                const room = self.engine.playRoom(binding.native) orelse {
-                    self.dropBacklog(io, index);
-                    return true;
+        /// Gives a connection that is behind as much as its ring takes. True once it was given
+        /// everything read for the rest, or takes no more.
+        fn catchUp(self: *Self, io: std.Io, index: usize) bool {
+            const binding = self.bindings[index] orelse return true;
+            const endpoint = binding.endpoint;
+            const recipient = recipientOf(binding.handle);
+            const log = &endpoint.log;
+            if (!log.isOpen(recipient)) return true;
+            const source = for (self.endpoints, 0..) |candidate, at| {
+                if (candidate == endpoint) break at;
+            } else unreachable;
+            const partial = &self.partial[index];
+            while (true) {
+                var at = log.cursor(recipient);
+                if (at >= self.heads[source]) return true;
+                const entry = log.next(&at).?;
+                if (!entry.has(recipient)) {
+                    log.advance(recipient, at);
+                    continue;
+                }
+                const framed = self.frame(source, entry) orelse {
+                    endpoint.refund(binding.handle, entry.meta.charge);
+                    log.advance(recipient, at);
+                    continue;
                 };
-                const rest = packet.framed[backlog.offset..];
-                const count = @min(room, rest.len);
+                const room = self.engine.playRoom(binding.native) orelse {
+                    // Begun, it counts as its framed bytes: what was written goes as it is sent.
+                    if (partial.offset == 0) endpoint.refund(binding.handle, entry.meta.charge) else endpoint.refund(binding.handle, framed.len - partial.offset);
+                    partial.* = .{};
+                    log.advance(recipient, at);
+                    continue;
+                };
+                const count = @min(room, framed.len - partial.offset);
                 if (count == 0) return false;
-                self.engine.writePlay(io, binding.native, rest[0..count]);
+                if (partial.offset == 0) endpoint.recharge(binding.handle, entry.meta.charge, framed.len);
+                self.engine.writePlay(io, binding.native, framed[partial.offset..][0..count]);
                 self.instruments.fanout_bytes.add(count);
-                backlog.offset += count;
-                if (backlog.offset < packet.framed.len) return false;
-                binding.endpoint.refund(binding.handle, packet.charge -| packet.framed.len);
-                backlog.offset = 0;
-                backlog.head = (backlog.head + 1) % self.backlog_capacity;
-                backlog.count -= 1;
-                self.releasePacket(io, packet_index);
+                partial.offset += count;
+                if (partial.offset < framed.len) return false;
+                partial.* = .{};
+                log.advance(recipient, at);
             }
-            return true;
         }
 
-        /// Gives up what a connection that takes no more output was waiting for.
-        fn dropBacklog(self: *Self, io: std.Io, index: usize) void {
-            const backlog = &self.backlogs[index];
-            const binding = self.bindings[index];
-            while (backlog.count != 0) {
-                const packet_index = self.backlog_entries[index * self.backlog_capacity + backlog.head];
-                if (binding) |bound| bound.endpoint.refund(bound.handle, self.packets[packet_index].charge);
-                backlog.head = (backlog.head + 1) % self.backlog_capacity;
-                backlog.count -= 1;
-                self.releasePacket(io, packet_index);
+        fn forget(self: *Self, index: usize) void {
+            self.partial[index] = .{};
+            self.behind.remove(index);
+        }
+
+        /// Nobody of an endpoint's is given anything more.
+        fn closeOutputs(self: *Self, endpoint: *Service) void {
+            for (self.bindings) |found| {
+                const binding = found orelse continue;
+                if (binding.endpoint != endpoint) continue;
+                self.forget(binding.native.index);
+                endpoint.closeOutput(binding.handle);
             }
-            // What was to be absorbed went with the packets.
-            backlog.* = .{};
-            self.backlogged.remove(index);
-        }
-
-        fn releasePacket(self: *Self, io: std.Io, packet_index: u32) void {
-            const packet = &self.packets[packet_index];
-            assert(packet.waiting > 0);
-            packet.waiting -= 1;
-            if (packet.waiting != 0) return;
-            self.recycle(io, packet.source.?, packet.raw);
-            packet.* = .{};
-        }
-
-        fn recycle(self: *Self, io: std.Io, source: usize, raw: shared.RawPacket) void {
-            const count = &self.recycled_counts[source];
-            self.recycled[source][count.*] = raw;
-            count.* += 1;
-            if (count.* == Service.batch_max) self.flushRecycled(io, source);
-        }
-
-        fn flushRecycled(self: *Self, io: std.Io, source: usize) void {
-            const count = &self.recycled_counts[source];
-            self.endpoints[source].recycle(io, self.recycled[source][0..count.*]);
-            count.* = 0;
         }
 
         pub fn run(self: *Self, io: std.Io) !void {
@@ -736,8 +671,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                                     continue;
                                 }
 
-                                const consumed = source.output.ready.head.load(.acquire);
-                                if (consumed -% move.boundary > std.math.maxInt(usize) / 2 or credit & (Service.active - 1) != source.config.credit_bytes) continue;
+                                const leaving: network.Handle = .{ .index = @intCast(index), .generation = move.generation };
+                                if (source.log.cursor(recipientOf(leaving)) < move.boundary or source.outstanding[index].load(.acquire) != 0) continue;
                                 if (source.event_write.load(.monotonic) -% source.event_read.load(.acquire) == source.events.len) continue;
 
                                 const native = source.routes[index].?;
@@ -764,6 +699,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                                 const old: network.Handle = .{ .index = @intCast(index), .generation = move.generation };
                                 const next: network.Handle = .{ .index = move.slot, .generation = @intCast(generation) };
                                 _ = source.credit[index].fetchAnd(~Service.active, .acq_rel);
+                                source.closeOutput(old);
+                                self.forget(native.index);
                                 source.routes[index] = null;
                                 target.routes[move.slot] = native;
                                 target.credit[move.slot].store(generation << 32, .release);
@@ -805,7 +742,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     try self.engine.spill(io);
                     var empty_output = true;
 
-                    for (self.endpoints) |endpoint| empty_output = empty_output and endpoint.preparing.load(.acquire) == 0;
+                    for (self.endpoints) |endpoint| empty_output = empty_output and endpoint.outputDrained();
 
                     if (empty_output) {
                         const parked = try self.engine.park(io);
@@ -833,9 +770,11 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 if (binding.previous == null) {
                     const endpoint = binding.endpoint;
                     self.handOverProfile(endpoint, binding.handle, profile.connection);
+                    endpoint.openOutput(binding.handle);
                     endpoint.credit[binding.handle.index].store((@as(u64, binding.handle.generation) << 32) | Service.active | endpoint.config.credit_bytes, .release);
                     if (!endpoint.push(.{ .ready = binding.handle })) {
                         _ = endpoint.credit[binding.handle.index].fetchAnd(~Service.active, .acq_rel);
+                        endpoint.closeOutput(binding.handle);
                         return false;
                     }
                     binding.configuring = false;
@@ -855,9 +794,11 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 } };
                 @memcpy(event.joined.name[0..profile.name.len], profile.name);
                 self.handOverProfile(endpoint, binding.handle, profile.connection);
+                endpoint.openOutput(binding.handle);
                 endpoint.credit[binding.handle.index].store((@as(u64, binding.handle.generation) << 32) | Service.active | endpoint.config.credit_bytes, .release);
                 if (!endpoint.push(event)) {
                     _ = endpoint.credit[binding.handle.index].fetchAnd(~Service.active, .acq_rel);
+                    endpoint.closeOutput(binding.handle);
                     return false;
                 }
 
@@ -929,6 +870,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 route.* = profile.connection;
                 self.handOverProfile(endpoint, handle, profile.connection);
                 self.bindings[profile.connection.index] = .{ .endpoint = endpoint, .handle = handle, .native = profile.connection, .configuring = readiness == .configuring };
+                if (readiness == .play) endpoint.openOutput(handle);
                 endpoint.credit[index].store((generation << 32) | (if (readiness == .play) Service.active | endpoint.config.credit_bytes else @as(u64, 0)), .release);
                 if (endpoint.push(event)) {
                     std.log.info("event=session_routed endpoint={d} local={d}:{d} connection={d}:{d}", .{ selected, handle.index, handle.generation, profile.connection.index, profile.connection.generation });
@@ -936,6 +878,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 }
 
                 endpoint.credit[index].store(generation << 32, .release);
+                endpoint.closeOutput(handle);
                 route.* = null;
                 endpoint.occupied[index].store(false, .release);
                 self.bindings[profile.connection.index] = null;
@@ -1045,14 +988,14 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             return error.UnsupportedProtocol;
         }
 
-        pub fn detached(self: *Self, io: std.Io, handle: network.Handle) bool {
-            // What waited for its ring goes back, refunded while its binding still holds.
-            self.dropBacklog(io, handle.index);
+        pub fn detached(self: *Self, _: std.Io, handle: network.Handle) bool {
+            self.forget(handle.index);
             const binding = self.bindings[handle.index].?;
             assert(std.meta.eql(binding.native, handle));
             _ = binding.endpoint.credit[binding.handle.index].fetchAnd(~Service.active, .acq_rel);
             const announced = !binding.configuring or binding.previous == null;
             if (announced and !binding.endpoint.push(.{ .left = binding.handle })) return false;
+            binding.endpoint.closeOutput(binding.handle);
             binding.endpoint.routes[binding.handle.index] = null;
             self.bindings[handle.index] = null;
             // A departure the game hears of frees its slot once the game has told everyone; one it
@@ -1074,11 +1017,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         pub fn sent(self: *Self, _: std.Io, handle: network.Handle, bytes: usize) void {
             const binding = self.bindings[handle.index].?;
             assert(std.meta.eql(binding.native, handle));
-            // Bytes of a packet larger than its charge pay back what it took beyond it first.
-            const backlog = &self.backlogs[handle.index];
-            const absorbed = @min(bytes, backlog.absorb);
-            backlog.absorb -= absorbed;
-            if (bytes > absorbed) binding.endpoint.refund(binding.handle, bytes - absorbed);
+            binding.endpoint.refund(binding.handle, bytes);
             const ready = binding.endpoint.readiness.?;
             ready.progress.* |= ready.mask;
         }
@@ -1212,30 +1151,71 @@ test "background publication retry covers both sides of the tick boundary" {
     try std.testing.expect(!changed.isSet());
 }
 
-/// One source and three connections in Play, each bound and with all its credit, to publish to
-/// and deliver. Credit is the ring's room, as `Core` gives it.
-const DeliveryTest = struct {
+/// Everything a service sends, through the worker, into rings that drain at their own pace, against
+/// what each connection should have been given.
+const OutputTest = struct {
     const Owner = Worker(TestEndpoint, TestHooks, SingleSimulation);
+    const connections = 5;
+    const ring_bytes = 4096;
+
+    const One = struct {
+        pub const protocol_number: i32 = 1;
+    };
+    const Two = struct {
+        pub const protocol_number: i32 = 2;
+    };
+    const Arguments = struct { mark: u32, lengths: []const usize, refuses: ?i32 = null };
+    /// Packets whose bytes say which they are, for whom they were encoded, and where in them.
+    const Encoder = struct {
+        pub fn write(comptime Version: type, bytes: []u8, arguments: Arguments) ![]u8 {
+            for (bytes[0..arguments.lengths[0]], 0..) |*byte, at| byte.* = byteOf(arguments.mark, Version.protocol_number, at);
+            return bytes[0..arguments.lengths[0]];
+        }
+        pub fn writeGroup(comptime Version: type, buffers: []const []u8, lengths: []usize, arguments: Arguments) !void {
+            if (arguments.refuses == Version.protocol_number) return error.UnsupportedEncoding;
+            for (buffers, lengths, arguments.lengths, 0..) |buffer, *length, wanted, index| {
+                for (buffer[0..wanted], 0..) |*byte, at| byte.* = byteOf(arguments.mark + @as(u32, @intCast(index)), Version.protocol_number, at);
+                length.* = wanted;
+            }
+        }
+    };
+
+    fn byteOf(mark: u32, protocol: i32, at: usize) u8 {
+        return @truncate(mark *% 31 +% @as(u32, @intCast(protocol)) *% 101 +% @as(u32, @intCast(at)) *% 7);
+    }
+
+    const Client = struct {
+        generation: u32 = 1,
+        protocol: i32 = 1,
+        open: bool = false,
+        /// Takes what is in its ring, or stands still.
+        reads: bool = true,
+        expected: std.ArrayList(u8) = .empty,
+        given: usize = 0,
+    };
+
     hooks: TestHooks = .{},
     router: SingleSimulation = .{},
     protocols: TestEndpoint.Protocols = .{},
     endpoints: [1]*Service = undefined,
     owner: *Owner = undefined,
-    credit_bytes: usize = 0,
-    handles: [3]network.Handle = .{ .{ .index = 0, .generation = 1 }, .{ .index = 1, .generation = 1 }, .{ .index = 2, .generation = 1 } },
+    clients: [connections]Client = @splat(.{}),
     events: [1]network.Event = undefined,
+    mark: u32 = 0,
+    given: usize = 0,
 
-    fn init(self: *DeliveryTest, output_bytes: usize) !void {
+    fn init(self: *OutputTest, memory: usize, reserve: usize) !void {
+        // Small packets pack, as they do for protocols whose frames add so little.
+        for (&self.protocols.values) |*protocol| protocol.frame_bound = .{ .plain_overhead = 2 };
         const transport: network.Transport = .{ .context = &self.hooks, .vtable = network.Transport.adapter(TestHooks) };
-        self.credit_bytes = output_bytes;
-        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = 3, .credit_bytes = output_bytes, .pages = 8, .page_bytes = 6000, .protocols = &self.protocols.values });
+        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = connections, .credit_bytes = ring_bytes, .pages = 8, .page_bytes = 12_000, .protocols = &self.protocols.values, .output_bytes = memory, .output_reserve = reserve });
         errdefer self.endpoints[0].deinit();
         self.owner = try Owner.init(std.testing.allocator, transport, .{
-            .connections = 3,
-            .max_players = 3,
+            .connections = connections,
+            .max_players = connections,
             .buffer_bytes = 16 * 1024,
             .connection_bytes = 512,
-            .output_bytes = output_bytes,
+            .output_bytes = ring_bytes,
             .max_pending_wire_bytes = 32 * 1024,
             .compression_threshold = null,
             .protocols = &self.protocols,
@@ -1243,148 +1223,304 @@ const DeliveryTest = struct {
             .router = &self.router,
             .destinations = &.{0},
         }, &self.endpoints);
-        for (self.handles) |handle| {
-            const connection = &self.owner.engine.connections[handle.index];
-            self.owner.engine.setHandle(handle.index, handle);
-            connection.protocol = &self.protocols.values[0];
-            connection.lifecycle = 0;
-            connection.state.phase = .play;
-            self.endpoints[0].routes[handle.index] = handle;
-            self.endpoints[0].credit[handle.index].store((@as(u64, 1) << 32) | Service.active | output_bytes, .release);
-            self.owner.bindings[handle.index] = .{ .endpoint = self.endpoints[0], .handle = handle, .native = handle };
-        }
     }
 
-    fn deinit(self: *DeliveryTest) void {
+    fn deinit(self: *OutputTest) void {
+        for (&self.clients, 0..) |*client, index| {
+            if (client.open) self.leave(index);
+            client.expected.deinit(std.testing.allocator);
+        }
         for (self.owner.engine.connections) |*connection| connection.sending = false;
         self.owner.abort(std.testing.io);
+        while (self.endpoints[0].next()) |_| {}
+        for (self.endpoints[0].occupied) |*occupied| occupied.store(false, .release);
         self.owner.deinit();
         self.endpoints[0].deinit();
     }
 
-    fn publish(self: *DeliveryTest, value: u8, length: usize, recipients: []const network.Handle) !void {
-        var packet = try self.endpoints[0].reserve(length);
-        @memset(packet.bytes, value);
-        try packet.publish(length, recipients);
-        self.endpoints[0].flush();
+    fn handleAt(self: *const OutputTest, index: usize) network.Handle {
+        return .{ .index = @intCast(index), .generation = self.clients[index].generation };
     }
 
-    fn deliver(self: *DeliveryTest) !void {
-        try self.owner.deliver(std.testing.io);
-    }
-
-    /// The send in flight to a connection completes, all of it.
-    fn sent(self: *DeliveryTest, index: usize) !void {
+    /// Into play, as the worker binds a connection.
+    fn join(self: *OutputTest, index: usize, protocol: i32) void {
+        const client = &self.clients[index];
+        client.generation += 1;
+        client.protocol = protocol;
+        client.open = true;
+        client.reads = true;
+        client.expected.clearRetainingCapacity();
+        client.given = 0;
+        const handle = self.handleAt(index);
         const connection = &self.owner.engine.connections[index];
-        assert(connection.sending);
-        self.events[0] = .{ .sent = .{ .handle = self.handles[index], .result = .{ .bytes = connection.sending_bytes } } };
+        self.owner.engine.setHandle(index, handle);
+        connection.protocol = &self.protocols.values[@intCast(protocol - 1)];
+        connection.lifecycle = 0;
+        connection.state.phase = .play;
+        connection.output_read = 0;
+        connection.output_write = 0;
+        connection.output_sealed = 0;
+        connection.sending = false;
+        const service = self.endpoints[0];
+        service.routes[index] = handle;
+        service.occupied[index].store(true, .release);
+        self.owner.bindings[index] = .{ .endpoint = service, .handle = handle, .native = handle };
+        service.openOutput(handle);
+        service.credit[index].store(@as(u64, handle.generation) << 32 | Service.active, .release);
+    }
+
+    /// Gone, with whatever it was still to be given.
+    fn leave(self: *OutputTest, index: usize) void {
+        while (self.endpoints[0].next()) |_| {}
+        const handle = self.handleAt(index);
+        std.debug.assert(self.owner.detached(std.testing.io, handle));
+        self.endpoints[0].disconnects[index].store(0, .release);
+        const connection = &self.owner.engine.connections[index];
+        connection.sending = false;
+        self.owner.engine.unsealed.remove(index);
+        self.owner.engine.setHandle(index, null);
+        connection.lifecycle = null;
+        self.clients[index].open = false;
+    }
+
+    /// A send in flight completes, and what it took is compared.
+    fn taken(self: *OutputTest, index: usize) !void {
+        const connection = &self.owner.engine.connections[index];
+        if (!connection.sending) return;
+        const client = &self.clients[index];
+        const ring = self.owner.engine.output[index * ring_bytes ..][0..ring_bytes];
+        for (0..connection.sending_bytes) |at| {
+            try std.testing.expect(client.given < client.expected.items.len);
+            try std.testing.expectEqual(client.expected.items[client.given], ring[(connection.output_read + at) % ring_bytes]);
+            client.given += 1;
+            self.given += 1;
+        }
+        self.events[0] = .{ .sent = .{ .handle = self.handleAt(index), .result = .{ .bytes = connection.sending_bytes } } };
         self.hooks.events = &self.events;
         try self.owner.engine.receive(std.testing.io);
+        // What lies past the ring's end goes next, as the engine goes on.
+        self.owner.engine.sendOutput(std.testing.io, index);
     }
 
-    fn ring(self: *DeliveryTest, index: usize) []const u8 {
-        const connection = &self.owner.engine.connections[index];
-        const bytes = self.owner.engine.output[index * self.owner.config.output_bytes ..][0..self.owner.config.output_bytes];
-        return bytes[connection.output_read % bytes.len ..][0 .. connection.output_write - connection.output_read];
+    fn expect(self: *OutputTest, index: usize, mark: u32, length: usize) !void {
+        const client = &self.clients[index];
+        for (0..length) |at| try client.expected.append(std.testing.allocator, byteOf(mark, client.protocol, at));
     }
 
-    fn credit(self: *DeliveryTest, index: usize) usize {
-        return @intCast(self.endpoints[0].credit[index].load(.acquire) & (Service.active - 1));
+    fn nextMark(self: *OutputTest, count: u32) u32 {
+        defer self.mark += count;
+        return self.mark;
     }
 
-    fn preparing(self: *DeliveryTest) usize {
-        return self.endpoints[0].preparing.load(.acquire);
+    /// One thing the game sends.
+    fn send(self: *OutputTest, random: std.Random, broadcast: *Service.Broadcast) !void {
+        const service = self.endpoints[0];
+        const versions = .{ One, Two };
+        switch (random.uintLessThan(u8, 6)) {
+            0, 1 => {
+                const index = random.uintLessThan(usize, connections);
+                const length = random.intRangeAtMost(usize, 1, if (random.uintLessThan(u8, 8) == 0) 12_000 else 300);
+                const mark = self.nextMark(1);
+                const sent = service.send(versions, Encoder, self.clients[index].protocol, self.handleAt(index), Arguments{ .mark = mark, .lengths = &.{length} }, 12_000);
+                if (self.clients[index].open and service.reaches(self.handleAt(index))) {
+                    try sent;
+                    try self.expect(index, mark, length);
+                } else try std.testing.expectError(error.Closed, sent);
+            },
+            2, 3 => {
+                var targets: [connections]Service.Target = undefined;
+                var delivered: [connections]Service.Delivery = undefined;
+                var count: usize = 0;
+                for (0..connections) |offset| if (random.boolean()) {
+                    // In no order of theirs.
+                    const index = (offset * 3 + 1) % connections;
+                    targets[count] = .{ .handle = self.handleAt(index), .protocol = self.clients[index].protocol };
+                    count += 1;
+                };
+                const refuses: ?i32 = if (random.uintLessThan(u8, 5) == 0) random.intRangeAtMost(i32, 1, 2) else null;
+                const lengths = [_]usize{ random.intRangeAtMost(usize, 1, 200), random.intRangeAtMost(usize, 1, 2000) };
+                const mark = self.nextMark(2);
+                try service.fanout(versions, Encoder, targets[0..count], Arguments{ .mark = mark, .lengths = &lengths, .refuses = refuses }, &.{ 200, 2000 }, delivered[0..count]);
+                for (targets[0..count], delivered[0..count]) |target, result| {
+                    const index = target.handle.index;
+                    if (!self.clients[index].open or !service.reaches(target.handle)) {
+                        // A version that cannot say it is told first, gone or not.
+                        try std.testing.expect(result == .closed or (refuses == target.protocol and result == .unsupported));
+                    } else if (refuses == target.protocol) {
+                        try std.testing.expectEqual(Service.Delivery.unsupported, result);
+                    } else {
+                        try std.testing.expectEqual(Service.Delivery.queued, result);
+                        for (lengths, 0..) |length, at| try self.expect(index, mark + @as(u32, @intCast(at)), length);
+                    }
+                }
+            },
+            else => {
+                var targets: [connections]Service.Target = undefined;
+                var count: usize = 0;
+                for (0..connections) |index| if (self.clients[index].open and random.uintLessThan(u8, 4) != 0) {
+                    targets[count] = .{ .handle = self.handleAt(index), .protocol = self.clients[index].protocol };
+                    count += 1;
+                };
+                try broadcast.begin(targets[0..count]);
+                var everyone = true;
+                for (0..random.uintLessThan(usize, 40)) |_| {
+                    const excluded: ?network.Handle = if (count > 0 and random.uintLessThan(u8, 6) == 0) targets[random.uintLessThan(usize, count)].handle else null;
+                    const refuses: ?i32 = if (random.uintLessThan(u8, 8) == 0) random.intRangeAtMost(i32, 1, 2) else null;
+                    // Mostly small, so packed, and some that are not.
+                    const lengths = [_]usize{ random.intRangeAtMost(usize, 1, 60), if (random.uintLessThan(u8, 10) == 0) random.intRangeAtMost(usize, 1, 3000) else random.intRangeAtMost(usize, 1, 90) };
+                    const packets: usize = random.intRangeAtMost(usize, 1, 2);
+                    const capacities = [_]usize{ 60, if (lengths[1] > 90) 3000 else 90 };
+                    const mark = self.nextMark(2);
+                    const receipt = try broadcast.writeGroup(versions, Encoder, excluded, null, Arguments{ .mark = mark, .lengths = lengths[0..packets], .refuses = refuses }, capacities[0..packets]);
+                    const accepted = broadcast.accepted(receipt);
+                    const unsupported = broadcast.unsupported(receipt);
+                    for (targets[0..count]) |target| {
+                        const index = target.handle.index;
+                        const to = (excluded == null or excluded.?.index != index) and refuses != target.protocol;
+                        everyone = everyone and to;
+                        try std.testing.expectEqual(to, accepted.contains(index));
+                        try std.testing.expectEqual(refuses == target.protocol and (excluded == null or excluded.?.index != index), unsupported.contains(index));
+                        if (to and service.reaches(target.handle)) for (lengths[0..packets], 0..) |length, at| try self.expect(index, mark + @as(u32, @intCast(at)), length);
+                    }
+                }
+                broadcast.commit();
+                if (everyone) try std.testing.expect(broadcast.wentWhole());
+                broadcast.cancel();
+            },
+        }
+    }
+
+    /// What another thread sends between ticks.
+    fn sendBackground(self: *OutputTest, random: std.Random) !void {
+        const service = self.endpoints[0];
+        var packets: [3]Service.Packet = undefined;
+        var recipients: [3][connections]network.Handle = undefined;
+        var publications: [3]Service.Publication = undefined;
+        var accepted: [3]usize = undefined;
+        var marks: [3]u32 = undefined;
+        const epoch = service.backgroundEpoch();
+        for (&packets, &recipients, &publications, &marks, 0..) |*packet, *to, *publication, *mark, at| {
+            const length = random.intRangeAtMost(usize, 1, 3000);
+            // The last was made for a tick that is over by now.
+            if (at == 2) try std.testing.expectError(error.Backpressured, service.reserveBackground(3000, epoch -% 2));
+            packet.* = try service.reserveBackground(3000, epoch);
+            if (at == 2) packet.epoch = epoch -% 2;
+            mark.* = self.nextMark(1);
+            for (packet.bytes[0..length], 0..) |*byte, place| byte.* = byteOf(mark.*, 1, place);
+            var count: usize = 0;
+            for (0..connections) |index| if (self.clients[index].protocol == 1 and random.boolean()) {
+                to[count] = self.handleAt(index);
+                count += 1;
+            };
+            publication.* = .{ .packet = packet, .length = length, .recipients = to[0..count] };
+        }
+        var wanted: [3][connections]bool = @splat(@splat(false));
+        for (publications, &wanted) |publication, *those| for (publication.recipients) |handle| {
+            those[handle.index] = self.clients[handle.index].open and service.reaches(handle);
+        };
+        service.publishManyReady(&publications, &accepted);
+        for (publications, marks, wanted, accepted, 0..) |publication, mark, those, count, at| {
+            var expected_count: usize = 0;
+            // Made for a tick that is over, it goes to nobody.
+            if (at < 2) for (those, 0..) |to, index| if (to) {
+                expected_count += 1;
+                try self.expect(index, mark, publication.length);
+            };
+            try std.testing.expectEqual(expected_count, count);
+        }
+        service.flush();
     }
 };
 
-test "fan-out writes each packet into every recipient's ring once, in publication order" {
-    var delivery: DeliveryTest = .{};
-    try delivery.init(4096);
-    defer delivery.deinit();
-    const handles = delivery.handles;
-    try delivery.publish(11, 100, handles[0..2]);
-    try delivery.publish(22, 10, handles[1..2]);
-    try delivery.publish(33, 10, handles[2..3]);
-    try delivery.publish(44, 10, handles[0..1]);
-    try delivery.deliver();
-    // Every packet reached every recipient in the pass that took it, and went back to the pool.
-    try std.testing.expectEqual(@as(usize, 0), delivery.preparing());
-    const rings = [_][]const u8{ delivery.ring(0), delivery.ring(1), delivery.ring(2) };
-    try std.testing.expect(std.mem.allEqual(u8, rings[0][0..100], 11) and std.mem.allEqual(u8, rings[0][100..], 44) and rings[0].len == 110);
-    try std.testing.expect(std.mem.allEqual(u8, rings[1][0..100], 11) and std.mem.allEqual(u8, rings[1][100..], 22) and rings[1].len == 110);
-    try std.testing.expect(std.mem.allEqual(u8, rings[2], 33) and rings[2].len == 10);
-    // Each ring was encrypted once, in one batch, and sent in one send.
-    for ([_]usize{ 110, 110, 10 }, 0..) |length, index| {
-        try std.testing.expectEqual(length, delivery.owner.engine.connections[index].lifecycle.?);
-        // Credit stays out for exactly what waits to be sent.
-        try std.testing.expectEqual(delivery.credit_bytes - length, delivery.credit(index));
+test "each connection is given exactly what was sent to it, in order, whatever its pace" {
+    for (0..3) |seed| {
+        var output: OutputTest = .{};
+        try output.init(4 * 1024 * 1024, 256 * 1024);
+        defer output.deinit();
+        const service = output.endpoints[0];
+        var broadcast = try Service.Broadcast.init(std.testing.allocator, service, 128);
+        defer broadcast.deinit();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var behind: usize = 0;
+        var joined: usize = 0;
+        var cut: usize = 0;
+        for (0..600) |_| {
+            for (&output.clients, 0..) |*client, index| {
+                if (!client.open) {
+                    if (random.uintLessThan(u8, 5) == 0) {
+                        output.join(index, random.intRangeAtMost(i32, 1, 2));
+                        joined += 1;
+                    }
+                } else if (random.uintLessThan(u8, 120) == 0) output.leave(index) else if (random.uintLessThan(u8, 12) == 0) client.reads = !client.reads;
+            }
+            service.beginTick();
+            for (0..random.uintLessThan(usize, 4)) |_| try output.send(random, &broadcast);
+            service.endTick(true);
+            service.flush();
+            if (random.uintLessThan(u8, 3) == 0) try output.sendBackground(random);
+            for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+                try output.owner.deliver(std.testing.io);
+                behind = @max(behind, output.owner.behind.count);
+                for (&output.clients, 0..) |*client, index| if (client.open and client.reads) try output.taken(index);
+            }
+            // Whoever stood still too long was cut off, as the game would have: it is closed.
+            for (&output.clients, 0..) |*client, index| if (client.open and service.disconnects[index].load(.acquire) != 0) {
+                output.leave(index);
+                cut += 1;
+            };
+        }
+        // Everyone reads on, and has it all.
+        for (0..4000) |_| {
+            try output.owner.deliver(std.testing.io);
+            for (&output.clients, 0..) |*client, index| if (client.open) try output.taken(index);
+        }
+        try std.testing.expect(service.outputDrained() and output.owner.behind.count == 0);
+        for (&output.clients, 0..) |*client, index| if (client.open) {
+            try std.testing.expectEqual(client.expected.items.len, client.given);
+            try std.testing.expectEqual(@as(u64, 0), service.outstanding[index].load(.acquire));
+        };
+        service.flush();
+        try std.testing.expect(service.log.memory.pool.pageCount() - service.log.memory.pool.freeCount() <= 1);
+        try std.testing.expect(output.given > 500_000 and behind > 1 and joined > 20 and cut < joined);
     }
-    try std.testing.expectEqual(@as(usize, 3), delivery.hooks.sends);
-    try delivery.sent(0);
-    try std.testing.expectEqual(delivery.credit_bytes, delivery.credit(0));
 }
 
-test "credit refuses what a ring could not hold, and everything taken fits it at once" {
-    var delivery: DeliveryTest = .{};
-    try delivery.init(4096);
-    defer delivery.deinit();
-    const handles = delivery.handles;
-    try delivery.publish(11, 1500, handles[0..1]);
-    try delivery.publish(22, 1500, handles[0..1]);
-    // A third would charge more than the ring has room for, so it is refused, not queued.
-    try std.testing.expectError(error.Backpressured, delivery.publish(33, 1500, handles[0..1]));
-    // The other recipient is not held back.
-    try delivery.publish(55, 10, handles[1..2]);
-    try delivery.deliver();
-    const first = delivery.ring(0);
-    try std.testing.expectEqual(@as(usize, 3000), first.len);
-    try std.testing.expect(std.mem.allEqual(u8, first[0..1500], 11) and std.mem.allEqual(u8, first[1500..], 22));
-    try std.testing.expect(std.mem.allEqual(u8, delivery.ring(1), 55) and delivery.ring(1).len == 10);
-    // Nothing waits: every packet was in its ring in the pass that took it.
-    try std.testing.expectEqual(@as(usize, 0), delivery.preparing());
-    try std.testing.expectEqual(@as(usize, 0), delivery.owner.backlogged.count);
-    try delivery.sent(0);
-    try std.testing.expectEqual(delivery.credit_bytes, delivery.credit(0));
-}
-
-test "a packet larger than the ring takes all its credit and goes out in pieces, in order" {
-    var delivery: DeliveryTest = .{};
-    try delivery.init(4096);
-    defer delivery.deinit();
-    const handles = delivery.handles;
-    try delivery.publish(77, 6000, handles[0..1]);
-    try std.testing.expectEqual(@as(usize, 0), delivery.credit(0));
-    // Nothing more goes to its recipient meanwhile, while the others are not held back.
-    try std.testing.expectError(error.Backpressured, delivery.publish(88, 10, handles[0..1]));
-    try delivery.publish(99, 10, handles[1..2]);
-    try delivery.deliver();
-    try std.testing.expectEqual(@as(usize, 4096), delivery.ring(0).len);
-    try std.testing.expectEqual(@as(usize, 1), delivery.preparing());
-    // Its first piece sent pays back first what the packet took beyond its charge.
-    try delivery.sent(0);
-    try std.testing.expectEqual(@as(usize, 4096 - (6000 - 4096)), delivery.credit(0));
-    // What is published now waits behind the rest of it.
-    try delivery.publish(88, 10, handles[0..1]);
-    try delivery.deliver();
-    const rest = delivery.ring(0);
-    try std.testing.expectEqual(@as(usize, 6000 - 4096 + 10), rest.len);
-    try std.testing.expect(std.mem.allEqual(u8, rest[0 .. 6000 - 4096], 77) and std.mem.allEqual(u8, rest[6000 - 4096 ..], 88));
-    try std.testing.expectEqual(@as(usize, 0), delivery.preparing());
-    // Once all of it is sent, the connection has exactly its credit back.
-    try delivery.sent(0);
-    try std.testing.expectEqual(delivery.credit_bytes, delivery.credit(0));
-}
-
-test "a connection that takes no more output gives its backlog back" {
-    var delivery: DeliveryTest = .{};
-    try delivery.init(4096);
-    defer delivery.deinit();
-    try delivery.publish(11, 5000, delivery.handles[0..1]);
-    try delivery.publish(22, 100, delivery.handles[1..2]);
-    try delivery.deliver();
-    try std.testing.expectEqual(@as(usize, 1), delivery.preparing());
-    delivery.owner.engine.connections[0].closing = true;
-    try delivery.deliver();
-    try std.testing.expectEqual(@as(usize, 0), delivery.preparing());
-    try std.testing.expectEqual(@as(usize, 0), delivery.owner.backlogged.count);
+test "whoever is furthest behind is cut off, and the rest are given all of theirs" {
+    var output: OutputTest = .{};
+    try output.init(16 * output_log.Pages.page_bytes, 6 * output_log.Pages.page_bytes);
+    defer output.deinit();
+    const service = output.endpoints[0];
+    for (0..3) |index| output.join(index, 1);
+    output.clients[1].reads = false;
+    const everyone = [_]network.Handle{ output.handleAt(0), output.handleAt(1), output.handleAt(2) };
+    var cut_at: ?usize = null;
+    for (0..300) |tick| {
+        service.beginTick();
+        for (0..3) |_| {
+            const mark = output.nextMark(1);
+            const to = everyone[0..if (cut_at == null) 3 else 1];
+            var packet = try service.reserve(3000);
+            defer packet.cancel();
+            for (packet.bytes, 0..) |*byte, at| byte.* = OutputTest.byteOf(mark, 1, at);
+            try packet.publish(3000, to);
+            for (to) |handle| try output.expect(handle.index, mark, 3000);
+        }
+        service.endTick(true);
+        service.flush();
+        for (0..4) |_| {
+            try output.owner.deliver(std.testing.io);
+            for ([_]usize{ 0, 2 }) |index| try output.taken(index);
+        }
+        if (cut_at == null and service.disconnects[1].load(.acquire) != 0) {
+            cut_at = tick;
+            try std.testing.expect(!service.reaches(output.handleAt(1)));
+            try std.testing.expect(service.reaches(output.handleAt(0)) and service.reaches(output.handleAt(2)));
+            output.leave(1);
+        }
+    }
+    // Ten pages it may hold, three packets a tick: cut off when they were full, not before.
+    try std.testing.expect(cut_at.? > 40 and cut_at.? < 100);
+    try std.testing.expectEqual(output.clients[0].expected.items.len, output.clients[0].given);
+    try std.testing.expectEqual(@as(usize, 300 * 9000), output.clients[0].given);
 }

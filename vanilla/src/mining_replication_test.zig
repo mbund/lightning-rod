@@ -125,13 +125,14 @@ const Fixture = struct {
         const clients = try allocator.alloc(Client, count * count);
         @memset(clients, .{});
         var fixture: Fixture = .{ .service = service, .mining = mining, .clients = clients, .received = try allocator.alloc(usize, count), .other_world = other_world };
-        fixture.grantAll();
+        for (0..count) |index| fixture.open(index);
         return fixture;
     }
 
-    fn grant(self: *Fixture, index: usize, bytes: usize) void {
+    /// Its connection is the one its player now has.
+    fn open(self: *Fixture, index: usize) void {
         const handle = self.mining.deps.players.records[index].handle.?;
-        self.service.credit[index].store((@as(u64, handle.generation) << 32) | sessions.Service.active | bytes, .release);
+        self.service.credit[index].store((@as(u64, handle.generation) << 32) | sessions.Service.active, .release);
     }
 
     fn deinit(self: *Fixture) void {
@@ -139,10 +140,6 @@ const Fixture = struct {
         self.service.unsubscribeOutput(streaming.changed);
         self.mining.deps.chunks.unsubscribeReady(streaming.changed);
         self.service.deinit();
-    }
-
-    fn grantAll(self: *Fixture) void {
-        for (self.mining.deps.players.records, 0..) |player, at| if (player.handle != null) self.grant(at, self.service.config.credit_bytes);
     }
 
     fn dig(self: *Fixture, index: usize, status: i32, at: minecraft.BlockPosition) !void {
@@ -176,7 +173,6 @@ const Fixture = struct {
         var result: Delivery = .{ .recipients = self.received };
         var batch = self.service.outputBatch();
         while (batch.next()) |packet| {
-            defer self.service.recycle(std.testing.io, &.{packet});
             const header = try Protocol.play.toClient.readHeader(packet.bytes);
             if (header.id != Protocol.play.toClient.packetId(.block_break_animation)) continue;
             const reader = Protocol.play.toClient.packet_block_break_animation.read(header.body);
@@ -292,38 +288,24 @@ pub fn verifyDelivery() !void {
         if (recipient != subject) try std.testing.expectEqual(@as(i8, 1), fixture.clients[recipient * count + subject].stage);
     };
 
-    fixture.grant(0, 0);
     players.ticks = 2 * stage_ticks;
     _ = try fixture.tick();
-    for (1..count) |subject| try std.testing.expectEqual(@as(i8, 1), fixture.clients[subject].stage);
+    for (0..count) |recipient| for (0..count) |subject| {
+        if (recipient != subject) try std.testing.expectEqual(@as(i8, 2), fixture.clients[recipient * count + subject].stage);
+    };
     const pairs = fixture.mining.pair_checks.value();
     for (0..3) |_| try std.testing.expectEqual(@as(usize, 0), (try fixture.tick()).packets);
     try std.testing.expectEqual(pairs, fixture.mining.pair_checks.value());
-    fixture.grantAll();
-    const retry = try fixture.tick();
-    try std.testing.expectEqual(count - 1, retry.packets);
-    try std.testing.expectEqual(count - 1, retry.recipients[0]);
-    for (retry.recipients[1..count]) |received| try std.testing.expectEqual(@as(usize, 0), received);
-    for (1..count) |subject| try std.testing.expectEqual(@as(i8, 2), fixture.clients[subject].stage);
 
     const next: minecraft.BlockPosition = .{ .x = position.x + 1, .y = position.y, .z = position.z };
-    var buffer: [128]u8 = undefined;
-    const packet = try Protocol.play.toClient.write(&buffer).block_break_animation();
-    const located = try (try packet.entityId(1)).location(.{ .x = position.x, .y = @intCast(position.y), .z = position.z });
-    const removal = (try located.destroyStage(-1)).finish();
-    fixture.grant(1, fixture.service.framedBound(removal.len));
     fixture.service.beginTick();
     try fixture.dig(0, 0, next);
     const retarget = try fixture.finishTick();
-    try std.testing.expectEqual(@as(usize, 1), retarget.recipients[1]);
-    try std.testing.expectEqual(@as(i8, 0), fixture.clients[count].stage);
-    try std.testing.expectEqual(next, fixture.clients[count].position);
-    for (2..count) |recipient| {
+    for (1..count) |recipient| {
         try std.testing.expectEqual(@as(usize, 1), retarget.recipients[recipient]);
         try std.testing.expectEqual(@as(i8, 0), fixture.clients[recipient * count].stage);
         try std.testing.expectEqual(next, fixture.clients[recipient * count].position);
     }
-    fixture.grantAll();
     const added = try fixture.tick();
     try std.testing.expectEqual(@as(usize, 0), added.packets);
     try std.testing.expectEqual(@as(usize, 0), added.recipients[1]);
@@ -362,7 +344,7 @@ pub fn verifyDelivery() !void {
 
     players.records[3].handle.?.generation += 1;
     fixture.clearClient(3);
-    fixture.grantAll();
+    fixture.open(3);
     try players.rebuildIndexes();
     const rejoined = try fixture.tick();
     try std.testing.expectEqual(count - 3, rejoined.recipients[3]);

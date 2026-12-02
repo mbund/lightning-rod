@@ -756,9 +756,6 @@ var packet_bytes: [256]u64 = @splat(0);
 /// Bytes every client got over the measured ticks, every packet's, for runs to be held to.
 var measured_bytes: u64 = 0;
 var measuring = false;
-/// Bytes of credit a client gets back each tick, when it reads more slowly than it is sent to.
-var client_bytes: ?usize = null;
-
 /// boss_bar in 1.21.8, the release the check builds: other releases hash it too.
 const boss_bar_id: ?u8 = if (protocols.implementations[0].protocol_number == 772) 9 else null;
 
@@ -791,11 +788,7 @@ fn wireDigest() u64 {
 
 fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const sessions.Handle, payloads: []const [1][]const u8, mode: Mode, packets: *u64, recipients: *u64, tick_time: *u64) !void {
     for (handles) |handle| {
-        const full = service.config.credit_bytes;
-        const credit = if (client_bytes) |rate| @min(full, service.outputCredit(handle) + rate) else full;
-        service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active | credit, .release);
-        // Short of credit, it is slow, as sessions find one whose output stops moving.
-        if (client_bytes != null and credit < full / 4) service.waits[handle.index].slow_epoch = service.epoch.load(.acquire);
+        service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active, .release);
         if (mode != .idle and mode != .boundary and (mode != .one_moving or handle.index == 0)) {
             service.releases[handle.index].store(0, .release);
             if (!service.push(.{ .input = .{ .handle = handle, .protocol = protocols.implementations[0].protocol_number, .packets = .{ .packets = &payloads[handle.index] } } })) return error.BenchmarkInputFull;
@@ -817,7 +810,7 @@ fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const
     var batch = service.outputBatch();
     while (batch.next()) |packet| {
         // Packet by packet, as each recipient's client gets them, however they were packed.
-        var pieces = sessions.Pieces.of(packet);
+        var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
         while (pieces.next()) |bytes| {
             packets.* += 1;
             if (measuring) measured_bytes += bytes.len * packet.recipients.len;
@@ -833,7 +826,6 @@ fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const
                 while (each.next()) |handle| wire_streams[handle.index] = std.hash.Wyhash.hash(wire_streams[handle.index], bytes);
             }
         }
-        service.recycle(simulation.io, &.{packet});
     }
     for (handles) |handle| _ = service.releases[handle.index].swap(0, .acq_rel);
 }
@@ -859,8 +851,6 @@ pub fn main(init: std.process.Init) !void {
             options.cows = try std.fmt.parseInt(usize, argument[7..], 10);
         } else if (std.mem.startsWith(u8, argument, "--ground-settle=")) {
             options.ground_settle = try std.fmt.parseInt(usize, argument[16..], 10);
-        } else if (std.mem.startsWith(u8, argument, "--client-kb=")) {
-            client_bytes = 1024 * try std.fmt.parseInt(usize, argument[12..], 10);
         } else if (std.mem.eql(u8, argument, "--ground-blocks")) {
             options.ground_blocks = true;
         } else if (std.mem.startsWith(u8, argument, "--ground-kinds=")) {

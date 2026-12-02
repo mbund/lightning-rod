@@ -31,10 +31,6 @@ test "operation counts for dropped item replication" {
     try inventory.benchmarkItemReplication();
 }
 
-test "operation counts for shared item broadcasts and partial credit retries" {
-    try inventory.benchmarkItemBroadcast();
-}
-
 test "operation counts for bossbar changes retries and idle delivery" {
     try inventory.benchmarkBossbars();
 }
@@ -63,7 +59,7 @@ test "operation counts for mining progress and deferred drops" {
     try mining.benchmark();
 }
 
-test "operation counts for grouped block delivery and backpressure retries" {
+test "operation counts for grouped block delivery" {
     try inventory.benchmarkBlockPlanning();
 }
 
@@ -79,12 +75,8 @@ test "operation counts for unchanged mining replication" {
     try mining_replication.benchmarkReplication();
 }
 
-test "operation counts for mining delivery under backpressure and player lifecycle changes" {
+test "operation counts for mining delivery and player lifecycle changes" {
     try mining_replication.verifyDelivery();
-}
-
-test "operation counts for terrain packet-pool backpressure and partial capacity" {
-    try inventory.benchmarkTerrainBackpressure();
 }
 
 test "operation counts for resident item limits through creation restore and identity changes" {

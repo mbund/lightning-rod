@@ -70,12 +70,12 @@ fn pauseAndResume(io: std.Io) !void {
             for (events[0..count]) |event| switch (event) {
                 .received => |completion| {
                     receives += 1;
-                    try std.testing.expectEqual(@as(?i32, @intFromEnum(std.posix.E.CANCELED)), completion.result.errno);
+                    try std.testing.expectEqual(@as(?i32, @backingInt(std.posix.E.CANCELED)), completion.result.errno);
                 },
                 .sent => |completion| {
                     sends += 1;
                     sent += completion.result.bytes;
-                    if (completion.result.errno) |err| try std.testing.expectEqual(@intFromEnum(std.posix.E.CANCELED), err);
+                    if (completion.result.errno) |err| try std.testing.expectEqual(@backingInt(std.posix.E.CANCELED), err);
                 },
                 else => return error.UnexpectedConnectionEvent,
             };
@@ -127,7 +127,7 @@ fn pauseAndResume(io: std.Io) !void {
             for (events[0..count]) |event| switch (event) {
                 .received => |completion| {
                     try std.testing.expect(!completion.result.more);
-                    try std.testing.expectEqual(@as(?i32, @intFromEnum(std.posix.E.CANCELED)), completion.result.errno);
+                    try std.testing.expectEqual(@as(?i32, @backingInt(std.posix.E.CANCELED)), completion.result.errno);
                 },
                 .closed => closed = true,
                 else => return error.UnexpectedConnectionEvent,
@@ -360,7 +360,7 @@ test "a small submission ring progresses past continuously rearmed peers" {
             .received => |received| {
                 const index = received.handle.index;
                 if (received.result.errno) |errno| {
-                    try std.testing.expectEqual(@as(i32, @intFromEnum(linux.E.NOBUFS)), errno);
+                    try std.testing.expectEqual(@as(i32, @backingInt(linux.E.NOBUFS)), errno);
                     try std.testing.expect(!received.result.more);
                 } else {
                     try std.testing.expectEqual(@as(usize, 1), received.result.bytes);
@@ -478,7 +478,7 @@ test "multishot receives append without rearming and return the span on exhausti
                 try std.testing.expect(event == .received);
                 const result = event.received.result;
                 if (result.errno) |errno| {
-                    try std.testing.expectEqual(@as(i32, @intFromEnum(linux.E.NOBUFS)), errno);
+                    try std.testing.expectEqual(@as(i32, @backingInt(linux.E.NOBUFS)), errno);
                     try std.testing.expect(!result.more);
                     try std.testing.expectEqual(input.len - 1, index);
                     ended = true;
@@ -499,7 +499,7 @@ test "multishot receives append without rearming and return the span on exhausti
         const count = try transport.poll(io, .{ .deadline = deadline }, &events);
         for (events[0..count]) |event| {
             try std.testing.expect(event == .received);
-            try std.testing.expectEqual(@as(?i32, @intFromEnum(linux.E.NOBUFS)), event.received.result.errno);
+            try std.testing.expectEqual(@as(?i32, @backingInt(linux.E.NOBUFS)), event.received.result.errno);
             try std.testing.expect(!event.received.result.more);
             ended = true;
         }

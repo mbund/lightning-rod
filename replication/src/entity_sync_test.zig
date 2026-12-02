@@ -178,12 +178,10 @@ const Fixture = struct {
 
     /// The packets clients got, into what each knows.
     fn read(self: *Fixture) !void {
-        while (self.service.output.takeReady()) |packet| {
+        while (self.service.take()) |packet| {
             defer {
-                std.debug.assert(self.service.output.releaseReady(packet.page, packet.generation));
-                _ = self.service.preparing.fetchSub(1, .release);
             }
-            var pieces = sessions.Pieces.of(packet);
+            var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
             while (pieces.next()) |bytes| {
                 const header = try Client.readHeader(bytes);
                 var recipients = packet.recipients.iterator();

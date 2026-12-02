@@ -30,7 +30,7 @@ pub const Chat = struct {
 
     /// A recipient's wait for a message: since the tick it last sent anything, and how much
     /// credit it had back from sent output then.
-    const Wait = struct { since: u64, returned: u64 };
+    const Wait = struct { since: u64};
 
     /// Ticks a recipient may wait for a message without sending anything before it is
     /// disconnected. A connection whose output is full is not behind while it drains:
@@ -81,11 +81,8 @@ pub const Chat = struct {
 
             for (message.recipients[0..message.count], message.waits[0..message.count], self.delivered[0..message.count]) |target, before, result| {
                 if (result != .backpressured) continue;
-                const returned = service.returnedCredit(target.handle);
-                // A recipient that sent anything since its wait began is draining, so it waits
-                // afresh from now.
                 var wait = before;
-                if (!message.tried or returned != wait.returned) wait = .{ .since = self.ticks, .returned = returned };
+                if (!message.tried) wait = .{ .since = self.ticks };
                 if (!service.canSend(target.handle, message.length + 8) and self.ticks - wait.since >= patience_ticks) {
                     // An operator needs to tell this from a player who left.
                     std.log.warn("event=chat_recipient_disconnected connection={d}:{d} output_credit={d} needed={d}", .{ target.handle.index, target.handle.generation, service.outputCredit(target.handle), service.framedBound(message.length + 8) });

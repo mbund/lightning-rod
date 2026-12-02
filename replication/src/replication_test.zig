@@ -90,15 +90,13 @@ const Fixture = struct {
         self.visibility.tick();
         try self.replication.deps.tracking.tick();
         try self.replication.tick();
-        while (self.service.output.takeReady()) |packet| {
+        while (self.service.take()) |packet| {
             const id = (try Client.readHeader(packet.bytes)).id;
             var recipients = packet.recipients.iterator();
             while (recipients.next()) |recipient| {
                 self.log.ids[recipient.index][@intCast(id)] += 1;
                 self.log.counts[recipient.index] += 1;
             }
-            try std.testing.expect(self.service.output.releaseReady(packet.page, packet.generation));
-            _ = self.service.preparing.fetchSub(1, .release);
         }
     }
 
@@ -108,7 +106,7 @@ const Fixture = struct {
     }
 };
 
-test "a departed player's slot drains before another takes it, and its removal comes first" {
+test "everyone is told a player left before another takes the slot" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var fixture: Fixture = undefined;
@@ -116,24 +114,13 @@ test "a departed player's slot drains before another takes it, and its removal c
     try fixture.step();
     for (0..3) |observer| try std.testing.expect(fixture.replication.state(2, observer).known);
 
-    // Player 2 leaves while player 1 has no room: player 0 is told at once, player 1 not yet.
-    fixture.open(1, false);
     fixture.players.records[2] = .{};
     fixture.log.clear();
     try fixture.step();
-    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.entity_destroy)));
-    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.player_remove)));
-    try std.testing.expectEqual(@as(usize, 0), fixture.log.counts[1]);
-    try std.testing.expect(!fixture.replication.lifecycle.drained(2));
-    // The slot is held, so sessions give it to nobody.
-    try std.testing.expect(fixture.service.held[2]);
-
-    // Player 1 gets room: it is told, the row drains, and the slot is let go.
-    fixture.open(1, true);
-    fixture.log.clear();
-    try fixture.step();
-    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(1, Client.packetId(.entity_destroy)));
-    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(1, Client.packetId(.player_remove)));
+    for (0..2) |observer| {
+        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.entity_destroy)));
+        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.player_remove)));
+    }
     try std.testing.expect(fixture.replication.lifecycle.drained(2));
     try std.testing.expect(!fixture.service.held[2]);
 

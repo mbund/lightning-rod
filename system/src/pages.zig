@@ -45,6 +45,12 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 return self;
             }
 
+            pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
+                allocator.free(self.memory);
+                allocator.free(self.free);
+                self.* = undefined;
+            }
+
             fn adviseHuge(memory: []align(huge_page_bytes) u8) void {
                 if (@import("builtin").os.tag != .linux) return;
                 const linux = std.os.linux;

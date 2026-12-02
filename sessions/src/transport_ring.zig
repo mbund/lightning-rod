@@ -425,7 +425,7 @@ pub const Ring = struct {
                 continue;
             }
             if (op.cancel) {
-                const completion: network.Completion = .{ .handle = op.handle, .result = .{ .bytes = 0, .errno = @intFromEnum(linux.E.CANCELED) } };
+                const completion: network.Completion = .{ .handle = op.handle, .result = .{ .bytes = 0, .errno = @backingInt(linux.E.CANCELED) } };
                 self.push(if (op.kind == .receive) .{ .received = completion } else .{ .sent = completion });
                 self.release(i);
                 continue;
@@ -516,7 +516,7 @@ pub const Ring = struct {
         op.submitted = more;
         // A signal, as a profiler attaching sends, or a socket not ready yet stops an operation
         // without failing it, so it goes again as it was rather than closing the connection.
-        const interrupted = cqe.res == -@as(i32, @intFromEnum(linux.E.INTR)) or cqe.res == -@as(i32, @intFromEnum(linux.E.AGAIN));
+        const interrupted = cqe.res == -@as(i32, @backingInt(linux.E.INTR)) or cqe.res == -@as(i32, @backingInt(linux.E.AGAIN));
         if (interrupted and !more and !op.cancel) {
             self.schedule(i);
             return;
@@ -533,12 +533,12 @@ pub const Ring = struct {
         }
         const result: network.Result = .{ .bytes = bytes, .errno = if (cqe.res < 0) -cqe.res else null, .more = more };
         const h = op.handle;
-        const canceled = op.cancel and cqe.res == -@as(i32, @intFromEnum(linux.E.CANCELED));
+        const canceled = op.cancel and cqe.res == -@as(i32, @backingInt(linux.E.CANCELED));
         self.push(switch (op.kind) {
             .receive => .{ .received = .{ .handle = h, .result = result } },
             .send => .{ .sent = .{ .handle = h, .result = result } },
         });
-        const exhausted = op.kind == .receive and cqe.res == -@as(i32, @intFromEnum(linux.E.NOBUFS));
+        const exhausted = op.kind == .receive and cqe.res == -@as(i32, @backingInt(linux.E.NOBUFS));
         if (!more) self.release(i);
 
         if (cqe.res <= 0 and !canceled and !exhausted)
@@ -605,8 +605,8 @@ pub const Ring = struct {
                 continue;
             }
             self.push(switch (op.kind) {
-                .receive => .{ .received = .{ .handle = h, .result = .{ .bytes = 0, .errno = @intFromEnum(linux.E.CANCELED) } } },
-                .send => .{ .sent = .{ .handle = h, .result = .{ .bytes = 0, .errno = @intFromEnum(linux.E.CANCELED) } } },
+                .receive => .{ .received = .{ .handle = h, .result = .{ .bytes = 0, .errno = @backingInt(linux.E.CANCELED) } } },
+                .send => .{ .sent = .{ .handle = h, .result = .{ .bytes = 0, .errno = @backingInt(linux.E.CANCELED) } } },
             });
             self.release(index);
         }
@@ -770,7 +770,7 @@ test "operation reuse waits for cancellation in either completion order" {
         op.cancel_requested = true;
         op.cancel_pending = true;
         const cancel: linux.io_uring_cqe = .{ .user_data = Ring.cancelTag(first), .res = 0, .flags = 0 };
-        const receive: linux.io_uring_cqe = .{ .user_data = first, .res = -@as(i32, @intFromEnum(linux.E.CANCELED)), .flags = 0 };
+        const receive: linux.io_uring_cqe = .{ .user_data = first, .res = -@as(i32, @backingInt(linux.E.CANCELED)), .flags = 0 };
         transport.complete(if (cancel_first) cancel else receive);
         try std.testing.expectEqual(transport.operations.len - 1, transport.free_operations);
         if (!cancel_first) {
@@ -835,7 +835,7 @@ test "an interrupted operation goes again instead of closing its connection" {
     for ([_]usize{ receiving, sending }, [_]linux.E{ .INTR, .AGAIN }) |index, errno| {
         transport.unschedule(index);
         transport.operations[index].submitted = true;
-        transport.complete(.{ .user_data = index, .res = -@as(i32, @intFromEnum(errno)), .flags = 0 });
+        transport.complete(.{ .user_data = index, .res = -@as(i32, @backingInt(errno)), .flags = 0 });
         // Queued to go again, still the connection's, and nothing reported.
         try std.testing.expect(transport.operations[index].used and transport.operations[index].queued);
     }

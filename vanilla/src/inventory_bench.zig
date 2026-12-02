@@ -61,7 +61,7 @@ pub fn benchmark() !void {
     const io = std.testing.io;
     var buffer: [2048]u8 = undefined;
     var output = std.Io.File.stdout().writer(io, &buffer);
-    try output.interface.writeAll("name bytes | credit | mode                 | slot acquisitions | definition acquisitions | packets | queued bytes\n");
+    try output.interface.writeAll("name bytes | mode                 | slot acquisitions | definition acquisitions | packets | queued bytes\n");
     for ([_]usize{ 0, 512 }) |name_bytes| {
         var temporary = std.testing.tmpDir(.{});
         defer temporary.cleanup();
@@ -114,8 +114,9 @@ pub fn benchmark() !void {
             .dropped = undefined,
         });
         var survival: InventoryMenus = .{ .deps = .{ .containers = undefined, .inventory = menu, .players = &players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service, .input = undefined } };
+        service.credit[0].store((@as(u64, handle.generation) << 32) | sessions.Service.active, .release);
         const Mode = enum { survival_dirty_one, survival_dirty_many, survival_cursor, survival_full, full_direct, single_slot_direct };
-        for ([_]bool{ true, false }) |available| for (std.enums.values(Mode)) |mode| {
+        for (std.enums.values(Mode)) |mode| {
             const player = players_buffer[0];
             menu.states[0] = .{ .generation = handle.generation, .life = player.life, .dirty = @as(u64, 1) << 36, .close = false, .gamemode = .survival, .revision = 12, .synchronized = true };
             const expected_slots: usize = switch (mode) {
@@ -129,9 +130,6 @@ pub fn benchmark() !void {
                 .survival_cursor => @as(u64, 1) << PlayerInventory.cursor,
                 else => @as(u64, 1) << 36,
             };
-            const dirty_before = menu.states[0].dirty;
-            const credit = if (available) service.config.credit_bytes else 0;
-            service.credit[0].store((@as(u64, handle.generation) << 32) | sessions.Service.active | credit, .release);
             var slots: [47]inventories.Slot = undefined;
             var contents: [47]inventories.Contents = undefined;
             try menu.load(0, &slots, &contents);
@@ -166,16 +164,15 @@ pub fn benchmark() !void {
                 if (mode == .survival_cursor) try std.testing.expectEqualSlices(u8, expected_cursor, packet.bytes);
                 bytes += packet.bytes.len;
                 count += 1;
-                service.recycle(io, &.{packet});
             }
-            try std.testing.expectEqual(@as(usize, if (available) (if (mode == .survival_dirty_many) 3 else 1) else 0), count);
+            try std.testing.expectEqual(@as(usize, if (mode == .survival_dirty_many) 3 else 1), count);
             if (mode != .full_direct and mode != .single_slot_direct) {
-                try std.testing.expectEqual(if (available) @as(u64, 0) else dirty_before, menu.states[0].dirty);
-                try std.testing.expectEqual(if (available) expected_slots else 0, ownership.cache.metrics.acquired.value() - slots_before);
-                try std.testing.expectEqual(if (available) (if (mode == .survival_full) @as(usize, 37) else if (mode == .survival_cursor) @as(usize, 0) else expected_slots) else 0, ownership.items.metrics.acquired.value() - before);
+                try std.testing.expectEqual(@as(u64, 0), menu.states[0].dirty);
+                try std.testing.expectEqual(expected_slots, ownership.cache.metrics.acquired.value() - slots_before);
+                try std.testing.expectEqual(if (mode == .survival_full) @as(usize, 37) else if (mode == .survival_cursor) @as(usize, 0) else expected_slots, ownership.items.metrics.acquired.value() - before);
             }
-            try output.interface.print("{d:10} | {d:6} | {s:20} | {d:17} | {d:23} | {d:7} | {d}\n", .{ name_bytes, credit, @tagName(mode), ownership.cache.metrics.acquired.value() - slots_before, ownership.items.metrics.acquired.value() - before, count, bytes });
-        };
+            try output.interface.print("{d:10} | {s:20} | {d:17} | {d:23} | {d:7} | {d}\n", .{ name_bytes, @tagName(mode), ownership.cache.metrics.acquired.value() - slots_before, ownership.items.metrics.acquired.value() - before, count, bytes });
+        }
     }
     try output.interface.flush();
 }
@@ -223,7 +220,7 @@ pub fn benchmarkEquipment() !void {
         players.deps.sessions = service;
         for (player_records, service.credit, 0..) |*player, *credit, index| {
             player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .stage = .ready, .loaded = true, .protocol = catalog.values[0].number };
-            credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             var edits: [6]inventories.Edit = undefined;
             for (&edits, stacks, [_]u16{ 36, 45, 8, 7, 6, 5 }) |*edit, stack, slot| edit.* = .{ .slot = .{ .owner = player.uuid, .index = slot }, .revision = 0, .stack = stack };
             try std.testing.expect(try ownership.editMany(&edits));
@@ -244,10 +241,10 @@ pub fn benchmarkEquipment() !void {
             .mining = undefined,
             .pickup = undefined,
         });
-        const Mode = enum { unobserved_idle, initial_equipment, observed_idle, grouped_reference, blocked_equipment, after_blocked, limited_credit, inventory_edit, failed_edit, selected_slot, inventory_move, presentation, many_edits, unrelated_edits, viewer_reconnect, viewer_respawn, subject_reconnect, small_page };
+        const Mode = enum { unobserved_idle, initial_equipment, observed_idle, grouped_reference, inventory_edit, failed_edit, selected_slot, inventory_move, presentation, many_edits, unrelated_edits, viewer_reconnect, viewer_respawn, subject_reconnect, small_page };
         for (std.enums.values(Mode)) |mode| {
             if (mode != .unobserved_idle and count != 2) continue;
-            if (definition_capacity < 6 and (mode == .grouped_reference or mode == .limited_credit)) continue;
+            if (definition_capacity < 6 and mode == .grouped_reference) continue;
             @memset(replication.viewer_masks.words, 0);
             if (mode != .unobserved_idle) replication.viewer_masks.row(0).insert(1);
             replication.viewer_revisions[0] += 1;
@@ -255,7 +252,7 @@ pub fn benchmarkEquipment() !void {
             const recipient = &player_records[1];
             if (mode == .viewer_reconnect) recipient.handle.?.generation += 1;
             if (mode == .viewer_respawn) recipient.life += 1;
-            service.credit[1].store((@as(u64, recipient.handle.?.generation) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            service.credit[1].store((@as(u64, recipient.handle.?.generation) << 32) | sessions.Service.active, .release);
             switch (mode) {
                 .inventory_edit => {
                     const old = try ownership.get(.{ .owner = 1, .index = 36 });
@@ -276,7 +273,7 @@ pub fn benchmarkEquipment() !void {
                         .maximum_stack = 64,
                     }));
                 },
-                .presentation, .small_page, .limited_credit => items.components.changed(),
+                .presentation, .small_page => items.components.changed(),
                 .many_edits => {
                     const slot: inventories.Slot = .{ .owner = 1, .index = 36 };
                     const old = try ownership.get(slot);
@@ -289,11 +286,6 @@ pub fn benchmarkEquipment() !void {
                 .subject_reconnect => player_records[0].life += 1,
                 else => {},
             }
-            if (mode == .blocked_equipment) {
-                equipment.subjects[0].watchers.clear();
-                service.credit[1].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
-            }
-            if (mode == .limited_credit) service.credit[1].store((@as(u64, recipient.handle.?.generation) << 32) | sessions.Service.active | service.framedBound(38), .release);
             if (mode == .unobserved_idle) try equipment.tick();
             const before = ownership.items.metrics.acquired.value();
             const slots_before = ownership.cache.metrics.acquired.value();
@@ -314,17 +306,15 @@ pub fn benchmarkEquipment() !void {
             while (batch.next()) |packet| {
                 packets_count += 1;
                 bytes += packet.bytes.len;
-                service.recycle(io, &.{packet});
             }
             const expected: usize = switch (mode) {
-                .unobserved_idle, .observed_idle, .blocked_equipment, .failed_edit, .unrelated_edits => 0,
+                .unobserved_idle, .observed_idle, .failed_edit, .unrelated_edits => 0,
                 .small_page => 3,
-                .initial_equipment, .after_blocked, .presentation, .viewer_reconnect, .viewer_respawn, .subject_reconnect => (6 + definition_capacity - 1) / definition_capacity,
+                .initial_equipment, .presentation, .viewer_reconnect, .viewer_respawn, .subject_reconnect => (6 + definition_capacity - 1) / definition_capacity,
                 else => 1,
             };
             try std.testing.expectEqual(expected, packets_count);
-            if (mode == .blocked_equipment) try std.testing.expectEqual(@as(usize, 2), equipment.subjects[0].pending.view().wordAt(0));
-            if (mode == .after_blocked or mode == .viewer_reconnect or mode == .viewer_respawn)
+            if (mode == .viewer_reconnect or mode == .viewer_respawn)
                 try std.testing.expectEqual(@as(usize, 0), equipment.subjects[0].pending.view().count());
             const acquired: usize = switch (mode) {
                 .initial_equipment, .subject_reconnect => 6,
@@ -334,7 +324,7 @@ pub fn benchmarkEquipment() !void {
             };
             try std.testing.expectEqual(acquired, ownership.cache.metrics.acquired.value() - slots_before);
             const definitions: usize = switch (mode) {
-                .unobserved_idle, .observed_idle, .blocked_equipment, .failed_edit, .selected_slot, .unrelated_edits => 0,
+                .unobserved_idle, .observed_idle, .failed_edit, .selected_slot, .unrelated_edits => 0,
                 .inventory_edit, .many_edits => 1,
                 .inventory_move => 2,
                 else => 6,
@@ -525,9 +515,8 @@ pub fn benchmarkItemReplication() !void {
         @memset(streaming.published.occluded, 0);
         streaming.published.dirty_words.setRangeValue(.{ .start = 0, .end = streaming.published.sent.len }, true);
         const replication = try ItemReplication.init(allocator, .{}, .{ .dropped = dropped, .players = &players, .tracking = try Tracking.init(allocator, .{}, .{ .entities = bodies, .players = &players, .streaming = streaming }), .sessions = service, .packets = encoding, .entities = bodies, .inventories = ownership, .items = items });
-        const Mode = enum { blocked_spawn, spawn, unchanged, single_move, unchanged_after_single_move, single_stack, unchanged_after_single_stack, age_only, blocked_change, change, mutation, unchanged_after_mutation, blocked_mutation, resumed_mutation, blocked_retirement, retirement, reuse, unchanged_after_reuse, leave_view, return_view, viewer_reset };
+        const Mode = enum { spawn, unchanged, single_move, unchanged_after_single_move, single_stack, unchanged_after_single_stack, age_only, change, mutation, unchanged_after_mutation, retirement, reuse, unchanged_after_reuse, leave_view, return_view, viewer_reset };
         for (std.enums.values(Mode)) |mode| {
-            const blocked = mode == .blocked_spawn or mode == .blocked_change or mode == .blocked_mutation or mode == .blocked_retirement;
             if (mode == .single_move) {
                 const held_id = (ids[0..1])[0];
                 const before = (try dropped.read(held_id)).?.body;
@@ -544,13 +533,13 @@ pub fn benchmarkItemReplication() !void {
                 const previous = try ownership.get(slot);
                 try std.testing.expect(try ownership.set(slot, previous.revision, .{ .item = stack.item, .count = 2 }));
             }
-            if (mode == .blocked_change) items.components.changed();
-            if (mode == .mutation or mode == .blocked_mutation or mode == .blocked_retirement) for (ids[0..count]) |id| {
+            if (mode == .change) items.components.changed();
+            if (mode == .mutation or mode == .retirement) for (ids[0..count]) |id| {
                 const body = (try bodies.getById(id)).?;
                 const slot = ItemEntities.slot(body);
                 const previous = try ownership.get(slot);
-                try std.testing.expect(try ownership.set(slot, previous.revision, if (mode == .blocked_retirement) null else .{ .item = stack.item, .count = @as(u16, if (mode == .mutation) 2 else 3) }));
-                if (mode == .blocked_retirement) {
+                try std.testing.expect(try ownership.set(slot, previous.revision, if (mode == .retirement) null else .{ .item = stack.item, .count = 3 }));
+                if (mode == .retirement) {
                     var metadata = try dropped.get(id);
                     metadata.collector = 1;
                     metadata.collected = 3;
@@ -582,7 +571,7 @@ pub fn benchmarkItemReplication() !void {
                 streaming.published.setStream(0, publication);
             }
             const metadata_before = dropped.reads;
-            service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active | @as(u64, if (blocked) 0 else service.config.credit_bytes), .release);
+            service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             const slots_before = ownership.cache.metrics.acquired.value();
             const definitions_before = ownership.items.metrics.acquired.value();
             service.beginTick();
@@ -595,9 +584,8 @@ pub fn benchmarkItemReplication() !void {
             var queued: usize = 0;
             while (batch.next()) |packet| {
                 // Small packets for one audience come packed into one.
-                var pieces = sessions.Pieces.of(packet);
+                var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
                 while (pieces.next()) |_| queued += 1;
-                service.recycle(io, &.{packet});
             }
             // The interval is longer than the run, so all that goes is what changed, as ServerEntity
             // sends: a move waits for the item's interval, a stack goes at once.
@@ -614,19 +602,17 @@ pub fn benchmarkItemReplication() !void {
                 try std.testing.expectEqual(@as(usize, 0), queued);
                 try std.testing.expectEqual(@as(u64, 0), acquired);
             }
-            // Nothing reaches a viewer with no room.
-            if (blocked) try std.testing.expectEqual(@as(usize, 0), queued);
             // A changed stack is read and sent, with the move that waited for its interval, as a
             // data change sends all ServerEntity has.
             if (mode == .single_stack) {
                 try std.testing.expect(queued >= 1);
                 try std.testing.expectEqual(@as(u64, 1), acquired);
             }
-            // Spawns, stacks and those owed reach the viewer once it has room.
-            const sends = mode == .spawn or mode == .change or mode == .mutation or mode == .resumed_mutation or mode == .retirement or mode == .reuse or mode == .leave_view or mode == .return_view or mode == .viewer_reset;
+            // Spawns and stacks reach the viewer in the tick they are made.
+            const sends = mode == .spawn or mode == .change or mode == .mutation or mode == .retirement or mode == .reuse or mode == .leave_view or mode == .return_view or mode == .viewer_reset;
             if (sends) try std.testing.expect(queued >= count);
-            // With room, no viewer is left behind.
-            if (!blocked and mode != .retirement) for (ids[0..count]) |id| {
+            // No viewer is left behind.
+            if (mode != .retirement) for (ids[0..count]) |id| {
                 try std.testing.expectEqual(@as(usize, 0), (try replication.known(id)).pending);
             };
             try output.interface.print("{d:13} | {s:13} | {d:17} | {d:23} | {d}\n", .{ count, @tagName(mode), ownership.cache.metrics.acquired.value() - slots_before, ownership.items.metrics.acquired.value() - definitions_before, queued });
@@ -648,7 +634,7 @@ pub fn benchmarkBossbars() !void {
     var player_records: [2]Players.Player = undefined;
     for (&player_records, 0..) |*player, index| {
         player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .stage = .ready, .protocol = catalog.values[0].number };
-        service.credit[index].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[index].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
     }
     player_records[1].stage = .login;
     var players: Players = .{ .deps = undefined, .config = .{}, .spawn_world = 0, .records = &player_records, .dig_handlers = &.{} };
@@ -665,7 +651,6 @@ pub fn benchmarkBossbars() !void {
             while (batch.next()) |packet| {
                 var recipient_iterator = packet.recipients.iterator();
                 while (recipient_iterator.next()) |handle| actual[handle.index] += 1;
-                owner.recycle(std.testing.io, &.{packet});
             }
             try std.testing.expectEqual(expected, actual);
         }
@@ -675,36 +660,27 @@ pub fn benchmarkBossbars() !void {
     player_records[1].stage = .ready;
     try bars.tick();
     try Drain.expect(service, .{ 0, 2 });
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
     try bars.update(first, .{ .title = "changed", .progress = 0 });
     try bars.tick();
-    try Drain.expect(service, .{ 1, 0 });
+    try Drain.expect(service, .{ 1, 1 });
     try bars.tick();
     try Drain.expect(service, .{ 0, 0 });
     try bars.update(first, .{ .title = "latest", .progress = 0.5 });
     try bars.tick();
-    try Drain.expect(service, .{ 2, 0 });
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    try bars.tick();
-    try Drain.expect(service, .{ 0, 2 });
+    try Drain.expect(service, .{ 2, 2 });
     try std.testing.expectEqual(@as(u64, 0), bars.pending);
     try bars.update(second, .{ .title = "private", .audience = .{ .player = 1 } });
     try bars.tick();
     try Drain.expect(service, .{ 1, 1 });
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
     try bars.remove(first);
     try bars.tick();
-    try Drain.expect(service, .{ 1, 0 });
-    player_records[1].life += 1;
-    try bars.tick();
-    try Drain.expect(service, .{ 0, 0 });
-    try std.testing.expect(bars.pending != 0);
+    try Drain.expect(service, .{ 1, 1 });
     player_records[1].handle = null;
     try bars.tick();
     try Drain.expect(service, .{ 0, 0 });
     try std.testing.expectEqual(@as(u64, 0), bars.pending);
     player_records[1].handle = .{ .index = 1, .generation = 2 };
-    service.credit[1].store(@as(u64, 2) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
+    service.credit[1].store(@as(u64, 2) << 32 | sessions.Service.active, .release);
     try bars.tick();
     try Drain.expect(service, .{ 0, 0 });
     const reused = try bars.create(.{ .title = "", .progress = 0 });
@@ -911,7 +887,7 @@ fn verifyItemMovement(count: usize, capacity: usize, output: *std.Io.Writer) !vo
         player_records[connection].position.z = step.position[1];
         try players.rebuildIndexes();
         const metadata_before = dropped.reads;
-        service.credit[connection].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[connection].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         service.beginTick();
         streaming.tick();
         try replication.deps.tracking.tick();
@@ -920,9 +896,8 @@ fn verifyItemMovement(count: usize, capacity: usize, output: *std.Io.Writer) !vo
         service.flush();
         var batch = service.outputBatch();
         var queued: usize = 0;
-        while (batch.next()) |packet| {
+        while (batch.next()) |_| {
             queued += 1;
-            service.recycle(io, &.{packet});
         }
         const metadata_acquired = dropped.reads - metadata_before;
         if (step.unchanged) {
@@ -1030,7 +1005,7 @@ pub fn benchmarkItemVisibility() !void {
                 streaming.published.setStream(0, publication);
             }
             const metadata_before = dropped.reads;
-            for (0..2) |i| service.credit[i].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            for (0..2) |i| service.credit[i].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             service.beginTick();
             streaming.tick();
             try replication.deps.tracking.tick();
@@ -1039,9 +1014,8 @@ pub fn benchmarkItemVisibility() !void {
             service.flush();
             var batch = service.outputBatch();
             var queued: usize = 0;
-            while (batch.next()) |packet| {
+            while (batch.next()) |_| {
                 queued += 1;
-                service.recycle(io, &.{packet});
             }
             const unchanged = mode == 1 or mode == 2 or mode == 5 or mode == 6;
             if (unchanged) {
@@ -1246,7 +1220,7 @@ pub fn benchmarkIdleTerrain() !void {
         for (streaming.streams, player_records, 0..) |*stream, player, index| {
             stream.* = .{ .generation = 1, .life = player.life, .setup = .streaming, .announced = true, .cursor = side * side, .delivered = side * side };
             streaming.published.setStream(index, stream.snapshot());
-            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         }
         @memset(streaming.sent, std.math.maxInt(u64));
         @memset(streaming.occluded, 0);
@@ -1271,9 +1245,8 @@ pub fn benchmarkIdleTerrain() !void {
                 try background.poll();
             }
             var batch = service.outputBatch();
-            while (batch.next()) |packet| {
+            while (batch.next()) |_| {
                 outgoing += 1;
-                service.recycle(io, &.{packet});
             }
         }
         try std.testing.expectEqual(@as(usize, 0), outgoing);
@@ -1299,207 +1272,6 @@ pub fn benchmarkIdleTerrain() !void {
 /// Items an edit nearby leaves their clients unsure of are put right for every viewer in one go:
 /// the corrections of entities that go to the same players share an audience, each player takes
 /// them in id order, and one with no room is caught up once it has.
-pub fn benchmarkItemBroadcast() !void {
-    const io = std.testing.io;
-    var output_buffer: [2048]u8 = undefined;
-    var output = std.Io.File.stdout().writer(io, &output_buffer);
-    try output.interface.writeAll("items put right | viewers | shared audiences | credit reservations | corrections\n");
-    for ([_]usize{ 64, 256 }) |count| for ([_]usize{ 1, 16, 64 }) |viewers| {
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/replication", .{temporary.sub_path});
-        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-        defer store.deinit();
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
-        const allocator = failing.allocator();
-        var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
-        defer registry.deinit();
-        const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 512, .cache_items = 8, .max_item_bytes = 1024 }, .{
-            .metrics = &registry,
-            .storage = try store.openSpace("inventory"),
-            .record_workspaces = workspaces,
-        });
-        const gameplay_definitions = try vanilla_content.prepare(allocator);
-        const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
-        const stack: inventories.Stack = .{ .item = try items.define("minecraft:bread"), .count = 1 };
-        const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = &registry, .storage = try store.openSpace("bodies"), .record_workspaces = workspaces });
-        const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
-        const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
-        const dropped = try ItemEntities.init(allocator, io, .{}, .{
-            .metrics = &registry,
-            .record_workspaces = workspaces,
-            .entities = bodies,
-            .inventories = ownership,
-            .items = items,
-            .worlds = dimensions,
-            .storage = try store.openSpace("metadata"),
-        });
-        var ids: [256]entities.Id = undefined;
-        for (ids[0..count]) |*id| id.* = try dropped.create(world, .{ 0.5, 65, 0.5 }, @splat(0), stack);
-        var catalog = try protocols.Default.init(allocator);
-        defer catalog.deinit(allocator);
-        var sink: Sink = .{};
-        const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = viewers, .pages = @max(2048, count * 5 * @min(viewers, catalog.values.len)), .page_bytes = 4096, .credit_bytes = 1024 * 1024, .metrics = &registry, .protocols = &catalog.values });
-        defer service.deinit();
-        const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
-        var player_records: [64]Players.Player = undefined;
-        for (player_records[0..viewers], 0..) |*player, index| player.* = .{
-            .handle = .{ .index = @intCast(index), .generation = 1 },
-            .uuid = 10000 + index,
-            .world = world,
-            .stage = .ready,
-            .loaded = true,
-            .protocol = catalog.values[index % catalog.values.len].number,
-        };
-        var players: Players = .{ .deps = undefined, .config = .{ .render_distance = 2 }, .spawn_world = world, .records = player_records[0..viewers], .dig_handlers = &.{} };
-        try players.initIndexes(allocator);
-        try players.rebuildIndexes();
-        const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = 256, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
-        const block_properties = &(try vanilla_content.blocks(allocator)).published;
-        const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = 24, .fallback_biome = game_data.registry.biomeId("minecraft:plains").? }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = 24 }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
-        defer service.unsubscribeOutput(streaming.changed);
-        defer terrain.unsubscribeReady(streaming.changed);
-        for (players.records, 0..) |player, index| streaming.published.setStream(index, .{ .generation = player.handle.?.generation, .life = player.life, .setup = .streaming });
-        @memset(streaming.published.sent, std.math.maxInt(u64));
-        @memset(streaming.published.occluded, 0);
-        streaming.published.dirty_words.setRangeValue(.{ .start = 0, .end = streaming.published.sent.len }, true);
-        const replication = try ItemReplication.init(allocator, .{}, .{ .dropped = dropped, .players = &players, .tracking = try Tracking.init(allocator, .{}, .{ .entities = bodies, .players = &players, .streaming = streaming }), .sessions = service, .packets = encoding, .entities = bodies, .inventories = ownership, .items = items });
-
-        const expected_viewers = viewers;
-        for (0..2) |_| {
-            for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
-            service.beginTick();
-            streaming.tick();
-            try replication.deps.tracking.tick();
-            try replication.tick();
-            service.endTick(true);
-            service.flush();
-            var initial = service.outputBatch();
-            while (initial.next()) |packet| service.recycle(io, &.{packet});
-        }
-        failing.fail_index = failing.alloc_index;
-        for (ids[0..count]) |id| {
-            const view = try replication.known(id);
-            try std.testing.expectEqual(expected_viewers, view.spawned);
-            try std.testing.expectEqual(@as(usize, 0), view.pending);
-        }
-        for ([_]bool{ false, true }) |limited| {
-            for (ids[0..count]) |id| {
-                const held_id = (&.{id})[0];
-                const before = (try dropped.read(held_id)).?.body;
-                var after = before;
-                after.position[0] += 0.125;
-                try dropped.move(held_id, before, after);
-                var metadata = try dropped.get(held_id);
-                metadata.revision += 1;
-                try dropped.put(held_id, metadata);
-                // As blocks it moves among changed: what its clients hold cannot be trusted.
-                replication.sync.models.?.disturb(dropped.items.slotOf(held_id).?);
-            }
-            for (service.credit, 0..) |*credit, index| {
-                const bytes = if (limited and index == 0) service.framedBound(128) * 2 else service.config.credit_bytes;
-                credit.store((@as(u64, 1) << 32) | sessions.Service.active | bytes, .release);
-            }
-            const reservations = service.instruments.broadcast_reservations.value();
-            service.beginTick();
-            streaming.tick();
-            try replication.deps.tracking.tick();
-            try replication.tick();
-            service.endTick(true);
-            service.flush();
-            const audiences = service.output.pool.audiences.len - service.output.pool.free_audiences.count();
-            var received: [64][256]bool = @splat(@splat(false));
-            var previous: [64]i32 = @splat(std.math.minInt(i32));
-            var sent: [64]usize = @splat(0);
-            var queued: usize = 0;
-            var batch = service.outputBatch();
-            while (batch.next()) |packet| {
-                defer service.recycle(io, &.{packet});
-                // Small packets for one audience come packed into one: each read as its client gets it.
-                var pieces = sessions.Pieces.of(packet);
-                while (pieces.next()) |bytes| {
-                    const header = try wire.play.toClient.readHeader(bytes);
-                    const protocol = player_records[packet.recipients.first().?.index].protocol;
-                    var expected_id: ?i32 = null;
-                    inline for (protocols.implementations) |Version| {
-                        if (protocol == Version.protocol_number) expected_id = Version.Protocol.play.toClient.packetId(.entity_teleport);
-                    }
-                    // Its exact state: where it is now, an eighth of a block from where its clients have it.
-                    try std.testing.expectEqual(expected_id.?, header.id);
-                    const reader: wire.play.toClient.packet_entity_teleport.Reader = .{ ._cursor = .{ .buffer = header.body, .rest = header.body } };
-                    const id, const next = try reader.entityId();
-                    const x, _ = try next.x();
-                    try std.testing.expectEqual(@as(f64, if (limited) 0.75 else 0.625), x);
-                    const at: usize = @intCast(id - dropped.networkId(ids[0]));
-                    try std.testing.expect(at < count);
-                    var recipient_iterator = packet.recipients.iterator();
-                    while (recipient_iterator.next()) |handle| {
-                        try std.testing.expectEqual(protocol, player_records[handle.index].protocol);
-                        try std.testing.expectEqual(@as(u32, 1), handle.generation);
-                        try std.testing.expect(id > previous[handle.index]);
-                        previous[handle.index] = id;
-                        received[handle.index][at] = true;
-                        sent[handle.index] += 1;
-                    }
-                    queued += 1;
-                }
-            }
-            if (!limited) {
-                const batches = (count + sessions.Service.batch_max - 1) / sessions.Service.batch_max;
-                try std.testing.expectEqual(count * @min(viewers, catalog.values.len), queued);
-                try std.testing.expectEqual(batches, audiences);
-                try std.testing.expectEqual(batches * viewers, service.instruments.broadcast_reservations.value() - reservations);
-                try output.interface.print("{d:12} | {d:7} | {d:16} | {d:19} | {d}\n", .{ count, viewers, audiences, service.instruments.broadcast_reservations.value() - reservations, queued });
-            } else {
-                try std.testing.expect(sent[0] > 0 and sent[0] < count);
-            }
-            for (0..viewers) |viewer| {
-                if (!limited or viewer != 0) try std.testing.expectEqual(count, sent[viewer]);
-                for (ids[0..count], 0..) |id, at| {
-                    try std.testing.expectEqual(!received[viewer][at], (try replication.dirtyFor(id, viewer)));
-                }
-            }
-            if (limited) {
-                for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
-                service.beginTick();
-                streaming.tick();
-                try replication.deps.tracking.tick();
-                try replication.tick();
-                service.endTick(true);
-                service.flush();
-                var retry = service.outputBatch();
-                while (retry.next()) |packet| {
-                    defer service.recycle(io, &.{packet});
-                    var pieces = sessions.Pieces.of(packet);
-                    while (pieces.next()) |bytes| {
-                        const header = try wire.play.toClient.readHeader(bytes);
-                        // The viewer behind is sent each item whole: its exact state, its data and its head.
-                        if (header.id != wire.play.toClient.packetId(.entity_teleport)) {
-                            try std.testing.expectEqual(@as(u16, 0), packet.recipients.first().?.index);
-                            continue;
-                        }
-                        const reader: wire.play.toClient.packet_entity_teleport.Reader = .{ ._cursor = .{ .buffer = header.body, .rest = header.body } };
-                        const id, _ = try reader.entityId();
-                        const at: usize = @intCast(id - dropped.networkId(ids[0]));
-                        try std.testing.expectEqual(@as(usize, 1), packet.recipients.len);
-                        try std.testing.expectEqual(@as(u16, 0), packet.recipients.first().?.index);
-                        try std.testing.expect(!received[0][at]);
-                        received[0][at] = true;
-                    }
-                }
-                try std.testing.expect(std.mem.allEqual(bool, received[0][0..count], true));
-                for (ids[0..count]) |id| try std.testing.expectEqual(@as(usize, 0), (try replication.known(id)).pending);
-            }
-        }
-    };
-    try output.interface.flush();
-}
-
 pub fn benchmarkBlockPlanning() !void {
     const io = std.testing.io;
     var output_buffer: [2048]u8 = undefined;
@@ -1550,7 +1322,7 @@ pub fn benchmarkBlockPlanning() !void {
         for (streaming.streams, player_records, 0..) |*stream, player, index| {
             stream.* = .{ .generation = 1, .life = player.life, .setup = .streaming, .announced = true, .cursor = side * side, .delivered = side * side, .minimum_section = 0, .section_count = 16 };
             streaming.published.setStream(index, stream.snapshot());
-            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         }
         @memset(streaming.sent, std.math.maxInt(u64));
         @memset(streaming.occluded, 0);
@@ -1571,7 +1343,6 @@ pub fn benchmarkBlockPlanning() !void {
             while (batch.next()) |packet| {
                 outgoing += 1;
                 recipients += packet.recipients.len;
-                service.recycle(io, &.{packet});
             }
             try std.testing.expectEqual(@as(usize, 1), outgoing);
             try std.testing.expectEqual(count, recipients);
@@ -1589,16 +1360,10 @@ pub fn benchmarkBlockPlanning() !void {
         service.endTick(true);
         streaming.epoch = service.backgroundEpoch();
         @memcpy(streaming.refresh_bits, streaming.sent);
-        for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
-        try std.testing.expect(!try blocks.poll(io));
-        for (blocks.observers) |observer| try std.testing.expectEqual(@as(usize, 1), observer.pending);
-        service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
         try std.testing.expect(try blocks.poll(io));
         var retry = service.outputBatch();
         const packet = retry.next().?;
-        try std.testing.expectEqual(@as(usize, 1), packet.recipients.len);
-        try std.testing.expectEqual(@as(u16, 0), packet.recipients.first().?.index);
-        service.recycle(io, &.{packet});
+        try std.testing.expectEqual(count, packet.recipients.len);
         const acknowledgment = retry.next().?;
         const Protocol = protocols.implementations[0].Protocol;
         const header = try Protocol.play.toClient.readHeader(acknowledgment.bytes);
@@ -1608,20 +1373,7 @@ pub fn benchmarkBlockPlanning() !void {
         try std.testing.expectEqual(@as(i32, 42), sequence);
         try std.testing.expectEqual(@as(usize, 1), acknowledgment.recipients.len);
         try std.testing.expectEqual(@as(usize, 0), acknowledgment.recipients.first().?.index);
-        service.recycle(io, &.{acknowledgment});
         try std.testing.expectEqual(null, retry.next());
-        for (blocks.observers, 0..) |observer, index| try std.testing.expectEqual(@as(usize, @intFromBool(index != 0)), observer.pending);
-        for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
-        if (count > 1) {
-            try std.testing.expect(try blocks.poll(io));
-            var rest = service.outputBatch();
-            const remaining = rest.next().?;
-            try std.testing.expectEqual(count - 1, remaining.recipients.len);
-            var recipient_iterator = remaining.recipients.iterator();
-            while (recipient_iterator.next()) |handle| try std.testing.expect(handle.index != 0);
-            service.recycle(io, &.{remaining});
-            try std.testing.expectEqual(null, rest.next());
-        }
         for (blocks.observers) |observer| try std.testing.expectEqual(@as(usize, 0), observer.pending);
         @memset(streaming.refresh_bits, 0);
 
@@ -1631,28 +1383,16 @@ pub fn benchmarkBlockPlanning() !void {
             blocks.endTick(true);
             service.endTick(true);
             streaming.epoch = service.backgroundEpoch();
-            blocks.next_acknowledgment = 0;
-            for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
-            service.credit[count - 1].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
-            for (0..std.math.divCeil(usize, count, 8) catch unreachable) |_| _ = try blocks.poll(io);
-            var independent = service.outputBatch();
-            const last = independent.next().?;
-            const last_header = try Protocol.play.toClient.readHeader(last.bytes);
-            try std.testing.expectEqual(Protocol.play.toClient.packetId(.acknowledge_player_digging), last_header.id);
-            try std.testing.expectEqual(@as(usize, 1), last.recipients.len);
-            try std.testing.expectEqual(count - 1, last.recipients.first().?.index);
-            service.recycle(io, &.{last});
-            try std.testing.expectEqual(null, independent.next());
-            try std.testing.expectEqual(@as(i32, -1), blocks.observers[count - 1].sequence);
-            for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
             var attempts: usize = 0;
-            while (blocks.pending_acknowledgments.count != 0) {
+            var acknowledged: usize = 0;
+            while (acknowledged < count) : (attempts += 1) {
                 try std.testing.expect(attempts < count);
                 try std.testing.expect(try blocks.poll(io));
                 var pending = service.outputBatch();
-                while (pending.next()) |ack| service.recycle(io, &.{ack});
-                attempts += 1;
+                while (pending.next()) |entry| acknowledged += entry.recipients.len;
             }
+            try std.testing.expectEqual(count, acknowledged);
+            try std.testing.expectEqual(@as(usize, 0), blocks.pending_acknowledgments.count);
         }
 
         service.beginTick();
@@ -1670,7 +1410,6 @@ pub fn benchmarkBlockPlanning() !void {
         while (batch.next()) |entry| {
             outgoing += 1;
             try std.testing.expectEqual(count, entry.recipients.len);
-            service.recycle(io, &.{entry});
         }
         try std.testing.expectEqual(@as(usize, 8), outgoing);
         try std.testing.expectEqual(@as(u32, 0), blocks.delta_index.count());
@@ -1763,7 +1502,7 @@ pub fn benchmarkItemBoundaries() !void {
             }
             try players.rebuildIndexes();
             const metadata_before = dropped.reads;
-            for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             service.beginTick();
             streaming.tick();
             try replication.deps.tracking.tick();
@@ -1772,9 +1511,8 @@ pub fn benchmarkItemBoundaries() !void {
             service.flush();
             var batch = service.outputBatch();
             var queued: usize = 0;
-            while (batch.next()) |packet| {
+            while (batch.next()) |_| {
                 queued += 1;
-                service.recycle(io, &.{packet});
             }
             const metadata_acquired = dropped.reads - metadata_before;
             if (step.unchanged) {
@@ -1789,183 +1527,6 @@ pub fn benchmarkItemBoundaries() !void {
             was_visible = step.visible;
             try output.interface.print("BOUNDARY viewers={d} items={d} step={d} reads={d} packets={d}\n", .{ viewers, count, index, metadata_acquired, queued });
         }
-    };
-    try output.interface.flush();
-}
-
-pub fn benchmarkTerrainBackpressure() !void {
-    const Source = struct {
-        fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
-            for (batch.requests) |*request| request.result = chunks.uniform(0, request.output);
-        }
-    };
-    const io = std.testing.io;
-    var output_buffer: [2048]u8 = undefined;
-    var output = std.Io.File.stdout().writer(io, &output_buffer);
-    try output.interface.writeAll("Terrain packet-pool backpressure\n");
-    const Mode = enum { streaming, blocks };
-    for ([_]Mode{ .streaming, .blocks }) |mode| for ([_]usize{ 1, 32, 256 }) |count| {
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/replication", .{temporary.sub_path});
-        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-        defer store.deinit();
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
-        const allocator = failing.allocator();
-        var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
-        defer registry.deinit();
-        const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
-        const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
-        var catalog = try protocols.Default.init(allocator);
-        defer catalog.deinit(allocator);
-        var sink: Sink = .{};
-        const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
-        defer service.deinit();
-        const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
-        const player_records = try allocator.alloc(Players.Player, count);
-        for (player_records, 0..) |*player, index| player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .protocol = catalog.values[0].number };
-        var players: Players = .{ .deps = undefined, .config = .{ .render_distance = 8 }, .spawn_world = world, .records = player_records, .dig_handlers = &.{} };
-        try players.initIndexes(allocator);
-        try players.rebuildIndexes();
-        const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = 320, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
-        const block_properties = &(try vanilla_content.blocks(allocator)).published;
-        const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = 24, .fallback_biome = game_data.registry.biomeId("minecraft:plains").? }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = 24 }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
-        defer service.unsubscribeOutput(streaming.changed);
-        defer terrain.unsubscribeReady(streaming.changed);
-
-        const blocks = try block_synchronization.BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
-        const generating = count == 1;
-        var source: Source = .{};
-        if (generating) terrain.setSource(chunks.Source.init(&source, Source.read));
-        terrain.attach();
-        defer terrain.stop();
-        const side: usize = @intCast(players.config.render_distance * 2 + 1);
-        for (streaming.streams, player_records, 0..) |*stream, player, index| {
-            stream.* = .{ .generation = 1, .life = player.life, .setup = .streaming, .announced = true, .cursor = if (mode == .blocks) side * side else 0, .delivered = if (mode == .blocks) side * side else 0 };
-            streaming.published.setStream(index, stream.snapshot());
-            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
-        }
-        @memset(streaming.sent, if (mode == .blocks) std.math.maxInt(u64) else 0);
-        if (mode == .blocks) {
-            @memset(streaming.occluded, 0);
-            @memset(streaming.disclosed, std.math.maxInt(u32));
-        }
-        @memcpy(streaming.published.sent, streaming.sent);
-        if (mode == .blocks) {
-            service.beginTick();
-            for (0..8) |section| {
-                const position: chunks.Position = .{ .x = @as(i32, @intCast(section)) * 16, .y = 65, .z = 0 };
-                if (generating) blocks.correct(world, position) else try terrain.setBlock(world, position, 1);
-            }
-            blocks.endTick(true);
-            service.endTick(true);
-            streaming.epoch = service.backgroundEpoch();
-        }
-        failing.fail_index = failing.alloc_index;
-        const handle = player_records[0].handle.?;
-        for (0..service.config.pages) |_| {
-            var packet = try service.reserve(service.config.page_bytes);
-            @memset(packet.bytes, 0);
-            try packet.publish(packet.bytes.len, &.{handle});
-        }
-        service.flush();
-        try std.testing.expect(service.outputCredit(handle) > 0);
-        const acquired = terrain.cache.metrics.acquired.value();
-        const reads = terrain.cache.metrics.reads.value();
-        for (0..64) |_| {
-            if (mode == .streaming) streaming.pending = true;
-            try std.testing.expect(!try if (mode == .streaming) streaming.poll(io) else blocks.poll(io));
-        }
-        try std.testing.expectEqual(acquired, terrain.cache.metrics.acquired.value());
-        try std.testing.expectEqual(reads, terrain.cache.metrics.reads.value());
-        var retained: [128]sessions.RawPacket = undefined;
-        var held: usize = 0;
-        defer if (held > 1) service.recycle(io, retained[1..held]);
-        var batch = service.outputBatch();
-        while (batch.next()) |packet| {
-            if (held == 0) service.recycle(io, &.{packet});
-            retained[held] = packet;
-            held += 1;
-        }
-        try std.testing.expectEqual(service.config.pages, held);
-        // Block updates are small enough that the freed page would take them all. A filler
-        // leaves room for three, so only part of them goes out.
-        var filler: ?sessions.Service.Packet = null;
-        defer if (filler) |*packet| packet.cancel();
-        if (mode == .blocks) {
-            var length = service.config.page_bytes;
-            while (service.output.unitsFor(length) > service.output.pool.packet_units - 3) length -= 1;
-            filler = try service.reserve(length);
-        }
-        const ready_acquired = terrain.cache.metrics.acquired.value();
-        var progressed = false;
-        var attempts: usize = 0;
-        for (0..256) |_| {
-            attempts += 1;
-            if (mode == .streaming) streaming.pending = true;
-            progressed = try if (mode == .streaming) streaming.poll(io) else blocks.poll(io);
-            if (progressed) break;
-            try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-            // What was freed is still free: a page, or beside the filler, room for a small packet.
-            var unused = try service.reserve(if (filler == null) service.config.page_bytes else 1);
-            unused.cancel();
-            while (try terrain.generation.processOne(io)) {}
-            try terrain.poll();
-        }
-        try std.testing.expect(progressed);
-        const sections = terrain.cache.metrics.acquired.value() - ready_acquired;
-        if (mode == .blocks) {
-            try std.testing.expect(sections > 0 and sections <= attempts * blocks.batch_limit);
-        }
-        var delivered = service.outputBatch();
-        var partial_packets: usize = 0;
-        while (delivered.next()) |packet| {
-            defer service.recycle(io, &.{packet});
-            try std.testing.expectEqual(count, packet.recipients.len);
-            partial_packets += 1;
-        }
-        try std.testing.expect(partial_packets > 0);
-        if (mode == .blocks) try std.testing.expectEqual(partial_packets * @as(u64, if (generating) 2 else 1), sections);
-        service.recycle(io, retained[1..held]);
-        held = 1;
-        if (filler) |*packet| packet.cancel();
-        filler = null;
-        progressed = false;
-        for (0..256) |_| {
-            if (mode == .streaming) streaming.pending = true;
-            progressed = try if (mode == .streaming) streaming.poll(io) else blocks.poll(io);
-            if (progressed) break;
-            try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-            while (try terrain.generation.processOne(io)) {}
-            try terrain.poll();
-        }
-        try std.testing.expect(progressed);
-        var remaining = service.outputBatch();
-        while (remaining.next()) |pending| service.recycle(io, &.{pending});
-        var reclaimed: [128]sessions.Service.Packet = undefined;
-        var reclaimed_count: usize = 0;
-        defer service.cancelPackets(reclaimed[0..reclaimed_count]);
-        for (&reclaimed) |*reservation| {
-            reservation.* = try service.reserve(service.config.page_bytes);
-            reclaimed_count += 1;
-        }
-        try std.testing.expectError(error.Backpressured, service.reserve(service.config.page_bytes));
-        for (&reclaimed) |*reservation| reservation.cancel();
-        reclaimed_count = 0;
-        service.stop();
-        if (mode == .streaming) {
-            @memset(streaming.stale, std.math.maxInt(u32));
-            for (streaming.refresh_bits, streaming.sent) |*bits, sent| bits.* |= sent;
-            for (streaming.streams) |*stream| stream.cursor = 0;
-            streaming.pending = true;
-            try std.testing.expect(!try streaming.poll(io));
-        }
-        try output.interface.print("terrain mode={s} players={d} blocked_passes=64 section_acquisitions=0 backend_reads=0 partial_capacity_sections={d}\n", .{ @tagName(mode), count, sections });
     };
     try output.interface.flush();
 }
@@ -2028,7 +1589,7 @@ pub fn benchmarkSparseTerrainStreaming() !void {
         streaming.streams[0] = .{ .generation = 1, .life = player_records[0].life, .setup = .streaming, .announced = true, .cursor = 0, .delivered = side * side - 1 };
         @memset(streaming.sent, std.math.maxInt(u64));
         streaming.sent[0] &= ~@as(u64, 1);
-        service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         service.beginTick();
         streaming.endTick(true);
         service.endTick(true);
@@ -2041,7 +1602,6 @@ pub fn benchmarkSparseTerrainStreaming() !void {
                 packets_sent += 1;
                 try std.testing.expectEqual(@as(usize, 1), packet.recipients.len);
                 try std.testing.expectEqual(@as(usize, 0), packet.recipients.first().?.index);
-                service.recycle(io, &.{packet});
             }
             if (packets_sent != 0) break;
         }
@@ -2055,32 +1615,26 @@ pub fn benchmarkSparseTerrainStreaming() !void {
         try output.interface.print("terrain slots={d} active={d} chunk_packets={d} cursor_updates=1 recipient_candidates={d}\n", .{ count, if (populated) count else 1, packets_sent, query.visited });
         player_records[0].position.x += 1024;
         try players.rebuildIndexes();
-        service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+        // However much is on its way to it, what it has is taken back at once.
+        streaming.streams[0].delivered = streaming.grid.columns;
+        service.outstanding[0].store(service.config.credit_bytes, .release);
         service.beginTick();
         streaming.endTick(true);
         service.endTick(true);
         streaming.publish();
-        try std.testing.expect(!try streaming.poll(io));
-        var delivered = streaming.visibleObservers(streaming.views, world, 0, 0);
-        try std.testing.expectEqual(@as(usize, 0), delivered.next().?);
-        try std.testing.expectEqual(null, delivered.next());
-        var destination = streaming.visibleObservers(streaming.views, world, 64, 0);
-        while (destination.next()) |index| try std.testing.expect(index != 0);
-        if (!populated and count == 32) {
-            service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active | service.framedBound(64), .release);
-            try std.testing.expect(try streaming.poll(io));
-            try std.testing.expectEqual(.unloading, streaming.streams[0].setup);
-            delivered = streaming.visibleObservers(streaming.views, world, 0, 0);
-            try std.testing.expectEqual(@as(usize, 0), delivered.next().?);
-            try std.testing.expectEqual(null, delivered.next());
+        var unloaded: usize = 0;
+        for (0..side * side + 1) |_| {
+            const progressed = try streaming.poll(io);
             var unloads = service.outputBatch();
-            var count_unloads: usize = 0;
             while (unloads.next()) |packet| {
-                count_unloads += 1;
-                service.recycle(io, &.{packet});
+                var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
+                while (pieces.next()) |_| unloaded += 1;
             }
-            try std.testing.expect(count_unloads > 0 and count_unloads < side * side);
+            if (!progressed) break;
         }
+        try std.testing.expect(unloaded >= side * side);
+        var delivered = streaming.visibleObservers(streaming.views, world, 0, 0);
+        while (delivered.next()) |index| try std.testing.expect(index != 0);
     };
     try output.interface.flush();
 }
@@ -2136,7 +1690,7 @@ pub fn benchmarkSparseBlockPlanning() !void {
         for (streaming.streams, player_records, 0..) |*stream, player, index| {
             stream.* = .{ .generation = 1, .life = player.life, .setup = .streaming, .announced = true, .minimum_section = 0, .section_count = 16, .cursor = side * side, .delivered = side * side, .center = .{ .x = @intCast(index * 64), .z = 0 }, .target = .{ .x = @intCast(index * 64), .z = 0 } };
             streaming.published.setStream(index, stream.snapshot());
-            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         }
         @memset(streaming.sent, std.math.maxInt(u64));
         @memset(streaming.occluded, 0);
@@ -2147,20 +1701,12 @@ pub fn benchmarkSparseBlockPlanning() !void {
         blocks.endTick(true);
         service.endTick(true);
         streaming.epoch = service.backgroundEpoch();
-        for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
-        try std.testing.expect(!try blocks.poll(io));
-        for (0..64) |_| {
-            try std.testing.expect(!try blocks.poll(io));
-            try std.testing.expectEqual(@as(usize, 1), blocks.selections.row(0).view().count());
-        }
-        service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
         try std.testing.expect(try blocks.poll(io));
         var batch = service.outputBatch();
         const packet = batch.next().?;
         try std.testing.expectEqual(@as(usize, 1), packet.recipients.len);
         try std.testing.expectEqual(@as(usize, 0), packet.recipients.first().?.index);
         try std.testing.expectEqual(null, batch.next());
-        service.recycle(io, &.{packet});
         try std.testing.expect(!blocks.selections.row(0).view().any());
         var watchers = streaming.visibleObservers(blocks.views, world, 0, 0);
         try std.testing.expectEqual(@as(usize, 0), watchers.next().?);
@@ -2171,8 +1717,6 @@ pub fn benchmarkSparseBlockPlanning() !void {
         blocks.endTick(true);
         service.endTick(true);
         streaming.epoch = service.backgroundEpoch();
-        service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
-        try std.testing.expect(!try blocks.poll(io));
         player_records[0].handle = null;
         try players.rebuildIndexes();
         service.beginTick();
@@ -2192,17 +1736,16 @@ pub fn benchmarkSparseBlockPlanning() !void {
         try std.testing.expect(!try blocks.poll(io));
         try std.testing.expect(!blocks.selections.row(0).view().any());
         try std.testing.expectEqual(@as(u32, 2), blocks.observers[0].generation);
-        try output.interface.print("block delivery slots={d} active={d} blocked_passes=64 packets=1 recipients=1 spatial_candidates={d}\n", .{ count, if (populated) count else 1, watchers.query.visited });
+        try output.interface.print("block delivery slots={d} active={d} packets=1 recipients=1 spatial_candidates={d}\n", .{ count, if (populated) count else 1, watchers.query.visited });
     };
     try output.interface.flush();
 }
 
 pub fn verifyBlockBatchRetirement() !void {
     const io = std.testing.io;
-    const Mode = enum { full_and_delta, protocols };
     const count = 2;
     const radius = 2;
-    for (std.enums.values(Mode)) |mode| {
+    {
         var temporary = std.testing.tmpDir(.{});
         defer temporary.cleanup();
         var path_buffer: [256]u8 = undefined;
@@ -2219,14 +1762,13 @@ pub fn verifyBlockBatchRetirement() !void {
         const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
         var catalog = try protocols.Default.init(allocator);
         defer catalog.deinit(allocator);
-        if (mode == .protocols and catalog.values.len < 2) continue;
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
         const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);
-        for (player_records, 0..) |*player, index| player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .protocol = catalog.values[if (mode == .protocols) index % catalog.values.len else 0].number };
+        for (player_records, 0..) |*player, index| player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .protocol = catalog.values[index % catalog.values.len].number };
         var players: Players = .{ .deps = undefined, .config = .{ .render_distance = radius }, .spawn_world = world, .records = player_records, .dig_handlers = &.{} };
         try players.initIndexes(allocator);
         try players.rebuildIndexes();
@@ -2248,13 +1790,12 @@ pub fn verifyBlockBatchRetirement() !void {
         for (streaming.streams, player_records, 0..) |*stream, player, index| {
             stream.* = .{ .generation = 1, .life = player.life, .setup = .streaming, .announced = true, .minimum_section = 0, .section_count = 16, .cursor = side * side, .delivered = side * side };
             streaming.published.setStream(index, stream.snapshot());
-            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         }
         @memset(streaming.sent, std.math.maxInt(u64));
         @memset(streaming.occluded, 0);
         @memset(streaming.disclosed, std.math.maxInt(u32));
 
-        const section = chunks.sectionAt(world, .{ .x = 0, .y = 65, .z = 0 });
         for (0..3) |round| {
             for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             service.beginTick();
@@ -2262,33 +1803,23 @@ pub fn verifyBlockBatchRetirement() !void {
             blocks.endTick(true);
             service.endTick(true);
             streaming.epoch = service.backgroundEpoch();
-            try std.testing.expect(!try blocks.poll(io));
-            try std.testing.expectEqual(@as(usize, 1), blocks.delta_index.count());
-            const slot = blocks.delta_index.get(section).?;
-            if (mode == .full_and_delta) {
-                const observer = &blocks.observers[1];
-                var words = observer.nonempty.iterator(.{});
-                while (words.next()) |word| observer.full_bits[word] |= observer.pending_bits[word];
-            }
-            for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
             try std.testing.expect(try blocks.poll(io));
             var batch = service.outputBatch();
             var delivered: usize = 0;
             var packets_sent: usize = 0;
             while (batch.next()) |packet| {
-                try std.testing.expectEqual(@as(usize, 1), packet.recipients.len);
-                const bit = @as(usize, 1) << @intCast(packet.recipients.first().?.index);
-                try std.testing.expect(delivered & bit == 0);
-                delivered |= bit;
+                var recipients = packet.recipients.iterator();
+                while (recipients.next()) |handle| {
+                    const bit = @as(usize, 1) << @intCast(handle.index);
+                    try std.testing.expect(delivered & bit == 0);
+                    delivered |= bit;
+                }
                 packets_sent += 1;
-                service.recycle(io, &.{packet});
             }
-            try std.testing.expectEqual(@as(usize, 2), packets_sent);
+            try std.testing.expectEqual(@min(count, catalog.values.len), packets_sent);
             try std.testing.expectEqual(@as(usize, 3), delivered);
             try std.testing.expectEqual(@as(usize, 0), blocks.delta_index.count());
-            try std.testing.expect(!blocks.deltas[slot].live);
-            try std.testing.expectEqual(@as(?usize, slot), blocks.free_delta);
-            try std.testing.expectEqual(null, blocks.deltas[slot].next_free);
+            for (blocks.deltas) |delta| try std.testing.expect(!delta.live);
             for (blocks.observers) |observer| {
                 try std.testing.expectEqual(@as(usize, 0), observer.pending);
                 try std.testing.expectEqual(null, observer.nonempty.findFirstSet());

@@ -6,7 +6,7 @@ const Players = @import("players").players.Players;
 const sessions = @import("sessions");
 const protocols = @import("minecraft_packets").protocols;
 
-test "environment updates admit healthy clients independently and retry blocked clients" {
+test "every client is told of its environment at once" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -32,10 +32,8 @@ test "environment updates admit healthy clients independently and retry blocked 
     const Drain = struct {
         fn run(endpoint: *sessions.Service, expected: []const sessions.Handle) !usize {
             var count: usize = 0;
-            while (endpoint.output.takeReady()) |packet| {
+            while (endpoint.take()) |packet| {
                 try std.testing.expect(packet.recipients.eqlSlice(expected));
-                std.debug.assert(endpoint.output.releaseReady(packet.page, packet.generation));
-                _ = endpoint.preparing.fetchSub(1, .release);
                 count += 1;
             }
             return count;
@@ -44,16 +42,13 @@ test "environment updates admit healthy clients independently and retry blocked 
     try environment.tick();
     const healthy = try Drain.run(service, &.{ records[0].handle.?, records[1].handle.? });
     try std.testing.expectEqual(@as(usize, 6), healthy);
-    const blocked_environment = try vanilla.Environment.init(allocator, .{ .players = &players, .time = time, .weather = weather });
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
-    var blocked: usize = 0;
+    const later_environment = try vanilla.Environment.init(allocator, .{ .players = &players, .time = time, .weather = weather });
+    // Both hear of it as it begins, and of what it sends every client as time goes on.
+    const both = [_]sessions.Handle{ records[0].handle.?, records[1].handle.? };
+    var sent: usize = 0;
     for (0..64) |_| {
-        try blocked_environment.tick();
-        blocked += try Drain.run(service, &.{records[0].handle.?});
+        try later_environment.tick();
+        sent += try Drain.run(service, &both);
     }
-    try std.testing.expectEqual(@as(usize, 9), blocked);
-    service.credit[1].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    try blocked_environment.tick();
-    const recovered = try Drain.run(service, &.{records[1].handle.?});
-    try std.testing.expectEqual(@as(usize, 6), recovered);
+    try std.testing.expectEqual(@as(usize, 9), sent);
 }

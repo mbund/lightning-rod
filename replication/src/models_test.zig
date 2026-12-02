@@ -258,11 +258,7 @@ const Fixture = struct {
     }
 
     fn read(self: *Fixture) !void {
-        while (self.service.output.takeReady()) |packet| {
-            defer {
-                std.debug.assert(self.service.output.releaseReady(packet.page, packet.generation));
-                _ = self.service.preparing.fetchSub(1, .release);
-            }
+        while (self.service.take()) |packet| {
             const header = try Client.readHeader(packet.bytes);
             var recipients = packet.recipients.iterator();
             while (recipients.next()) |recipient| try self.apply(recipient.index, header.id, header.body);
@@ -413,44 +409,16 @@ test "clients that step a kind have their class's model to the bit, and it is ne
     for ([_]u64{ 7, 23, 42 }) |seed| {
         var fixture: Fixture = undefined;
         try fixture.init(arena.allocator(), 4, seed);
-        for (0..800) |tick| {
-            // Now and then a client has no room, misses an exact state, and is caught up once it has.
-            for (0..fixture.records.len) |client| fixture.open(client, (tick + client) % 37 >= 3);
+        for (0..800) |_| {
             try fixture.stir();
             try fixture.step();
             try fixture.check();
         }
         // Clients computed most ticks themselves, put right now and then, sometimes by their motion alone.
-        try std.testing.expect(fixture.sent_exact > 0 and fixture.sent_motion > 0);
+        // Nobody misses an update, so none is sent whole again.
+        try std.testing.expect(fixture.sent_exact == 0 and fixture.sent_motion > 0);
         // Clients whose base is known are moved relatively, and others have it set again.
         try std.testing.expect(fixture.sent_relative > 0 and fixture.sent_rebase > 0);
-    }
-}
-
-test "entities owed to clients without room are passed over until they have room" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var fixture: Fixture = undefined;
-    try fixture.init(arena.allocator(), 2, 5);
-    const count = 400;
-    for (0..count) |index| try fixture.add(.{ @as(f64, @floatFromInt(index % 20)) - 10, 64, @as(f64, @floatFromInt(index / 20)) - 10 });
-    for (0..fixture.records.len) |client| fixture.open(client, false);
-    // All are new to both: the first tick takes each, and none goes.
-    try fixture.step();
-    try std.testing.expectEqual(@as(usize, count), fixture.visits);
-    // Owed only to clients with no room: once each is refused, the rest wait without a look.
-    for (0..20) |_| {
-        try fixture.step();
-        try std.testing.expect(fixture.visits <= 2 * (sessions.Service.batch_max + 1));
-        try fixture.check();
-    }
-    // With room, every one reaches both, as it is.
-    for (0..fixture.records.len) |client| fixture.open(client, true);
-    for (0..20) |_| try fixture.step();
-    try fixture.check();
-    for (fixture.live.items) |id| {
-        const slot = fixture.entities.directory.slotOf(id).?;
-        for (0..fixture.records.len) |client| try std.testing.expect(fixture.seen[client * fixture.slots + slot].known);
     }
 }
 

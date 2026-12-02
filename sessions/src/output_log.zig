@@ -290,6 +290,15 @@ pub const OutputLog = struct {
         return count;
     }
 
+    /// Whether everyone was given everything published for them.
+    pub fn drained(self: *const OutputLog) bool {
+        for (self.slots) |*slot| if (slot.open) {
+            const stands = slot.cursor.load(.acquire);
+            if (stands != nobody and stands < self.published.load(.monotonic)) return false;
+        };
+        return true;
+    }
+
     /// Pages that go once those cut off are let go of.
     fn pending(self: *const OutputLog) usize {
         var least: Position = self.end;
@@ -304,6 +313,13 @@ pub const OutputLog = struct {
         }
         if (!any) return 0;
         return @intCast(least / page_bytes - @min(self.first, least / page_bytes));
+    }
+
+    /// Pages wholly before a place go, for whoever reads a log that nobody else does.
+    pub fn dropBefore(self: *OutputLog, place: Position) void {
+        self.memory.acquire();
+        defer self.memory.release();
+        while (self.first < place / page_bytes) : (self.first += 1) self.memory.pool.give(self.held[@intCast(self.first % self.held.len)]);
     }
 
     fn free(self: *OutputLog) void {
@@ -369,6 +385,12 @@ pub const OutputLog = struct {
             const meta: Meta = .{ .protocol = header.protocol, .decoded = header.decoded, .pieces = header.pieces, .charge = header.charge };
             return .{ .at = start, .recipients = self.recipientsAt(start - start % page_bytes + header.audience, header.recipients), .meta = meta, .bytes = .{ .log = self, .at = bytes, .length = header.length } };
         }
+    }
+
+    /// Whether a connection reads here.
+    pub fn isOpen(self: *const OutputLog, handle: Handle) bool {
+        const slot = &self.slots[handle.index];
+        return slot.open and slot.generation == handle.generation and slot.cursor.load(.monotonic) != nobody;
     }
 
     pub fn cursor(self: *const OutputLog, handle: Handle) Position {

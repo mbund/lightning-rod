@@ -1772,7 +1772,6 @@ pub const Streaming = struct {
             if (ready_count != index) {
                 reservations[ready_count] = reservations[index];
                 reservations[index].reservation = null;
-                reservations[index].credit = null;
             }
             ready_count += 1;
         }

@@ -351,9 +351,7 @@ test "transient entity IDs survive a checkpoint without storing transient entity
 
 fn drain(service: *sessions.Service) usize {
     var count: usize = 0;
-    while (service.output.takeReady()) |packet| {
-        std.debug.assert(service.output.releaseReady(packet.page, packet.generation));
-        _ = service.preparing.fetchSub(1, .release);
+    while (service.take()) |_| {
         count += 1;
     }
     return count;

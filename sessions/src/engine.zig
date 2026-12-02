@@ -899,7 +899,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             }
         }
 
-        fn sendOutput(self: *Self, io: std.Io, index: usize) void {
+        pub fn sendOutput(self: *Self, io: std.Io, index: usize) void {
             const connection = &self.connections[index];
             const handle = connection.handle orelse return;
             if (self.reloading or connection.closing or connection.closed or connection.state.phase == .parked) return;

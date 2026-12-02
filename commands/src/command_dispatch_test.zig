@@ -55,9 +55,7 @@ test "command visibility caches policy decisions and retries publication without
     const Drain = struct {
         fn run(endpoint: *sessions.Service) !usize {
             var count: usize = 0;
-            while (endpoint.output.takeReady()) |packet| {
-                try std.testing.expect(endpoint.output.releaseReady(packet.page, packet.generation));
-                _ = endpoint.preparing.fetchSub(1, .release);
+            while (endpoint.take()) |_| {
                 count += 1;
             }
             return count;
@@ -83,18 +81,13 @@ test "command visibility caches policy decisions and retries publication without
     try std.testing.expectEqual(@as(usize, 1), try Drain.run(service));
     probe.allowed = true;
     tree.permissionsChanged();
-    for (service.credit) |*credit| credit.store(@as(u64, 1) << 32 | sessions.Service.active, .release);
     probe.calls = 0;
     try plugin.tick();
     try std.testing.expectEqual(@as(usize, 64), probe.calls);
-    try std.testing.expectEqual(@as(usize, 0), try Drain.run(service));
+    try std.testing.expectEqual(@as(usize, 1), try Drain.run(service));
     probe.calls = 0;
     for (0..64) |_| try plugin.tick();
     try std.testing.expectEqual(@as(usize, 0), probe.calls);
-    for (service.credit) |*credit| credit.store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    try plugin.tick();
-    try std.testing.expectEqual(@as(usize, 0), probe.calls);
-    try std.testing.expectEqual(@as(usize, 1), try Drain.run(service));
     try tree.execute(context, "root leaf0 run");
     try std.testing.expectEqual(@as(usize, 1), probe.executions);
     records[0].handle.?.generation += 1;
@@ -113,29 +106,19 @@ test "command visibility caches policy decisions and retries publication without
     for (plugin.states) |*state| state.sent = false;
     try plugin.tick();
     var groups: usize = 0;
-    while (service.output.takeReady()) |packet| {
+    while (service.take()) |packet| {
         const restricted = packet.recipients.len == 1;
         try std.testing.expectEqual(if (restricted) @as(usize, 1) else 63, packet.recipients.len);
         var recipient_iterator = packet.recipients.iterator();
         while (recipient_iterator.next()) |handle| try std.testing.expectEqual(restricted, handle.index == 1);
-        try std.testing.expect(service.output.releaseReady(packet.page, packet.generation));
-        _ = service.preparing.fetchSub(1, .release);
         groups += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), groups);
     probe.allowed = false;
     tree.permissionsChanged();
-    service.credit[0].store(@as(u64, 2) << 32 | sessions.Service.active, .release);
     try plugin.tick();
     try std.testing.expectEqual(@as(usize, 1), try Drain.run(service));
-    try std.testing.expect(!plugin.states[0].sent);
-    for (plugin.states[1..]) |state| try std.testing.expect(state.sent);
-    service.credit[0].store(@as(u64, 2) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
-    probe.calls = 0;
-    try plugin.tick();
-    try std.testing.expectEqual(@as(usize, 0), probe.calls);
-    try std.testing.expectEqual(@as(usize, 1), try Drain.run(service));
-    try std.testing.expect(plugin.states[0].sent);
+    for (plugin.states) |state| try std.testing.expect(state.sent);
 }
 
 test "input rejection cleanup visits only consumed inputs" {
