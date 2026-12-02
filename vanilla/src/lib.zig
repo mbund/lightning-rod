@@ -98,6 +98,7 @@ pub const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEnti
 pub const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
 pub const EntityCollisions = @import("vanilla_bodies").entity_collisions.EntityCollisions;
 pub const Levels = @import("vanilla_bodies").levels.Levels;
+pub const PlayerMoves = @import("player_moves.zig").PlayerMoves;
 pub const clip = @import("vanilla_bodies").clip;
 pub const mth = @import("vanilla_bodies").mth;
 pub const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
@@ -225,6 +226,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(EntityCollisions, .{}),
     // The world as bodies read it, which every kind that moves reads through.
     lightning_rod.plugin.configured(Levels, Levels.Configuration{}),
+    // A player's move is checked against the world as the bodies read it.
+    lightning_rod.plugin.configured(PlayerMoves, .{}),
     // What bodies do to the blocks they meet.
     lightning_rod.plugin.configured(BlockEdits, .{}),
     lightning_rod.plugin.configured(ItemEntities, ItemEntities.Configuration{}),

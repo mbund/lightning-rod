@@ -723,6 +723,19 @@ fn collideBox(obstacle: Box, moving: Box, axis: usize, distance: f64) f64 {
     return distance;
 }
 
+/// ServerGamePacketListenerImpl.isPlayerCollidingWithAnythingNew: a block shape the box after a move
+/// meets that the box before it did not, both a little smaller than they are.
+pub fn collidesWithAnythingNew(level: *const Level, before: Box, after: Box, context: Context) !bool {
+    const was = before.inflate(-1.0e-5, -1.0e-5, -1.0e-5);
+    var shapes: Shapes = try .init(level, after.inflate(-1.0e-5, -1.0e-5, -1.0e-5), context);
+    while (try shapes.next()) |shape| {
+        var touched = false;
+        for (0..shape.boxes.count) |index| touched = touched or shape.get(index).intersects(was);
+        if (!touched) return true;
+    }
+    return false;
+}
+
 fn anyShape(level: *const Level, query: Box, context: Context) !bool {
     var shapes: Shapes = try .init(level, query, context);
     return try shapes.next() != null;

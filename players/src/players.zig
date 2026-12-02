@@ -119,6 +119,7 @@ pub const Players = struct {
     joined_at: []u64 = &.{},
     join_count: u64 = 0,
     movement_observer: ?MovementObserver = null,
+    move_check: ?MoveCheck = null,
     teleport_gate: ?TeleportGate = null,
     /// What opens the inventory of the vehicle a player rides, as a chest boat's chest.
     vehicle_inventory: ?VehicleInventory = null,
@@ -506,6 +507,28 @@ pub const Players = struct {
         }
     }
 
+    /// What a move is checked by before it is taken, where an anticheat or the game's rules see a
+    /// move as the server would make it. One refused is put back.
+    pub const MoveCheck = struct {
+        context: *anyopaque,
+        allows: *const fn (*anyopaque, sessions.Handle, minecraft.Position, minecraft.Position) bool,
+
+        pub fn init(comptime Context: type, context: *Context, comptime allows: fn (*Context, sessions.Handle, minecraft.Position, minecraft.Position) bool) MoveCheck {
+            const Adapter = struct {
+                fn call(raw: *anyopaque, handle: sessions.Handle, from: minecraft.Position, to: minecraft.Position) bool {
+                    return allows(@ptrCast(@alignCast(raw)), handle, from, to);
+                }
+            };
+            return .{ .context = context, .allows = Adapter.call };
+        }
+    };
+
+    /// Startup only.
+    pub fn checkMoves(self: *Players, check: MoveCheck) !void {
+        if (self.move_check != null) return error.DuplicateMoveCheck;
+        self.move_check = check;
+    }
+
     pub fn observeMovement(self: *Players, context: anytype, comptime handler: anytype) !void {
         if (self.movement_observer != null) return error.DuplicateMovementObserver;
         const Adapter = struct {
@@ -717,6 +740,10 @@ pub const Players = struct {
                 try self.teleport(player, player.world, player.position, player.rotation);
                 return;
             }
+            if (self.move_check) |check| if (!check.allows(check.context, handle, player.position, position)) {
+                try self.teleport(player, player.world, player.position, player.rotation);
+                return;
+            };
         }
         // ServerPlayer.lastKnownClientMovement: what this packet moved, nothing for one that
         // only turns.
