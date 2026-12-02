@@ -1472,6 +1472,30 @@ pub const Table = struct {
         return self.scanBatch(cursor, true, output);
     }
 
+    pub const Scan = struct { cursor: *ScanCursor, output: []ScanEntry, result: ScanResult = .{ .count = 0, .more = false } };
+
+    /// Several ranges scanned in one turn of the table's keeper, each into its own output: a
+    /// turn costs a wake and a wait however little each scan reads.
+    pub fn scanMany(self: Table, scans: []Scan) storage.Error!void {
+        if (Keeper.of(self)) |keeper| {
+            const Asked = struct {
+                table: Table,
+                scans: []Scan,
+                result: storage.Error!void = {},
+
+                fn run(context: *anyopaque) void {
+                    const asked: *@This() = @ptrCast(@alignCast(context));
+                    asked.result = asked.table.scanMany(asked.scans);
+                }
+            };
+            var asked: Asked = .{ .table = self, .scans = scans };
+            var call: Keeper.Call = .{ .context = &asked, .run = Asked.run };
+            keeper.call(&call);
+            return asked.result;
+        }
+        for (scans) |*each| each.result = try self.scanBatch(each.cursor, true, each.output);
+    }
+
     pub fn scanKeys(self: Table, cursor: *ScanCursor, output: []ScanKey) storage.Error!ScanResult {
         if (output.len > maximum_batch) return error.InvalidArgument;
         return self.scanBatch(cursor, false, output);

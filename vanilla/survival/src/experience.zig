@@ -177,6 +177,8 @@ pub const Experience = struct {
     scratch: []entities.Id,
     random: Random,
     table: records.Table,
+    /// Columns read from the store a run at a time, as they come into memory.
+    column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
     deaths: []Death,
     pickups: []Pickup,
     sounds: []Sound,
@@ -217,7 +219,8 @@ pub const Experience = struct {
         @memset(self.sounds, .{});
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
         try deps.entities.addTicker(.init(Experience, self, kinds, batch_max));
-        try deps.entities.addColumnHolder(.init(Experience, self, loadColumn, unloadColumn));
+        self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
+        try deps.entities.addColumnHolder(.init(Experience, self, loadColumns, unloadColumns));
         try self.orbs.register();
         return self;
     }
@@ -541,8 +544,15 @@ pub const Experience = struct {
         try batch.flush();
     }
 
-    fn loadColumn(self: *Experience, column: entities.Column) anyerror!void {
-        var reader = entities.durable.ColumnReader(record_bytes).init(self.table, record_prefix, column);
+    fn loadColumns(self: *Experience, columns: []const entities.Column) anyerror!void {
+        try self.column_reads.load(self.table, record_prefix, columns, Experience, self, loadColumn);
+    }
+
+    fn unloadColumns(self: *Experience, columns: []const entities.Column) anyerror!void {
+        for (columns) |column| try self.unloadColumn(column);
+    }
+
+    fn loadColumn(self: *Experience, column: entities.Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
         var rows: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
         while (true) {
             const found = try reader.next(&rows);

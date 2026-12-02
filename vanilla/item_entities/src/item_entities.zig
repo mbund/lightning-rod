@@ -225,6 +225,8 @@ pub const ItemEntities = struct {
     limits: [limit_slots]Limit = @splat(.{}),
     /// The store: each item kept under its column.
     table: records.Table,
+    /// Columns read from the store a run at a time, as they come into memory.
+    column_reads: *entities.durable.Prefetch(stored_bytes) = undefined,
     /// Items read, for measuring what each system looks at.
     reads: u64 = 0,
     leaving: ?Leaving = null,
@@ -313,7 +315,8 @@ pub const ItemEntities = struct {
         };
         try deps.entities.declare(.{ .kinds = kinds, .sleeps = true, .tracking_range = 6 * 16 });
         try self.places.watchStopping(kinds, .{ .context = self, .function = stoppedTicking });
-        try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumn, unloadColumn));
+        self.column_reads = try allocator.create(entities.durable.Prefetch(stored_bytes));
+        try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));
         try self.items.register();
         return self;
     }
@@ -908,8 +911,15 @@ pub const ItemEntities = struct {
         for (0..held) |at| try self.loadColumn(self.restart_columns.at(at).*);
     }
 
-    fn loadColumn(self: *ItemEntities, column: Column) anyerror!void {
-        var reader = entities.durable.ColumnReader(stored_bytes).init(self.table, record_prefix, column);
+    fn loadColumns(self: *ItemEntities, columns: []const Column) anyerror!void {
+        try self.column_reads.load(self.table, record_prefix, columns, ItemEntities, self, loadColumn);
+    }
+
+    fn unloadColumns(self: *ItemEntities, columns: []const Column) anyerror!void {
+        for (columns) |column| try self.unloadColumn(column);
+    }
+
+    fn loadColumn(self: *ItemEntities, column: Column, reader: *entities.durable.Prefetch(stored_bytes).Reader) anyerror!void {
         var found_rows: [16]entities.durable.ColumnReader(stored_bytes).Row = undefined;
         while (true) {
             const found = try reader.next(&found_rows);

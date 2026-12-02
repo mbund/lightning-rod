@@ -207,6 +207,8 @@ pub const Mobs = struct {
     sound_seeds: std.Random.DefaultPrng,
     effects: world_effects.Effects,
     table: records.Table,
+    /// Columns read from the store a run at a time, as they come into memory.
+    column_reads: *entities.durable.Prefetch(encoded_size) = undefined,
     /// Whether every kept mob was brought in at once, where nothing follows the loaded domain.
     air_state: u16,
     /// The working memory of path searches, one at a time on the simulation thread.
@@ -355,7 +357,8 @@ pub const Mobs = struct {
         // Mobs take their turns in the one tick order, as many as fill a pass's run, each species'
         // kind added as it registers.
         try deps.entities.addTicker(.init(Mobs, self, .{}, entities.Entities.run_max));
-        try deps.entities.addColumnHolder(.init(Mobs, self, loadColumn, unloadColumn));
+        self.column_reads = try allocator.create(entities.durable.Prefetch(encoded_size));
+        try deps.entities.addColumnHolder(.init(Mobs, self, loadColumns, unloadColumns));
         try deps.collisions.register(.of(&.{Players.entityKind()}), .{ .context = self, .pushable = playerPushable, .pickable = playerPickable, .living = playerPickable, .position = playerPosition });
         return self;
     }
@@ -2353,8 +2356,15 @@ pub const Mobs = struct {
     /// A column came into memory: its mobs come back from the store. One whose column left a
     /// moment ago and is still going stays; a record left behind by a mob since gone elsewhere is
     /// passed over.
-    fn loadColumn(self: *Mobs, column: entities.Column) anyerror!void {
-        var reader: entities.durable.ColumnReader(encoded_size) = .init(self.table, record_prefix, column);
+    fn loadColumns(self: *Mobs, columns: []const entities.Column) anyerror!void {
+        try self.column_reads.load(self.table, record_prefix, columns, Mobs, self, loadColumn);
+    }
+
+    fn unloadColumns(self: *Mobs, columns: []const entities.Column) anyerror!void {
+        for (columns) |column| try self.unloadColumn(column);
+    }
+
+    fn loadColumn(self: *Mobs, column: entities.Column, reader: *entities.durable.Prefetch(encoded_size).Reader) anyerror!void {
         var rows: [16]entities.durable.ColumnReader(encoded_size).Row = undefined;
         while (true) {
             const found = try reader.next(&rows);

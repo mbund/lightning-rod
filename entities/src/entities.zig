@@ -241,16 +241,16 @@ pub const Entities = struct {
     /// it as it returns: told in the order kinds were added.
     pub const ColumnHolder = struct {
         context: *anyopaque,
-        load: *const fn (*anyopaque, Column) anyerror!void,
-        unload: *const fn (*anyopaque, Column) anyerror!void,
+        load: *const fn (*anyopaque, []const Column) anyerror!void,
+        unload: *const fn (*anyopaque, []const Column) anyerror!void,
 
-        pub fn init(comptime Context: type, context: *Context, comptime load: fn (*Context, Column) anyerror!void, comptime unload: fn (*Context, Column) anyerror!void) ColumnHolder {
+        pub fn init(comptime Context: type, context: *Context, comptime load: fn (*Context, []const Column) anyerror!void, comptime unload: fn (*Context, []const Column) anyerror!void) ColumnHolder {
             const Adapter = struct {
-                fn loadColumn(raw: *anyopaque, column: Column) anyerror!void {
-                    return load(@ptrCast(@alignCast(raw)), column);
+                fn loadColumn(raw: *anyopaque, columns: []const Column) anyerror!void {
+                    return load(@ptrCast(@alignCast(raw)), columns);
                 }
-                fn unloadColumn(raw: *anyopaque, column: Column) anyerror!void {
-                    return unload(@ptrCast(@alignCast(raw)), column);
+                fn unloadColumn(raw: *anyopaque, columns: []const Column) anyerror!void {
+                    return unload(@ptrCast(@alignCast(raw)), columns);
                 }
             };
             return .{ .context = context, .load = Adapter.loadColumn, .unload = Adapter.unloadColumn };
@@ -264,11 +264,12 @@ pub const Entities = struct {
         self.holder_count += 1;
     }
 
-    /// Columns came into memory and left it, in column order: those leaving go to the store, then
-    /// those coming are read from it, a column at a time, every kind's entities.
+    /// Columns came into memory and left it: those leaving go to the store, then those coming are
+    /// read from it, kind by kind, each kind's columns in the order given. A column's entities join
+    /// the tick order only once the column does, in the order they lie in it, which is the same.
     pub fn columnsChanged(self: *Entities, entered: []const Column, left: []const Column) !void {
-        for (left) |column| for (self.holders[0..self.holder_count]) |holder| try holder.unload(holder.context, column);
-        for (entered) |column| for (self.holders[0..self.holder_count]) |holder| try holder.load(holder.context, column);
+        if (left.len != 0) for (self.holders[0..self.holder_count]) |holder| try holder.unload(holder.context, left);
+        if (entered.len != 0) for (self.holders[0..self.holder_count]) |holder| try holder.load(holder.context, entered);
     }
 
     /// A kind's ticker; tickers are made ready in the order they are added.

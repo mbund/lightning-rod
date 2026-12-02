@@ -228,6 +228,8 @@ pub const Boats = struct {
     /// Seeds for new boats' randoms, as RandomSupport.generateUniqueSeed gives each entity its own.
     seeds: std.Random.DefaultPrng,
     table: records.Table,
+    /// Columns read from the store a run at a time, as they come into memory.
+    column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
     /// Boats gone since their records were last let go.
     retired: []entities.Id,
     retired_count: usize = 0,
@@ -285,7 +287,8 @@ pub const Boats = struct {
         // EntityType's clientTrackingRange of 10 chunks.
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
         try deps.entities.addTicker(.init(Boats, self, kinds, 1));
-        try deps.entities.addColumnHolder(.init(Boats, self, loadColumn, unloadColumn));
+        self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
+        try deps.entities.addColumnHolder(.init(Boats, self, loadColumns, unloadColumns));
         try self.boats.register();
         // AbstractBoat: canBeCollidedWith, isPushable and isPickable while it is in the world, and
         // its own push.
@@ -1196,8 +1199,15 @@ pub const Boats = struct {
         try batch.flush();
     }
 
-    fn loadColumn(self: *Boats, column: entities.Column) anyerror!void {
-        var reader = entities.durable.ColumnReader(record_bytes).init(self.table, record_prefix, column);
+    fn loadColumns(self: *Boats, columns: []const entities.Column) anyerror!void {
+        try self.column_reads.load(self.table, record_prefix, columns, Boats, self, loadColumn);
+    }
+
+    fn unloadColumns(self: *Boats, columns: []const entities.Column) anyerror!void {
+        for (columns) |column| try self.unloadColumn(column);
+    }
+
+    fn loadColumn(self: *Boats, column: entities.Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
         var rows: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
         while (true) {
             const found = try reader.next(&rows);

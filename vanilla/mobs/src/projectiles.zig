@@ -374,6 +374,8 @@ pub const Projectiles = struct {
     restart_columns: []entities.Column,
     restart_count: usize = 0,
     table: records.Table,
+    /// Columns read from the store a run at a time, as they come into memory.
+    column_reads: *entities.durable.Prefetch(@sizeOf(Projectile)) = undefined,
     /// A projectile as memory keeps it, `Stored` past it.
     record_bytes: usize,
     /// How many projectiles there are, how many fly, and how many wakings are owed.
@@ -526,7 +528,8 @@ pub const Projectiles = struct {
         deps.entities.places.space.keepMovers();
         // Projectiles take their turns in the one tick order, a batch at a time.
         try deps.entities.addTicker(.init(Projectiles, self, self.kinds, batch_max));
-        try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumn, unloadColumn));
+        self.column_reads = try allocator.create(entities.durable.Prefetch(@sizeOf(Projectile)));
+        try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumns, unloadColumns));
         try self.records.register(&self.entity_types);
         try deps.mobs.deps.world_blocks.follow(.init(Projectiles, self, blocksChanged));
         // Mobs shoot through the projectiles once they start.
@@ -662,9 +665,16 @@ pub const Projectiles = struct {
 
     /// A column came into memory: its projectiles come back from the store, in id order, as each
     /// joined when shot. One still in memory, its record left behind, is passed over.
-    fn loadColumn(self: *Projectiles, column: entities.Column) anyerror!void {
-        var reader: entities.durable.ColumnReader(@sizeOf(Projectile)) = .init(self.table, record_prefix, column);
-        try self.loadRows(&reader);
+    fn loadColumns(self: *Projectiles, columns: []const entities.Column) anyerror!void {
+        try self.column_reads.load(self.table, record_prefix, columns, Projectiles, self, loadColumn);
+    }
+
+    fn unloadColumns(self: *Projectiles, columns: []const entities.Column) anyerror!void {
+        for (columns) |column| try self.unloadColumn(column);
+    }
+
+    fn loadColumn(self: *Projectiles, _: entities.Column, reader: *entities.durable.Prefetch(@sizeOf(Projectile)).Reader) anyerror!void {
+        try self.loadRows(reader);
     }
 
     fn loadRows(self: *Projectiles, reader: *entities.durable.ColumnReader(@sizeOf(Projectile))) !void {

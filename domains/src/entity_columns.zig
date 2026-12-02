@@ -36,14 +36,27 @@ pub const EntityColumns = struct {
         const places = &self.deps.entities.places;
         for (self.deps.domains.stopped(.entities)) |change| try places.simulateColumns(&.{change.column}, false);
         for (view.stopped(.ordered)) |change| try places.orderColumns(&.{change.column}, false);
-        for (view.stopped(.loaded)) |change| try self.deps.entities.columnsChanged(&.{}, &.{change.column});
+        try self.columnsChanged(view.stopped(.loaded), false);
         // Whatever kinds a column holds, its entities join together, once all are there.
         places.arriving = true;
-        for (view.started(.loaded)) |change| try self.deps.entities.columnsChanged(&.{change.column}, &.{});
+        try self.columnsChanged(view.started(.loaded), true);
         places.arriving = false;
         for (view.started(.ordered)) |change| try places.orderColumns(&.{change.column}, true);
         for (self.deps.domains.started(.entities)) |change| try places.simulateColumns(&.{change.column}, true);
         try self.sweep();
+    }
+
+    /// The columns of `changes`, a run at a time, to every kind at once: each kind reads a run's
+    /// columns from the store together.
+    fn columnsChanged(self: *EntityColumns, changes: []const Domains.View.Change, entered: bool) !void {
+        var columns: [256]entities.Column = undefined;
+        var start: usize = 0;
+        while (start < changes.len) {
+            const some = changes[start..@min(changes.len, start + columns.len)];
+            start += some.len;
+            for (some, columns[0..some.len]) |change, *column| column.* = change.column;
+            if (entered) try self.deps.entities.columnsChanged(columns[0..some.len], &.{}) else try self.deps.entities.columnsChanged(&.{}, columns[0..some.len]);
+        }
     }
 
     /// Entities came into columns outside the loaded domain, as one made or moved where no player

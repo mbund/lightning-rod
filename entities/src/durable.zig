@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const records = @import("records");
+const assert = std.debug.assert;
 const storage = @import("storage");
 const space_module = @import("space.zig");
 
@@ -94,18 +95,9 @@ pub fn ColumnReader(comptime value_bytes: usize) type {
         pub const Row = struct { id: Id, value: []const u8 };
 
         pub fn init(table: records.Table, prefix: u8, column: Column) Self {
-            const first = key(prefix, column, 0);
-            var self: Self = .{ .table = table, .after = undefined, .after_len = 13, .before = undefined };
-            @memcpy(self.after[0..13], first[0..13]);
-            // The next column's first key bounds this one's.
-            var bound = first[0..13].*;
-            var at: usize = 12;
-            while (true) : (at -= 1) {
-                bound[at], const overflow = @addWithOverflow(bound[at], 1);
-                if (overflow == 0) break;
-                if (at == 0) break;
-            }
-            self.before = bound;
+            const range = columnRange(prefix, column);
+            var self: Self = .{ .table = table, .after = undefined, .after_len = 13, .before = range.next };
+            @memcpy(self.after[0..13], &range.first);
             return self;
         }
 
@@ -131,6 +123,63 @@ pub fn ColumnReader(comptime value_bytes: usize) type {
                 row.* = .{ .id = idOf(entry.key[0..key_bytes]), .value = entry.value[0..entry.value_len] };
             }
             return rows[0..result.count];
+        }
+    };
+}
+
+/// The first rows of up to `batch` columns, read in one turn of the store's keeper, and a reader
+/// for each column going on from them: most columns hold fewer, so need nothing more.
+/// Where a column's records begin, and where the next column's do, which bounds them.
+fn columnRange(prefix: u8, column: Column) struct { first: [13]u8, next: [13]u8 } {
+    const first = key(prefix, column, 0)[0..13].*;
+    var next = first;
+    var at: usize = 12;
+    while (true) : (at -= 1) {
+        next[at], const overflow = @addWithOverflow(next[at], 1);
+        if (overflow == 0) break;
+        if (at == 0) break;
+    }
+    return .{ .first = first, .next = next };
+}
+
+/// Columns that hold records, found among many in one turn of the store's keeper, each then read
+/// whole: most columns hold none, and a turn costs a wake and a wait however little it reads.
+pub fn Prefetch(comptime value_bytes: usize) type {
+    return struct {
+        const Self = @This();
+        pub const batch = 192;
+        pub const Reader = ColumnReader(value_bytes);
+        keys: [batch]Key = undefined,
+        values: [batch][value_bytes]u8 = undefined,
+        entries: [batch]records.ScanEntry = undefined,
+        afters: [batch]Key = undefined,
+        befores: [batch][13]u8 = undefined,
+        reader: Reader = undefined,
+
+        /// Every column's records, to `each` a column at a time, in the order given. A column
+        /// that holds none is not given.
+        pub fn load(self: *Self, table: records.Table, prefix: u8, columns: []const Column, comptime Context: type, context: *Context, comptime each: fn (*Context, Column, *Reader) anyerror!void) !void {
+            var start: usize = 0;
+            while (start < columns.len) {
+                const some = columns[start..@min(columns.len, start + batch)];
+                start += some.len;
+                var cursors: [batch]records.ScanCursor = undefined;
+                var scans: [batch]records.Table.Scan = undefined;
+                for (some, 0..) |column, at| {
+                    const range = columnRange(prefix, column);
+                    @memcpy(self.afters[at][0..13], &range.first);
+                    self.befores[at] = range.next;
+                    self.entries[at] = .{ .key = &self.keys[at], .value = &self.values[at] };
+                    cursors[at] = .{ .after = &self.afters[at], .after_len = 13, .before = &self.befores[at] };
+                    scans[at] = .{ .cursor = &cursors[at], .output = self.entries[at..][0..1] };
+                }
+                try table.scanMany(scans[0..some.len]);
+                for (some, scans[0..some.len]) |column, scan| {
+                    if (scan.result.count == 0) continue;
+                    self.reader = .init(table, prefix, column);
+                    try each(context, column, &self.reader);
+                }
+            }
         }
     };
 }
@@ -260,4 +309,64 @@ test "runs past the room in memory are read from the store, in room made before"
         try std.testing.expectError(error.Corrupt, few.endOf(start + 10));
     }
     try std.testing.expect(few.older and !all.older);
+}
+
+test "columns read a run at a time give each column's rows as reading it alone does" {
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/columns", .{temporary.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    defer store.deinit();
+    const workspaces = try records.Workspaces.init(arena.allocator(), io, .{});
+    const table = records.Table.init(try store.openSpace("columns"), workspaces.resources);
+    var random = std.Random.DefaultPrng.init(91);
+    // More columns than a run, some empty, some with more rows than one scan takes, and rows of
+    // another prefix around them that neither may give.
+    var columns: [70]Column = undefined;
+    for (&columns, 0..) |*column, at| column.* = .{ .world = @intCast(at % 2), .x = @as(i32, @intCast(at)) - 35, .z = @as(i32, @intCast(at * 7 % 11)) - 5 };
+    for (columns) |column| {
+        const rows = random.random().uintLessThan(usize, 40);
+        for (0..rows) |row| {
+            var value: [4]u8 = undefined;
+            std.mem.writeInt(u32, &value, @intCast(row), .little);
+            try table.put(&key(3, column, row + 1), &value);
+            try table.put(&key(4, column, row + 1), &value);
+        }
+    }
+    const Context = struct {
+        table: records.Table,
+        seen: usize = 0,
+
+        fn each(self: *@This(), column: Column, reader: *Prefetch(4).Reader) anyerror!void {
+            var alone: ColumnReader(4) = .init(self.table, 3, column);
+            var rows: [16]ColumnReader(4).Row = undefined;
+            var expected: [16]ColumnReader(4).Row = undefined;
+            while (true) {
+                const found = try reader.next(&rows);
+                const wanted = try alone.next(&expected);
+                try std.testing.expectEqual(wanted.len, found.len);
+                for (wanted, found) |a, b| {
+                    try std.testing.expectEqual(a.id, b.id);
+                    try std.testing.expectEqualSlices(u8, a.value, b.value);
+                }
+                self.seen += found.len;
+                if (found.len == 0) return;
+            }
+        }
+    };
+    var reads = try arena.allocator().create(Prefetch(4));
+    var context: Context = .{ .table = table };
+    try reads.load(table, 3, &columns, Context, &context, Context.each);
+    var total: usize = 0;
+    var all: ColumnReader(4) = .all(table, 3);
+    var rows: [16]ColumnReader(4).Row = undefined;
+    while (true) {
+        const found = try all.next(&rows);
+        if (found.len == 0) break;
+        total += found.len;
+    }
+    try std.testing.expectEqual(total, context.seen);
 }
