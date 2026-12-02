@@ -540,7 +540,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 };
                 const count = @min(room, framed.len - partial.offset);
                 if (count == 0) return false;
-                self.engine.writePlay(io, binding.native, framed[partial.offset..][0..count]);
+                self.engine.writePlayPart(io, binding.native, framed[partial.offset..][0..count], partial.offset + count == framed.len);
                 self.instruments.fanout_bytes.add(count);
                 partial.offset += count;
                 if (partial.offset < framed.len) return false;

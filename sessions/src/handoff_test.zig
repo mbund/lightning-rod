@@ -1406,3 +1406,56 @@ test "coalesced handshake and login wait for both control leases before consumin
         try std.testing.expect(connection.sending and !connection.closing);
     }
 }
+
+test "control output waits while the play ring ends partway through a frame" {
+    const Engine = engine.Engine(Endpoint, Observer);
+    const io = std.testing.io;
+    var native: Native = .{};
+    const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
+    var observer: Observer = .{};
+    var catalog: Endpoint.Protocols = .{};
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .output_bytes = 4096, .protocols = &catalog, .observer = &observer });
+    defer {
+        owner.connections[0].receiving = false;
+        owner.connections[0].sending = false;
+        owner.releaseBuffers(0);
+        owner.setHandle(0, null);
+        owner.deinit();
+    }
+    const connection = &owner.connections[0];
+    const handle: network.Handle = .{ .index = 0, .generation = 1 };
+    owner.setHandle(handle.index, handle);
+    connection.protocol = &catalog.values[0];
+    connection.lifecycle = 0xff;
+    connection.state.phase = .play;
+    owner.progress(io);
+    // A frame's first part, all the ring had room for, goes out, and a poll that comes due then
+    // would put its answer inside the frame.
+    owner.writePlayPart(io, handle, "abc", false);
+    owner.sealPlay(io);
+    try std.testing.expectEqualStrings("abc", native.sends[0].?);
+    native.sends[0] = null;
+    native.events[0] = .{ .sent = .{ .handle = handle, .result = .{ .bytes = 3 } } };
+    native.count = 1;
+    try owner.receive(io);
+    observer.configuration_remaining = 1;
+    const expired = std.Io.Clock.now(.awake, io).nanoseconds - 1;
+    connection.poll.deadline = expired;
+    owner.readiness.update(0, expired);
+    for (0..4) |_| owner.progress(io);
+    try std.testing.expect(native.sends[0] == null);
+    try std.testing.expectEqual(@as(usize, 1), observer.configuration_remaining);
+    // The rest of the frame goes first, then the answer.
+    owner.writePlayPart(io, handle, "de", true);
+    owner.sealPlay(io);
+    try std.testing.expectEqualStrings("de", native.sends[0].?);
+    native.sends[0] = null;
+    native.events[0] = .{ .sent = .{ .handle = handle, .result = .{ .bytes = 2 } } };
+    native.count = 1;
+    try owner.receive(io);
+    connection.poll.deadline = expired;
+    owner.readiness.update(0, expired);
+    for (0..4) |_| owner.progress(io);
+    try std.testing.expectEqual(@as(usize, 0), observer.configuration_remaining);
+    try std.testing.expect(native.sends[0] != null);
+}

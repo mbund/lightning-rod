@@ -139,6 +139,9 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             output_read: usize = 0,
             output_sealed: usize = 0,
             output_write: usize = 0,
+            /// The Play ring ends partway through a frame, whose rest the worker writes once there is
+            /// room: nothing else may go on the wire before it.
+            output_split: bool = false,
             active_previous: ?usize = null,
             active_next: ?usize = null,
             active: bool = false,
@@ -730,9 +733,15 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         /// Appends Play output as it goes on the wire, before encryption, no more than `playRoom`
         /// allowed. It is encrypted with every other connection's in `sealPlay`.
         pub fn writePlay(self: *Self, io: std.Io, handle: network.Handle, bytes: []const u8) void {
+            self.writePlayPart(io, handle, bytes, true);
+        }
+
+        /// Part of a frame, the last of it if `ends`: until then, no control output goes.
+        pub fn writePlayPart(self: *Self, io: std.Io, handle: network.Handle, bytes: []const u8, ends: bool) void {
             assert(bytes.len <= self.playRoom(handle).?);
-            if (bytes.len == 0) return;
             const connection = &self.connections[handle.index];
+            connection.output_split = !ends;
+            if (bytes.len == 0) return;
             if (connection.spooling) {
                 // The ring went into the spool sealed, so the spool takes what follows encrypted.
                 assert(connection.output_write == connection.output_read);
@@ -1420,7 +1429,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                         markClosing(connection, .stopping);
                     } else if (connection.disconnecting) {
                         if (connection.output.len == 0) markClosing(connection, .disconnected);
-                    } else if (connection.output.len == 0 and connection.output_read == connection.output_write) {
+                    } else if (connection.output.len == 0 and connection.output_read == connection.output_write and !connection.output_split) {
                         if (!self.reserveControl(index)) {
                             self.wait(index);
                             continue;
@@ -1493,7 +1502,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                 }
 
                 while (!stopping and connection.state.phase != .parked and (connection.state.phase == .play or connection.output.len == 0) and !connection.loan.load(.acquire)) {
-                    if (connection.lifecycle != null and connection.output.len == 0 and connection.output_read == connection.output_write) {
+                    if (connection.lifecycle != null and connection.output.len == 0 and connection.output_read == connection.output_write and !connection.output_split) {
                         if (!connection.status and !self.reserveControl(index)) break;
                         connection.poll_due = false;
                         const response = self.advance(io, connection, .poll) catch |err| {
