@@ -15,6 +15,8 @@ const Reload = @import("reload").Reload;
 const Packets = @import("minecraft_packets").Packets;
 const Input = @import("players").input.Input;
 const Players = @import("players").players.Players;
+pub const Markers = @import("players").markers.Markers;
+const MarkersEnd = @import("players").markers.MarkersEnd;
 pub const Domains = @import("domains").domains.Domains;
 pub const WorldBlocks = @import("world_blocks").WorldBlocks;
 const game_data = @import("game_data");
@@ -180,6 +182,8 @@ const defaults = lightning_rod.plugin.compose(.{
     // Players are entities: they place themselves among them as they come and go.
     lightning_rod.plugin.configured(Entities, Entities.Configuration.forPlayers((Players.Configuration{}).maximum)),
     lightning_rod.plugin.configured(Players, Players.Configuration{}),
+    // What clients have applied, marked before and after what each tick sends them.
+    lightning_rod.plugin.configured(Markers, .{}),
     lightning_rod.plugin.configured(WorldBorder, WorldBorder.Configuration{}),
     lightning_rod.plugin.configured(PlayerStates, PlayerStates.Configuration{}),
     lightning_rod.plugin.configured(Domains, Domains.Configuration{}),
@@ -291,6 +295,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(BlockWrites, .{}),
     // The terrain thread is handed what the tick made once it is all written.
     lightning_rod.plugin.configured(TerrainTickEnd, .{}),
+    lightning_rod.plugin.configured(MarkersEnd, .{}),
 });
 
 pub fn plugins() @TypeOf(defaults) {

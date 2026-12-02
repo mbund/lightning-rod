@@ -6,6 +6,7 @@ pub const player_spatial = @import("player_spatial.zig");
 pub const player_state = @import("player_state.zig");
 pub const chat_session = @import("chat_session.zig");
 pub const players = @import("players.zig");
+pub const markers = @import("markers.zig");
 
 test {
     std.testing.refAllDecls(@This());
