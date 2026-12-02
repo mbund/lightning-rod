@@ -180,16 +180,50 @@ pub const Ticks = struct {
             const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
             if (self.away.remove(awayKey(column)) != null) try self.unloaded(column);
         }
-        for (domains.simulation.started(.readable)) |change| {
-            const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
-            self.queue.open(change.row, column);
-            try self.load(change.row, column, self.away.remove(awayKey(column)) != null);
+        // Most columns have no record: which do is asked for a run of columns at once.
+        var recorded: [probe_max]bool = undefined;
+        var columns: [probe_max]Column = undefined;
+        const coming = domains.simulation.started(.readable);
+        var start: usize = 0;
+        while (start < coming.len) {
+            const some = coming[start..@min(coming.len, start + probe_max)];
+            start += some.len;
+            for (some, columns[0..some.len]) |change, *column| column.* = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
+            try self.probe(columns[0..some.len], recorded[0..some.len]);
+            for (some, columns[0..some.len], recorded[0..some.len]) |change, column, held| {
+                self.queue.open(change.row, column);
+                const was_away = self.away.remove(awayKey(column)) != null;
+                if (held) try self.load(change.row, column, was_away);
+            }
         }
-        for (domains.view.started(.loaded)) |change| {
-            const column: Column = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
-            if (self.rowOf(column) == null) try self.entered(column);
+        const seen = domains.view.started(.loaded);
+        start = 0;
+        while (start < seen.len) {
+            const some = seen[start..@min(seen.len, start + probe_max)];
+            start += some.len;
+            for (some, columns[0..some.len]) |change, *column| column.* = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
+            try self.probe(columns[0..some.len], recorded[0..some.len]);
+            for (some, columns[0..some.len], recorded[0..some.len]) |_, column, held| {
+                if (held and self.rowOf(column) == null) try self.entered(column);
+            }
         }
         for (domains.started(.blocks)) |change| self.queue.setRunning(change.row, true);
+    }
+
+    const probe_max = 192;
+
+    /// Whether each column has a record, in one read of the store.
+    fn probe(self: *Ticks, columns: []const Column, recorded: []bool) !void {
+        assert(columns.len == recorded.len and columns.len <= probe_max);
+        var keys: [probe_max][12]u8 = undefined;
+        var requests: [probe_max]records.Get = undefined;
+        var lengths: [probe_max]?usize = undefined;
+        for (columns, keys[0..columns.len], requests[0..columns.len]) |column, *row_key, *request| {
+            row_key.* = columnKey(column);
+            request.* = .{ .key = row_key, .destination = &.{} };
+        }
+        try self.table().prefixesBatch(requests[0..columns.len], lengths[0..columns.len]);
+        for (lengths[0..columns.len], recorded) |length, *held| held.* = length != null;
     }
 
     /// Ticks after Domains, so they are current, and before what reacts to block changes.
