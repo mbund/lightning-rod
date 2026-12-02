@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .directory = try std.fs.path.join(init.arena.allocator(), &.{ directory, "pack" }) },
     };
     const defaults = lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-        lightning_rod.plugin.configured(Players, .{ .maximum = 1, .render_distance = 2 }),
+        lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 1, .render_distance = 2 }),
         lightning_rod.plugin.configured(vanilla.PlayerStates, .{ .gamemode = .survival }),
     });
     const plugins = lightning_rod.plugin.compose(.{

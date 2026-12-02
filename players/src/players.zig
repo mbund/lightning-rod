@@ -38,6 +38,9 @@ pub const Players = struct {
         spawn: ?minecraft.Position = null,
         spawn_for_player: ?*const fn (*const Player) minecraft.Position = null,
         dig_observers: usize = 16,
+        /// Whether a move too far for a tick is put back, as vanilla's "moved too quickly". Test
+        /// clients that place themselves where they please turn it off.
+        quick_moves_put_back: bool = true,
     };
 
     pub const Stage = player_state.Stage;
@@ -569,6 +572,8 @@ pub const Players = struct {
         const player = &self.records[handle.index];
         if (player.stage != .awaiting_teleport or teleport_id != player.teleport_id) return;
         player.stage = .ready;
+        // handleAcceptTeleport: moves are measured from where it was sent.
+        player.first_good = player.position;
         player.settled_life = player.life;
         player.arrivals +%= 1;
     }
@@ -695,6 +700,23 @@ pub const Players = struct {
             player.revision += 1;
             if (self.movement_observer) |observer| try observer.vtable.call(observer.context, handle, accepted);
             return;
+        }
+        if (accepted.position != null and player.first_good != null and self.config.quick_moves_put_back) {
+            const position = accepted.position.?;
+            const first_good = player.first_good.?;
+            // handleMovePlayer: a move longer than ten blocks a move packet this tick, from where
+            // the tick began, is put back where the player was. More than five packets a tick
+            // count as one.
+            player.move_packets += 1;
+            const packets: f64 = if (player.move_packets > 5) 1 else @floatFromInt(player.move_packets);
+            const dx = position.x - first_good.x;
+            const dy = position.y - first_good.y;
+            const dz = position.z - first_good.z;
+            if (dx * dx + dy * dy + dz * dz > 100 * packets) {
+                std.log.warn("event=player_moved_too_quickly player={d} x={d:.2} y={d:.2} z={d:.2}", .{ handle.index, dx, dy, dz });
+                try self.teleport(player, player.world, player.position, player.rotation);
+                return;
+            }
         }
         // ServerPlayer.lastKnownClientMovement: what this packet moved, nothing for one that
         // only turns.
@@ -844,6 +866,14 @@ pub const Players = struct {
             const player = &self.records[index];
             const handle = player.handle orelse continue;
             if (player.configuring) continue;
+            // resetPosition: the next tick's moves are measured from here.
+            player.first_good = player.position;
+            player.move_packets = 0;
+            // A teleport unconfirmed 20 ticks on is sent again, as a new one.
+            if (player.stage == .awaiting_teleport and self.ticks - player.teleport_tick > 20) {
+                player.teleport_id = if (player.teleport_id == std.math.maxInt(i32)) 1 else player.teleport_id + 1;
+                player.stage = .teleport;
+            }
 
             while (player.stage != .ready) {
                 if (player.stage == .awaiting_teleport) break;
@@ -864,6 +894,7 @@ pub const Players = struct {
                     if (self.teleport_gate) |gate| if (!gate.vtable.ready(gate.context, player)) break;
                     if (!self.sendPacket(writeTeleport, player.protocol, handle, .{ player.teleport_id, player.position, player.rotation })) break;
                     player.stage = .awaiting_teleport;
+                    player.teleport_tick = self.ticks;
                     continue;
                 }
 
@@ -1204,11 +1235,14 @@ test "disconnect stages player state until the next complete checkpoint" {
         try players.onLifecycle(&.{joined});
         try std.testing.expectEqualDeep(if (previous_save) InitialSpawn.select(&records[0]) else players.config.spawn orelse default_spawn, records[0].position);
         records[0].stage = .ready;
+        // As the teleport that places a joining player is confirmed.
+        records[0].first_good = records[0].position;
         if (previous_save) try players.checkpoint(space);
         _ = try store.commit(1);
         try store.waitDurable(store.lastCommit());
 
-        const position: minecraft.Position = .{ .x = 100, .y = 70, .z = -32 };
+        const start = records[0].position;
+        const position: minecraft.Position = .{ .x = start.x + 3, .y = start.y + 5, .z = start.z - 2 };
         const rotation: minecraft.Rotation = .{ .yaw = 45, .pitch = 30 };
         try players.applyMovement(handle, .{ .position = position, .rotation = rotation, .on_ground = true, .horizontal_collision = false });
         try players.onLifecycle(&.{.{ .left = handle }});
@@ -1355,6 +1389,57 @@ test "rotation validation precedes movement and normalizes movement teleports an
     try persistent_records.Table.init(space, table_resources).put(&key, &older);
     records[0] = .{};
     try std.testing.expectError(error.UnsupportedPlayerRecord, players.onLifecycle(&.{joined}));
+}
+
+test "a move too far from where the tick began is put back, as vanilla's moved too quickly" {
+    const table_resources = try persistent_records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
+    defer table_resources.deinit();
+    var record_workspaces: persistent_records.Workspaces = .{ .resources = table_resources };
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_bytes: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/quick", .{directory.sub_path});
+    var store = try lightning_rod.storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const transaction = store.transaction();
+    defer transaction.fail();
+    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds") });
+    const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
+    const handle: sessions.Handle = .{ .index = 0, .generation = 1 };
+    var records: [1]Players.Player = .{.{ .handle = handle, .uuid = 1, .world = world, .name = @splat(0), .stage = .ready, .position = .{ .x = 5, .y = 65, .z = 0.5 }, .first_good = .{ .x = 5, .y = 65, .z = 0.5 } }};
+    var no_sessions: sessions.Service = undefined;
+    no_sessions.profiles = &.{};
+    var players: Players = .{
+        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try transaction.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined },
+        .config = .{},
+        .spawn_world = world,
+        .records = &records,
+        .dig_handlers = &.{},
+    };
+    try players.initIndexes(arena.allocator());
+    try players.rebuildIndexes();
+    // Four blocks a packet: the k-th is 4k from where the tick began, within ten blocks a packet
+    // up to the fifth. The sixth counts as one packet, so it is too far.
+    for (1..7) |k| {
+        const step: f64 = @floatFromInt(4 * k);
+        try players.applyMovement(handle, .{ .position = .{ .x = 5 + step, .y = 65, .z = 0.5 }, .on_ground = true, .horizontal_collision = false });
+        if (k < 6) {
+            try std.testing.expectEqual(5 + step, records[0].position.x);
+            try std.testing.expectEqual(Players.Stage.ready, records[0].stage);
+        } else {
+            try std.testing.expectEqual(@as(f64, 25), records[0].position.x);
+            try std.testing.expectEqual(Players.Stage.teleport, records[0].stage);
+        }
+    }
+    // The next tick measures from where the player is, and a single long step is put back too.
+    records[0].stage = .ready;
+    records[0].first_good = records[0].position;
+    records[0].move_packets = 0;
+    try players.applyMovement(handle, .{ .position = .{ .x = 25, .y = 65 + 10.5, .z = 0.5 }, .on_ground = true, .horizontal_collision = false });
+    try std.testing.expectEqual(@as(f64, 65), records[0].position.y);
+    try std.testing.expectEqual(Players.Stage.teleport, records[0].stage);
 }
 
 test "lifecycle batches preserve saved state and leave rejoin ordering" {

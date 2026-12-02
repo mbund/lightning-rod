@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     const operators = e2e.profile.aliceOperator();
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = 2, .render_distance = 2, .spawn_for_player = spawn }),
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 2, .render_distance = 2, .spawn_for_player = spawn }),
             lightning_rod.plugin.configured(Operators, .{ .operators = &operators }),
         }),
         lightning_rod.plugin.configured(RegionDebug, .{}),

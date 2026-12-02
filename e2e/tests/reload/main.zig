@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
             lightning_rod.plugin.configured(commands.Commands, .{
                 .permission_policy = commands.Policy.init(&permissions, Permissions.allows),
             }),
-            lightning_rod.plugin.configured(Players, Players.Configuration{ .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, Players.Configuration{ .quick_moves_put_back = false, .render_distance = 2 }),
             lightning_rod.plugin.configured(vanilla.PlayerStates, .{ .gamemode = if (std.mem.eql(u8, args.fixture, "reload_creative")) .creative else .survival }),
         }),
         lightning_rod.plugin.configured(e2e.Inventory, .{ .starting_bread = 17 }),

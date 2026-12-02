@@ -11,7 +11,7 @@ const e2e = @import("e2e");
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = 1, .render_distance = 2, .spawn = .{ .x = 20.5, .y = 17, .z = 20.5 } }),
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 1, .render_distance = 2, .spawn = .{ .x = 20.5, .y = 17, .z = 20.5 } }),
             lightning_rod.plugin.configured(vanilla.Flat, .{ .biomes = biomePattern }),
         }),
         lightning_rod.plugin.configured(Probe, .{}),

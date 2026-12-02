@@ -9,7 +9,7 @@ const Reload = @import("reload").Reload;
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = 2, .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 2, .render_distance = 2 }),
         }),
         lightning_rod.plugin.configured(Probe, .{}),
     });

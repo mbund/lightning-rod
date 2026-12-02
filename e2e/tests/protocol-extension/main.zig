@@ -64,7 +64,7 @@ pub fn main(init: std.process.Init) !void {
     const gameplay_plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(vanilla.plugins(), .{
             lightning_rod.plugin.configured(WorldProvider, WorldProvider.Configuration{}),
-            lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = maximum_players, .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, Players.Configuration{ .quick_moves_put_back = false, .maximum = maximum_players, .render_distance = 2 }),
         }),
         lightning_rod.plugin.configured(e2e_control.Control, .{}),
     });

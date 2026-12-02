@@ -13,7 +13,7 @@ pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
             // Two share a boat in boats-pair.
-            lightning_rod.plugin.configured(Players, .{ .maximum = 2, .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 2, .render_distance = 2 }),
             lightning_rod.plugin.configured(Operators, Operators.Configuration{ .operators = &operators }),
         }),
         lightning_rod.plugin.configured(Scene, .{ .arrival = std.meta.stringToEnum(Scene.Arrival, args.fixture) orelse .nothing }),

@@ -14,7 +14,7 @@ const e2e = @import("e2e");
 
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
-        lightning_rod.plugin.replace(e2e.profile.plugins(), .{lightning_rod.plugin.configured(Players, .{ .maximum = 1, .render_distance = 4 })}),
+        lightning_rod.plugin.replace(e2e.profile.plugins(), .{lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 1, .render_distance = 4 })}),
         lightning_rod.plugin.configured(Probe, .{}),
     });
     try e2e.profile.run(init, plugins, .{ .reload_executable = "/proc/self/exe" });

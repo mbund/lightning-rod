@@ -41,6 +41,13 @@ pub const Player = struct {
     known_movement: [3]f64 = @splat(0),
     /// Whether a move packet came this client tick.
     moved: bool = false,
+    /// Where the player stood as this tick's packets began, and the move packets since: what
+    /// ServerGamePacketListenerImpl.resetPosition keeps to tell a move too quick.
+    /// None until a tick or a confirmed teleport says, as for a player brought over by a reload.
+    first_good: ?minecraft.Position = null,
+    move_packets: u32 = 0,
+    /// The tick the last teleport was sent in, which is sent again 20 ticks on, unconfirmed.
+    teleport_tick: u64 = 0,
     /// The client ticks it ended since it began playing, as its ServerboundClientTickEndPacket
     /// says: what clients that compute entities themselves stepped them by.
     client_ticks: u64 = 0,

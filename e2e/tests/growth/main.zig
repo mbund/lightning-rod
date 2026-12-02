@@ -8,7 +8,7 @@ const Players = @import("players").players.Players;
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = 1, .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 1, .render_distance = 2 }),
             // Noon without a cycle, so the sky lights the grass the whole run.
             lightning_rod.plugin.configured(vanilla.Time, .{ .day_time = 6000, .daylight_cycle = false }),
             // Eighty-five times vanilla's rate, so a run sees growth in seconds.

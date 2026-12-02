@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
     const kind = std.meta.stringToEnum(Scene.Kind, args.fixture) orelse return error.UnknownFixture;
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = 1, .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 1, .render_distance = 2 }),
         }),
         lightning_rod.plugin.configured(Scene, .{ .kind = kind }),
         lightning_rod.plugin.configured(e2e.EntityTrace, .{ .directory = init.environ_map.get("LIGHTNING_ROD_METRICS_DIRECTORY") }),

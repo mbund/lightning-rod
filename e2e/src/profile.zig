@@ -29,7 +29,8 @@ pub const Arguments = struct { fixture: []const u8 = "", port: u16 = 0 };
 
 pub fn plugins() @TypeOf(vanilla.plugins()) {
     return lightning_rod.plugin.replace(vanilla.plugins(), .{
-        lightning_rod.plugin.configured(Players, .{ .render_distance = 2 }),
+        // Fixtures place their clients where they please, further than a tick may move.
+        lightning_rod.plugin.configured(Players, .{ .render_distance = 2, .quick_moves_put_back = false }),
         lightning_rod.plugin.configured(vanilla.Spawn, .{ .radius = 0 }),
     });
 }

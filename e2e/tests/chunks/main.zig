@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     // Isolation matches the smaller radius its fixture asks for.
     const distance: i32 = if (std.mem.eql(u8, args.fixture, "registry")) 2 else if (std.mem.eql(u8, args.fixture, "isolation")) 12 else 32;
     const terrain_plugins = lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-        lightning_rod.plugin.configured(Players, Players.Configuration{ .render_distance = distance, .spawn_for_player = spawn }),
+        lightning_rod.plugin.configured(Players, Players.Configuration{ .quick_moves_put_back = false, .render_distance = distance, .spawn_for_player = spawn }),
         lightning_rod.plugin.configured(vanilla.Flat, .{ .biomes = biomePattern }),
     });
     if (std.mem.eql(u8, args.fixture, "simulations")) {

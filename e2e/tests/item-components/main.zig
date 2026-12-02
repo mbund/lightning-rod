@@ -11,7 +11,7 @@ const sessions = @import("sessions");
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(lightning_rod.plugin.remove(e2e.profile.plugins(), vanilla.Lore), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = 2, .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 2, .render_distance = 2 }),
         }),
         lightning_rod.plugin.configured(Economy, .{}),
         lightning_rod.plugin.configured(PriceLore, .{}),

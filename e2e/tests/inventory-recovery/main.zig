@@ -8,7 +8,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try e2e.profile.arguments(init);
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(Players, Players.Configuration{ .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, Players.Configuration{ .quick_moves_put_back = false, .render_distance = 2 }),
             lightning_rod.plugin.configured(vanilla.PlayerStates, .{ .gamemode = if (std.mem.eql(u8, args.fixture, "inventory_creative")) .creative else .survival }),
         }),
         lightning_rod.plugin.configured(e2e.Inventory, .{ .starting_bread = 17 }),

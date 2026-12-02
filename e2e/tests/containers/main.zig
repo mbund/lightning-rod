@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
     const mode: Mode = if (std.mem.startsWith(u8, args.fixture, "chests")) .chests else if (std.mem.startsWith(u8, args.fixture, "furnace")) .furnace else .crafting;
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = if (mode == .chests) 2 else 1, .render_distance = 2 }),
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = if (mode == .chests) 2 else 1, .render_distance = 2 }),
             lightning_rod.plugin.configured(vanilla.PlayerStates, .{ .gamemode = .survival }),
         }),
         lightning_rod.plugin.configured(Probe, .{ .mode = mode, .fuel_callback = std.mem.eql(u8, args.fixture, "furnace-callback") }),
