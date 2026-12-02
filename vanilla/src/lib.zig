@@ -144,6 +144,7 @@ pub const container_storage = @import("vanilla_containers").containers;
 pub const furnace_state = @import("vanilla_containers").furnace;
 pub const content_components = @import("vanilla_definitions").content_components;
 pub const Containers = @import("vanilla_containers").containers.Containers;
+pub const FurnaceTicks = @import("vanilla_containers").containers.FurnaceTicks;
 pub const Doors = @import("vanilla_blocks").doors.Doors;
 pub const Equipment = @import("vanilla_equipment").equipment.Equipment;
 pub const item = @import("vanilla_item_entities").item;
@@ -270,6 +271,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Ranged, .{}),
     lightning_rod.plugin.configured(MobInteraction, MobInteraction.Configuration{}),
     lightning_rod.plugin.configured(EntityTicks, .{}),
+    // Block entities after entities, as ServerLevel.tickBlockEntities follows them.
+    lightning_rod.plugin.configured(FurnaceTicks, .{}),
     lightning_rod.plugin.configured(TrackingPass, .{}),
     lightning_rod.plugin.configured(ProjectileReplication, .{}),
     lightning_rod.plugin.configured(ExperienceReplication, .{}),

@@ -44,6 +44,11 @@ pub const Key = struct {
         return bytes;
     }
 
+    /// The key as one number, its world, then x, y and z.
+    pub fn place(self: Key) u128 {
+        return std.mem.readInt(u128, &self.encode(), .big);
+    }
+
     pub fn decode(bytes: []const u8) !Key {
         if (bytes.len != 16) return error.CorruptContainer;
         return .{ .world = std.mem.readInt(u32, bytes[0..4], .big), .position = .{
@@ -70,7 +75,13 @@ const chest_block = game_data.registry.block_state_to_block[game_data.registry.b
 pub const Containers = struct {
     pub const id = "minecraft:containers";
     pub const minimum_inventory_cache_slots = menu_click.maximum_slots;
-    pub const Configuration = struct { active_furnaces: usize = 256, reward_records: usize = 64 };
+    pub const Configuration = struct {
+        /// Memory lit furnaces live in, an owner's budget (about 600 a page of 64 KB): past it a
+        /// furnace being lit waits, its menu refusing the move, until another goes out.
+        furnace_memory: usize = 4 * 1024 * 1024,
+        reward_records: usize = 64,
+    };
+    pub const Pages = lightning_rod.system.Pages(64 * 1024);
     pub const Dependencies = struct {
         definitions: *Blocks,
         furnaces: *Furnaces,
@@ -142,7 +153,9 @@ pub const Containers = struct {
     };
     const Watch = struct { owner: u128 = 0, slots: [54]u16 = undefined, dirty: u64 = 0, users: usize = 0 };
 
-    pub const Resident = struct { key: Key, state: furnace.State };
+    /// A lit furnace, in the order furnaces were lit, as vanilla's block entity tickers are.
+    /// One gone out stays where it is until the tick's end closes the gap.
+    pub const Resident = struct { key: Key, state: furnace.State, gone: bool = false };
 
     allocator: std.mem.Allocator,
     content_memory: std.heap.ArenaAllocator,
@@ -155,11 +168,12 @@ pub const Containers = struct {
     reward_ids: [][32]u8,
     reward_lookup: std.AutoHashMapUnmanaged([32]u8, usize) = .empty,
     reward_epoch: u64 = 0,
-    active: []Resident,
-    saved: []Key,
-    saved_count: usize = 0,
+    furnace_pool: Pages.Pool,
+    active: Pages.Array(Resident),
+    /// Lit furnaces, not counting those gone out this tick.
     active_count: usize = 0,
-    active_index: std.AutoHashMapUnmanaged(Key, usize) = .empty,
+    /// Where each lit furnace is in `active`, by its place.
+    active_index: lightning_rod.system.Sorted(Pages, u128, u32),
     views: []View,
     opened: lightning_rod.system.IndexSet,
     watches: []Watch,
@@ -197,7 +211,7 @@ pub const Containers = struct {
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Containers {
-        if (config.active_furnaces == 0 or config.reward_records == 0) return error.InvalidConfiguration;
+        if (config.furnace_memory < 2 * Pages.page_bytes or config.reward_records == 0) return error.InvalidConfiguration;
         assert(deps.inventories.cache.entries.len >= minimum_inventory_cache_slots);
         if (deps.inventories.cache.entries.len < minimum_inventory_cache_slots) return error.InventoryCacheTooSmall;
         const self = try allocator.create(Containers);
@@ -217,8 +231,9 @@ pub const Containers = struct {
             }),
             .reward_amounts = &.{},
             .reward_ids = &.{},
-            .active = try allocator.alloc(Resident, config.active_furnaces),
-            .saved = try allocator.alloc(Key, config.active_furnaces),
+            .furnace_pool = undefined,
+            .active = undefined,
+            .active_index = undefined,
             .views = try allocator.alloc(View, deps.players.records.len),
             .opened = try lightning_rod.system.IndexSet.init(allocator, deps.players.records.len),
             .watches = try allocator.alloc(Watch, try std.math.mul(usize, deps.players.records.len, 3)),
@@ -229,7 +244,9 @@ pub const Containers = struct {
         @memset(self.views, .{});
         @memset(self.watches, .{});
         try self.watch_index.ensureTotalCapacity(allocator, @intCast(self.watches.len));
-        try self.active_index.ensureTotalCapacity(allocator, @intCast(self.active.len));
+        self.furnace_pool = try .init(allocator, config.furnace_memory);
+        self.active = try .init(allocator, &self.furnace_pool);
+        self.active_index = try .init(allocator, &self.furnace_pool);
         self.chest_tick = try deps.ticks.register("minecraft:chest", .block, .init(Containers, self, recheckOpeners));
         try deps.world_blocks.onEvent(chest_block, .init(Containers, self, lidMoved));
         for ([_]u16{ self.states.chests[0][0][0], self.states.furnaces[0][0], self.states.crafting }) |state| {
@@ -255,12 +272,9 @@ pub const Containers = struct {
             for (entries[0..batch.count]) |entry| {
                 const key = try Key.decode(entry.key[0..entry.key_len]);
                 const value = try furnace.State.decode(entry.value[0..entry.value_len]);
-                assert(!self.active_index.contains(key));
-                const index = self.active_count;
-                if (!self.activate(key)) return error.FurnaceCapacity;
-                self.active[index].state = value;
-                self.saved[self.saved_count] = key;
-                self.saved_count += 1;
+                assert(self.active_index.get(key.place()) == null);
+                if (!try self.activate(key)) return error.FurnaceMemory;
+                self.active.at(self.active.len - 1).state = value;
             }
             if (!batch.more) break;
         }
@@ -274,25 +288,52 @@ pub const Containers = struct {
 
     pub fn furnaceState(self: *const Containers, world: u32, position: chunks.Position) furnace.State {
         const key: Key = .{ .world = world, .position = position };
-        return if (self.active_index.get(key)) |index| self.active[index].state else .{};
+        return if (@constCast(&self.active_index).get(key.place())) |index| self.active.at(index.*).state else .{};
     }
 
-    pub fn activate(self: *Containers, key: Key) bool {
-        if (self.active_index.contains(key)) return true;
-        if (self.active_count == self.active.len) return false;
-        self.active[self.active_count] = .{ .key = key, .state = .{ .active = true } };
-        self.active_index.putAssumeCapacityNoClobber(key, self.active_count);
+    pub fn isLit(self: *Containers, key: Key) bool {
+        return self.active_index.get(key.place()) != null;
+    }
+
+    /// Whether memory holds one more lit furnace, its place and its entry in the index.
+    fn furnaceRoom(self: *const Containers) bool {
+        return self.furnace_pool.freeCount() >= 2;
+    }
+
+    /// Lights a furnace at the end of the list, false when memory holds no more.
+    pub fn activate(self: *Containers, key: Key) !bool {
+        if (self.active_index.get(key.place()) != null) return true;
+        if (!self.furnaceRoom()) return false;
+        const index = try self.active.append(.{ .key = key, .state = .{ .active = true } });
+        assert(try self.active_index.add(key.place(), @intCast(index)));
         self.active_count += 1;
         return true;
     }
 
-    pub fn deactivate(self: *Containers, key: Key) void {
-        const removed = self.active_index.fetchRemove(key) orelse return;
+    /// A furnace goes out: its record goes, and its place in the list once the tick ends.
+    pub fn deactivate(self: *Containers, key: Key) !void {
+        const index = self.active_index.remove(key.place()) orelse return;
+        self.active.at(index).gone = true;
         self.active_count -= 1;
-        if (removed.value < self.active_count) {
-            self.active[removed.value] = self.active[self.active_count];
-            self.active_index.getPtr(self.active[removed.value].key).?.* = removed.value;
+        var encoded = key.encode();
+        try self.table.put(&encoded, null);
+    }
+
+    /// Closes the gaps furnaces gone out left, the rest keeping their order.
+    pub fn compactFurnaces(self: *Containers) void {
+        if (self.active_count == self.active.len) return;
+        var kept: usize = 0;
+        for (0..self.active.len) |index| {
+            const resident = self.active.at(index).*;
+            if (resident.gone) continue;
+            if (kept != index) {
+                self.active.at(kept).* = resident;
+                self.active_index.get(resident.key.place()).?.* = @intCast(kept);
+            }
+            kept += 1;
         }
+        assert(kept == self.active_count);
+        self.active.shrink(kept);
     }
 
     pub const Reward = struct {
@@ -498,7 +539,7 @@ pub const Containers = struct {
                     const committed = try self.deps.inventories.editMany(edits[0..drops]);
                     assert(committed);
                 }
-                if (kind != .chest) self.deactivate(key);
+                if (kind != .chest) try self.deactivate(key);
                 const partner = if (kind == .chest) self.states.partner(request.state, key.position) else null;
                 const other = if (partner) |position| (try self.deps.world_blocks.read(1, key.world, .{position}))[0] else 0;
                 try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = 0 }}, .{});
@@ -681,10 +722,10 @@ pub const Containers = struct {
             }
         };
         var wake = false;
-        if (view.kind == .furnace and !self.active_index.contains(view.key) and next[0] != null and next[1] != null) {
+        if (view.kind == .furnace and !self.isLit(view.key) and next[0] != null and next[1] != null) {
             const source_kind = try self.deps.inventory.deps.items.kind(next[0].?);
             wake = self.deps.furnaces.table.recipes[source_kind] != null and (try self.fuelProperties(view.key, next[0..3].*)).ticks != 0;
-            if (wake and self.active_count == self.active.len) {
+            if (wake and !self.furnaceRoom()) {
                 view.drag = previous;
                 return;
             }
@@ -711,7 +752,7 @@ pub const Containers = struct {
         self.deps.inventory.changed(index);
         if (reward_plan) |plan| try self.claim(view.key, .{ player.position.x, player.position.y, player.position.z }, plan);
         if (wake) {
-            const activated = self.activate(view.key);
+            const activated = try self.activate(view.key);
             assert(activated);
         }
     }
@@ -732,10 +773,10 @@ pub const Containers = struct {
         const result = try recipe_placement.place(self.deps.inventory.deps.items, table, recipe, next[0..count], grid, if (recipe.furnace) 1 else 3, view.container_slots, all);
         if (result == .blocked) return result;
         var wake = false;
-        if (recipe.furnace and next[0] != null and next[1] != null and !self.active_index.contains(view.key)) {
+        if (recipe.furnace and next[0] != null and next[1] != null and !self.isLit(view.key)) {
             const input = try self.deps.inventory.deps.items.kind(next[0].?);
             wake = self.deps.furnaces.table.recipes[input] != null and (try self.fuelProperties(view.key, next[0..3].*)).ticks != 0;
-            if (wake and self.active_count == self.active.len) return .blocked;
+            if (wake and !self.furnaceRoom()) return .blocked;
         }
         var edits: [menu_click.maximum_slots]inventories.Edit = undefined;
         var changed: usize = 0;
@@ -746,7 +787,7 @@ pub const Containers = struct {
         }
         if (!try self.deps.inventories.editMany(edits[0..changed])) return .blocked;
         if (wake) {
-            const activated = self.activate(view.key);
+            const activated = try self.activate(view.key);
             assert(activated);
         }
         view.dirty = true;
@@ -766,8 +807,8 @@ pub const Containers = struct {
         return dx * dx + dy * dy + dz * dz <= 64;
     }
 
+    /// Menus, as each player's turn has them. Furnaces tick in `FurnaceTicks`, after entities.
     pub fn tick(self: *Containers) !void {
-        try furnace.tick(self);
         var offset: usize = 0;
         while (offset < self.opened.values().len) {
             const index = self.opened.values()[offset];
@@ -910,17 +951,9 @@ pub const Containers = struct {
         var writes: [records.Table.write_batch_size]records.Write = undefined;
         var count: usize = 0;
         errdefer self.deps.storage.fail();
-        for (self.saved[0..self.saved_count]) |key| {
-            if (self.active_index.contains(key)) continue;
-            keys[count] = key.encode();
-            writes[count] = .{ .key = &keys[count], .value = null };
-            count += 1;
-            if (count == writes.len) {
-                try self.table.putBatch(writes[0..count]);
-                count = 0;
-            }
-        }
-        for (self.active[0..self.active_count]) |entry| {
+        for (0..self.active.len) |index| {
+            const entry = self.active.at(index).*;
+            if (entry.gone) continue;
             keys[count] = entry.key.encode();
             entry.state.encode(&values[count]);
             writes[count] = .{ .key = &keys[count], .value = &values[count] };
@@ -931,8 +964,6 @@ pub const Containers = struct {
             }
         }
         if (count != 0) try self.table.putBatch(writes[0..count]);
-        for (self.active[0..self.active_count], self.saved[0..self.active_count]) |entry, *key| key.* = entry.key;
-        self.saved_count = self.active_count;
     }
 };
 
@@ -976,5 +1007,24 @@ pub const Persistence = struct {
             .states = .{ .space = space, .directory = root, .root_offset = 8, .resources = workspaces.resources },
             .rewards = .{ .space = space, .directory = root, .root_offset = 16, .resources = workspaces.resources },
         };
+    }
+};
+
+/// Lit furnaces, as vanilla ticks block entities: after entities, in the order they were lit.
+pub const FurnaceTicks = struct {
+    pub const id = "minecraft:furnace_ticks";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct { containers: *Containers };
+
+    containers: *Containers,
+
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*FurnaceTicks {
+        const self = try allocator.create(FurnaceTicks);
+        self.* = .{ .containers = deps.containers };
+        return self;
+    }
+
+    pub fn tick(self: *FurnaceTicks) !void {
+        try furnace.tick(self.containers);
     }
 };

@@ -48,22 +48,24 @@ pub const State = struct {
 
 const batch_size = 32;
 
+/// Lit furnaces in the order they were lit, as vanilla's block entity tickers, each where blocks
+/// tick. Those lit as this runs wait for the next tick, as vanilla's pending tickers do.
 pub fn tick(self: *containers.Containers) !void {
-    const capacity = @min(batch_size, self.active.len, self.deps.inventories.cache.entries.len / 3);
+    const capacity = @min(batch_size, self.deps.inventories.cache.entries.len / 3);
     std.debug.assert(capacity > 0);
-    var end = self.active_count;
-    while (end > 0) {
-        const begin = end - @min(end, capacity);
+    const end = self.active.len;
+    var next_index: usize = 0;
+    while (next_index < end) {
         var keys: [batch_size]containers.Key = undefined;
-
         var count: usize = 0;
-        for (self.active[begin..end]) |resident| {
+        while (count < capacity and next_index < end) : (next_index += 1) {
+            const resident = self.active.at(next_index).*;
+            if (resident.gone) continue;
             const key = resident.key;
             if (!self.deps.domains.ticksBlocks(.{ .world = key.world, .x = key.position.x >> 4, .z = key.position.z >> 4 })) continue;
             keys[count] = key;
             count += 1;
         }
-        end = begin;
         if (count == 0) continue;
         var block_states: [batch_size]u16 = undefined;
         for (keys[0..count], block_states[0..count]) |key, *state| state.* = (try self.deps.world_blocks.read(1, key.world, .{key.position}))[0];
@@ -80,15 +82,15 @@ pub fn tick(self: *containers.Containers) !void {
         var lit_edits: [batch_size]Edit = undefined;
         var lit_count: usize = 0;
         errdefer self.deps.storage.fail();
-        for (0..count) |offset| {
-            const index = count - 1 - offset;
+        for (0..count) |index| {
             const key = keys[index];
             const block = block_states[index];
             if (self.states.kind(block) != .furnace) {
-                self.deactivate(key);
+                try self.deactivate(key);
                 continue;
             }
-            var state = self.active[self.active_index.get(key).?].state;
+            const resident = self.active.at(self.active_index.get(key.place()).?.*);
+            var state = resident.state;
             const old = contents[index * 3 ..][0..3];
             const next = try advance(self, key, &state, old.*);
             for (slots[index * 3 ..][0..3], old, next) |slot, previous, stack| {
@@ -105,7 +107,7 @@ pub fn tick(self: *containers.Containers) !void {
                 lit_count += 1;
             }
             state.active = lit or state.cook != 0;
-            if (state.active) self.active[self.active_index.get(key).?].state = state else self.deactivate(key);
+            if (state.active) resident.state = state else try self.deactivate(key);
         }
         if (edited != 0) {
             const committed = try self.deps.inventories.editMany(edits[0..edited]);
@@ -113,6 +115,7 @@ pub fn tick(self: *containers.Containers) !void {
         }
         for (lit_worlds[0..lit_count], lit_edits[0..lit_count]) |world, edit| try self.deps.world_blocks.set(world, &.{edit}, .{});
     }
+    self.compactFurnaces();
 }
 
 fn advance(self: *containers.Containers, key: containers.Key, state: *State, contents: [3]inventories.Contents) ![3]?inventories.Stack {

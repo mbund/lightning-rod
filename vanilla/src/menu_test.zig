@@ -700,7 +700,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
     // Orbs hear of the columns that load, and of those that tick, from the first tick on.
     domains.tick();
     try entity_columns.tick();
-    return Containers.init(allocator, std.testing.io, .{ .active_furnaces = 8 }, .{
+    return Containers.init(allocator, std.testing.io, .{}, .{
         .definitions = fixture.definitions.blocks,
         .furnaces = fixture.definitions.furnaces,
         .experience = experience,
@@ -720,6 +720,53 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .storage = try store.openSpace("containers"),
         .record_workspaces = resources,
     });
+}
+
+test "lit furnaces past what a fixed list held all burn, and keep the order they were lit in" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/furnaces", .{directory.sub_path});
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
+    defer fixture.service.deinit();
+    const containers = try blockContainers(allocator, &store, &registry, fixture);
+    const north = containers.states.furnaces[0];
+    const iron = try fixture.items.define("minecraft:raw_iron");
+    const coal = try fixture.items.define("minecraft:coal");
+    // More than the 256 a fixed list once held, all in the column the player ticks.
+    var keys: [300]ContainerKey = undefined;
+    for (&keys, 0..) |*key, index| {
+        key.* = .{ .world = fixture.players.records[0].world, .position = .{ .x = @intCast(1 + index % 15), .y = @intCast(1 + index / 225), .z = @intCast(index / 15 % 15) } };
+        try containers.deps.chunks.setBlock(key.world, key.position, north[0]);
+        try std.testing.expect(try fixture.ownership.editMany(&.{
+            .{ .slot = .{ .owner = key.owner(), .index = 0 }, .revision = 0, .stack = .{ .item = iron, .count = 2 } },
+            .{ .slot = .{ .owner = key.owner(), .index = 1 }, .revision = 0, .stack = .{ .item = coal, .count = 1 } },
+        }));
+        try std.testing.expect(try containers.activate(key.*));
+    }
+    try furnace.tick(containers);
+    for (keys) |key| try std.testing.expectEqual(@as(u32, 1), containers.furnaceState(key.world, key.position).cook);
+    // Three go out: the rest keep their order, and one lit again comes last.
+    for ([_]usize{ 299, 10, 150 }) |gone| try containers.deactivate(keys[gone]);
+    containers.compactFurnaces();
+    try std.testing.expectEqual(@as(usize, 297), containers.active.len);
+    try std.testing.expect(try containers.activate(keys[10]));
+    var at: usize = 0;
+    for (keys, 0..) |key, index| {
+        if (index == 10 or index == 150 or index == 299) continue;
+        try std.testing.expectEqual(key, containers.active.at(at).key);
+        at += 1;
+    }
+    try std.testing.expectEqual(keys[10], containers.active.at(at).key);
+    try std.testing.expectEqual(@as(usize, 298), containers.active_count);
 }
 
 test "furnaces preserve exact cooking fuel and light transitions across durable restart" {
@@ -754,7 +801,7 @@ test "furnaces preserve exact cooking fuel and light transitions across durable 
                     .{ .slot = .{ .owner = next.owner(), .index = 0 }, .revision = 0, .stack = .{ .item = iron, .count = 2 } },
                     .{ .slot = .{ .owner = next.owner(), .index = 1 }, .revision = 0, .stack = .{ .item = coal, .count = 1 } },
                 }));
-                try std.testing.expect(containers.activate(next));
+                try std.testing.expect(try containers.activate(next));
             }
             for (0..73) |_| try furnace.tick(containers);
             const value = containers.furnaceState(key.world, key.position);
@@ -1139,7 +1186,7 @@ test "interrupted container saves recover a complete ownership snapshot" {
             var edits: [initial_slots.len]inventories.Edit = undefined;
             for (initial_slots, stacks, &edits) |slot, stack, *edit| edit.* = .{ .slot = slot, .revision = (try fixture.ownership.get(slot)).revision, .stack = stack };
             try std.testing.expect(try fixture.ownership.editMany(&edits));
-            try std.testing.expect(containers.activate(furnace_key));
+            try std.testing.expect(try containers.activate(furnace_key));
             for (0..73) |_| try furnace.tick(containers);
             saved_burn = containers.furnaceState(furnace_key.world, furnace_key.position).burn_left;
             _ = try checkpointMenus(fixture, containers, &store);
@@ -1535,7 +1582,7 @@ test "component smelting preserves identity stack limits and blocked inventories
                 edits[index * 3 + 2] = .{ .slot = Containers.slot(key.world, key.position, 2), .revision = 0, .stack = output };
             }
             try std.testing.expect(try fixture.ownership.editMany(&edits));
-            for (keys) |key| try std.testing.expect(containers.activate(key));
+            for (keys) |key| try std.testing.expect(try containers.activate(key));
         }
         bounded.fail_index = bounded.alloc_index;
         if (phase == 0) {
@@ -1625,7 +1672,7 @@ test "furnace mechanics use configured fuels remainders and completion rules" {
             edits[index * 2 + 1] = .{ .slot = Containers.slot(key.world, key.position, 1), .revision = 0, .stack = .{ .item = try fixture.items.define(fuel_name), .count = 1 } };
         }
         try std.testing.expect(try fixture.ownership.editMany(&edits));
-        for (keys) |key| try std.testing.expect(containers.activate(key));
+        for (keys) |key| try std.testing.expect(try containers.activate(key));
         bounded.fail_index = bounded.alloc_index;
         for (0..cooking_ticks * 2) |_| try furnace.tick(containers);
         const custom_fuel = (try fixture.ownership.get(Containers.slot(keys[0].world, keys[0].position, 1))).stack.?;
