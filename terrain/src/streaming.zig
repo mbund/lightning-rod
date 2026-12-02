@@ -658,6 +658,8 @@ pub const Streaming = struct {
         page_reservations: metrics.Counter = .{},
         /// Cold columns moved out of a batch to the baker, or behind an urgent column.
         deferred_cold: metrics.Counter = .{},
+        /// Stored columns held back while a nearer column of their player bakes.
+        held: metrics.Counter = .{},
         /// Columns whose rebuilt packet outgrew the declared bound reserved for it.
         outgrown_reservations: metrics.Counter = .{},
         oversized_columns: metrics.Counter = .{},
@@ -928,6 +930,7 @@ pub const Streaming = struct {
                 .reused = try deps.metrics.counter(.{ .name = "streaming.delivery.reused", .description = "Refreshes satisfied by previously delivered terrain" }),
                 .page_reservations = try deps.metrics.counter(.{ .name = "streaming.delivery.page_reservations", .description = "Columns reserving a full page because no stored record declares their size" }),
                 .deferred_cold = try deps.metrics.counter(.{ .name = "streaming.delivery.deferred_cold", .description = "Cold columns deferred to a batch of their own" }),
+                .held = try deps.metrics.counter(.{ .name = "streaming.delivery.held", .description = "Stored columns held back while a nearer column of their player bakes" }),
                 .outgrown_reservations = try deps.metrics.counter(.{ .name = "streaming.delivery.outgrown_reservations", .description = "Columns retried because their rebuilt packet outgrew the declared bound" }),
                 .oversized_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.oversized_columns", .description = "Columns no page could hold, whose clients were disconnected" }),
                 .new_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.new_sections", .description = "Sections first disclosed or replaced after a world edit" }),
@@ -1798,6 +1801,22 @@ pub const Streaming = struct {
             // A batch of only cold columns still made progress when it queued work for the baker.
             if (count == 0) return true;
         }
+        {
+            // Vanilla makes a column's packet as it sends it, so a player gets its columns nearest
+            // first. Baking is ours: a stored column waits while a nearer one of its player bakes.
+            var kept: usize = 0;
+            for (pending[0..count]) |item| {
+                if (self.deps.lighting.deliveryStored(item.world, item.at.x, item.at.z) and self.nearerBaking(item)) {
+                    self.deliveries.held.add(1);
+                    continue;
+                }
+                pending[kept] = item;
+                kept += 1;
+            }
+            count = kept;
+            // The baker runs at the start of every pass while columns are queued.
+            if (count == 0) return true;
+        }
         var reservation_sizes: [batch_max]usize = undefined;
         for (pending[0..count], reservation_sizes[0..count]) |item, *size| {
             // A stored frame declares the bound of the saved blocks it was baked from. A column
@@ -2332,6 +2351,16 @@ pub const Streaming = struct {
 
     fn writeBatchFinished(packet: wire_1_21_5.play.toClient.packet_chunk_batch_finished.Writer, size: u32) ![]u8 {
         return (try packet.batchSize(@intCast(size))).finish();
+    }
+
+    /// Whether a column nearer to `item`'s player than it waits for the baker.
+    fn nearerBaking(self: *const Streaming, item: Pending) bool {
+        const distance = self.distanceSquared(item);
+        for (self.cold[0..self.cold_count]) |cold| {
+            if (cold.owner != item.owner or cold.world != item.world) continue;
+            if (self.distanceSquared(.{ .world = cold.world, .at = cold.at, .protocol = cold.protocol, .owner = cold.owner }) < distance) return true;
+        }
+        return false;
     }
 
     fn nearerFirst(self: *const Streaming, a: Pending, b: Pending) bool {
