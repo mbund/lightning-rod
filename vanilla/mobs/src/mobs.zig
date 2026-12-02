@@ -2323,8 +2323,21 @@ pub const Mobs = struct {
     /// Before, they were kept by id alone, and all came into memory at once.
     const old_prefix = 1;
 
-    /// Where a mob's record lies in the store, once it has been saved.
-    const Stored = struct { column: entities.Column = .{ .world = 0, .x = 0, .z = 0 }, kept: bool = false };
+    /// Where a mob's record lies in the store, once it has been saved, and what it said there
+    /// but for its random state.
+    const Stored = struct { column: entities.Column = .{ .world = 0, .x = 0, .z = 0 }, kept: bool = false, said: u64 = 0 };
+
+    /// Where a record's random state lies. A mob rolls it nearly every tick, so a change of it
+    /// alone writes nothing: vanilla keeps none, and after a restart the mob goes on from the one
+    /// its last record held.
+    const random_bytes = .{ 137, 145 };
+
+    fn said(bytes: *const [encoded_size]u8) u64 {
+        var hash = std.hash.Wyhash.init(0);
+        hash.update(bytes[0..random_bytes[0]]);
+        hash.update(bytes[random_bytes[1]..]);
+        return hash.final();
+    }
 
     /// Records kept by id are moved under their columns, a scan's worth at a time.
     fn migrate(self: *Mobs) !void {
@@ -2385,7 +2398,8 @@ pub const Mobs = struct {
         const restored = try self.restore(entity, value);
         if (self.deps.worlds.get(restored.motion.world) == null) return error.CorruptMob;
         _ = try self.insert(restored);
-        self.trackingOf(self.slotOf(entity).?).stored = .{ .column = column, .kept = true };
+        const record: *const [encoded_size]u8 = value[0..encoded_size];
+        self.trackingOf(self.slotOf(entity).?).stored = .{ .column = column, .kept = true, .said = if (value[0] == record_version) said(record) else 0 };
     }
 
     /// A column left memory: its mobs are saved under it and go, told to their viewers as gone
@@ -2421,9 +2435,13 @@ pub const Mobs = struct {
     fn save(self: *Mobs, batch: *entities.durable.Batch(encoded_size), index: u32, state: *const MobState) !void {
         const here = entities.space.columnOf(state.motion.world, state.motion.position);
         const stored = &self.trackingOf(index).stored;
+        const record = encode(state, self.traits(state.entity.species).entity_type);
+        const now = said(&record);
+        // Written already: only its random state moved on.
+        if (stored.kept and std.meta.eql(stored.column, here) and stored.said == now) return;
         if (stored.kept and !std.meta.eql(stored.column, here)) try batch.delete(entities.durable.key(record_prefix, stored.column, state.entity.id));
-        try batch.put(entities.durable.key(record_prefix, here, state.entity.id), &encode(state, self.traits(state.entity.species).entity_type));
-        stored.* = .{ .column = here, .kept = true };
+        try batch.put(entities.durable.key(record_prefix, here, state.entity.id), &record);
+        stored.* = .{ .column = here, .kept = true, .said = now };
     }
 
     /// A removed mob's record goes from the store, if it has one.
@@ -2602,4 +2620,31 @@ fn withProperty(state: u16, key: []const u8, value: []const u8) ?u16 {
 /// A player's box, standing or sneaking, as its pose makes it.
 pub fn playerBox(player: *const PlayerRecord) body.Box {
     return body.makeBox(.{ player.position.x, player.position.y, player.position.z }, 0.6, if (player.flags.sneaking) 1.5 else 1.8);
+}
+
+test "a mob record changed in its random state alone says the same, in anything else not" {
+    var state: MobState = .{
+        .idle = .{ .random = JavaRandom.init(7), .age = -100 },
+        .motion = .{ .world = 1, .position = .{ 1.5, 64, -3.25 }, .old_position = .{ 1.5, 64, -3.25 }, .velocity = .{ 0, -0.0784, 0 }, .yaw = 90 },
+        .entity = .{ .id = 5, .uuid = 0x1234, .species = @fromBackingInt(@intCast(0)) },
+        .living = .{ .health = 7.5 },
+    };
+    const before = Mobs.encode(&state, 3);
+    _ = state.idle.random.nextInt();
+    const rolled = Mobs.encode(&state, 3);
+    // Only the random state's bytes differ, and they do.
+    var differ = false;
+    for (before, rolled, 0..) |a, b, at| if (a != b) {
+        try std.testing.expect(at >= Mobs.random_bytes[0] and at < Mobs.random_bytes[1]);
+        differ = true;
+    };
+    try std.testing.expect(differ);
+    try std.testing.expectEqual(Mobs.said(&before), Mobs.said(&rolled));
+    state.living.health = 7;
+    const hurt = Mobs.encode(&state, 3);
+    try std.testing.expect(Mobs.said(&hurt) != Mobs.said(&rolled));
+    state.living.health = 7.5;
+    state.idle.age += 1;
+    const older = Mobs.encode(&state, 3);
+    try std.testing.expect(Mobs.said(&older) != Mobs.said(&rolled));
 }

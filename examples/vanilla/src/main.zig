@@ -41,6 +41,7 @@ pub fn main(init: std.process.Init) !void {
     var online_mode = false;
     // One column past the view, the ring vanilla sends so every column in view has its neighbours.
     var prefetch: u2 = 1;
+    var commit_ticks: u32 = (lightning_rod.Autosave{}).ticks.?;
     var tps_bar = true;
     var render_distance: i32 = 32;
     var simulation_distance: i32 = 8;
@@ -83,6 +84,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, argument, "--entity-broadcast-range-percentage=")) {
             range_percentage = try std.fmt.parseInt(u32, argument["--entity-broadcast-range-percentage=".len..], 10);
             if (range_percentage < 10 or range_percentage > 1000) return error.InvalidBroadcastRange;
+        } else if (std.mem.startsWith(u8, argument, "--commit-ticks=")) {
+            commit_ticks = try std.fmt.parseInt(u32, argument["--commit-ticks=".len..], 10);
+            if (commit_ticks == 0) return error.InvalidCommitTicks;
         } else if (std.mem.startsWith(u8, argument, "--prefetch=")) {
             prefetch = try std.fmt.parseInt(u2, argument["--prefetch=".len..], 10);
         } else if (std.mem.eql(u8, argument, "--no-tps-bar")) {
@@ -143,6 +147,7 @@ pub fn main(init: std.process.Init) !void {
         .metrics_export = metrics_export,
         .startup = startup,
         .storage_path = storage_path,
+        .simulation = .{ .autosave = .{ .ticks = commit_ticks } },
     }, .{});
 }
 

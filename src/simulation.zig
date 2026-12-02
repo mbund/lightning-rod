@@ -10,9 +10,11 @@ const Checkpoint = @import("checkpoint.zig").Checkpoint;
 
 const assert = std.debug.assert;
 
-/// Dirty cache evictions may write between checkpoints.
+/// Ticks between commits, an owner's setting: what a crash may lose. Nothing waits for one to be
+/// durable but a graceful stop and a reload. One commits every tick, at what plugins write in it
+/// (measured at 32 players: 0.35 ms a commit). Dirty cache evictions may write between commits.
 pub const Autosave = struct {
-    ticks: ?u32 = 1200,
+    ticks: ?u32 = 20,
 };
 
 pub const Configuration = struct {
