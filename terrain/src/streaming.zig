@@ -410,10 +410,6 @@ pub const Streaming = struct {
         minimum_section: i32 = -4,
         section_count: usize = 24,
         delivered: usize = 0,
-        /// Output credit the next column of this player needs before it is worth reading:
-        /// the size of the last reservation made or refused for it. A length after
-        /// compression would let a slow connection be read for and refused on every wake.
-        reserve_bytes: usize = 0,
         visibility_revision: u64 = 0,
         visibility_origin: Position = .{ .x = 0, .z = 0 },
         debug_history: bool = false,
@@ -424,9 +420,10 @@ pub const Streaming = struct {
     };
 
     /// Vanilla's PlayerChunkSender, one a connection: a client is sent its columns in batches it
-    /// acknowledges, as many columns a tick as it says it takes. Vanilla sends a tick's columns in
-    /// one batch. A pass here takes the columns that are ready, a few at a time, so a tick's may
-    /// go in several, each one of the batches a client may have unacknowledged.
+    /// acknowledges, as many columns a tick as it says it takes, the nearest ready first. Vanilla
+    /// sends a tick's in one batch. A pass here takes what is ready, often a column or two as
+    /// columns wait for their light, so a tick's may go in several, each one of the batches a client
+    /// may have unacknowledged. Columns prepared ahead and sent by the tick end that.
     const Sender = struct {
         generation: u32 = 0,
         received: u32 = 0,
@@ -648,7 +645,6 @@ pub const Streaming = struct {
         epoch: metrics.Counter = .{},
         candidates: metrics.Counter = .{},
         pool: metrics.Counter = .{},
-        credit: metrics.Counter = .{},
     } = .{},
     deliveries: struct {
         new_columns: metrics.Counter = .{},
@@ -768,7 +764,6 @@ pub const Streaming = struct {
     urgent_deferred: bool = false,
     /// The bound the last stored column declared, as a guess at the next one of a
     /// player nothing was reserved for yet.
-    reserve_typical: usize = 16 * 1024,
     /// Columns whose packet outgrew the bound their frame declared, and what they needed: their
     /// next reservation is that large. Bounded; past room it starts over.
     outgrown_needs: std.AutoHashMapUnmanaged(OutgrownKey, usize) = .empty,
@@ -925,7 +920,6 @@ pub const Streaming = struct {
                 .epoch = try deps.metrics.counter(.{ .name = "streaming.stalls.epoch", .description = "Batches stopped by a simulation tick boundary" }),
                 .candidates = try deps.metrics.counter(.{ .name = "streaming.stalls.candidates", .description = "Batches that found no deliverable column" }),
                 .pool = try deps.metrics.counter(.{ .name = "streaming.stalls.pool", .description = "Batches that could not reserve shared output" }),
-                .credit = try deps.metrics.counter(.{ .name = "streaming.stalls.credit", .description = "Batches whose owners lacked connection credit" }),
             },
             .deliveries = .{
                 .new_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.new_columns", .description = "First deliveries to a recipient" }),
@@ -1407,8 +1401,7 @@ pub const Streaming = struct {
             waited.* = null;
             if (self.occupiedColumn(index) != null) self.occupied_players.insert(index);
         }
-        // Any cursor with columns left keeps the stream pending. A wake that returns credit or
-        // output must resume delivery instead of waiting for the next simulation publication.
+        // Any cursor with columns left keeps the stream pending: the next tick's batch takes more.
         self.pending = false;
         for (self.background_players.values()) |index| {
             const view = self.views[index];
@@ -1559,8 +1552,7 @@ pub const Streaming = struct {
                     const index = self.background_players.indices[position];
                     const stream = self.streams[index];
                     if (stream.cursor == side * side) continue;
-                    // Remaining columns stay pending while credit or output is exhausted, so the
-                    // wake that returns them resumes delivery instead of waiting for the next tick.
+                    // Remaining columns stay pending for the batches of the ticks to come.
                     self.pending = true;
                     const column: DeliveryColumn = .{ .world = self.views[index].world, .at = self.order.at(stream.center, stream.cursor) };
                     if (!self.canDeliverColumn(index, column)) continue;
@@ -1679,6 +1671,9 @@ pub const Streaming = struct {
             self.stalls.candidates.add(1);
             return progressed;
         }
+        // As vanilla's collectChunksToSend, the nearest to its player first: a pass gathers them by
+        // tile, and its packets go in the order they lie here.
+        std.sort.insertion(Pending, pending[0..count], self, nearerFirst);
         if (service.backgroundEpoch() != self.epoch) {
             self.stalls.epoch.add(1);
             return progressed;
@@ -1711,23 +1706,6 @@ pub const Streaming = struct {
         }
         count = needing_data;
         if (count == 0) return progressed;
-        // Columns beyond what the shared output pool can hold would be read and decoded
-        // only to be dropped at the reservation below. Each is tried at the size of the
-        // last reservation made for its player, since its own bound is in the record
-        // that has not been read yet.
-        var estimates: [batch_max]usize = undefined;
-        for (pending[0..count], estimates[0..count]) |item, *estimate| {
-            // A player nothing was reserved for yet is tried at what stored columns have
-            // been declaring. A whole page for each would need a run of free units that
-            // a busy pool never has, and new players would wait behind everyone else.
-            const last = self.streams[item.owner].reserve_bytes;
-            estimate.* = @min(if (last == 0) self.reserve_typical else last, service.config.page_bytes);
-        }
-        count = service.outputFit(estimates[0..count]);
-        if (count == 0) {
-            self.stalls.pool.add(1);
-            return progressed;
-        }
         // Stored records are read before output is reserved, so each column reserves the bound
         // its record declares. A full page per column let one batch claim the whole shared pool
         // and hold it through lighting and encoding while packets of 3 KB were in flight.
@@ -1835,7 +1813,6 @@ pub const Streaming = struct {
             // A column that outgrew what its frame declared reserves what it needed then.
             const needed = self.outgrown_needs.get(.{ .world = item.world, .x = item.at.x, .z = item.at.z });
             const declared: ?usize = if (framed) |bound| @max(bound, needed orelse 0) else null;
-            if (declared) |bound| self.reserve_typical = @min(bound, service.config.page_bytes);
             if (declared == null) self.deliveries.page_reservations.add(1);
             size.* = @min(service.config.page_bytes, declared orelse service.config.page_bytes);
             assert(size.* > 0);
@@ -1849,32 +1826,7 @@ pub const Streaming = struct {
             self.stalls.pool.add(1);
             return progressed;
         }
-        var owners: [batch_max]sessions.Handle = undefined;
-        for (pending[0..reserved], owners[0..reserved]) |item, *owner| owner.* = self.views[item.owner].handle.?;
-        var credit = service.reserveRecipients(reservations[0..reserved], owners[0..reserved]);
-        defer credit.release();
-        var ready_count: usize = 0;
-        for (0..reserved) |index| {
-            if (!credit.canWrite(&reservations[index], owners[index])) {
-                // The player is passed over until its connection has taken this much.
-                self.streams[pending[index].owner].reserve_bytes = reservations[index].bytes.len;
-                reservations[index].cancel();
-                continue;
-            }
-            pending[ready_count] = pending[index];
-            if (ready_count != index) {
-                reservations[ready_count] = reservations[index];
-                reservations[index].taken = &.{};
-            }
-            ready_count += 1;
-        }
-        reserved = ready_count;
-        count = ready_count;
-        if (count == 0) {
-            self.stalls.credit.add(1);
-            self.releaseTile();
-            return progressed;
-        }
+        count = reserved;
         const last_owner = pending[count - 1].owner;
         assert(self.background_players.contains(last_owner));
         self.next_player = (self.background_players.positions[last_owner] + 1) % self.background_players.count;
@@ -1894,7 +1846,6 @@ pub const Streaming = struct {
         columns: for (pending[0..count], recipient_counts[0..count], 0..) |*item, recipient_count, i| {
             if (encoded_count == reserved) break;
             const packet = &reservations[i];
-            if (credit.available(self.views[item.owner].handle.?) < service.framedBound(1)) continue;
             var recipients = recipient_count;
             const targets = self.recipients[i * self.views.len ..][0..self.views.len];
             const dimension = self.deps.worlds.get(item.world).?.dimension;
@@ -2074,8 +2025,6 @@ pub const Streaming = struct {
                 // room for its bound.
                 const fits = prepared.maximumSize() <= packet.bytes.len;
                 if (fits) packet.limit(prepared.maximumSize());
-                self.streams[item.owner].reserve_bytes = packet.bytes.len;
-                if (!credit.canWrite(packet, self.views[item.owner].handle.?)) continue :columns;
                 break :encode prepared.writePacket(self.deps.packets, item.protocol, packet, definition) catch |err| {
                     if (fits) return err;
                     if (outgrown(prepared.maximumSize(), packet.bytes.len, service.config.page_bytes) == .retry) {
@@ -2092,7 +2041,6 @@ pub const Streaming = struct {
                     continue :columns;
                 };
             };
-            credit.finish(packet, self.views[item.owner].handle.?, encoded.len);
             self.concealed_sections.add(@popCount(~item.disclosure & ((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1)));
             self.encoded_bytes.add(encoded.len);
             self.encoded_packets.add(1);
@@ -2107,7 +2055,6 @@ pub const Streaming = struct {
             if (needs_light) break;
         }
         for (reservations[0..reserved], encoded_slots[0..reserved]) |*packet, encoded| if (!encoded) packet.cancel();
-        credit.release();
         {
             const publication = self.publication.start();
             defer publication.end();
@@ -2387,8 +2334,19 @@ pub const Streaming = struct {
         return (try packet.batchSize(@intCast(size))).finish();
     }
 
-    fn planRecipients(
-self: *Streaming, pending: []const Pending, counts: []usize) void {
+    fn nearerFirst(self: *const Streaming, a: Pending, b: Pending) bool {
+        return self.distanceSquared(a) < self.distanceSquared(b);
+    }
+
+    /// How far a column is from its player's center, as ChunkPos.distanceSquared.
+    fn distanceSquared(self: *const Streaming, item: Pending) i64 {
+        const center = self.streams[item.owner].center;
+        const x: i64 = item.at.x - center.x;
+        const z: i64 = item.at.z - center.z;
+        return x * x + z * z;
+    }
+
+    fn planRecipients(self: *Streaming, pending: []const Pending, counts: []usize) void {
         assert(pending.len == counts.len and pending.len <= batch_max);
         for (pending, counts, 0..) |item, *count, i| {
             const targets = self.recipients[i * self.views.len ..][0..self.views.len];
@@ -2807,9 +2765,6 @@ self: *Streaming, pending: []const Pending, counts: []usize) void {
             const light_count = dimension.sectionCount() + 2;
             const selection = (disclosure << 1 | 1 | (@as(u32, 1) << @intCast(light_count - 1))) & ((@as(u32, 1) << @intCast(light_count)) - 1);
             if (planned != 0 and !self.deps.lighting.background.current(self.deps.chunks, view.world, at.x, at.z, dimension)) break;
-            // Room for the column's light is asked for before it is solved, so no solve is
-            // wasted on a packet that cannot be reserved.
-            if (self.deps.sessions.outputFit(&.{light_update_header + lighting.Data.maximumEncodedSize(dimension.sectionCount())}) == 0) break;
             // The light store lost this column to an edit no patch could follow. One
             // solve of the whole column serves the players and lights the store again.
             const lost = self.light_resolves.find(view.world, at);
@@ -3400,10 +3355,9 @@ self: *Streaming, pending: []const Pending, counts: []usize) void {
                 if (self.canReuseColumn(index, column.at, mask | self.constantMask(index, location, stream.section_count), mask)) return true;
             }
         }
+        // As many as its client takes a tick, in batches it acknowledges.
         const sender = self.senders[index];
-        if (sender.generation != handle.generation or sender.planned >= sender.grant) return false;
-        const estimate = if (stream.reserve_bytes == 0) self.deps.sessions.config.page_bytes else stream.reserve_bytes;
-        return self.deps.sessions.packetCapacity(handle, estimate) != 0;
+        return sender.generation == handle.generation and sender.planned < sender.grant;
     }
 
     fn unrestrictedMask(self: *const Streaming, index: usize, count: usize) u32 {

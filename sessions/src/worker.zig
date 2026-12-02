@@ -136,8 +136,6 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             for (endpoints, 0..) |endpoint, i| {
                 if (endpoint.owner != null) return error.InvalidConfiguration;
                 assert(endpoint.readiness == null);
-                // Credit is no more than the ring's room, so what is published always fits it.
-                if (endpoint.config.credit_bytes > config.output_bytes) return error.InvalidConfiguration;
 
                 for (endpoint.config.protocols) |selected| {
                     var found = false;
@@ -425,20 +423,14 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             const start = self.heads[index];
             var at = start;
             while (log.next(&at)) |entry| {
-                const framed = self.frame(index, entry) orelse {
-                    for (entry.recipients) |recipient| endpoint.refund(handleOf(recipient), entry.meta.charge);
-                    continue;
-                };
+                const framed = self.frame(index, entry) orelse continue;
                 const fanout = self.instruments.fanout.start();
                 defer fanout.end();
                 for (entry.recipients) |recipient| {
                     const handle = handleOf(recipient);
                     const native = endpoint.routes[handle.index] orelse continue;
                     if (!log.isOpen(recipient) or self.behind.contains(native.index)) continue;
-                    const room = self.engine.playRoom(native) orelse {
-                        endpoint.refund(handle, entry.meta.charge);
-                        continue;
-                    };
+                    const room = self.engine.playRoom(native) orelse continue;
                     if (room < framed.len) {
                         // It stands here from now on, until its ring took all there is.
                         log.advance(recipient, entry.at);
@@ -446,7 +438,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                         self.behind.insert(native.index);
                         continue;
                     }
-                    self.give(io, endpoint, native, handle, framed, entry.meta.charge);
+                    self.give(io, native, framed);
                 }
             }
             self.heads[index] = at;
@@ -469,9 +461,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             return .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
         }
 
-        fn give(self: *Self, io: std.Io, endpoint: *Service, native: network.Handle, handle: network.Handle, framed: []const u8, charge: usize) void {
+        fn give(self: *Self, io: std.Io, native: network.Handle, framed: []const u8) void {
             self.engine.writePlay(io, native, framed);
-            endpoint.recharge(handle, charge, framed.len);
             self.instruments.fanout_bytes.add(framed.len);
         }
 
@@ -539,20 +530,16 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     continue;
                 }
                 const framed = self.frame(source, entry) orelse {
-                    endpoint.refund(binding.handle, entry.meta.charge);
                     log.advance(recipient, at);
                     continue;
                 };
                 const room = self.engine.playRoom(binding.native) orelse {
-                    // Begun, it counts as its framed bytes: what was written goes as it is sent.
-                    if (partial.offset == 0) endpoint.refund(binding.handle, entry.meta.charge) else endpoint.refund(binding.handle, framed.len - partial.offset);
                     partial.* = .{};
                     log.advance(recipient, at);
                     continue;
                 };
                 const count = @min(room, framed.len - partial.offset);
                 if (count == 0) return false;
-                if (partial.offset == 0) endpoint.recharge(binding.handle, entry.meta.charge, framed.len);
                 self.engine.writePlay(io, binding.native, framed[partial.offset..][0..count]);
                 self.instruments.fanout_bytes.add(count);
                 partial.offset += count;
@@ -672,7 +659,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                                 }
 
                                 const leaving: network.Handle = .{ .index = @intCast(index), .generation = move.generation };
-                                if (source.log.cursor(recipientOf(leaving)) < move.boundary or source.outstanding[index].load(.acquire) != 0) continue;
+                                if (source.log.cursor(recipientOf(leaving)) < move.boundary) continue;
                                 if (source.event_write.load(.monotonic) -% source.event_read.load(.acquire) == source.events.len) continue;
 
                                 const native = source.routes[index].?;
@@ -771,7 +758,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                     const endpoint = binding.endpoint;
                     self.handOverProfile(endpoint, binding.handle, profile.connection);
                     endpoint.openOutput(binding.handle);
-                    endpoint.credit[binding.handle.index].store((@as(u64, binding.handle.generation) << 32) | Service.active | endpoint.config.credit_bytes, .release);
+                    endpoint.credit[binding.handle.index].store((@as(u64, binding.handle.generation) << 32) | Service.active, .release);
                     if (!endpoint.push(.{ .ready = binding.handle })) {
                         _ = endpoint.credit[binding.handle.index].fetchAnd(~Service.active, .acq_rel);
                         endpoint.closeOutput(binding.handle);
@@ -795,7 +782,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 @memcpy(event.joined.name[0..profile.name.len], profile.name);
                 self.handOverProfile(endpoint, binding.handle, profile.connection);
                 endpoint.openOutput(binding.handle);
-                endpoint.credit[binding.handle.index].store((@as(u64, binding.handle.generation) << 32) | Service.active | endpoint.config.credit_bytes, .release);
+                endpoint.credit[binding.handle.index].store((@as(u64, binding.handle.generation) << 32) | Service.active, .release);
                 if (!endpoint.push(event)) {
                     _ = endpoint.credit[binding.handle.index].fetchAnd(~Service.active, .acq_rel);
                     endpoint.closeOutput(binding.handle);
@@ -871,7 +858,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
                 self.handOverProfile(endpoint, handle, profile.connection);
                 self.bindings[profile.connection.index] = .{ .endpoint = endpoint, .handle = handle, .native = profile.connection, .configuring = readiness == .configuring };
                 if (readiness == .play) endpoint.openOutput(handle);
-                endpoint.credit[index].store((generation << 32) | (if (readiness == .play) Service.active | endpoint.config.credit_bytes else @as(u64, 0)), .release);
+                endpoint.credit[index].store((generation << 32) | (if (readiness == .play) Service.active else @as(u64, 0)), .release);
                 if (endpoint.push(event)) {
                     std.log.info("event=session_routed endpoint={d} local={d}:{d} connection={d}:{d}", .{ selected, handle.index, handle.generation, profile.connection.index, profile.connection.generation });
                     return true;
@@ -1014,10 +1001,9 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             self.hooks.closed(handle);
         }
 
-        pub fn sent(self: *Self, _: std.Io, handle: network.Handle, bytes: usize) void {
+        pub fn sent(self: *Self, _: std.Io, handle: network.Handle, _: usize) void {
             const binding = self.bindings[handle.index].?;
             assert(std.meta.eql(binding.native, handle));
-            binding.endpoint.refund(binding.handle, bytes);
             const ready = binding.endpoint.readiness.?;
             ready.progress.* |= ready.mask;
         }
@@ -1127,7 +1113,7 @@ test "background publication retry covers both sides of the tick boundary" {
     defer arena.deinit();
     var hooks: TestHooks = .{};
     var protocols: TestEndpoint.Protocols = .{};
-    const service = try Service.init(arena.allocator(), std.testing.io, .{ .context = &hooks, .vtable = network.Transport.adapter(TestHooks) }, .{ .connections = 1, .pages = 2, .page_bytes = 1500, .credit_bytes = 4096, .protocols = &protocols.values });
+    const service = try Service.init(arena.allocator(), std.testing.io, .{ .context = &hooks, .vtable = network.Transport.adapter(TestHooks) }, .{ .connections = 1, .pages = 2, .page_bytes = 1500, .protocols = &protocols.values });
     defer service.deinit();
     var changed: std.Io.Event = .unset;
     try service.subscribeOutput(&changed);
@@ -1208,7 +1194,7 @@ const OutputTest = struct {
         // Small packets pack, as they do for protocols whose frames add so little.
         for (&self.protocols.values) |*protocol| protocol.frame_bound = .{ .plain_overhead = 2 };
         const transport: network.Transport = .{ .context = &self.hooks, .vtable = network.Transport.adapter(TestHooks) };
-        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = connections, .credit_bytes = ring_bytes, .pages = 8, .page_bytes = 12_000, .protocols = &self.protocols.values, .output_bytes = memory, .output_reserve = reserve });
+        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = connections, .pages = 8, .page_bytes = 12_000, .protocols = &self.protocols.values, .output_bytes = memory, .output_reserve = reserve });
         errdefer self.endpoints[0].deinit();
         self.owner = try Owner.init(std.testing.allocator, transport, .{
             .connections = connections,
@@ -1476,9 +1462,8 @@ test "each connection is given exactly what was sent to it, in order, whatever i
             for (&output.clients, 0..) |*client, index| if (client.open) try output.taken(index);
         }
         try std.testing.expect(service.outputDrained() and output.owner.behind.count == 0);
-        for (&output.clients, 0..) |*client, index| if (client.open) {
+        for (&output.clients) |*client| if (client.open) {
             try std.testing.expectEqual(client.expected.items.len, client.given);
-            try std.testing.expectEqual(@as(u64, 0), service.outstanding[index].load(.acquire));
         };
         service.flush();
         try std.testing.expect(service.log.memory.pool.pageCount() - service.log.memory.pool.freeCount() <= 1);

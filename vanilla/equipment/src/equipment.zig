@@ -188,7 +188,7 @@ pub const Equipment = struct {
                     continue;
                 }
                 subject.pending.insert(other);
-                if (other == index or observer.world != player.world or observer.stage != .ready or service.outputCredit(recipient) == 0) continue;
+                if (other == index or observer.world != player.world or observer.stage != .ready or !service.reaches(recipient)) continue;
                 targets[count] = .{ .handle = recipient, .protocol = observer.protocol, .dirty = dirty };
                 count += 1;
                 pending |= dirty;
@@ -218,7 +218,7 @@ pub const Equipment = struct {
             }
             while (pending != 0) {
                 const eligible = for (targets[0..count]) |target| {
-                    if (subject.dirtySlots(target.handle.index) & pending != 0 and service.outputCredit(target.handle) > 0) break true;
+                    if (subject.dirtySlots(target.handle.index) & pending != 0 and service.reaches(target.handle)) break true;
                 } else false;
                 if (!eligible) break;
                 var prepared_mask: u6 = 0;
@@ -276,7 +276,7 @@ pub const Equipment = struct {
                         const recipients = self.recipients;
                         var ready: usize = 0;
                         for (targets[begin..end]) |target| {
-                            if (service.outputCredit(target.handle) == 0) continue;
+                            if (!service.reaches(target.handle)) continue;
                             recipients[ready] = target.handle;
                             ready += 1;
                         }

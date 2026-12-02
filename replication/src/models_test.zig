@@ -82,7 +82,7 @@ const Fixture = struct {
             for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
             break :definitions result;
         };
-        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 256 * count, .page_bytes = 4096, .credit_bytes = 4 * 1024 * 1024, .protocols = &selected });
+        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 256 * count, .page_bytes = 4096, .protocols = &selected });
         const records = try allocator.alloc(Players.Player, count);
         for (records, 0..) |*player, index| {
             player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = 0, .y = 64, .z = 0 } };
@@ -118,7 +118,7 @@ const Fixture = struct {
         self.data = try allocator.alloc(Drifter.Data, self.slots);
         self.knocked = try allocator.alloc(bool, self.slots);
         @memset(self.knocked, false);
-        for (0..count) |index| self.open(index, true);
+        for (0..count) |index| self.open(index);
     }
 
     fn gameMode(_: *Fixture, _: usize) minecraft.GameMode {
@@ -133,9 +133,9 @@ const Fixture = struct {
         return null;
     }
 
-    fn open(self: *Fixture, index: usize, room: bool) void {
+    fn open(self: *Fixture, index: usize) void {
         const generation: u64 = self.records[index].handle.?.generation;
-        self.service.credit[index].store(generation << 32 | sessions.Service.active | (if (room) self.service.config.credit_bytes else 0), .release);
+        self.service.credit[index].store(generation << 32 | sessions.Service.active , .release);
     }
 
     fn kick(self: *Fixture) [3]f64 {

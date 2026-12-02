@@ -516,7 +516,7 @@ pub const Mining = struct {
             if (player.handle) |handle| {
                 connected.insert(index);
                 if (current.ready) ready.insert(index);
-                if (players.deps.sessions.outputCredit(handle) != 0) available.insert(index);
+                if (players.deps.sessions.reaches(handle)) available.insert(index);
             }
         }
         self.observer_checks.add(self.actors.count);

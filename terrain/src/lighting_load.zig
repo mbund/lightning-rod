@@ -147,12 +147,12 @@ test "cold lighting streams do not block a ready player behind a paused generato
         var catalog = try protocols.Default.init(allocator);
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
-        const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = pages, .page_bytes = 128 * 1024, .credit_bytes = 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = pages, .page_bytes = 128 * 1024, .protocols = &catalog.values });
         defer service.deinit();
         var player_records: [2]Players.Player = undefined;
         for (&player_records, 0..) |*player, index| {
             player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = @intCast(index), .stage = .ready, .loaded = true, .position = .{ .x = 0.5, .y = 8, .z = 0.5 }, .protocol = catalog.values[0].number };
-            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         }
         var players: Players = .{ .deps = undefined, .config = .{ .maximum = player_records.len, .render_distance = 1 }, .spawn_world = 0, .records = &player_records, .dig_handlers = &.{} };
         try players.initIndexes(allocator);
@@ -207,7 +207,6 @@ test "cold lighting streams do not block a ready player behind a paused generato
             try std.testing.expectEqual(if (phase == 0) @as(usize, 0) else Streaming.Horizon.count(players.config.render_distance), deliveries[0]);
             try std.testing.expectEqual(Streaming.Horizon.count(players.config.render_distance), deliveries[1]);
             try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-            try std.testing.expectEqual(service.config.credit_bytes, service.outputCredit(player_records[1].handle.?));
             if (phase == 0) try std.testing.expect(terrain.generation.queued_count > 0);
         }
         try std.testing.expect(!bounded.has_induced_failure);
@@ -239,7 +238,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .pages = 32, .page_bytes = 128 * 1024, .credit_bytes = 1024 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .pages = 32, .page_bytes = 128 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         service.deinit();
@@ -249,7 +248,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
     for (player_records, 0..) |*player, index| {
         const group = if (spread) index % 4 else 0;
         player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = @as(f64, @floatFromInt(group * 256)), .y = 65, .z = 0 }, .protocol = catalog.values[index % catalog.values.len].number };
-        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
     }
     var players: Players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 2 }, .spawn_world = world, .records = player_records, .dig_handlers = &.{} };
     try players.initIndexes(allocator);
@@ -330,7 +329,6 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
         if (settled) break;
     }
     try std.testing.expect(settled);
-    for (player_records) |player| try std.testing.expectEqual(service.config.credit_bytes, service.outputCredit(player.handle.?));
     try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
     const elapsed = std.Io.Clock.now(.cpu_thread, io).nanoseconds - started;
     const work = streaming.deps.lighting.background.work;
@@ -393,7 +391,7 @@ test "edited light reaches every holder exactly and only where it changed" {
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .pages = 32, .page_bytes = 128 * 1024, .credit_bytes = 1024 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .pages = 32, .page_bytes = 128 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         service.deinit();
@@ -402,7 +400,7 @@ test "edited light reaches every holder exactly and only where it changed" {
     const player_records = try allocator.alloc(Players.Player, count);
     for (player_records, 0..) |*player, index| {
         player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8, .y = 70, .z = 8 }, .protocol = catalog.values[0].number };
-        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
     }
     var players: Players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = radius, .simulation_distance = radius }, .spawn_world = world, .records = player_records, .dig_handlers = &.{} };
     try players.initIndexes(allocator);
@@ -630,7 +628,7 @@ test "streaming movement preserves planned owners while delivery catches up" {
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = 16, .page_bytes = 128 * 1024, .credit_bytes = 1024 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = 16, .page_bytes = 128 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();
@@ -640,7 +638,7 @@ test "streaming movement preserves planned owners while delivery catches up" {
     var player_records: [2]Players.Player = undefined;
     for (&player_records, 0..) |*player, index| {
         player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 0.5, .y = 65, .z = 0.5 }, .protocol = catalog.values[0].number };
-        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
     }
     var players: Players = .{ .deps = undefined, .config = .{ .maximum = player_records.len, .render_distance = render_distance }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
     try players.initIndexes(allocator);
@@ -663,7 +661,6 @@ test "streaming movement preserves planned owners while delivery catches up" {
     var movements: usize = 0;
     var delivered: usize = 0;
     var initialized = false;
-    var paused = false;
     try background.poll();
     try std.testing.expect(streaming.pending);
     try std.testing.expectEqual(@as(u64, 0), streaming.geometry.builds);
@@ -706,16 +703,6 @@ test "streaming movement preserves planned owners while delivery catches up" {
             movements += 1;
             try players.rebuildIndexes();
         }
-        if (initialized and movements < 32) {
-            // As much is on its way to it as it may have, so it takes no more.
-            service.outstanding[1].store(service.config.credit_bytes, .release);
-            paused = true;
-        } else if (paused) {
-            try std.testing.expectEqual(@as(usize, 0), service.outputCredit(player_records[1].handle.?));
-            try std.testing.expect(streaming.streams[0].center.x != 0 or streaming.streams[0].center.z != 0);
-            service.outstanding[1].store(0, .release);
-            paused = false;
-        }
         service.beginTick();
         streaming.endTick(true);
         blocks.endTick(true);
@@ -753,7 +740,6 @@ test "streaming movement preserves planned owners while delivery catches up" {
     } else return error.MovingStreamDidNotSettle;
     try std.testing.expectEqual(@as(usize, movement_ticks), movements);
     try std.testing.expect(delivered > columns * player_records.len);
-    for (player_records) |player| try std.testing.expectEqual(service.config.credit_bytes, service.outputCredit(player.handle.?));
 }
 
 fn observerOffset(count: usize, index: usize, spacing: usize) [2]f64 {
@@ -988,7 +974,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     }
     for (player_records, 0..) |*player, index| {
         player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 65, .z = 8.5 }, .protocol = workload.protocol orelse catalog.values[index % catalog.values.len].number };
-        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
     }
     var players: Players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = radius }, .spawn_world = world, .records = player_records, .dig_handlers = &.{} };
     try players.initIndexes(allocator);
@@ -1208,10 +1194,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         try writer.interface.writeInt(u64, encrypted_digest.final(), .little);
         try writer.interface.flush();
     }
-    for (streaming.streams, player_records) |stream, player| {
-        try std.testing.expectEqual(target, stream.delivered);
-        try std.testing.expectEqual(service.config.credit_bytes, service.outputCredit(player.handle.?));
-    }
+    for (streaming.streams) |stream| try std.testing.expectEqual(target, stream.delivered);
     const snapshot_samples = 1024;
     const snapshot_start = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
     for (0..snapshot_samples) |_| {
@@ -1482,7 +1465,7 @@ test "streams send each player the view distance it asks for, and follow changes
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = 16, .page_bytes = 128 * 1024, .credit_bytes = 1024 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = 16, .page_bytes = 128 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();
@@ -1492,7 +1475,7 @@ test "streams send each player the view distance it asks for, and follow changes
     var player_records: [2]Players.Player = undefined;
     for (&player_records, 0..) |*player, index| {
         player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 0.5, .y = 65, .z = 0.5 }, .protocol = catalog.values[0].number };
-        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
     }
     var players: Players = .{ .deps = undefined, .config = .{ .maximum = player_records.len, .render_distance = render_distance }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
     try players.initIndexes(allocator);

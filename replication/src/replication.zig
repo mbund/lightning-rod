@@ -1215,7 +1215,7 @@ test "operation counts for shared player neighborhoods and local spatial invalid
             for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
             break :definitions result;
         };
-        const endpoint = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 16 * count, .page_bytes = 4096, .credit_bytes = 1024 * 1024, .protocols = &selected });
+        const endpoint = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 16 * count, .page_bytes = 4096, .protocols = &selected });
         const encoding = try packets.Packets.init(allocator, .{ .sessions = endpoint });
         const rows = try allocator.alloc(Players.Player, count);
         for (rows, 0..) |*player, index| player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = (if (clustered) 0 else @as(f64, @floatFromInt(index * 128))) + 15.9, .y = 65, .z = 8 } };
@@ -1226,13 +1226,13 @@ test "operation counts for shared player neighborhoods and local spatial invalid
         const replication = try Replication.init(allocator, .{ .update_interval = 1 }, .{ .players = &players, .visibility = visibility, .tracking = try Tracking.forTests(allocator, &players) });
         failing.fail_index = failing.alloc_index;
         for (0..3) |_| {
-            for (endpoint.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | endpoint.config.credit_bytes, .release);
+            for (endpoint.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             visibility.tick();
             try replication.deps.tracking.tick();
             try replication.tick();
             while (endpoint.take()) |_| {}
         }
-        for (endpoint.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | endpoint.config.credit_bytes, .release);
+        for (endpoint.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
         for (rows[0..moving]) |*row| row.position.x += 0.2;
         try players.rebuildIndexes();
 
@@ -1283,7 +1283,7 @@ test "operation counts for shared player neighborhoods and local spatial invalid
                     else => unreachable,
                 };
                 try players.rebuildIndexes();
-                for (rows, endpoint.credit) |row, *credit| credit.store((@as(u64, if (row.handle) |handle| handle.generation else 0) << 32) | sessions.Service.active | endpoint.config.credit_bytes, .release);
+                for (rows, endpoint.credit) |row, *credit| credit.store((@as(u64, if (row.handle) |handle| handle.generation else 0) << 32) | sessions.Service.active, .release);
                 visibility.tick();
                 try replication.deps.tracking.tick();
                 try replication.tick();
@@ -1314,13 +1314,13 @@ test "players update every second tick with the movement that changed" {
         for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
         break :definitions result;
     };
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .pages = 64, .page_bytes = 4096, .credit_bytes = 32768, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .pages = 64, .page_bytes = 4096, .protocols = &selected });
     const packet_service = try packets.Packets.init(allocator, .{ .sessions = service });
     var records: [2]Players.Player = undefined;
     for (&records, 0..) |*player, i| {
         player.* = .{ .handle = .{ .index = @intCast(i), .generation = 1 }, .uuid = i + 1, .protocol = selected[0].number, .name = @splat(0), .name_len = 1, .stage = .ready };
         player.name[0] = @intCast('a' + i);
-        service.credit[i].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
+        service.credit[i].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
     }
     var players: Players = .{
         .deps = .{ .entities = undefined, .sessions = service, .packets = packet_service, .input = undefined, .storage = undefined, .worlds = undefined, .record_workspaces = undefined },
@@ -1390,12 +1390,12 @@ test "a teleport within the world spawns nobody again, for the one teleported or
         for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
         break :definitions result;
     };
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .pages = 128, .page_bytes = 4096, .credit_bytes = 256 * 1024, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .pages = 128, .page_bytes = 4096, .protocols = &selected });
     defer service.deinit();
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     const records = try allocator.alloc(Players.Player, 3);
     for (records, 0..) |*player, i| player.* = .{ .handle = .{ .index = @intCast(i), .generation = 1 }, .uuid = i + 1, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .settled_life = 1, .world = 0, .position = .{ .x = @floatFromInt(i), .y = 64, .z = 0 } };
-    for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | service.config.credit_bytes, .release);
+    for (service.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
     var players: Players = .{ .deps = .{ .entities = undefined, .sessions = service, .packets = encoding, .input = undefined, .storage = undefined, .worlds = undefined, .record_workspaces = undefined }, .config = .{ .maximum = 3, .render_distance = 8 }, .spawn_world = 0, .records = records, .dig_handlers = &.{} };
     try players.initIndexes(allocator);
     try players.rebuildIndexes();
@@ -1404,7 +1404,7 @@ test "a teleport within the world spawns nobody again, for the one teleported or
     const Client = protocols.implementations[0].Protocol.play.toClient;
     const Tally = struct {
         fn run(replicated: *Replication, endpoint: *sessions.Service) ![2][3]usize {
-            for (endpoint.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active | endpoint.config.credit_bytes, .release);
+            for (endpoint.credit) |*credit| credit.store((@as(u64, 1) << 32) | sessions.Service.active, .release);
             var sent: [2][3]usize = @splat(@splat(0));
             for (0..3) |_| {
                 replicated.deps.visibility.tick();

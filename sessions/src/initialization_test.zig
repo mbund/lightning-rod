@@ -68,7 +68,6 @@ fn createEndpointWithInputWork(allocator: std.mem.Allocator, hooks: *Hooks, inpu
         .connections = 2,
         .output_bytes = 1024 * 1024,
         .output_reserve = 256 * 1024,
-        .credit_bytes = 512,
         .pages = 4,
         .page_bytes = 128,
         .protocols = &protocols.values,
@@ -363,7 +362,6 @@ test "fanout batches protocols while preserving independent target arrival" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const endpoint = try service_module.Service.init(failing.allocator(), std.testing.io, transport(&hooks), .{
         .connections = 3,
-        .credit_bytes = 512,
         .pages = 4,
         .page_bytes = 128,
         .protocols = &.{ .{ .number = 1 }, .{ .number = 2 } },
@@ -495,44 +493,6 @@ test "endpoint readiness coalesces publication across bitmap words and rolls bac
     try std.testing.expectEqual(@as(usize, 0), worker.output_ready[1].load(.acquire));
 }
 
-test "prepared publications charge decoded capacity through cancellation batching and groups" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
-    defer endpoint.deinit();
-    const handle: network.Handle = .{ .index = 0, .generation = 1 };
-    for (0..3) |mode| {
-        endpoint.credit[0].store(@as(u64, 1) << 32 | service_module.Service.active | 512, .release);
-        var packet = try endpoint.reserve(128);
-        @memset(packet.bytes[0..8], 37);
-        packet.prepare(100);
-        if (mode == 0) {
-            var credits = endpoint.reserveRecipients(&.{packet}, &.{handle});
-            credits.finish(&packet, handle, 8);
-            credits.release();
-            packet.cancel();
-            try std.testing.expectEqual(@as(usize, 512), endpoint.outputCredit(handle));
-            continue;
-        }
-        if (mode == 1) {
-            var recipients = [_]network.Handle{handle};
-            var accepted: [1]usize = undefined;
-            endpoint.publishManyReady(&.{.{ .packet = &packet, .length = 8, .recipients = &recipients }}, &accepted);
-            try std.testing.expectEqual(@as(usize, 1), accepted[0]);
-        } else {
-            var result = [_]service_module.Service.Delivery{.closed};
-            endpoint.publishGroups(&.{.{ .packets = &.{.{ .packet = &packet, .length = 8 }}, .protocol = 1, .targets = &.{.{ .handle = handle, .protocol = 1 }}, .delivered = &result }});
-            try std.testing.expectEqual(service_module.Service.Delivery.queued, result[0]);
-        }
-        endpoint.flush();
-        try std.testing.expectEqual(@as(usize, 512 - endpoint.framedBound(100)), endpoint.outputCredit(handle));
-        const sent = endpoint.take().?;
-        try std.testing.expectEqual(@as(usize, 8), sent.bytes.len);
-        try std.testing.expectEqual(@as(u32, 100), sent.meta.decoded);
-        try std.testing.expect(endpoint.take() == null);
-        try std.testing.expectEqual(@as(usize, 512), endpoint.outputCredit(handle));
-    }
-}
-
 test "input lent before a tick grows until the tick takes it" {
     var hooks: Hooks = .{};
     const endpoint = try createEndpoint(std.testing.allocator, &hooks);
@@ -556,17 +516,4 @@ test "input lent before a tick grows until the tick takes it" {
     endpoint.endTick(true);
     try std.testing.expectEqual(@as(u32, 1), endpoint.releases[0].swap(0, .acquire));
     try std.testing.expect(!endpoint.extendInput(0, 4));
-}
-
-test "a prepared packet is charged the frame it goes out as" {
-    var endpoint: service_module.Service = undefined;
-    endpoint.config = .{ .protocols = &.{}, .compression_threshold = 256 };
-    // Compressed at its size, a prepared packet goes out as stored.
-    try std.testing.expectEqual(@as(usize, 300), endpoint.chargedLength(300, 4000));
-    // Below the threshold, or with compression off, it goes out decoded.
-    try std.testing.expectEqual(@as(usize, 200), endpoint.chargedLength(100, 200));
-    endpoint.config.compression_threshold = null;
-    try std.testing.expectEqual(@as(usize, 4000), endpoint.chargedLength(300, 4000));
-    // A packet that is not prepared goes out as its bytes, compressed or not.
-    try std.testing.expectEqual(@as(usize, 300), endpoint.chargedLength(300, 0));
 }

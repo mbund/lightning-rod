@@ -33,10 +33,9 @@ const Header = extern struct {
     audience: u32,
     protocol: i32,
     decoded: u32,
-    charge: u32,
     pieces: u16,
     kind: Kind,
-    padding: [5]u8 = @splat(0),
+    padding: [1]u8 = @splat(0),
 };
 
 /// How a packet's bytes are framed, as whoever reads it has to know.
@@ -47,8 +46,6 @@ pub const Meta = struct {
     decoded: u32 = 0,
     /// Packets they hold one after another, each after a header of its own. One alone has none.
     pieces: u16 = 0,
-    /// What they take of a connection's pace at the most.
-    charge: u32 = 0,
 };
 
 /// Memory logs draw their pages from.
@@ -214,7 +211,7 @@ pub const OutputLog = struct {
         }
         const header_at = if (audience == null) start + @sizeOf(Header) + listed else start + @sizeOf(Header);
         try self.hold(header_at + packet.len);
-        if (start != skipped and room >= @sizeOf(Header)) self.headerAt(skipped).* = .{ .length = 0, .recipients = 0, .audience = 0, .protocol = 0, .decoded = 0, .charge = 0, .pieces = 0, .kind = .skip };
+        if (start != skipped and room >= @sizeOf(Header)) self.headerAt(skipped).* = .{ .length = 0, .recipients = 0, .audience = 0, .protocol = 0, .decoded = 0, .pieces = 0, .kind = .skip };
         const bytes = header_at;
         if (audience == null) {
             audience = start + @sizeOf(Header);
@@ -227,7 +224,6 @@ pub const OutputLog = struct {
             .audience = @intCast(audience.? % page_bytes),
             .protocol = meta.protocol,
             .decoded = meta.decoded,
-            .charge = meta.charge,
             .pieces = meta.pieces,
             .kind = .packet,
         };
@@ -382,7 +378,7 @@ pub const OutputLog = struct {
             const own = header.audience == (start + @sizeOf(Header)) % page_bytes;
             const bytes = start + @sizeOf(Header) + if (own) header.recipients * @sizeOf(Handle) else 0;
             at.* = bytes + header.length;
-            const meta: Meta = .{ .protocol = header.protocol, .decoded = header.decoded, .pieces = header.pieces, .charge = header.charge };
+            const meta: Meta = .{ .protocol = header.protocol, .decoded = header.decoded, .pieces = header.pieces };
             return .{ .at = start, .recipients = self.recipientsAt(start - start % page_bytes + header.audience, header.recipients), .meta = meta, .bytes = .{ .log = self, .at = bytes, .length = header.length } };
         }
     }
@@ -436,7 +432,7 @@ fn packetOf(number: u32, buffer: []u8) []u8 {
 }
 
 fn metaOf(number: u32) Meta {
-    return .{ .protocol = @intCast(700 + number % 5), .decoded = number % 3, .pieces = @truncate(number % 7), .charge = number *% 11 };
+    return .{ .protocol = @intCast(700 + number % 5), .decoded = number % 3, .pieces = @truncate(number % 7) };
 }
 
 test "each connection is given exactly what is for it, in order, however far behind, and pages go" {
@@ -643,14 +639,14 @@ test "logs of two threads draw on one memory, and neither sees the other's" {
             var packet: [5000]u8 = undefined;
             @memset(&packet, self.mark);
             for (0..20_000) |_| {
-                self.log.append(&.{handle}, .{ .charge = self.mark }, &packet) catch {
+                self.log.append(&.{handle}, .{ .decoded = self.mark }, &packet) catch {
                     self.exhausted += 1;
                 };
                 _ = self.log.finishTick(&.{});
                 var at = self.log.cursor(handle);
                 while (self.log.next(&at)) |entry| {
                     var bytes = entry.bytes;
-                    while (bytes.length > 0) for (bytes.next()) |byte| if (byte != self.mark or entry.meta.charge != self.mark) {
+                    while (bytes.length > 0) for (bytes.next()) |byte| if (byte != self.mark or entry.meta.decoded != self.mark) {
                         self.wrong = true;
                     };
                     // Now and then it reads nothing for a while, so both have run short.

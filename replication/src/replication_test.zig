@@ -55,7 +55,7 @@ const Fixture = struct {
             for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
             break :definitions result;
         };
-        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 64 * count, .page_bytes = 4096, .credit_bytes = 4 * 1024 * 1024, .protocols = &selected });
+        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 64 * count, .page_bytes = 4096, .protocols = &selected });
         const records = try allocator.alloc(Players.Player, count);
         for (records, 0..) |*player, index| {
             player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = 8, .y = 65, .z = 8 } };
@@ -76,13 +76,13 @@ const Fixture = struct {
         self.players.setRules(.init(Fixture, self, Rules.gameMode, Rules.spawnWorld, Rules.spawnPoint));
         self.visibility = try Visibility.init(allocator, .{}, .{ .players = &self.players });
         self.replication = try Replication.init(allocator, .{ .update_interval = 1 }, .{ .players = &self.players, .visibility = self.visibility, .tracking = try Tracking.forTests(allocator, &self.players) });
-        for (0..count) |index| self.open(index, true);
+        for (0..count) |index| self.open(index);
     }
 
     /// Whether a client has room for output.
-    fn open(self: *Fixture, index: usize, room: bool) void {
+    fn open(self: *Fixture, index: usize) void {
         const generation: u64 = if (self.players.records[index].handle) |handle| handle.generation else 1;
-        self.service.credit[index].store(generation << 32 | sessions.Service.active | (if (room) self.service.config.credit_bytes else 0), .release);
+        self.service.credit[index].store(generation << 32 | sessions.Service.active , .release);
     }
 
     fn step(self: *Fixture) !void {
@@ -126,7 +126,7 @@ test "everyone is told a player left before another takes the slot" {
 
     // Only now does a new player take the slot, and everyone hears of it as someone new.
     fixture.players.records[2] = .{ .handle = .{ .index = 2, .generation = 2 }, .uuid = 99, .protocol = fixture.players.records[0].protocol, .name = @splat('b'), .name_len = 1, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = 8, .y = 65, .z = 8 } };
-    fixture.open(2, true);
+    fixture.open(2);
     fixture.log.clear();
     try fixture.step();
     for (0..2) |observer| {
@@ -146,7 +146,7 @@ test "a late joiner hears of everyone, and everyone hears of it" {
     fixture.players.records[2] = .{};
     try fixture.step();
     fixture.players.records[2] = late;
-    fixture.open(2, true);
+    fixture.open(2);
     fixture.log.clear();
     try fixture.step();
     for (0..2) |observer| {
@@ -225,13 +225,10 @@ test "observers that fall behind catch up with relative moves, even with 512 pla
     for (0..count) |subject| try std.testing.expectEqual(@as(usize, count), fixture.replication.lifecycle.knownBy(subject).count());
     fixture.log.clear();
     const sync = Client.packetId(.sync_entity_position);
-    // Half the clients have no room for three updates while everyone walks.
-    for (0..count) |index| if (index % 2 == 1) fixture.open(index, false);
     for (0..3) |_| {
         for (fixture.players.records) |*player| player.position.x += 0.3;
         try fixture.step();
     }
-    for (0..count) |index| fixture.open(index, true);
     for (0..3) |_| {
         for (fixture.players.records) |*player| player.position.x += 0.3;
         try fixture.step();

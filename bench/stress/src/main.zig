@@ -449,7 +449,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
                 configuring += @intFromBool(players.records[slot].configuring);
             }
             std.log.info("event=stress_stages active={d} configuring={d} stages={any}", .{ players.activeSlots().len, configuring, stages[0..10] });
-            std.log.info("event=stress_progress players={d} warmup={d}/{d} flight={d}/{d} stalls_idle={d} stalls_epoch={d} stalls_candidates={d} stalls_pool={d} stalls_credit={d} new_columns={d} deferred_cold={d}", .{ joined, waiting, warmup, moving, ticks, stalled.stalls.idle.value(), stalled.stalls.epoch.value(), stalled.stalls.candidates.value(), stalled.stalls.pool.value(), stalled.stalls.credit.value(), stalled.deliveries.new_columns.value(), stalled.deliveries.deferred_cold.value() });
+            std.log.info("event=stress_progress players={d} warmup={d}/{d} flight={d}/{d} stalls_idle={d} stalls_epoch={d} stalls_candidates={d} stalls_pool={d} new_columns={d} deferred_cold={d}", .{ joined, waiting, warmup, moving, ticks, stalled.stalls.idle.value(), stalled.stalls.epoch.value(), stalled.stalls.candidates.value(), stalled.stalls.pool.value(), stalled.deliveries.new_columns.value(), stalled.deliveries.deferred_cold.value() });
         }
         try simulation.poll();
         if (process.exporter) |*exporter| try exporter.poll(init.io);

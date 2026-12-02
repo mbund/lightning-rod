@@ -94,7 +94,7 @@ pub fn benchmark() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = 1, .pages = 4, .page_bytes = 64 * 1024, .credit_bytes = 256 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = 1, .pages = 4, .page_bytes = 64 * 1024, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const handle: sessions.Handle = .{ .index = 0, .generation = 1 };
@@ -207,7 +207,7 @@ pub fn benchmarkEquipment() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 16, .page_bytes = 64 * 1024, .credit_bytes = 256 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 16, .page_bytes = 64 * 1024, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);
@@ -494,7 +494,7 @@ pub fn benchmarkItemReplication() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = 1, .pages = 512, .page_bytes = 4096, .credit_bytes = 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = 1, .pages = 512, .page_bytes = 4096, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         var player_records: [1]Players.Player = .{.{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true, .protocol = catalog.values[0].number }};
@@ -624,7 +624,7 @@ pub fn benchmarkBossbars() !void {
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, std.testing.io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = 16, .page_bytes = 4096, .credit_bytes = 256 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, std.testing.io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = 16, .page_bytes = 4096, .protocols = &catalog.values });
     defer service.deinit();
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     var player_records: [2]Players.Player = undefined;
@@ -830,7 +830,7 @@ fn verifyItemMovement(count: usize, capacity: usize, output: *std.Io.Writer) !vo
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
     const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-    const service = try sessions.Service.init(allocator, io, transport, .{ .connections = capacity, .pages = if (capacity == 1) 8192 else 128, .page_bytes = 4096, .credit_bytes = creditFor(capacity), .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, transport, .{ .connections = capacity, .pages = if (capacity == 1) 8192 else 128, .page_bytes = 4096, .protocols = &catalog.values });
     defer service.deinit();
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     const connection = capacity - 1;
@@ -954,7 +954,7 @@ pub fn benchmarkItemVisibility() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = 2, .pages = 8192, .page_bytes = 4096, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = 2, .pages = 8192, .page_bytes = 4096, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         var player_records: [2]Players.Player = .{ .{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true, .protocol = catalog.values[0].number }, .{ .handle = .{ .index = 1, .generation = 1 }, .uuid = 2, .world = world, .stage = .ready, .loaded = true, .protocol = catalog.values[0].number, .position = .{ .x = 10000, .y = 65, .z = 10000 } } };
@@ -1190,7 +1190,7 @@ pub fn benchmarkIdleTerrain() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);
@@ -1292,7 +1292,7 @@ pub fn benchmarkBlockPlanning() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);
@@ -1468,7 +1468,7 @@ pub fn benchmarkItemBoundaries() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = viewers, .pages = 8192, .page_bytes = 4096, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = viewers, .pages = 8192, .page_bytes = 4096, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, viewers);
@@ -1551,7 +1551,7 @@ pub fn benchmarkSparseTerrainStreaming() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = creditFor(count), .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);
@@ -1614,9 +1614,7 @@ pub fn benchmarkSparseTerrainStreaming() !void {
         try output.interface.print("terrain slots={d} active={d} chunk_packets={d} cursor_updates=1 recipient_candidates={d}\n", .{ count, if (populated) count else 1, packets_sent, query.visited });
         player_records[0].position.x += 1024;
         try players.rebuildIndexes();
-        // However much is on its way to it, what it has is taken back at once.
         streaming.streams[0].delivered = streaming.grid.columns;
-        service.outstanding[0].store(service.config.credit_bytes, .release);
         service.beginTick();
         streaming.endTick(true);
         service.endTick(true);
@@ -1663,7 +1661,7 @@ pub fn benchmarkSparseBlockPlanning() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = creditFor(count), .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);
@@ -1763,7 +1761,7 @@ pub fn verifyBlockBatchRetirement() !void {
         defer catalog.deinit(allocator);
         var sink: Sink = .{};
         const transport: network.Transport = .{ .context = &sink, .vtable = network.Transport.adapter(Sink) };
-        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .credit_bytes = 16 * 1024 * 1024, .protocols = &catalog.values });
+        const service = try sessions.Service.init(allocator, io, transport, .{ .connections = count, .pages = 128, .page_bytes = 32768, .protocols = &catalog.values });
         defer service.deinit();
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const player_records = try allocator.alloc(Players.Player, count);

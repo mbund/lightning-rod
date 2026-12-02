@@ -34,7 +34,7 @@ const Fixture = struct {
 
     fn init(self: *Fixture, allocator: std.mem.Allocator, config: WorldBorder.Configuration) !void {
         const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
-        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .pages = 128, .page_bytes = 4096, .credit_bytes = 32768, .protocols = try allocator.dupe(sessions.Protocol, &selected) });
+        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .pages = 128, .page_bytes = 4096, .protocols = try allocator.dupe(sessions.Protocol, &selected) });
         const packets = try Packets.init(allocator, .{ .sessions = service });
         const prepared = try definitions.prepare(allocator);
         const worlds = try Worlds.allocate(allocator, .{ .maximum = 2 });
@@ -43,7 +43,7 @@ const Fixture = struct {
         self.* = .{ .service = service, .records = undefined, .players = undefined, .worlds = worlds, .overworld = overworld, .nether = nether, .world_border = undefined };
         for (&self.records, 0..) |*player, at| {
             player.* = .{ .handle = .{ .index = @intCast(at), .generation = 1 }, .uuid = at + 1, .world = overworld, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .arrivals = 1, .position = .{ .x = 8, .y = 65, .z = 6.5 } };
-            service.credit[at].store(@as(u64, 1) << 32 | sessions.Service.active | service.config.credit_bytes, .release);
+            service.credit[at].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
         }
         self.players = .{ .deps = .{ .entities = undefined, .sessions = service, .packets = packets, .input = undefined, .storage = undefined, .worlds = worlds, .record_workspaces = undefined }, .config = .{ .maximum = 2 }, .spawn_world = overworld, .records = &self.records, .dig_handlers = &.{} };
         try self.players.initIndexes(allocator);

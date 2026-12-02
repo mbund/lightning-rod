@@ -55,7 +55,7 @@ const Fixture = struct {
             for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
             break :definitions result;
         };
-        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 256 * count, .page_bytes = 4096, .credit_bytes = 4 * 1024 * 1024, .protocols = &selected });
+        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 256 * count, .page_bytes = 4096, .protocols = &selected });
         const records = try allocator.alloc(Players.Player, count);
         for (records, 0..) |*player, index| {
             player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = 0, .y = 64, .z = 0 } };
@@ -88,7 +88,7 @@ const Fixture = struct {
         @memset(self.seen, .{});
         self.yaws = try allocator.alloc(f32, self.slots);
         self.data = try allocator.alloc(Marker.Data, self.slots);
-        for (0..count) |index| self.open(index, true);
+        for (0..count) |index| self.open(index);
     }
 
     fn gameMode(_: *Fixture, _: usize) minecraft.GameMode {
@@ -103,15 +103,9 @@ const Fixture = struct {
         return null;
     }
 
-    fn open(self: *Fixture, index: usize, room: bool) void {
+    fn open(self: *Fixture, index: usize) void {
         const generation: u64 = self.records[index].handle.?.generation;
-        self.service.credit[index].store(generation << 32 | sessions.Service.active | (if (room) self.service.config.credit_bytes else 0), .release);
-    }
-
-    fn narrow(self: *Fixture, index: usize, bytes: u64) void {
-        const generation: u64 = self.records[index].handle.?.generation;
-        std.debug.assert(bytes <= self.service.config.credit_bytes);
-        self.service.credit[index].store(generation << 32 | sessions.Service.active | bytes, .release);
+        self.service.credit[index].store(generation << 32 | sessions.Service.active , .release);
     }
 
     fn point(self: *Fixture) [3]f64 {
@@ -327,13 +321,7 @@ test "clients see a kind on the shared ServerEntity as tracking and the sync say
 fn run(allocator: std.mem.Allocator, seed: u64) !void {
     var fixture: Fixture = undefined;
     try fixture.init(allocator, 4, seed);
-    for (0..800) |tick| {
-        // Now and then a client has no room, misses deltas, and is caught up once it has.
-        // Others have room for some of a tick, and miss the rest: any of it, in any order.
-        for (0..fixture.records.len) |client| {
-            fixture.open(client, (tick + client) % 37 >= 3);
-            if ((tick / 50 + client) % 3 == 0) fixture.narrow(client, fixture.random.random().uintLessThan(u64, 3000));
-        }
+    for (0..800) |_| {
         try fixture.stir();
         try fixture.step();
         try fixture.check();

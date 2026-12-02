@@ -33,14 +33,6 @@ pub const Instrumentation = struct {
 
 pub const Configuration = struct {
     connections: usize = 32,
-    /// Output credit of each connection: the bytes of its ring of Play output, so what is
-    /// published to it always fits there when the worker takes it, but for a packet larger
-    /// than the ring, which takes all of it.
-    credit_bytes: usize = 64 * 1024,
-    /// The least credit a packet takes of each recipient however small it is, which bounds how
-    /// many packets a connection can have waiting: its credit over this. Packets are otherwise
-    /// charged the most they take on the wire, so this bounds their count, not their bytes.
-    packet_charge: usize = 64,
     pages: usize = 32,
     page_bytes: usize = 384 * 1024,
     /// Where packets are written before they go into the log, every endpoint of a core sharing
@@ -115,8 +107,7 @@ pub const Service = struct {
     log: output_log.OutputLog,
     log_arena: std.heap.ArenaAllocator,
     owned_memory: ?*output_log.Memory,
-    /// Bytes on their way to each connection, at the most: sent and not taken by its socket.
-    outstanding: []std.atomic.Value(u64),
+
     /// Recipients as the log keeps them, gathered before they are appended.
     log_recipients: []output_log.Handle,
     cut_off: []output_log.Handle,
@@ -187,7 +178,7 @@ pub const Service = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, transport: network.Transport, config: Configuration) !*Service {
-        if (config.page_bytes == 0 or config.protocols.len == 0 or config.packet_charge == 0 or config.credit_bytes < 2 * chargeFor(config, 1) or config.connections == 0)
+        if (config.page_bytes == 0 or config.protocols.len == 0 or config.connections == 0)
             return error.InvalidConfiguration;
         if (config.max_input_bytes == 0) return error.InvalidConfiguration;
         try config.input_work.validate(config.connections, .{ .operations = 1, .bytes = config.max_input_bytes });
@@ -227,9 +218,6 @@ pub const Service = struct {
         errdefer allocator.free(credit);
 
         for (credit) |*value| value.* = .init(0);
-        const outstanding = try allocator.alloc(std.atomic.Value(u64), config.connections);
-        errdefer allocator.free(outstanding);
-        for (outstanding) |*value| value.* = .init(0);
         const log_recipients = try allocator.alloc(output_log.Handle, config.connections);
         errdefer allocator.free(log_recipients);
         const cut_off = try allocator.alloc(output_log.Handle, config.connections);
@@ -291,7 +279,6 @@ pub const Service = struct {
             .log = log,
             .log_arena = log_arena,
             .owned_memory = owned_memory,
-            .outstanding = outstanding,
             .log_recipients = log_recipients,
             .cut_off = cut_off,
             .profiles = profiles,
@@ -343,7 +330,6 @@ pub const Service = struct {
         self.allocator.free(self.releases);
         self.allocator.free(self.departed);
         self.allocator.free(self.credit);
-        self.allocator.free(self.outstanding);
         self.allocator.free(self.log_recipients);
         self.allocator.free(self.cut_off);
         self.log_arena.deinit();
@@ -466,10 +452,6 @@ pub const Service = struct {
             self.decoded_length = decoded_length;
         }
 
-        fn boundLength(self: *const Packet, length: usize) usize {
-            return self.owner.chargedLength(length, self.decoded_length);
-        }
-
         pub fn cancel(self: *Packet) void {
             if (self.taken.len != 0) self.owner.staging.give(self.role, self.taken);
             self.taken = &.{};
@@ -491,7 +473,7 @@ pub const Service = struct {
                 if (epoch & 1 != 0 or self.owner.epoch.load(.acquire) != epoch) return error.Stale;
             }
             for (recipients) |handle| if (!self.owner.reaches(handle)) return error.Closed;
-            try self.owner.append(recipients, self.owner.metaOf(self, length), self.bytes[0..length]);
+            try self.owner.append(recipients, metaOf(self), self.bytes[0..length]);
         }
 
         /// Consumes the packet. Compacts recipients to exactly those admitted.
@@ -557,66 +539,6 @@ pub const Service = struct {
         return packets.len;
     }
 
-    pub const RecipientReservation = struct {
-        const Credit = struct { handle: network.Handle, bytes: usize };
-        owner: *Service,
-        credits: [batch_max]Credit = undefined,
-        count: usize = 0,
-
-        pub fn available(self: *const RecipientReservation, handle: network.Handle) usize {
-            for (self.credits[0..self.count]) |held| if (std.meta.eql(held.handle, handle)) return held.bytes;
-            return 0;
-        }
-
-        pub fn canWrite(self: *const RecipientReservation, packet: *const Packet, handle: network.Handle) bool {
-            assert(packet.owner == self.owner and packet.taken.len != 0);
-            if (packet.epoch) |epoch| if (epoch & 1 != 0 or self.owner.epoch.load(.acquire) != epoch) return false;
-            return self.available(handle) >= self.owner.creditCharge(packet.bytes.len);
-        }
-
-        pub fn finish(self: *RecipientReservation, packet: *Packet, handle: network.Handle, length: usize) void {
-            assert(packet.owner == self.owner and packet.taken.len != 0);
-            assert(length > 0 and length <= packet.bytes.len);
-            const bytes = self.owner.creditCharge(packet.boundLength(length));
-            for (self.credits[0..self.count]) |*held| if (std.meta.eql(held.handle, handle)) {
-                assert(held.bytes >= self.owner.creditCharge(packet.bytes.len));
-                held.bytes -|= bytes;
-                return;
-            };
-            unreachable;
-        }
-
-        pub fn release(self: *RecipientReservation) void {
-            self.count = 0;
-        }
-    };
-
-    /// What each recipient may be sent, once. Actual packet lengths consume it.
-    pub fn reserveRecipients(self: *Service, packets: []const Packet, recipients: []const network.Handle) RecipientReservation {
-        assert(packets.len == recipients.len and packets.len <= batch_max);
-        var reservation: RecipientReservation = .{ .owner = self };
-        self.publication.lockUncancelable(self.io);
-        defer self.publication.unlock(self.io);
-        for (packets, recipients, 0..) |packet, handle, index| {
-            assert(packet.owner == self and packet.taken.len != 0);
-            var duplicate = false;
-            for (recipients[0..index]) |previous| duplicate = duplicate or std.meta.eql(previous, handle);
-            if (duplicate) continue;
-            var maximum: usize = 0;
-            for (packets[index..], recipients[index..]) |candidate, recipient| {
-                if (std.meta.eql(recipient, handle)) maximum = @min(self.config.credit_bytes, maximum + self.creditCharge(candidate.bytes.len));
-            }
-            // Whatever is held here is out of reach of the simulation until the batch
-            // ends, so the floor stays where it is, but for packets too large to fit above
-            // it, which only an idle connection takes.
-            const bytes = @min(maximum, self.backgroundRoom(handle, maximum));
-            if (bytes == 0) continue;
-            reservation.credits[reservation.count] = .{ .handle = handle, .bytes = bytes };
-            reservation.count += 1;
-        }
-        return reservation;
-    }
-
     pub const Publication = struct { packet: *Packet, length: usize, recipients: []network.Handle };
     /// A packet of a few bytes, written where it is kept rather than in a reservation.
     pub const Plain = struct { bytes: []const u8, recipients: []network.Handle };
@@ -655,7 +577,7 @@ pub const Service = struct {
             if (count == 0) continue;
             for (packets) |entry| {
                 assert(entry.packet.owner == self and entry.length > 0 and entry.length <= entry.packet.bytes.len);
-                var meta = self.metaOf(entry.packet, entry.length);
+                var meta = metaOf(entry.packet);
                 meta.protocol = group.protocol;
                 self.append(self.group_recipients[0..count], meta, entry.packet.bytes[0..entry.length]) catch |err| {
                     self.exhausted(err);
@@ -678,9 +600,8 @@ pub const Service = struct {
         return value >> 32 == handle.generation and value & active != 0 and self.moves[handle.index].state.load(.acquire) != .committed;
     }
 
-    fn metaOf(self: *const Service, packet: *const Packet, length: usize) output_log.Meta {
-        const decoded = packet.decoded_length;
-        return .{ .decoded = @intCast(decoded), .charge = @intCast(self.creditCharge(self.chargedLength(length, decoded))) };
+    fn metaOf(packet: *const Packet) output_log.Meta {
+        return .{ .decoded = @intCast(packet.decoded_length) };
     }
 
     /// Puts a packet in the log for connections there, each once, holding `publication`.
@@ -698,7 +619,6 @@ pub const Service = struct {
             }
         }.before);
         self.log.append(kept, meta, bytes) catch return error.OutputExhausted;
-        for (kept) |entry| _ = self.outstanding[entry.index].fetchAdd(meta.charge, .monotonic);
         _ = self.published_since_flush.fetchAdd(1, .release);
     }
 
@@ -711,7 +631,6 @@ pub const Service = struct {
     pub fn openOutput(self: *Service, handle: network.Handle) void {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
-        self.outstanding[handle.index].store(0, .release);
         self.log.open(.{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) });
     }
 
@@ -723,7 +642,6 @@ pub const Service = struct {
         if (!self.log.isOpen(entry)) return;
         self.log.letGo(entry);
         self.log.close(entry);
-        self.outstanding[handle.index].store(0, .release);
     }
 
     /// Whether everything published was given to every connection it is for.
@@ -783,7 +701,7 @@ pub const Service = struct {
             recipients += 1;
         }
         if (recipients == 0) return 0;
-        const meta: output_log.Meta = .{ .decoded = 0, .charge = @intCast(self.creditCharge(self.chargedLength(packet.bytes.len, 0))) };
+        const meta: output_log.Meta = .{ .decoded = 0 };
         try self.append(packet.recipients[0..recipients], meta, packet.bytes);
         return recipients;
     }
@@ -803,7 +721,7 @@ pub const Service = struct {
                 recipients += 1;
             }
             if (recipients == 0) continue;
-            self.append(publication.recipients[0..recipients], self.metaOf(packet, publication.length), packet.bytes[0..publication.length]) catch |err| {
+            self.append(publication.recipients[0..recipients], metaOf(packet), packet.bytes[0..publication.length]) catch |err| {
                 self.exhausted(err);
                 continue;
             };
@@ -973,65 +891,8 @@ pub const Service = struct {
         }
     }
 
-    pub fn outputCredit(self: *Service, handle: network.Handle) usize {
-        if (self.stopping.load(.acquire)) return 0;
-        if (handle.index >= self.credit.len) return 0;
-        if (!self.reaches(handle)) return 0;
-        return self.config.credit_bytes -| self.outstanding[handle.index].load(.acquire);
-    }
-
     pub fn canSend(self: *Service, handle: network.Handle, length: usize) bool {
         return length <= self.config.page_bytes and self.reaches(handle);
-    }
-
-    /// How many packets of this size background work may still send a connection.
-    pub fn packetCapacity(self: *Service, handle: network.Handle, maximum_bytes: usize) usize {
-        if (maximum_bytes > self.config.page_bytes) return 0;
-        const each = self.creditCharge(maximum_bytes);
-        return self.backgroundRoom(handle, each) / each;
-    }
-
-    /// The credit background work may take of a connection for packets charged `wanted`
-    /// between them: what is above the floor, or all of it for packets too large to fit above
-    /// the floor once the connection is idle, as nothing else then waits for it. Otherwise a
-    /// packet charged between the floor's room and the whole credit would never go.
-    fn backgroundRoom(self: *Service, handle: network.Handle, wanted: usize) usize {
-        const credit = self.outputCredit(handle);
-        const floor = self.backgroundFloor();
-        if (wanted > self.config.credit_bytes - floor and credit == self.config.credit_bytes) return credit;
-        return credit -| floor;
-    }
-
-    /// Output credit of each connection that background work leaves alone: an eighth of it.
-    /// Terrain is prepared on another thread and holds the credit of its players while it is.
-    /// A player whose whole credit was held then looked hopelessly behind to whatever the
-    /// simulation sent at that moment, and chat disconnected them for it.
-    pub fn backgroundFloor(self: *const Service) usize {
-        return self.config.credit_bytes / 8;
-    }
-
-    /// The bytes a packet of `length` stored bytes goes out as before framing. A prepared packet,
-    /// stored compressed and `decoded_length` long decoded, goes out as stored when the worker
-    /// compresses packets of its size, otherwise decoded.
-    pub fn chargedLength(self: *const Service, length: usize, decoded_length: usize) usize {
-        if (decoded_length == 0) return length;
-        if (self.config.compression_threshold) |threshold| if (decoded_length >= threshold) return length;
-        return @max(length, decoded_length);
-    }
-
-    /// The credit a packet of `length` bytes takes of each recipient until it is delivered: the
-    /// most it takes on the wire, but never less than `packet_charge`, or all of the credit for
-    /// a packet larger than it, which goes out in pieces while nothing else can be published to
-    /// the connection.
-    pub fn creditCharge(self: *const Service, length: usize) usize {
-        return chargeFor(self.config, length);
-    }
-
-    /// The credit a packet of pieces takes, each framed on its own without compressing, as
-    /// `Broadcast` packs small packets: what `pieceBound` gave for each of them together, but
-    /// never less than `packet_charge`.
-    pub fn piecesCharge(self: *const Service, bound: usize) usize {
-        return @min(@max(self.config.packet_charge, bound), self.config.credit_bytes);
     }
 
     /// The most a piece of `length` bytes takes on the wire framed without compressing, or null
@@ -1049,24 +910,6 @@ pub const Service = struct {
     /// The most a packet of `length` bytes can take on the wire, compressed or not.
     pub fn framedBound(self: *const Service, length: usize) usize {
         return frameBound(self.config.protocols, length);
-    }
-
-    /// A connection's socket took bytes, or they were never as many as counted.
-    pub fn refund(self: *Service, handle: network.Handle, bytes: usize) void {
-        const value = self.credit[handle.index].load(.acquire);
-        if (value >> 32 != handle.generation or value & active == 0) return;
-        const before = self.outstanding[handle.index].fetchSub(bytes, .acq_rel);
-        assert(before >= bytes);
-    }
-
-    /// A packet charged `charge` became `bytes` in its connection's ring, which `refund` takes
-    /// off as they are sent: a charge is capped at the credit, so the bytes may be more.
-    pub fn recharge(self: *Service, handle: network.Handle, charge: usize, bytes: usize) void {
-        if (bytes >= charge) {
-            const value = self.credit[handle.index].load(.acquire);
-            if (value >> 32 != handle.generation or value & active == 0) return;
-            _ = self.outstanding[handle.index].fetchAdd(bytes - charge, .acq_rel);
-        } else self.refund(handle, charge - bytes);
     }
 
     /// The event must remain valid until unsubscribeOutput returns.
@@ -1116,7 +959,7 @@ pub const Service = struct {
         // What everyone was given goes, and whoever is too far behind for the next tick's room.
         const count = self.log.finishTick(self.cut_off);
         for (self.cut_off[0..count]) |handle| {
-            std.log.warn("event=session_too_far_behind connection={d}:{d} bytes={d}", .{ handle.index, handle.generation, self.outstanding[handle.index].load(.monotonic) });
+            std.log.warn("event=session_too_far_behind connection={d}:{d}", .{ handle.index, handle.generation });
             self.disconnect(.{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) });
         }
     }
@@ -1205,7 +1048,6 @@ pub const Service = struct {
             return null;
         };
         if (self.take_scratch.len == 0) self.take_scratch = self.log_arena.allocator().alloc(u8, self.config.page_bytes) catch unreachable;
-        for (entry.recipients) |handle| _ = self.outstanding[handle.index].fetchSub(entry.meta.charge, .monotonic);
         return .{ .bytes = entry.bytes.whole(self.take_scratch), .recipients = .{ .handles = entry.recipients, .len = entry.recipients.len }, .meta = entry.meta };
     }
 
@@ -1521,28 +1363,10 @@ fn wireBound(config: Configuration, length: usize) usize {
     return maximum;
 }
 
-/// What a packet of `length` bytes charges each recipient, as `Service.creditCharge`.
-/// Never more than a connection's whole credit, so a packet larger than that still goes to one that
-/// has nothing on its way.
-fn chargeFor(config: Configuration, length: usize) usize {
-    return @min(@max(config.packet_charge, wireBound(config, length)), config.credit_bytes);
-}
-
-test "a packet larger than the credit goes to a connection with nothing on its way, and only then" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const service = try Service.init(arena.allocator(), std.testing.io, undefined, .{ .connections = 1, .pages = 4, .page_bytes = 64 * 1024, .credit_bytes = 4096, .output_bytes = 1024 * 1024, .output_reserve = 256 * 1024, .protocols = &.{.{ .number = 772 }} });
-    const handle: network.Handle = .{ .index = 0, .generation = 1 };
-    service.credit[0].store(@as(u64, 1) << 32 | Service.active, .release);
-    try std.testing.expectEqual(@as(usize, 1), service.packetCapacity(handle, 32 * 1024));
-    service.outstanding[0].store(1, .release);
-    try std.testing.expectEqual(@as(usize, 0), service.packetCapacity(handle, 32 * 1024));
-}
-
 test "a held slot stays taken after its player leaves until the game lets it go" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const service = try Service.init(arena.allocator(), std.testing.io, undefined, .{ .connections = 2, .pages = 4, .page_bytes = 4096, .credit_bytes = 4096, .protocols = &.{.{ .number = 772 }} });
+    const service = try Service.init(arena.allocator(), std.testing.io, undefined, .{ .connections = 2, .pages = 4, .page_bytes = 4096, .protocols = &.{.{ .number = 772 }} });
     for (service.occupied) |*occupied| occupied.store(true, .release);
     // A slot nobody holds is free as soon as the departure is heard.
     service.vacate(0, service.held[0]);
