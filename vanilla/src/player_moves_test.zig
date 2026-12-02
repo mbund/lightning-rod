@@ -8,6 +8,7 @@ const game_data = @import("game_data");
 const vanilla_content = @import("vanilla_definitions").defaults;
 const test_levels = @import("test_levels.zig");
 const body = @import("vanilla_bodies").body;
+const PlayerMoves = @import("player_moves.zig").PlayerMoves;
 
 fn state(name: []const u8) u16 {
     return @intCast(game_data.registry.blockStateId(name).?);
@@ -58,4 +59,17 @@ test "a move into a block shape the box was not in is caught, as isPlayerCollidi
     // Already in the wall, moving within it or out of it is not new.
     try std.testing.expect(!try body.collidesWithAnythingNew(&level, box(6.5, 64), box(6.6, 64), .{}));
     try std.testing.expect(!try body.collidesWithAnythingNew(&level, box(6.5, 64), box(5.4, 64), .{}));
+    // The server moves the player too: a step through the wall in one move is not one it could make,
+    // nor a slide along the floor past it, though both ends are clear. Walking and stepping up are.
+    const at = struct {
+        fn position(x: f64, y: f64) @import("minecraft_model").Position {
+            return .{ .x = x, .y = y, .z = 8.5 };
+        }
+    }.position;
+    try std.testing.expectEqual(PlayerMoves.Refusal.wrongly, try PlayerMoves.refuses(&level, at(5.5, 64), at(7.5, 64), true, false));
+    try std.testing.expectEqual(PlayerMoves.Refusal.no, try PlayerMoves.refuses(&level, at(4.5, 64), at(4.8, 64), true, false));
+    try std.testing.expectEqual(PlayerMoves.Refusal.no, try PlayerMoves.refuses(&level, at(1.5, 64), at(1.75, 64.5), true, false));
+    try std.testing.expectEqual(PlayerMoves.Refusal.into_blocks, try PlayerMoves.refuses(&level, at(5.5, 64), at(6.5, 64), true, false));
+    // Creative players are not held to where the server would have moved them.
+    try std.testing.expectEqual(PlayerMoves.Refusal.no, try PlayerMoves.refuses(&level, at(5.5, 64), at(7.5, 64), true, true));
 }
