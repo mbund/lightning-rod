@@ -1629,7 +1629,8 @@ pub fn benchmarkSparseTerrainStreaming() !void {
             }
             if (!progressed) break;
         }
-        try std.testing.expect(unloaded >= side * side);
+        // Every column of the view it left, a circle as vanilla's, is forgotten.
+        try std.testing.expect(unloaded >= Streaming.Horizon.count(players.config.render_distance));
         var delivered = streaming.visibleObservers(streaming.views, world, 0, 0);
         while (delivered.next()) |index| try std.testing.expect(index != 0);
     };
