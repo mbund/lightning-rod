@@ -3370,10 +3370,10 @@ pub const Streaming = struct {
         if (!chunk_horizon.contains(self.streamRadius(index), stream.center, column.at)) return false;
         if (self.coldPending(column.world, column.at)) return false;
         const ready = self.deliveryReady(index, column.at);
-        if (self.needsSource(index) and !ready) {
-            const occupied = self.collisionMask(index, .{ .world = column.world, .x = column.at.x, .z = column.at.z, .minimum = stream.minimum_section }, stream.section_count);
-            if (occupied == 0 or (self.hasSent(index, column.at) and self.missingSections(index, column.at, occupied) == 0 and self.occludedMask(index, column.at) & occupied == 0)) return false;
-        }
+        // Vanilla sends a column once. Clients of 1.21.5 and later wait on their loading screen
+        // for the column they stand in and do not move where they have none, so no column goes
+        // ahead of the visibility that decides it, to be sent again whole once that is known.
+        if (self.needsSource(index) and !ready) return false;
         // A concealed first column has no permitted biome for padding its hidden sections.
         if (stream.delivered == 0 and !std.meta.eql(column.at, stream.center)) return false;
         if (self.hasSent(index, column.at)) {
