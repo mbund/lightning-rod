@@ -142,17 +142,13 @@ pub fn benchmark() !void {
                 .survival_dirty_one, .survival_dirty_many, .survival_cursor, .survival_full => try survival.tick(),
                 .full_direct => {
                     try menu.load(0, &slots, &contents);
-                    encoding.sendPacket(PlayerInventory.writeInventory, player.protocol, handle, .{ items, @as(i32, 12), &contents, player.uuid }, service.config.page_bytes) catch |err| {
-                        if (err != error.Backpressured) return err;
-                    };
+                    try encoding.sendPacket(PlayerInventory.writeInventory, player.protocol, handle, .{ items, @as(i32, 12), &contents, player.uuid }, service.config.page_bytes);
                 },
                 .single_slot_direct => {
                     const changed = try ownership.get(.{ .owner = player.uuid, .index = 36 });
                     const prepared = try items.acquire(changed.stack.?);
                     defer prepared.release();
-                    encoding.sendPacket(PlayerInventory.writeSlot, player.protocol, handle, .{ items, @as(i32, 12), @as(i16, 36), changed.stack, player.uuid, prepared.view }, service.config.page_bytes) catch |err| {
-                        if (err != error.Backpressured) return err;
-                    };
+                    try encoding.sendPacket(PlayerInventory.writeSlot, player.protocol, handle, .{ items, @as(i32, 12), @as(i16, 36), changed.stack, player.uuid, prepared.view }, service.config.page_bytes);
                 },
             }
             service.endTick(true);

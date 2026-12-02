@@ -149,7 +149,7 @@ pub const Control = struct {
                 var buffer: [134]u8 = undefined;
                 const target: sessions.Service.Target = .{ .handle = fence.handle, .protocol = player.protocol };
                 try self.fanout(&.{target}, try std.fmt.bufPrint(&buffer, "fence {s}", .{fence.name.bytes[0..fence.name.len]}));
-                if (self.delivered[0] != .backpressured) continue;
+                continue;
             }
             self.fences[pending] = fence.*;
             pending += 1;
@@ -169,15 +169,12 @@ pub const Control = struct {
         }
         if (count == 0) return;
         try self.fanout(self.targets[0..count], message);
-        for (self.delivered[0..count]) |delivered|
-            if (delivered == .backpressured) return error.Backpressured;
     }
 
     pub fn send(self: *Control, handle: sessions.Handle, message: []const u8) !void {
         const player = self.deps.players.records[handle.index];
         std.debug.assert(std.meta.eql(player.handle, handle));
         try self.fanout(&.{.{ .handle = handle, .protocol = player.protocol }}, message);
-        if (self.delivered[0] == .backpressured) return error.Backpressured;
     }
 
     fn fanout(self: *Control, targets: []const sessions.Service.Target, message: []const u8) !void {

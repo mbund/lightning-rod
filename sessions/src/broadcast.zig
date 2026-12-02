@@ -173,7 +173,7 @@ pub const Broadcast = struct {
         const packets = scratch.packets[0..capacities.len];
         const reserved = try self.owner.reserveGroup(capacities, packets);
         defer for (packets[0..reserved]) |*packet| packet.cancel();
-        if (reserved != capacities.len) return error.Backpressured;
+        assert(reserved == capacities.len);
         const buffers = scratch.buffers[0..capacities.len];
         const lengths = scratch.lengths[0..capacities.len];
         for (packets, buffers) |packet, *buffer| buffer.* = packet.bytes;
@@ -225,7 +225,7 @@ pub const Broadcast = struct {
         if (open.packet) |packet| if (packet.bytes.len - open.length < needed or open.pieces + capacities.len > std.math.maxInt(u16)) try self.close(protocol);
         if (open.packet == null) {
             var packets: [1]service.Service.Packet = undefined;
-            if (try self.owner.reserveGroup(&.{pack_bytes}, &packets) == 0) return error.Backpressured;
+            assert(try self.owner.reserveGroup(&.{pack_bytes}, &packets) == 1);
             open.* = .{ .packet = packets[0] };
         }
         // Each packet written a header past the last, as far apart as it may grow, then each

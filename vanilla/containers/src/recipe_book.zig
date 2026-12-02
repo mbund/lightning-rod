@@ -442,7 +442,7 @@ pub const RecipeBook = struct {
             if (self.deps.players.records[index].stage != .ready) continue;
             self.propagate(index);
             self.send(index) catch |err| switch (err) {
-                error.Backpressured, error.Closed => {},
+                error.Closed => {},
                 else => return err,
             };
         }

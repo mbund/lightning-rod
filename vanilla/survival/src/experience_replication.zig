@@ -165,7 +165,7 @@ pub const ExperienceReplication = struct {
             const points = self.deps.player_states.of(&player).experience;
             if (connection.sent == null or !std.meta.eql(connection.sent.?, points)) {
                 self.deps.packets.sendPacket(writeExperience, player.protocol, handle, .{points}, 32) catch |err| switch (err) {
-                    error.Backpressured, error.Closed => continue,
+                    error.Closed => continue,
                     else => return err,
                 };
                 connection.sent = points;

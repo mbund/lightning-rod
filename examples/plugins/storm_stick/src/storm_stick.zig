@@ -92,14 +92,12 @@ pub const StormStick = struct {
             }
             const network_id = -@as(i32, @intCast(strike.entity));
             if (expired) try self.deps.packets.fanout(remove, self.targets[0..count], .{network_id}, 32, self.deliveries[0..count]) else try self.deps.packets.fanout(entity_packets.spawn, self.targets[0..count], .{ network_id, strike.body }, 128, self.deliveries[0..count]);
-            var pending = false;
             for (self.targets[0..count], self.deliveries[0..count]) |target, delivery| switch (delivery) {
                 .queued => known[target.handle.index] = if (expired) 0 else target.handle.generation,
                 .unsupported => return error.UnsupportedLightningProtocol,
                 .closed => known[target.handle.index] = 0,
-                .backpressured => pending = true,
             };
-            if (expired and !pending) {
+            if (expired) {
                 strike.* = .{};
                 @memset(known, 0);
             }

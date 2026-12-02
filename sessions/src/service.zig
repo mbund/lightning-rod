@@ -357,7 +357,9 @@ pub const Service = struct {
         self.allocator.destroy(self);
     }
 
-    pub const SendError = error{ InvalidPacketSize, Backpressured, Closed, OutputExhausted };
+    pub const SendError = error{ InvalidPacketSize, Closed, OutputExhausted };
+    /// Work in the background is for the tick it began in: past it, what it made goes nowhere.
+    pub const BackgroundError = SendError || error{Stale};
 
     pub fn memoryBytes(self: *const Service) usize {
         return @sizeOf(Service) + (if (self.owned_staging) |made| made.memoryBytes() else 0) +
@@ -439,7 +441,7 @@ pub const Service = struct {
         protocol: i32,
     };
 
-    pub const Delivery = enum { queued, backpressured, closed, unsupported };
+    pub const Delivery = enum { queued, closed, unsupported };
 
     pub const Packet = struct {
         owner: *Service,
@@ -475,7 +477,7 @@ pub const Service = struct {
         }
 
         /// Consumes the packet on success AND failure. Recipients must be unique.
-        pub fn publish(self: *Packet, length: usize, recipients: []const network.Handle) SendError!void {
+        pub fn publish(self: *Packet, length: usize, recipients: []const network.Handle) BackgroundError!void {
             defer self.cancel();
             assert(self.taken.len != 0 and self.bytes.ptr == self.taken.ptr);
             assert(length > 0);
@@ -486,7 +488,7 @@ pub const Service = struct {
             self.owner.publication.lockUncancelable(self.owner.io);
             defer self.owner.publication.unlock(self.owner.io);
             if (self.epoch) |epoch| {
-                if (epoch & 1 != 0 or self.owner.epoch.load(.acquire) != epoch) return error.Backpressured;
+                if (epoch & 1 != 0 or self.owner.epoch.load(.acquire) != epoch) return error.Stale;
             }
             for (recipients) |handle| if (!self.owner.reaches(handle)) return error.Closed;
             try self.owner.append(recipients, self.owner.metaOf(self, length), self.bytes[0..length]);
@@ -813,8 +815,8 @@ pub const Service = struct {
         return self.epoch.load(.acquire);
     }
 
-    pub fn reserveBackground(self: *Service, length: usize, epoch: u64) SendError!Packet {
-        if (epoch & 1 != 0 or self.epoch.load(.acquire) != epoch) return error.Backpressured;
+    pub fn reserveBackground(self: *Service, length: usize, epoch: u64) BackgroundError!Packet {
+        if (epoch & 1 != 0 or self.epoch.load(.acquire) != epoch) return error.Stale;
         if (self.stopping.load(.acquire)) return error.Closed;
         if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
         var packet = self.stage(.background, length);
@@ -907,7 +909,7 @@ pub const Service = struct {
     fn fanoutWith(self: *Service, scratch: anytype, comptime implementations: anytype, comptime Encoder: type, targets: []const Target, arguments: anytype, capacities: []const usize, delivered: []Delivery) !void {
         assert(targets.len == delivered.len and targets.len <= self.config.connections);
         assert(capacities.len > 0 and capacities.len <= batch_max);
-        @memset(delivered, .backpressured);
+        @memset(delivered, .closed);
         for (capacities) |capacity| if (capacity == 0 or capacity > self.config.page_bytes) return error.InvalidPacketSize;
         for (targets) |target| {
             var supported = false;

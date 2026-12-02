@@ -133,7 +133,6 @@ pub const Containers = struct {
         watch_count: usize = 0,
         drag: menu_click.Drag = .{},
         opened: bool = false,
-        closing: bool = false,
         initial: bool = true,
         dirty: bool = true,
         presentation: u64 = 0,
@@ -591,10 +590,6 @@ pub const Containers = struct {
         const view = &self.views[index];
         if (notify and self.deps.players.records[index].handle != null and self.deps.players.records[index].handle.?.generation == view.generation) if (self.deps.players.records[index].handle) |handle| {
             self.deps.packets.sendPacket(writeClose, self.deps.players.records[index].protocol, handle, .{view.window}, 16) catch |err| switch (err) {
-                error.Backpressured => {
-                    view.closing = true;
-                    return false;
-                },
                 error.Closed => {},
                 else => return err,
             };
@@ -645,7 +640,7 @@ pub const Containers = struct {
         const index = handle.index;
         const view = &self.views[index];
         const player = self.deps.players.records[index];
-        if (view.closing or window != view.window or view.generation != handle.generation or !view.opened or !try self.valid(index)) return;
+        if (window != view.window or view.generation != handle.generation or !view.opened or !try self.valid(index)) return;
         view.dirty = true;
         const status = self.deps.player_states.of(&player);
         if (status.gamemode == .spectator or status.health <= 0) return;
@@ -725,7 +720,7 @@ pub const Containers = struct {
         const index = handle.index;
         const view = &self.views[index];
         const player = self.deps.players.records[index];
-        if (!view.opened or view.closing or view.window != window or !try self.valid(index) or self.deps.player_states.of(&player).gamemode == .spectator or
+        if (!view.opened or view.window != window or !try self.valid(index) or self.deps.player_states.of(&player).gamemode == .spectator or
             (recipe.furnace and view.kind != .furnace) or (!recipe.furnace and view.kind != .crafting)) return .blocked;
         const count = view.container_slots + 38;
         var slots: [menu_click.maximum_slots]inventories.Slot = undefined;
@@ -776,7 +771,7 @@ pub const Containers = struct {
         var offset: usize = 0;
         while (offset < self.opened.values().len) {
             const index = self.opened.values()[offset];
-            if (self.views[index].closing or !try self.valid(index)) {
+            if (!try self.valid(index)) {
                 if (!try self.close(index, true)) offset += 1;
                 continue;
             }
@@ -828,7 +823,7 @@ pub const Containers = struct {
                 .crafting => "container.crafting",
             };
             self.deps.packets.sendPacket(writeOpen, player.protocol, handle, .{ view.window, try definition.registryId("minecraft:menu", name), title }, 128) catch |err| switch (err) {
-                error.Backpressured, error.Closed => {
+                error.Closed => {
                     view.dirty = true;
                     return;
                 },
@@ -848,7 +843,7 @@ pub const Containers = struct {
             const revision = (view.revision + 1) & 32767;
             if (view.initial or view.dirty or view.presentation != self.deps.inventory.deps.items.components.revision) {
                 self.deps.packets.sendPacket(PlayerInventory.writeContents, player.protocol, handle, .{ self.deps.inventory.deps.items, view.window, revision, contents[0..visible], contents[visible], player.uuid }, self.deps.sessions.config.page_bytes) catch |err| switch (err) {
-                    error.Backpressured, error.Closed => {
+                    error.Closed => {
                         view.dirty = true;
                         return;
                     },
@@ -866,7 +861,7 @@ pub const Containers = struct {
                     const item_view = if (prepared) |held| held.view else null;
                     if (at == visible) {
                         self.deps.packets.sendPacket(PlayerInventory.writeCursor, player.protocol, handle, .{ self.deps.inventory.deps.items, value.stack, player.uuid, item_view }, self.deps.sessions.config.page_bytes) catch |err| switch (err) {
-                            error.Backpressured, error.Closed => {
+                            error.Closed => {
                                 view.dirty = true;
                                 return;
                             },
@@ -874,7 +869,7 @@ pub const Containers = struct {
                         };
                     } else {
                         self.deps.packets.sendPacket(PlayerInventory.writeWindowSlot, player.protocol, handle, .{ self.deps.inventory.deps.items, view.window, revision, @as(i16, @intCast(at)), value.stack, player.uuid, item_view }, self.deps.sessions.config.page_bytes) catch |err| switch (err) {
-                            error.Backpressured, error.Closed => {
+                            error.Closed => {
                                 view.dirty = true;
                                 return;
                             },
@@ -897,7 +892,7 @@ pub const Containers = struct {
                 const number: i32 = @intCast(@min(property, std.math.maxInt(i16)));
                 if (number == view.properties[at]) continue;
                 self.deps.packets.sendPacket(writeProperty, player.protocol, handle, .{ view.window, @as(i16, @intCast(at)), @as(i16, @intCast(number)) }, 32) catch |err| switch (err) {
-                    error.Backpressured, error.Closed => {
+                    error.Closed => {
                         view.dirty = true;
                         return;
                     },

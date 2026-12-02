@@ -21,29 +21,14 @@ pub const Chat = struct {
         bytes: [1100]u8 = undefined,
         length: usize = 0,
         recipients: []sessions.Service.Target,
-        /// Since when each recipient still to be sent the message has waited for it.
-        waits: []Wait,
         count: usize = 0,
-        /// Whether the message was tried already, so its recipients have waits.
-        tried: bool = false,
     };
-
-    /// A recipient's wait for a message: since the tick it last sent anything, and how much
-    /// credit it had back from sent output then.
-    const Wait = struct { since: u64};
-
-    /// Ticks a recipient may wait for a message without sending anything before it is
-    /// disconnected. A connection whose output is full is not behind while it drains:
-    /// terrain fills it whenever a player loads an area, and joining a crowded server
-    /// fills it with every other player. One that takes nothing for five seconds is.
-    const patience_ticks = 100;
 
     deps: Dependencies,
     messages: []Message,
     delivered: []sessions.Service.Delivery,
     read: u64 = 0,
     write: u64 = 0,
-    ticks: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies, config: Configuration) !*Chat {
         if (config.pending_messages == 0 or config.pending_messages > 4096) return error.InvalidConfiguration;
@@ -51,11 +36,9 @@ pub const Chat = struct {
         const self = try allocator.create(Chat);
         const messages = try allocator.alloc(Message, config.pending_messages);
         const recipients = try allocator.alloc(sessions.Service.Target, messages.len * deps.players.records.len);
-        const waits = try allocator.alloc(Wait, recipients.len);
 
         for (messages, 0..) |*message, index| message.* = .{
             .recipients = recipients[index * deps.players.records.len ..][0..deps.players.records.len],
-            .waits = waits[index * deps.players.records.len ..][0..deps.players.records.len],
         };
 
         self.* = .{ .deps = deps, .messages = messages, .delivered = try allocator.alloc(sessions.Service.Delivery, deps.players.records.len) };
@@ -63,7 +46,6 @@ pub const Chat = struct {
     }
 
     pub fn tick(self: *Chat) !void {
-        self.ticks += 1;
         try self.flush();
     }
 
@@ -71,35 +53,11 @@ pub const Chat = struct {
         return self.messages.len - @as(usize, @intCast(self.write - self.read));
     }
 
+    /// Sends what was queued, each message to everyone it is for at once.
     pub fn flush(self: *Chat) !void {
-        const service = self.deps.sessions;
-
-        while (self.read != self.write) {
+        while (self.read != self.write) : (self.read += 1) {
             const message = &self.messages[self.read % self.messages.len];
             try self.deps.packets.fanout(writeChat, message.recipients[0..message.count], .{message.bytes[0..message.length]}, message.length + 8, self.delivered[0..message.count]);
-            var remaining: usize = 0;
-
-            for (message.recipients[0..message.count], message.waits[0..message.count], self.delivered[0..message.count]) |target, before, result| {
-                if (result != .backpressured) continue;
-                var wait = before;
-                if (!message.tried) wait = .{ .since = self.ticks };
-                if (!service.canSend(target.handle, message.length + 8) and self.ticks - wait.since >= patience_ticks) {
-                    // An operator needs to tell this from a player who left.
-                    std.log.warn("event=chat_recipient_disconnected connection={d}:{d} output_credit={d} needed={d}", .{ target.handle.index, target.handle.generation, service.outputCredit(target.handle), service.framedBound(message.length + 8) });
-                    service.disconnect(target.handle);
-                    continue;
-                }
-
-                message.recipients[remaining] = target;
-                message.waits[remaining] = wait;
-                remaining += 1;
-            }
-
-            message.count = remaining;
-            message.tried = true;
-            if (remaining != 0) break;
-            message.tried = false;
-            self.read += 1;
         }
     }
 

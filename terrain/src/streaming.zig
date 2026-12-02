@@ -1494,14 +1494,14 @@ pub const Streaming = struct {
 
                 if (stream.setup != .streaming) {
                     var packet = service.reserveBackground(64, self.epoch) catch |err| switch (err) {
-                        error.Backpressured => continue,
+                        error.Stale => continue,
                         error.Closed => return false,
                         else => return err,
                     };
                     defer packet.cancel();
                     const bytes = try self.deps.packets.writePacket(writeViewCenter, player.protocol, packet.bytes, .{stream.center});
                     packet.publish(bytes.len, &.{handle}) catch |err| switch (err) {
-                        error.Backpressured, error.Closed => continue,
+                        error.Stale, error.Closed => continue,
                         else => return err,
                     };
                     stream.setup = .streaming;
@@ -1512,14 +1512,14 @@ pub const Streaming = struct {
                 }
                 if (!stream.announced and player.placed) {
                     var packet = service.reserveBackground(64, self.epoch) catch |err| switch (err) {
-                        error.Backpressured => continue,
+                        error.Stale => continue,
                         error.Closed => return false,
                         else => return err,
                     };
                     defer packet.cancel();
                     const bytes = try self.deps.packets.writePacket(writeTerrainReady, player.protocol, packet.bytes, .{});
                     packet.publish(bytes.len, &.{handle}) catch |err| switch (err) {
-                        error.Backpressured, error.Closed => continue,
+                        error.Stale, error.Closed => continue,
                         else => return err,
                     };
                     stream.announced = true;
@@ -2633,7 +2633,7 @@ self: *Streaming, pending: []const Pending, counts: []usize) void {
                 light.selection = selection;
                 output[planned] = self.deps.sessions.reserveBackground(light_update_header + light.encodedSize(), self.epoch) catch |err| switch (err) {
                     // The group keeps its pending update for a later pass.
-                    error.Backpressured => {
+                    error.Stale => {
                         full = true;
                         continue;
                     },
@@ -2833,7 +2833,7 @@ self: *Streaming, pending: []const Pending, counts: []usize) void {
             light.disclosure = disclosure;
             light.selection = selection;
             output[planned] = self.deps.sessions.reserveBackground(light_update_header + light.encodedSize(), self.epoch) catch |err| switch (err) {
-                error.Backpressured => break,
+                error.Stale => break,
                 error.Closed => return false,
                 else => return err,
             };

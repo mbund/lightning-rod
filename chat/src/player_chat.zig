@@ -111,8 +111,6 @@ pub const PlayerChat = struct {
         synced: bool = true,
     };
 
-    const Wait = struct { since: u64 };
-
     const Message = struct {
         sender: u128 = 0,
         index: i32 = 0,
@@ -132,9 +130,7 @@ pub const PlayerChat = struct {
         content: [component_max]u8 = undefined,
         content_len: usize = 0,
         recipients: []sessions.Service.Target,
-        waits: []Wait,
         count: usize = 0,
-        tried: bool = false,
 
         /// What the packet takes at most: the packet id, two indexes and the sender's UUID, the
         /// signature, the text's length, the time and salt, the count of acknowledgements, an id
@@ -171,7 +167,6 @@ pub const PlayerChat = struct {
     messages: []Message,
     read: u64 = 0,
     write: u64 = 0,
-    ticks: u64 = 0,
     formatter: ?Formatter = null,
     /// The message arguments of the command running, checked before it ran.
     command_messages: [command_arguments_max]CommandMessage = undefined,
@@ -199,10 +194,8 @@ pub const PlayerChat = struct {
         @memset(tracked, .{});
         const messages = try allocator.alloc(Message, config.pending_messages);
         const recipients = try allocator.alloc(sessions.Service.Target, messages.len * slots);
-        const waits = try allocator.alloc(Wait, recipients.len);
         for (messages, 0..) |*message, index| message.* = .{
             .recipients = recipients[index * slots ..][0..slots],
-            .waits = waits[index * slots ..][0..slots],
         };
         self.* = .{
             .deps = deps,
@@ -234,7 +227,6 @@ pub const PlayerChat = struct {
     }
 
     pub fn tick(self: *PlayerChat) !void {
-        self.ticks += 1;
         for (self.deps.players.activeSlots()) |slot| {
             const state = &self.correspondents[slot];
             if (state.spam > 0) state.spam -= 1;
@@ -794,7 +786,6 @@ pub const PlayerChat = struct {
             message.recipients[message.count] = .{ .handle = recipient.handle.?, .protocol = recipient.protocol };
             message.count += 1;
         }
-        message.tried = false;
         self.write += 1;
         assert(message.count <= message.recipients.len and message.name_len != 0);
         assert(message.bound() <= Message.bound_max);
@@ -818,38 +809,18 @@ pub const PlayerChat = struct {
         return ((built.bytes() catch unreachable) orelse unreachable).len;
     }
 
-    const patience_ticks = 100;
-
+    /// Sends what was queued, in order, each message to everyone it is for at once.
     pub fn flush(self: *PlayerChat) !void {
-        const service = self.deps.sessions;
         assert(self.read <= self.write and self.write - self.read <= self.messages.len);
-        while (self.read != self.write) {
+        while (self.read != self.write) : (self.read += 1) {
             const message = &self.messages[self.read % self.messages.len];
             assert(message.count <= message.recipients.len);
-            var remaining: usize = 0;
-            for (message.recipients[0..message.count], message.waits[0..message.count]) |target, before| {
+            for (message.recipients[0..message.count]) |target| {
                 const state = self.current(target.handle) orelse continue;
-                switch (self.deliver(message, target, state)) {
-                    .queued, .closed => continue,
-                    .backpressured => {},
-                }
-                var wait = before;
-                if (!message.tried) wait = .{ .since = self.ticks };
-                if (self.ticks - wait.since >= patience_ticks) {
-                    std.log.warn("event=chat_recipient_disconnected connection={d}:{d} output_credit={d}", .{ target.handle.index, target.handle.generation, service.outputCredit(target.handle) });
-                    service.disconnect(target.handle);
-                    continue;
-                }
-                message.recipients[remaining] = target;
-                message.waits[remaining] = wait;
-                remaining += 1;
+                self.deliver(message, target, state);
             }
-            assert(remaining <= message.count);
-            message.count = remaining;
-            message.tried = true;
-            if (remaining != 0) break;
+            message.count = 0;
             self.retire(message);
-            self.read += 1;
         }
     }
 
@@ -861,9 +832,7 @@ pub const PlayerChat = struct {
         message.last_seen_count = 0;
     }
 
-    const Delivered = enum { queued, backpressured, closed };
-
-    fn deliver(self: *PlayerChat, message: *const Message, target: sessions.Service.Target, state: *Correspondent) Delivered {
+    fn deliver(self: *PlayerChat, message: *const Message, target: sessions.Service.Target, state: *Correspondent) void {
         assert(state.generation == target.handle.generation);
         assert(message.signature != none or message.last_seen_count == 0);
         const selected = self.deps.packets.definition(target.protocol) catch unreachable;
@@ -879,18 +848,15 @@ pub const PlayerChat = struct {
         }
         const packet: Outgoing = .{ .chat = self, .message = message, .global_index = state.global_index, .packed_seen = packed_seen[0..message.last_seen_count], .chat_type = chat_type };
         self.deps.packets.sendPacket(writePlayerChat, target.protocol, target.handle, .{&packet}, message.bound()) catch |err| switch (err) {
-            error.Backpressured => return .backpressured,
-            error.Closed => return .closed,
+            error.Closed => return,
             else => std.debug.panic("invalid player chat packet: {s}", .{@errorName(err)}),
         };
         state.global_index +%= 1;
-        if (message.signature == none) return .queued;
+        if (message.signature == none) return;
         pushCache(&state.cache, seen_messages[0..message.last_seen_count], self.kept[message.signature].message);
         if (!self.addPending(target.handle.index, message.signature)) {
             _ = self.deps.players.refuse(&self.deps.players.records[target.handle.index], "multiplayer.disconnect.too_many_pending_chats") catch {};
-            return .closed;
         }
-        return .queued;
     }
 
     const Outgoing = struct {

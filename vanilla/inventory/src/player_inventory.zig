@@ -355,7 +355,6 @@ pub const PlayerInventory = struct {
         const handle = player.handle.?;
         const state = &self.states[index];
         assert(player.stage == .ready);
-        if (service.outputCredit(handle) == 0) return error.Backpressured;
         const gamemode = self.deps.player_states.of(&player).gamemode;
         const creative = gamemode == .creative;
         const full = if (creative) all_slots & ~(@as(u64, 1) << cursor) else all_slots;
@@ -390,7 +389,6 @@ pub const PlayerInventory = struct {
         try self.deps.inventories.getMany(slots[0..count], contents[0..count]);
         var base: usize = 0;
         while (base < count) {
-            if (service.outputCredit(handle) == 0) return error.Backpressured;
             const length = @min(16, self.deps.items.views.len, count - base);
             assert(length > 0);
             var stacks: [16]inventories.Stack = undefined;

@@ -298,9 +298,9 @@ test "background publication rejects a packet encoded across a gameplay tick" {
     defer stale.cancel();
     stale.bytes[0] = 1;
     endpoint.beginTick();
-    try std.testing.expectError(error.Backpressured, endpoint.reserveBackground(8, endpoint.backgroundEpoch()));
+    try std.testing.expectError(error.Stale, endpoint.reserveBackground(8, endpoint.backgroundEpoch()));
     endpoint.endTick(true);
-    try std.testing.expectError(error.Backpressured, stale.publish(1, &.{handle}));
+    try std.testing.expectError(error.Stale, stale.publish(1, &.{handle}));
     try std.testing.expect(endpoint.take() == null);
     var current = try endpoint.reserveBackground(8, endpoint.backgroundEpoch());
     defer current.cancel();
@@ -519,7 +519,7 @@ test "prepared publications charge decoded capacity through cancellation batchin
             endpoint.publishManyReady(&.{.{ .packet = &packet, .length = 8, .recipients = &recipients }}, &accepted);
             try std.testing.expectEqual(@as(usize, 1), accepted[0]);
         } else {
-            var result = [_]service_module.Service.Delivery{.backpressured};
+            var result = [_]service_module.Service.Delivery{.closed};
             endpoint.publishGroups(&.{.{ .packets = &.{.{ .packet = &packet, .length = 8 }}, .protocol = 1, .targets = &.{.{ .handle = handle, .protocol = 1 }}, .delivered = &result }});
             try std.testing.expectEqual(service_module.Service.Delivery.queued, result[0]);
         }

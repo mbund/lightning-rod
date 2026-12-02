@@ -224,7 +224,7 @@ pub const IslandCommands = struct {
             }
             self.deps.sessions.transfer(handle, self.config.routing.endpoints[target]) catch |err| switch (err) {
                 error.Busy => continue,
-                error.Closed, error.Backpressured => {
+                error.Backpressured, error.Closed => {
                     const notice = directory.cancelMove(player.uuid, target);
                     self.deps.chat.system(handle, if (notice == .created) "Island created, but destination is unavailable or full." else if (notice == .joined) "Joined island, but destination is unavailable or full." else "Destination is unavailable or full.");
                     continue;

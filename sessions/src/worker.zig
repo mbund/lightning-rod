@@ -1402,7 +1402,7 @@ const OutputTest = struct {
         for (&packets, &recipients, &publications, &marks, 0..) |*packet, *to, *publication, *mark, at| {
             const length = random.intRangeAtMost(usize, 1, 3000);
             // The last was made for a tick that is over by now.
-            if (at == 2) try std.testing.expectError(error.Backpressured, service.reserveBackground(3000, epoch -% 2));
+            if (at == 2) try std.testing.expectError(error.Stale, service.reserveBackground(3000, epoch -% 2));
             packet.* = try service.reserveBackground(3000, epoch);
             if (at == 2) packet.epoch = epoch -% 2;
             mark.* = self.nextMark(1);

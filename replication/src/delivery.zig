@@ -61,10 +61,6 @@ pub const Delivery = struct {
                 self.reached[self.reached_count] = target.handle.index;
                 self.reached_count += 1;
             },
-            .backpressured => {
-                self.missed[self.missed_count] = target.handle.index;
-                self.missed_count += 1;
-            },
             .unsupported => self.sessions.disconnect(target.handle),
         };
     }
@@ -148,8 +144,6 @@ pub fn Batch(comptime Payload: type) type {
             ready,
             /// Nobody of it is in a session and playing: nothing to send.
             nobody,
-            /// Its players have no room now: nothing went.
-            backpressured,
         };
 
         /// Readies the batch for an audience and `packets` packets more: one for another audience,
@@ -184,20 +178,14 @@ pub fn Batch(comptime Payload: type) type {
 
         /// One packet of the batch, which `prepare` readied: false when its players have no room.
         pub fn send(self: *Self, payload: Payload, comptime writer: anytype, arguments: anytype, maximum_bytes: usize) !bool {
-            const receipt = self.packets.broadcast(&self.broadcast, writer, null, null, arguments, maximum_bytes) catch |err| switch (err) {
-                error.Backpressured => return false,
-                else => return err,
-            };
+            const receipt = try self.packets.broadcast(&self.broadcast, writer, null, null, arguments, maximum_bytes);
             self.record(payload, receipt);
             return true;
         }
 
         /// Packets each player takes whole or not at all.
         pub fn sendGroup(self: *Self, payload: Payload, comptime writers: anytype, arguments: anytype, maximum_bytes: []const usize) !bool {
-            const receipt = self.packets.broadcastGroup(&self.broadcast, writers, null, null, arguments, maximum_bytes) catch |err| switch (err) {
-                error.Backpressured => return false,
-                else => return err,
-            };
+            const receipt = try self.packets.broadcastGroup(&self.broadcast, writers, null, null, arguments, maximum_bytes);
             self.record(payload, receipt);
             return true;
         }

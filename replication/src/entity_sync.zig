@@ -432,7 +432,6 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// waits for next tick. And whether the output itself had none.
         full: []usize,
         full_count: usize = 0,
-        output_full: bool = false,
         /// Players in a session and playing this tick, whom sends go to.
         playing_count: usize = 0,
         missed_any: bool = false,
@@ -544,7 +543,6 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             errdefer self.batch.abandon();
             @memset(self.full, 0);
             self.full_count = 0;
-            self.output_full = false;
             self.playing_count = 0;
             for (self.deps.players.activeSlots()) |index| {
                 const player = &self.deps.players.records[index];
@@ -729,7 +727,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
 
         /// No player has room for more this tick: the output has none, or each was refused some.
         fn everyoneFull(self: *const Self) bool {
-            return self.output_full or (self.full_count != 0 and self.full_count >= self.playing_count);
+            return self.full_count != 0 and self.full_count >= self.playing_count;
         }
 
         /// Players had no room for something: what they are owed waits for next tick.
@@ -1262,10 +1260,6 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     .ready => {},
                     // No one to take it now: tracking offers it again next tick.
                     .nobody => return false,
-                    .backpressured => {
-                        self.output_full = true;
-                        return false;
-                    },
                 }
                 const sent = if (!exact_after)
                     try self.batch.sendGroup(queued, .{ .{ spawnLegacy, spawnPacked }, writeMetadata }, .{ .{spawn}, data }, &.{ 128, self.dataBytes(slot) })
@@ -1301,10 +1295,6 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 switch (try self.batch.prepare(recipients, 1, self, settleQueued)) {
                     .ready => {},
                     .nobody => break,
-                    .backpressured => {
-                        self.output_full = true;
-                        break;
-                    },
                 }
                 const sent = switch (outgoing) {
                     .spawn => |value| try self.batch.send(queued, .{ spawnLegacy, spawnPacked }, .{value}, 128),
@@ -1664,10 +1654,6 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     .ready => {},
                     // None of them playing yet, or none with room: they are owed it all the same.
                     .nobody => break,
-                    .backpressured => {
-                        self.output_full = true;
-                        break;
-                    },
                 }
                 const queued: Queued = .{ .slot = slot, .purpose = .delta, .parts = parts, .base = self.baseOf(slot, parts) };
                 const sent = switch (outgoing) {

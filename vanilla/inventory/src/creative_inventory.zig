@@ -164,7 +164,7 @@ pub const CreativeInventory = struct {
             if (state.dirty == 0 and state.generation == handle.generation and state.life == player.life and state.gamemode == gamemode) continue;
             menu.synchronize(player_index, self.deps.packets, service) catch |err| switch (err) {
                 error.EndOfStream, error.UnsupportedItem, error.UnsupportedComponent => service.disconnect(handle),
-                error.Backpressured, error.Closed => continue :connections,
+                error.Closed => continue :connections,
                 else => return err,
             };
         }

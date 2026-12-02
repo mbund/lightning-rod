@@ -919,7 +919,7 @@ pub const Players = struct {
 
     pub fn sendPacket(self: *Players, comptime encode_packet: anytype, protocol: i32, recipient: sessions.Handle, arguments: anytype) bool {
         self.deps.packets.sendPacket(encode_packet, protocol, recipient, arguments, 2048) catch |err| switch (err) {
-            error.Backpressured, error.Closed => return false,
+            error.Closed => return false,
             else => std.debug.panic("invalid server packet: {s}", .{@errorName(err)}),
         };
         return true;
@@ -936,7 +936,7 @@ pub const Players = struct {
 
     pub fn sendPlayerAdd(self: *Players, protocol: i32, recipient: sessions.Handle, uuid: u128, name: []const u8, textures: ?sessions.Textures, chat: ?*const ChatSession, mode: minecraft.GameMode) bool {
         self.deps.packets.sendPacket(writePlayerAdd, protocol, recipient, .{ uuid, name, textures, chat, @as(i32, @backingInt(mode)) }, profilePacketBytes(textures, chat)) catch |err| switch (err) {
-            error.Backpressured, error.Closed => return false,
+            error.Closed => return false,
             else => std.debug.panic("invalid server packet: {s}", .{@errorName(err)}),
         };
         return true;

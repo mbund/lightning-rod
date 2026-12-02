@@ -10,6 +10,7 @@ const worlds = @import("worlds");
 const entities = @import("entities");
 const inventories = @import("inventories");
 const sessions = @import("sessions");
+const packets = @import("minecraft_packets");
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const InventoryMenus = @import("vanilla_containers").inventory_menus.InventoryMenus;
 const CreativeInventory = @import("vanilla_inventory").creative_inventory.CreativeInventory;
@@ -48,6 +49,7 @@ pub const InventoryFixture = struct {
         const io = std.testing.io;
         const workspaces = try records.Workspaces.init(allocator, io, .{});
         const service = try sessions.Service.init(allocator, io, undefined, .{ .connections = 2, .pages = 2, .page_bytes = 65536, .credit_bytes = 128 * 1024, .protocols = selected });
+        const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         errdefer service.deinit();
         const input = try Input.init(allocator, .{ .sessions = service });
         const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
@@ -57,7 +59,7 @@ pub const InventoryFixture = struct {
         const players = try Players.init(allocator, .{ .maximum = 2, .world = world }, .{
             .record_workspaces = workspaces,
             .sessions = service,
-            .packets = undefined,
+            .packets = encoding,
             .input = input,
             .storage = try store.openSpace("players"),
             .worlds = dimensions,
@@ -71,7 +73,7 @@ pub const InventoryFixture = struct {
             .record_workspaces = workspaces,
             .players = players,
             .input = input,
-            .packets = undefined,
+            .packets = encoding,
             .storage = try store.openSpace(PlayerStates.id),
             .worlds = dimensions,
             .vanilla_worlds = undefined,
@@ -109,11 +111,11 @@ pub const InventoryFixture = struct {
             .players = players,
             .player_states = player_states,
             .sessions = service,
-            .packets = undefined,
+            .packets = encoding,
             .inventories = ownership,
             .items = items,
         });
-        const menus = try InventoryMenus.init(allocator, .{ .containers = undefined, .inventory = menu, .input = input, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .packets = undefined, .sessions = service });
+        const menus = try InventoryMenus.init(allocator, .{ .containers = undefined, .inventory = menu, .input = input, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service });
         // Items kept near the player come back into memory, as the item tick would bring them.
         for (0..5) |x| for (0..5) |z| try bodies.columnsChanged(&.{.{ .world = world, .x = @as(i32, @intCast(x)) - 2, .z = @as(i32, @intCast(z)) - 2 }}, &.{});
         return .{ .definitions = gameplay_definitions, .service = service, .input = input, .players = players, .player_states = player_states, .world_border = world_border, .ownership = ownership, .items = items, .menu = menu, .menus = menus, .creative = creative, .bodies = bodies, .dropped = dropped };
