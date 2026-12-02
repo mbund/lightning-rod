@@ -622,6 +622,12 @@ pub const Service = struct {
     }
 
     pub const Publication = struct { packet: *Packet, length: usize, recipients: []network.Handle };
+    /// A packet of a few bytes, written where it is kept rather than in a reservation.
+    pub const Plain = struct { bytes: []const u8, recipients: []network.Handle };
+    pub const Set = union(enum) {
+        reserved: struct { publications: []const Publication, accepted: []usize },
+        plain: struct { packets: []const Plain, accepted: []usize },
+    };
 
     pub const GroupPacket = struct { packet: *Packet, length: usize };
 
@@ -753,11 +759,55 @@ pub const Service = struct {
     }
 
     pub fn publishManyReady(self: *Service, publications: []const Publication, accepted: []usize) void {
-        assert(publications.len <= batch_max and publications.len == accepted.len);
-        @memset(accepted, 0);
-        defer for (publications) |publication| publication.packet.cancel();
+        assert(publications.len <= batch_max);
+        self.publishInOrder(&.{.{ .reserved = .{ .publications = publications, .accepted = accepted } }});
+    }
+
+    /// Sets of packets, each set after the one before for every recipient, with nothing of
+    /// another tick between them: all of them are taken, or all are past their tick.
+    pub fn publishInOrder(self: *Service, sets: []const Set) void {
         self.publication.lockUncancelable(self.output.producer_io);
         defer self.publication.unlock(self.output.producer_io);
+        // Packets past their tick go nowhere, each judged alone, and plain ones with them: those
+        // frame packets made for the same tick.
+        var stale = false;
+        for (sets) |set| switch (set) {
+            .reserved => |reserved| for (reserved.publications) |publication| {
+                stale = stale or self.isStale(publication.packet);
+            },
+            .plain => {},
+        };
+        for (sets) |set| switch (set) {
+            .reserved => |reserved| self.publishLocked(reserved.publications, reserved.accepted),
+            .plain => |plain| {
+                @memset(plain.accepted, 0);
+                if (!stale) for (plain.packets, plain.accepted) |packet, *admitted| {
+                    admitted.* = self.publishPlain(packet) catch |err| {
+                        self.exhausted(err);
+                        continue;
+                    };
+                };
+            },
+        };
+    }
+
+    fn publishPlain(self: *Service, packet: Plain) SendError!usize {
+        var recipients: usize = 0;
+        for (packet.recipients) |handle| {
+            if (!self.reaches(handle)) continue;
+            packet.recipients[recipients] = handle;
+            recipients += 1;
+        }
+        if (recipients == 0) return 0;
+        const meta: output_log.Meta = .{ .decoded = 0, .charge = @intCast(self.creditCharge(self.chargedLength(packet.bytes.len, 0))) };
+        try self.append(packet.recipients[0..recipients], meta, packet.bytes);
+        return recipients;
+    }
+
+    fn publishLocked(self: *Service, publications: []const Publication, accepted: []usize) void {
+        assert(publications.len == accepted.len);
+        @memset(accepted, 0);
+        defer for (publications) |publication| publication.packet.cancel();
         for (publications, accepted) |publication, *admitted| {
             const packet = publication.packet;
             assert(packet.owner == self and publication.length > 0 and publication.length <= packet.bytes.len);

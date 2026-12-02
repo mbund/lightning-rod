@@ -190,9 +190,13 @@ test "cold lighting streams do not block a ready player behind a paused generato
                     _ = try terrain.generation.processBatch(io);
                     try terrain.poll();
                 }
+                service.beginTick();
+                streaming.endTick(true);
+                service.endTick(true);
                 _ = try streaming.poll(io);
                 var output = service.outputBatch();
                 while (output.next()) |packet| {
+                    streaming.clientsTook(packet);
                     const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
                     var recipients = packet.recipients.iterator();
                     while (recipients.next()) |handle| {
@@ -288,6 +292,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
                 try terrain.poll();
                 var output_batch = service.outputBatch();
                 while (output_batch.next()) |packet| {
+                    streaming.clientsTook(packet);
                     packet_count += 1;
                     deliveries += packet.recipients.len;
                 }
@@ -317,6 +322,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
         try terrain.poll();
         var output_batch = service.outputBatch();
         while (output_batch.next()) |packet| {
+            streaming.clientsTook(packet);
             packet_count += 1;
             deliveries += packet.recipients.len;
         }
@@ -440,7 +446,7 @@ test "edited light reaches every holder exactly and only where it changed" {
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
         var output = service.outputBatch();
-        while (output.next()) |_| {}
+        while (output.next()) |taken| streaming.clientsTook(taken);
         delivered = true;
         for (streaming.streams) |stream| delivered = delivered and stream.setup == .streaming and stream.cursor == Streaming.Horizon.count(radius);
         if (delivered and !streaming.pending) break;
@@ -540,6 +546,7 @@ test "edited light reaches every holder exactly and only where it changed" {
             try terrain.poll();
             var output = service.outputBatch();
             while (output.next()) |packet| {
+                streaming.clientsTook(packet);
                 const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
                 var body = std.Io.Reader.fixed(header.body);
                 const is_light = header.id == light_id.?;
@@ -662,9 +669,19 @@ test "streaming movement preserves planned owners while delivery catches up" {
     try std.testing.expectEqual(@as(u64, 0), streaming.geometry.builds);
     var first_terrain: [player_records.len]bool = @splat(false);
     for (0..streaming.geometry.views.len * streaming.geometry.views[0].masks.len * 8 + 1) |_| {
+        // Columns go a batch a tick, each acknowledged as it comes.
+        service.beginTick();
+        streaming.endTick(true);
+        blocks.endTick(true);
+        service.endTick(true);
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
         try background.poll();
+        var taken = service.outputBatch();
+        while (taken.next()) |packet| {
+            streaming.clientsTook(packet);
+            delivered += 1;
+        }
         for (streaming.streams, &first_terrain, 0..) |stream, *received, index| {
             if (received.* or stream.delivered == 0) continue;
             const occupied: u32 = 1 << 8;
@@ -708,7 +725,8 @@ test "streaming movement preserves planned owners while delivery catches up" {
             while (try terrain.generation.processOne(io)) {}
             try terrain.poll();
             var batch = service.outputBatch();
-            while (batch.next()) |_| {
+            while (batch.next()) |taken| {
+                streaming.clientsTook(taken);
                 delivered += 1;
             }
         }
@@ -1130,6 +1148,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         {
             var batch = service.outputBatch();
             while (batch.next()) |packet| {
+                streaming.clientsTook(packet);
                 bytes += if (packet.meta.decoded == 0) packet.bytes.len else packet.meta.decoded;
                 const raw = raw: {
                     const timing = hash_cpu.start();
@@ -1344,6 +1363,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                 defer output_timing.end();
                 var batch = service.outputBatch();
                 while (batch.next()) |packet| {
+                    streaming.clientsTook(packet);
                     flight_packets += 1;
                     const frame = frame: {
                         const timing = compression_cpu.start();
@@ -1508,7 +1528,7 @@ test "streams send each player the view distance it asks for, and follow changes
                     while (try context.terrain.generation.processOne(context.io)) {}
                     try context.terrain.poll();
                     var batch = context.service.outputBatch();
-                    while (batch.next()) |_| {}
+                    while (batch.next()) |taken| context.streaming.clientsTook(taken);
                 }
                 var settled = true;
                 for (context.streaming.streams, expected, 0..) |stream, distance, index| {

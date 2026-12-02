@@ -343,6 +343,7 @@ pub const Players = struct {
         try deps.input.on(.look, self, onLook);
         try deps.input.on(.flying, self, onGround);
         try deps.input.on(.tick_end, self, onTickEnd);
+        try deps.input.on(.chunk_batch_received, self, onChunkBatchReceived);
         try deps.input.on(.entity_action, self, onEntityAction);
         try deps.input.on(.settings, self, onSettings);
         try deps.input.on(.player_input, self, onControls);
@@ -627,6 +628,14 @@ pub const Players = struct {
         if (!player.moved) player.known_movement = @splat(0);
         player.moved = false;
         player.client_ticks += 1;
+    }
+
+    fn onChunkBatchReceived(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_chunk_batch_received.Reader) !void {
+        const rate, const done = body.chunksPerTick() catch return error.InvalidPacket;
+        done.finish() catch return error.InvalidPacket;
+        const player = &self.records[handle.index];
+        player.batches_received +%= 1;
+        player.chunks_per_tick = if (std.math.isNan(rate)) 0.01 else std.math.clamp(rate, 0.01, 64);
     }
 
     fn onPlayerLoaded(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_player_loaded.Reader) !void {

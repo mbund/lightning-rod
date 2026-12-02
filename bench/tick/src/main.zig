@@ -809,6 +809,8 @@ fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const
     tick_time.* += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - tick_started);
     var batch = service.outputBatch();
     while (batch.next()) |packet| {
+        // Its clients take each batch of chunks as it comes.
+        if (streamed) |terrain| terrain.streaming.clientsTook(packet);
         // Packet by packet, as each recipient's client gets them, however they were packed.
         var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
         while (pieces.next()) |bytes| {

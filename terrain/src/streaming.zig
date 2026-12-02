@@ -62,6 +62,8 @@ pub const Streaming = struct {
     };
 
     const batch_max = lighting.Lighting.delivery_batch_max;
+    /// The most a chunk batch's start or end takes: its id and a count, each a varint.
+    const batch_end_bytes = 10;
     /// A light update before its light: its packet id and the column's x and z, each a varint.
     const light_update_header = 15;
 
@@ -115,9 +117,13 @@ pub const Streaming = struct {
         /// The chunks around its center the player is sent, as its client asked; the server's own
         /// limit applies on top. Unlimited for views made without a player.
         view_distance: i32 = std.math.maxInt(i32),
+        batches_received: u32 = 0,
+        chunks_per_tick: f32 = 9,
 
         pub fn capture(player: players.Players.Player) View {
             return .{
+                .batches_received = player.batches_received,
+                .chunks_per_tick = player.chunks_per_tick,
                 .view_distance = player.view_distance,
                 .eye_min = .{ @intFromFloat(@floor(player.position.x)), @intFromFloat(@floor(player.position.y + @as(f64, @as(f32, 0.2)))), @intFromFloat(@floor(player.position.z)) },
                 .eye_max = @intFromFloat(@floor(player.position.y + @as(f64, @as(f32, 1.62)))),
@@ -356,6 +362,8 @@ pub const Streaming = struct {
         geometry_changes: std.AutoHashMapUnmanaged(chunks.Section, GeometryChange.Extent) = .{},
         geometry_overflow: bool = false,
         epoch: u64 = 0,
+        /// Ticks completed, each a turn of every client's chunk sender.
+        ticks: u64 = 0,
         updated: bool = true,
 
         pub fn setStream(self: *Published, index: usize, stream: Snapshot) void {
@@ -412,6 +420,52 @@ pub const Streaming = struct {
 
         pub fn snapshot(self: *const Stream) Snapshot {
             return .{ .generation = self.generation, .life = self.life, .prepared_teleport = self.prepared_teleport, .setup = self.setup, .center = self.center, .minimum_section = self.minimum_section, .section_count = self.section_count, .cursor = self.cursor, .view_distance = self.view_distance };
+        }
+    };
+
+    /// Vanilla's PlayerChunkSender, one a connection: a client is sent its columns in batches it
+    /// acknowledges, as many columns a tick as it says it takes. Vanilla sends a tick's columns in
+    /// one batch. A pass here takes the columns that are ready, a few at a time, so a tick's may
+    /// go in several, each one of the batches a client may have unacknowledged.
+    const Sender = struct {
+        generation: u32 = 0,
+        received: u32 = 0,
+        desired: f32 = 9,
+        quota: f32 = 0,
+        unacknowledged: u32 = 0,
+        allowed: u32 = 1,
+        /// The columns this tick may still send, and those planned in this pass.
+        grant: u32 = 0,
+        planned: u32 = 0,
+
+        /// What the client acknowledged since, then `ticks` ticks of sendNextChunks.
+        fn pace(self: *Sender, view: View, ticks: u64) void {
+            const handle = view.handle orelse return;
+            if (self.generation != handle.generation) self.* = .{ .generation = handle.generation, .received = view.batches_received };
+            const acknowledged = view.batches_received -% self.received;
+            if (acknowledged != 0) {
+                self.received = view.batches_received;
+                self.unacknowledged -|= acknowledged;
+                self.desired = view.chunks_per_tick;
+                if (self.unacknowledged == 0) self.quota = 1;
+                self.allowed = 10;
+            }
+            if (ticks == 0) return;
+            self.grant = 0;
+            if (self.unacknowledged >= self.allowed) return;
+            // Each tick adds what the client asks for, up to a tick's worth.
+            const added = self.desired * @as(f32, @floatFromInt(@min(ticks, 64)));
+            self.quota = @min(@max(1, self.desired), self.quota + added);
+            if (self.quota >= 1) self.grant = @intFromFloat(@floor(self.quota));
+        }
+
+        /// A batch of `count` columns went out.
+        fn sent(self: *Sender, count: u32) void {
+            assert(count > 0 and count <= self.grant);
+            self.unacknowledged += 1;
+            self.quota -= @floatFromInt(count);
+            self.grant -= count;
+            if (self.unacknowledged >= self.allowed) self.grant = 0;
         }
     };
 
@@ -658,6 +712,18 @@ pub const Streaming = struct {
     config: Configuration,
     classification: *const chunks.classification.Index,
     streams: []Stream,
+    senders: []Sender,
+    /// Each player's columns in the pass being published, and the packets around them.
+    batch_sizes: []u32,
+    batch_handles: []sessions.Handle,
+    /// A start and an end a player, of `batch_end_bytes` each.
+    batch_ends: [][2][batch_end_bytes]u8,
+    batch_framing: []sessions.Service.Plain,
+    batch_accepted: []usize,
+    /// The tick the senders last took their turn at.
+    ticks_seen: u64 = 0,
+    /// Columns wait for a tick's batch: the tick wakes the thread for it.
+    waits_for_ticks: std.atomic.Value(bool) = .init(false),
     order: chunk_horizon.Order,
     recipients: []sessions.Handle,
     tile_observers: []usize,
@@ -741,6 +807,14 @@ pub const Streaming = struct {
         const prepared_classifications = try allocatePrepared(allocator);
         const self = try allocator.create(Streaming);
         const streams = try allocator.alloc(Stream, deps.players.records.len);
+        const senders = try allocator.alloc(Sender, deps.players.records.len);
+        @memset(senders, .{});
+        const batch_sizes = try allocator.alloc(u32, deps.players.records.len);
+        @memset(batch_sizes, 0);
+        const batch_handles = try allocator.alloc(sessions.Handle, deps.players.records.len);
+        const batch_bytes_buffer = try allocator.alloc([2][batch_end_bytes]u8, deps.players.records.len);
+        const batch_framing = try allocator.alloc(sessions.Service.Plain, 2 * deps.players.records.len);
+        const batch_accepted = try allocator.alloc(usize, 2 * deps.players.records.len);
 
         for (streams) |*stream| stream.* = .{};
 
@@ -907,6 +981,12 @@ pub const Streaming = struct {
             .generation_updates = try allocator.alloc(chunks.Generation.Update, streams.len),
             .config = config,
             .streams = streams,
+            .senders = senders,
+            .batch_sizes = batch_sizes,
+            .batch_handles = batch_handles,
+            .batch_ends = batch_bytes_buffer,
+            .batch_framing = batch_framing,
+            .batch_accepted = batch_accepted,
             .order = try chunk_horizon.Order.init(allocator, @intCast((side - 1) / 2), deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side),
             .sources = try allocator.alloc(Source, streams.len),
             .recipients = try allocator.alloc(sessions.Handle, streams.len * batch_max),
@@ -1053,7 +1133,8 @@ pub const Streaming = struct {
         published.mutex.lockUncancelable(self.native_io);
         defer published.mutex.unlock(self.native_io);
         // Disk work for the light store wakes the terrain thread as well.
-        var changed = self.light_mailed or !self.deps.lighting.memoryIdle();
+        var changed = self.light_mailed or !self.deps.lighting.memoryIdle() or self.waits_for_ticks.load(.acquire);
+        published.ticks += 1;
         self.light_mailed = false;
         for (self.deps.players.activeSlots()) |index| self.tracked_views.insert(index);
         var view_index: usize = 0;
@@ -1120,6 +1201,7 @@ pub const Streaming = struct {
         defer self.deps.sessions.retryBackground(self.epoch);
         const turn = self.config.work.maximum(1) catch unreachable;
         const progressed = try self.sendBatch(io, turn.operations);
+        self.waits_for_ticks.store(self.pending, .release);
         self.deps.sessions.flush();
         if (progressed) self.changed.set(io);
         return progressed;
@@ -1155,6 +1237,8 @@ pub const Streaming = struct {
             }
             self.pending = self.pending or self.published.updated;
             self.published.updated = false;
+            const ticks = self.published.ticks - self.ticks_seen;
+            self.ticks_seen = self.published.ticks;
             // The mail is taken whole once the last one is dealt with, so that patches of
             // one section are sent in the order they were made.
             if (self.light_mail.empty() and !self.published.light_mail.empty()) {
@@ -1182,6 +1266,10 @@ pub const Streaming = struct {
             }
             self.published.changed_views.clear();
             self.published.mutex.unlock(self.native_io);
+            for (self.background_players.values()) |index| {
+                self.senders[index].pace(self.views[index], ticks);
+                self.senders[index].planned = 0;
+            }
             if (geometry_overflow) {
                 self.geometry.invalidate();
             } else for (self.geometry_changes[0..geometry_count]) |change| {
@@ -1484,6 +1572,7 @@ pub const Streaming = struct {
             }
             if (selected) |first| {
                 pending[0] = first;
+                self.senders[first.owner].planned += 1;
                 count = 1;
                 var planned_states: [batch_max]?DisclosureState = @splat(null);
                 var nearby = self.candidateObservers(first.world, first.at);
@@ -1505,6 +1594,7 @@ pub const Streaming = struct {
                     }
                     if (duplicate) continue;
                     pending[count] = .{ .at = first.at, .world = first.world, .protocol = player.protocol, .owner = index };
+                    self.senders[index].planned += 1;
                     planned_states[count] = candidate_state;
                     count += 1;
                 }
@@ -1517,6 +1607,7 @@ pub const Streaming = struct {
                         if (duplicate) continue;
                         const candidate = self.tileColumn(at) orelse continue;
                         pending[count] = candidate;
+                        self.senders[candidate.owner].planned += 1;
                         count += 1;
                     }
                 }
@@ -1534,6 +1625,7 @@ pub const Streaming = struct {
                 for (pending[0..count]) |item| duplicate = duplicate or (item.world == candidate.world and self.sameChunkFamily(item.protocol, candidate.protocol) and std.meta.eql(item.at, candidate.at) and self.sameDisclosure(item.owner, candidate.owner, candidate.at));
                 if (duplicate) continue;
                 pending[count] = candidate;
+                self.senders[candidate.owner].planned += 1;
                 count += 1;
             }
             if (selected != null and count < batch_limit and self.background_players.count != 0) {
@@ -1574,6 +1666,7 @@ pub const Streaming = struct {
                             }
                             if (duplicate or !self.canDeliverColumn(index, .{ .world = candidate.world, .at = at })) continue;
                             pending[count] = candidate;
+                            self.senders[candidate.owner].planned += 1;
                             count += 1;
                             added += 1;
                         }
@@ -2020,7 +2113,15 @@ pub const Streaming = struct {
             defer publication.end();
             const cpu = self.cpu.publication.start();
             defer cpu.end();
-            service.publishManyReady(publications[0..encoded_count], accepted[0..encoded_count]);
+            const opened = self.frameBatches(publications[0..encoded_count]);
+            const framing = self.batch_framing;
+            const framed = self.batch_accepted;
+            service.publishInOrder(&.{
+                .{ .plain = .{ .packets = framing[0..opened], .accepted = framed[0..opened] } },
+                .{ .reserved = .{ .publications = publications[0..encoded_count], .accepted = accepted[0..encoded_count] } },
+                .{ .plain = .{ .packets = framing[opened..][0..opened], .accepted = framed[opened..][0..opened] } },
+            });
+            self.closeBatches(opened);
         }
         released = reserved;
         const completion = self.cpu.completion.start();
@@ -2225,7 +2326,69 @@ pub const Streaming = struct {
         return progressed;
     }
 
-    fn planRecipients(self: *Streaming, pending: []const Pending, counts: []usize) void {
+    /// Each player's columns of a pass go out in one batch, opened before them and closed after
+    /// with their count, as vanilla's sendNextChunks sends them. Both ends are reserved here for
+    /// every player, or none is and nothing goes.
+    fn frameBatches(self: *Streaming, publications: []const sessions.Service.Publication) usize {
+        var opened: usize = 0;
+        for (publications) |publication| for (publication.recipients) |handle| {
+            if (self.batch_sizes[handle.index] == 0) {
+                self.batch_handles[opened] = handle;
+                opened += 1;
+            }
+            self.batch_sizes[handle.index] += 1;
+        };
+        for (self.batch_handles[0..opened], 0..) |*handle, i| {
+            const protocol = self.views[handle.index].protocol;
+            const size = self.batch_sizes[handle.index];
+            assert(size <= self.senders[handle.index].grant);
+            const bytes = &self.batch_ends[handle.index];
+            const begun = self.deps.packets.writePacket(writeBatchStart, protocol, &bytes[0], .{}) catch unreachable;
+            const closed = self.deps.packets.writePacket(writeBatchFinished, protocol, &bytes[1], .{size}) catch unreachable;
+            const recipient: *[1]sessions.Handle = handle;
+            self.batch_framing[i] = .{ .bytes = begun, .recipients = recipient };
+            self.batch_framing[opened + i] = .{ .bytes = closed, .recipients = recipient };
+        }
+        return opened;
+    }
+
+    /// What a client in a test or a bench does with a packet it takes: acknowledges each batch
+    /// of chunks it closes, as fast as it comes.
+    pub fn clientsTook(self: *Streaming, taken: sessions.Service.Taken) void {
+        var pieces = sessions.Pieces.ofBytes(taken.bytes, taken.meta.pieces);
+        while (pieces.next()) |bytes| {
+            var recipients = taken.recipients.iterator();
+            while (recipients.next()) |handle| {
+                const player = &self.deps.players.records[handle.index];
+                var buffer: [16]u8 = undefined;
+                const closing = self.deps.packets.writePacket(writeBatchFinished, player.protocol, &buffer, .{0}) catch continue;
+                // The packet id, a varint, is all the two share.
+                var last: usize = 0;
+                while (closing[last] & 0x80 != 0) last += 1;
+                if (bytes.len > last and std.mem.eql(u8, bytes[0 .. last + 1], closing[0 .. last + 1])) player.batches_received +%= 1;
+            }
+        }
+    }
+
+    /// A batch whose end went out counts against its client's sender.
+    fn closeBatches(self: *Streaming, opened: usize) void {
+        for (self.batch_handles[0..opened], self.batch_accepted[opened..][0..opened]) |handle, closed| {
+            const size = self.batch_sizes[handle.index];
+            self.batch_sizes[handle.index] = 0;
+            if (closed != 0) self.senders[handle.index].sent(size);
+        }
+    }
+
+    fn writeBatchStart(packet: wire_1_21_5.play.toClient.packet_chunk_batch_start.Writer) ![]u8 {
+        return packet.finish();
+    }
+
+    fn writeBatchFinished(packet: wire_1_21_5.play.toClient.packet_chunk_batch_finished.Writer, size: u32) ![]u8 {
+        return (try packet.batchSize(@intCast(size))).finish();
+    }
+
+    fn planRecipients(
+self: *Streaming, pending: []const Pending, counts: []usize) void {
         assert(pending.len == counts.len and pending.len <= batch_max);
         for (pending, counts, 0..) |item, *count, i| {
             const targets = self.recipients[i * self.views.len ..][0..self.views.len];
@@ -2253,6 +2416,9 @@ pub const Streaming = struct {
                 }
                 if (owner_state == null) owner_state = self.disclosureState(item.owner, item.at);
                 if (!std.meta.eql(owner_state.?, self.disclosureState(index, item.at))) continue;
+                const sender = &self.senders[index];
+                if (sender.generation != recipient.generation or sender.planned >= sender.grant) continue;
+                sender.planned += 1;
                 targets[count.*] = recipient;
                 count.* += 1;
             }
@@ -3234,6 +3400,8 @@ pub const Streaming = struct {
                 if (self.canReuseColumn(index, column.at, mask | self.constantMask(index, location, stream.section_count), mask)) return true;
             }
         }
+        const sender = self.senders[index];
+        if (sender.generation != handle.generation or sender.planned >= sender.grant) return false;
         const estimate = if (stream.reserve_bytes == 0) self.deps.sessions.config.page_bytes else stream.reserve_bytes;
         return self.deps.sessions.packetCapacity(handle, estimate) != 0;
     }
@@ -4367,6 +4535,9 @@ test "chunk audiences respect source readiness retained state and initial center
     streaming.refresh_bits = &refresh;
     streaming.sent = &sent;
     streaming.recipients = &recipients;
+    var senders: [views.len]Streaming.Sender = undefined;
+    for (&senders, views) |*sender, view| sender.* = .{ .generation = if (view.handle) |handle| handle.generation else 0, .grant = 64 };
+    streaming.senders = &senders;
     streaming.grid = .init(streaming.deliveryRadius() * 2 + 1);
     streaming.geometry = try .init(arena.allocator(), .{ .columns = 9, .views = 3, .radius = 1 });
     const origin: section_visibility_world.Source = .{ .section = .{ .world = 0, .x = 0, .y = 0, .z = 0 }, .component = 0, .point = .{ 0, 0, 0 }, .camera_bounds = .{ .minimum = .{ 0, 0, 0 }, .maximum = .{ 16, 16, 16 } } };

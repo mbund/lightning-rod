@@ -1595,17 +1595,20 @@ pub fn benchmarkSparseTerrainStreaming() !void {
         service.endTick(true);
         streaming.publish();
         var packets_sent: usize = 0;
+        var batch_ends: usize = 0;
         for (0..256) |_| {
             try background.poll();
             var batch = service.outputBatch();
             while (batch.next()) |packet| {
-                packets_sent += 1;
+                // The column comes in a batch of its own, opened and closed around it.
+                if (packet.bytes.len <= 2) batch_ends += 1 else packets_sent += 1;
                 try std.testing.expectEqual(@as(usize, 1), packet.recipients.len);
                 try std.testing.expectEqual(@as(usize, 0), packet.recipients.first().?.index);
             }
             if (packets_sent != 0) break;
         }
         try std.testing.expectEqual(@as(usize, 1), packets_sent);
+        try std.testing.expectEqual(@as(usize, 2), batch_ends);
         try std.testing.expectEqual(side * side, streaming.streams[0].cursor);
         for (streaming.streams[1..]) |stream| try std.testing.expectEqual(if (populated) side * side else 0, stream.cursor);
         var query = streaming.observers_index.query(.{ .world = world, .x = 0, .z = 0 }, 8);

@@ -68,6 +68,11 @@ pub const Player = struct {
     /// The life in which the player first stood ready: from then on its client is in the world, as a
     /// teleport within it is on its way too.
     settled_life: u32 = 0,
+    /// Batches of chunks the client said it took since it joined, and the chunks a tick it asked for
+    /// with the last, as vanilla's PlayerChunkSender.onChunkBatchReceivedByClient keeps it: from 0.01
+    /// to 64, and 0.01 for what is not a number.
+    batches_received: u32 = 0,
+    chunks_per_tick: f32 = 9,
     saved: [encoded_size]u8 = @splat(0),
 
     pub fn encode(player: *const Player) [encoded_size]u8 {
