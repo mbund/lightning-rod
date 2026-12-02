@@ -1445,6 +1445,15 @@ test "control output waits while the play ring ends partway through a frame" {
     for (0..4) |_| owner.progress(io);
     try std.testing.expect(native.sends[0] == null);
     try std.testing.expectEqual(@as(usize, 1), observer.configuration_remaining);
+    // Nor while the tick holds input it was lent.
+    connection.loan.store(true, .release);
+    connection.poll_due = true;
+    connection.poll.deadline = expired;
+    owner.readiness.update(0, expired);
+    for (0..4) |_| owner.progress(io);
+    try std.testing.expect(native.sends[0] == null);
+    try std.testing.expectEqual(@as(usize, 1), observer.configuration_remaining);
+    connection.loan.store(false, .release);
     // The rest of the frame goes first, then the answer.
     owner.writePlayPart(io, handle, "de", true);
     owner.sealPlay(io);

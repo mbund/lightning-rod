@@ -1482,7 +1482,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
 
                 // What a plugin has to say of input goes now, not when the tick holding it gives it back.
                 if (connection.poll_due and connection.loan.load(.acquire) and !stopping and connection.state.phase == .play and connection.lifecycle != null and
-                    connection.output.len == 0 and !connection.sending and connection.output_read == connection.output_write and self.reserveControl(index))
+                    connection.output.len == 0 and !connection.sending and connection.output_read == connection.output_write and !connection.output_split and self.reserveControl(index))
                 {
                     connection.poll_due = false;
                     const response = self.advance(io, connection, .poll) catch |err| {
@@ -1859,7 +1859,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         }
 
         fn queueControl(self: *Self, io: std.Io, connection: *Connection, packet: []const u8) !void {
-            assert(!connection.sending and connection.output.len == 0);
+            assert(!connection.sending and connection.output.len == 0 and !connection.output_split);
             connection.control_output.clearRetainingCapacity();
             connection.control_read = 0;
             connection.control_write = 0;
