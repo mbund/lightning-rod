@@ -61,13 +61,12 @@ pub fn main(init: std.process.Init) !void {
     const blocks = try test_blocks.vanilla(allocator);
     const encoder = try chunk_encoding.Workspace.init(allocator, 1 << 20, &selected.values, blocks);
     var catalog = try chunk_encoding.Workspace.initDeliveryCatalog(allocator, &selected.values);
-    const cache = try delivery_cache.Workspace.init(allocator, selected.values.len);
+    const cache = try delivery_cache.Workspace.init(allocator);
     var frames = try chunks.Light.Workspace.init(allocator);
     const output = try allocator.alloc(u8, 1 << 21);
     const inflated = try allocator.alloc(u8, 8 << 20);
     var decoder = try deflate.Decoder.init(allocator);
     var failures: u64 = 0;
-    var skipped: u64 = 0;
     var bytes: [protocol_set.implementations.len]u64 = @splat(0);
     var digest = std.hash.Wyhash.init(0);
     var records_used: u64 = 0;
@@ -112,13 +111,7 @@ pub fn main(init: std.process.Init) !void {
                             chunk.frontier = masks.random().int(u32) & chunk.disclosure & all_sections;
                             chunk.biome_neighbors = &neighborhood;
                         }
-                        const prepared = encoder.prepareDelivery(cache, chunk, Version.protocol_number) catch |err| switch (err) {
-                            error.DeliveryDeferred, error.DeliveryRecordTooLarge => if (variant != 0) {
-                                skipped += 1;
-                                continue;
-                            } else return err,
-                            else => return err,
-                        };
+                        const prepared = try encoder.prepareDelivery(cache, chunk);
                         const packet = try sessions.packet_api.encode(Version, chunk_encoding.write_delivery, output, .{ wire, &prepared, definition });
                         bytes[protocol_index] += packet.len;
                         if (verify) {
@@ -146,7 +139,7 @@ pub fn main(init: std.process.Init) !void {
     var output_buffer: [1024]u8 = undefined;
     var writer = std.Io.File.stdout().writer(io, &output_buffer);
     try writer.interface.print("columns {d}, repeats {d}, packets from records {d}, compiled bytes {d}, digest {x}\n", .{ columns.items.len, repeats, records_used, compiled, digest.final() });
-    if (verify) try writer.interface.print("verified, {d} packets failed, {d} masked variants deferred\n", .{ failures, skipped });
+    if (verify) try writer.interface.print("verified, {d} packets failed\n", .{failures});
     inline for (protocol_set.implementations, bytes) |Version, total| try writer.interface.print("protocol {d}: {d} bytes, {d:.1} per column\n", .{ Version.protocol_number, total, @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(columns.items.len * repeats)) });
     try writer.interface.flush();
 }

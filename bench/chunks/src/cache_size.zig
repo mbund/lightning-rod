@@ -17,12 +17,6 @@ const Part = enum {
     heightmap,
     light_tags,
     light_fragments,
-    variant_directory,
-    compiled_tables,
-    compiled_headers,
-    compiled_words,
-    compiled_biomes,
-    compiled_entities,
 };
 
 /// Splits a world's derived cache into the parts its records hold, to see where its bytes go.
@@ -60,12 +54,7 @@ pub fn main(init: std.process.Init) !void {
     var local_bytes: u64 = 0;
     var headers: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     var palettes_only: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    var same_records: u64 = 0;
-    var same_record_bytes: u64 = 0;
-    var same_headers: u64 = 0;
-    var headers_seen: u64 = 0;
     var uniform_sections: u64 = 0;
-    var variants: u64 = 0;
     var columns: u64 = 0;
     var buffer = try allocator.alloc(u8, 4 << 20);
     {
@@ -102,7 +91,6 @@ pub fn main(init: std.process.Init) !void {
                 const bytes = buffer[0..length];
                 const column = try chunks.Delivery.Column.read(bytes);
                 parts[@intFromEnum(Part.record_header)] += chunks.Delivery.Column.header_size;
-                parts[@intFromEnum(Part.variant_directory)] += column.slots * chunks.Delivery.Column.entry_size;
                 const view = try workspace.decode(column.frame);
                 const frame = column.frame;
                 const metadata: usize = if (view.metadata) |value| 32 + value.bytes.len else 0;
@@ -148,59 +136,6 @@ pub fn main(init: std.process.Init) !void {
                 // Biomes are what the frame holds between its header and its terrain.
                 const terrain_offset = terrain_start orelse frame.len;
                 parts[@intFromEnum(Part.biomes)] += terrain_offset -| (chunks.Light.header_bytes + metadata);
-                var earlier: [8]chunks.Delivery.View = undefined;
-                var earlier_count: usize = 0;
-                for (0..column.slots) |slot| {
-                    const entry = bytes[chunks.Delivery.Column.header_size + frame.len + slot * chunks.Delivery.Column.entry_size ..][0..chunks.Delivery.Column.entry_size];
-                    const offset = std.mem.readInt(u32, entry[32..36], .little);
-                    const size = std.mem.readInt(u32, entry[36..40], .little);
-                    if (size == 0) continue;
-                    variants += 1;
-                    const compiled = try chunks.Delivery.View.read(bytes[offset..][0..size], .fromHeader(&view.header));
-                    var fragment_bytes: u64 = 0;
-                    var seen: [32]usize = undefined;
-                    var unique: usize = 0;
-                    for (0..compiled.count) |index| {
-                        const slot_index = compiled.bytes[chunks.Delivery.header_bytes + index];
-                        if (std.mem.indexOfScalar(usize, seen[0..unique], slot_index) != null) continue;
-                        seen[unique] = slot_index;
-                        unique += 1;
-                        const parts_ = compiled.section(index);
-                        parts[@intFromEnum(Part.compiled_headers)] += parts_.header.bytes.len;
-                        fragment_bytes += parts_.header.bytes.len;
-                        if (parts_.words) |words| {
-                            parts[@intFromEnum(Part.compiled_words)] += words.bytes.len;
-                            fragment_bytes += words.bytes.len;
-                        }
-                        if (parts_.biome) |biome| {
-                            parts[@intFromEnum(Part.compiled_biomes)] += biome.bytes.len;
-                            fragment_bytes += biome.bytes.len;
-                        }
-                        parts[@intFromEnum(Part.compiled_entities)] += parts_.entities.len;
-                        fragment_bytes += parts_.entities.len;
-                    }
-                    parts[@intFromEnum(Part.compiled_tables)] += size - fragment_bytes;
-                    for (earlier[0..earlier_count]) |other| {
-                        if (std.mem.eql(u8, other.bytes, compiled.bytes)) {
-                            same_records += 1;
-                            same_record_bytes += size;
-                            break;
-                        }
-                    }
-                    for (0..compiled.count) |index| {
-                        const mine = compiled.section(index);
-                        for (earlier[0..earlier_count]) |other| {
-                            const theirs = other.section(index);
-                            if (std.mem.eql(u8, mine.header.bytes, theirs.header.bytes)) {
-                                same_headers += 1;
-                                break;
-                            }
-                        }
-                        headers_seen += 1;
-                    }
-                    earlier[earlier_count] = compiled;
-                    earlier_count += 1;
-                }
             }
             if (!result.more) break;
         }
@@ -260,10 +195,9 @@ pub fn main(init: std.process.Init) !void {
     var output_buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(io, &output_buffer);
     const out = &output.interface;
-    try out.print("columns {d}, sections {d} ({d} uniform), compiled variants {d}\n", .{ columns, sections, uniform_sections, variants });
+    try out.print("columns {d}, sections {d} ({d} uniform)\n", .{ columns, sections, uniform_sections });
     for (kinds, 0..) |kind, index| if (kind.count != 0) try out.print("kind {d}: {d} records, keys {d:.2} MB, values {d:.2} MB\n", .{ index, kind.count, megabytes(kind.key), megabytes(kind.value) });
     try out.print("classifications: {d} records, keys {d:.2} MB, values {d:.2} MB\n", .{ classification_count, megabytes(classification_key), megabytes(classification_value) });
-    try out.print("variant records equal to an earlier variant: {d} ({d:.2} MB); section headers equal: {d} of {d}\n", .{ same_records, megabytes(same_record_bytes), same_headers, headers_seen });
     for (world_tables, world_sizes) |entry, size| try out.print("world {s}: {d} records, keys {d:.2} MB, values {d:.2} MB\n", .{ entry.name, size[0], megabytes(size[1]), megabytes(size[2]) });
     try out.print("mixed section headers: {d} distinct (palettes alone {d})\n", .{ headers.count(), palettes_only.count() });
     try out.print("light table overflow pages {d} ({d:.2} MB, {d:.2} MB of it unused tails); leaf-resident bytes incl. classifications {d:.2} MB\n", .{ overflow_pages, megabytes(overflow_pages * 4096), megabytes(overflow_waste), megabytes(local_bytes) });

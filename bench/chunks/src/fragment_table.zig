@@ -77,19 +77,6 @@ pub fn main(init: std.process.Init) !void {
             .uniform => {},
             .dense => return error.UnexpectedDenseLayer,
         };
-        for (0..column.slots) |slot| {
-            const entry = bytes[chunks.Delivery.Column.header_size + column.frame.len + slot * chunks.Delivery.Column.entry_size ..][0..chunks.Delivery.Column.entry_size];
-            const offset = std.mem.readInt(u32, entry[32..36], .little);
-            const size = std.mem.readInt(u32, entry[36..40], .little);
-            if (size == 0) continue;
-            const prepared = try chunks.Delivery.View.read(bytes[offset..][0..size], .fromHeader(&view.header));
-            for (0..prepared.count) |section| {
-                const parts = prepared.section(section);
-                try corpus.append(parts.header);
-                if (parts.words) |words| try corpus.append(words);
-                if (parts.biome) |biome| try corpus.append(biome);
-            }
-        }
     }
     var baker = try fragments.Baker.init(allocator);
     defer baker.deinit();

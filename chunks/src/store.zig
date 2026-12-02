@@ -2031,12 +2031,12 @@ pub const Store = struct {
         const key = column.key(.light);
         const metadata_key = metadataKey(column, revisions);
         const prefix_length = try light.Prefix.encodedLength(frame);
-        var column_record = try delivery.Column.Builder.begin(self.writer.light_record, column, frame, 0);
+        const column_record = try delivery.Column.write(self.writer.light_record, column, frame);
         const use = self.beginDerivedWrite() orelse return false;
         defer use.end();
         self.dropSupersededMetadata(use, &metadata_key);
         self.lights.putBatch(&.{
-            .{ .key = &key, .value = column_record.finish() },
+            .{ .key = &key, .value = column_record },
             .{ .key = &metadata_key, .value = frame[0..prefix_length] },
         }) catch |err| {
             self.failDerived(use, err);

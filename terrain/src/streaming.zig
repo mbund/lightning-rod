@@ -918,7 +918,7 @@ pub const Streaming = struct {
                 .light_updates = try deps.metrics.timer(.{ .name = "streaming.light_updates.cpu", .description = "Deliver incremental light changes", .clock = .thread_cpu, .detailed = true }),
             },
             .encoding = try chunk_encoding.Workspace.init(allocator, deps.sessions.config.page_bytes, deps.sessions.config.protocols, deps.blocks),
-            .delivery = config.delivery_workspace orelse try delivery_cache.Workspace.init(allocator, deps.sessions.config.protocols.len),
+            .delivery = config.delivery_workspace orelse try delivery_cache.Workspace.init(allocator),
             .delivery_catalog = try chunk_encoding.Workspace.initDeliveryCatalog(allocator, deps.sessions.config.protocols),
             .light_pending = try LightChanges.init(allocator, sent.len),
             .light_mail = try LightMail.create(allocator, streams.len),
@@ -977,12 +977,7 @@ pub const Streaming = struct {
         try deps.chunks.subscribeReady(self.changed);
         deps.players.gateTeleports(players.Players.TeleportGate.init(Streaming, self, teleportReady));
         self.delivery_catalog.metrics = .{
-            .hits = try deps.metrics.counter(.{ .name = "streaming.delivery.hits", .description = "Compiled section encodings reused" }),
-            .misses = try deps.metrics.counter(.{ .name = "streaming.delivery.misses", .description = "Missing or outdated compiled encodings" }),
-            .compiled_bytes = try deps.metrics.counter(.{ .name = "streaming.delivery.compiled_bytes", .description = "Derived encoding bytes compiled" }),
-            .compilation = try deps.metrics.timer(.{ .name = "streaming.delivery.compilation.cpu", .description = "Compile missing section encodings", .clock = .thread_cpu, .detailed = true }),
-            .transient_compiles = try deps.metrics.counter(.{ .name = "streaming.delivery.transient_compiles", .description = "Compiles from unbaked sections that cannot be stored" }),
-            .unbaked_uniform = try deps.metrics.counter(.{ .name = "streaming.delivery.unbaked_uniform", .description = "Unbaked columns delivered without a record because disclosed sections are uniform" }),
+            .stored_bytes = try deps.metrics.counter(.{ .name = "streaming.delivery.stored_bytes", .description = "Bundles of frames baked for a delivery and kept" }),
         };
         return self;
     }
@@ -1721,7 +1716,7 @@ pub const Streaming = struct {
             defer cpu.end();
             self.planRecipients(pending[0..count], recipient_counts[0..count]);
         }
-        columns: for (pending[0..count], recipient_counts[0..count], 0..) |*item, recipient_count, i| {
+        for (pending[0..count], recipient_counts[0..count], 0..) |*item, recipient_count, i| {
             if (stored == 0 and bakes == 0) break;
             var recipients = recipient_count;
             const targets = self.recipients[i * self.views.len ..][0..self.views.len];
@@ -1876,10 +1871,7 @@ pub const Streaming = struct {
                 .frontier = item.frontier,
             };
             const definition = try self.deps.packets.definition(item.protocol);
-            const prepared = self.encoding.prepareDelivery(self.delivery, chunk, item.protocol) catch |err| switch (err) {
-                error.DeliveryDeferred => continue :columns,
-                else => return err,
-            };
+            const prepared = try self.encoding.prepareDelivery(self.delivery, chunk);
             // The packet's size is known before it is written, so exactly that is reserved.
             const size = prepared.maximumSize();
             if (size > sessions.packet_bytes_max) {

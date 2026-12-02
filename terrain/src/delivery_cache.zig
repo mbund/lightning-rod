@@ -4,7 +4,6 @@ const records = @import("records");
 const packets = @import("minecraft_packets");
 const sessions = @import("sessions");
 const game_data = @import("game_data");
-const deflate = @import("deflate");
 const assert = std.debug.assert;
 const metrics = @import("metrics");
 
@@ -20,14 +19,8 @@ pub const Catalog = struct {
     codecs: []Codec,
     initialized: bool = false,
     metrics: struct {
-        hits: metrics.Counter = .{},
-        misses: metrics.Counter = .{},
-        compiled_bytes: metrics.Counter = .{},
-        compilation: metrics.Timer = .{},
-        /// Compiles from unbaked sections, which cannot be stored and are rebuilt on every delivery.
-        transient_compiles: metrics.Counter = .{},
-        /// Unbaked columns whose disclosed sections are all uniform, so no record is looked up.
-        unbaked_uniform: metrics.Counter = .{},
+        /// Bundles of frames baked for a delivery and kept for those after it.
+        stored_bytes: metrics.Counter = .{},
     } = .{},
 
     pub fn init(allocator: std.mem.Allocator, definitions: []const sessions.Protocol, codecs: []const Codec) !Catalog {
@@ -93,22 +86,17 @@ pub const Catalog = struct {
 };
 
 pub const Request = struct { column: chunks.Light.Column, protocol: i32 };
-pub const Lookup = union(enum) { ready: chunks.Delivery.View, missing: usize, deferred };
 
 pub const Workspace = struct {
     catalog: *Catalog = undefined,
     read_bank: []u8,
     write_bank: []u8,
-    plain: []u8,
-    fragment: []u8,
-    baker: deflate.fragments.Baker,
     columns: [batch_max]chunks.Light.Column = undefined,
     keys: [batch_max][chunks.Delivery.key_bytes]u8 = undefined,
     values: [batch_max]?[]const u8 = undefined,
     complete: [batch_max]bool = undefined,
-    compiled: [batch_max]bool = @splat(false),
-    /// Bundles verified once per batch, since sizing output and encoding both read them.
-    parsed: [batch_max]?chunks.Delivery.Column = undefined,
+    /// Kept in this batch already.
+    stored: [batch_max]bool = @splat(false),
     writes: [batch_max]records.Write = undefined,
     write_count: usize = 0,
     count: usize = 0,
@@ -118,17 +106,11 @@ pub const Workspace = struct {
     active: bool = false,
     generation: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, protocols: usize) !*Workspace {
-        assert(protocols > 0);
-        // One complete encoding guarantees progress. Other variants share the remaining space.
-        const capacity = try std.math.add(usize, try chunks.Delivery.Column.bound(1), try std.math.mul(usize, protocols - 1, chunks.Delivery.Column.entry_size));
+    pub fn init(allocator: std.mem.Allocator) !*Workspace {
         const self = try allocator.create(Workspace);
         self.* = .{
-            .read_bank = try allocator.alloc(u8, capacity),
-            .write_bank = try allocator.alloc(u8, capacity),
-            .plain = try allocator.alloc(u8, 1 << 21),
-            .fragment = try allocator.alloc(u8, 65536),
-            .baker = try .init(allocator),
+            .read_bank = try allocator.alloc(u8, chunks.Delivery.Column.bound),
+            .write_bank = try allocator.alloc(u8, chunks.Delivery.Column.bound),
         };
         return self;
     }
@@ -141,7 +123,7 @@ pub const Workspace = struct {
         self.generation += 1;
         self.count = 0;
         self.used = 0;
-        self.compiled = @splat(false);
+        self.stored = @splat(false);
         for (input) |request| {
             _ = try self.catalog.index(request.protocol);
             var duplicate = false;
@@ -157,67 +139,10 @@ pub const Workspace = struct {
             self.count += 1;
         }
         @memset(self.values[0..self.count], null);
-        @memset(self.parsed[0..self.count], null);
         @memset(self.complete[0..self.count], true);
         self.output = .{ .bytes = self.read_bank, .values = self.values[0..self.count], .complete = self.complete[0..self.count], .prefix_bytes = self.read_bank.len };
         self.batch = .{ .keys = self.keys[0..self.count], .output = &self.output };
         return &self.batch;
-    }
-
-    pub fn lookup(self: *Workspace, column: chunks.Light.Column, protocol: i32, source: chunks.Delivery.Source, persistent: bool) !Lookup {
-        assert(self.active);
-        const variant = try self.catalog.index(protocol);
-        for (self.columns[0..self.count], 0..) |selected, slot| {
-            if (!std.meta.eql(selected, column)) continue;
-            if (persistent and !self.complete[slot]) return .deferred;
-            if (persistent or self.compiled[slot]) if (self.values[slot] != null) {
-                const bundle = self.storedBundle(slot) orelse {
-                    self.catalog.metrics.misses.add(1);
-                    return .{ .missing = slot };
-                };
-                if (!std.meta.eql(bundle.column, column)) {
-                    self.catalog.metrics.misses.add(1);
-                    return .{ .missing = slot };
-                }
-                const record = bundle.find(self.catalog.variants[variant].identity) orelse {
-                    self.catalog.metrics.misses.add(1);
-                    return .{ .missing = slot };
-                };
-                const view = chunks.Delivery.View.read(record, source) catch {
-                    self.catalog.metrics.misses.add(1);
-                    return .{ .missing = slot };
-                };
-                self.catalog.metrics.hits.add(1);
-                return .{ .ready = view };
-            };
-            self.catalog.metrics.misses.add(1);
-            return .{ .missing = slot };
-        }
-        unreachable;
-    }
-
-    /// The stored bundle read for this slot, verified once per batch.
-    pub fn storedBundle(self: *Workspace, slot: usize) ?chunks.Delivery.Column {
-        assert(self.active and slot < self.count);
-        if (self.parsed[slot]) |parsed| return parsed;
-        const bytes = self.values[slot] orelse return null;
-        const parsed = chunks.Delivery.Column.read(bytes) catch return null;
-        self.parsed[slot] = parsed;
-        return parsed;
-    }
-
-    /// The frame stored for this column, or null when the batch read found none. Call after
-    /// the batch read completes.
-    pub fn storedFrame(self: *Workspace, column: chunks.Light.Column) ?[]const u8 {
-        assert(self.active);
-        for (self.columns[0..self.count], 0..) |selected, slot| {
-            if (!std.meta.eql(selected, column)) continue;
-            if (!self.complete[slot]) return null;
-            const stored = self.storedBundle(slot) orelse return null;
-            if (!std.meta.eql(stored.column, column)) return null;
-            return stored.frame;
-        }
-        return null;
     }
 
     /// The batch slot of a requested column.
@@ -234,29 +159,19 @@ pub const Workspace = struct {
         return self.write_bank[self.used..];
     }
 
-    pub fn commit(self: *Workspace, slot: usize, bytes: []const u8, persistent: bool) void {
-        assert(self.active);
+    /// The bundle written at `destination` is kept, once a batch for a column.
+    pub fn commit(self: *Workspace, slot: usize, bytes: []const u8) void {
+        assert(self.active and !self.stored[slot]);
         assert(slot < self.count and bytes.ptr == self.write_bank[self.used..].ptr and bytes.len <= self.write_bank.len - self.used);
         assert(std.meta.eql((chunks.Delivery.Column.read(bytes) catch unreachable).column, self.columns[slot]));
-        self.catalog.metrics.compiled_bytes.add(bytes.len);
+        self.catalog.metrics.stored_bytes.add(bytes.len);
         self.used += bytes.len;
         self.values[slot] = bytes;
-        self.parsed[slot] = null;
         self.complete[slot] = true;
-        self.compiled[slot] = true;
-        if (persistent) {
-            // A column compiled for another encoding in the same batch supersedes its earlier
-            // bundle. A second write under the same key would leave the table to pick one.
-            const key: []const u8 = &self.keys[slot];
-            const write = for (self.writes[0..self.write_count]) |*pending| {
-                if (pending.key.ptr == key.ptr) break pending;
-            } else added: {
-                assert(self.write_count < self.count);
-                self.write_count += 1;
-                break :added &self.writes[self.write_count - 1];
-            };
-            write.* = .{ .key = key, .value = bytes };
-        }
+        self.stored[slot] = true;
+        assert(self.write_count < self.count);
+        self.writes[self.write_count] = .{ .key = &self.keys[slot], .value = bytes };
+        self.write_count += 1;
     }
 
     pub fn finish(self: *Workspace, terrain: ?*chunks.Chunks) !void {

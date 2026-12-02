@@ -1430,7 +1430,7 @@ test "column summaries preserve negative coordinates partial groups and prepared
     }
 }
 
-test "delivery columns share source frames across encodings and reopen without allocation" {
+test "delivery bundles keep their frame beside the light and reopen without allocation" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1442,22 +1442,11 @@ test "delivery columns share source frames across encodings and reopen without a
     var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
     const resources = try records.Resources.init(allocator, io, .{});
     const column: light.Column = .{ .world = 7, .x = -3, .z = 19 };
-    const identity: [32]u8 = @splat(17);
     const key = delivery.key(column);
     var source_workspace = try light.Workspace.init(allocator);
     const source_bytes = try savedLight(&source_workspace, "compiled", @splat(0));
-    const source_frame = try source_workspace.decode(source_bytes);
-    const source = delivery.Source.fromHeader(&source_frame.header);
-    var record: [delivery.header_bytes + delivery.work_entry_bytes + 1 + 16]u8 = @splat(0);
-    var writer = try delivery.Writer.begin(&record, source, 1024);
-    try writer.append(0, .header, .{ .bytes = &.{ 0, 0, 0, 255, 255 }, .decoded = 1, .checksum = 1 });
-    writer.aggregate(0, null);
-    const compiled = writer.finish();
     var column_bytes: [2048]u8 = undefined;
-    var builder = try delivery.Column.Builder.begin(&column_bytes, column, source_bytes, 1);
-    @memcpy(builder.destination()[0..compiled.len], compiled);
-    builder.append(identity, builder.destination()[0..compiled.len]);
-    const cached_column = builder.finish();
+    const cached_column = try delivery.Column.write(&column_bytes, column, source_bytes);
     {
         var database = try storage.Store.init(allocator, io, .{ .path = path });
         defer database.deinit();
@@ -1491,7 +1480,6 @@ test "delivery columns share source frames across encodings and reopen without a
         try std.testing.expect(additional.submitted and complete[0] and clean[0] and finished[0]);
         try std.testing.expectEqualSlices(u8, source_bytes, frames[0].?);
         const loaded = try delivery.Column.read(values[0].?);
-        _ = try delivery.View.read(loaded.find(identity).?, source);
         try std.testing.expectEqual(@intFromPtr(loaded.frame.ptr), @intFromPtr(frames[0].?.ptr));
         try std.testing.expectEqual(@as(usize, 0), batch.used);
         var cursor_buffer: [64]u8 = undefined;
@@ -1505,9 +1493,6 @@ test "delivery columns share source frames across encodings and reopen without a
             try std.testing.expectEqual(@as(usize, 0), next.count);
             try std.testing.expect(!next.more);
         }
-        var changed = source;
-        changed.revision = 1;
-        try std.testing.expectError(error.Outdated, delivery.View.read(loaded.find(identity).?, changed));
         try std.testing.expectEqual(@as(u64, 9), database.lastTick());
         const section = chunks.encodeKey(.{ .world = column.world, .x = column.x, .y = 0, .z = column.z });
         try store.putBatch(&.{.{ .key = &section, .value = &.{ 0, 1, 0 } }});
@@ -1524,12 +1509,8 @@ test "delivery columns share source frames across encodings and reopen without a
         var writes: [publication_count]records.Write = undefined;
         for (&buffers, &keys, &writes, 0..) |*buffer, *target, *write, index| {
             const at: light.Column = .{ .world = column.world, .x = @intCast(100 + index), .z = column.z };
-            var record_builder = try delivery.Column.Builder.begin(buffer, at, source_bytes, 1);
-            const destination = record_builder.destination()[0..compiled.len];
-            @memcpy(destination, compiled);
-            record_builder.append(identity, destination);
             target.* = delivery.key(at);
-            write.* = .{ .key = target, .value = record_builder.finish() };
+            write.* = .{ .key = target, .value = try delivery.Column.write(buffer, at, source_bytes) };
         }
         try store.putDeliveryRecords(&writes);
         const last: light.Column = .{ .world = column.world, .x = 100 + publication_count - 1, .z = column.z };

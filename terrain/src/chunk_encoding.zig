@@ -166,33 +166,10 @@ pub const Workspace = struct {
         return delivery_cache.Catalog.init(allocator, definitions, &codecs);
     }
 
-    pub fn prepareDelivery(self: *Workspace, cache: *delivery_cache.Workspace, chunk: Chunk, protocol: i32) !Delivery {
-        const source: chunks.Delivery.Source = if (chunk.sections == .baked) .fromHeader(&chunk.sections.baked.view.header) else .{
-            .rules = game_data.canonical_identity,
-            .revision = 0,
-            .minimum = chunk.minimum_section,
-            .count = @intCast(chunk.sections.count()),
-        };
-        const persistent = chunk.sections == .baked;
-        const column: chunks.Light.Column = .{ .world = chunk.world, .x = chunk.x, .z = chunk.z };
-        // A baked column is written from its frame, for every protocol alike. Live sections
-        // compile a record for this delivery only.
-        var needs_record = false;
-        var selected = if (persistent) 0 else chunk.disclosure & ~chunk.frontier & @as(u32, @truncate((@as(u64, 1) << @intCast(source.count)) - 1));
-        while (selected != 0) : (selected &= selected - 1) {
-            const view = chunk.sections.loaded[@ctz(selected)].view;
-            if (view != .uniform or self.blocks.entityName(view.uniform) != null) needs_record = true;
-        }
-        if (!needs_record and !persistent) cache.catalog.metrics.unbaked_uniform.add(1);
-        const record: ?chunks.Delivery.View = if (!needs_record) null else switch (try cache.lookup(column, protocol, source, persistent)) {
-            .ready => |value| value,
-            .deferred => return error.DeliveryDeferred,
-            .missing => |slot| compiled: {
-                if (!persistent) cache.catalog.metrics.transient_compiles.add(1);
-                break :compiled try self.compileDelivery(cache, slot, chunk, source, protocol);
-            },
-        };
-        self.baked = if (chunk.sections == .baked) chunk.sections.baked.view else null;
+    /// A column's packet, from its frame, which every protocol writes alike.
+    pub fn prepareDelivery(self: *Workspace, cache: *delivery_cache.Workspace, chunk: Chunk) !Delivery {
+        assert(chunk.sections == .baked);
+        self.baked = chunk.sections.baked.view;
         // Baked frames reach one workspace from more than one place, and no number those
         // places keep is unique between them. The preparation that reads a frame is, and
         // it is taken first so that one which fails is never reused.
@@ -200,11 +177,8 @@ pub const Workspace = struct {
         self.preparation += 1;
         self.baked_generation = self.preparation;
         const sections = self.representation(chunk);
-        if (record == null or storedHeightmap(chunk) == null) try self.prepareSections(sections);
-        var light = chunk.light;
-        light.disclosure &= chunk.disclosure;
-        const maximum_size = if (record) |value| value.maximum_size + light.encodedSize() else self.maximumSize(chunk, sections.len);
-        return .{ .packet = .{ .chunk = chunk, .sections = sections, .maximum_size = maximum_size, .preparation = self.preparation }, .encoding = if (record) |value| .{ .record = value } else .sections, .owner = cache, .generation = cache.generation };
+        try self.prepareSections(sections);
+        return .{ .packet = .{ .chunk = chunk, .sections = sections, .maximum_size = self.maximumSize(chunk, sections.len), .preparation = self.preparation }, .owner = cache, .generation = cache.generation };
     }
 
     /// Stores a baked frame, which every protocol encodes from as it stands. A column whose
@@ -216,53 +190,8 @@ pub const Workspace = struct {
         const neighborhood: BiomeNeighborhood = .{ .source = .{ .baked = frame }, .count = frame.header.count, .disclosed = frame.header.biomes };
         _ = neighborhood.first() orelse fallback_biome orelse return error.MissingBiomeData;
         const slot = cache.slotOf(column);
-        if (cache.compiled[slot]) return;
-        var bundle = chunks.Delivery.Column.Builder.begin(cache.destination(), column, frame.bytes, 0) catch return deliverySpace(cache);
-        cache.commit(slot, bundle.finish(), true);
-    }
-
-    /// Live sections are compiled for one delivery and kept nowhere.
-    fn compileDelivery(self: *Workspace, cache: *delivery_cache.Workspace, slot: usize, chunk: Chunk, source: chunks.Delivery.Source, protocol: i32) !chunks.Delivery.View {
-        assert(chunk.sections != .baked);
-        const timing = cache.catalog.metrics.compilation.start();
-        defer timing.end();
-        const at: chunks.Light.Column = .{ .world = chunk.world, .x = chunk.x, .z = chunk.z };
-        var column = chunks.Delivery.Column.Builder.begin(cache.destination(), at, &.{}, 1) catch return deliverySpace(cache);
-        const requested = cache.catalog.variants[try cache.catalog.index(protocol)];
-        const record = try self.compileVariant(cache, chunk, source, requested, column.destination());
-        column.append(requested.identity, record);
-        const result = try chunks.Delivery.View.read(record, source);
-        cache.commit(slot, column.finish(), false);
-        return result;
-    }
-
-    fn compileVariant(self: *Workspace, cache: *delivery_cache.Workspace, chunk: Chunk, source: chunks.Delivery.Source, variant: delivery_cache.Variant, destination: []u8) ![]const u8 {
-        var full = chunk;
-        full.disclosure = std.math.maxInt(u32);
-        full.biome_disclosure = std.math.maxInt(u32);
-        full.biome_neighbors = null;
-        full.frontier = 0;
-        const prepared = try self.prepare(full);
-        var trace: Trace = .{};
-        const plain = if (variant.codec.fluids)
-            try encodeTraced(.init(cache.plain), variant.codec.registry, &prepared, variant.definition, true, &trace)
-        else
-            try encodeTraced(.init(cache.plain), variant.codec.registry, &prepared, variant.definition, false, &trace);
-        // Light changes after the record is kept, so the record bounds what it holds and each
-        // send adds the light it carries.
-        const maximum_size = @min((1 << 21) - 1, prepared.maximum_size - full.light.encodedSize() + prepared.sections.len * 64 + 64);
-        var writer = chunks.Delivery.Writer.begin(destination, source, maximum_size) catch return deliverySpace(cache);
-        for (prepared.sections, 0..) |section, index| {
-            const entry = trace.sections[index];
-            try appendCompiled(cache, &writer, &trace, plain, index, .header, entry.header);
-            const shared = if (self.summaryAt(index).baked) |baked| baked.bits != 16 else false;
-            if (!shared and entry.words.end != entry.words.start) try appendCompiled(cache, &writer, &trace, plain, index, .words, entry.words);
-            if (section.biomes != null) try appendCompiled(cache, &writer, &trace, plain, index, .biome, entry.biome);
-            writer.entities(index, plain[entry.entities.start..entry.entities.end], entry.entity_count) catch return deliverySpace(cache);
-            writer.aggregate(index, if (shared) self.summaryAt(index).baked.?.words else null);
-        }
-        const bytes = writer.finish();
-        return bytes;
+        if (cache.stored[slot]) return;
+        cache.commit(slot, chunks.Delivery.Column.write(cache.destination(), column, frame.bytes) catch return deliverySpace(cache));
     }
 
     fn mapping(self: *Workspace, protocol: *const sessions.Protocol) !*Mapping {
@@ -309,25 +238,6 @@ pub const Workspace = struct {
             length += @as(usize, summary.block_entities) * (1 + 2 + 5 + 2);
         }
         return length;
-    }
-
-    /// The packet bound of a stored frame without its light, as a fully disclosed column of
-    /// any protocol encodes, read before the frame is decoded so output can be reserved.
-    pub fn frameBound(self: *const Workspace, frame: []const u8) ?usize {
-        const bound = chunks.Light.Bound.read(frame) catch return null;
-        const count: usize = bound.count;
-        var length: usize = 5 + 8 + 2 * (5 + 5 + chunks.Prepared.Heightmap.wordCount(count) * 8) + 3 + 5 + bound.terrain;
-        for (0..count) |index| {
-            length += 4 + 1 + 1 + 5 + 64 * 4 + 64;
-            if (bound.uniform & (@as(u32, 1) << @intCast(index)) == 0) {
-                // The palette length, and the word count of a direct section.
-                length += 5 + 3;
-            } else {
-                length += 5;
-                if (self.blocks.entityName(bound.states[index]) != null) length += 4096 * (1 + 2 + 5 + 2);
-            }
-        }
-        return @min((1 << 21) - 1, length + 64);
     }
 
     fn representation(self: *Workspace, chunk: Chunk) []const section_views.Section {
@@ -994,9 +904,6 @@ pub const Prepared = struct {
 /// Source frames and encoding workspaces remain borrowed until this packet is encoded.
 pub const Delivery = struct {
     packet: Prepared,
-    /// Sections are written as they stand, from a frame or uniform states, or from a record
-    /// compiled for live sections.
-    encoding: union(enum) { sections, record: chunks.Delivery.View },
     owner: *delivery_cache.Workspace,
     generation: u64,
 
@@ -1017,30 +924,8 @@ pub const Delivery = struct {
 
 pub const write = .{ writeLegacy, writeFluidCount };
 
-const Trace = struct {
-    const Span = struct { start: usize, end: usize };
-    const Section = struct { header: Span, words: Span, biome: Span, entities: Span, entity_count: u16 };
-    sections: [section_views.maximum_sections]Section = undefined,
-};
-
 fn deliverySpace(cache: *const delivery_cache.Workspace) error{ DeliveryDeferred, DeliveryRecordTooLarge } {
     return if (cache.used == 0) error.DeliveryRecordTooLarge else error.DeliveryDeferred;
-}
-
-fn appendCompiled(cache: *delivery_cache.Workspace, writer: *chunks.Delivery.Writer, trace: *const Trace, plain: []const u8, index: usize, comptime component: chunks.Delivery.Component, span: Trace.Span) !void {
-    const bytes = plain[span.start..span.end];
-    assert(bytes.len > 0);
-    for (trace.sections[0..index], 0..) |section, previous| {
-        const candidate = switch (component) {
-            .header => section.header,
-            .words => section.words,
-            .biome => section.biome,
-        };
-        if (candidate.end - candidate.start != bytes.len or !std.mem.eql(u8, bytes, plain[candidate.start..candidate.end])) continue;
-        if (writer.reuse(index, component, previous)) return;
-    }
-    const fragment = try cache.baker.encode(bytes, cache.fragment);
-    writer.append(index, component, fragment) catch return deliverySpace(cache);
 }
 
 /// Both heightmaps after their count, from the words a column packed.
@@ -1075,11 +960,6 @@ fn encodeDelivery(cursor: support.cursor.State(.write), registry: packets.Regist
     const chunk = prepared.chunk;
     const workspace = chunk.workspace;
     assert(workspace.preparation == prepared.preparation);
-    const record: ?chunks.Delivery.View = switch (delivery.encoding) {
-        .sections => null,
-        .record => |value| value,
-    };
-    if (record) |value| assert(value.count == prepared.sections.len);
     const mapping = try workspace.mapping(protocol);
     const prefix = cursor.buffer.len - cursor.rest.len;
     var header: [5]u8 = undefined;
@@ -1099,22 +979,15 @@ fn encodeDelivery(cursor: support.cursor.State(.write), registry: packets.Regist
     // pass finds the length that goes ahead of the sections.
     var scratch: [256]u8 = undefined;
     var counter = deflate.fragments.Stream.counter(&scratch);
-    try writeSections(&counter, registry, prepared, record, mapping, protocol, fluids);
+    try writeSections(&counter, registry, prepared, mapping, protocol, fluids);
     const length = counter.count();
     assert(length < 1 << 21);
     const length_bytes: [3]u8 = .{ @as(u8, @truncate(length & 127)) | 128, @as(u8, @truncate(length >> 7 & 127)) | 128, @intCast(length >> 14) };
     try writer.writeAll(&length_bytes);
     const start = stream.count();
-    try writeSections(stream, registry, prepared, record, mapping, protocol, fluids);
+    try writeSections(stream, registry, prepared, mapping, protocol, fluids);
     assert(stream.count() - start == length);
-    if (record) |value| {
-        var entity_sections = value.entity_sections & chunk.disclosure & ~chunk.frontier;
-        var entity_count: i32 = 0;
-        var remaining = entity_sections;
-        while (remaining != 0) : (remaining &= remaining - 1) entity_count += value.section(@ctz(remaining)).entity_count;
-        try varint(writer, entity_count);
-        while (entity_sections != 0) : (entity_sections &= entity_sections - 1) try writer.writeAll(value.section(@ctz(entity_sections)).entities);
-    } else try writeSectionEntities(writer, prepared, protocol, mapping);
+    try writeSectionEntities(writer, prepared, protocol, mapping);
     var light = chunk.light;
     light.disclosure &= chunk.disclosure;
     try light.writeFragments(stream, workspace.uniform_light);
@@ -1123,7 +996,7 @@ fn encodeDelivery(cursor: support.cursor.State(.write), registry: packets.Regist
 }
 
 /// Section data, into the packet or into a counter of its length.
-fn writeSections(stream: *deflate.fragments.Stream, registry: packets.Registry, prepared: *const Prepared, record: ?chunks.Delivery.View, mapping: *Workspace.Mapping, protocol: *const sessions.Protocol, comptime fluids: bool) !void {
+fn writeSections(stream: *deflate.fragments.Stream, registry: packets.Registry, prepared: *const Prepared, mapping: *Workspace.Mapping, protocol: *const sessions.Protocol, comptime fluids: bool) !void {
     const chunk = prepared.chunk;
     const workspace = chunk.workspace;
     const writer = &stream.writer;
@@ -1153,38 +1026,10 @@ fn writeSections(stream: *deflate.fragments.Stream, registry: packets.Registry, 
                 }
             }
         }
-        const bit = @as(u32, 1) << @intCast(index);
-        const selected_record = if (record) |value| value.section(index) else null;
         if (section.view == .uniform) {
-            const state = section.view.uniform;
-            try writeUniformBlock(writer, registry, state, fluids);
-        } else if (selected_record == null) {
-            try writeBakedSection(stream, registry, workspace, workspace.summaryAt(index), fluids);
-        } else {
-            const selected_record_value = selected_record.?;
-            var fragments: [3]deflate.fragments.Fragment = undefined;
-            fragments[0] = selected_record_value.header;
-            var count: usize = 1;
-            if (selected_record_value.words) |words| {
-                fragments[count] = words;
-                count += 1;
-            } else if (chunk.sections == .baked and chunk.sections.baked.view.header.uniform & bit == 0) {
-                const terrain = chunk.sections.baked.view.terrain[index].?.view();
-                assert(terrain.bits != 16);
-                fragments[count] = terrain.words;
-                count += 1;
-            }
-            if (chunk.biome_disclosure & bit != 0 and selected_record_value.biome != null) {
-                fragments[count] = selected_record_value.biome.?;
-                count += 1;
-                try stream.appendMany(fragments[0..count], selected_record_value.full_digest);
-                continue;
-            }
-            try stream.appendMany(fragments[0..count], selected_record_value.terrain_digest);
-        }
-        if (chunk.biome_disclosure & bit != 0 and selected_record != null and selected_record.?.biome != null) {
-            try stream.append(selected_record.?.biome.?);
-        } else if (section.biomes) |values| {
+            try writeUniformBlock(writer, registry, section.view.uniform, fluids);
+        } else try writeBakedSection(stream, registry, workspace, workspace.summaryAt(index), fluids);
+        if (section.biomes) |values| {
             try writeBiomes(writer, values, protocol, mapping, workspace);
         } else {
             try writer.writeByte(0);
@@ -1279,10 +1124,6 @@ fn writeFluidCount(packet: wire_26_1.play.toClient.packet_map_chunk.Writer, regi
 
 // The schema exposes chunkData as opaque bytes, so section encoding must handle the 26.1 fluid count.
 fn encode(cursor: support.cursor.State(.write), registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol, comptime write_fluid_count: bool) ![]u8 {
-    return encodeTraced(cursor, registry, prepared, protocol, write_fluid_count, null);
-}
-
-fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol, comptime write_fluid_count: bool, trace: ?*Trace) ![]u8 {
     const chunk = prepared.chunk;
     assert(chunk.workspace.preparation == prepared.preparation);
     const x = chunk.x;
@@ -1300,16 +1141,12 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
     var plain: std.Io.Writer = .fixed(output);
     plain.end = output.len - cursor.rest.len;
     const writer = &plain;
-    if (trace == null) {
-        try writer.writeInt(i32, x, .big);
-        try writer.writeInt(i32, z, .big);
-    }
+    try writer.writeInt(i32, x, .big);
+    try writer.writeInt(i32, z, .big);
     const workspace = chunk.workspace;
-    if (trace == null) {
-        const column = workspace.prepareColumn(sections);
-        try varint(writer, chunks.Prepared.Heightmap.kinds.len);
-        try writeHeightmaps(writer, sections.len, column.heightmap[0..column.heightmap_bytes]);
-    }
+    const column = workspace.prepareColumn(sections);
+    try varint(writer, chunks.Prepared.Heightmap.kinds.len);
+    try writeHeightmaps(writer, sections.len, column.heightmap[0..column.heightmap_bytes]);
 
     const length_offset = writer.end;
     try writer.splatByteAll(0, 3);
@@ -1318,8 +1155,6 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
 
     var section_cursor: usize = 0;
     while (section_cursor < sections.len) : (section_cursor += 1) {
-        const traced: ?*Trace.Section = if (trace) |value| &value.sections[section_cursor] else null;
-        if (traced) |value| value.header.start = writer.end;
         const snapshot = &sections[section_cursor];
         const summary = workspace.summaryAt(section_cursor);
         const section: section_views.Section.View = if (summary.baked != null) .unavailable else snapshot.view;
@@ -1328,7 +1163,7 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
         const palette_len: usize = summary.state.palette_len;
         const palette = &summary.palette;
         const direct = summary.state.direct;
-        if (trace == null and section == .uniform) {
+        if (section == .uniform) {
             const uniform_biome: ?u16 = if (snapshot.biomes) |values| if (values == .constant) values.constant else null else @intCast(biome);
             if (uniform_biome) |value| {
                 var end = section_cursor + 1;
@@ -1367,10 +1202,6 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
         if (palette_len == 1 and !direct) {
             try writer.writeByte(0);
             try varint(writer, try registry.blockState(section.get(0)));
-            if (traced) |value| {
-                value.header.end = writer.end;
-                value.words = .{ .start = writer.end, .end = writer.end };
-            }
         } else {
             const bits: u8 = if (direct) registry.block_state_bits else @intCast(@max(4, std.math.log2_int_ceil(usize, palette_len)));
             try writer.writeByte(bits);
@@ -1392,18 +1223,12 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
                 writer.advance(used);
             }
 
-            if (traced) |value| {
-                value.header.end = writer.end;
-                value.words.start = writer.end;
-            }
             if (section == .unavailable) {
                 const baked = summary.baked.?.*;
                 if (!direct) {
                     assert(bits == baked.bits);
-                    if (trace == null) {
-                        const destination = try writer.writableSlice(baked.words.decoded);
-                        _ = try workspace.word_decoder.decode(baked.words, destination);
-                    }
+                    const destination = try writer.writableSlice(baked.words.decoded);
+                    _ = try workspace.word_decoder.decode(baked.words, destination);
                 } else {
                     _ = try workspace.word_decoder.decode(baked.words, &workspace.direct_words);
                     const per_word: usize = 64 / bits;
@@ -1444,17 +1269,14 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
                     try writer.writeInt(u64, value, .big);
                 }
             }
-            if (traced) |value| value.words.end = writer.end;
         }
 
-        if (traced) |value| value.biome.start = writer.end;
         if (snapshot.biomes) |values| {
             try writeBiomes(writer, values, protocol, mapping, workspace);
         } else {
             try writer.writeByte(0);
             try varint(writer, wire_biome);
         }
-        if (traced) |value| value.biome.end = writer.end;
     }
 
     const length: u32 = @intCast(writer.end - data_start);
@@ -1468,10 +1290,6 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
     try varint(writer, @intCast(entities));
     for (sections, 0..) |section, section_index| {
         const summary = workspace.summaryAt(section_index);
-        if (trace) |value| {
-            value.sections[section_index].entities = .{ .start = writer.end, .end = writer.end };
-            value.sections[section_index].entity_count = summary.state.block_entities;
-        }
         if (summary.state.block_entities == 0) continue;
         if (summary.baked) |baked| {
             for (0..baked.entities.len / 4) |entity| {
@@ -1483,7 +1301,6 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
                 try varint(writer, try protocol.registryId("minecraft:block_entity_type", name));
                 try writer.writeAll(&.{ 10, 0 });
             }
-            if (trace) |value| value.sections[section_index].entities.end = writer.end;
             continue;
         }
         for (workspace.summaryAt(section_index).entities, 0..) |word, at| {
@@ -1498,9 +1315,7 @@ fn encodeTraced(cursor: support.cursor.State(.write), registry: packets.Registry
                 try writer.writeAll(&.{ 10, 0 });
             }
         }
-        if (trace) |value| value.sections[section_index].entities.end = writer.end;
     }
-    if (trace != null) return output[0..writer.end];
     var light = chunk.light;
     light.disclosure &= chunk.disclosure;
     try light.write(writer);
@@ -1768,7 +1583,7 @@ test "baked terrain produces identical packets through both section layouts and 
     var caches: [2]*delivery_cache.Workspace = undefined;
     var catalogs: [2]delivery_cache.Catalog = undefined;
     for (&caches, &catalogs, [_]bool{ false, true }) |*cache, *catalog, fluids| {
-        cache.* = try .init(allocator, 1);
+        cache.* = try .init(allocator);
         catalog.* = try .init(allocator, &.{protocol}, &.{.{ .number = 0, .fluids = fluids, .registry = registry }});
     }
     const biome: u16 = @intCast(game_data.registry.biomeId("minecraft:plains").?);
@@ -1816,7 +1631,7 @@ test "baked terrain produces identical packets through both section layouts and 
                 try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.blockStateId("minecraft:pink_terracotta").?)), prepared.sections[0].view.uniform);
                 try std.testing.expectEqual(@as(u16, 0), baked_workspace.summaryAt(0).state.block_entities);
             }
-            const compiled = try baked_workspace.prepareDelivery(caches[@intFromBool(fluids)], chunk, 0);
+            const compiled = try baked_workspace.prepareDelivery(caches[@intFromBool(fluids)], chunk);
             const delivery_bytes = try encodeDelivery(.init(wire_output), registry, &compiled, &protocol, fluids);
             const delivered = try inflater.decode(delivery_bytes, inflated_output);
             try std.testing.expectEqualSlices(u8, expected, delivered);
@@ -2403,7 +2218,7 @@ test "deliveries from a stored frame match canonical encoding through every sele
     const native = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
     const compiled = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
     var catalog = try Workspace.initDeliveryCatalog(allocator, &selected.values);
-    const cache = try delivery_cache.Workspace.init(allocator, selected.values.len);
+    const cache = try delivery_cache.Workspace.init(allocator);
     var requests: [protocol_set.implementations.len]delivery_cache.Request = undefined;
     for (selected.values, &requests) |definition, *request| request.* = .{ .column = .{ .world = 0, .x = -2, .z = 3 }, .protocol = definition.number };
     _ = try cache.begin(&catalog, &requests);
@@ -2450,9 +2265,7 @@ test "deliveries from a stored frame match canonical encoding through every sele
             const reference = try sessions.packet_api.encode(Version, write, expected, .{ registry, &canonical, definition });
             chunk.sections = .{ .baked = .{ .view = &view } };
             chunk.workspace = compiled;
-            const prepared = try compiled.prepareDelivery(cache, chunk, Version.protocol_number);
-            // Output is reserved from the stored frame before it is decoded.
-            try std.testing.expect(compiled.frameBound(view.bytes).? + lighting.Data.maximumEncodedSize(view.header.count) >= prepared.maximumSize());
+            const prepared = try compiled.prepareDelivery(cache, chunk);
             const wire_bytes = try sessions.packet_api.encode(Version, write_delivery, output, .{ registry, &prepared, definition });
             try std.testing.expectEqualSlices(u8, reference, try decoder.decode(wire_bytes, inflated));
         }
@@ -2466,10 +2279,9 @@ test "deliveries from a stored frame match canonical encoding through every sele
     try std.testing.expectEqual(@as(usize, 1), cache.write_count);
     const column = try chunks.Delivery.Column.read(cache.values[0].?);
     try std.testing.expectEqualSlices(u8, view.bytes, column.frame);
-    try std.testing.expectEqual(@as(usize, 0), column.variants);
 }
 
-test "uniform columns store their frame without a compiled record" {
+test "uniform columns store their frame once a batch" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -2477,7 +2289,7 @@ test "uniform columns store their frame without a compiled record" {
     defer selected.deinit(allocator);
     const compiled = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
     var catalog = try Workspace.initDeliveryCatalog(allocator, &selected.values);
-    const cache = try delivery_cache.Workspace.init(allocator, selected.values.len);
+    const cache = try delivery_cache.Workspace.init(allocator);
     const column: chunks.Light.Column = .{ .world = 0, .x = 4, .z = -9 };
     const requests = [_]delivery_cache.Request{.{ .column = column, .protocol = selected.values[0].number }};
     _ = try cache.begin(&catalog, &requests);
@@ -2497,12 +2309,11 @@ test "uniform columns store their frame without a compiled record" {
         try frame_writer.commitSection();
     }
     const view = try frame_writer.decode(try frame_writer.finish());
-    // Every protocol compiles the same column. Only the first stores the frame.
+    // Every protocol sends the same column. Only the first stores the frame.
     for (selected.values) |_| try compiled.storeFrame(cache, column, &view, null);
     try std.testing.expectEqual(@as(usize, 1), cache.write_count);
     const stored = try chunks.Delivery.Column.read(cache.values[0].?);
     try std.testing.expectEqualSlices(u8, view.bytes, stored.frame);
-    try std.testing.expectEqual(@as(usize, 0), stored.variants);
     try std.testing.expectEqual(column, stored.column);
 }
 
@@ -2514,7 +2325,7 @@ test "a column with no stored biomes around it shows the fallback biome" {
     defer selected.deinit(allocator);
     const compiled = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
     var catalog = try Workspace.initDeliveryCatalog(allocator, &selected.values);
-    const cache = try delivery_cache.Workspace.init(allocator, selected.values.len);
+    const cache = try delivery_cache.Workspace.init(allocator);
     const column: chunks.Light.Column = .{ .world = 0, .x = 7, .z = 2 };
     const requests = [_]delivery_cache.Request{.{ .column = column, .protocol = selected.values[0].number }};
     var frame_writer = try chunks.Light.Workspace.init(allocator);

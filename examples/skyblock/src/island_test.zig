@@ -126,7 +126,7 @@ test "bounded worker batches reuse scratch and retire worlds before admitting de
     var world_storage = try Worlds.init(&store, std.testing.io);
     const resources = try records.Resources.init(allocator, std.testing.io, .{ .readers = 2, .writers = 2 });
     defer resources.deinit();
-    workers[0] = .{ .io = std.testing.io, .record_resources = resources, .delivery = try chunk_delivery.Workspace.init(allocator, selected.values.len), .index = 0 };
+    workers[0] = .{ .io = std.testing.io, .record_resources = resources, .delivery = try chunk_delivery.Workspace.init(allocator), .index = 0 };
     var slots = try Slots.init(allocator, 2);
     defer slots.deinit();
     var pool: islands.Pool = .{ .workers = workers, .slots = &slots, .limit = 2 };

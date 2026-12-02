@@ -152,7 +152,7 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
         worker.* = .{
             .io = init.io,
             .record_resources = try records.Resources.init(memory.allocator("records"), init.io, .{ .readers = 2, .writers = 2 }),
-            .delivery = try chunk_delivery.Workspace.init(memory.allocator("delivery"), selected.values.len),
+            .delivery = try chunk_delivery.Workspace.init(memory.allocator("delivery")),
             .index = index,
         };
         workers_initialized += 1;
