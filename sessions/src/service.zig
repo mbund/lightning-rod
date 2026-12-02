@@ -2,7 +2,7 @@ const std = @import("std");
 const system = @import("system");
 const network = @import("networking");
 const engine = @import("engine.zig");
-const shared = @import("shared.zig");
+const framing = @import("framing.zig");
 const staging_module = @import("staging.zig");
 const protocol_api = @import("protocol.zig");
 const metrics = @import("metrics");
@@ -1043,7 +1043,7 @@ pub const Service = struct {
         var maximum: usize = 0;
         for (self.config.protocols) |protocol| {
             const overhead = protocol.frame_bound.plain_overhead orelse return null;
-            if (overhead > shared.headroom) return null;
+            if (overhead > framing.headroom) return null;
             maximum = @max(maximum, protocol.frame_bound.plain(length));
         }
         return maximum;

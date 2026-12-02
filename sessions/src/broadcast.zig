@@ -5,7 +5,7 @@
 const std = @import("std");
 const bit_sets = @import("system").bit_sets;
 const service = @import("service.zig");
-const shared = @import("shared.zig");
+const framing = @import("framing.zig");
 const network = @import("networking");
 
 const assert = std.debug.assert;
@@ -213,7 +213,7 @@ pub const Broadcast = struct {
         for (capacities) |capacity| {
             if (self.owner.config.compression_threshold) |threshold| if (capacity >= threshold) return null;
             _ = self.owner.pieceBound(capacity) orelse return null;
-            needed += shared.headroom + capacity;
+            needed += framing.headroom + capacity;
         }
         return if (needed <= pack_bytes) needed else null;
     }
@@ -235,8 +235,8 @@ pub const Broadcast = struct {
         const lengths = scratch.lengths[0..capacities.len];
         var at = open.length;
         for (capacities, buffers) |capacity, *buffer| {
-            buffer.* = bytes[at + shared.headroom ..][0..capacity];
-            at += shared.headroom + capacity;
+            buffer.* = bytes[at + framing.headroom ..][0..capacity];
+            at += framing.headroom + capacity;
         }
         Encoder.writeGroup(Version, buffers, lengths, arguments) catch |err| {
             if (err == error.UnsupportedEncoding) return false;
@@ -246,10 +246,10 @@ pub const Broadcast = struct {
         var from = open.length;
         for (capacities, lengths) |capacity, length| {
             assert(length > 0 and length <= capacity);
-            shared.writePieceLength(bytes[written..][0..shared.headroom], length);
-            std.mem.copyForwards(u8, bytes[written + shared.headroom ..][0..length], bytes[from + shared.headroom ..][0..length]);
-            written += shared.headroom + length;
-            from += shared.headroom + capacity;
+            framing.writePieceLength(bytes[written..][0..framing.headroom], length);
+            std.mem.copyForwards(u8, bytes[written + framing.headroom ..][0..length], bytes[from + framing.headroom ..][0..length]);
+            written += framing.headroom + length;
+            from += framing.headroom + capacity;
             open.bound += self.owner.pieceBound(length).?;
         }
         open.length = written;

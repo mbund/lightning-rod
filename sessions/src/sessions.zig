@@ -1,4 +1,4 @@
-const shared = @import("shared.zig");
+const framing = @import("framing.zig");
 const endpoint = @import("endpoint.zig");
 const engine = @import("engine.zig");
 const service = @import("service.zig");
@@ -23,13 +23,9 @@ pub const Event = service.Event;
 pub const Handle = networking.Handle;
 pub const Protocol = engine.Protocol;
 
-pub const SharedPages = shared.SharedPages;
 pub const Staging = @import("staging.zig").Staging;
-pub const shared_headroom = shared.headroom;
-pub const SharedConfiguration = shared.Configuration;
-pub const RawPacket = shared.RawPacket;
-pub const Pieces = shared.Pieces;
-pub const Recipients = shared.Recipients;
+pub const shared_headroom = framing.headroom;
+pub const Pieces = framing.Pieces;
 pub const profiles = @import("profiles.zig");
 pub const PlayerProfile = profiles.PlayerProfile;
 pub const Profiles = profiles.Profiles;
@@ -37,8 +33,8 @@ pub const Textures = profiles.Textures;
 /// Tagged fields, the encoding a reload hands state on in.
 pub const fields = @import("reload").fields;
 pub const Wake = @import("wake.zig").Wake;
-pub const Frame = shared.Frame;
-pub const frame = shared.frame;
+pub const Frame = framing.Frame;
+pub const frame = framing.frame;
 pub const Engine = engine.Engine;
 pub const Profile = engine.Profile;
 pub const StatusRequest = protocol.StatusRequest;

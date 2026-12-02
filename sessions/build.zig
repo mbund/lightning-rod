@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     const check = b.addLibrary(.{ .name = "sessions", .root_module = module });
     b.step("check", "Check the Sessions module").dependOn(&check.step);
     const tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/shared.zig"),
+        .root_source_file = b.path("src/framing.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "networking", .module = networking }},

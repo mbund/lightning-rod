@@ -5,7 +5,7 @@ const worker_module = @import("worker.zig");
 const service_module = @import("service.zig");
 const protocol = @import("protocol.zig");
 const router_module = @import("router.zig");
-const shared = @import("shared.zig");
+const framing = @import("framing.zig");
 const metrics = @import("metrics");
 const system = @import("system");
 

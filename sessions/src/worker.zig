@@ -7,7 +7,7 @@ const session_protocol = @import("protocol.zig");
 const session_protocol_input = @import("input.zig");
 const Service = @import("service.zig").Service;
 const Event = @import("service.zig").Event;
-const shared = @import("shared.zig");
+const framing = @import("framing.zig");
 const output_log = @import("output_log.zig");
 const Profiles = @import("profiles.zig").Profiles;
 const SingleSimulation = @import("router.zig").SingleSimulation;
@@ -169,9 +169,9 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             @memset(partial, .{});
             var behind = try system.IndexSet.init(allocator, config.connections);
             errdefer behind.deinit(allocator);
-            const storage = try allocator.alloc(u8, maximum + shared.headroom);
+            const storage = try allocator.alloc(u8, maximum + framing.headroom);
             errdefer allocator.free(storage);
-            const compressed = try allocator.alloc(u8, maximum + shared.headroom);
+            const compressed = try allocator.alloc(u8, maximum + framing.headroom);
             errdefer allocator.free(compressed);
             const words = std.math.divCeil(usize, endpoints.len, @bitSizeOf(usize)) catch unreachable;
             const output_ready = try allocator.alloc(std.atomic.Value(usize), words);
@@ -487,8 +487,8 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             const length = entry.bytes.length;
             const number = if (entry.meta.protocol != 0) entry.meta.protocol else endpoint.config.protocols[0].number;
             const threshold = self.config.compression_threshold;
-            const held = entry.bytes.whole(self.storage[shared.headroom..]);
-            if (held.ptr != self.storage[shared.headroom..].ptr) @memcpy(self.storage[shared.headroom..][0..length], held);
+            const held = entry.bytes.whole(self.storage[framing.headroom..]);
+            if (held.ptr != self.storage[framing.headroom..].ptr) @memcpy(self.storage[framing.headroom..][0..length], held);
             const framed = framing: {
                 if (entry.meta.pieces != 0) break :framing self.framePieces(length, entry.meta.pieces, number, threshold);
                 if (entry.meta.decoded != 0) break :framing Endpoint.preparedFrame(number, &self.engine.workspaces, self.storage, length, entry.meta.decoded, threshold, self.compressed);
@@ -505,17 +505,17 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         }
 
         /// Packed pieces as they go on the wire, one frame after another where they are, as
-        /// `shared.framePieces` frames them.
+        /// `framing.framePieces` frames them.
         fn framePieces(self: *Self, length: usize, pieces: u16, number: i32, threshold: ?usize) ![]const u8 {
             const Framing = struct {
                 worker: *Self,
                 number: i32,
                 threshold: ?usize,
-                fn frame(framing: @This(), piece: []u8, piece_length: usize) anyerror![]const u8 {
-                    return Endpoint.sharedFrame(framing.number, &framing.worker.engine.workspaces, piece, piece_length, framing.threshold, framing.worker.compressed);
+                fn frame(context: @This(), piece: []u8, piece_length: usize) anyerror![]const u8 {
+                    return Endpoint.sharedFrame(context.number, &context.worker.engine.workspaces, piece, piece_length, context.threshold, context.worker.compressed);
                 }
             };
-            return shared.framePieces(self.storage[shared.headroom..][0..length], pieces, threshold, Framing{ .worker = self, .number = number, .threshold = threshold }, Framing.frame);
+            return framing.framePieces(self.storage[framing.headroom..][0..length], pieces, threshold, Framing{ .worker = self, .number = number, .threshold = threshold }, Framing.frame);
         }
 
         /// Gives a connection that is behind as much as its ring takes. True once it was given
@@ -1080,15 +1080,15 @@ const TestEndpoint = struct {
         for (streams) |stream| send(stream.connection, stream.bytes);
     }
     pub fn preparedFrame(_: i32, _: *Workspaces, storage: []u8, length: usize, _: usize, _: ?usize, _: []u8) ![]const u8 {
-        return storage[shared.headroom..][0..length];
+        return storage[framing.headroom..][0..length];
     }
     pub fn sharedFrame(number: i32, workspace: *Workspaces, storage: []u8, length: usize, _: ?usize, _: []u8) ![]const u8 {
         if (workspace.headers) {
-            storage[shared.headroom - 2] = @intCast(number);
-            storage[shared.headroom - 1] = @intCast(length);
-            return storage[shared.headroom - 2 ..][0 .. length + 2];
+            storage[framing.headroom - 2] = @intCast(number);
+            storage[framing.headroom - 1] = @intCast(length);
+            return storage[framing.headroom - 2 ..][0 .. length + 2];
         }
-        return storage[shared.headroom..][0..length];
+        return storage[framing.headroom..][0..length];
     }
 };
 const TestHooks = struct {
