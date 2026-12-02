@@ -635,6 +635,8 @@ pub const Streaming = struct {
         unlit: metrics.Counter = .{},
         solved: metrics.Counter = .{},
         offered: metrics.Counter = .{},
+        /// Holders of a patched column whose clients relight it themselves, as vanilla's do.
+        relit_by_client: metrics.Counter = .{},
     } = .{},
     /// Why a batch ended without sending, to separate idle time from stalls.
     stalls: struct {
@@ -913,6 +915,7 @@ pub const Streaming = struct {
                 .unlit = try deps.metrics.counter(.{ .name = "streaming.light_edits.unlit", .description = "Columns whose stored light an edit took away" }),
                 .solved = try deps.metrics.counter(.{ .name = "streaming.light_edits.solved", .description = "Light updates that needed a solve" }),
                 .offered = try deps.metrics.counter(.{ .name = "streaming.light_edits.offered", .description = "Solved columns handed back to the light store" }),
+                .relit_by_client = try deps.metrics.counter(.{ .name = "streaming.light_edits.relit_by_client", .description = "Holders of a patched column whose clients relight it from block changes" }),
             },
             .stalls = .{
                 .idle = try deps.metrics.counter(.{ .name = "streaming.stalls.idle", .description = "Batches with no pending work" }),
@@ -2596,6 +2599,11 @@ pub const Streaming = struct {
             // already waited on an older change needs more than these sections.
             var holders = self.visibleObservers(self.views, delta.world, at.x, at.z);
             while (holders.next()) |index| {
+                if (!self.owesLight(index, at, delta.sections)) {
+                    self.light_fresh[index] = false;
+                    self.light_edit_counts.relit_by_client.add(1);
+                    continue;
+                }
                 const slot = self.sentIndex(index, at);
                 self.light_fresh[index] = self.light_pending.bits[slot.word] & slot.mask == 0;
                 self.light_pending.mark(.{ .word = slot.word, .mask = slot.mask });
@@ -2673,6 +2681,27 @@ pub const Streaming = struct {
         return progressed;
     }
 
+    /// Whether a holder's client is owed a column's changed light. Vanilla sends it only where the
+    /// column is on the border of what a player holds (ChunkMap.isChunkOnTrackedBorder): a client
+    /// relights the rest itself from the block changes it is sent. A section hidden from the player
+    /// beside a changed one is a stand-in it cannot relight from, so then it is owed too.
+    fn owesLight(self: *const Streaming, index: usize, at: Position, changed: [2]u32) bool {
+        const stream = self.streams[index];
+        for (0..9) |offset| {
+            if (offset == 4) continue;
+            const neighbour: Position = .{ .x = at.x + @as(i32, @intCast(offset % 3)) - 1, .z = at.z + @as(i32, @intCast(offset / 3)) - 1 };
+            if (!chunk_horizon.contains(self.streamRadius(index), stream.center, neighbour) or !self.hasSent(index, neighbour)) return true;
+        }
+        // Light section i lies over block section i - 1, and reaches a section to either side.
+        const sections = (changed[0] | changed[1]) >> 1;
+        const near = (sections | sections << 1 | sections >> 1) & ((@as(u32, 1) << @intCast(stream.section_count)) - 1);
+        for (0..9) |offset| {
+            const column: Position = .{ .x = at.x + @as(i32, @intCast(offset % 3)) - 1, .z = at.z + @as(i32, @intCast(offset / 3)) - 1 };
+            if (self.occludedMask(index, column) & near != 0) return true;
+        }
+        return false;
+    }
+
     /// Owes every holder of a column the mail lost all of its light, from a solve. Runs
     /// once the deltas of the mail are dealt with, so that no older delta follows it.
     fn markLostLight(self: *Streaming) bool {
@@ -2692,6 +2721,11 @@ pub const Streaming = struct {
             while (lost.next()) |column| {
                 var holders = self.visibleObservers(self.views, column.world, column.at.x, column.at.z);
                 while (holders.next()) |index| {
+                    // Which sections changed is not known: any of them may have.
+                    if (!self.owesLight(index, column.at, @splat(std.math.maxInt(u32)))) {
+                        self.light_edit_counts.relit_by_client.add(1);
+                        continue;
+                    }
                     const slot = self.sentIndex(index, column.at);
                     self.light_pending.mark(.{ .word = slot.word, .mask = slot.mask });
                     marked = true;

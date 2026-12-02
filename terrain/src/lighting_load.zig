@@ -376,7 +376,7 @@ const ClientLight = struct {
     }
 };
 
-test "edited light reaches every holder exactly and only where it changed" {
+test "edited light reaches holders at the edge of their view exactly, and only where it changed" {
     const io = std.testing.io;
     const count = 2;
     const radius = 2;
@@ -437,6 +437,12 @@ test "edited light reaches every holder exactly and only where it changed" {
     const Harness = struct {
         fn slot(player: usize, x: i32, z: i32) usize {
             return player * window * window + @as(usize, @intCast(z + radius)) * window + @as(usize, @intCast(x + radius));
+        }
+
+        /// A column with a neighbour the players are not sent, whose light their clients cannot
+        /// work out: vanilla's tracked border. Clients relight the rest from block changes.
+        fn border(x: i32, z: i32) bool {
+            return @abs(x) == radius or @abs(z) == radius;
         }
     };
 
@@ -567,6 +573,7 @@ test "edited light reaches every holder exactly and only where it changed" {
                     var near = false;
                     for (touched[0..touched_count]) |column| near = near or (@abs(x - column[0]) <= 1 and @abs(z - column[1]) <= 1);
                     try std.testing.expect(near);
+                    try std.testing.expect(Harness.border(x, z));
                     try clients[Harness.slot(handle.index, x, z)].apply(header.body[body.seek..], light_sections);
                 }
             }
@@ -587,6 +594,8 @@ test "edited light reaches every holder exactly and only where it changed" {
             for (0..count) |player| {
                 try std.testing.expect(streaming.visibleView(player, streaming.views[player], world, x, z));
                 const client = &clients[Harness.slot(player, x, z)];
+                // The client relit it from the block changes it was sent.
+                if (!Harness.border(x, z)) client.* = truth.*;
                 for (0..2) |layer| for (0..light_sections) |section| {
                     if (std.mem.eql(u8, &truth.layers[layer][section], &client.layers[layer][section])) continue;
                     std.debug.print("stale light round={d} player={d} column={d},{d} layer={d} section={d}\n", .{ round, player, x, z, layer, section });
@@ -597,6 +606,7 @@ test "edited light reaches every holder exactly and only where it changed" {
     }
     // Updating all nine columns around each edit for both players would take far more.
     try std.testing.expect(light_packets != 0);
+    try std.testing.expect(streaming.light_edit_counts.relit_by_client.value() != 0);
     try std.testing.expect(light_packets < edited_columns * 4);
     try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
 }
