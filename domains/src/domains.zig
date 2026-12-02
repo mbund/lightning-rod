@@ -60,6 +60,9 @@ pub const Domains = struct {
     /// Whether columns wait for their blocks, by row whether they are there, and how many of those
     /// around a column are, at each distance waited for.
     waiting: bool = false,
+    /// What columns wait for, a bit each: blocks, then light. A column is there once all came.
+    needs: u2 = 0,
+    arrived: []u2,
     there: std.DynamicBitSetUnmanaged,
     around: [][2]u8,
     /// Rows whose blocks came since the last tick, and those to look at again this one.
@@ -84,6 +87,7 @@ pub const Domains = struct {
             .followed = try .init(allocator, sources),
             .running = undefined,
             .there = undefined,
+            .arrived = undefined,
             .around = undefined,
             .came = undefined,
             .look = undefined,
@@ -92,6 +96,8 @@ pub const Domains = struct {
         const rows = self.simulation.capacity();
         for (&self.running) |*running| running.* = .{ .rows = try .initEmpty(allocator, rows), .started = try allocator.alloc(Change, rows), .stopped = try allocator.alloc(Change, rows) };
         self.there = try .initEmpty(allocator, rows);
+        self.arrived = try allocator.alloc(u2, rows);
+        @memset(self.arrived, 0);
         self.around = try allocator.alloc([2]u8, rows);
         @memset(self.around, @splat(0));
         self.came = try allocator.alloc(Change, rows);
@@ -116,13 +122,37 @@ pub const Domains = struct {
 
     /// From now on columns wait for their blocks, which whoever brings them in tells of. Startup only.
     pub fn waitForBlocks(self: *Domains) void {
-        assert(self.simulation.count() == 0 and !self.waiting);
+        assert(self.simulation.count() == 0 and self.needs & blocks_bit == 0);
         self.waiting = true;
+        self.needs |= blocks_bit;
     }
 
-    /// A column's blocks are there, from the next tick on.
+    /// From now on columns wait for their light too, as vanilla's chunks are lit before they tick,
+    /// which whoever lights them tells of. Startup only.
+    pub fn waitForLight(self: *Domains) void {
+        assert(self.simulation.count() == 0 and self.needs & light_bit == 0);
+        self.waiting = true;
+        self.needs |= light_bit;
+    }
+
+    const blocks_bit: u2 = 1;
+    const light_bit: u2 = 2;
+
+    /// A column's blocks are there, from the next tick on once what else it waits for is.
     pub fn blocksCame(self: *Domains, row: u32) void {
+        self.arrive(row, blocks_bit);
+    }
+
+    /// A column's light is there, as for its blocks.
+    pub fn lightCame(self: *Domains, row: u32) void {
+        self.arrive(row, light_bit);
+    }
+
+    fn arrive(self: *Domains, row: u32, bit: u2) void {
         assert(self.waiting);
+        if (self.needs & bit == 0 or self.arrived[row] & bit != 0) return;
+        self.arrived[row] |= bit;
+        if (self.arrived[row] != self.needs) return;
         self.came[self.came_count] = .{ .column = self.simulation.columnOf(row), .row = row };
         self.came_count += 1;
     }
@@ -242,10 +272,12 @@ pub const Domains = struct {
         for (self.simulation.stopped(.readable)) |change| {
             if (self.there.isSet(change.row)) self.count(change.column, -1);
             self.there.unset(change.row);
+            self.arrived[change.row] = 0;
             self.revision += 1;
         }
         for (self.simulation.started(.readable)) |change| {
             self.around[change.row] = @splat(0);
+            self.arrived[change.row] = 0;
             if (self.waiting) self.eachAround(change.column, change.row, 0);
             self.look.insert(change.row);
             self.revision += 1;
@@ -345,7 +377,8 @@ test "view containment measures from the nearest edge like vanilla" {
 
 test "columns run while reached and the columns around them are there, however they come and go" {
     const testing = std.testing;
-    for ([_]bool{ false, true }) |waiting| for (0..6) |seed| {
+    for ([_]u2{ 0, 1, 3 }) |needs| for (0..6) |seed| {
+        const waiting = needs != 0;
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
@@ -356,8 +389,12 @@ test "columns run while reached and the columns around them are there, however t
         try players.initIndexes(allocator);
         const domains = try Domains.init(allocator, .{ .forced = 2 }, .{ .players = &players });
         if (waiting) domains.waitForBlocks();
+        if (needs == 3) domains.waitForLight();
         // What came, by column, as whoever brings blocks in keeps it.
         var there: std.AutoHashMapUnmanaged(Column, void) = .empty;
+        // Columns whose blocks, or light, came and that wait for the other.
+        var blocks_came: std.AutoHashMapUnmanaged(Column, void) = .empty;
+        var light_came: std.AutoHashMapUnmanaged(Column, void) = .empty;
         var coming: std.AutoHashMapUnmanaged(Column, void) = .empty;
         var running: [2]std.AutoHashMapUnmanaged(Column, u32) = @splat(.empty);
         for (0..400) |_| {
@@ -376,6 +413,8 @@ test "columns run while reached and the columns around them are there, however t
             for (domains.simulation.stopped(.readable)) |change| {
                 _ = there.remove(change.column);
                 _ = coming.remove(change.column);
+                _ = blocks_came.remove(change.column);
+                _ = light_came.remove(change.column);
             }
             // What was told of last tick is there, unless its column went with this one, come back or not.
             var arrived = coming.keyIterator();
@@ -411,9 +450,21 @@ test "columns run while reached and the columns around them are there, however t
                     if (reached) try testing.expectEqual(expected, running[@backingInt(run)].contains(row.column));
                 }
                 // Blocks come for some of those still waited for.
-                if (waiting and reached and !there.contains(row.column) and random.uintLessThan(u8, 3) != 0) {
-                    domains.blocksCame(@intCast(at));
-                    try coming.put(allocator, row.column, {});
+                if (waiting and reached and !there.contains(row.column) and !coming.contains(row.column)) {
+                    // Each comes once, in either order, and light may come again as a column is relit.
+                    if (random.uintLessThan(u8, 3) == 0 and !blocks_came.contains(row.column)) {
+                        domains.blocksCame(@intCast(at));
+                        try blocks_came.put(allocator, row.column, {});
+                    }
+                    if (needs == 3 and random.uintLessThan(u8, 3) == 0) {
+                        domains.lightCame(@intCast(at));
+                        try light_came.put(allocator, row.column, {});
+                    }
+                    if (blocks_came.contains(row.column) and (needs != 3 or light_came.contains(row.column))) {
+                        try coming.put(allocator, row.column, {});
+                        _ = blocks_came.remove(row.column);
+                        _ = light_came.remove(row.column);
+                    }
                 }
             }
         }

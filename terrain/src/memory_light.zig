@@ -163,6 +163,9 @@ pub const MemoryLight = struct {
         @memset(self.pending_steps, 0);
         self.results.* = .{ .bytes = try allocator.create([in_flight][capacity][section_bytes]u8) };
         self.taken.* = .{ .bytes = try allocator.create([in_flight][capacity][section_bytes]u8) };
+        // A column ticks once its light is here, as vanilla's are lit before they tick: dark light
+        // read meanwhile would spawn monsters by day and stop crops.
+        domains.waitForLight();
         return self;
     }
 
@@ -231,7 +234,9 @@ pub const MemoryLight = struct {
         const furthest: usize = @intCast(self.domains.simulation.maximum_radius + 2);
         const started = self.domains.simulation.started(.readable);
         if (started.len > 0) for (0..furthest + 1) |distance| for (started) |change| {
-            if (change.distance == distance and self.shapeOf(change.column.world) != null) self.want(change.row);
+            if (change.distance != distance) continue;
+            // A world without light kept is never lit here, so its columns do not wait for it.
+            if (self.shapeOf(change.column.world) != null) self.want(change.row) else self.domains.lightCame(change.row);
         };
         self.takeResults();
         self.settle();
@@ -325,6 +330,7 @@ pub const MemoryLight = struct {
             sections.light[layer][section] = if (entry.dense[layer] & (@as(u32, 1) << @intCast(section)) == 0) .{ .uniform = @intCast(slot) } else .{ .dense = &self.taken.bytes[place][slot] };
         };
         self.light.load(asked.row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
+        self.domains.lightCame(asked.row);
         return true;
     }
 
