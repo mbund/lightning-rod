@@ -908,7 +908,15 @@ pub const ItemEntities = struct {
         const held = self.restart_columns.len;
         for (0..held) |at| try self.dropColumn(self.restart_columns.at(at).*, false);
         try self.recover();
-        for (0..held) |at| try self.loadColumn(self.restart_columns.at(at).*);
+        // Read back a run at a time, as columns coming into memory are.
+        var run: [256]Column = undefined;
+        var start: usize = 0;
+        while (start < held) {
+            const taken = @min(run.len, held - start);
+            for (run[0..taken], start..) |*column, at| column.* = self.restart_columns.at(at).*;
+            try self.loadColumns(run[0..taken]);
+            start += taken;
+        }
     }
 
     fn loadColumns(self: *ItemEntities, columns: []const Column) anyerror!void {

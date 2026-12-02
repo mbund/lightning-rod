@@ -823,7 +823,7 @@ pub const Projectiles = struct {
     pub fn loadAgain(self: *Projectiles) !void {
         const columns = self.restart_columns[0..self.restart_count];
         std.sort.pdq(entities.Column, columns, {}, columnBefore);
-        for (columns) |column| try self.loadColumn(column);
+        try self.loadColumns(columns);
     }
 
     fn columnBefore(_: void, a: entities.Column, b: entities.Column) bool {

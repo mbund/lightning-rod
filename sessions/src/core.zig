@@ -49,15 +49,13 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             decode_slots: usize = 2,
             max_pending_wire_bytes: usize = 1024 * 1024,
             endpoints: []const EndpointConfiguration,
-            /// Bytes of the output pool every endpoint shares. Without them, every connection's
-            /// play ring together: credit is the room in a connection's ring, and each packet
-            /// waiting to be taken charges every recipient at least what it takes in the pool.
-            output_pool_bytes: ?usize = null,
-            /// Packets the output pool holds at once. Without a count, sixteen for each player
-            /// slot and no fewer than 1024: at 512 players, wander and explore held about
-            /// 2,300 at most.
-            output_slots: ?usize = null,
-            output_unit_bytes: usize = 128,
+            /// Threads that tick a simulation, and that work in the background for one (terrain), each
+            /// writing its packets in a lane of its own: one each, but where simulations share
+            /// workers.
+            tick_threads: usize = 1,
+            background_threads: usize = 1,
+            /// Pages a tick's sends hold at once: a group of packets of a page each, at the most.
+            tick_pages: usize = 8,
             /// What every endpoint's output waits in for the clients furthest behind. Kept free of it for
             /// what one tick sends is `Service.Configuration.output_reserve`.
             output_memory_bytes: usize = 32 * 1024 * 1024,
@@ -73,7 +71,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
         hooks: *Hooks,
         router: Router,
         worker: *Worker,
-        output_pool: sessions.OutputPool,
+        staging: sessions.Staging,
         output_memory: output_log.Memory,
         /// Every connection's profile while login and configuration fill it in.
         profiles: sessions.Profiles,
@@ -93,7 +91,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
             const owned = options.memory.allocator(id);
-            self.* = .{ .previous = try owned.alloc(Previous, connections), .allocator = owned, .transport = undefined, .hooks = undefined, .router = config.router, .worker = undefined, .output_pool = undefined, .output_memory = undefined, .profiles = undefined, .routing = undefined, .config = config, .registry = try metrics.Registry.init(owned, io, config.metrics) };
+            self.* = .{ .previous = try owned.alloc(Previous, connections), .allocator = owned, .transport = undefined, .hooks = undefined, .router = config.router, .worker = undefined, .staging = undefined, .output_memory = undefined, .profiles = undefined, .routing = undefined, .config = config, .registry = try metrics.Registry.init(owned, io, config.metrics) };
             errdefer self.registry.deinit();
             try self.registry.attach(options.metrics);
             var maximum_packet: usize = 0;
@@ -102,15 +100,14 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                 maximum_packet = @max(maximum_packet, endpoint.page_bytes);
                 maximum_recipients = @max(maximum_recipients, endpoint.connections);
             }
-            const output_bytes = config.output_pool_bytes orelse try std.math.mul(usize, connections, config.output_bytes);
-            // Packets and audiences are held until the worker takes them, so how many a tick holds goes
-            // by what it sends, not only to how many: 4,096 cows around one player held 1,152 and 118.
-            const output_slots = config.output_slots orelse @min(std.math.maxInt(shared.SlotId), @max(2048, 16 * config.max_players));
-            // Broadcasts hold an audience each until the worker takes their packets: at 512
-            // players, wander held 281 at once at most.
-            const audiences = @max(1024, 2 * config.max_players);
-            self.output_pool = try sessions.OutputPool.init(owned, .{ .pages = 1, .arena_bytes = @max(output_bytes, shared.storedBytes(maximum_packet)), .slots = output_slots, .page_bytes = maximum_packet, .unit_bytes = config.output_unit_bytes, .recipients_per_page = maximum_recipients, .audiences = audiences });
-            errdefer self.output_pool.deinit();
+            {
+                const lanes = try owned.alloc(@typeInfo(@FieldType(sessions.Staging.Configuration, "lanes")).pointer.child, config.tick_threads + config.background_threads);
+                defer owned.free(lanes);
+                // A background batch holds a batch of packets of a page each.
+                for (lanes, 0..) |*lane, at| lane.* = if (at < config.tick_threads) .{ .bytes = config.tick_pages * maximum_packet, .role = .tick } else .{ .bytes = sessions.Service.batch_max * maximum_packet, .role = .background };
+                self.staging = try .init(owned, .{ .lanes = lanes });
+            }
+            errdefer self.staging.deinit(owned);
             self.output_memory = try .init(owned, config.output_memory_bytes);
             errdefer self.output_memory.pool.deinit(owned);
             self.profiles = try sessions.Profiles.init(owned, connections);
@@ -148,8 +145,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                     .max_input_bytes = config.buffer_bytes - 3,
                     .metrics = options.metrics,
                     .protocols = &config.protocols.values,
-                    .pages = output_slots,
-                    .output_pool = &self.output_pool,
+                    .staging = &self.staging,
                     .output_memory = &self.output_memory,
                     .page_bytes = endpoint_config.page_bytes,
                     .compression_threshold = compression,
@@ -184,7 +180,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                 try self.worker.restorePlayers(io);
             }
             const allocated = try options.metrics.gauge(.{ .namespace = id, .name = "owned_buffers", .description = "Preallocated endpoint, engine, and protocol plugin buffers", .unit = .bytes });
-            var buffer_bytes = self.hooks.memoryBytes() + self.output_pool.memoryBytes() + config.output_memory_bytes + self.profiles.memoryBytes();
+            var buffer_bytes = self.hooks.memoryBytes() + self.staging.memoryBytes() + config.output_memory_bytes + self.profiles.memoryBytes();
             for (endpoints) |endpoint| buffer_bytes += endpoint.memoryBytes();
             const worker = self.worker;
             buffer_bytes += worker.compressed.len + worker.storage.len + worker.heads.len * @sizeOf(@TypeOf(worker.heads[0])) + worker.partial.len * @sizeOf(@TypeOf(worker.partial[0]));
@@ -221,18 +217,11 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             if (self.transport.aborted) self.worker.abort(io);
             if (self.worker.started) self.worker.deinit() else self.worker.deinitUnstarted();
             self.hooks.deinit(io);
-            // What output took at its peak against what it was given, which sizes it.
-            const pool = &self.output_pool;
-            var peak_recipients: usize = 0;
-            var ring_handles: usize = 0;
-            for (self.routing.endpoints) |endpoint| {
-                peak_recipients += endpoint.output.peak_recipients;
-                ring_handles += endpoint.output.recipient_ring.len;
-            }
-            std.log.info("event=output_peaks units={d} small_at_peak={d} of={d} unit_bytes={d} slots={d} of={d} payload_bytes={d} largest_reservation={d} audiences={d} of={d} recipients={d} of={d}", .{ pool.peak_units, pool.small_at_peak, pool.units(), pool.unit_bytes, pool.peak_slots, pool.slots.len, pool.peak_payload_bytes, pool.largest_reservation, pool.peak_audiences, pool.audiences.len, peak_recipients, ring_handles });
+            // What each lane held at its peak against what it was given, which sizes it.
+            for (self.staging.lanes) |lane| std.log.info("event=staging_peak role={t} peak={d} of={d}", .{ lane.role, lane.peak, lane.bytes.len });
             for (self.routing.endpoints) |endpoint| endpoint.deinit();
             self.output_memory.pool.deinit(self.allocator);
-            self.output_pool.deinit();
+            self.staging.deinit(self.allocator);
             self.profiles.deinit(self.allocator);
             self.transport.deinit(io);
             self.allocator.free(self.routing.endpoints);

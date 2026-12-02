@@ -107,6 +107,9 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
         .max_players = catalog_api.maximum_players,
         .max_pending_wire_bytes = 1024 * 1024,
         .endpoints = endpoints[0..catalog_count],
+        // Islands tick and work in the background on the pool's workers.
+        .tick_threads = pool_size,
+        .background_threads = pool_size,
         .inherited_listener = try host.inheritedListener(init),
         .address = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = port } },
     };

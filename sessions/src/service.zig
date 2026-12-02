@@ -3,6 +3,7 @@ const system = @import("system");
 const network = @import("networking");
 const engine = @import("engine.zig");
 const shared = @import("shared.zig");
+const staging_module = @import("staging.zig");
 const protocol_api = @import("protocol.zig");
 const metrics = @import("metrics");
 const broadcast = @import("broadcast.zig");
@@ -42,7 +43,11 @@ pub const Configuration = struct {
     packet_charge: usize = 64,
     pages: usize = 32,
     page_bytes: usize = 384 * 1024,
-    output_pool: ?*shared.Pool = null,
+    /// Where packets are written before they go into the log, every endpoint of a core sharing
+    /// one. Without it, an endpoint has its own: a tick lane of `tick_pages` pages and a
+    /// background lane of a batch of them.
+    staging: ?*staging_module.Staging = null,
+    tick_pages: usize = 8,
     /// Memory the output log draws on, its own of `output_bytes` unless worlds share one.
     output_memory: ?*output_log.Memory = null,
     output_bytes: usize = 32 * 1024 * 1024,
@@ -103,7 +108,8 @@ pub const Service = struct {
     io: std.Io,
     transport: network.Transport,
     config: Configuration,
-    output: shared.SharedPages,
+    staging: *staging_module.Staging,
+    owned_staging: ?*staging_module.Staging,
     events: []Event,
     /// What is sent, in order, until every connection it is for has it.
     log: output_log.OutputLog,
@@ -189,19 +195,19 @@ pub const Service = struct {
         const instrumentation = try Instrumentation.init(config.metrics, "session.producer");
         const self = try allocator.create(Service);
         errdefer allocator.destroy(self);
-        var output = try shared.SharedPages.init(allocator, io, .{
-            .pages = config.pages,
-            .page_bytes = config.page_bytes,
-            .recipients_per_page = config.connections,
-            // Every recipient of every packet not yet taken charges at least the smallest charge
-            // of its connection's credit. A connection gone before what was published to it is
-            // taken leaves its slot to one with all its credit again, so a slot may have two
-            // credits' worth waiting.
-            .recipient_handles = try std.math.mul(usize, 2 * config.connections, config.credit_bytes / chargeFor(config, 1)),
-            .pool = config.output_pool,
-            .compression_threshold = config.compression_threshold,
-        });
-        errdefer output.deinit();
+        const owned_staging: ?*staging_module.Staging = if (config.staging == null) owned: {
+            const made = try allocator.create(staging_module.Staging);
+            errdefer allocator.destroy(made);
+            made.* = try .init(allocator, .{ .lanes = &.{
+                .{ .bytes = config.tick_pages * config.page_bytes, .role = .tick },
+                .{ .bytes = batch_max * config.page_bytes, .role = .background },
+            } });
+            break :owned made;
+        } else null;
+        errdefer if (owned_staging) |made| {
+            made.deinit(allocator);
+            allocator.destroy(made);
+        };
         const events = try allocator.alloc(Event, try std.math.ceilPowerOfTwo(usize, config.connections * 3));
         errdefer allocator.free(events);
         const profiles = try allocator.alloc(PlayerProfile, config.connections);
@@ -279,7 +285,8 @@ pub const Service = struct {
             .io = io,
             .transport = transport,
             .config = config,
-            .output = output,
+            .staging = config.staging orelse owned_staging.?,
+            .owned_staging = owned_staging,
             .events = events,
             .log = log,
             .log_arena = log_arena,
@@ -322,7 +329,10 @@ pub const Service = struct {
         for (self.routes) |route| assert(route == null);
 
         for (self.releases) |*value| assert(value.load(.acquire) == 0);
-        self.output.deinit();
+        if (self.owned_staging) |made| {
+            made.deinit(self.allocator);
+            self.allocator.destroy(made);
+        }
         self.allocator.free(self.activity);
         self.allocator.free(self.committed_moves);
         self.allocator.free(self.moves);
@@ -350,7 +360,7 @@ pub const Service = struct {
     pub const SendError = error{ InvalidPacketSize, Backpressured, Closed, OutputExhausted };
 
     pub fn memoryBytes(self: *const Service) usize {
-        return @sizeOf(Service) - @sizeOf(shared.SharedPages) + self.output.memoryBytes() +
+        return @sizeOf(Service) + (if (self.owned_staging) |made| made.memoryBytes() else 0) +
             (self.events.len + self.batch.len) * @sizeOf(Event) + self.pending_inputs.len * @sizeOf(PendingInput) +
             self.group_recipients.len * @sizeOf(network.Handle) + (if (self.owned_memory) |memory| memory.pool.memory.len else 0) +
             self.credit.len * @sizeOf(std.atomic.Value(u64)) + (self.disconnects.len + self.releases.len + self.departed.len) * @sizeOf(std.atomic.Value(u32)) +
@@ -433,52 +443,53 @@ pub const Service = struct {
 
     pub const Packet = struct {
         owner: *Service,
-        reservation: ?shared.Reservation,
+        /// What it took of its lane, given back as it goes.
+        taken: []u8,
+        role: staging_module.Staging.Role,
         bytes: []u8,
+        /// Prepared bytes, stored compressed: their length decoded. Zero for plain ones.
+        decoded_length: usize = 0,
         epoch: ?u64 = null,
 
         pub fn limit(self: *Packet, maximum: usize) void {
-            assert(self.reservation != null);
+            assert(self.taken.len != 0);
             assert(maximum > 0 and maximum <= self.bytes.len);
             self.bytes = self.bytes[0..maximum];
-            self.reservation.?.bytes = self.bytes;
         }
 
         /// Prepared bytes belong to the selected protocol. Reserve for their decoded bound too.
         pub fn prepare(self: *Packet, decoded_length: usize) void {
-            assert(self.reservation != null);
+            assert(self.taken.len != 0);
             assert(decoded_length > 0 and decoded_length <= self.bytes.len);
-            self.reservation.?.decoded_length = decoded_length;
+            self.decoded_length = decoded_length;
         }
 
         fn boundLength(self: *const Packet, length: usize) usize {
-            return self.owner.chargedLength(length, self.reservation.?.decoded_length);
+            return self.owner.chargedLength(length, self.decoded_length);
         }
 
         pub fn cancel(self: *Packet) void {
-            if (self.reservation) |reservation| self.owner.output.cancel(reservation);
-            self.reservation = null;
+            if (self.taken.len != 0) self.owner.staging.give(self.role, self.taken);
+            self.taken = &.{};
             self.bytes = &.{};
         }
 
         /// Consumes the packet on success AND failure. Recipients must be unique.
         pub fn publish(self: *Packet, length: usize, recipients: []const network.Handle) SendError!void {
             defer self.cancel();
-            const reservation = self.reservation.?;
-            assert(self.bytes.ptr == reservation.bytes.ptr);
-            assert(self.bytes.len == reservation.bytes.len);
+            assert(self.taken.len != 0 and self.bytes.ptr == self.taken.ptr);
             assert(length > 0);
             assert(length <= self.bytes.len);
             assert(recipients.len > 0);
             assert(recipients.len <= self.owner.config.connections);
 
-            self.owner.publication.lockUncancelable(self.owner.output.producer_io);
-            defer self.owner.publication.unlock(self.owner.output.producer_io);
+            self.owner.publication.lockUncancelable(self.owner.io);
+            defer self.owner.publication.unlock(self.owner.io);
             if (self.epoch) |epoch| {
                 if (epoch & 1 != 0 or self.owner.epoch.load(.acquire) != epoch) return error.Backpressured;
             }
             for (recipients) |handle| if (!self.owner.reaches(handle)) return error.Closed;
-            try self.owner.append(recipients, self.owner.metaOf(self, length), reservation.bytes[0..length]);
+            try self.owner.append(recipients, self.owner.metaOf(self, length), self.bytes[0..length]);
         }
 
         /// Consumes the packet. Compacts recipients to exactly those admitted.
@@ -504,27 +515,21 @@ pub const Service = struct {
         if (self.stopping.load(.acquire)) return error.Closed;
         if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
 
-        const reservation = self.output.reserve(length) orelse {
-            self.instruments.reserve_failures.add(1);
-            self.flushPressure();
-            return error.Backpressured;
-        };
-        assert(reservation.bytes.len == length);
-        return .{ .owner = self, .reservation = reservation, .bytes = reservation.bytes };
+        return self.stage(.tick, length);
     }
 
     pub fn reserveMany(self: *Service, length: usize, packets: []Packet) SendError!usize {
         assert(packets.len <= batch_max);
         if (self.stopping.load(.acquire)) return error.Closed;
         if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
-        var reservations: [batch_max]shared.Reservation = undefined;
-        const count = self.output.reserveMany(length, reservations[0..packets.len]);
-        for (reservations[0..count], packets[0..count]) |reservation, *packet| packet.* = .{ .owner = self, .reservation = reservation, .bytes = reservation.bytes };
-        if (count < packets.len) {
-            self.instruments.reserve_failures.add(packets.len - count);
-            self.flushPressure();
-        }
-        return count;
+        for (packets) |*packet| packet.* = self.stage(.tick, length);
+        return packets.len;
+    }
+
+    /// `length` bytes of the calling thread's lane: a tick's sends, or work in the background.
+    fn stage(self: *Service, role: staging_module.Staging.Role, length: usize) Packet {
+        const bytes = self.staging.take(role, length);
+        return .{ .owner = self, .taken = bytes, .role = role, .bytes = bytes };
     }
 
     /// Whether shutdown began, after which every reservation fails as closed.
@@ -538,27 +543,16 @@ pub const Service = struct {
     /// How many of these reservations, taken in order, the output pool has room for
     /// now. Asked before the work a packet needs is done, so that none of it is done
     /// for a packet that cannot be reserved.
-    pub fn outputFit(self: *Service, lengths: []const usize) usize {
-        const room = self.output.fit(lengths);
-        if (room != lengths.len) {
-            self.instruments.reserve_failures.add(1);
-            self.flushPressure();
-        }
-        return room;
+    pub fn outputFit(_: *Service, lengths: []const usize) usize {
+        return lengths.len;
     }
 
     pub fn reserveBatch(self: *Service, lengths: []const usize, packets: []Packet) SendError!usize {
         assert(lengths.len == packets.len and packets.len <= batch_max);
         if (self.stopping.load(.acquire)) return error.Closed;
         for (lengths) |length| if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
-        var reservations: [batch_max]shared.Reservation = undefined;
-        const count = self.output.reserveBatch(lengths, reservations[0..packets.len]);
-        for (reservations[0..count], packets[0..count]) |reservation, *packet| packet.* = .{ .owner = self, .reservation = reservation, .bytes = reservation.bytes };
-        if (count != packets.len) {
-            self.instruments.reserve_failures.add(1);
-            self.flushPressure();
-        }
-        return count;
+        for (lengths, packets) |length, *packet| packet.* = self.stage(.background, length);
+        return packets.len;
     }
 
     pub const RecipientReservation = struct {
@@ -573,13 +567,13 @@ pub const Service = struct {
         }
 
         pub fn canWrite(self: *const RecipientReservation, packet: *const Packet, handle: network.Handle) bool {
-            assert(packet.owner == self.owner and packet.reservation != null);
+            assert(packet.owner == self.owner and packet.taken.len != 0);
             if (packet.epoch) |epoch| if (epoch & 1 != 0 or self.owner.epoch.load(.acquire) != epoch) return false;
             return self.available(handle) >= self.owner.creditCharge(packet.bytes.len);
         }
 
         pub fn finish(self: *RecipientReservation, packet: *Packet, handle: network.Handle, length: usize) void {
-            assert(packet.owner == self.owner and packet.reservation != null);
+            assert(packet.owner == self.owner and packet.taken.len != 0);
             assert(length > 0 and length <= packet.bytes.len);
             const bytes = self.owner.creditCharge(packet.boundLength(length));
             for (self.credits[0..self.count]) |*held| if (std.meta.eql(held.handle, handle)) {
@@ -599,10 +593,10 @@ pub const Service = struct {
     pub fn reserveRecipients(self: *Service, packets: []const Packet, recipients: []const network.Handle) RecipientReservation {
         assert(packets.len == recipients.len and packets.len <= batch_max);
         var reservation: RecipientReservation = .{ .owner = self };
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         for (packets, recipients, 0..) |packet, handle, index| {
-            assert(packet.owner == self and packet.reservation != null);
+            assert(packet.owner == self and packet.taken.len != 0);
             var duplicate = false;
             for (recipients[0..index]) |previous| duplicate = duplicate or std.meta.eql(previous, handle);
             if (duplicate) continue;
@@ -641,8 +635,8 @@ pub const Service = struct {
     /// Consumes every packet.
     pub fn publishGroups(self: *Service, groups: []const GroupPublication) void {
         defer for (groups) |group| for (group.packets) |entry| entry.packet.cancel();
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         for (groups) |group| {
             const packets = group.packets;
             assert(packets.len > 0 and packets.len <= batch_max);
@@ -683,7 +677,7 @@ pub const Service = struct {
     }
 
     fn metaOf(self: *const Service, packet: *const Packet, length: usize) output_log.Meta {
-        const decoded = packet.reservation.?.decoded_length;
+        const decoded = packet.decoded_length;
         return .{ .decoded = @intCast(decoded), .charge = @intCast(self.creditCharge(self.chargedLength(length, decoded))) };
     }
 
@@ -713,16 +707,16 @@ pub const Service = struct {
 
     /// The network thread. A connection is sent what is appended from now on.
     pub fn openOutput(self: *Service, handle: network.Handle) void {
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         self.outstanding[handle.index].store(0, .release);
         self.log.open(.{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) });
     }
 
     /// The network thread. A connection gone is given nothing more.
     pub fn closeOutput(self: *Service, handle: network.Handle) void {
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         const entry: output_log.Handle = .{ .index = @intCast(handle.index), .generation = @intCast(handle.generation) };
         if (!self.log.isOpen(entry)) return;
         self.log.letGo(entry);
@@ -732,30 +726,18 @@ pub const Service = struct {
 
     /// Whether everything published was given to every connection it is for.
     pub fn outputDrained(self: *Service) bool {
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         return self.log.drained();
     }
 
-    pub fn cancelPackets(self: *Service, packets: []Packet) void {
-        // As in `fanout`: its scratch is written before it is read.
-        @setRuntimeSafety(false);
-        var reservations: [batch_max]shared.Reservation = undefined;
-        self.cancelPacketsWith(packets, &reservations);
-    }
-
-    fn cancelPacketsWith(self: *Service, packets: []Packet, reservations: *[batch_max]shared.Reservation) void {
-        assert(packets.len <= batch_max);
-        var count: usize = 0;
-        for (packets) |*packet| {
-            if (packet.reservation) |reservation| {
-                reservations[count] = reservation;
-                count += 1;
-            }
-            packet.reservation = null;
-            packet.bytes = &.{};
+    pub fn cancelPackets(_: *Service, packets: []Packet) void {
+        // Last first, so a lane gives each back as it goes.
+        var at = packets.len;
+        while (at > 0) {
+            at -= 1;
+            packets[at].cancel();
         }
-        if (count != 0) self.output.cancelMany(reservations[0..count]);
     }
 
     pub fn publishManyReady(self: *Service, publications: []const Publication, accepted: []usize) void {
@@ -766,8 +748,8 @@ pub const Service = struct {
     /// Sets of packets, each set after the one before for every recipient, with nothing of
     /// another tick between them: all of them are taken, or all are past their tick.
     pub fn publishInOrder(self: *Service, sets: []const Set) void {
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         // Packets past their tick go nowhere, each judged alone, and plain ones with them: those
         // frame packets made for the same tick.
         var stale = false;
@@ -833,9 +815,20 @@ pub const Service = struct {
 
     pub fn reserveBackground(self: *Service, length: usize, epoch: u64) SendError!Packet {
         if (epoch & 1 != 0 or self.epoch.load(.acquire) != epoch) return error.Backpressured;
-        var packet = try self.reserve(length);
+        if (self.stopping.load(.acquire)) return error.Closed;
+        if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
+        var packet = self.stage(.background, length);
         packet.epoch = epoch;
         return packet;
+    }
+
+    /// A group of packets a tick sends, written together.
+    pub fn reserveGroup(self: *Service, lengths: []const usize, packets: []Packet) SendError!usize {
+        assert(lengths.len == packets.len and packets.len <= batch_max);
+        if (self.stopping.load(.acquire)) return error.Closed;
+        for (lengths) |length| if (length == 0 or length > self.config.page_bytes) return error.InvalidPacketSize;
+        for (lengths, packets) |length, *packet| packet.* = self.stage(.tick, length);
+        return packets.len;
     }
 
     /// Nobody lags as sends go: whoever is behind is sent everything in its turn.
@@ -915,12 +908,7 @@ pub const Service = struct {
         assert(targets.len == delivered.len and targets.len <= self.config.connections);
         assert(capacities.len > 0 and capacities.len <= batch_max);
         @memset(delivered, .backpressured);
-        var units: usize = 0;
-        for (capacities) |capacity| {
-            if (capacity == 0 or capacity > self.config.page_bytes) return error.InvalidPacketSize;
-            units += self.output.unitsFor(capacity);
-        }
-        if (units > self.output.pool.units() or capacities.len > self.output.slots.len) return error.GroupTooLarge;
+        for (capacities) |capacity| if (capacity == 0 or capacity > self.config.page_bytes) return error.InvalidPacketSize;
         for (targets) |target| {
             var supported = false;
             inline for (implementations) |Version| supported = supported or Version.protocol_number == target.protocol;
@@ -952,7 +940,7 @@ pub const Service = struct {
             const sizes = &scratch.sizes;
             for (0..count) |index| @memcpy(sizes[index * capacities.len ..][0..capacities.len], capacities);
             const packets = &scratch.packets;
-            const reserved = try self.reserveBatch(sizes[0 .. count * capacities.len], packets[0 .. count * capacities.len]);
+            const reserved = try self.reserveGroup(sizes[0 .. count * capacities.len], packets[0 .. count * capacities.len]);
             defer self.cancelPackets(packets[0..reserved]);
             const complete = reserved / capacities.len;
             if (complete == 0) return;
@@ -1086,8 +1074,8 @@ pub const Service = struct {
 
     /// The event must remain valid until unsubscribeOutput returns.
     pub fn subscribeOutput(self: *Service, event: *std.Io.Event) !void {
-        self.output_notification_mutex.lockUncancelable(self.output.producer_io);
-        defer self.output_notification_mutex.unlock(self.output.producer_io);
+        self.output_notification_mutex.lockUncancelable(self.io);
+        defer self.output_notification_mutex.unlock(self.io);
         for (self.output_notifications) |previous| if (previous == event) return error.DuplicateOutputSubscription;
         for (&self.output_notifications) |*slot| if (slot.* == null) {
             slot.* = event;
@@ -1097,8 +1085,8 @@ pub const Service = struct {
     }
 
     pub fn unsubscribeOutput(self: *Service, event: *std.Io.Event) void {
-        self.output_notification_mutex.lockUncancelable(self.output.producer_io);
-        defer self.output_notification_mutex.unlock(self.output.producer_io);
+        self.output_notification_mutex.lockUncancelable(self.io);
+        defer self.output_notification_mutex.unlock(self.io);
         for (&self.output_notifications) |*slot| if (slot.* == event) {
             slot.* = null;
             return;
@@ -1107,8 +1095,8 @@ pub const Service = struct {
     }
 
     pub fn notifyOutput(self: *Service, io: std.Io) void {
-        self.output_notification_mutex.lockUncancelable(self.output.producer_io);
-        defer self.output_notification_mutex.unlock(self.output.producer_io);
+        self.output_notification_mutex.lockUncancelable(self.io);
+        defer self.output_notification_mutex.unlock(self.io);
         for (self.output_notifications) |event| if (event) |target| target.set(io);
     }
 
@@ -1122,8 +1110,8 @@ pub const Service = struct {
     }
 
     pub fn flush(self: *Service) void {
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         if (self.epoch.load(.acquire) & 1 != 0) return;
         self.flushLocked();
         // With no worker whoever takes the packets lets go of them.
@@ -1137,8 +1125,8 @@ pub const Service = struct {
     }
 
     fn flushPressure(self: *Service) void {
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         self.flushLocked();
     }
 
@@ -1211,8 +1199,8 @@ pub const Service = struct {
     /// The next packet sent, published or not, in order, for whoever runs without a worker, as tests
     /// and benches do. Everyone it is for counts as having been given it.
     pub fn take(self: *Service) ?Taken {
-        self.publication.lockUncancelable(self.output.producer_io);
-        defer self.publication.unlock(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
+        defer self.publication.unlock(self.io);
         self.log.publish();
         assert(self.owner == null);
         const entry = self.log.next(&self.taken) orelse {
@@ -1257,10 +1245,10 @@ pub const Service = struct {
     /// payloads remain borrowed from Sessions, not copied into Simulation.
     pub fn beginTick(self: *Service) void {
         assert(!self.tick_active and self.staged_move == null);
-        self.publication.lockUncancelable(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
         const epoch = self.epoch.fetchAdd(1, .acq_rel);
         assert(epoch & 1 == 0);
-        self.publication.unlock(self.output.producer_io);
+        self.publication.unlock(self.io);
         self.tick_active = true;
         var count: usize = 0;
 
@@ -1478,7 +1466,7 @@ pub const Service = struct {
     }
 
     pub fn stop(self: *Service) void {
-        self.publication.lockUncancelable(self.output.producer_io);
+        self.publication.lockUncancelable(self.io);
         self.stopping.store(true, .release);
         for (self.activity, 0..) |*word, index| {
             const count = @min(@bitSizeOf(usize), self.credit.len - index * @bitSizeOf(usize));
@@ -1487,7 +1475,7 @@ pub const Service = struct {
         }
         if (self.readiness) |ready| _ = ready.inputs.fetchOr(ready.mask, .release);
         self.flushLocked();
-        self.publication.unlock(self.output.producer_io);
+        self.publication.unlock(self.io);
         self.transport.notify(self.io);
     }
 

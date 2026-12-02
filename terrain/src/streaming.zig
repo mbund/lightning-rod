@@ -1864,7 +1864,7 @@ pub const Streaming = struct {
             pending[ready_count] = pending[index];
             if (ready_count != index) {
                 reservations[ready_count] = reservations[index];
-                reservations[index].reservation = null;
+                reservations[index].taken = &.{};
             }
             ready_count += 1;
         }
@@ -2631,7 +2631,7 @@ self: *Streaming, pending: []const Pending, counts: []usize) void {
                 var light: lighting.Data = .{ .source = .{ .patched = &sections }, .count = light_count, .masks = masks };
                 light.disclosure = ~occluded;
                 light.selection = selection;
-                output[planned] = self.deps.sessions.reserve(light_update_header + light.encodedSize()) catch |err| switch (err) {
+                output[planned] = self.deps.sessions.reserveBackground(light_update_header + light.encodedSize(), self.epoch) catch |err| switch (err) {
                     // The group keeps its pending update for a later pass.
                     error.Backpressured => {
                         full = true;
@@ -2832,7 +2832,7 @@ self: *Streaming, pending: []const Pending, counts: []usize) void {
             assert(light.count == light_count);
             light.disclosure = disclosure;
             light.selection = selection;
-            output[planned] = self.deps.sessions.reserve(light_update_header + light.encodedSize()) catch |err| switch (err) {
+            output[planned] = self.deps.sessions.reserveBackground(light_update_header + light.encodedSize(), self.epoch) catch |err| switch (err) {
                 error.Backpressured => break,
                 error.Closed => return false,
                 else => return err,

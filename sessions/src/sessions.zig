@@ -24,7 +24,7 @@ pub const Handle = networking.Handle;
 pub const Protocol = engine.Protocol;
 
 pub const SharedPages = shared.SharedPages;
-pub const OutputPool = shared.Pool;
+pub const Staging = @import("staging.zig").Staging;
 pub const shared_headroom = shared.headroom;
 pub const SharedConfiguration = shared.Configuration;
 pub const RawPacket = shared.RawPacket;

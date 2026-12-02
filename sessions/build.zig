@@ -37,6 +37,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "system", .module = system }},
     }) });
+    const staging_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/staging.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(staging_tests).step);
     const handoff_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/handoff_test.zig"),
         .target = target,
