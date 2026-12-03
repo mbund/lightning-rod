@@ -75,7 +75,7 @@ pub fn benchmark() !void {
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
         defer registry.deinit();
         const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 128, .cache_items = 8, .max_item_bytes = 2048 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 128, .cache_items = 8, .max_item_bytes = 2048 }, .{
             .metrics = &registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -165,7 +165,8 @@ pub fn benchmark() !void {
             if (mode != .full_direct and mode != .single_slot_direct) {
                 try std.testing.expectEqual(@as(u64, 0), menu.states[0].dirty);
                 try std.testing.expectEqual(expected_slots, ownership.cache.metrics.acquired.value() - slots_before);
-                try std.testing.expectEqual(if (mode == .survival_full) @as(usize, 37) else if (mode == .survival_cursor) @as(usize, 0) else expected_slots, ownership.items.metrics.acquired.value() - before);
+                // A plain item, bread unnamed, reads no definition.
+                try std.testing.expectEqual(if (name_bytes == 0 or mode == .survival_cursor) @as(usize, 0) else if (mode == .survival_full) @as(usize, 37) else expected_slots, ownership.items.metrics.acquired.value() - before);
             }
             try output.interface.print("{d:10} | {s:20} | {d:17} | {d:23} | {d:7} | {d}\n", .{ name_bytes, @tagName(mode), ownership.cache.metrics.acquired.value() - slots_before, ownership.items.metrics.acquired.value() - before, count, bytes });
         }
@@ -192,7 +193,7 @@ pub fn benchmarkEquipment() !void {
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
         defer registry.deinit();
         const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 512, .cache_items = definition_capacity, .max_item_bytes = 2048 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 512, .cache_items = definition_capacity, .max_item_bytes = 2048 }, .{
             .metrics = &registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -319,13 +320,8 @@ pub fn benchmarkEquipment() !void {
                 else => 0,
             };
             try std.testing.expectEqual(acquired, ownership.cache.metrics.acquired.value() - slots_before);
-            const definitions: usize = switch (mode) {
-                .unobserved_idle, .observed_idle, .failed_edit, .selected_slot, .unrelated_edits => 0,
-                .inventory_edit, .many_edits => 1,
-                .inventory_move => 2,
-                else => 6,
-            };
-            try std.testing.expectEqual(definitions, ownership.items.metrics.acquired.value() - before);
+            // Its items are plain: none reads a definition.
+            try std.testing.expectEqual(@as(u64, 0), ownership.items.metrics.acquired.value() - before);
             try output.interface.print("{d:7} | {d:19} | {s:16} | {d:17} | {d:23} | {d:7} | {d}\n", .{ count, definition_capacity, @tagName(mode), ownership.cache.metrics.acquired.value() - slots_before, ownership.items.metrics.acquired.value() - before, packets_count, bytes });
         }
     };
@@ -361,7 +357,7 @@ pub fn benchmarkPickup() !void {
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
         defer registry.deinit();
         const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = slot_capacity, .cache_items = 2, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = slot_capacity, .cache_items = 2, .max_item_bytes = 1024 }, .{
             .metrics = &registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -468,7 +464,7 @@ pub fn benchmarkItemReplication() !void {
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
         defer registry.deinit();
         const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 128, .cache_items = 8, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 128, .cache_items = 8, .max_item_bytes = 1024 }, .{
             .metrics = &registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -712,7 +708,7 @@ pub fn benchmarkDrops() !void {
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
         defer registry.deinit();
         const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 128, .cache_items = 2, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 128, .cache_items = 2, .max_item_bytes = 1024 }, .{
             .metrics = &registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -761,7 +757,8 @@ pub fn benchmarkDrops() !void {
         try std.testing.expectEqual(reads_before, dropped.reads);
         try std.testing.expectEqual(@as(usize, count), dropped.count());
         try std.testing.expectEqual(@as(u64, count), ownership.cache.metrics.acquired.value() - slots_before);
-        try std.testing.expectEqual(@as(u64, 1), ownership.items.metrics.acquired.value() - definitions_before);
+        // Plain, they read no definition.
+        try std.testing.expectEqual(@as(u64, 0), ownership.items.metrics.acquired.value() - definitions_before);
         try output.interface.print("{d:5} | {d:22} | {d}\n", .{ count, ownership.cache.metrics.acquired.value() - slots_before, ownership.items.metrics.acquired.value() - definitions_before });
         for (next_id..bodies.next_id) |entity| {
             const metadata = try dropped.get(entity);
@@ -804,7 +801,7 @@ fn verifyItemMovement(count: usize, capacity: usize, output: *std.Io.Writer) !vo
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
     const workspaces = try records.Workspaces.init(allocator, io, .{});
-    const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 1024, .cache_items = 8, .max_item_bytes = 1024 }, .{
+    const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 1024, .cache_items = 8, .max_item_bytes = 1024 }, .{
         .metrics = &registry,
         .storage = try store.openSpace("inventory"),
         .record_workspaces = workspaces,
@@ -928,7 +925,7 @@ pub fn benchmarkItemVisibility() !void {
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
         defer registry.deinit();
         const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 1024, .cache_items = 8, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 1024, .cache_items = 8, .max_item_bytes = 1024 }, .{
             .metrics = &registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -1043,7 +1040,7 @@ pub fn benchmarkPickupAdmission() !void {
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
         defer registry.deinit();
         const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = slot_capacity, .cache_items = 2, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = slot_capacity, .cache_items = 2, .max_item_bytes = 1024 }, .{
             .metrics = &registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -1126,7 +1123,8 @@ pub fn benchmarkPickupAdmission() !void {
             for (results[0..count]) |result| try std.testing.expectEqual(@as(u16, 0), result.collected);
         };
         try std.testing.expectEqual(37 * player_count, ownership.cache.metrics.acquired.value() - before);
-        try std.testing.expectEqual(player_count, ownership.items.metrics.acquired.value() - definitions);
+        // Plain, they read no definition.
+        try std.testing.expectEqual(@as(u64, 0), ownership.items.metrics.acquired.value() - definitions);
         try output.interface.print("FULL_PICKUP players={d} items={d} ticks=20 inventory_acquisitions={d} definition_acquisitions={d} backend_records={d} collected=0\n", .{ player_count, count, ownership.cache.metrics.acquired.value() - before, ownership.items.metrics.acquired.value() - definitions, ownership.cache.metrics.reads.value() - reads });
         if (count == 64) {
             const destination = slots[0];
@@ -1442,7 +1440,7 @@ pub fn benchmarkItemBoundaries() !void {
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
         defer registry.deinit();
         const workspaces = try records.Workspaces.init(allocator, io, .{});
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 1024, .cache_items = 8, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 1024, .cache_items = 8, .max_item_bytes = 1024 }, .{
             .metrics = &registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,

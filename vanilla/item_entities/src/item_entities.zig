@@ -374,7 +374,7 @@ pub const ItemEntities = struct {
         }
         try self.deps.items.stackLimits(stacks[0..requests.len], limits[0..requests.len]);
         for (stacks[0..requests.len], limits[0..requests.len]) |stack, limit| if (stack.count == 0 or stack.count > limit) return error.InvalidStack;
-        for (stacks[0..requests.len], limits[0..requests.len]) |stack, limit| self.limits[std.hash.Wyhash.hash(0, &stack.item) % limit_slots] = .{ .item = stack.item, .maximum = limit };
+        for (stacks[0..requests.len], limits[0..requests.len]) |stack, limit| self.limits[std.hash.Wyhash.hash(0, std.mem.asBytes(&stack.item)) % limit_slots] = .{ .item = stack.item, .maximum = limit };
         errdefer self.deps.storage.fail();
         var edits: [128]inventories.Edit = undefined;
         const first = self.deps.entities.next_id;
@@ -400,13 +400,13 @@ pub const ItemEntities = struct {
 
     /// Stack limits by item, as merging asks again and again: a limit follows from the item's
     /// definition alone, so a remembered one is never wrong, and one forgotten is read again.
-    const Limit = struct { item: inventories.ItemId = @splat(0), maximum: u16 = 0 };
+    const Limit = struct { item: inventories.ItemId = 0, maximum: u16 = 0 };
     const limit_slots = 256;
 
     pub fn stackLimit(self: *ItemEntities, stack: inventories.Stack) !u16 {
-        const slot_index = std.hash.Wyhash.hash(0, &stack.item) % limit_slots;
+        const slot_index = std.hash.Wyhash.hash(0, std.mem.asBytes(&stack.item)) % limit_slots;
         const known = &self.limits[slot_index];
-        if (known.maximum != 0 and std.mem.eql(u8, &known.item, &stack.item)) return known.maximum;
+        if (known.maximum != 0 and known.item == stack.item) return known.maximum;
         const maximum = try self.deps.items.stackLimit(stack);
         assert(maximum > 0);
         known.* = .{ .item = stack.item, .maximum = maximum };

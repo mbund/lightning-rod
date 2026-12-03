@@ -27,7 +27,7 @@ test "inventory slot blocks and large shared definitions survive reopen and recl
         if (round == 0) {
             item = try inventory.defineItem(&.{&definition});
             const split = try inventory.defineItem(&.{ definition[0..1], &.{}, definition[1..8193], definition[8193..] });
-            try std.testing.expectEqualSlices(u8, &item, &split);
+            try std.testing.expectEqual(item, split);
             for (indexes) |index| try std.testing.expect(try inventory.set(.{ .owner = 99, .index = index }, 0, .{ .item = item, .count = 10 }));
             try inventory.checkpoint(space);
             try store.waitDurable(try store.commit(1));
@@ -36,12 +36,12 @@ test "inventory slot blocks and large shared definitions survive reopen and recl
         for (indexes) |index| {
             const value = try inventory.get(.{ .owner = 99, .index = index });
             try std.testing.expectEqual(@as(u16, 10), value.stack.?.count);
-            try std.testing.expectEqualSlices(u8, &item, &value.stack.?.item);
+            try std.testing.expectEqual(item, value.stack.?.item);
         }
         {
             const lease = try inventory.acquireItem(item);
             defer lease.release();
-            try std.testing.expectEqualSlices(u8, &definition, lease.read().?);
+            try std.testing.expectEqualSlices(u8, &definition, lease.read());
         }
         for (indexes) |index| try std.testing.expect(try inventory.set(.{ .owner = 99, .index = index }, 1, null));
         try inventory.checkpoint(space);
@@ -49,8 +49,10 @@ test "inventory slot blocks and large shared definitions survive reopen and recl
         try store.waitDurable(try store.commit(2));
         const high_water = store.metadata.pages;
         for (0..10) |cycle| {
+            // Gone, an item defined again is given a new id: anything that kept the old one sees it gone.
             const recreated = try inventory.defineItem(&.{&definition});
-            try std.testing.expectEqualSlices(u8, &item, &recreated);
+            try std.testing.expect(recreated != item);
+            item = recreated;
             const slot: inventories.Slot = .{ .owner = 100, .index = 0 };
             const previous = try inventory.get(slot);
             try std.testing.expect(try inventory.set(slot, previous.revision, .{ .item = item, .count = 1 }));
@@ -58,7 +60,7 @@ test "inventory slot blocks and large shared definitions survive reopen and recl
             try std.testing.expect(try inventory.set(slot, previous.revision + 1, null));
             try inventory.checkpoint(space);
             const lease = try inventory.acquireItem(item);
-            try std.testing.expectEqualSlices(u8, &definition, lease.read().?);
+            try std.testing.expectEqualSlices(u8, &definition, lease.read());
             lease.release();
             try inventory.releaseItems(&.{item});
             try inventory.checkpoint(space);
@@ -94,7 +96,9 @@ test "reference batches coalesce duplicates and slot swaps cancel reference chan
     try std.testing.expectEqual(before + 1, inventory.references.metrics.batches.value());
     {
         var leases: [2]@TypeOf(inventory.references).Lease = undefined;
-        try inventory.references.acquireMany(&.{ &first, &second }, &leases);
+        var keys: [2][4]u8 = undefined;
+        for (&keys, [_]inventories.ItemId{ first, second }) |*key, item| std.mem.writeInt(u32, key, item, .big);
+        try inventory.references.acquireMany(&.{ &keys[0], &keys[1] }, &leases);
         defer for (leases) |lease| lease.release();
         try std.testing.expectEqual(@as(u64, 3), std.mem.readInt(u64, leases[0].read().?[0..8], .little));
         try std.testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, leases[1].read().?[0..8], .little));
@@ -226,9 +230,9 @@ test "slot backend scratch preserves duplicate ordering and survives reuse" {
         std.mem.writeInt(u128, key[0..16], 1, .big);
         std.mem.writeInt(u16, key[16..18], index, .big);
     }
-    const first: [42]u8 = @splat(1);
-    const second: [42]u8 = @splat(2);
-    var values: [4][42]u8 = undefined;
+    const first: [14]u8 = @splat(1);
+    const second: [14]u8 = @splat(2);
+    var values: [4][14]u8 = undefined;
     var reads: [4]records.Get = undefined;
     var lengths: [4]?usize = undefined;
     for (&keys, &values, &reads) |*key, *value, *read| read.* = .{ .key = key, .destination = value };
@@ -240,7 +244,7 @@ test "slot backend scratch preserves duplicate ordering and survives reuse" {
             .{ .key = &keys[0], .value = &second },
         });
         try backend.getBatch(&reads, &lengths);
-        try std.testing.expectEqualSlices(?usize, &.{ 42, 42, 42, null }, &lengths);
+        try std.testing.expectEqualSlices(?usize, &.{ 14, 14, 14, null }, &lengths);
         try std.testing.expectEqualSlices(u8, &second, &values[0]);
         try std.testing.expectEqualSlices(u8, &first, &values[1]);
         try std.testing.expectEqualSlices(u8, &second, &values[2]);
@@ -270,7 +274,7 @@ test "slot block reads preserve unsorted duplicate and missing request positions
     const inventory = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 128 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     const item = try inventory.defineItem(&.{"item"});
     var keys: [80][18]u8 = undefined;
-    var expected: [64][42]u8 = undefined;
+    var expected: [64][14]u8 = undefined;
     var edits: [64]inventories.Edit = undefined;
     const indices = [_]u16{ 0, 1, 15, 16, 17, 31, 32, 65535 };
     for (&keys, 0..) |*key, index| {
@@ -287,7 +291,7 @@ test "slot block reads preserve unsorted duplicate and missing request positions
     try inventory.checkpoint(space);
     for (0..3) |pass| {
         var requests: [128]records.Get = undefined;
-        var output: [128][42]u8 = undefined;
+        var output: [128][14]u8 = undefined;
         var lengths: [128]?usize = undefined;
         for (&requests, &output, 0..) |*request, *destination, position| {
             const index = (position * 73 + pass) % requests.len % keys.len;
@@ -299,9 +303,109 @@ test "slot block reads preserve unsorted duplicate and missing request positions
             if (index >= expected.len) {
                 try std.testing.expectEqual(null, length);
             } else {
-                try std.testing.expectEqual(@as(?usize, 42), length);
+                try std.testing.expectEqual(@as(?usize, 14), length);
                 try std.testing.expectEqualSlices(u8, &expected[index], &value);
             }
         }
+    }
+}
+
+const TestPlain = struct {
+    fn definition(kind: u32, output: *[inventories.plain_bytes]u8) []const u8 {
+        output[0] = 'P';
+        output[1] = @intCast(kind);
+        return output[0..2];
+    }
+    fn kindOf(bytes: []const u8) ?u32 {
+        return if (bytes.len == 2 and bytes[0] == 'P') bytes[1] else null;
+    }
+};
+
+test "a world from before ids is converted once: every slot keeps its item, count and revision" {
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/convert", .{temporary.sub_path});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
+    defer registry.deinit();
+    const plain: inventories.Plain = .{ .definition = TestPlain.definition, .kindOf = TestPlain.kindOf };
+    const definitions = [_][]const u8{ "P\x05", "custom-a", "custom-b" };
+    var hashes: [3][32]u8 = undefined;
+    for (definitions, &hashes) |definition, *hash| std.crypto.hash.Blake3.hash(definition, hash, .{});
+    {
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+        defer store.deinit();
+        const space = try store.openSpace(inventories.Inventories.id);
+        const resources = (try records.Workspaces.init(allocator, io, .{})).resources;
+        var allocated: [1]storage.PageId = undefined;
+        try space.allocatePages(&allocated);
+        var page: storage.Page = @splat(0);
+        @memcpy(page[0..8], "LRINVEN1");
+        try space.writePages(&.{.{ .id = allocated[0], .source = &page }});
+        try space.setRoot(allocated[0]);
+        const index = records.Table.rooted(space, allocated[0], 8, resources);
+        const items = records.Table.rooted(space, allocated[0], 16, resources);
+        const counts = records.Table.rooted(space, allocated[0], 24, resources);
+        const retired = records.Table.rooted(space, allocated[0], 32, resources);
+        for (definitions, &hashes, [_]u64{ 1, 1, 0 }) |definition, *hash, count| {
+            try items.put(hash, definition);
+            var value: [8]u8 = undefined;
+            std.mem.writeInt(u64, &value, count, .little);
+            try counts.put(hash, &value);
+            if (count == 0) try retired.put(hash, "");
+        }
+        // Owner 7's first block: its slots 0 and 3, the plain item and the first custom one.
+        var key: [18]u8 = undefined;
+        std.mem.writeInt(u128, key[0..16], 7, .big);
+        std.mem.writeInt(u16, key[16..18], 0, .big);
+        var block: [2 + 2 * 42]u8 = undefined;
+        std.mem.writeInt(u16, block[0..2], 0b1001, .little);
+        for ([_]usize{ 0, 1 }, [_]u16{ 12, 1 }, [_]u64{ 4, 9 }) |at, count, revision| {
+            const slot = block[2 + at * 42 ..][0..42];
+            slot[0..32].* = hashes[at];
+            std.mem.writeInt(u16, slot[32..34], count, .little);
+            std.mem.writeInt(u64, slot[34..42], revision, .little);
+        }
+        try index.put(&key, &block);
+        try store.waitDurable(try store.commit(1));
+    }
+    var custom: inventories.ItemId = undefined;
+    for (0..2) |round| {
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+        defer store.deinit();
+        const space = try store.openSpace(inventories.Inventories.id);
+        const inventory = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 4, .cache_items = 2, .plain = plain }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+        const first = try inventory.get(.{ .owner = 7, .index = 0 });
+        try std.testing.expectEqual(@as(inventories.ItemId, 5), first.stack.?.item);
+        try std.testing.expectEqual(@as(u16, 12), first.stack.?.count);
+        try std.testing.expectEqual(@as(u64, 4), first.revision);
+        const second = try inventory.get(.{ .owner = 7, .index = 3 });
+        try std.testing.expect(inventories.isCustom(second.stack.?.item));
+        try std.testing.expectEqual(@as(u16, 1), second.stack.?.count);
+        try std.testing.expectEqual(@as(u64, 9), second.revision);
+        if (round == 1) {
+            try std.testing.expectEqual(custom, second.stack.?.item);
+            break;
+        }
+        custom = second.stack.?.item;
+        {
+            const view = try inventory.acquireItem(custom);
+            defer view.release();
+            try std.testing.expectEqualStrings("custom-a", view.read());
+        }
+        // Defined again, an item is the one it was converted to, and a plain one its kind.
+        try std.testing.expectEqual(custom, try inventory.defineItem(&.{"custom-a"}));
+        try std.testing.expectEqual(@as(inventories.ItemId, 5), try inventory.defineItem(&.{"P\x05"}));
+        const unheld = try inventory.defineItem(&.{"custom-b"});
+        try std.testing.expect(inventories.isCustom(unheld) and unheld != custom);
+        // What nothing held goes at the commit, the rest stays.
+        try inventory.checkpoint(space);
+        try std.testing.expectError(error.UnknownItem, inventory.acquireItem(unheld));
+        (try inventory.acquireItem(custom)).release();
+        try store.waitDurable(try store.commit(2));
     }
 }

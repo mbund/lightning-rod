@@ -809,7 +809,7 @@ pub const Experience = struct {
             const held = entry.stack orelse continue;
             const lease = try self.deps.inventories.acquireItem(held.item);
             defer lease.release();
-            const view = try item_data.View.parse(lease.read().?);
+            const view = try item_data.View.parse(lease.read());
             if (view.kind >= game_data.registry.items.len) return error.Corrupt;
             if (view.value(.unbreakable) != null or !try effects.hasRepair(view, equipment_slots[index])) continue;
             var maximum: i32 = @intCast(self.deps.inventory.deps.items.deps.definitions.properties[view.kind].durability);
@@ -833,7 +833,7 @@ pub const Experience = struct {
                 defer lease.release();
                 self.deps.inventory.scratch.reset();
                 break :blk @max(0, try effects.modify(.{
-                    .item = try item_data.View.parse(lease.read().?),
+                    .item = try item_data.View.parse(lease.read()),
                     .slot = equipment_slots[index],
                     .amount = @floatFromInt(left),
                     .channel = .repair,

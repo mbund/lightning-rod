@@ -232,7 +232,7 @@ pub const ItemReplication = struct {
         defer self.read_count = 0;
         for (reading[0..count], contents[0..count], definition_of[0..count]) |slot, held, maybe| {
             const definition = if (maybe) |index| definitions[index] else null;
-            self.reads[self.read_count] = .{ .slot = slot, .stack = held.stack, .revision = held.revision, .view = if (definition) |prepared| prepared.view else null, .length = if (definition) |prepared| prepared.lease.read().?.len else 0 };
+            self.reads[self.read_count] = .{ .slot = slot, .stack = held.stack, .revision = held.revision, .view = if (definition) |prepared| prepared.view else null, .length = if (definition) |prepared| prepared.view.bytes.len else 0 };
             self.read_count += 1;
         }
         for (slots, views[0..slots.len]) |slot, maybe_view| {
@@ -311,7 +311,7 @@ pub const ItemReplication = struct {
             const stack = (self.unreadStack(slot) catch break :unread 0) orelse break :unread 0;
             const prepared = self.deps.items.acquire(stack) catch break :unread 0;
             defer prepared.release();
-            break :unread prepared.lease.read().?.len;
+            break :unread prepared.view.bytes.len;
         };
         return @max(128, length + 16 + self.deps.items.components.extra_bytes);
     }

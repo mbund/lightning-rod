@@ -55,7 +55,7 @@ pub const Furnaces = struct {
             pinned.release();
             const recipe = self.table.recipes[kind] orelse return .{ .input_kind = kind };
             std.debug.assert(recipe.callback == null);
-            return .{ .input_kind = kind, .recipe = standardSmelting(recipe) };
+            return .{ .input_kind = kind, .recipe = try standardSmelting(items, recipe) };
         }
         var prepared: smelting.Prepared = .{
             .plan = undefined,
@@ -92,7 +92,7 @@ pub const Furnaces = struct {
                 .input = .{ .stack = input, .view = pinned.view },
                 .fuel = fuel_view,
                 .output = output_view,
-                .standard = standardSmelting(recipe).plan,
+                .standard = standardPlan(recipe),
                 .scratch = scratch,
             };
             const plan = try recipe.callback.?.call(&context) orelse {
@@ -107,7 +107,7 @@ pub const Furnaces = struct {
             const maximum = try items.maximumDefinition(plan.result.kind, plan.result.components);
             if (plan.result.count > maximum or try item_data.encodedSize(plan.result.components) > items.deps.inventories.config.max_item_bytes) return error.InvalidSmeltingPlan;
             prepared.plan = plan;
-            prepared.result = .{ .item = try item_data.identity(plan.result.kind, plan.result.components), .count = plan.result.count };
+            prepared.result = .{ .item = try item_data.define(items.deps.inventories, plan.result.kind, plan.result.components), .count = plan.result.count };
             prepared.maximum = maximum;
             prepared.index = recipe.index;
             transferred = true;
@@ -115,13 +115,17 @@ pub const Furnaces = struct {
         }
         const fallback = self.table.recipes[kind] orelse return .{ .input_kind = kind };
         if (fallback.callback != null) return .{ .input_kind = kind };
-        return .{ .input_kind = kind, .recipe = standardSmelting(fallback) };
+        return .{ .input_kind = kind, .recipe = try standardSmelting(items, fallback) };
     }
 
-    fn standardSmelting(recipe: recipes.Recipe) smelting.Prepared {
+    fn standardPlan(recipe: recipes.Recipe) smelting.Plan {
+        return .{ .result = .{ .kind = recipe.output, .count = recipe.count, .components = recipe.components }, .ticks = recipe.ticks, .experience = recipe.experience };
+    }
+
+    fn standardSmelting(items: *Items, recipe: recipes.Recipe) !smelting.Prepared {
         return .{
-            .plan = .{ .result = .{ .kind = recipe.output, .count = recipe.count, .components = recipe.components }, .ticks = recipe.ticks, .experience = recipe.experience },
-            .result = .{ .item = recipe.item_id, .count = recipe.count },
+            .plan = standardPlan(recipe),
+            .result = .{ .item = recipe.item_id orelse try item_data.define(items.deps.inventories, recipe.output, recipe.components), .count = recipe.count },
             .maximum = recipe.stack_limit,
             .index = recipe.index,
             .dynamic = false,

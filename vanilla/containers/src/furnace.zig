@@ -4,7 +4,13 @@ const item_data = @import("vanilla_items").item_data;
 const containers = @import("containers.zig");
 const Edit = @import("world_blocks").Edit;
 
-pub const encoded_bytes = 85;
+/// Version 3: the source an id. Version 2 held its hash: read, it has none.
+pub const encoded_bytes = 57;
+/// The longest a record of any version is, as reading takes it.
+pub const read_bytes = 85;
+/// No source: the recipe is not one whose result follows its input.
+pub const no_source = std.math.maxInt(inventories.ItemId);
+
 pub const State = struct {
     burn_left: u32 = 0,
     burn_total: u32 = 0,
@@ -12,12 +18,12 @@ pub const State = struct {
     duration: u32 = 0,
     input: i32 = -1,
     active: bool = false,
-    source: [32]u8 = @splat(0),
+    source: inventories.ItemId = no_source,
     recipe: [32]u8 = @splat(0),
 
     pub fn decode(raw: ?[]const u8) !State {
         const bytes = raw orelse return .{};
-        if (bytes.len != encoded_bytes or bytes[0] != 2) return error.CorruptFurnace;
+        const version: u8 = if (bytes.len == encoded_bytes and bytes[0] == 3) 3 else if (bytes.len == read_bytes and bytes[0] == 2) 2 else return error.CorruptFurnace;
         const self: State = .{
             .burn_left = std.mem.readInt(u32, bytes[1..5], .little),
             .burn_total = std.mem.readInt(u32, bytes[5..9], .little),
@@ -25,8 +31,8 @@ pub const State = struct {
             .duration = std.mem.readInt(u32, bytes[13..17], .little),
             .input = std.mem.readInt(i32, bytes[17..21], .little),
             .active = true,
-            .source = bytes[21..53].*,
-            .recipe = bytes[53..85].*,
+            .source = if (version == 3) std.mem.readInt(u32, bytes[21..25], .little) else no_source,
+            .recipe = if (version == 3) bytes[25..57].* else bytes[53..85].*,
         };
         if (self.burn_left > self.burn_total or self.cook > self.duration) return error.CorruptFurnace;
         return self;
@@ -35,14 +41,14 @@ pub const State = struct {
     pub fn encode(self: State, bytes: []u8) void {
         std.debug.assert(bytes.len >= encoded_bytes and self.burn_left <= self.burn_total and self.cook <= self.duration);
         std.debug.assert(self.active);
-        bytes[0] = 2;
+        bytes[0] = 3;
         std.mem.writeInt(u32, bytes[1..5], self.burn_left, .little);
         std.mem.writeInt(u32, bytes[5..9], self.burn_total, .little);
         std.mem.writeInt(u32, bytes[9..13], self.cook, .little);
         std.mem.writeInt(u32, bytes[13..17], self.duration, .little);
         std.mem.writeInt(i32, bytes[17..21], self.input, .little);
-        @memcpy(bytes[21..53], &self.source);
-        @memcpy(bytes[53..85], &self.recipe);
+        std.mem.writeInt(u32, bytes[21..25], self.source, .little);
+        @memcpy(bytes[25..57], &self.recipe);
     }
 };
 
@@ -131,9 +137,9 @@ fn advance(self: *containers.Containers, key: containers.Key, state: *State, con
     const recipe = selected.recipe;
     const input_kind: i32 = if (kind) |value| @intCast(value) else -1;
     const recipe_id: [32]u8 = if (recipe) |value| self.reward_ids[value.index] else @splat(0);
-    const source_id: [32]u8 = if (recipe != null and recipe.?.dynamic) next[0].?.item else @splat(0);
+    const source_id: inventories.ItemId = if (recipe != null and recipe.?.dynamic) next[0].?.item else no_source;
     const duration = if (recipe) |value| value.plan.ticks else 0;
-    if (state.input != input_kind or !std.mem.eql(u8, &state.recipe, &recipe_id) or !std.mem.eql(u8, &state.source, &source_id) or state.duration != duration) state.cook = 0;
+    if (state.input != input_kind or !std.mem.eql(u8, &state.recipe, &recipe_id) or state.source != source_id or state.duration != duration) state.cook = 0;
     state.input = input_kind;
     state.recipe = recipe_id;
     state.source = source_id;
@@ -170,7 +176,7 @@ fn advance(self: *containers.Containers, key: containers.Key, state: *State, con
             const output = result.?;
             const draft = recipe.?.plan.result;
             const materialized = try item_data.define(self.deps.inventories, draft.kind, draft.components);
-            std.debug.assert(std.mem.eql(u8, &materialized, &output.item));
+            std.debug.assert(materialized == output.item);
             switch (recipe.?.plan.input_replacement) {
                 .normal => next[0] = if (input.count == recipe.?.plan.consume) null else .{ .item = input.item, .count = input.count - recipe.?.plan.consume },
                 .clear => next[0] = null,
@@ -201,4 +207,17 @@ test "furnace persistence preserves every counter and rejects invalid state" {
     try std.testing.expectEqualDeep(original, try State.decode(&bytes));
     bytes[0] = 0xff;
     try std.testing.expectError(error.CorruptFurnace, State.decode(&bytes));
+    // Version 2 held the source's hash: read, it has none, and the rest is as it was.
+    var old: [read_bytes]u8 = @splat(0);
+    old[0] = 2;
+    std.mem.writeInt(u32, old[1..5], 5, .little);
+    std.mem.writeInt(u32, old[5..9], 9, .little);
+    std.mem.writeInt(i32, old[17..21], 3, .little);
+    @memset(old[21..53], 0xaa);
+    @memset(old[53..85], 0x55);
+    const read = try State.decode(&old);
+    try std.testing.expectEqual(no_source, read.source);
+    try std.testing.expectEqual(@as(u32, 5), read.burn_left);
+    try std.testing.expectEqual(@as(i32, 3), read.input);
+    try std.testing.expectEqualSlices(u8, old[53..85], &read.recipe);
 }

@@ -81,7 +81,7 @@ const Probe = struct {
         try self.deps.menus.load(player, &slots, &contents);
         var total: u32 = 0;
         for (contents) |entry| if (entry.stack) |stack| {
-            if (std.mem.eql(u8, &stack.item, &stone)) total += stack.count;
+            if (stack.item == stone) total += stack.count;
         };
         return total;
     }
@@ -107,8 +107,8 @@ const Probe = struct {
             totals.alive += 1;
             const body = (try self.deps.entities.getById(row.id)) orelse return error.BodyLost;
             const stack = (try self.deps.inventories.get(vanilla.ItemEntities.slot(body))).stack orelse return error.StackLost;
-            if (std.mem.eql(u8, &stack.item, &bread)) totals.bread += stack.count;
-            if (std.mem.eql(u8, &stack.item, &(try self.deps.items.define("minecraft:stone")))) totals.stone += stack.count;
+            if (stack.item == bread) totals.bread += stack.count;
+            if (stack.item == try self.deps.items.define("minecraft:stone")) totals.stone += stack.count;
         }
         return totals;
     }

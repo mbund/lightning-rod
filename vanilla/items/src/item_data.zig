@@ -78,14 +78,24 @@ pub const Iterator = struct {
     }
 };
 
-/// Canonical ordering makes identity independent of client component ordering.
+/// A plain item: its kind, with no definition kept.
 pub fn defaultId(kind: u32) inventories.ItemId {
-    var bytes: [header_bytes]u8 = @splat(0);
-    @memcpy(bytes[0..4], "LRI2");
-    std.mem.writeInt(u32, bytes[4..8], kind, .little);
-    var id: inventories.ItemId = undefined;
-    std.crypto.hash.Blake3.hash(&bytes, &id, .{});
-    return id;
+    return kind;
+}
+
+/// Plain items as the store makes their definitions: the header alone.
+pub const plain: inventories.Plain = .{ .definition = plainDefinition, .kindOf = plainKind };
+
+fn plainDefinition(kind: u32, output: *[inventories.plain_bytes]u8) []const u8 {
+    @memcpy(output[0..4], "LRI2");
+    std.mem.writeInt(u32, output[4..8], kind, .little);
+    std.mem.writeInt(u16, output[8..10], 0, .little);
+    return output[0..header_bytes];
+}
+
+fn plainKind(bytes: []const u8) ?u32 {
+    if (bytes.len != header_bytes or !std.mem.eql(u8, bytes[0..4], "LRI2") or std.mem.readInt(u16, bytes[8..10], .little) != 0) return null;
+    return std.mem.readInt(u32, bytes[4..8], .little);
 }
 
 pub fn encodedSize(components: []const Component) !usize {
@@ -162,17 +172,8 @@ const Parts = struct {
     }
 };
 
-pub fn identity(kind: u32, components: []const Component) !inventories.ItemId {
-    var parts: Parts = .{};
-    try parts.init(kind, components);
-    var hash = std.crypto.hash.Blake3.init(.{});
-    for (parts.parts[0..parts.count]) |part| hash.update(part);
-    var id: inventories.ItemId = undefined;
-    hash.final(&id);
-    return id;
-}
-
 pub fn define(store: *inventories.Inventories, kind: u32, components: []const Component) !inventories.ItemId {
+    if (components.len == 0) return kind;
     if (try encodedSize(components) > store.config.max_item_bytes) return error.ItemTooLarge;
     var parts: Parts = .{};
     try parts.init(kind, components);
@@ -190,7 +191,7 @@ pub fn clearOverride(store: *inventories.Inventories, stack: inventories.Stack, 
 fn update(store: *inventories.Inventories, stack: inventories.Stack, component_key: u64, replacement: ?Component) !inventories.Stack {
     const lease = try store.acquireItem(stack.item);
     defer lease.release();
-    const view = try View.parse(lease.read().?);
+    const view = try View.parse(lease.read());
     var entries: [maximum_components]Component = undefined;
     var count: usize = 0;
     var it = view.iterator();

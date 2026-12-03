@@ -237,7 +237,7 @@ test "recipe placement conserves stacks across grid sizes capacity and NBT restr
     for (stacks[1..5]) |value| try std.testing.expect(value == null);
     var returned: u16 = 0;
     for (stacks[9..45]) |value| if (value) |stack| {
-        if (std.mem.eql(u8, &stack.item, &log_item)) returned += stack.count;
+        if (stack.item == log_item) returned += stack.count;
     };
     try std.testing.expectEqual(@as(u16, 3), returned);
     @memset(&stacks, null);
@@ -398,7 +398,7 @@ test "native item defaults reach every client while explicit components take pre
         const item = try item_data.define(fixture.ownership, kind, case.components);
         const pinned = try fixture.ownership.acquireItem(item);
         defer pinned.release();
-        const view = try item_data.View.parse(pinned.read().?);
+        const view = try item_data.View.parse(pinned.read());
         const expected_limit = case.stack_size orelse game_data.registry.items[kind].stack_size;
         try std.testing.expectEqual(@as(u16, @intCast(expected_limit)), try fixture.items.maximum(view));
         inline for (protocols.Default.versions) |Version| {

@@ -14,7 +14,8 @@ pub const Recipe = struct {
     components: []const Component = &.{},
     index: u32 = 0,
     output: u32,
-    item_id: inventories.ItemId,
+    /// The result, if plain: a custom one is defined as it is smelted.
+    item_id: ?inventories.ItemId,
     stack_limit: u16,
     count: u16,
     ticks: u32,
@@ -373,9 +374,10 @@ pub const Preparation = struct {
                 const stack_limit = try item_registry.maximum(self.properties, output, components);
                 const count = try validCount(smelting.result.count);
                 if (count > stack_limit) return error.InvalidRecipeResult;
-                const encoded = try item_data.encode(try self.temporary.alloc(u8, try item_data.encodedSize(components)), output, components);
-                var item_id: inventories.ItemId = undefined;
-                std.crypto.hash.Blake3.hash(encoded.bytes, &item_id, .{});
+                // Encoded once, so a result that cannot be is refused here. A custom result is given its id
+                // as it is smelted, as only the store gives ids.
+                _ = try item_data.encode(try self.temporary.alloc(u8, try item_data.encodedSize(components)), output, components);
+                const item_id: ?inventories.ItemId = if (components.len == 0) output else null;
                 const callback = if (smelting.callback) |binding| block: {
                     const owned = try self.allocator.create(smelting_behavior.Binding);
                     owned.* = binding;

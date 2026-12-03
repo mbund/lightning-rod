@@ -25,7 +25,7 @@ pub fn benchmark() !void {
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
     const workspaces = try records.Workspaces.init(allocator, io, .{});
-    const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 32, .cache_items = 8, .max_item_bytes = 1024 }, .{
+    const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 32, .cache_items = 8, .max_item_bytes = 1024 }, .{
         .metrics = &registry,
         .storage = try store.openSpace("inventory"),
         .record_workspaces = workspaces,
@@ -97,8 +97,9 @@ pub fn benchmark() !void {
         const definitions = ownership.items.metrics.acquired.value();
         const references = ownership.references.metrics.acquired.value();
         const stack: inventories.Stack = .{ .item = try item_data.define(ownership, drops[0].kind, drops[0].components), .count = drops[0].count };
-        try std.testing.expectEqual(definitions + 1, ownership.items.metrics.acquired.value());
-        try std.testing.expectEqual(references + 1, ownership.references.metrics.acquired.value());
+        // A plain drop is its kind: nothing is defined or counted for it.
+        try std.testing.expectEqual(definitions, ownership.items.metrics.acquired.value());
+        try std.testing.expectEqual(references, ownership.references.metrics.acquired.value());
         try std.testing.expectEqual(case.count, stack.count);
         try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId(case.drop).?)), try items.kind(stack));
     }
@@ -112,10 +113,11 @@ pub fn benchmark() !void {
     try std.testing.expectEqual(selected.kind, (try selected.resolve(items, .{ .item = tools[0].item, .count = 2 })).kind);
     try std.testing.expectEqual(acquired, ownership.items.metrics.acquired.value());
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId(cases[1].tool).?)), (try selected.resolve(items, tools[1])).kind.?);
-    try std.testing.expectEqual(acquired + 1, ownership.items.metrics.acquired.value());
+    // Another tool is resolved anew, and a plain one reads no definition.
+    try std.testing.expectEqual(acquired, ownership.items.metrics.acquired.value());
     try std.testing.expectEqual(null, (try selected.resolve(items, null)).kind);
     try std.testing.expectEqual(null, selected.item);
     _ = try selected.resolve(items, tools[1]);
-    try std.testing.expectEqual(acquired + 2, ownership.items.metrics.acquired.value());
+    try std.testing.expectEqual(acquired, ownership.items.metrics.acquired.value());
     try output.interface.flush();
 }

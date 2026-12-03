@@ -19,6 +19,9 @@ pub const Items = struct {
     deps: Dependencies,
     components: components.Components,
     views: []Cached,
+    /// Every plain item's definition, by kind: a plain item's view reads it here.
+    plain: [][inventories.plain_bytes]u8,
+    plain_lengths: []u8,
 
     const Cached = struct {
         generation: u64 = 0,
@@ -27,19 +30,21 @@ pub const Items = struct {
     };
 
     pub const Prepared = struct {
-        lease: records.Cache.Lease,
+        /// Held for a custom item, whose definition the view reads.
+        lease: ?records.Cache.Lease,
         view: View,
 
         pub fn release(self: Prepared) void {
-            self.lease.release();
+            if (self.lease) |lease| lease.release();
         }
     };
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Items {
         if (config.maximum_components == 0 or config.maximum_components > data.maximum_components) return error.InvalidConfiguration;
         const self = try allocator.create(Items);
-        self.* = .{ .deps = deps, .components = try .init(allocator, config.maximum_components), .views = try allocator.alloc(Cached, deps.inventories.items.entries.len) };
+        self.* = .{ .deps = deps, .components = try .init(allocator, config.maximum_components), .views = try allocator.alloc(Cached, deps.inventories.items.entries.len), .plain = try allocator.alloc([inventories.plain_bytes]u8, game_data.registry.items.len), .plain_lengths = try allocator.alloc(u8, game_data.registry.items.len) };
         @memset(self.views, .{});
+        for (self.plain, self.plain_lengths, 0..) |*definition, *length, kind_id| length.* = @intCast(data.plain.definition(@intCast(kind_id), definition).len);
         return self;
     }
 
@@ -64,20 +69,38 @@ pub const Items = struct {
             return;
         }
         var ids: [capacity]inventories.ItemId = undefined;
-        var leases: [capacity]records.Cache.Lease = undefined;
-        for (stacks, ids[0..stacks.len]) |stack, *item| item.* = stack.item;
-        if (comptime capacity == 1) {
-            leases[0] = try self.deps.inventories.acquireItem(ids[0]);
-        } else try self.deps.inventories.acquireItems(ids[0..stacks.len], leases[0..stacks.len]);
-        errdefer for (leases[0..stacks.len]) |lease| lease.release();
-        for (output, leases[0..stacks.len]) |*prepared, lease| {
+        var kept: [capacity]inventories.ItemView = undefined;
+        var count: usize = 0;
+        for (stacks) |stack| {
+            if (!inventories.isCustom(stack.item)) continue;
+            ids[count] = stack.item;
+            count += 1;
+        }
+        try self.deps.inventories.acquireItems(ids[0..count], kept[0..count]);
+        // Those handed out so far, and the custom ones taken from `kept`.
+        var done: usize = 0;
+        var taken: usize = 0;
+        errdefer {
+            for (output[0..done]) |prepared| prepared.release();
+            for (kept[taken..count]) |view| view.release();
+        }
+        for (stacks, output) |stack, *prepared| {
+            if (!inventories.isCustom(stack.item)) {
+                if (stack.item >= self.plain.len) return error.UnknownItem;
+                prepared.* = .{ .lease = null, .view = try View.parse(self.plain[stack.item][0..self.plain_lengths[stack.item]]) };
+                done += 1;
+                continue;
+            }
+            const lease = kept[taken].lease.?;
             const cached = &self.views[lease.index];
             const revision = lease.revision();
             if (cached.generation != lease.generation or cached.revision != revision) {
                 const view = try View.parse(lease.read().?);
                 cached.* = .{ .generation = lease.generation, .revision = revision, .view = view };
             }
+            taken += 1;
             prepared.* = .{ .lease = lease, .view = cached.view };
+            done += 1;
         }
     }
 
@@ -107,8 +130,7 @@ pub const Items = struct {
         std.sort.pdq(u8, order[0..stacks.len], stacks, struct {
             fn less(values: []const inventories.Stack, a: u8, b: u8) bool {
                 // By item, then by place: the order a stable sort gives.
-                const result = std.mem.order(u8, &values[a].item, &values[b].item);
-                return if (result == .eq) a < b else result == .lt;
+                return if (values[a].item == values[b].item) a < b else values[a].item < values[b].item;
             }
         }.less);
         var cursor: usize = 0;

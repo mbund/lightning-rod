@@ -137,7 +137,7 @@ pub const ItemUsing = struct {
         const player = &self.deps.players.records[slot];
         const index: u16 = if (use.hand == .off) 45 else 36 + @as(u16, self.deps.player_states.of(player).selected_slot);
         const stack = (try self.deps.inventories.get(.{ .owner = player.uuid, .index = index })).stack orelse return false;
-        if (std.mem.eql(u8, &stack.item, &use.item)) return true;
+        if (stack.item == use.item) return true;
         if (try self.deps.items.kind(stack) != use.kind) return false;
         self.uses[slot].?.item = stack.item;
         return true;

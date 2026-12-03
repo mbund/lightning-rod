@@ -264,7 +264,7 @@ pub const Containers = struct {
         var after: [16]u8 = undefined;
         var cursor: records.ScanCursor = .{ .after = &after };
         var keys: [16][16]u8 = undefined;
-        var values: [16][furnace.encoded_bytes]u8 = undefined;
+        var values: [16][furnace.read_bytes]u8 = undefined;
         var entries: [16]records.ScanEntry = undefined;
         for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
         while (true) {

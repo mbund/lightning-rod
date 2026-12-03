@@ -12,7 +12,7 @@ fn countItems(stacks: []const ?inventories.Stack, items: [2]inventories.ItemId) 
     for (stacks) |entry| if (entry) |stack| {
         try std.testing.expect(stack.count > 0 and stack.count <= 64);
         const index = for (items, 0..) |item, at| {
-            if (std.mem.eql(u8, &item, &stack.item)) break at;
+            if (item == stack.item) break at;
         } else return error.UnexpectedItem;
         totals[index] += stack.count;
     };

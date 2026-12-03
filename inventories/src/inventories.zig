@@ -1,5 +1,6 @@
 const References = @import("references.zig").References;
-const Slots = @import("slots.zig").Slots;
+const slots_module = @import("slots.zig");
+const Slots = slots_module.Slots;
 const metrics = @import("metrics");
 const std = @import("std");
 const storage = @import("storage");
@@ -9,7 +10,16 @@ const SlotCache = records.CacheFor(Slots);
 
 const assert = std.debug.assert;
 
-pub const ItemId = [32]u8;
+/// An item. A plain one is its kind, as the game numbers kinds: its definition is made, not kept.
+/// A custom one is an id from `custom_base` on, given as it is first defined and kept with its
+/// definition while anything holds it. Kinds a new release adds never meet a custom id.
+pub const ItemId = u32;
+pub const custom_base: ItemId = 1 << 31;
+
+pub fn isCustom(item: ItemId) bool {
+    return item >= custom_base;
+}
+
 pub const SlotCapacity = struct { slots: usize };
 
 pub const Slot = struct {
@@ -22,7 +32,7 @@ pub const Stack = struct {
     count: u16,
 
     pub fn sameItem(a: Stack, b: Stack) bool {
-        return std.mem.eql(u8, &a.item, &b.item);
+        return a.item == b.item;
     }
 };
 
@@ -54,6 +64,42 @@ pub const Edit = struct {
     stack: ?Stack,
 };
 
+/// The longest definition of a plain item.
+pub const plain_bytes = 64;
+
+/// What plain items are, as whoever defines items says: their definitions are made, not kept.
+pub const Plain = struct {
+    /// A plain item's definition, written into `output`.
+    definition: *const fn (kind: u32, output: *[plain_bytes]u8) []const u8,
+    /// The kind a definition is, if it is a plain item's.
+    kindOf: *const fn (definition: []const u8) ?u32,
+};
+
+/// A definition read: a kept one leased until released, a plain one made here.
+pub const ItemView = struct {
+    lease: ?records.Cache.Lease = null,
+    plain: [plain_bytes]u8 = undefined,
+    plain_len: u8 = 0,
+
+    pub fn read(self: *const ItemView) []const u8 {
+        if (self.lease) |lease| return lease.read().?;
+        return self.plain[0..self.plain_len];
+    }
+
+    pub fn release(self: ItemView) void {
+        if (self.lease) |lease| lease.release();
+    }
+};
+
+fn idKey(item: ItemId) [4]u8 {
+    var key: [4]u8 = undefined;
+    std.mem.writeInt(u32, &key, item, .big);
+    return key;
+}
+
+/// The row in the hashes table that holds the next custom id: its key is no hash's length.
+const next_key = "next";
+
 pub const Inventories = struct {
     pub const id = "lightning_rod:inventories";
 
@@ -61,6 +107,8 @@ pub const Inventories = struct {
         cache_slots: ?usize = null,
         cache_items: usize = 8,
         max_item_bytes: usize = 64 * 1024,
+        /// Without it every item is custom.
+        plain: ?Plain = null,
     };
 
     pub const Dependencies = struct {
@@ -73,13 +121,18 @@ pub const Inventories = struct {
     deps: Dependencies,
     config: Configuration,
     cache: SlotCache,
+    /// Custom items' definitions, by id.
     items: records.Cache,
+    /// Custom items' ids, by the hash of their definition, so one defined again is the same.
+    hashes: records.Cache,
     references: ReferenceCache,
+    next_custom: ItemId = custom_base,
+    /// A definition read whole, as the format before ids is converted.
+    definition_scratch: []u8,
     /// Scratch for reference counts: changes gathered, and what adjusting them reads and
     /// writes. Kept here, as safety fills fresh ones every time.
     reference_changes: ReferenceChanges = .{},
     reference_scratch: ReferenceScratch = undefined,
-    verified: []Stamp,
 
     observers: ?*Observer = null,
     listeners: ?*Listener = null,
@@ -157,26 +210,37 @@ pub const Inventories = struct {
         }
     }
 
-    const Stamp = struct { generation: u64 = 0, revision: u64 = 0 };
-
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Inventories {
         const self = try allocate(allocator, io, config, deps);
         const root = try deps.storage.getRoot() orelse blk: {
             var allocated: [1]storage.PageId = undefined;
             try deps.storage.allocatePages(&allocated);
             var page: storage.Page = @splat(0);
-            @memcpy(page[0..8], "LRINVEN1");
+            @memcpy(page[0..8], "LRINVEN2");
             try deps.storage.writePages(&.{.{ .id = allocated[0], .source = &page }});
             try deps.storage.setRoot(allocated[0]);
             break :blk allocated[0];
         };
         var header: storage.Page = undefined;
         try deps.storage.readPages(&.{.{ .id = root, .destination = &header }});
-        if (!std.mem.eql(u8, header[0..8], "LRINVEN1")) return error.Corrupt;
         self.cache.backend.index.directory = root;
         self.references.backend.counts.directory = root;
         self.references.backend.retired.directory = root;
         self.items.backend.directory = root;
+        self.hashes.backend.directory = root;
+        if (std.mem.eql(u8, header[0..8], "LRINVEN1")) {
+            try self.convert();
+            // The header goes last, so a conversion cut short is done again from the start.
+            try deps.storage.readPages(&.{.{ .id = root, .destination = &header }});
+            @memcpy(header[0..8], "LRINVEN2");
+            try deps.storage.writePages(&.{.{ .id = root, .source = &header }});
+        } else if (!std.mem.eql(u8, header[0..8], "LRINVEN2")) return error.Corrupt;
+        var next: [4]u8 = undefined;
+        if (try self.hashes.backend.get(next_key, &next)) |length| {
+            if (length != 4) return error.Corrupt;
+            self.next_custom = std.mem.readInt(u32, &next, .little);
+            if (self.next_custom < custom_base) return error.Corrupt;
+        }
         return self;
     }
 
@@ -188,9 +252,9 @@ pub const Inventories = struct {
         errdefer slots.deinit(allocator);
         const self = try allocator.create(Inventories);
         self.* = .{
-            .verified = try allocator.alloc(Stamp, config.cache_items),
             .deps = deps,
             .config = config,
+            .definition_scratch = try allocator.alloc(u8, config.max_item_bytes),
             .cache = try SlotCache.init(allocator, io, slots, .{
                 .metrics = deps.metrics,
                 .metrics_namespace = "inventories.slots",
@@ -202,86 +266,127 @@ pub const Inventories = struct {
                 .metrics = deps.metrics,
                 .metrics_namespace = "inventories.references",
                 .slots = @max(128, config.cache_items),
-                .key_bytes = 32,
+                .key_bytes = 4,
                 .value_bytes = 8,
             }),
             .items = try records.Cache.init(allocator, io, .{ .space = deps.storage, .root_offset = 16, .resources = table_resources }, .{
                 .metrics = deps.metrics,
                 .metrics_namespace = "inventories.items",
                 .slots = config.cache_items,
-                .key_bytes = 32,
+                .key_bytes = 4,
                 .value_bytes = config.max_item_bytes,
             }),
+            .hashes = try records.Cache.init(allocator, io, .{ .space = deps.storage, .root_offset = 40, .resources = table_resources }, .{
+                .metrics = deps.metrics,
+                .metrics_namespace = "inventories.hashes",
+                .slots = @max(128, config.cache_items),
+                .key_bytes = 32,
+                .value_bytes = 4,
+            }),
         };
-        @memset(self.verified, .{});
         return self;
     }
 
-    /// Item definitions are immutable, content-addressed canonical bytes.
-    /// Moving a stack changes ownership records, never copies its item payload.
+    /// A plain item's kind, if the definition is one's.
+    fn plainKind(self: *const Inventories, definition: []const u8) ?u32 {
+        const plain = self.config.plain orelse return null;
+        if (definition.len > plain_bytes) return null;
+        return plain.kindOf(definition);
+    }
+
+    /// Definitions are immutable canonical bytes. A plain one is its kind; a custom one is the same
+    /// id as often as it is defined while anything holds it. Moving a stack changes ownership
+    /// records, never copies its item payload.
     pub fn defineItem(self: *Inventories, parts: []const []const u8) !ItemId {
         var length: usize = 0;
         var hash = std.crypto.hash.Blake3.init(.{});
+        var short: [plain_bytes]u8 = undefined;
         for (parts) |part| {
             if (part.len > self.config.max_item_bytes - length) return error.ItemTooLarge;
+            if (length + part.len <= plain_bytes) @memcpy(short[length..][0..part.len], part);
             length += part.len;
             hash.update(part);
         }
         if (length == 0) return error.ItemTooLarge;
-        var item: ItemId = undefined;
-        hash.final(&item);
-        const key = item;
+        if (length <= plain_bytes) if (self.plainKind(short[0..length])) |kind| return kind;
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        const known = try self.hashes.acquire(&digest);
+        defer known.release();
+        if (known.read()) |value| {
+            if (value.len != 4) return error.Corrupt;
+            return std.mem.readInt(u32, value[0..4], .little);
+        }
+        if (self.next_custom == std.math.maxInt(ItemId)) return error.ItemIdsExhausted;
+        const item = self.next_custom;
+        self.next_custom += 1;
+        {
+            const next = try self.hashes.acquire(next_key);
+            defer next.release();
+            std.mem.writeInt(u32, next.edit()[0..4], self.next_custom, .little);
+            next.commit(4);
+        }
+        const key = idKey(item);
         const lease = try self.items.acquire(&key);
         defer lease.release();
-        if (lease.read() == null) {
-            const destination = lease.edit();
-            var offset: usize = 0;
-            for (parts) |part| {
-                @memcpy(destination[offset..][0..part.len], part);
-                offset += part.len;
-            }
-            lease.commit(length);
+        assert(lease.read() == null);
+        const destination = lease.edit();
+        var offset: usize = 0;
+        for (parts) |part| {
+            @memcpy(destination[offset..][0..part.len], part);
+            offset += part.len;
         }
-
+        lease.commit(length);
+        // Held by nothing yet: it goes at the next commit unless something takes it.
         const reference = try self.references.acquire(&key);
         defer reference.release();
-        if (reference.read() == null) {
-            @memset(reference.edit(), 0);
-            reference.commit(8);
-        }
+        @memset(reference.edit()[0..8], 0);
+        reference.commit(8);
+        std.mem.writeInt(u32, known.edit()[0..4], item, .little);
+        known.commit(4);
         return item;
     }
 
-    pub fn acquireItems(self: *Inventories, ids: []const ItemId, output: []records.Cache.Lease) !void {
-        return self.acquireItemsBatch(128, ids, output);
+    pub fn acquireItems(self: *Inventories, ids: []const ItemId, output: []ItemView) !void {
+        if (ids.len != output.len or ids.len > 128) return error.WorkingSetTooLarge;
+        var keys: [128][4]u8 = undefined;
+        var slices: [128][]const u8 = undefined;
+        var leases: [128]records.Cache.Lease = undefined;
+        var count: usize = 0;
+        for (ids, output) |item, *view| {
+            view.* = .{};
+            if (isCustom(item)) {
+                keys[count] = idKey(item);
+                slices[count] = &keys[count];
+                count += 1;
+                continue;
+            }
+            const plain = self.config.plain orelse return error.UnknownItem;
+            view.plain_len = @intCast(plain.definition(item, &view.plain).len);
+        }
+        try self.items.acquireMany(slices[0..count], leases[0..count]);
+        var taken: usize = 0;
+        for (ids, output) |item, *view| {
+            if (!isCustom(item)) continue;
+            view.lease = leases[taken];
+            taken += 1;
+        }
+        for (output) |view| if (view.lease) |lease| {
+            const bytes = lease.read() orelse {
+                for (output) |made| made.release();
+                return error.UnknownItem;
+            };
+            if (bytes.len == 0 or bytes.len > self.config.max_item_bytes) {
+                for (output) |made| made.release();
+                return error.Corrupt;
+            }
+        };
     }
 
-    fn acquireItemsBatch(self: *Inventories, comptime capacity: usize, ids: []const ItemId, output: []records.Cache.Lease) !void {
-        if (ids.len != output.len or ids.len > capacity) return error.WorkingSetTooLarge;
-        var keys: [capacity][32]u8 = undefined;
-        var slices: [capacity][]const u8 = undefined;
-        for (ids, 0..) |item, i| {
-            keys[i] = item;
-            slices[i] = &keys[i];
-        }
-        try self.items.acquireMany(slices[0..ids.len], output);
-        errdefer for (output) |lease| lease.release();
-        for (ids, output) |item, lease| {
-            const stamp: Stamp = .{ .generation = lease.generation, .revision = lease.revision() };
-            if (std.meta.eql(self.verified[lease.index], stamp)) continue;
-            const bytes = lease.read() orelse return error.UnknownItem;
-            if (bytes.len == 0 or bytes.len > self.config.max_item_bytes) return error.Corrupt;
-            var digest: ItemId = undefined;
-            std.crypto.hash.Blake3.hash(bytes, &digest, .{});
-            if (!std.mem.eql(u8, &digest, &item)) return error.Corrupt;
-            self.verified[lease.index] = stamp;
-        }
-    }
-
-    pub fn acquireItem(self: *Inventories, item: ItemId) !records.Cache.Lease {
-        var leases: [1]records.Cache.Lease = undefined;
-        try self.acquireItemsBatch(1, &.{item}, &leases);
-        return leases[0];
+    pub fn acquireItem(self: *Inventories, item: ItemId) !ItemView {
+        var views: [1]ItemView = undefined;
+        try self.acquireItems(&.{item}, &views);
+        return views[0];
     }
 
     pub fn get(self: *Inventories, slot: Slot) !Contents {
@@ -440,18 +545,20 @@ pub const Inventories = struct {
         return .moved;
     }
 
+    /// Only custom items are counted: plain ones are kept by nobody.
     const ReferenceChanges = struct {
         const Change = struct {
             item: ItemId,
             delta: i64,
             fn lessThan(_: void, a: Change, b: Change) bool {
-                return std.mem.order(u8, &a.item, &b.item) == .lt;
+                return a.item < b.item;
             }
         };
         entries: [256]Change = undefined,
         count: usize = 0,
 
         fn add(self: *ReferenceChanges, item: ItemId, delta: i64) void {
+            if (!isCustom(item)) return;
             assert(self.count < self.entries.len);
             self.entries[self.count] = .{ .item = item, .delta = delta };
             self.count += 1;
@@ -461,7 +568,7 @@ pub const Inventories = struct {
             std.sort.pdq(Change, self.entries[0..self.count], {}, Change.lessThan);
             var count: usize = 0;
             for (self.entries[0..self.count]) |entry| {
-                if (count != 0 and std.mem.eql(u8, &self.entries[count - 1].item, &entry.item)) {
+                if (count != 0 and self.entries[count - 1].item == entry.item) {
                     self.entries[count - 1].delta += entry.delta;
                 } else {
                     self.entries[count] = entry;
@@ -490,6 +597,7 @@ pub const Inventories = struct {
     }
 
     const ReferenceScratch = struct {
+        key_bytes: [128][4]u8,
         keys: [128][]const u8,
         deltas: [128]i64,
         leases: [128]ReferenceCache.Lease,
@@ -500,6 +608,7 @@ pub const Inventories = struct {
         errdefer self.deps.storage.fail();
         changes.coalesce();
         const keys = &self.reference_scratch.keys;
+        const key_bytes = &self.reference_scratch.key_bytes;
         const deltas = &self.reference_scratch.deltas;
         const leases = &self.reference_scratch.leases;
         var cursor: usize = 0;
@@ -507,7 +616,8 @@ pub const Inventories = struct {
             var count: usize = 0;
             while (cursor < changes.count and count < keys.len) : (cursor += 1) {
                 if (changes.entries[cursor].delta == 0) continue;
-                keys[count] = &changes.entries[cursor].item;
+                key_bytes[count] = idKey(changes.entries[cursor].item);
+                keys[count] = &key_bytes[count];
                 deltas[count] = changes.entries[cursor].delta;
                 count += 1;
             }
@@ -550,14 +660,16 @@ pub const Inventories = struct {
         }
     }
 
+    /// Custom items nothing holds go, with their ids: one defined again later is given a new one.
     pub fn checkpoint(self: *Inventories, _: storage.Space) !void {
         errdefer self.deps.storage.fail();
         try self.items.flush();
+        try self.hashes.flush();
         try self.cache.flush();
         try self.references.flush();
-        var after: [32]u8 = undefined;
+        var after: [4]u8 = undefined;
         var cursor: records.ScanCursor = .{ .after = &after };
-        var keys: [records.Table.write_batch_size][32]u8 = undefined;
+        var keys: [records.Table.write_batch_size][4]u8 = undefined;
         var values: [records.Table.write_batch_size][1]u8 = undefined;
         var entries: [records.Table.write_batch_size]records.ScanEntry = undefined;
         for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
@@ -570,32 +682,139 @@ pub const Inventories = struct {
                 var counts: [records.Table.write_batch_size]ReferenceCache.Lease = undefined;
                 var definitions: [records.Table.write_batch_size]records.Cache.Lease = undefined;
                 for (entries[cursor_in_batch..][0..count], slices[0..count]) |entry, *key| {
-                    if (entry.key_len != 32) return error.Corrupt;
+                    if (entry.key_len != 4) return error.Corrupt;
                     key.* = entry.key[0..entry.key_len];
                 }
                 try self.references.acquireMany(slices[0..count], counts[0..count]);
                 defer for (counts[0..count]) |lease| lease.release();
                 try self.items.acquireMany(slices[0..count], definitions[0..count]);
                 defer for (definitions[0..count]) |lease| lease.release();
-                for (counts[0..count], definitions[0..count]) |reference, definition| {
+                var digests: [records.Table.write_batch_size][32]u8 = undefined;
+                for (counts[0..count], definitions[0..count], digests[0..count]) |reference, definition, *digest| {
                     const bytes = reference.read() orelse return error.Corrupt;
                     if (bytes.len != 8 or std.mem.readInt(u64, bytes[0..8], .little) != 0) return error.Corrupt;
-                    if (definition.read() == null) return error.Corrupt;
+                    std.crypto.hash.Blake3.hash(definition.read() orelse return error.Corrupt, digest, .{});
                 }
-                for (counts[0..count], definitions[0..count]) |reference, definition| {
+                for (counts[0..count], definitions[0..count], digests[0..count]) |reference, definition, *digest| {
+                    const known = try self.hashes.acquire(digest);
+                    defer known.release();
+                    known.remove();
                     definition.remove();
                     reference.remove();
                 }
                 cursor_in_batch += count;
             }
             try self.items.flush();
+            try self.hashes.flush();
             try self.references.flush();
             if (!batch.more) break;
         }
     }
+
+    /// The format before ids: items, counts and slots by the hash of the definition. Every item
+    /// is given its id, a plain one its kind, and every slot holds that, in place.
+    fn convert(self: *Inventories) !void {
+        const items = self.items.backend;
+        const hashes = self.hashes.backend;
+        const counts = self.references.backend.counts;
+        const retired = self.references.backend.retired;
+        const definition = self.definition_scratch;
+        // Definitions, their counts and whether nothing holds them, by hash to by id.
+        {
+            var after: [32]u8 = undefined;
+            var cursor: records.ScanCursor = .{ .after = &after };
+            var keys: [64][32]u8 = undefined;
+            var scanned: [64]records.ScanKey = undefined;
+            for (&scanned, &keys) |*entry, *key| entry.* = .{ .key = key };
+            while (true) {
+                const batch = try items.scanKeys(&cursor, &scanned);
+                for (scanned[0..batch.count]) |entry| {
+                    // Ids written so far lie among the hashes: passed over.
+                    if (entry.key_len != 32) continue;
+                    const hash = entry.key[0..32];
+                    const length = (try items.get(hash, definition)) orelse return error.Corrupt;
+                    var digest: [32]u8 = undefined;
+                    std.crypto.hash.Blake3.hash(definition[0..length], &digest, .{});
+                    if (!std.mem.eql(u8, &digest, hash)) return error.Corrupt;
+                    var count_bytes: [8]u8 = undefined;
+                    const count_length = try counts.get(hash, &count_bytes);
+                    if (count_length != null and count_length.? != 8) return error.Corrupt;
+                    const was_retired = (try retired.get(hash, &.{})) != null;
+                    try items.put(hash, null);
+                    try counts.put(hash, null);
+                    try retired.put(hash, null);
+                    if (self.plainKind(definition[0..length])) |kind| {
+                        var value: [4]u8 = undefined;
+                        std.mem.writeInt(u32, &value, kind, .little);
+                        try hashes.put(hash, &value);
+                        continue;
+                    }
+                    if (self.next_custom == std.math.maxInt(ItemId)) return error.ItemIdsExhausted;
+                    const item = self.next_custom;
+                    self.next_custom += 1;
+                    const key = idKey(item);
+                    try items.put(&key, definition[0..length]);
+                    if (count_length == null) @memset(&count_bytes, 0);
+                    try counts.put(&key, &count_bytes);
+                    if (was_retired or count_length == null) try retired.put(&key, "");
+                    var value: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &value, item, .little);
+                    try hashes.put(hash, &value);
+                }
+                if (!batch.more) break;
+            }
+            var next: [4]u8 = undefined;
+            std.mem.writeInt(u32, &next, self.next_custom, .little);
+            try hashes.put(next_key, &next);
+        }
+        // Slots, a block of them a row: each one's hash for the id it has now.
+        {
+            const index = self.cache.backend.index;
+            var after: [18]u8 = undefined;
+            var cursor: records.ScanCursor = .{ .after = &after };
+            var keys: [16][18]u8 = undefined;
+            var values: [16][old_block_bytes]u8 = undefined;
+            var scanned: [16]records.ScanEntry = undefined;
+            for (&scanned, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
+            var block: [slots_module.maximum_block_bytes]u8 = undefined;
+            while (true) {
+                const batch = try index.scan(&cursor, &scanned);
+                for (scanned[0..batch.count]) |entry| {
+                    if (entry.key_len != 18 or entry.value_len < 2) return error.Corrupt;
+                    const old = entry.value[0..entry.value_len];
+                    const mask = std.mem.readInt(u16, old[0..2], .little);
+                    const slots: usize = @popCount(mask);
+                    if (old.len != 2 + slots * old_slot_bytes) return error.Corrupt;
+                    @memcpy(block[0..2], old[0..2]);
+                    for (0..slots) |at| {
+                        const slot = old[2 + at * old_slot_bytes ..][0..old_slot_bytes];
+                        const count = std.mem.readInt(u16, slot[32..34], .little);
+                        const revision = std.mem.readInt(u64, slot[34..42], .little);
+                        var stack: ?Stack = null;
+                        if (count != 0) {
+                            var value: [4]u8 = undefined;
+                            const length = (try hashes.get(slot[0..32], &value)) orelse return error.Corrupt;
+                            if (length != 4) return error.Corrupt;
+                            stack = .{ .item = std.mem.readInt(u32, &value, .little), .count = count };
+                        }
+                        encode(.{ .stack = stack, .revision = revision }, block[2 + at * encoded_bytes ..][0..encoded_bytes]);
+                    }
+                    try index.put(entry.key[0..18], block[0 .. 2 + slots * encoded_bytes]);
+                }
+                if (!batch.more) break;
+            }
+        }
+    }
 };
 
-const encoded_bytes = 42;
+const encoded_bytes = slots_module.slot_bytes;
+/// A slot as the format before ids held it: the item's hash, its count and the revision.
+const old_slot_bytes = 42;
+const old_block_bytes = 2 + 16 * old_slot_bytes;
+
+comptime {
+    assert(encoded_bytes == 14);
+}
 
 fn encodeKey(slot: Slot) [18]u8 {
     var bytes: [18]u8 = undefined;
@@ -606,9 +825,9 @@ fn encodeKey(slot: Slot) [18]u8 {
 
 fn encode(contents: Contents, bytes: []u8) void {
     assert(bytes.len == encoded_bytes);
-    bytes[0..32].* = if (contents.stack) |stack| stack.item else @splat(0);
-    std.mem.writeInt(u16, bytes[32..34], if (contents.stack) |stack| stack.count else 0, .little);
-    std.mem.writeInt(u64, bytes[34..42], contents.revision, .little);
+    std.mem.writeInt(u32, bytes[0..4], if (contents.stack) |stack| stack.item else 0, .little);
+    std.mem.writeInt(u16, bytes[4..6], if (contents.stack) |stack| stack.count else 0, .little);
+    std.mem.writeInt(u64, bytes[6..14], contents.revision, .little);
 }
 
 fn decode(value: ?[]const u8) !Contents {
@@ -616,9 +835,9 @@ fn decode(value: ?[]const u8) !Contents {
     if (bytes.len != encoded_bytes)
         return error.Corrupt;
 
-    const count = std.mem.readInt(u16, bytes[32..34], .little);
+    const count = std.mem.readInt(u16, bytes[4..6], .little);
     return .{
-        .stack = if (count == 0) null else .{ .item = bytes[0..32].*, .count = count },
-        .revision = std.mem.readInt(u64, bytes[34..42], .little),
+        .stack = if (count == 0) null else .{ .item = std.mem.readInt(u32, bytes[0..4], .little), .count = count },
+        .revision = std.mem.readInt(u64, bytes[6..14], .little),
     };
 }

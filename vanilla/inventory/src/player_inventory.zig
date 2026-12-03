@@ -573,7 +573,7 @@ pub const PlayerInventory = struct {
             const previous = if (value.stack) |stack| stack.count else 0;
 
             if (value.stack) |stack| {
-                if (pass != 0 or !std.mem.eql(u8, &stack.item, &definition_id)) continue;
+                if (pass != 0 or stack.item != definition_id) continue;
             } else if (!buying or pass == 0) continue;
             const amount = @min(remaining, if (buying) maximum -| previous else previous);
             if (amount == 0) continue;

@@ -81,7 +81,7 @@ const Fixture = struct {
             .world_border = world_border,
         });
         for (player_states.records, 0..) |*state, index| state.* = .{ .uuid = index + 1 };
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 64, .cache_items = 8, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 64, .cache_items = 8, .max_item_bytes = 1024 }, .{
             .metrics = registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,

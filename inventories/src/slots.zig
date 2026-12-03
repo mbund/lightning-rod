@@ -4,9 +4,10 @@ const records = @import("records");
 
 const assert = std.debug.assert;
 
-const slot_bytes = 42;
+/// A slot: its item, count and revision.
+pub const slot_bytes = 14;
 const slots_per_block = @bitSizeOf(u16);
-const maximum_block_bytes = 2 + slots_per_block * slot_bytes;
+pub const maximum_block_bytes = 2 + slots_per_block * slot_bytes;
 const maximum_batch = 192;
 
 pub const Slots = struct {

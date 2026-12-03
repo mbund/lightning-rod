@@ -247,7 +247,7 @@ pub const Equipment = struct {
                 for (subject.stacks, 0..) |stack, slot| {
                     if (prepared_mask & (@as(u6, 1) << @intCast(slot)) == 0 or stack == null) continue;
                     views[slot] = prepared[at].view;
-                    capacities[slot] += prepared[at].lease.read().?.len + self.deps.items.components.extra_bytes;
+                    capacities[slot] += prepared[at].view.bytes.len + self.deps.items.components.extra_bytes;
                     at += 1;
                 }
                 assert(at == occupied);

@@ -134,7 +134,7 @@ pub const Durability = struct {
         {
             const lease = try self.deps.inventories.acquireItem(stack.item);
             defer lease.release();
-            const view = try data.View.parse(lease.read().?);
+            const view = try data.View.parse(lease.read());
             var maximum: i32 = @intCast(self.deps.items.deps.definitions.properties[view.kind].durability);
             if (view.get(data.key(.max_damage))) |entry| maximum = if (entry.value) |value| (try encoding.read_varint(value))[0] else 0;
             if (maximum == 0 or view.value(.unbreakable) != null) return stack;

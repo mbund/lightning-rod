@@ -138,7 +138,7 @@ test "mending repairs only equipped damaged items and preserves vanilla odd dama
     try std.testing.expectEqual(@as(i32, 1), try containers.deps.experience.repair(0, 3));
     const repaired = (try fixture.ownership.get(hand)).stack.?;
     const lease = try fixture.ownership.acquireItem(repaired.item);
-    try std.testing.expect((try item_data.View.parse(lease.read().?)).get(item_data.key(.damage)) == null);
+    try std.testing.expect((try item_data.View.parse(lease.read())).get(item_data.key(.damage)) == null);
     lease.release();
     try std.testing.expectEqual(try item_data.define(fixture.ownership, kind("minecraft:diamond_pickaxe"), &.{.{ .key = item_data.key(.enchantments), .value = enchanted }}), repaired.item);
     try std.testing.expectEqual(item, (try fixture.ownership.get(backpack)).stack.?.item);
@@ -924,7 +924,8 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         const definitions_before = fixture.ownership.items.metrics.acquired.value();
         const shifted = try menu.apply(.{ .window_id = 0, .state_id = 0, .slot = 0, .button = 0, .mode = 1 });
         const definitions = fixture.ownership.items.metrics.acquired.value() - definitions_before;
-        try std.testing.expect(definitions > 0 and definitions < 64);
+        // Plain items read no definition, and the rest are read once a batch.
+        try std.testing.expect(definitions < 64);
         try std.testing.expectEqual(@as(usize, 0), shifted.count);
         try std.testing.expect(next[1] == null);
         var total: u32 = 0;
@@ -1093,7 +1094,7 @@ fn addOwned(totals: *[conserved_names.len]u64, contents: []const inventories.Con
         try std.testing.expect(stack.count > 0 and stack.count <= 64);
         const index = for (conserved_names, 0..) |name, index| {
             const id = item_data.defaultId(kind(name));
-            if (std.mem.eql(u8, &id, &stack.item)) break index;
+            if (id == stack.item) break index;
         } else return error.UnexpectedOwnedItem;
         totals[index] += stack.count;
     };
@@ -1273,13 +1274,13 @@ test "inventory cache defaults follow player capacity and preserve explicit over
     const capacity = try InventoryCapacity.init(arena.allocator(), .{ .item_slots = 64 }, .{ .players = fixture.players });
     var deps = fixture.ownership.deps;
     deps.capacity = capacity.provide(inventories.SlotCapacity);
-    const automatic = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .cache_items = 1, .max_item_bytes = 1024 }, deps);
+    const automatic = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_items = 1, .max_item_bytes = 1024 }, deps);
     // Every player's menu slots, and room for item stacks.
     try std.testing.expectEqual(92 * fixture.players.config.maximum + 64, automatic.cache.entries.len);
-    const explicit = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .cache_slots = 256, .cache_items = 1, .max_item_bytes = 1024 }, deps);
+    const explicit = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 256, .cache_items = 1, .max_item_bytes = 1024 }, deps);
     try std.testing.expectEqual(@as(usize, 256), explicit.cache.entries.len);
     deps.capacity = null;
-    const standalone = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .cache_items = 1, .max_item_bytes = 1024 }, deps);
+    const standalone = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_items = 1, .max_item_bytes = 1024 }, deps);
     try std.testing.expectEqual(@as(usize, 256), standalone.cache.entries.len);
 }
 
@@ -1413,7 +1414,7 @@ test "algorithmic crafting derives NBT and commits effects only with the invento
     const output = next[44].?;
     try std.testing.expectEqual(@as(u16, 2), output.count);
     const lease = try fixture.ownership.acquireItem(output.item);
-    const view = try item_data.View.parse(lease.read().?);
+    const view = try item_data.View.parse(lease.read());
     const derived = (try (crafting.Input{ .stack = output, .view = view }).customData()).?;
     try std.testing.expectEqual(@as(i32, 12), (try derived.getInt("charge")).?);
     try std.testing.expectEqualStrings("test:player", (try derived.getString("owner", allocator)).?);
@@ -1437,7 +1438,7 @@ test "algorithmic crafting derives NBT and commits effects only with the invento
     try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(input_slot)).stack.?.count);
     const original = try fixture.ownership.acquireItem(item);
     defer original.release();
-    const original_data = (try (crafting.Input{ .stack = .{ .item = item, .count = 1 }, .view = try item_data.View.parse(original.read().?) }).customData()).?;
+    const original_data = (try (crafting.Input{ .stack = .{ .item = item, .count = 1 }, .view = try item_data.View.parse(original.read()) }).customData()).?;
     try std.testing.expectEqual(@as(i32, 7), (try original_data.getInt("charge")).?);
 }
 
@@ -1551,9 +1552,11 @@ test "component smelting preserves identity stack limits and blocked inventories
         const containers = try blockContainers(allocator, &store, &registry, fixture);
         const recipe = fixture.definitions.furnaces.table.recipes[kind("minecraft:raw_iron")].?;
         try std.testing.expectEqual(@as(u16, 3), recipe.stack_limit);
-        const custom = recipe.item_id;
+        // A custom result has its id from the store, as it is defined.
+        try std.testing.expect(recipe.item_id == null);
+        const custom = try item_data.define(fixture.ownership, kind("minecraft:iron_ingot"), &components);
         const plain = item_data.defaultId(kind("minecraft:iron_ingot"));
-        try std.testing.expect(!std.mem.eql(u8, &custom, &plain));
+        try std.testing.expect(custom != plain);
         var keys: [5]ContainerKey = undefined;
         for (&keys, 0..) |*key, index| key.* = .{ .world = fixture.players.records[0].world, .position = .{ .x = @intCast(index + 2), .y = 1, .z = 0 } };
         if (phase == 0) {
@@ -1789,7 +1792,7 @@ test "fuel callbacks receive actor position and NBT and preserve plugin provenan
             try std.testing.expect((try fixture.ownership.get(.{ .owner = player.uuid, .index = 9 })).stack == null);
             try std.testing.expectEqual(@as(usize, 1), containers.active_count);
             const stamped = (try fixture.ownership.get(Containers.slot(key.world, key.position, 1))).stack.?;
-            try std.testing.expect(!std.mem.eql(u8, &stamped.item, &item));
+            try std.testing.expect(stamped.item != item);
             try containers.checkpoint(containers.deps.storage);
             try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
             try containers.deps.chunks.checkpoint(try store.openSpace("chunks"));

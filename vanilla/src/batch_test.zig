@@ -7,6 +7,7 @@ const entities = @import("entities");
 const inventories = @import("inventories");
 const worlds = @import("worlds");
 const game_data = @import("game_data");
+const item_data = @import("vanilla_items").item_data;
 const Items = @import("vanilla_items").items.Items;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Players = @import("players").players.Players;
@@ -249,7 +250,7 @@ test "prepared definitions survive cache reuse and revalidate changed bytes" {
     defer store.deinit();
     const transaction = store.transaction();
     defer transaction.fail();
-    const ownership = try inventories.Inventories.init(arena.allocator(), io, .{ .cache_items = 2, .max_item_bytes = 1024 }, .{ .metrics = &metric_registry, .storage = try transaction.openSpace("inventory"), .record_workspaces = try persistent_records.Workspaces.init(arena.allocator(), io, .{}) });
+    const ownership = try inventories.Inventories.init(arena.allocator(), io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_items = 2, .max_item_bytes = 1024 }, .{ .metrics = &metric_registry, .storage = try transaction.openSpace("inventory"), .record_workspaces = try persistent_records.Workspaces.init(arena.allocator(), io, .{}) });
     const gameplay_definitions = try vanilla_content.prepare(arena.allocator());
     const items = try Items.init(arena.allocator(), .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
     const bread: inventories.Stack = .{ .item = try items.define("minecraft:bread"), .count = 1 };
@@ -262,22 +263,29 @@ test "prepared definitions survive cache reuse and revalidate changed bytes" {
     }
     var prepared: [2]Items.Prepared = undefined;
     try items.acquireMany(&.{ bread, bread }, &prepared);
-    try std.testing.expectEqual(prepared[0].lease.index, prepared[1].lease.index);
+    try std.testing.expectEqual(prepared[0].lease, prepared[1].lease);
     for (prepared) |held| held.release();
     const tool: inventories.Stack = .{ .item = try items.define("minecraft:iron_pickaxe"), .count = 1 };
     const definitions = ownership.items.metrics.acquired.value();
     var limits: [6]u16 = undefined;
     try items.stackLimits(&.{ apple, tool, bread, tool, stone, bread }, &limits);
     try std.testing.expectEqualSlices(u16, &.{ 64, 1, 64, 1, 64, 64 }, &limits);
-    try std.testing.expectEqual(@as(u64, 4), ownership.items.metrics.acquired.value() - definitions);
-    const changed = try ownership.acquireItem(bread.item);
-    const length = changed.read().?.len;
-    changed.edit()[0] ^= 1;
-    changed.commit(length);
-    changed.release();
-    try std.testing.expectError(error.Corrupt, items.acquire(bread));
+    // Plain items read no definition.
+    try std.testing.expectEqual(@as(u64, 0), ownership.items.metrics.acquired.value() - definitions);
+    // A custom one damaged where it is kept is refused, alone or among others.
+    const named: inventories.Stack = .{ .item = try item_data.define(ownership, @intCast(game_data.registry.itemId("minecraft:bread").?), &.{.{ .key = item_data.key(.max_damage), .value = &.{10} }}), .count = 1 };
+    {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, named.item, .big);
+        const changed = try ownership.items.acquire(&key);
+        const length = changed.read().?.len;
+        changed.edit()[0] ^= 1;
+        changed.commit(length);
+        changed.release();
+    }
+    try std.testing.expectError(error.UnsupportedItemFormat, items.acquire(named));
     var invalid_limits: [3]u16 = undefined;
-    try std.testing.expectError(error.Corrupt, items.stackLimits(&.{ stone, bread, apple }, &invalid_limits));
+    try std.testing.expectError(error.UnsupportedItemFormat, items.stackLimits(&.{ stone, named, apple }, &invalid_limits));
     for (ownership.items.entries) |entry| try std.testing.expectEqual(@as(usize, 0), entry.pins);
 }
 
@@ -315,7 +323,7 @@ test "items read by id see earlier writes, moves and retirement" {
         defer store.deinit();
         const transaction = store.transaction();
         defer transaction.fail();
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_items = 2, .cache_slots = 8, .max_item_bytes = 1024 }, .{ .metrics = &metric_registry, .storage = try transaction.openSpace("inventory"), .record_workspaces = workspaces });
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_items = 2, .cache_slots = 8, .max_item_bytes = 1024 }, .{ .metrics = &metric_registry, .storage = try transaction.openSpace("inventory"), .record_workspaces = workspaces });
         const gameplay_definitions = try vanilla_content.prepare(allocator);
         const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
         const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = &metric_registry, .storage = try transaction.openSpace("bodies"), .record_workspaces = workspaces });

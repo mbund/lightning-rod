@@ -47,13 +47,10 @@ const Plugins = struct {
             try std.testing.expectEqual(expected.tag != 0, actual.stack != null);
             if (expected.tag == 0) continue;
             const bytes = definition(expected.tag, &buffer);
-            var key: inventories.ItemId = undefined;
-            std.crypto.hash.Blake3.hash(bytes, &key, .{});
             try std.testing.expectEqual(expected.count, actual.stack.?.count);
-            try std.testing.expectEqualSlices(u8, &key, &actual.stack.?.item);
-            const item = try self.inventory.acquireItem(key);
+            const item = try self.inventory.acquireItem(actual.stack.?.item);
             defer item.release();
-            try std.testing.expectEqualSlices(u8, bytes, item.read().?);
+            try std.testing.expectEqualSlices(u8, bytes, item.read());
         }
     }
 };
@@ -206,16 +203,13 @@ fn recovered(store: *storage.Store) !void {
     }
     var buffer: [65536]u8 = undefined;
     const bytes = definition(@intCast(tick + 2), &buffer);
-    var key: inventories.ItemId = undefined;
-    std.crypto.hash.Blake3.hash(bytes, &key, .{});
     for ([_]usize{ 0, 31 }) |id| {
         const value = try plugins.inventory.get(slot(id));
         try std.testing.expectEqual(@as(u16, @intCast(tick)), value.stack.?.count);
-        try std.testing.expectEqualSlices(u8, &key, &value.stack.?.item);
+        const item = try plugins.inventory.acquireItem(value.stack.?.item);
+        defer item.release();
+        try std.testing.expectEqualSlices(u8, bytes, item.read());
     }
-    const item = try plugins.inventory.acquireItem(key);
-    defer item.release();
-    try std.testing.expectEqualSlices(u8, bytes, item.read().?);
     var value: [8]u8 = undefined;
     try std.testing.expectEqual(@as(?usize, 8), try records.Value.init(try store.openSpace("metadata")).read(&value));
     try std.testing.expectEqual(tick, std.mem.readInt(u64, &value, .little));

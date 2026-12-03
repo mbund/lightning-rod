@@ -262,7 +262,7 @@ pub const Buckets = struct {
         try self.deps.inventories.getMany(&slots, &contents);
         for (contents[9..]) |value| {
             const stack = value.stack orelse continue;
-            if (std.mem.eql(u8, &stack.item, &wanted)) return true;
+            if (stack.item == wanted) return true;
         }
         return false;
     }
