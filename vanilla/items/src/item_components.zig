@@ -140,18 +140,24 @@ pub const Components = struct {
         if (next != null) return error.UnsupportedComponent;
     }
 
-    pub fn retain(self: *const Components, context: RetentionContext) !bool {
-        if (!self.has_retention) return true;
+    /// The binding of a component, by its key.
+    pub fn indexOf(self: *const Components, component: u64) ?usize {
         var low: usize = 0;
         var high = self.dispatch.count;
         while (low < high) {
             const middle = low + (high - low) / 2;
             const index = self.order[middle];
-            if (self.dispatch.entries[index].key < context.component.key) low = middle + 1 else high = middle;
+            if (self.dispatch.entries[index].key < component) low = middle + 1 else high = middle;
         }
-        if (low == self.dispatch.count) return error.UnsupportedComponent;
+        if (low == self.dispatch.count) return null;
         const index = self.order[low];
-        if (self.dispatch.entries[index].key != context.component.key) return error.UnsupportedComponent;
+        if (self.dispatch.entries[index].key != component) return null;
+        return index;
+    }
+
+    pub fn retain(self: *const Components, context: RetentionContext) !bool {
+        if (!self.has_retention) return true;
+        const index = self.indexOf(context.component.key) orelse return error.UnsupportedComponent;
         const provider = self.providers[index];
         if (provider.vtable.retain) |call| return call(provider.context, context);
         return true;

@@ -90,9 +90,7 @@ const Probe = struct {
             }
         }
         const held = try self.deps.inventories.get(.{ .owner = self.deps.players.records[0].uuid, .index = sword_slot });
-        const pinned = try self.deps.items.acquire(held.stack orelse return error.SwordGone);
-        defer pinned.release();
-        const damage = pinned.view.value(.damage) orelse return error.SwordNotWorn;
-        if ((try protocols.support.read_varint(damage))[0] != 1) return error.SwordWearIncorrect;
+        const damage = (held.stack orelse return error.SwordGone).item.damage.value() orelse return error.SwordNotWorn;
+        if (damage != 1) return error.SwordWearIncorrect;
     }
 };

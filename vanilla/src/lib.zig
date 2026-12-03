@@ -219,7 +219,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(CommandDispatch, CommandDispatch.Configuration{}),
     lightning_rod.plugin.configured(ChatCommands, ChatCommands.Configuration{}),
     lightning_rod.plugin.configured(InventoryCapacity, .{}),
-    lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .cache_items = crafting.maximum_inputs + 1, .plain = @import("vanilla_items").item_data.plain }),
+    lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .cache_items = crafting.maximum_inputs + 1, .format = @import("vanilla_items").item_data.format }),
     lightning_rod.plugin.configured(Items, Items.Configuration{}),
     lightning_rod.plugin.configured(ItemProperties, ItemProperties.Configuration{}),
     lightning_rod.plugin.configured(Durability, Durability.Configuration{}),

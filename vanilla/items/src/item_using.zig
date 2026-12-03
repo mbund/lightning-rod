@@ -23,7 +23,7 @@ pub const Use = struct {
     generation: u32,
     life: u32,
     hand: Hand,
-    item: inventories.ItemId,
+    item: inventories.Item,
     kind: u32,
     /// Ticks since the use started.
     ticks: i32 = 0,

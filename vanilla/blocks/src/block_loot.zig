@@ -14,12 +14,12 @@ pub const BlockLoot = struct {
     deps: Dependencies,
 
     pub const Tool = struct {
-        item: ?inventories.ItemId = null,
+        item: ?inventories.Item = null,
         kind: ?u32 = null,
         enchanted: bool = false,
 
         pub fn resolve(self: *Tool, items: *Items, stack: ?inventories.Stack) !*const Tool {
-            const item_id: ?inventories.ItemId = if (stack) |held| held.item else null;
+            const item_id: ?inventories.Item = if (stack) |held| held.item else null;
             if (!std.meta.eql(self.item, item_id)) {
                 var resolved: Tool = .{ .item = item_id };
                 if (stack) |held| {

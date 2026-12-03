@@ -132,7 +132,7 @@ pub const Durability = struct {
         std.debug.assert(amount > 0);
         var damage: i32 = 0;
         {
-            const lease = try self.deps.inventories.acquireItem(stack.item);
+            const lease = try self.deps.inventories.acquireItem(stack.item.definition);
             defer lease.release();
             const view = try data.View.parse(lease.read());
             var maximum: i32 = @intCast(self.deps.items.deps.definitions.properties[view.kind].durability);
@@ -152,12 +152,10 @@ pub const Durability = struct {
             });
             if (modified < 0.5) return stack;
             amount = if (modified >= 2147483648) std.math.maxInt(i32) else @intFromFloat(@round(modified));
-            if (view.value(.damage)) |value| damage = (try encoding.read_varint(value))[0];
+            damage = damageOf(stack.item);
             if (amount >= maximum - damage) return null;
+            return try withDamage(self.deps.inventories, self.deps.items.deps.definitions, stack, view, damage + amount);
         }
-        var bytes: [5]u8 = undefined;
-        const rest = try encoding.write_varint(&bytes, damage + amount);
-        return try data.replace(self.deps.inventories, stack, .{ .key = data.key(.damage), .value = bytes[0 .. bytes.len - rest.len] });
     }
 
     fn readNumber(packet: Integer.Reader, _: *Durability, context: components.ReadContext) !Integer.Reader.Done {
@@ -214,15 +212,18 @@ pub fn maximumDamage(definitions: *const Items.Registry, view: data.View) !i32 {
     return maximum;
 }
 
-/// ItemStack.setDamageValue.
-pub fn withDamage(store: *inventories.Inventories, stack: inventories.Stack, damage: i32) !inventories.Stack {
-    var bytes: [5]u8 = undefined;
-    const rest = try encoding.write_varint(&bytes, damage);
-    return data.replace(store, stack, .{ .key = data.key(.damage), .value = bytes[0 .. bytes.len - rest.len] });
+/// ItemStack.setDamageValue, `view` the stack's definition. As vanilla's patch keeps it: a value
+/// equal to the prototype's, 0 for an item that wears, is none, and a removal of it goes.
+pub fn withDamage(store: *inventories.Inventories, definitions: *const Items.Registry, stack: inventories.Stack, view: data.View, damage: i32) !inventories.Stack {
+    std.debug.assert(damage >= 0);
+    var result = stack;
+    if (view.get(data.key(.damage)) != null) result = try data.clearOverride(store, stack, data.key(.damage));
+    const prototype = definitions.properties[view.kind].durability > 0;
+    result.item.damage = if (damage == 0 and prototype) .none else .of(@intCast(damage));
+    return result;
 }
 
-/// ItemStack.getDamageValue.
-pub fn damageOf(view: data.View) !i32 {
-    const value = view.value(.damage) orelse return 0;
-    return (try encoding.read_varint(value))[0];
+/// ItemStack.getDamageValue: the stack's, none being 0 as the definition holds no value of it.
+pub fn damageOf(item: inventories.Item) i32 {
+    return @intCast(item.damage.value() orelse 0);
 }

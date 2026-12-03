@@ -4,12 +4,12 @@ const item_data = @import("vanilla_items").item_data;
 const containers = @import("containers.zig");
 const Edit = @import("world_blocks").Edit;
 
-/// Version 3: the source an id. Version 2 held its hash: read, it has none.
-pub const encoded_bytes = 57;
+/// Version 3: the source an item (definition and damage). Version 2 held its hash: read, it has none.
+pub const encoded_bytes = 61;
 /// The longest a record of any version is, as reading takes it.
 pub const read_bytes = 85;
 /// No source: the recipe is not one whose result follows its input.
-pub const no_source = std.math.maxInt(inventories.ItemId);
+pub const no_source: inventories.Item = .{ .definition = std.math.maxInt(inventories.ItemId) };
 
 pub const State = struct {
     burn_left: u32 = 0,
@@ -18,7 +18,7 @@ pub const State = struct {
     duration: u32 = 0,
     input: i32 = -1,
     active: bool = false,
-    source: inventories.ItemId = no_source,
+    source: inventories.Item = no_source,
     recipe: [32]u8 = @splat(0),
 
     pub fn decode(raw: ?[]const u8) !State {
@@ -31,8 +31,8 @@ pub const State = struct {
             .duration = std.mem.readInt(u32, bytes[13..17], .little),
             .input = std.mem.readInt(i32, bytes[17..21], .little),
             .active = true,
-            .source = if (version == 3) std.mem.readInt(u32, bytes[21..25], .little) else no_source,
-            .recipe = if (version == 3) bytes[25..57].* else bytes[53..85].*,
+            .source = if (version == 3) @bitCast(std.mem.readInt(u64, bytes[21..29], .little)) else no_source,
+            .recipe = if (version == 3) bytes[29..61].* else bytes[53..85].*,
         };
         if (self.burn_left > self.burn_total or self.cook > self.duration) return error.CorruptFurnace;
         return self;
@@ -47,8 +47,8 @@ pub const State = struct {
         std.mem.writeInt(u32, bytes[9..13], self.cook, .little);
         std.mem.writeInt(u32, bytes[13..17], self.duration, .little);
         std.mem.writeInt(i32, bytes[17..21], self.input, .little);
-        std.mem.writeInt(u32, bytes[21..25], self.source, .little);
-        @memcpy(bytes[25..57], &self.recipe);
+        std.mem.writeInt(u64, bytes[21..29], @bitCast(self.source), .little);
+        @memcpy(bytes[29..61], &self.recipe);
     }
 };
 
@@ -137,7 +137,7 @@ fn advance(self: *containers.Containers, key: containers.Key, state: *State, con
     const recipe = selected.recipe;
     const input_kind: i32 = if (kind) |value| @intCast(value) else -1;
     const recipe_id: [32]u8 = if (recipe) |value| self.reward_ids[value.index] else @splat(0);
-    const source_id: inventories.ItemId = if (recipe != null and recipe.?.dynamic) next[0].?.item else no_source;
+    const source_id: inventories.Item = if (recipe != null and recipe.?.dynamic) next[0].?.item else no_source;
     const duration = if (recipe) |value| value.plan.ticks else 0;
     if (state.input != input_kind or !std.mem.eql(u8, &state.recipe, &recipe_id) or state.source != source_id or state.duration != duration) state.cook = 0;
     state.input = input_kind;

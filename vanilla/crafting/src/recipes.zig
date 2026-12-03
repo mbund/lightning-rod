@@ -15,7 +15,7 @@ pub const Recipe = struct {
     index: u32 = 0,
     output: u32,
     /// The result, if plain: a custom one is defined as it is smelted.
-    item_id: ?inventories.ItemId,
+    item_id: ?inventories.Item,
     stack_limit: u16,
     count: u16,
     ticks: u32,
@@ -377,7 +377,7 @@ pub const Preparation = struct {
                 // Encoded once, so a result that cannot be is refused here. A custom result is given its id
                 // as it is smelted, as only the store gives ids.
                 _ = try item_data.encode(try self.temporary.alloc(u8, try item_data.encodedSize(components)), output, components);
-                const item_id: ?inventories.ItemId = if (components.len == 0) output else null;
+                const item_id: ?inventories.Item = if (components.len == 0) .plain(output) else null;
                 const callback = if (smelting.callback) |binding| block: {
                     const owned = try self.allocator.create(smelting_behavior.Binding);
                     owned.* = binding;

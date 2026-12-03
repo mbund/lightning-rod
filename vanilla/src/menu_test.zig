@@ -137,8 +137,9 @@ test "mending repairs only equipped damaged items and preserves vanilla odd dama
     try std.testing.expect(try fixture.ownership.set(backpack, 0, .{ .item = item, .count = 1 }));
     try std.testing.expectEqual(@as(i32, 1), try containers.deps.experience.repair(0, 3));
     const repaired = (try fixture.ownership.get(hand)).stack.?;
-    const lease = try fixture.ownership.acquireItem(repaired.item);
+    const lease = try fixture.ownership.acquireItem(repaired.item.definition);
     try std.testing.expect((try item_data.View.parse(lease.read())).get(item_data.key(.damage)) == null);
+    try std.testing.expectEqual(inventories.Damage.none, repaired.item.damage);
     lease.release();
     try std.testing.expectEqual(try item_data.define(fixture.ownership, kind("minecraft:diamond_pickaxe"), &.{.{ .key = item_data.key(.enchantments), .value = enchanted }}), repaired.item);
     try std.testing.expectEqual(item, (try fixture.ownership.get(backpack)).stack.?.item);
@@ -259,7 +260,7 @@ fn verifyAtomicExperience(mode: fault.Disk.Mode) !void {
     defer registry.deinit();
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
     var entity: u64 = undefined;
-    var repaired_item: inventories.ItemId = undefined;
+    var repaired_item: inventories.Item = undefined;
     const options: storage.Store.Options = .{ .path = path, .io_mode = .standard };
     var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
     var disk = fault.Disk.init(std.testing.allocator, std.testing.io, &.{ store.database, store.wal }, std.math.maxInt(usize), false) catch |err| {
@@ -1274,13 +1275,13 @@ test "inventory cache defaults follow player capacity and preserve explicit over
     const capacity = try InventoryCapacity.init(arena.allocator(), .{ .item_slots = 64 }, .{ .players = fixture.players });
     var deps = fixture.ownership.deps;
     deps.capacity = capacity.provide(inventories.SlotCapacity);
-    const automatic = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_items = 1, .max_item_bytes = 1024 }, deps);
+    const automatic = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .format = @import("vanilla_items").item_data.format, .cache_items = 1, .max_item_bytes = 1024 }, deps);
     // Every player's menu slots, and room for item stacks.
     try std.testing.expectEqual(92 * fixture.players.config.maximum + 64, automatic.cache.entries.len);
-    const explicit = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 256, .cache_items = 1, .max_item_bytes = 1024 }, deps);
+    const explicit = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = 256, .cache_items = 1, .max_item_bytes = 1024 }, deps);
     try std.testing.expectEqual(@as(usize, 256), explicit.cache.entries.len);
     deps.capacity = null;
-    const standalone = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_items = 1, .max_item_bytes = 1024 }, deps);
+    const standalone = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .format = @import("vanilla_items").item_data.format, .cache_items = 1, .max_item_bytes = 1024 }, deps);
     try std.testing.expectEqual(@as(usize, 256), standalone.cache.entries.len);
 }
 
@@ -1413,7 +1414,7 @@ test "algorithmic crafting derives NBT and commits effects only with the invento
     try std.testing.expectEqual(@as(u16, 1), next[1].?.count);
     const output = next[44].?;
     try std.testing.expectEqual(@as(u16, 2), output.count);
-    const lease = try fixture.ownership.acquireItem(output.item);
+    const lease = try fixture.ownership.acquireItem(output.item.definition);
     const view = try item_data.View.parse(lease.read());
     const derived = (try (crafting.Input{ .stack = output, .view = view }).customData()).?;
     try std.testing.expectEqual(@as(i32, 12), (try derived.getInt("charge")).?);
@@ -1436,7 +1437,7 @@ test "algorithmic crafting derives NBT and commits effects only with the invento
     try std.testing.expectEqual(@as(u32, 0), owner.credits);
     try std.testing.expectEqual(@as(usize, 1), owner.commits);
     try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(input_slot)).stack.?.count);
-    const original = try fixture.ownership.acquireItem(item);
+    const original = try fixture.ownership.acquireItem(item.definition);
     defer original.release();
     const original_data = (try (crafting.Input{ .stack = .{ .item = item, .count = 1 }, .view = try item_data.View.parse(original.read()) }).customData()).?;
     try std.testing.expectEqual(@as(i32, 7), (try original_data.getInt("charge")).?);

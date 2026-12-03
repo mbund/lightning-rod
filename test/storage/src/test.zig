@@ -48,7 +48,7 @@ const Plugins = struct {
             if (expected.tag == 0) continue;
             const bytes = definition(expected.tag, &buffer);
             try std.testing.expectEqual(expected.count, actual.stack.?.count);
-            const item = try self.inventory.acquireItem(actual.stack.?.item);
+            const item = try self.inventory.acquireItem(actual.stack.?.item.definition);
             defer item.release();
             try std.testing.expectEqualSlices(u8, bytes, item.read());
         }
@@ -88,7 +88,7 @@ fn mutate(plugins: Plugins, model: *Model, random: std.Random, step: usize) !voi
     const count_items: u16 = if (tag == 0) 0 else 1 + random.uintLessThan(u16, 64);
     var bytes: [65536]u8 = undefined;
     const item = if (tag == 0) null else try plugins.inventory.defineItem(&.{definition(tag, &bytes)});
-    try std.testing.expect(try plugins.inventory.set(slot(target), previous.revision, if (item) |key| .{ .item = key, .count = count_items } else null));
+    try std.testing.expect(try plugins.inventory.set(slot(target), previous.revision, if (item) |key| .{ .item = .{ .definition = key }, .count = count_items } else null));
     model.slots[target] = .{ .tag = tag, .count = count_items, .revision = previous.revision + 1 };
     if (step % 3 == 0) {
         const from = random.uintLessThan(usize, slot_count);
@@ -173,7 +173,7 @@ fn change(store: *storage.Store, tick: u64) !void {
     const item = try plugins.inventory.defineItem(&.{definition(@intCast(tick + 2), &buffer)});
     for ([_]usize{ 0, 31 }) |id| {
         const previous = try plugins.inventory.get(slot(id));
-        try std.testing.expect(try plugins.inventory.set(slot(id), previous.revision, .{ .item = item, .count = @intCast(tick) }));
+        try std.testing.expect(try plugins.inventory.set(slot(id), previous.revision, .{ .item = .{ .definition = item }, .count = @intCast(tick) }));
     }
     try plugins.checkpoint(store);
     var value: [8]u8 = undefined;
@@ -206,7 +206,7 @@ fn recovered(store: *storage.Store) !void {
     for ([_]usize{ 0, 31 }) |id| {
         const value = try plugins.inventory.get(slot(id));
         try std.testing.expectEqual(@as(u16, @intCast(tick)), value.stack.?.count);
-        const item = try plugins.inventory.acquireItem(value.stack.?.item);
+        const item = try plugins.inventory.acquireItem(value.stack.?.item.definition);
         defer item.release();
         try std.testing.expectEqualSlices(u8, bytes, item.read());
     }

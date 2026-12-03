@@ -44,16 +44,16 @@ pub const Items = struct {
         const self = try allocator.create(Items);
         self.* = .{ .deps = deps, .components = try .init(allocator, config.maximum_components), .views = try allocator.alloc(Cached, deps.inventories.items.entries.len), .plain = try allocator.alloc([inventories.plain_bytes]u8, game_data.registry.items.len), .plain_lengths = try allocator.alloc(u8, game_data.registry.items.len) };
         @memset(self.views, .{});
-        for (self.plain, self.plain_lengths, 0..) |*definition, *length, kind_id| length.* = @intCast(data.plain.definition(@intCast(kind_id), definition).len);
+        for (self.plain, self.plain_lengths, 0..) |*definition, *length, kind_id| length.* = @intCast(data.format.definition(@intCast(kind_id), definition).len);
         return self;
     }
 
-    pub fn define(self: *Items, name: []const u8) !inventories.ItemId {
+    pub fn define(self: *Items, name: []const u8) !inventories.Item {
         const kind_id = game_data.registry.itemId(name) orelse return error.UnknownItem;
         return self.defineKind(@intCast(kind_id));
     }
 
-    pub fn defineKind(self: *Items, kind_id: u32) !inventories.ItemId {
+    pub fn defineKind(self: *Items, kind_id: u32) !inventories.Item {
         if (kind_id >= game_data.registry.items.len) return error.UnknownItem;
         return data.define(self.deps.inventories, kind_id, &.{});
     }
@@ -72,8 +72,8 @@ pub const Items = struct {
         var kept: [capacity]inventories.ItemView = undefined;
         var count: usize = 0;
         for (stacks) |stack| {
-            if (!inventories.isCustom(stack.item)) continue;
-            ids[count] = stack.item;
+            if (!inventories.isCustom(stack.item.definition)) continue;
+            ids[count] = stack.item.definition;
             count += 1;
         }
         try self.deps.inventories.acquireItems(ids[0..count], kept[0..count]);
@@ -85,9 +85,10 @@ pub const Items = struct {
             for (kept[taken..count]) |view| view.release();
         }
         for (stacks, output) |stack, *prepared| {
-            if (!inventories.isCustom(stack.item)) {
-                if (stack.item >= self.plain.len) return error.UnknownItem;
-                prepared.* = .{ .lease = null, .view = try View.parse(self.plain[stack.item][0..self.plain_lengths[stack.item]]) };
+            const definition = stack.item.definition;
+            if (!inventories.isCustom(definition)) {
+                if (definition >= self.plain.len) return error.UnknownItem;
+                prepared.* = .{ .lease = null, .view = try View.parse(self.plain[definition][0..self.plain_lengths[definition]]) };
                 done += 1;
                 continue;
             }
@@ -130,7 +131,9 @@ pub const Items = struct {
         std.sort.pdq(u8, order[0..stacks.len], stacks, struct {
             fn less(values: []const inventories.Stack, a: u8, b: u8) bool {
                 // By item, then by place: the order a stable sort gives.
-                return if (values[a].item == values[b].item) a < b else values[a].item < values[b].item;
+                const left: u64 = @bitCast(values[a].item);
+                const right: u64 = @bitCast(values[b].item);
+                return if (left == right) a < b else left < right;
             }
         }.less);
         var cursor: usize = 0;

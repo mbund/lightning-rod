@@ -807,7 +807,7 @@ pub const Experience = struct {
         for (contents, &repaired, 0..) |entry, *stack, index| {
             stack.* = entry.stack;
             const held = entry.stack orelse continue;
-            const lease = try self.deps.inventories.acquireItem(held.item);
+            const lease = try self.deps.inventories.acquireItem(held.item.definition);
             defer lease.release();
             const view = try item_data.View.parse(lease.read());
             if (view.kind >= game_data.registry.items.len) return error.Corrupt;
@@ -816,7 +816,7 @@ pub const Experience = struct {
             default_damage[index] = maximum > 0;
             if (view.get(item_data.key(.max_damage))) |value| maximum = if (value.value) |bytes| (try encoding.read_varint(bytes))[0] else 0;
             if (maximum <= 0) continue;
-            if (view.value(.damage)) |bytes| damages[index] = (try encoding.read_varint(bytes))[0];
+            damages[index] = @intCast(held.item.damage.value() orelse 0);
         }
         var left = amount;
         while (left > 0) {
@@ -829,7 +829,7 @@ pub const Experience = struct {
             if (count == 0) break;
             const index = candidates[self.random.random().uintLessThan(usize, count)];
             const repairable = blk: {
-                const lease = try self.deps.inventories.acquireItem(repaired[index].?.item);
+                const lease = try self.deps.inventories.acquireItem(repaired[index].?.item.definition);
                 defer lease.release();
                 self.deps.inventory.scratch.reset();
                 break :blk @max(0, try effects.modify(.{

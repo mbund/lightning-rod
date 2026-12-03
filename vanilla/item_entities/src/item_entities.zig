@@ -400,7 +400,7 @@ pub const ItemEntities = struct {
 
     /// Stack limits by item, as merging asks again and again: a limit follows from the item's
     /// definition alone, so a remembered one is never wrong, and one forgotten is read again.
-    const Limit = struct { item: inventories.ItemId = 0, maximum: u16 = 0 };
+    const Limit = struct { item: inventories.Item = .{ .definition = 0 }, maximum: u16 = 0 };
     const limit_slots = 256;
 
     pub fn stackLimit(self: *ItemEntities, stack: inventories.Stack) !u16 {

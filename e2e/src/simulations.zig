@@ -112,7 +112,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         lightning_rod.plugin.configured(Chunks, Chunks.Configuration{ .cache_sections = 24 + 64 + 192 + 192 + 8 + 48, .cache_groups = 6 }),
         lightning_rod.plugin.configured(BlockSynchronization, BlockSynchronization.Configuration{ .delta_sections = 8, .queued_sections = 8 }),
         lightning_rod.plugin.configured(vanilla.ItemReplication, vanilla.ItemReplication.Configuration{}),
-        lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .cache_items = vanilla.crafting.maximum_inputs + 1, .plain = vanilla.item_data.plain }),
+        lightning_rod.plugin.configured(Inventories, Inventories.Configuration{ .cache_items = vanilla.crafting.maximum_inputs + 1, .format = vanilla.item_data.format }),
         lightning_rod.plugin.configured(Chat, Chat.Configuration{ .pending_messages = 8 }),
     };
     const selected = lightning_rod.plugin.replace(lightning_rod.plugin.insertAfter(plugins[0], Reload, lightning_rod.plugin.configured(control.Control, .{})), limits);

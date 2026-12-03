@@ -86,10 +86,8 @@ const Probe = struct {
                 if (try self.arrows() != 1) return;
                 if (self.deps.projectiles.activeCount() != 0) return error.ArrowStillThere;
                 const bow = (try self.deps.inventories.get(.{ .owner = self.deps.players.records[0].uuid, .index = 36 })).stack orelse return error.BowGone;
-                const pinned = try self.deps.items.acquire(bow);
-                defer pinned.release();
-                const damage = pinned.view.value(.damage) orelse return error.BowNotWorn;
-                if ((try protocols.support.read_varint(damage))[0] != 2) return error.BowWearIncorrect;
+                const damage = bow.item.damage.value() orelse return error.BowNotWorn;
+                if (damage != 2) return error.BowWearIncorrect;
                 self.phase = .done;
                 try self.deps.control.send(handle, "verified");
             },

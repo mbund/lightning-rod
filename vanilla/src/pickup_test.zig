@@ -37,7 +37,7 @@ test "pickup batches preserve player priority item order and partial collection"
             var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
             defer registry.deinit();
             const workspaces = try records.Workspaces.init(allocator, io, .{});
-            const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = capacity, .cache_items = 2, .max_item_bytes = 1024 }, .{
+            const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = capacity, .cache_items = 2, .max_item_bytes = 1024 }, .{
                 .metrics = &registry,
                 .storage = try store.openSpace("inventory"),
                 .record_workspaces = workspaces,

@@ -37,7 +37,7 @@ const Economy = struct {
 
     deps: Dependencies,
     price: u32 = 100,
-    originals: [2]?@import("inventories").ItemId = @splat(null),
+    originals: [2]?@import("inventories").Item = @splat(null),
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Economy {
         const self = try allocator.create(Economy);
@@ -68,7 +68,7 @@ const Economy = struct {
             if (self.originals[handle.index]) |original| {
                 if (original != stack.item) return error.RoundTripChangedIdentity;
             }
-            const lease = try store.acquireItem(stack.item);
+            const lease = try store.acquireItem(stack.item.definition);
             defer lease.release();
             const view = try vanilla.item_data.View.parse(lease.read());
             const lore = view.value(.lore) orelse return error.MissingOriginalLore;

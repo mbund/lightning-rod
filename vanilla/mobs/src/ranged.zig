@@ -88,7 +88,7 @@ pub const Ranged = struct {
         const slot = player.handle.?.index;
         const creative = self.deps.player_states.of(player).gamemode == .creative;
         if (kind == self.bow and !creative and try self.findAmmo(slot) == null) return .denied;
-        if (kind == self.trident and try self.nextWearBreaks(context.item)) return .denied;
+        if (kind == self.trident and try self.nextWearBreaks(context.item, context.stack.item)) return .denied;
         // Riptide needs water about the holder.
         if (kind == self.trident and try self.modify(context.stack, .trident_spin_attack_strength, 0) > 0 and !try self.inWater(slot)) return .denied;
         self.deps.using.start(slot, if (context.hand == .off) .off else .main, context.stack, kind, use_duration);
@@ -96,10 +96,10 @@ pub const Ranged = struct {
     }
 
     /// Whether one more point of wear breaks the item, as ItemStack.nextDamageWillBreak asks.
-    fn nextWearBreaks(self: *Ranged, view: item_data.View) !bool {
+    fn nextWearBreaks(self: *Ranged, view: item_data.View, held: inventories.Item) !bool {
         const maximum = self.deps.items.deps.definitions.properties[view.kind].durability;
         if (maximum == 0 or view.value(.unbreakable) != null) return false;
-        const damage = if (view.value(.damage)) |value| (try @import("protocol_support").read_varint(value))[0] else 0;
+        const damage: i64 = held.damage.value() orelse 0;
         return damage + 1 >= maximum;
     }
 

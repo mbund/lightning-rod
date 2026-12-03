@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const inventories = @import("inventories");
 const support = @import("protocol_support");
 
@@ -79,12 +80,49 @@ pub const Iterator = struct {
 };
 
 /// A plain item: its kind, with no definition kept.
-pub fn defaultId(kind: u32) inventories.ItemId {
-    return kind;
+pub fn defaultId(kind: u32) inventories.Item {
+    return .plain(kind);
 }
 
-/// Plain items as the store makes their definitions: the header alone.
-pub const plain: inventories.Plain = .{ .definition = plainDefinition, .kindOf = plainKind };
+/// Definitions as the store is to know them: a plain item's is the header alone, and damage is
+/// split out to the stack.
+pub const format: inventories.Format = .{ .definition = plainDefinition, .kindOf = plainKind, .split = splitDamage };
+
+/// The room damage takes on the wire beside a definition: its type and its value.
+pub const damage_bytes = 10;
+
+/// A definition holding a value of minecraft:damage, written into `output` without it.
+fn splitDamage(bytes: []const u8, output: []u8) ?inventories.Split {
+    const view = View.parse(bytes) catch return null;
+    var entries: [maximum_components]Component = undefined;
+    var count: usize = 0;
+    var damage: ?u32 = null;
+    var it = view.iterator();
+    while (it.next()) |entry| {
+        if (entry.key == key(.damage) and entry.value != null) {
+            damage = readDamage(entry.value.?) catch return null;
+            continue;
+        }
+        entries[count] = entry;
+        count += 1;
+    }
+    const amount = damage orelse return null;
+    const written = encode(output, view.kind, entries[0..count]) catch return null;
+    return .{ .definition = written.bytes, .damage = amount };
+}
+
+/// minecraft:damage's value: a non-negative int as a varint.
+pub fn readDamage(value: []const u8) !u32 {
+    const amount, const rest = try support.read_varint(value);
+    if (rest.len != 0 or amount < 0) return error.InvalidComponent;
+    return @intCast(amount);
+}
+
+/// minecraft:damage's value written as the wire and definitions hold it.
+pub fn writeDamage(output: *[5]u8, amount: u32) []const u8 {
+    const rest = support.write_varint(output, @intCast(amount)) catch unreachable;
+    return output[0 .. output.len - rest.len];
+}
 
 fn plainDefinition(kind: u32, output: *[inventories.plain_bytes]u8) []const u8 {
     @memcpy(output[0..4], "LRI2");
@@ -172,7 +210,26 @@ const Parts = struct {
     }
 };
 
-pub fn define(store: *inventories.Inventories, kind: u32, components: []const Component) !inventories.ItemId {
+/// The item of a kind with components: a value of minecraft:damage is the stack's, the rest its
+/// definition.
+pub fn define(store: *inventories.Inventories, kind: u32, components: []const Component) !inventories.Item {
+    var damage: inventories.Damage = .none;
+    var kept: [maximum_components]Component = undefined;
+    var count: usize = 0;
+    if (components.len > maximum_components) return error.ItemTooLarge;
+    for (components) |component| {
+        if (component.key == key(.damage) and component.value != null) {
+            if (damage != .none) return error.DuplicateComponent;
+            damage = .of(try readDamage(component.value.?));
+            continue;
+        }
+        kept[count] = component;
+        count += 1;
+    }
+    return .{ .definition = try defineDefinition(store, kind, kept[0..count]), .damage = damage };
+}
+
+fn defineDefinition(store: *inventories.Inventories, kind: u32, components: []const Component) !inventories.ItemId {
     if (components.len == 0) return kind;
     if (try encodedSize(components) > store.config.max_item_bytes) return error.ItemTooLarge;
     var parts: Parts = .{};
@@ -189,7 +246,7 @@ pub fn clearOverride(store: *inventories.Inventories, stack: inventories.Stack, 
 }
 
 fn update(store: *inventories.Inventories, stack: inventories.Stack, component_key: u64, replacement: ?Component) !inventories.Stack {
-    const lease = try store.acquireItem(stack.item);
+    const lease = try store.acquireItem(stack.item.definition);
     defer lease.release();
     const view = try View.parse(lease.read());
     var entries: [maximum_components]Component = undefined;
@@ -201,10 +258,18 @@ fn update(store: *inventories.Inventories, stack: inventories.Stack, component_k
         entries[count] = entry;
         count += 1;
     }
+    // Damage is the stack's unless it is what changes, as the definition holds no value of it.
+    var damage = stack.item.damage;
+    if (component_key == key(.damage)) damage = .none;
     if (replacement) |component| {
         if (count == entries.len) return error.ItemTooLarge;
         entries[count] = component;
         count += 1;
     }
-    return .{ .item = try define(store, view.kind, entries[0..count]), .count = stack.count };
+    const item = try define(store, view.kind, entries[0..count]);
+    if (component_key != key(.damage)) {
+        assert(item.damage == .none);
+        return .{ .item = .{ .definition = item.definition, .damage = damage }, .count = stack.count };
+    }
+    return .{ .item = item, .count = stack.count };
 }

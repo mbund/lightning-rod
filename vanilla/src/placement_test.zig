@@ -81,7 +81,7 @@ const Fixture = struct {
             .world_border = world_border,
         });
         for (player_states.records, 0..) |*state, index| state.* = .{ .uuid = index + 1 };
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 64, .cache_items = 8, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = 64, .cache_items = 8, .max_item_bytes = 1024 }, .{
             .metrics = registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -141,7 +141,7 @@ const Fixture = struct {
         self.service.deinit();
     }
 
-    fn place(self: *Fixture, position: chunks.Position, item: inventories.ItemId) !u16 {
+    fn place(self: *Fixture, position: chunks.Position, item: inventories.Item) !u16 {
         const player = &self.players.records[0];
         player.position = .{ .x = @as(f64, @floatFromInt(position.x)) - 1.5, .y = @floatFromInt(position.y), .z = @as(f64, @floatFromInt(position.z)) + 0.5 };
         try self.players.rebuildIndexes();
@@ -189,7 +189,7 @@ test "block and door placement retain collision boundaries across chunk edges" {
     const door = try fixture.items.define("minecraft:oak_door");
     failing.fail_index = failing.alloc_index;
     const epsilon = 0.0001;
-    for ([_]i32{ 0, 15, 16, -1, -16 }) |coordinate| for ([_]inventories.ItemId{ stone, door }, 0..) |item, kind| {
+    for ([_]i32{ 0, 15, 16, -1, -16 }) |coordinate| for ([_]inventories.Item{ stone, door }, 0..) |item, kind| {
         const position: chunks.Position = .{ .x = coordinate, .y = 65, .z = coordinate };
         const observer = &fixture.players.records[1];
         observer.handle = null;

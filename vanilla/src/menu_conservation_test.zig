@@ -7,7 +7,7 @@ const inventories = @import("inventories");
 const menu_click = @import("vanilla_inventory").menu_click;
 const InventoryFixture = @import("inventory_test_fixture.zig").InventoryFixture;
 
-fn countItems(stacks: []const ?inventories.Stack, items: [2]inventories.ItemId) ![2]u64 {
+fn countItems(stacks: []const ?inventories.Stack, items: [2]inventories.Item) ![2]u64 {
     var totals: [2]u64 = @splat(0);
     for (stacks) |entry| if (entry) |stack| {
         try std.testing.expect(stack.count > 0 and stack.count <= 64);
@@ -34,7 +34,7 @@ test "adversarial clicks conserve items across every survival menu layout" {
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
     const fixture = try InventoryFixture.init(bounded.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
-    const items: [2]inventories.ItemId = .{ try fixture.items.define("minecraft:bread"), try fixture.items.define("minecraft:cooked_beef") };
+    const items: [2]inventories.Item = .{ try fixture.items.define("minecraft:bread"), try fixture.items.define("minecraft:cooked_beef") };
     bounded.fail_index = bounded.alloc_index;
     const layouts = [_]struct { kind: menu_click.Kind, slots: usize }{
         .{ .kind = .player, .slots = 0 },
@@ -100,7 +100,7 @@ test "crafting output clicks conserve ingredients including overflow drops" {
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
     const fixture = try InventoryFixture.init(bounded.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
-    const items: [2]inventories.ItemId = .{ try fixture.items.define("minecraft:oak_log"), try fixture.items.define("minecraft:oak_planks") };
+    const items: [2]inventories.Item = .{ try fixture.items.define("minecraft:oak_log"), try fixture.items.define("minecraft:oak_planks") };
     bounded.fail_index = bounded.alloc_index;
     for ([_]menu_click.Kind{ .player, .crafting }) |kind| for (0..64) |seed| {
         var random = std.Random.DefaultPrng.init(seed);

@@ -118,10 +118,14 @@ fn encodeComponents(comptime Writer: type, comptime Done: type, packet: Writer, 
     var offsets: [data.maximum_components]usize = undefined;
     const count = items.components.dispatch.count;
     try items.components.resolve(view, offsets[0..count]);
+    // The stack's damage shows as the definition would hold it, which holds no value of it.
+    var damage_buffer: [5]u8 = undefined;
+    const damage: ?data.Component = if (args.stack.?.item.damage.value()) |amount| .{ .key = data.key(.damage), .value = data.writeDamage(&damage_buffer, amount) } else null;
+    const damage_index = if (damage != null) items.components.indexOf(data.key(.damage)) orelse return error.UnsupportedComponent else std.math.maxInt(usize);
     var emitted: std.StaticBitSet(data.maximum_components) = .empty;
     var removals: std.StaticBitSet(data.maximum_components) = .empty;
     for (offsets[0..count], 0..) |offset, index| {
-        const stored = if (offset == std.math.maxInt(usize)) null else view.at(offset);
+        const stored = if (index == damage_index) damage else if (offset == std.math.maxInt(usize)) null else view.at(offset);
         switch (items.components.present(index, view, recipient, stored)) {
             .stored => if (stored.?.value != null) emitted.set(index) else removals.set(index),
             .added => emitted.set(index),
@@ -136,7 +140,7 @@ fn encodeComponents(comptime Writer: type, comptime Done: type, packet: Writer, 
         const entry = (try entries.next()).?;
         try entries.advance(try items.components.dispatch.writeAt(entry, index, components.WriteContext{
             .item = view,
-            .value = if (offsets[index] == std.math.maxInt(usize)) null else view.at(offsets[index]).value,
+            .value = if (index == damage_index) damage.?.value else if (offsets[index] == std.math.maxInt(usize)) null else view.at(offsets[index]).value,
             .registry = registry,
             .protocol = packet._cursor.protocol_number,
             .recipient = recipient,

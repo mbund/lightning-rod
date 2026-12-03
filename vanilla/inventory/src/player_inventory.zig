@@ -554,7 +554,7 @@ pub const PlayerInventory = struct {
         return self.tradeDefined(player, stack.item, try self.deps.items.kind(stack), stack.count, true);
     }
 
-    fn tradeDefined(self: *PlayerInventory, player: usize, definition_id: inventories.ItemId, item: u32, count: u16, buying: bool) !bool {
+    fn tradeDefined(self: *PlayerInventory, player: usize, definition_id: inventories.Item, item: u32, count: u16, buying: bool) !bool {
         const maximum = self.deps.items.deps.definitions.properties[item].stack_size;
         const owner = self.deps.players.records[player].uuid;
         var slots: [36]inventories.Slot = undefined;

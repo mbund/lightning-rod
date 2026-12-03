@@ -396,7 +396,7 @@ test "native item defaults reach every client while explicit components take pre
     for (cases) |case| {
         const kind: u32 = @intCast(game_data.registry.itemId(case.name).?);
         const item = try item_data.define(fixture.ownership, kind, case.components);
-        const pinned = try fixture.ownership.acquireItem(item);
+        const pinned = try fixture.ownership.acquireItem(item.definition);
         defer pinned.release();
         const view = try item_data.View.parse(pinned.read());
         const expected_limit = case.stack_size orelse game_data.registry.items[kind].stack_size;
@@ -452,6 +452,71 @@ test "native item defaults reach every client while explicit components take pre
             try std.testing.expectEqual(@as(usize, 0), reader.bufferedLen());
         }
     }
+}
+
+test "damage is the stack's: it shows as a definition holding it would, and setting it defines nothing" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/item-damage", .{directory.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var catalog = try protocols.Default.init(allocator);
+    defer catalog.deinit(allocator);
+    const fixture = try InventoryFixture.init(allocator, &store, &registry, &catalog.values);
+    defer fixture.service.deinit();
+    _ = try item_properties.ItemProperties.init(allocator, .{ .items = fixture.items });
+    _ = try item_properties.Durability.init(allocator, .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments });
+    const kind: u32 = @intCast(game_data.registry.itemId("minecraft:iron_pickaxe").?);
+    const maximum: item_data.Component = .{ .key = item_data.key(.max_damage), .value = &.{72} };
+    const damage: item_data.Component = .{ .key = item_data.key(.damage), .value = &.{5} };
+    const worn = try item_data.define(fixture.ownership, kind, &.{ maximum, damage });
+    // Its definition is the unworn one's, its damage the stack's.
+    const unworn = try item_data.define(fixture.ownership, kind, &.{maximum});
+    try std.testing.expectEqual(unworn.definition, worn.definition);
+    try std.testing.expectEqual(inventories.Damage.none, unworn.damage);
+    try std.testing.expectEqual(inventories.Damage.of(5), worn.damage);
+    // The same item as definitions held it before: damage within.
+    var buffer: [64]u8 = undefined;
+    const within = try item_data.encode(&buffer, kind, &.{ maximum, damage });
+    const old: inventories.Item = .{ .definition = try fixture.ownership.defineItem(&.{within.bytes}) };
+    try std.testing.expect(old.definition != worn.definition);
+    inline for (protocols.Default.versions) |Version| {
+        var encoded: [2][256]u8 = undefined;
+        var lengths: [2]usize = undefined;
+        for ([_]inventories.Item{ worn, old }, &encoded, &lengths) |item, *bytes, *length| {
+            const pinned = try fixture.ownership.acquireItem(item.definition);
+            defer pinned.release();
+            const packet = try Version.Protocol.play.toClient.write(bytes).set_slot();
+            const position = try (try (try packet.windowId(0)).stateId(1)).slot(0);
+            var output = try position.item();
+            const destination = try output.begin();
+            const start = destination._cursor.rest;
+            const done = try item_packets.writeSlot(destination, .{
+                .registry = .{ .entities = &.{}, .items = Version.Registry.canonical_item_to_wire, .blocks = &.{}, .block_states = &.{}, .block_state_bits = 0, .sounds = &.{}, .effects = &.{}, .attributes = &.{} },
+                .items = fixture.items,
+                .stack = .{ .item = item, .count = 1 },
+                .recipient = 1,
+                .view = try item_data.View.parse(pinned.read()),
+            });
+            length.* = start.len - done._cursor.rest.len;
+            _ = (try output.advance(done)).finish();
+        }
+        try std.testing.expectEqualSlices(u8, encoded[1][0..lengths[1]], encoded[0][0..lengths[0]]);
+    }
+    // Set again it stays the definition it was, and 0, the prototype's, is no damage at all.
+    const pinned = try fixture.ownership.acquireItem(worn.definition);
+    defer pinned.release();
+    const view = try item_data.View.parse(pinned.read());
+    const further = try item_properties.withDamage(fixture.ownership, fixture.definitions.items, .{ .item = worn, .count = 1 }, view, 6);
+    try std.testing.expectEqual(inventories.Item{ .definition = worn.definition, .damage = .of(6) }, further.item);
+    const repaired = try item_properties.withDamage(fixture.ownership, fixture.definitions.items, further, view, 0);
+    try std.testing.expectEqual(unworn, repaired.item);
 }
 
 test "what players stand in unlocks recipes, where blocks are in memory, as they move and it changes" {

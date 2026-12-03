@@ -107,14 +107,12 @@ pub fn dropOnDeath(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, by_player: b
 /// A damageable item's damage set to its maximum less a random amount, drawn from the mob's random
 /// as ItemStack.setDamageValue is given it.
 fn wornDown(mobs: *Mobs, mob: Mob, held: inventories.Stack) !inventories.Stack {
-    const maximum = maximum: {
-        const pinned = try mobs.deps.items.acquire(held);
-        defer pinned.release();
-        break :maximum try item_properties.maximumDamage(mobs.deps.items.deps.definitions, pinned.view);
-    };
+    const pinned = try mobs.deps.items.acquire(held);
+    defer pinned.release();
+    const maximum = try item_properties.maximumDamage(mobs.deps.items.deps.definitions, pinned.view);
     if (maximum == 0) return held;
     const spread = mob.idle.random.nextIntBounded(@max(maximum - 3, 1));
-    return item_properties.withDamage(mobs.deps.inventories, held, maximum - mob.idle.random.nextIntBounded(1 + spread));
+    return item_properties.withDamage(mobs.deps.inventories, mobs.deps.items.deps.definitions, held, pinned.view, maximum - mob.idle.random.nextIntBounded(1 + spread));
 }
 
 /// A stack changed where it is, as ItemStack.setDamageValue changes it: viewers see it, but it is

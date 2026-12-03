@@ -95,7 +95,7 @@ pub const Melee = struct {
     const Strength = struct {
         generation: u32 = 0,
         ticker: i32 = 0,
-        item: ?inventories.ItemId = null,
+        item: ?inventories.Item = null,
         kind: ?u32 = null,
         /// The inventory's revision and the selected slot when the hand was last looked at: the
         /// hand is read again only when either changed.

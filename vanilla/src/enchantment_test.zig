@@ -514,9 +514,7 @@ test "armor and its toughness take a player's hurt, wear for it, and Breach pier
     // Each piece wears by a quarter of the hit.
     for (5..9) |index| {
         const worn = (try fixture.ownership.get(.{ .owner = 1, .index = @intCast(index) })).stack.?;
-        const pinned = try fixture.items.acquire(worn);
-        defer pinned.release();
-        try std.testing.expectEqual(@as(i32, 2), (try @import("protocol_support").read_varint(pinned.view.value(.damage).?))[0]);
+        try std.testing.expectEqual(@as(?u32, 2), worn.item.damage.value());
     }
     // The hit knocks the player back, as the tick sends.
     try std.testing.expect(damage.living[0].marked);
@@ -571,9 +569,7 @@ test "a raised shield blocks a hit from in front once raised long enough, and we
     try std.testing.expect(!try damage.hurt(0, ahead, 10));
     try std.testing.expectEqual(@as(f32, 16), state.health);
     const worn = (try fixture.ownership.get(.{ .owner = 1, .index = 45 })).stack.?;
-    const pinned = try fixture.items.acquire(worn);
-    defer pinned.release();
-    try std.testing.expectEqual(@as(i32, 11), (try @import("protocol_support").read_varint(pinned.view.value(.damage).?))[0]);
+    try std.testing.expectEqual(@as(?u32, 11), worn.item.damage.value());
     // From behind it blocks nothing.
     damage.living[0].invulnerable_time = 0;
     try std.testing.expect(try damage.hurt(0, .{ .type = .player_attack, .position = .{ 0.5, 65, -1.5 } }, 4));

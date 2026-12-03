@@ -4,8 +4,8 @@ const records = @import("records");
 
 const assert = std.debug.assert;
 
-/// A slot: its item, count and revision.
-pub const slot_bytes = 14;
+/// A slot: its item (definition and damage), count and revision.
+pub const slot_bytes = 18;
 const slots_per_block = @bitSizeOf(u16);
 pub const maximum_block_bytes = 2 + slots_per_block * slot_bytes;
 const maximum_batch = 192;

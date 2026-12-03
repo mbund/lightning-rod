@@ -25,7 +25,7 @@ pub fn benchmark() !void {
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
     const workspaces = try records.Workspaces.init(allocator, io, .{});
-    const ownership = try inventories.Inventories.init(allocator, io, .{ .plain = @import("vanilla_items").item_data.plain, .cache_slots = 32, .cache_items = 8, .max_item_bytes = 1024 }, .{
+    const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = 32, .cache_items = 8, .max_item_bytes = 1024 }, .{
         .metrics = &registry,
         .storage = try store.openSpace("inventory"),
         .record_workspaces = workspaces,

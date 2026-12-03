@@ -1463,12 +1463,14 @@ pub const Mobs = struct {
         defer pinned.release();
         const maximum = try item_properties.maximumDamage(self.deps.items.deps.definitions, pinned.view);
         if (maximum == 0) return null;
-        return .{ .damage = try item_properties.damageOf(pinned.view), .maximum = maximum };
+        return .{ .damage = item_properties.damageOf(stack.item), .maximum = maximum };
     }
 
     /// ItemStack.setDamageValue.
     pub fn withDamage(self: *Mobs, stack: inventories.Stack, worn: i32) !inventories.Stack {
-        return item_properties.withDamage(self.deps.inventories, stack, worn);
+        const pinned = try self.deps.items.acquire(stack);
+        defer pinned.release();
+        return item_properties.withDamage(self.deps.inventories, self.deps.items.deps.definitions, stack, pinned.view, worn);
     }
 
     /// EnchantmentHelper.getDamageProtection: the damage_protection of what a mob holds and

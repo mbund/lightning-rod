@@ -384,7 +384,9 @@ test "Java world import reopens terrain players containers items and orbs throug
     const boots = try native.items.acquire(contents[1].stack.?);
     defer boots.release();
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:diamond_boots").?)), boots.view.kind);
-    try std.testing.expectEqualSlices(u8, &.{7}, boots.view.value(.damage).?);
+    // Damage is the stack's, not the definition's.
+    try std.testing.expectEqual(@as(inventories.Damage, @enumFromInt(7)), contents[1].stack.?.item.damage);
+    try std.testing.expect(boots.view.value(.damage) == null);
     try std.testing.expectEqual(@as(u32, 1), try vanilla.Enchantments.level(boots.view, "minecraft:mending"));
     const custom = try vanilla.custom_data.Compound.init(boots.view.value(.custom_data).?);
     const signed = (try custom.get("signed")).?;
