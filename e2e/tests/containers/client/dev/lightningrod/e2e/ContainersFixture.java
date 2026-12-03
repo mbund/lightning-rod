@@ -85,6 +85,9 @@ final class ContainersFixture extends Fixture {
         }
         switch (phase) {
             case "place" -> {
+                // A use before the level screen closes is dropped, as ServerGamePacketListenerImpl drops
+                // one from a player not hasClientLoaded: wait for it to close.
+                if (game.screen != null) return;
                 Item item = chests ? Items.CHEST : furnace ? Items.FURNACE : Items.CRAFTING_TABLE;
                 if (game.player.getInventory().getItem(0).getItem() != item) return;
                 if (!close(game.player.getY(), 65, 0.01)) return;
@@ -110,6 +113,7 @@ final class ContainersFixture extends Fixture {
                 phase = "waiting_placed";
             }
             case "chest_open" -> {
+                if (game.screen != null) return;
                 if (!game.level.getBlockState(CHEST).is(Blocks.CHEST) || !(game.level.getBlockEntity(CHEST) instanceof ChestBlockEntity)) return;
                 use(game, CHEST);
                 phase = "chest_menu";
@@ -136,6 +140,7 @@ final class ContainersFixture extends Fixture {
             }
             case "close_chest" -> { game.player.closeContainer(); phase = "waiting_reload"; }
             case "furnace_open" -> {
+                if (game.screen != null) return;
                 if (!game.level.getBlockState(FURNACE).is(Blocks.FURNACE) || !(game.level.getBlockEntity(FURNACE) instanceof FurnaceBlockEntity)) return;
                 use(game, FURNACE);
                 phase = "furnace_menu";
