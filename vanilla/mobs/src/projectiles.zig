@@ -99,24 +99,13 @@ pub const Launch = struct {
     hit_sound: HitSound = .arrow,
 };
 
-/// A projectile record as kept before mobs shot: all of it up to its owner mob.
-const before_mobs = 288;
-/// A projectile record as kept before it said how far its times hold.
-const before_saved = std.mem.alignForward(usize, @offsetOf(Projectile, "saved_at"), @alignOf(Projectile));
-
 /// How a record holds a projectile's times, out of memory.
 const KeptAs = enum(u8) {
-    /// Kept before records said: as they are.
-    legacy,
     /// Through the tick it left memory on.
-    unloaded,
+    unloaded = 1,
     /// Through the end of the run whose checkpoint kept it, as it stayed in memory to then.
-    resident,
+    resident = 2,
 };
-
-comptime {
-    std.debug.assert(@offsetOf(Projectile, "owner_mob") == before_mobs);
-}
 
 /// A projectile as its record holds it. Its pickup stack and weapon are in inventory slots of its
 /// own, 0 and 1, which keep their items defined.
@@ -191,7 +180,7 @@ const Projectile = extern struct {
     /// began at `saved_run`. Out of memory nothing ticks it, so it comes back that far behind.
     saved_at: u64 = 0,
     saved_run: u64 = 0,
-    kept_as: KeptAs = .legacy,
+    kept_as: KeptAs = .unloaded,
 
     /// Back to where it fell asleep.
     fn restart(self: *Projectile) void {
@@ -629,7 +618,6 @@ pub const Projectiles = struct {
     /// The clock, the projectiles and the frozen columns, from what the world kept; the indexes
     /// and counts from the projectiles' states. Clients know of none after a restart.
     fn recover(self: *Projectiles) !void {
-        try self.refuseOldRecords();
         var clock: [8]u8 = undefined;
         if (try self.table.get(&.{0}, &clock)) |length| {
             if (length != 8) return error.Corrupt;
@@ -654,10 +642,9 @@ pub const Projectiles = struct {
     }
 
     /// The last tick a record's times hold through, out of memory: the one it left memory on, or
-    /// the end of the run whose checkpoint kept it in memory. None for a record from before.
-    fn heldThrough(self: *const Projectiles, projectile: *const Projectile) !?u64 {
+    /// the end of the run whose checkpoint kept it in memory.
+    fn heldThrough(self: *const Projectiles, projectile: *const Projectile) !u64 {
         return switch (projectile.kept_as) {
-            .legacy => null,
             .unloaded => projectile.saved_at,
             .resident => try self.runs.endOf(projectile.saved_run),
         };
@@ -683,25 +670,13 @@ pub const Projectiles = struct {
             const found = try reader.next(&rows);
             if (found.len == 0) break;
             for (found, reader.keys[0..found.len]) |row, key| {
-                if (row.value.len != @sizeOf(Projectile) and row.value.len != before_saved and row.value.len != before_mobs) return error.Corrupt;
+                if (row.value.len != @sizeOf(Projectile)) return error.Corrupt;
                 if (self.records.contains(row.id)) continue;
                 var kept: Record = .{ .bytes = @splat(0) };
                 const bytes: []align(16) u8 = &kept.bytes;
                 @memcpy(bytes[0..row.value.len], row.value);
-                // Kept before mobs shot: a player's, of the base damage every arrow had.
-                if (row.value.len == before_mobs) {
-                    const older: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
-                    older.owner_mob = 0;
-                    older.base_damage = 2.0;
-                }
-                // Kept before records said how far its times hold: as they are.
-                if (row.value.len < @sizeOf(Projectile)) {
-                    const older: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
-                    older.saved_at = 0;
-                    older.saved_run = 0;
-                    older.kept_as = .legacy;
-                }
-                if (bytes[@offsetOf(Projectile, "kept_as")] > @backingInt(KeptAs.resident)) return error.Corrupt;
+                const kept_as = bytes[@offsetOf(Projectile, "kept_as")];
+                if (kept_as != @backingInt(KeptAs.unloaded) and kept_as != @backingInt(KeptAs.resident)) return error.Corrupt;
                 const column = entities.durable.columnOf(&key);
                 storedOf(self, bytes).* = .{ .world = column.world, .x = column.x, .z = column.z, .stored = true };
                 const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
@@ -710,10 +685,9 @@ pub const Projectiles = struct {
                 // as long, but for a stuck one in a frozen column, which thawing moves on.
                 const domain_column: DomainColumn = .{ .world = column.world, .x = column.x, .z = column.z };
                 const frozen = self.frozen_columns.contains(domain_column);
-                if (try self.heldThrough(projectile)) |through| {
-                    if (through > self.now) return error.Corrupt;
-                    if (!(projectile.parked and frozen)) projectile.standStill(self.now - through);
-                }
+                const through = try self.heldThrough(projectile);
+                if (through > self.now) return error.Corrupt;
+                if (!(projectile.parked and frozen)) projectile.standStill(self.now - through);
                 // Stuck where nothing ticks, it waits for its column as one that stopped does.
                 if (projectile.parked and !frozen and !self.deps.domains.ticks(domain_column)) {
                     if (self.frozen_columns.count() >= self.frozen_limit) return error.FrozenColumnsFull;
@@ -830,16 +804,6 @@ pub const Projectiles = struct {
         if (a.world != b.world) return a.world < b.world;
         if (a.x != b.x) return a.x < b.x;
         return a.z < b.z;
-    }
-
-    /// Projectiles kept as the cache kept them before they lived in memory are refused.
-    fn refuseOldRecords(self: *Projectiles) !void {
-        var after: [1]u8 = .{0};
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 1, .before = &.{record_prefix} };
-        var key: [32]u8 = undefined;
-        var found: [1]records.ScanKey = .{.{ .key = &key }};
-        const result = try self.table.scanKeys(&cursor, &found);
-        if (result.count > 0) return error.OldProjectileRecords;
     }
 
     /// The entries a projectile's state says it has, as `moveEntries` keeps them.

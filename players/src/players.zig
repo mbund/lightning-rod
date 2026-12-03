@@ -22,11 +22,8 @@ pub const Players = struct {
     /// sides blend biome borders by. Worlds here keep no seed of their own, so it is zero.
     pub const hashed_seed: i64 = 0;
     pub const saved_size = player_state.encoded_size;
-    /// The record format this build writes. Records of other formats are refused, not converted.
+    /// The record format this build writes, its first byte.
     pub const saved_version = player_state.encoded_version;
-    /// Room for a record of any format, so one from another build reads whole and is refused by
-    /// its version instead of overflowing the read.
-    const saved_capacity = 256;
 
     pub const Configuration = struct {
         maximum: usize = 32,
@@ -393,7 +390,7 @@ pub const Players = struct {
     pub fn onLifecycle(self: *Players, events: []const sessions.Event) !void {
         const table = persistent_records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
         var keys: [64][16]u8 = undefined;
-        var values: [64][saved_capacity]u8 = undefined;
+        var values: [64][saved_size]u8 = undefined;
         var reads: [64]persistent_records.Get = undefined;
         var writes: [64]persistent_records.Write = undefined;
         var lengths: [64]?usize = undefined;
@@ -432,10 +429,7 @@ pub const Players = struct {
                 var saved: ?[]const u8 = null;
                 if (kind == .joined) {
                     if (lengths[index]) |length| saved = values[index][0..length];
-                    if (saved) |bytes| if (bytes.len == 0 or bytes[0] != saved_version) {
-                        std.log.warn("event=player_record_unsupported uuid={x} version={d} supported={d}", .{ event.joined.uuid, if (bytes.len == 0) 0 else bytes[0], saved_version });
-                        return error.UnsupportedPlayerRecord;
-                    };
+                    if (saved) |bytes| if (bytes.len != saved_size or bytes[0] != saved_version) return error.CorruptPlayer;
                 }
                 try self.applyLifecycle(event, saved);
             }
@@ -1414,12 +1408,6 @@ test "rotation validation precedes movement and normalizes movement teleports an
     records[0] = .{};
     try std.testing.expectError(error.CorruptPlayer, players.onLifecycle(&.{joined}));
 
-    // A record from an older build, longer than this format, is refused by its version.
-    var older: [45]u8 = @splat(0);
-    older[0] = Players.saved_version - 1;
-    try persistent_records.Table.init(space, table_resources).put(&key, &older);
-    records[0] = .{};
-    try std.testing.expectError(error.UnsupportedPlayerRecord, players.onLifecycle(&.{joined}));
 }
 
 test "a move too far from where the tick began is put back, as vanilla's moved too quickly" {

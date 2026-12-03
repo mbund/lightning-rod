@@ -63,9 +63,6 @@ pub const Ticks = struct {
     /// the run of the server that wrote it, then how many.
     const header_bytes = 1 + 8 + 4 + 4;
     const record_version = 2;
-    /// As kept before, with the delay each had left and in the order they were scheduled.
-    const delays_version = 1;
-    const delay_bytes = 1 + 4 + 2 + 1 + 4;
     const still_loaded = std.math.maxInt(u64);
     /// The keys of what is no column's, whose keys are twelve bytes: the kinds saved, and the clock
     /// with the run. A run's end is kept under its number.
@@ -271,25 +268,19 @@ pub const Ticks = struct {
         owner: *Ticks,
         bytes: []const u8,
         at: usize,
-        older: bool,
         left: u64,
         run: u32,
 
         fn init(owner: *Ticks, bytes: []const u8) !Saved {
-            if (bytes.len < 5) return error.CorruptTicks;
-            if (bytes[0] == delays_version) {
-                if (bytes.len != 5 + @as(usize, std.mem.readInt(u32, bytes[1..5], .little)) * delay_bytes) return error.CorruptTicks;
-                return .{ .owner = owner, .bytes = bytes, .at = 5, .older = true, .left = owner.queue.now, .run = 0 };
-            }
-            if (bytes[0] != record_version or bytes.len < header_bytes) return error.CorruptTicks;
+            if (bytes.len < header_bytes or bytes[0] != record_version) return error.CorruptTicks;
             if (bytes.len != header_bytes + @as(usize, std.mem.readInt(u32, bytes[13..17], .little)) * entry_bytes) return error.CorruptTicks;
-            return .{ .owner = owner, .bytes = bytes, .at = header_bytes, .older = false, .left = std.mem.readInt(u64, bytes[1..9], .little), .run = std.mem.readInt(u32, bytes[9..13], .little) };
+            return .{ .owner = owner, .bytes = bytes, .at = header_bytes, .left = std.mem.readInt(u64, bytes[1..9], .little), .run = std.mem.readInt(u32, bytes[9..13], .little) };
         }
 
         fn next(self: *Saved, column: Column) !?queue.Pending {
             while (self.at < self.bytes.len) {
                 const entry = self.bytes[self.at..];
-                self.at += if (self.older) delay_bytes else entry_bytes;
+                self.at += entry_bytes;
                 const saved = std.mem.readInt(u16, entry[5..7], .little);
                 if (saved >= self.owner.saved_kind_count) return error.CorruptTicks;
                 // Ticks of a kind no plugin registers any more are dropped.
@@ -297,7 +288,7 @@ pub const Ticks = struct {
                 const priority: i8 = @bitCast(entry[7]);
                 const y = std.mem.readInt(i32, entry[1..5], .little);
                 if (priority < -3 or priority > 3 or y < -4096 or y >= 4096) return error.CorruptTicks;
-                var found: queue.Pending = .{
+                const found: queue.Pending = .{
                     .event = .{
                         .world = column.world,
                         .position = .{ .x = column.x * 16 + (entry[0] & 15), .y = y, .z = column.z * 16 + (entry[0] >> 4) },
@@ -305,16 +296,9 @@ pub const Ticks = struct {
                         .priority = @fromBackingInt(@intCast(priority)),
                         .scheduler = self.owner.kinds[kind].scheduler,
                     },
-                    .trigger = undefined,
-                    .order = undefined,
+                    .trigger = std.mem.readInt(u64, entry[8..16], .little),
+                    .order = std.mem.readInt(u64, entry[16..24], .little),
                 };
-                if (self.older) {
-                    found.trigger = self.owner.queue.now + std.mem.readInt(u32, entry[8..12], .little);
-                    found.order = self.owner.queue.takeOrder();
-                } else {
-                    found.trigger = std.mem.readInt(u64, entry[8..16], .little);
-                    found.order = std.mem.readInt(u64, entry[16..24], .little);
-                }
                 return found;
             }
             return null;

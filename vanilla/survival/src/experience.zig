@@ -53,8 +53,6 @@ pub const Experience = struct {
 
     pub const Orb = struct {
         pub const encoded_size = 40;
-        /// Before orbs kept how frozen they are.
-        const encoded_size_3 = 39;
         /// Entity.getTicksRequiredToFreeze.
         const max_ticks_frozen = 140;
 
@@ -82,8 +80,7 @@ pub const Experience = struct {
         }
 
         pub fn decode(bytes: []const u8) !Orb {
-            const version: u8 = if (bytes.len == encoded_size) 4 else if (bytes.len == encoded_size_3) 3 else return error.CorruptExperienceOrb;
-            if (bytes[0] != version) return error.CorruptExperienceOrb;
+            if (bytes.len != encoded_size or bytes[0] != 4) return error.CorruptExperienceOrb;
             // No block under it is only for one on the ground.
             if (bytes[13] > 3 or bytes[13] == 2) return error.CorruptExperienceOrb;
             var orb: Orb = .{
@@ -102,10 +99,8 @@ pub const Experience = struct {
             if (bytes[21] == 1) orb.following = .{ .index = std.mem.readInt(u32, bytes[22..26], .little), .generation = std.mem.readInt(u32, bytes[26..30], .little) };
             orb.revision = std.mem.readInt(u64, bytes[30..38], .little);
             orb.alive = bytes[38] == 1;
-            if (version == 4) {
-                if (bytes[39] > max_ticks_frozen) return error.CorruptExperienceOrb;
-                orb.ticks_frozen = bytes[39];
-            }
+            if (bytes[39] > max_ticks_frozen) return error.CorruptExperienceOrb;
+            orb.ticks_frozen = bytes[39];
             if (orb.alive and (orb.value <= 0 or orb.count <= 0 or orb.age >= 6000 or orb.health <= 0)) return error.CorruptExperienceOrb;
             return orb;
         }
@@ -228,13 +223,6 @@ pub const Experience = struct {
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Experience {
         const self = try allocate(allocator, config, deps);
         if (try self.table.get(&.{0}, &self.random.saved)) |length| try self.random.restore(self.random.saved[0..length]);
-        // Orbs kept before they were kept by column are refused, not converted.
-        var after: [1]u8 = .{1};
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 0, .before = &.{record_prefix} };
-        var key: [32]u8 = undefined;
-        var found: [2]records.ScanKey = .{ .{ .key = &key }, .{ .key = &key } };
-        const result = try self.table.scanKeys(&cursor, &found);
-        for (found[0..result.count]) |entry| if (!(entry.key_len == 1 and entry.key[0] == 0)) return error.OldExperienceRecords;
         return self;
     }
 
@@ -560,7 +548,7 @@ pub const Experience = struct {
             for (found) |row| {
                 // Still in memory, moved to another column since it was saved: its record was left behind.
                 if (self.orbs.contains(row.id)) continue;
-                if (row.value.len != record_bytes and row.value.len != entities.encoded_bytes + Orb.encoded_size_3) return error.CorruptExperienceOrb;
+                if (row.value.len != record_bytes) return error.CorruptExperienceOrb;
                 const body = try entities.decode(row.value[0..entities.encoded_bytes]);
                 const orb = try Orb.decode(row.value[entities.encoded_bytes..]);
                 if (body.kind != kind) return error.CorruptExperienceOrb;

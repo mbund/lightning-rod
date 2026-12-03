@@ -95,19 +95,13 @@ pub const Edit = struct {
 /// The longest definition of a plain item.
 pub const plain_bytes = 64;
 
-/// How whoever defines items makes definitions: plain items', which are made, not kept, and
-/// damage, which a stack holds.
+/// How whoever defines items makes plain items' definitions, which are made, not kept.
 pub const Format = struct {
     /// A plain item's definition, written into `output`.
     definition: *const fn (kind: u32, output: *[plain_bytes]u8) []const u8,
     /// The kind a definition is, if it is a plain item's.
     kindOf: *const fn (definition: []const u8) ?u32,
-    /// The definition without the damage it holds a value of, written into `output`, and that
-    /// value: as definitions from before damage left them are converted.
-    split: *const fn (definition: []const u8, output: []u8) ?Split,
 };
-
-pub const Split = struct { definition: []const u8, damage: u32 };
 
 /// A definition read: a kept one leased until released, a plain one made here.
 pub const ItemView = struct {
@@ -141,7 +135,7 @@ pub const Inventories = struct {
         cache_slots: ?usize = null,
         cache_items: usize = 8,
         max_item_bytes: usize = 64 * 1024,
-        /// Without it every item is custom, and damage is never split out.
+        /// Without it every item is custom.
         format: ?Format = null,
     };
 
@@ -161,8 +155,6 @@ pub const Inventories = struct {
     hashes: records.Cache,
     references: ReferenceCache,
     next_custom: ItemId = custom_base,
-    /// A definition read whole and what is split from it, as the format before ids is converted.
-    definition_scratch: []u8,
     /// Scratch for reference counts: changes gathered, and what adjusting them reads and
     /// writes. Kept here, as safety fills fresh ones every time.
     reference_changes: ReferenceChanges = .{},
@@ -262,13 +254,7 @@ pub const Inventories = struct {
         self.references.backend.retired.directory = root;
         self.items.backend.directory = root;
         self.hashes.backend.directory = root;
-        if (std.mem.eql(u8, header[0..8], "LRINVEN1")) {
-            try self.convert();
-            // The header goes last, so a conversion cut short is done again from the start.
-            try deps.storage.readPages(&.{.{ .id = root, .destination = &header }});
-            @memcpy(header[0..8], "LRINVEN2");
-            try deps.storage.writePages(&.{.{ .id = root, .source = &header }});
-        } else if (!std.mem.eql(u8, header[0..8], "LRINVEN2")) return error.Corrupt;
+        if (!std.mem.eql(u8, header[0..8], "LRINVEN2")) return error.Corrupt;
         var next: [4]u8 = undefined;
         if (try self.hashes.backend.get(next_key, &next)) |length| {
             if (length != 4) return error.Corrupt;
@@ -288,7 +274,6 @@ pub const Inventories = struct {
         self.* = .{
             .deps = deps,
             .config = config,
-            .definition_scratch = try allocator.alloc(u8, 2 * config.max_item_bytes),
             .cache = try SlotCache.init(allocator, io, slots, .{
                 .metrics = deps.metrics,
                 .metrics_namespace = "inventories.slots",
@@ -744,163 +729,9 @@ pub const Inventories = struct {
             if (!batch.more) break;
         }
     }
-
-    /// The format before ids: items, counts and slots by the hash of the definition, damage within
-    /// it. Each definition gives its damage to the slots that hold it, the rest is given its id (a
-    /// plain one its kind, one id for definitions apart only by damage), counts are summed by id,
-    /// and every slot holds the id and damage, in place.
-    fn convert(self: *Inventories) !void {
-        const items = self.items.backend;
-        const hashes = self.hashes.backend;
-        const counts = self.references.backend.counts;
-        const retired = self.references.backend.retired;
-        const definition = self.definition_scratch[0..self.config.max_item_bytes];
-        const split_output = self.definition_scratch[self.config.max_item_bytes..];
-        // Definitions, by hash to by id. Each old hash keeps the id and damage its slots are to
-        // hold: 4 bytes when nothing was split from it, 8 with the damage that was.
-        {
-            var after: [32]u8 = undefined;
-            var cursor: records.ScanCursor = .{ .after = &after };
-            var keys: [64][32]u8 = undefined;
-            var scanned: [64]records.ScanKey = undefined;
-            for (&scanned, &keys) |*entry, *key| entry.* = .{ .key = key };
-            while (true) {
-                const batch = try items.scanKeys(&cursor, &scanned);
-                for (scanned[0..batch.count]) |entry| {
-                    // Ids written so far lie among the hashes: passed over.
-                    if (entry.key_len != 32) continue;
-                    const hash = entry.key[0..32];
-                    const length = (try items.get(hash, definition)) orelse return error.Corrupt;
-                    var digest: [32]u8 = undefined;
-                    std.crypto.hash.Blake3.hash(definition[0..length], &digest, .{});
-                    if (!std.mem.eql(u8, &digest, hash)) return error.Corrupt;
-                    var count_bytes: [8]u8 = undefined;
-                    const count: u64 = if (try counts.get(hash, &count_bytes)) |count_length| counted: {
-                        if (count_length != 8) return error.Corrupt;
-                        break :counted std.mem.readInt(u64, &count_bytes, .little);
-                    } else 0;
-                    try items.put(hash, null);
-                    try counts.put(hash, null);
-                    try retired.put(hash, null);
-                    var base = definition[0..length];
-                    var damage: Damage = .none;
-                    if (self.config.format) |format| if (format.split(base, split_output)) |split| {
-                        if (split.damage > std.math.maxInt(i32) or split.definition.len == 0) return error.Corrupt;
-                        base = @constCast(split.definition);
-                        damage = .of(split.damage);
-                    };
-                    const item = try self.convertDefinition(base, count);
-                    var value: [8]u8 = undefined;
-                    std.mem.writeInt(u32, value[0..4], item, .little);
-                    std.mem.writeInt(u32, value[4..8], @intFromEnum(damage), .little);
-                    try hashes.put(hash, if (damage == .none) value[0..4] else &value);
-                }
-                if (!batch.more) break;
-            }
-            var next: [4]u8 = undefined;
-            std.mem.writeInt(u32, &next, self.next_custom, .little);
-            try hashes.put(next_key, &next);
-        }
-        // Slots, a block of them a row: each one's hash for the id and damage it has now.
-        {
-            const index = self.cache.backend.index;
-            var after: [18]u8 = undefined;
-            var cursor: records.ScanCursor = .{ .after = &after };
-            var keys: [16][18]u8 = undefined;
-            var values: [16][old_block_bytes]u8 = undefined;
-            var scanned: [16]records.ScanEntry = undefined;
-            for (&scanned, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-            var block: [slots_module.maximum_block_bytes]u8 = undefined;
-            while (true) {
-                const batch = try index.scan(&cursor, &scanned);
-                for (scanned[0..batch.count]) |entry| {
-                    if (entry.key_len != 18 or entry.value_len < 2) return error.Corrupt;
-                    const old = entry.value[0..entry.value_len];
-                    const mask = std.mem.readInt(u16, old[0..2], .little);
-                    const slots: usize = @popCount(mask);
-                    if (old.len != 2 + slots * old_slot_bytes) return error.Corrupt;
-                    @memcpy(block[0..2], old[0..2]);
-                    for (0..slots) |at| {
-                        const slot = old[2 + at * old_slot_bytes ..][0..old_slot_bytes];
-                        const count = std.mem.readInt(u16, slot[32..34], .little);
-                        const revision = std.mem.readInt(u64, slot[34..42], .little);
-                        var stack: ?Stack = null;
-                        if (count != 0) {
-                            var value: [8]u8 = undefined;
-                            const length = (try hashes.get(slot[0..32], &value)) orelse return error.Corrupt;
-                            if (length != 4 and length != 8) return error.Corrupt;
-                            const damage: Damage = if (length == 8) .of(std.mem.readInt(u32, value[4..8], .little)) else .none;
-                            stack = .{ .item = .{ .definition = std.mem.readInt(u32, value[0..4], .little), .damage = damage }, .count = count };
-                        }
-                        encode(.{ .stack = stack, .revision = revision }, block[2 + at * encoded_bytes ..][0..encoded_bytes]);
-                    }
-                    try index.put(entry.key[0..18], block[0 .. 2 + slots * encoded_bytes]);
-                }
-                if (!batch.more) break;
-            }
-        }
-        // The old hashes nothing defines again go: those damage was split from and plain ones.
-        {
-            var after: [32]u8 = undefined;
-            var cursor: records.ScanCursor = .{ .after = &after };
-            var keys: [64][32]u8 = undefined;
-            var values: [64][8]u8 = undefined;
-            var scanned: [64]records.ScanEntry = undefined;
-            for (&scanned, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-            while (true) {
-                const batch = try hashes.scan(&cursor, &scanned);
-                for (scanned[0..batch.count]) |entry| {
-                    if (entry.key_len != 32) continue;
-                    const custom = entry.value_len == 4 and isCustom(std.mem.readInt(u32, entry.value[0..4], .little));
-                    if (!custom) try hashes.put(entry.key[0..32], null);
-                }
-                if (!batch.more) break;
-            }
-        }
-    }
-
-    /// The id a converted definition without damage is given, with `count` added to its count.
-    fn convertDefinition(self: *Inventories, base: []const u8, count: u64) !ItemId {
-        if (self.plainKind(base)) |kind| return kind;
-        const hashes = self.hashes.backend;
-        const counts = self.references.backend.counts;
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(base, &digest, .{});
-        var value: [4]u8 = undefined;
-        var total = count;
-        const item: ItemId = if (try hashes.get(&digest, &value)) |length| found: {
-            if (length != 4) return error.Corrupt;
-            const item = std.mem.readInt(u32, &value, .little);
-            if (!isCustom(item)) return error.Corrupt;
-            const key = idKey(item);
-            var bytes: [8]u8 = undefined;
-            if ((try counts.get(&key, &bytes)) != 8) return error.Corrupt;
-            total = try std.math.add(u64, total, std.mem.readInt(u64, &bytes, .little));
-            break :found item;
-        } else made: {
-            if (self.next_custom == std.math.maxInt(ItemId)) return error.ItemIdsExhausted;
-            const item = self.next_custom;
-            self.next_custom += 1;
-            const key = idKey(item);
-            try self.items.backend.put(&key, base);
-            std.mem.writeInt(u32, &value, item, .little);
-            try hashes.put(&digest, &value);
-            break :made item;
-        };
-        const key = idKey(item);
-        var bytes: [8]u8 = undefined;
-        std.mem.writeInt(u64, &bytes, total, .little);
-        try counts.put(&key, &bytes);
-        // Held by nothing: it goes at the next commit, as any item nothing holds.
-        try self.references.backend.retired.put(&key, if (total == 0) "" else null);
-        return item;
-    }
 };
 
 const encoded_bytes = slots_module.slot_bytes;
-/// A slot as the format before ids held it: the item's hash, its count and the revision.
-const old_slot_bytes = 42;
-const old_block_bytes = 2 + 16 * old_slot_bytes;
 
 comptime {
     assert(encoded_bytes == 18);

@@ -4,10 +4,8 @@ const item_data = @import("vanilla_items").item_data;
 const containers = @import("containers.zig");
 const Edit = @import("world_blocks").Edit;
 
-/// Version 3: the source an item (definition and damage). Version 2 held its hash: read, it has none.
+/// A lit furnace's record: format byte 3, its counters, its source item and its recipe.
 pub const encoded_bytes = 61;
-/// The longest a record of any version is, as reading takes it.
-pub const read_bytes = 85;
 /// No source: the recipe is not one whose result follows its input.
 pub const no_source: inventories.Item = .{ .definition = std.math.maxInt(inventories.ItemId) };
 
@@ -23,7 +21,7 @@ pub const State = struct {
 
     pub fn decode(raw: ?[]const u8) !State {
         const bytes = raw orelse return .{};
-        const version: u8 = if (bytes.len == encoded_bytes and bytes[0] == 3) 3 else if (bytes.len == read_bytes and bytes[0] == 2) 2 else return error.CorruptFurnace;
+        if (bytes.len != encoded_bytes or bytes[0] != 3) return error.CorruptFurnace;
         const self: State = .{
             .burn_left = std.mem.readInt(u32, bytes[1..5], .little),
             .burn_total = std.mem.readInt(u32, bytes[5..9], .little),
@@ -31,8 +29,8 @@ pub const State = struct {
             .duration = std.mem.readInt(u32, bytes[13..17], .little),
             .input = std.mem.readInt(i32, bytes[17..21], .little),
             .active = true,
-            .source = if (version == 3) @bitCast(std.mem.readInt(u64, bytes[21..29], .little)) else no_source,
-            .recipe = if (version == 3) bytes[29..61].* else bytes[53..85].*,
+            .source = @bitCast(std.mem.readInt(u64, bytes[21..29], .little)),
+            .recipe = bytes[29..61].*,
         };
         if (self.burn_left > self.burn_total or self.cook > self.duration) return error.CorruptFurnace;
         return self;
@@ -207,17 +205,4 @@ test "furnace persistence preserves every counter and rejects invalid state" {
     try std.testing.expectEqualDeep(original, try State.decode(&bytes));
     bytes[0] = 0xff;
     try std.testing.expectError(error.CorruptFurnace, State.decode(&bytes));
-    // Version 2 held the source's hash: read, it has none, and the rest is as it was.
-    var old: [read_bytes]u8 = @splat(0);
-    old[0] = 2;
-    std.mem.writeInt(u32, old[1..5], 5, .little);
-    std.mem.writeInt(u32, old[5..9], 9, .little);
-    std.mem.writeInt(i32, old[17..21], 3, .little);
-    @memset(old[21..53], 0xaa);
-    @memset(old[53..85], 0x55);
-    const read = try State.decode(&old);
-    try std.testing.expectEqual(no_source, read.source);
-    try std.testing.expectEqual(@as(u32, 5), read.burn_left);
-    try std.testing.expectEqual(@as(i32, 3), read.input);
-    try std.testing.expectEqualSlices(u8, old[53..85], &read.recipe);
 }

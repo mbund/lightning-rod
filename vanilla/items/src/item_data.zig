@@ -84,32 +84,11 @@ pub fn defaultId(kind: u32) inventories.Item {
     return .plain(kind);
 }
 
-/// Definitions as the store is to know them: a plain item's is the header alone, and damage is
-/// split out to the stack.
-pub const format: inventories.Format = .{ .definition = plainDefinition, .kindOf = plainKind, .split = splitDamage };
+/// Plain items as the store makes their definitions: the header alone.
+pub const format: inventories.Format = .{ .definition = plainDefinition, .kindOf = plainKind };
 
 /// The room damage takes on the wire beside a definition: its type and its value.
 pub const damage_bytes = 10;
-
-/// A definition holding a value of minecraft:damage, written into `output` without it.
-fn splitDamage(bytes: []const u8, output: []u8) ?inventories.Split {
-    const view = View.parse(bytes) catch return null;
-    var entries: [maximum_components]Component = undefined;
-    var count: usize = 0;
-    var damage: ?u32 = null;
-    var it = view.iterator();
-    while (it.next()) |entry| {
-        if (entry.key == key(.damage) and entry.value != null) {
-            damage = readDamage(entry.value.?) catch return null;
-            continue;
-        }
-        entries[count] = entry;
-        count += 1;
-    }
-    const amount = damage orelse return null;
-    const written = encode(output, view.kind, entries[0..count]) catch return null;
-    return .{ .definition = written.bytes, .damage = amount };
-}
 
 /// minecraft:damage's value: a non-negative int as a varint.
 pub fn readDamage(value: []const u8) !u32 {

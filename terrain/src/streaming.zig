@@ -3251,10 +3251,7 @@ pub const Streaming = struct {
                 const accepted = prepared: {
                     if (!snapshot.clean) break :prepared false;
                     const length = snapshot.length orelse break :prepared false;
-                    const prefix = chunks.Light.Prefix.read(buffer[0..length]) catch |err| switch (err) {
-                        error.Outdated => break :prepared false,
-                        else => return err,
-                    };
+                    const prefix = try chunks.Light.Prefix.read(buffer[0..length]);
                     if (prefix.minimum != column.minimum or prefix.count != column.count or !std.mem.eql(u8, &prefix.rules, &self.deps.lighting.rules)) break :prepared false;
                     const metadata = prefix.metadata orelse break :prepared false;
                     if (!std.mem.eql(u8, &metadata.identity, &self.classification.identity)) break :prepared false;

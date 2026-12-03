@@ -107,8 +107,6 @@ pub const ItemEntities = struct {
 
     pub const Metadata = struct {
         pub const encoded_size = 74;
-        /// Before items kept the block they stand on.
-        const encoded_size_3 = 61;
         pub fn encode(value: Metadata, output: []u8) void {
             assert(output.len == encoded_size);
             assert(value.pickup_delay <= 32767);
@@ -286,7 +284,6 @@ pub const ItemEntities = struct {
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*ItemEntities {
         const self = try allocate(allocator, io, config, deps);
-        try self.refuseOldRecords();
         try self.recover();
         return self;
     }
@@ -319,17 +316,6 @@ pub const ItemEntities = struct {
         try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));
         try self.items.register();
         return self;
-    }
-
-    /// Items kept before they were kept by column are refused, not converted: a world from
-    /// before must lose its items to start.
-    fn refuseOldRecords(self: *ItemEntities) !void {
-        var after: [1]u8 = .{0};
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 0, .before = &.{record_prefix} };
-        var key: [32]u8 = undefined;
-        var found: [1]records.ScanKey = .{.{ .key = &key }};
-        const result = try self.table.scanKeys(&cursor, &found);
-        if (result.count > 0) return error.OldItemRecords;
     }
 
     /// An item stopped ticking: a sleeper stops where its last tick left it.
@@ -936,9 +922,9 @@ pub const ItemEntities = struct {
                 // Still in memory, moved to another column since it was saved: its record was left behind.
                 if (self.items.contains(row.id)) continue;
                 const slept = row.value.len == stored_bytes;
-                if (!slept and row.value.len != record_bytes and row.value.len != entities.encoded_bytes + Metadata.encoded_size_3) return error.Corrupt;
+                if (!slept and row.value.len != record_bytes) return error.Corrupt;
                 var body = try entities.decode(row.value[0..entities.encoded_bytes]);
-                var metadata = try decode(row.value[entities.encoded_bytes..if (slept) record_bytes else row.value.len]);
+                var metadata = try decode(row.value[entities.encoded_bytes..record_bytes]);
                 if (slept) {
                     // Kept asleep: it slept on to where its run last checkpointed, or stopped.
                     const tail = Tail.decode(row.value[record_bytes..stored_bytes]);
@@ -1039,8 +1025,7 @@ pub const ItemEntities = struct {
 };
 
 fn decode(bytes: []const u8) !ItemEntities.Metadata {
-    const version: u8 = if (bytes.len == ItemEntities.Metadata.encoded_size) 4 else if (bytes.len == ItemEntities.Metadata.encoded_size_3) 3 else return error.Corrupt;
-    if (bytes[0] != version) return error.Corrupt;
+    if (bytes.len != ItemEntities.Metadata.encoded_size or bytes[0] != 4) return error.Corrupt;
     // No block under it is only for one on the ground.
     if (bytes[13] > 3 or bytes[13] == 2 or bytes[14] > 1 or bytes[39] > 1) return error.Corrupt;
     if (bytes[60] > @backingInt(ItemEntities.Stuck.powder_snow)) return error.Corrupt;
@@ -1061,10 +1046,8 @@ fn decode(bytes: []const u8) !ItemEntities.Metadata {
         .ticks_frozen = std.mem.readInt(i16, bytes[58..60], .little),
         .stuck = @fromBackingInt(@intCast(bytes[60])),
     };
-    if (version == 4) {
-        if (bytes[61] > 1) return error.Corrupt;
-        if (bytes[61] == 1) value.supporting = .{ std.mem.readInt(i32, bytes[62..66], .little), std.mem.readInt(i32, bytes[66..70], .little), std.mem.readInt(i32, bytes[70..74], .little) };
-    }
+    if (bytes[61] > 1) return error.Corrupt;
+    if (bytes[61] == 1) value.supporting = .{ std.mem.readInt(i32, bytes[62..66], .little), std.mem.readInt(i32, bytes[66..70], .little), std.mem.readInt(i32, bytes[70..74], .little) };
     if (value.pickup_delay > 32767 or value.revision == 0) return error.Corrupt;
     return value;
 }

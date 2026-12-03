@@ -273,27 +273,3 @@ test "delays run on while a column is in view and stand still while it is not, a
     try std.testing.expect(ran_total > 500 and overdue > 100 and stood > 10_000);
 }
 
-test "ticks saved with the delay they had left are read, in the order they were scheduled" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/ticks-older", .{directory.sub_path}) });
-    defer store.deinit();
-    var world: World = undefined;
-    try world.init(arena.allocator(), &store);
-    const table = records.Table.init(try store.openSpace(Ticks.id), world.ticks.deps.record_workspaces.resources);
-    try table.put("kinds", "\x09test:mark");
-    // Two at once, the second scheduled first in x, and one a tick sooner.
-    try table.put(&@as([12]u8, @splat(0)), "\x01" ++ "\x03\x00\x00\x00" ++
-        "\x32\x46\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00" ++
-        "\x31\x46\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00" ++
-        "\x34\x46\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00");
-    for (0..4) |_| try world.step();
-    try std.testing.expectEqual(@as(usize, 3), world.recorder.count);
-    for ([_]i32{ 4, 2, 1 }, [_]u64{ 2, 3, 3 }, world.recorder.runs[0..3]) |x, tick, found| {
-        try std.testing.expectEqual(x, found.x);
-        try std.testing.expectEqual(tick, found.tick);
-    }
-}

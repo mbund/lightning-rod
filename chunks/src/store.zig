@@ -19,7 +19,7 @@ const Properties = struct { table: []const u8 = &.{}, selected: u8 = 1, reads: [
 const overlay_bytes = 1 + patch.maximum;
 const section_bytes = encoding.maximum_decoded_bytes;
 const format_magic = "LRCHNK05";
-const derived_magic = "LRDER005";
+const derived_magic = "LRDER006";
 /// No cache generation reaches this value, so a store holding it has no roots yet.
 const derived_detached = std.math.maxInt(u32);
 /// Page zero holds file metadata and never a table directory.
@@ -1801,10 +1801,10 @@ pub const Store = struct {
             const bytes = destination.values[slot];
             frame.* = if (bytes) |value| common: {
                 const common_frame = delivery.Column.common(value) catch |err| {
-                    if (err != error.Outdated) self.failDerived(use, err);
+                    self.failDerived(use, err);
                     break :common null;
                 };
-                const column: light.Column = .{ .world = std.mem.readInt(u32, value[16..20], .little), .x = std.mem.readInt(i32, value[20..24], .little), .z = std.mem.readInt(i32, value[24..28], .little) };
+                const column = delivery.Column.columnOf(value);
                 if (!std.meta.eql(column, request.column)) {
                     self.failDerived(use, error.Corrupt);
                     break :common null;
@@ -1866,7 +1866,7 @@ pub const Store = struct {
         for (input, snapshots, workspace.lengths[0..input.len]) |request, *snapshot, length| {
             snapshot.length = length;
             if (length) |n| _ = light.Prefix.read(request.destination[0..n]) catch |err| {
-                if (err != error.Outdated) self.failDerived(use, err);
+                self.failDerived(use, err);
                 snapshot.length = null;
             };
         }

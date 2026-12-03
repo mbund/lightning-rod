@@ -24,23 +24,27 @@ pub const Column = struct {
 
     pub fn common(bytes: []const u8) ![]const u8 {
         if (bytes.len < header_size) return error.Corrupt;
-        if (!std.mem.eql(u8, bytes[0..4], "LRC3")) return error.Outdated;
+        if (!std.mem.eql(u8, bytes[0..4], "LRC4")) return error.Corrupt;
         const length = std.mem.readInt(u32, bytes[4..8], .little);
         if (length > light.maximum_bytes or length > bytes.len - header_size) return error.Corrupt;
         const frame = bytes[header_size..][0..length];
-        if (std.mem.readInt(u64, bytes[28..36], .little) != frameChecksum(bytes[16..28], frame)) return error.Corrupt;
+        if (std.mem.readInt(u64, bytes[24..32], .little) != frameChecksum(bytes[12..24], frame)) return error.Corrupt;
         return frame;
+    }
+
+    /// The column a bundle says it is of, its header read by `common` first.
+    pub fn columnOf(bytes: []const u8) light.Column {
+        assert(bytes.len >= header_size);
+        return .{ .world = std.mem.readInt(u32, bytes[12..16], .little), .x = std.mem.readInt(i32, bytes[16..20], .little), .z = std.mem.readInt(i32, bytes[20..24], .little) };
     }
 
     pub fn read(bytes: []const u8) !Column {
         const frame = try common(bytes);
-        // Bundles once carried records derived for a protocol after the frame. None are made now.
-        if (std.mem.readInt(u32, bytes[8..12], .little) != 0) return error.Outdated;
-        const length = std.mem.readInt(u32, bytes[12..16], .little);
+        const length = std.mem.readInt(u32, bytes[8..12], .little);
         if (length > bytes.len) return error.Incomplete;
-        if (std.mem.readInt(u64, bytes[36..44], .little) != checksum(bytes)) return error.Corrupt;
+        if (std.mem.readInt(u64, bytes[32..40], .little) != checksum(bytes)) return error.Corrupt;
         if (length != bytes.len or length != header_size + frame.len) return error.Corrupt;
-        return .{ .bytes = bytes, .frame = frame, .column = .{ .world = std.mem.readInt(u32, bytes[16..20], .little), .x = std.mem.readInt(i32, bytes[20..24], .little), .z = std.mem.readInt(i32, bytes[24..28], .little) } };
+        return .{ .bytes = bytes, .frame = frame, .column = columnOf(bytes) };
     }
 
     /// Writes the bundle of `frame` into `bytes`.
@@ -48,16 +52,15 @@ pub const Column = struct {
         assert(frame.len <= light.maximum_bytes);
         const end = header_size + frame.len;
         if (bytes.len < end) return error.NoSpaceLeft;
-        bytes[0..4].* = "LRC3".*;
+        bytes[0..4].* = "LRC4".*;
         std.mem.writeInt(u32, bytes[4..8], @intCast(frame.len), .little);
-        std.mem.writeInt(u32, bytes[8..12], 0, .little);
-        std.mem.writeInt(u32, bytes[12..16], @intCast(end), .little);
-        std.mem.writeInt(u32, bytes[16..20], column.world, .little);
-        std.mem.writeInt(i32, bytes[20..24], column.x, .little);
-        std.mem.writeInt(i32, bytes[24..28], column.z, .little);
-        std.mem.writeInt(u64, bytes[28..36], frameChecksum(bytes[16..28], frame), .little);
+        std.mem.writeInt(u32, bytes[8..12], @intCast(end), .little);
+        std.mem.writeInt(u32, bytes[12..16], column.world, .little);
+        std.mem.writeInt(i32, bytes[16..20], column.x, .little);
+        std.mem.writeInt(i32, bytes[20..24], column.z, .little);
+        std.mem.writeInt(u64, bytes[24..32], frameChecksum(bytes[12..24], frame), .little);
         @memcpy(bytes[header_size..end], frame);
-        std.mem.writeInt(u64, bytes[36..44], checksum(bytes[0..end]), .little);
+        std.mem.writeInt(u64, bytes[32..40], checksum(bytes[0..end]), .little);
         return bytes[0..end];
     }
 
@@ -67,8 +70,8 @@ pub const Column = struct {
 
     fn checksum(bytes: []const u8) u64 {
         var hash = std.hash.Wyhash.init(0x4c5244454c495645);
-        hash.update(bytes[0..36]);
-        hash.update(bytes[44..]);
+        hash.update(bytes[0..32]);
+        hash.update(bytes[40..]);
         return hash.final();
     }
 };
@@ -85,12 +88,12 @@ test "delivery bundles keep their frame and reject damage" {
     bytes[Column.header_size] ^= 1;
     try std.testing.expectError(error.Corrupt, Column.common(encoded));
     bytes[Column.header_size] ^= 1;
-    bytes[8] = 1;
-    try std.testing.expectError(error.Outdated, Column.read(encoded));
-    bytes[8] = 0;
-    bytes[40] ^= 1;
+    bytes[0] ^= 1;
     try std.testing.expectError(error.Corrupt, Column.read(encoded));
-    bytes[40] ^= 1;
+    bytes[0] ^= 1;
+    bytes[36] ^= 1;
+    try std.testing.expectError(error.Corrupt, Column.read(encoded));
+    bytes[36] ^= 1;
     _ = try Column.read(encoded);
     var tiny: [Column.header_size + 5]u8 = undefined;
     try std.testing.expectError(error.NoSpaceLeft, Column.write(&tiny, at, "shared"));

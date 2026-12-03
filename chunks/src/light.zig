@@ -18,7 +18,7 @@ pub const maximum_bytes = header_bytes + 32 + maximum_metadata + 9 * maximum_sec
 pub const algorithm_version: u32 = 7;
 pub const dependency_batch_max = records.Table.read_batch_size / 9;
 pub const frame_batch_max = records.Table.read_batch_size;
-pub const cache_header_bytes = 44;
+pub const cache_header_bytes = 40;
 pub const maximum_read_bytes = maximum_bytes + cache_header_bytes;
 pub const prefix_batch_max = records.Table.read_batch_size;
 
@@ -240,7 +240,7 @@ pub const Prefix = struct {
 
     pub fn read(bytes: []const u8) !Prefix {
         if (bytes.len < 4) return error.Corrupt;
-        if (!std.mem.eql(u8, bytes[0..4], "LRL9")) return error.Outdated;
+        if (!std.mem.eql(u8, bytes[0..4], "LRL9")) return error.Corrupt;
         if (bytes.len < prefix_bytes or bytes[40] == 0 or bytes[40] > maximum_sections or bytes[41] > 1) return error.Corrupt;
         const length = std.mem.readInt(u16, bytes[42..44], .little);
         if (length > maximum_metadata or (length != 0 and bytes.len - prefix_bytes < 32 + @as(usize, length))) return error.Corrupt;
@@ -835,7 +835,7 @@ test "stored lighting rejects invalid dimensions truncated planes and trailing d
             else => unreachable,
         }
         const frame = try workspace.finish();
-        if (case == 4) try std.testing.expectError(error.Outdated, workspace.decode(frame)) else try std.testing.expectError(error.Corrupt, workspace.decode(frame));
+        try std.testing.expectError(error.Corrupt, workspace.decode(frame));
     }
 }
 

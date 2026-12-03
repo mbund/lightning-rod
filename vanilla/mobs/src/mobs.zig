@@ -302,9 +302,7 @@ pub const Mobs = struct {
     loot_scratch: std.heap.FixedBufferAllocator,
     /// By damage type: what its tags say, and its id in the registry.
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Mobs {
-        const self = try allocate(allocator, config, deps);
-        try self.migrate();
-        return self;
+        return allocate(allocator, config, deps);
     }
 
     pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Mobs {
@@ -2163,9 +2161,7 @@ pub const Mobs = struct {
     /// A mob's record as read back, before its species is found by its entity type.
     const Saved = struct { state: MobState, entity_type: u32 };
 
-    /// The record format written. Version 1 kept cows alone, its second byte a species number,
-    /// zero for the cow, and the variant where the first kin byte goes. Version 3 added what a mob
-    /// holds after its entity type.
+    /// The record format written, its first byte. The second is 0.
     const record_version = 3;
 
     fn encode(mob: *const MobState, entity_type: u32) [encoded_size]u8 {
@@ -2205,8 +2201,7 @@ pub const Mobs = struct {
     }
 
     fn decode(entity: u64, bytes: []const u8) !Saved {
-        if (bytes.len != encoded_size or bytes[0] == 0 or bytes[0] > record_version) return error.CorruptMob;
-        const version = bytes[0];
+        if (bytes.len != encoded_size or bytes[0] != record_version) return error.CorruptMob;
         var reader = std.Io.Reader.fixed(bytes[1..]);
         if (try reader.takeByte() != 0) return error.CorruptMob;
         const uuid = try reader.takeInt(u128, .little);
@@ -2236,9 +2231,8 @@ pub const Mobs = struct {
         const held = try reader.takeByte();
         const guaranteed = try reader.takeByte();
         const never_drops = try reader.takeByte();
-        if (version < 3 and (held != 0 or guaranteed != 0 or never_drops != 0)) return error.CorruptMob;
         if (held >> 7 != 0 or guaranteed >> 6 != 0 or never_drops >> 6 != 0) return error.CorruptMob;
-        const entity_type: u32 = if (version == 1) cow_type else stored_type;
+        const entity_type: u32 = stored_type;
         for (vectors) |value| if (!std.math.isFinite(value)) return error.CorruptMob;
         if (!std.math.isFinite(yaw) or !std.math.isFinite(pitch) or !std.math.isFinite(health) or on_ground > 1) return error.CorruptMob;
         const position: [3]f64 = vectors[0..3].*;
@@ -2293,9 +2287,6 @@ pub const Mobs = struct {
         };
     }
 
-    /// The cow's entity type, which version 1 records are of.
-    const cow_type: u32 = @intCast(game_data.registry.entityId("minecraft:cow").?);
-
     /// A record read back as a mob of its species, which must be registered.
     fn restore(self: *Mobs, entity: u64, bytes: []const u8) !MobState {
         const saved = try decode(entity, bytes);
@@ -2322,8 +2313,6 @@ pub const Mobs = struct {
     /// Mobs are kept under the column each stood in when saved, so a column comes back with one
     /// scan: written as their column leaves memory and at checkpoints, read as it comes back.
     const record_prefix = 3;
-    /// Before, they were kept by id alone, and all came into memory at once.
-    const old_prefix = 1;
 
     /// Where a mob's record lies in the store, once it has been saved, and what it said there
     /// but for its random state.
@@ -2339,33 +2328,6 @@ pub const Mobs = struct {
         hash.update(bytes[0..random_bytes[0]]);
         hash.update(bytes[random_bytes[1]..]);
         return hash.final();
-    }
-
-    /// Records kept by id are moved under their columns, a scan's worth at a time.
-    fn migrate(self: *Mobs) !void {
-        while (true) {
-            var after: [9]u8 = undefined;
-            var cursor: records.ScanCursor = .{ .after = &after, .before = &.{old_prefix + 1} };
-            var keys: [16][9]u8 = undefined;
-            var values: [16][encoded_size]u8 = undefined;
-            var entries: [16]records.ScanEntry = undefined;
-            for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-            const found = try self.table.scan(&cursor, &entries);
-            if (found.count == 0) return;
-            var batch: entities.durable.Batch(encoded_size) = .{ .table = self.table };
-            var gone: [16]records.Write = undefined;
-            for (entries[0..found.count], &gone) |entry, *write| {
-                if (entry.key_len != 9 or entry.key[0] != old_prefix) return error.CorruptMob;
-                const entity = std.mem.readInt(u64, entry.key[1..9], .big);
-                // Its place alone matters here, before species register.
-                const restored = (try decode(entity, entry.value[0..entry.value_len])).state;
-                if (self.deps.worlds.get(restored.motion.world) == null) return error.CorruptMob;
-                try batch.put(entities.durable.key(record_prefix, entities.space.columnOf(restored.motion.world, restored.motion.position), entity), entry.value[0..entry.value_len]);
-                write.* = .{ .key = entry.key[0..9], .value = null };
-            }
-            try batch.flush();
-            try self.table.putBatch(gone[0..found.count]);
-        }
     }
 
     /// A column came into memory: its mobs come back from the store. One whose column left a
@@ -2401,7 +2363,7 @@ pub const Mobs = struct {
         if (self.deps.worlds.get(restored.motion.world) == null) return error.CorruptMob;
         _ = try self.insert(restored);
         const record: *const [encoded_size]u8 = value[0..encoded_size];
-        self.trackingOf(self.slotOf(entity).?).stored = .{ .column = column, .kept = true, .said = if (value[0] == record_version) said(record) else 0 };
+        self.trackingOf(self.slotOf(entity).?).stored = .{ .column = column, .kept = true, .said = said(record) };
     }
 
     /// A column left memory: its mobs are saved under it and go, told to their viewers as gone
@@ -2505,13 +2467,9 @@ test "mob records round trip" {
     const saved = try Mobs.decode(5, &bytes);
     try std.testing.expectEqual(sheep_type, saved.entity_type);
     try std.testing.expectEqual(original.kin, saved.state.kin);
-    // A version 1 record, from when cows were all there was: a cow, its variant the first byte.
+    // A record of another format is refused.
     bytes[0] = 1;
-    // Nothing was written past its random state, which ends at byte 145.
-    @memset(bytes[145..], 0);
-    const old = try Mobs.decode(5, &bytes);
-    try std.testing.expectEqual(Mobs.cow_type, old.entity_type);
-    try std.testing.expectEqual(@as(u8, 2), old.state.kin.bytes[0]);
+    try std.testing.expectError(error.CorruptMob, Mobs.decode(5, &bytes));
     const decoded = saved.state;
     try std.testing.expectEqual(original.motion.position, decoded.motion.position);
     try std.testing.expectEqual(original.living.health, decoded.living.health);
