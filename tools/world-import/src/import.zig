@@ -323,7 +323,7 @@ pub const Import = struct {
                 const dimension = self.worlds.get(column_key.world).?.dimension;
                 // The server's own way: a frame still current is kept as it is, any other baked now.
                 const hits = self.lighting.stored_hits.value();
-                switch (try self.lighting.prepareDelivery(column_key.world, column_key.x, column_key.z, dimension, .{ .urgency = .required })) {
+                switch (try self.lighting.prepareDelivery(column_key.world, column_key.x, column_key.z, dimension, .{ .urgency = .occupied })) {
                     .ready => {},
                     .pending, .deferred => return error.LightingBakeIncomplete,
                 }
