@@ -24,6 +24,8 @@ const Options = struct {
     /// Areas force loaded at once: more keeps more of the server's generation threads busy.
     flight: u32 = 6,
     heap: []const u8 = "5G",
+    /// Areas a server generates before it is stopped and a fresh one started.
+    restart: u32 = 48,
     /// The world version of the server's release, 4440 for 1.21.8: chunks of any other are refused.
     data_version: i32 = 4440,
 };
@@ -36,6 +38,7 @@ const usage =
     \\  --port PORT       Server port, RCON on the next (default 25590).
     \\  --flight AREAS    16 x 16 chunk areas loaded at once (default 6).
     \\  --heap SIZE       Java heap, as -Xmx takes it (default 5G).
+    \\  --restart AREAS   Areas a server generates before a fresh one goes on (default 48).
     \\  --data-version N  World version of the server's release (default 4440, 1.21.8).
     \\
     \\The world is DIRECTORY/world. Running again with the same seed and side goes on.
@@ -147,6 +150,8 @@ pub fn main(init: std.process.Init) !void {
             options.flight = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, flag, "--heap")) {
             options.heap = value;
+        } else if (std.mem.eql(u8, flag, "--restart")) {
+            options.restart = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, flag, "--data-version")) {
             options.data_version = try std.fmt.parseInt(i32, value, 10);
         } else {
@@ -164,6 +169,7 @@ pub fn main(init: std.process.Init) !void {
     }});
     if (options.side == 0 or options.side % area_side != 0 or options.side > 1 << 16) return error.InvalidSide;
     if (options.flight == 0 or options.flight > flight_max) return error.InvalidFlight;
+    if (options.restart == 0) return error.InvalidRestart;
     if (options.port < 1024 or options.port == 65535) return error.InvalidPort;
     const square: Square = .{ .side = options.side };
 
@@ -195,24 +201,7 @@ pub fn main(init: std.process.Init) !void {
     const log = try std.Io.Dir.cwd().createFile(io, try std.fs.path.join(allocator, &.{ output, "server.log" }), .{});
     defer log.close(io);
     const heap = try std.fmt.allocPrint(allocator, "-Xmx{s}", .{options.heap});
-    var child = try std.process.spawn(io, .{ .argv = &.{ "java", "-Xms1G", heap, "-jar", server, "nogui" }, .cwd = .{ .path = output }, .environ_map = init.environ_map, .stdin = .pipe, .stdout = .{ .file = log }, .stderr = .{ .file = log } });
-    defer if (child.id != null) child.kill(io);
-
     const address = try std.Io.net.IpAddress.parse("127.0.0.1", options.port + 1);
-    var rcon: Rcon = for (0..1440) |_| {
-        const stream = address.connect(io, .{ .mode = .stream }) catch {
-            try std.Io.sleep(io, .fromMilliseconds(250), .awake);
-            continue;
-        };
-        break .{ .stream = stream };
-    } else return error.ServerStartupTimeout;
-    defer rcon.stream.close(io);
-    try rcon.command(io, 3, password);
-    try rcon.command(io, 2, "forceload remove all");
-    inline for (.{ "randomTickSpeed 0", "doMobSpawning false", "doFireTick false", "doWeatherCycle false", "doDaylightCycle false", "doPatrolSpawning false", "doTraderSpawning false", "doInsomnia false", "doWardenSpawning false", "mobGriefing false", "spawnChunkRadius 0" }) |rule| {
-        try rcon.run(io, "gamerule {s}", .{rule});
-    }
-
     const world = try std.fs.path.join(allocator, &.{ output, "world" });
     var reader = try anvil.Reader.init(allocator, io, world, options.data_version);
     defer reader.deinit();
@@ -224,52 +213,79 @@ pub fn main(init: std.process.Init) !void {
     var resumed: usize = 0;
     const started = std.Io.Clock.awake.now(io);
     while (done < total) {
-        // Start areas until as many are in flight as asked, passing those a run before finished.
-        for (flight[0..options.flight]) |*slot| {
-            if (slot.* != null) continue;
-            while (next < total) {
-                var area: Area = .{ .index = next };
-                next += 1;
-                if (try check(&reader, square, &area)) {
-                    done += 1;
-                    resumed += 1;
+        // A server that has generated for long falls behind and runs out of heap (1.21.8 did at
+        // 182 areas with 5 GB): each one generates `restart` areas and stops, and a fresh one goes
+        // on. What was in flight is force loaded again.
+        var child = try std.process.spawn(io, .{ .argv = &.{ "java", "-Xms1G", heap, "-jar", server, "nogui" }, .cwd = .{ .path = output }, .environ_map = init.environ_map, .stdin = .pipe, .stdout = .{ .file = log }, .stderr = .{ .file = log } });
+        errdefer if (child.id != null) child.kill(io);
+        var rcon: Rcon = for (0..1440) |_| {
+            const stream = address.connect(io, .{ .mode = .stream }) catch {
+                try std.Io.sleep(io, .fromMilliseconds(250), .awake);
+                continue;
+            };
+            break .{ .stream = stream };
+        } else return error.ServerStartupTimeout;
+        defer rcon.stream.close(io);
+        try rcon.command(io, 3, password);
+        try rcon.command(io, 2, "forceload remove all");
+        inline for (.{ "randomTickSpeed 0", "doMobSpawning false", "doFireTick false", "doWeatherCycle false", "doDaylightCycle false", "doPatrolSpawning false", "doTraderSpawning false", "doInsomnia false", "doWardenSpawning false", "mobGriefing false", "spawnChunkRadius 0" }) |rule| {
+            try rcon.run(io, "gamerule {s}", .{rule});
+        }
+        for (flight[0..options.flight]) |*slot| if (slot.*) |*area| {
+            area.checks = 0;
+            const origin = square.origin(area.index);
+            try rcon.run(io, "forceload add {d} {d} {d} {d}", .{ origin[0] * 16, origin[1] * 16, (origin[0] + area_side - 1) * 16, (origin[1] + area_side - 1) * 16 });
+        };
+        var finished: usize = 0;
+        while (done < total and finished < options.restart) {
+            // Start areas until as many are in flight as asked, passing those a run before finished.
+            for (flight[0..options.flight]) |*slot| {
+                if (slot.* != null) continue;
+                while (next < total) {
+                    var area: Area = .{ .index = next };
+                    next += 1;
+                    if (try check(&reader, square, &area)) {
+                        done += 1;
+                        resumed += 1;
+                        continue;
+                    }
+                    const origin = square.origin(area.index);
+                    try rcon.run(io, "forceload add {d} {d} {d} {d}", .{ origin[0] * 16, origin[1] * 16, (origin[0] + area_side - 1) * 16, (origin[1] + area_side - 1) * 16 });
+                    slot.* = area;
+                    break;
+                }
+            }
+            try std.Io.sleep(io, .fromSeconds(3), .awake);
+            try rcon.command(io, 2, "save-all flush");
+            for (flight[0..options.flight]) |*slot| {
+                const area = if (slot.*) |*value| value else continue;
+                area.checks += 1;
+                if (!try check(&reader, square, area)) {
+                    if (area.checks == checks_max) {
+                        const origin = square.origin(area.index);
+                        std.debug.print("area at chunk {d},{d} not generated after {d} checks: {d} of 256 chunks\n", .{ origin[0], origin[1], checks_max, area.ready.count() });
+                        return error.AreaTimeout;
+                    }
                     continue;
                 }
                 const origin = square.origin(area.index);
-                try rcon.run(io, "forceload add {d} {d} {d} {d}", .{ origin[0] * 16, origin[1] * 16, (origin[0] + area_side - 1) * 16, (origin[1] + area_side - 1) * 16 });
-                slot.* = area;
-                break;
+                try rcon.run(io, "forceload remove {d} {d} {d} {d}", .{ origin[0] * 16, origin[1] * 16, (origin[0] + area_side - 1) * 16, (origin[1] + area_side - 1) * 16 });
+                slot.* = null;
+                done += 1;
+                finished += 1;
             }
+            const seconds = @as(f64, @floatFromInt(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / std.time.ns_per_s;
+            const generated: f64 = @floatFromInt((done - resumed) * area_side * area_side);
+            const rate = generated / @max(seconds, 1);
+            const left: f64 = @floatFromInt((total - done) * area_side * area_side);
+            std.debug.print("areas {d}/{d} chunks_per_second={d:.1} eta_minutes={d:.0}\n", .{ done, total, rate, if (rate > 0) left / rate / 60 else 0 });
         }
-        try std.Io.sleep(io, .fromSeconds(3), .awake);
+        try rcon.command(io, 2, "forceload remove all");
         try rcon.command(io, 2, "save-all flush");
-        for (flight[0..options.flight]) |*slot| {
-            const area = if (slot.*) |*value| value else continue;
-            area.checks += 1;
-            if (!try check(&reader, square, area)) {
-                if (area.checks == checks_max) {
-                    const origin = square.origin(area.index);
-                    std.debug.print("area at chunk {d},{d} not generated after {d} checks: {d} of 256 chunks\n", .{ origin[0], origin[1], checks_max, area.ready.count() });
-                    return error.AreaTimeout;
-                }
-                continue;
-            }
-            const origin = square.origin(area.index);
-            try rcon.run(io, "forceload remove {d} {d} {d} {d}", .{ origin[0] * 16, origin[1] * 16, (origin[0] + area_side - 1) * 16, (origin[1] + area_side - 1) * 16 });
-            slot.* = null;
-            done += 1;
-        }
-        const seconds = @as(f64, @floatFromInt(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / std.time.ns_per_s;
-        const generated: f64 = @floatFromInt((done - resumed) * area_side * area_side);
-        const rate = generated / @max(seconds, 1);
-        const left: f64 = @floatFromInt((total - done) * area_side * area_side);
-        std.debug.print("areas {d}/{d} chunks_per_second={d:.1} eta_minutes={d:.0}\n", .{ done, total, rate, if (rate > 0) left / rate / 60 else 0 });
+        // Stdin, as the stop's answer may be lost when the RCON listener closes.
+        try child.stdin.?.writeStreamingAll(io, "stop\n");
+        const term = try child.wait(io);
+        if (term != .exited or term.exited != 0) return error.ServerShutdownFailed;
     }
-    try rcon.command(io, 2, "forceload remove all");
-    try rcon.command(io, 2, "save-all flush");
-    // Stdin, as the stop's answer may be lost when the RCON listener closes.
-    try child.stdin.?.writeStreamingAll(io, "stop\n");
-    const term = try child.wait(io);
-    if (term != .exited or term.exited != 0) return error.ServerShutdownFailed;
     std.debug.print("generated {d} x {d} chunks into {s}\n", .{ options.side, options.side, world });
 }
