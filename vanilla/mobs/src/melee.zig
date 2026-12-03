@@ -6,6 +6,7 @@ const std = @import("std");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
+const player_ticks = @import("players").player_ticks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
@@ -82,6 +83,7 @@ pub const Melee = struct {
         client: *ClientRegistries,
         damage: *PlayerDamage,
         replication: *Replication,
+        player_ticks: *player_ticks.PlayerTicks,
     };
     /// What enchantment effects may allocate while working out one attack.
     const scratch_bytes = 16 * 1024;
@@ -127,13 +129,15 @@ pub const Melee = struct {
             .player_type = @intCast(game_data.registry.entityId("minecraft:player").?),
             .mace = @intCast(game_data.registry.itemId("minecraft:mace").?),
         };
+        // Player.tick counts up attackStrengthTicker, as the player's connection ticks.
+        try deps.player_ticks.on(.connection, .init(Melee, self, turn));
         return self;
     }
 
     /// Player.tick's attack strength: it climbs every tick and starts over when the kind of item
     /// in the main hand changes. Only a different stack is looked into.
-    pub fn tick(self: *Melee) !void {
-        for (self.deps.players.activeSlots()) |slot| {
+    pub fn turn(self: *Melee, slots: []const usize) !void {
+        for (slots) |slot| {
             const player = &self.deps.players.records[slot];
             const handle = player.handle orelse continue;
             const strength = &self.strengths[slot];

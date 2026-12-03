@@ -44,7 +44,7 @@ test "creative replacements persist exact packet prefixes without inventing a cu
             };
             for (0..@min(received, 2)) |index| {
                 try fixture.creative.apply(0, actions[index ^ @intFromBool(reverse)]);
-                try fixture.creative.tick();
+                try fixture.creative.turn(fixture.players.activeSlots());
             }
             if (received == 3) {
                 try fixture.creative.apply(0, .{ .creative_slot = .{ .slot = 36, .item = null } });

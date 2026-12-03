@@ -54,7 +54,7 @@ comptime {
     _ = &spawn_eggs.SpawnEggs.init;
     _ = &mob_interaction.MobInteraction.init;
     _ = &melee.Melee.init;
-    _ = &melee.Melee.tick;
+    _ = &melee.Melee.turn;
     _ = &projectiles.Projectiles.init;
     _ = &projectiles.Projectiles.tickRun;
     _ = &ranged.Ranged.init;

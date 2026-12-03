@@ -10,6 +10,7 @@ const item_packets = @import("vanilla_items").item_packets;
 const PlayerInventory = @import("player_inventory.zig").PlayerInventory;
 const Items = @import("vanilla_items").items.Items;
 const Players = @import("players").players.Players;
+const player_ticks = @import("players").player_ticks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Input = @import("players").input.Input;
 
@@ -27,6 +28,7 @@ pub const CreativeInventory = struct {
         packets: *packets.Packets,
         inventories: *inventories.Inventories,
         items: *Items,
+        player_ticks: *player_ticks.PlayerTicks,
     };
     pub const Action = union(enum) { creative_slot: struct { slot: i16, item: ?item_packets.Incoming }, dig: minecraft.Dig };
     deps: Dependencies,
@@ -41,6 +43,8 @@ pub const CreativeInventory = struct {
         };
         try deps.input.on(.set_creative_slot, self, onCreativeSlot);
         try deps.players.observeDig(self, onDig);
+        // ServerPlayer.tick sends what changed in its inventory, at its place among entities.
+        try deps.player_ticks.on(.entity, .init(CreativeInventory, self, turn));
         return self;
     }
 
@@ -143,10 +147,10 @@ pub const CreativeInventory = struct {
         state.dirty &= ~accepted;
     }
 
-    pub fn tick(self: *CreativeInventory) !void {
+    pub fn turn(self: *CreativeInventory, slots: []const usize) !void {
         const menu = self.deps.inventory;
         const service = self.deps.sessions;
-        connections: for (self.deps.players.activeSlots()) |player_index| {
+        connections: for (slots) |player_index| {
             const player = &self.deps.players.records[player_index];
             const state = &menu.states[player_index];
             const handle = player.handle orelse continue;
