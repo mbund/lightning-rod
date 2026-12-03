@@ -21,6 +21,7 @@ const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const Input = @import("players").input.Input;
 const Items = @import("vanilla_items").items.Items;
 const EquipmentSlots = @import("vanilla_items").item_properties.EquipmentSlots;
+const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 
 pub const InventoryFixture = struct {
     definitions: definition_provider.Dependencies,
@@ -115,7 +116,10 @@ pub const InventoryFixture = struct {
             .inventories = ownership,
             .items = items,
         });
-        const menus = try InventoryMenus.init(allocator, .{ .containers = undefined, .inventory = menu, .input = input, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service });
+                // Turns are taken by hand here: the handlers are only kept.
+        const turns = try allocator.create(PlayerTicks);
+        turns.* = .{ .deps = .{ .players = players }, .joined = &.{} };
+        const menus = try InventoryMenus.init(allocator, .{ .containers = undefined, .inventory = menu, .input = input, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service, .player_ticks = turns });
         // Items kept near the player come back into memory, as the item tick would bring them.
         for (0..5) |x| for (0..5) |z| try bodies.columnsChanged(&.{.{ .world = world, .x = @as(i32, @intCast(x)) - 2, .z = @as(i32, @intCast(z)) - 2 }}, &.{});
         return .{ .definitions = gameplay_definitions, .service = service, .input = input, .players = players, .player_states = player_states, .world_border = world_border, .ownership = ownership, .items = items, .menu = menu, .menus = menus, .creative = creative, .bodies = bodies, .dropped = dropped };

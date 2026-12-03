@@ -50,6 +50,7 @@ fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage {
         .using = try ItemUsing.init(allocator, .{ .players = fixture.players, .player_states = fixture.player_states, .inventories = fixture.ownership, .items = fixture.items, .actions = try ItemActions.init(allocator, .{}, .{ .player_states = fixture.player_states, .items = fixture.items }), .cooldowns = cooldowns, .player_ticks = turns }),
         .cooldowns = cooldowns,
         .difficulty = try Difficulty.allocate(allocator, .{}, .{ .players = fixture.players, .storage = undefined }),
+        .player_ticks = turns,
     });
 }
 

@@ -10,6 +10,7 @@ const minecraft = @import("minecraft_model");
 const packets = @import("minecraft_packets");
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const Players = @import("players").players.Players;
+const player_ticks = @import("players").player_ticks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Input = @import("players").input.Input;
 const Items = @import("vanilla_items").items.Items;
@@ -30,6 +31,7 @@ pub const InventoryMenus = struct {
         items: *Items,
         packets: *packets.Packets,
         sessions: *sessions.Service,
+        player_ticks: *player_ticks.PlayerTicks,
     };
     const Action = union(enum) { inventory_click: minecraft.InventoryClick, dig: minecraft.Dig };
     deps: Dependencies,
@@ -40,6 +42,8 @@ pub const InventoryMenus = struct {
         try deps.input.on(.window_click, self, onClick);
         try deps.input.on(.close_window, self, onClose);
         try deps.players.observeDig(self, onDig);
+        // ServerPlayer.tick sends what changed in its menu, at its place among entities.
+        try deps.player_ticks.on(.entity, .init(InventoryMenus, self, turn));
         return self;
     }
 
@@ -156,10 +160,10 @@ pub const InventoryMenus = struct {
         }
     }
 
-    pub fn tick(self: *InventoryMenus) !void {
+    fn turn(self: *InventoryMenus, slots: []const usize) !void {
         const menu = self.deps.inventory;
         const service = self.deps.sessions;
-        connections: for (self.deps.players.activeSlots()) |player_index| {
+        connections: for (slots) |player_index| {
             const player = &self.deps.players.records[player_index];
             const state = &menu.states[player_index];
             const handle = player.handle orelse continue;

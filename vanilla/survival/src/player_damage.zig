@@ -9,6 +9,7 @@ const std = @import("std");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
+const player_ticks = @import("players").player_ticks;
 const Player = @import("players").player_state.Player;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
@@ -61,6 +62,7 @@ pub const PlayerDamage = struct {
         using: *ItemUsing,
         cooldowns: *ItemCooldowns,
         difficulty: *Difficulty,
+        player_ticks: *player_ticks.PlayerTicks,
     };
 
     /// What hurts a player.
@@ -137,6 +139,8 @@ pub const PlayerDamage = struct {
             .player_type = @intCast(game_data.registry.entityId("minecraft:player").?),
             .elytra = @intCast(game_data.registry.itemId("minecraft:elytra").?),
         };
+        // LivingEntity.baseTick and the health doTick sends, as the player's connection ticks.
+        try deps.player_ticks.on(.connection, .init(PlayerDamage, self, turn));
         return self;
     }
 
@@ -467,8 +471,8 @@ pub const PlayerDamage = struct {
 
     /// Ticks invulnerability down, burns, hurts players outside the world border, and sends what
     /// this tick's hits showed.
-    pub fn tick(self: *PlayerDamage) !void {
-        for (self.deps.players.activeSlots()) |slot| {
+    fn turn(self: *PlayerDamage, slots: []const usize) !void {
+        for (slots) |slot| {
             const player = &self.deps.players.records[slot];
             if (player.handle == null or player.stage != .ready) continue;
             const living = self.livingOf(slot);
