@@ -148,11 +148,7 @@ pub const Loader = struct {
         if (!complete[0]) return false;
         defer self.client.chunks.releaseMany(leases[0..count]);
         for (leases[0..count], slot.sections[0..count], slot.biomes[0..count], slot.spaces[0..count]) |lease, *section, *biomes, *space| {
-            const view = lease.view();
-            section.* = if (view == .uniform) .{ .blocks = .{ .uniform = view.uniform } } else section: {
-                for (0..sections_module.cells / 16) |row| self.states[row * 16 ..][0..16].* = view.row(@intCast(row));
-                break :section self.packer.pack(&self.states, space);
-            };
+            section.* = self.pack(lease.view(), space);
             biomes.* = if (lease.biomes()) |found| cells: {
                 var cells: [encoding.biome_cells]u16 = undefined;
                 for (&cells, 0..) |*cell, at| cell.* = found.get(@intCast(at));
@@ -160,5 +156,35 @@ pub const Loader = struct {
             } else null;
         }
         return true;
+    }
+
+    /// A stored section as the tick keeps it. A stored palette of up to 256 states is the table's
+    /// own, its ranks read from the bit planes as they are. Anything else is packed from its states.
+    pub fn pack(self: *Loader, view: chunks.View, space: *Packed.Space) Packed {
+        switch (view) {
+            .uniform => |state| return .{ .blocks = .{ .uniform = state } },
+            .palette => |stored| {
+                const count = stored.paletteCount();
+                if (count == 1) return .{ .blocks = .{ .uniform = stored.state(0) } };
+                if (count <= 16) {
+                    space.four.palette = @splat(0);
+                    for (space.four.palette[0..count], 0..) |*state, rank| state.* = stored.state(rank);
+                    for (0..sections_module.cells / 64) |group| space.four.words[group * 4 ..][0..4].* = stored.nibbles(@intCast(group));
+                    return .{ .blocks = .{ .four = &space.four }, .palette = @intCast(count) };
+                }
+                if (count <= 256) {
+                    space.eight.palette = @splat(0);
+                    for (space.eight.palette[0..count], 0..) |*state, rank| state.* = stored.state(rank);
+                    for (0..sections_module.cells / 32) |group| {
+                        const ranks = stored.ranks(@intCast(group));
+                        for (space.eight.bytes[group * 32 ..][0..32], ranks) |*byte, rank| byte.* = @intCast(rank);
+                    }
+                    return .{ .blocks = .{ .eight = &space.eight }, .palette = @intCast(count) };
+                }
+            },
+            .dense => {},
+        }
+        for (0..sections_module.cells / 16) |row| self.states[row * 16 ..][0..16].* = view.row(@intCast(row));
+        return self.packer.pack(&self.states, space);
     }
 };

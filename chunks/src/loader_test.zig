@@ -137,3 +137,27 @@ test "what is asked for after an edit has it" {
     world.loader.release(first);
     world.loader.release(second);
 }
+
+test "stored palettes come in as the tables they fit, with every cell where it was" {
+    const loader = try testing.allocator.create(Loader);
+    defer testing.allocator.destroy(loader);
+    loader.packer = .{};
+    const space = try testing.allocator.create(chunks.section_tables.Packed.Space);
+    defer testing.allocator.destroy(space);
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    var dense: [chunks.encoding.dense_block_bytes]u8 = undefined;
+    var stored: [chunks.encoding.maximum_decoded_bytes]u8 = undefined;
+    var states: [4096]u16 = undefined;
+    for ([_]u16{ 2, 3, 16, 17, 100, 256, 257, 1000 }) |distinct| {
+        for (&states, 0..) |*state, cell| state.* = 7 + if (cell < distinct) @as(u16, @intCast(cell)) else random.uintLessThan(u16, distinct);
+        dense[0] = 1;
+        for (states, 0..) |state, cell| std.mem.writeInt(u16, dense[1 + cell * 2 ..][0..2], state, .little);
+        const encoded = try chunks.encoding.encode(&dense, &stored);
+        const view: chunks.View = if (encoded[0] == 2) .{ .palette = try chunks.encoding.Packed.init(encoded) } else .{ .dense = encoded[1..8193] };
+        const section = loader.pack(view, space);
+        const width: std.meta.Tag(chunks.section_tables.Cells) = if (distinct <= 16) .four else if (distinct <= 256) .eight else .sixteen;
+        try testing.expectEqual(width, std.meta.activeTag(section.blocks));
+        for (states, 0..) |state, cell| try testing.expectEqual(state, section.blocks.get(@intCast(cell)));
+    }
+}
