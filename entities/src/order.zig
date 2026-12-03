@@ -50,6 +50,12 @@ pub const Order = struct {
     sleepers_count: usize = 0,
     /// Passes begun.
     tick: u32 = 0,
+    /// Members of kinds without a table, as players are, in place order: places only rise, so each
+    /// joins at the end. One gone stays until the tick's end, passed over as any gone is.
+    bare: Array(Entry),
+    bare_count: usize = 0,
+    /// The pass's place among them.
+    bare_at: usize = 0,
 
     pub const max_tables = 16;
     /// Ticks a sleeper stays among the ticking before its row goes dormant.
@@ -62,7 +68,7 @@ pub const Order = struct {
     const PassState = struct { end: u64, last: u64 = 0, floor: u64 = 0 };
 
     pub fn init(allocator: std.mem.Allocator, pool: *pool_module.Pool, directory: *Directory) !Order {
-        return .{ .directory = directory, .late = try .init(allocator, pool), .sleepers = try .init(allocator, pool) };
+        return .{ .directory = directory, .late = try .init(allocator, pool), .sleepers = try .init(allocator, pool), .bare = try .init(allocator, pool) };
     }
 
     /// A kind's entities have their rows in `core`.
@@ -118,7 +124,13 @@ pub const Order = struct {
         self.next += 1;
         self.member_count += 1;
         self.awake_count += 1;
-        if (self.coreOf(slot)) |core| _ = try core.comeBack(slot);
+        if (self.coreOf(slot)) |core| {
+            _ = try core.comeBack(slot);
+        } else {
+            try self.bare.ensure(self.bare_count + 1);
+            self.bare.at(self.bare_count).* = .{ .sequence = entry.sequence, .id = entry.id, .kind = entry.kind, .slot = slot };
+            self.bare_count += 1;
+        }
         return entry.sequence;
     }
 
@@ -260,6 +272,7 @@ pub const Order = struct {
         assert(self.pass == null);
         self.tick +%= 1;
         self.pass = .{ .end = self.next - 1 };
+        self.bare_at = 0;
         for (self.walked[0..self.walked_count]) |core| core.beginPass();
     }
 
@@ -290,16 +303,25 @@ pub const Order = struct {
                     break;
                 }
             }
-            const core = best_core orelse return null;
+            const bare = self.bare_at < self.bare_count and self.bare.at(self.bare_at).sequence < best_sequence;
+            if (bare) best_sequence = self.bare.at(self.bare_at).sequence;
+            if (best_core == null and !bare) return null;
             if (best_sequence > pass.end) return null;
             var slot: u32 = undefined;
             var id: Id = undefined;
-            if (best_woken) {
+            if (bare) {
+                const member = self.bare.at(self.bare_at).*;
+                self.bare_at += 1;
+                slot = member.slot;
+                id = member.id;
+            } else if (best_woken) {
+                const core = best_core.?;
                 const woken = core.wakingHead().?;
                 core.takeWakingHead();
                 slot = woken.slot;
                 id = woken.id;
             } else {
+                const core = best_core.?;
                 const found = core.head().?;
                 core.takeHead();
                 slot = found.slot;
@@ -319,6 +341,16 @@ pub const Order = struct {
 
     /// At the tick's end, before the tables are maintained: those asleep long enough go dormant.
     pub fn endTick(self: *Order) void {
+        // Those gone, or placed again since, go from among the members without a table.
+        var kept: usize = 0;
+        for (0..self.bare_count) |at| {
+            const member = self.bare.at(at).*;
+            const entry = self.directory.entry(member.slot);
+            if (entry.id != member.id or entry.sequence != member.sequence) continue;
+            self.bare.at(kept).* = member;
+            kept += 1;
+        }
+        self.bare_count = kept;
         while (self.sleepers_at < self.sleepers_count) {
             const sleeper = self.sleepers.at(self.sleepers_at).*;
             if (self.tick -% sleeper.since < doze_ticks) break;
@@ -678,4 +710,30 @@ test "random joins, leaves, sleeps and wakes keep the pass in place order and th
             try testing.expectEqual(@as(u8, @truncate(index + 1)), row.field("wide")[299]);
         }
     }
+}
+
+test "members of a kind without a table take their places among those with one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(arena.allocator());
+    // Kind 1 has no table, as players have none.
+    var bare_slots: [3]u32 = undefined;
+    for (1..10) |entity| {
+        if (entity % 3 == 0) {
+            const slot = try fixture.directory.add(100 + entity, 1);
+            bare_slots[entity / 3 - 1] = slot;
+            _ = try fixture.order.joinSlot(slot);
+        } else try fixture.join(entity);
+    }
+    var ids: [16]Id = undefined;
+    try testing.expectEqualSlices(Id, &.{ 1, 2, 103, 4, 5, 106, 7, 8, 109 }, try fixture.passIds(&ids));
+    // One goes, and comes back last; another goes for good.
+    fixture.order.leaveSlot(bare_slots[0]);
+    fixture.order.leaveSlot(bare_slots[1]);
+    try testing.expectEqualSlices(Id, &.{ 1, 2, 4, 5, 7, 8, 109 }, try fixture.passIds(&ids));
+    _ = try fixture.order.joinSlot(bare_slots[0]);
+    try testing.expectEqualSlices(Id, &.{ 1, 2, 4, 5, 7, 8, 109, 103 }, try fixture.passIds(&ids));
+    // Those gone are no longer held.
+    try testing.expectEqual(@as(usize, 2), fixture.order.bare_count);
 }
