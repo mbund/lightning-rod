@@ -405,12 +405,14 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
                 var open_cursors: usize = 0;
                 var setting_up: usize = 0;
                 var missing_players: usize = 0;
-                const radius = simulation.get(Streaming).deliveryRadius();
-                const side: usize = @intCast(2 * radius + 1);
-                // A column is missing while a player has not been sent it inside the delivery radius.
+                const delivery_radius = simulation.get(Streaming).deliveryRadius();
+                const side: usize = @intCast(2 * delivery_radius + 1);
+                // A column is missing while a player has not been sent it inside its view. Columns
+                // of the prefetch band past it are sent too, but are not visible.
                 for (players.activeSlots()) |slot| {
                     const record = &players.records[slot];
                     const center = snapshot.viewCenter(slot);
+                    const radius = @min(snapshot.streams[slot].view_distance, snapshot.radius);
                     const actual_x: i32 = @intFromFloat(@floor(record.position.x / 16));
                     const actual_z: i32 = @intFromFloat(@floor(record.position.z / 16));
                     center_lag += @max(@abs(actual_x - center.x), @abs(actual_z - center.z));
