@@ -128,6 +128,7 @@ pub const Cow = @import("vanilla_cow").Cow;
 pub const Sheep = @import("vanilla_sheep").Sheep;
 pub const Skeleton = @import("vanilla_skeleton").Skeleton;
 pub const SleepDebug = @import("vanilla_debug").SleepDebug;
+pub const MovementChecks = @import("vanilla_debug").MovementChecks;
 pub const difficulty = @import("vanilla_difficulty");
 pub const Difficulty = difficulty.Difficulty;
 pub const DifficultyCommands = difficulty.DifficultyCommands;

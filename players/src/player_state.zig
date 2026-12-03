@@ -20,6 +20,9 @@ pub const Stage = enum {
 /// slot beside it.
 pub const Player = struct {
     handle: ?sessions.Handle = null,
+    /// Whether its moves are checked as vanilla checks them ("moved too quickly", into a block).
+    /// Turned off by /movementchecks for a client that moves faster than vanilla lets it.
+    movement_checks: bool = true,
     uuid: u128 = 0,
     world: u32 = 0,
     teleport_id: i32 = 1,

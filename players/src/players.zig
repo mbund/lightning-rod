@@ -38,7 +38,8 @@ pub const Players = struct {
         spawn: ?minecraft.Position = null,
         spawn_for_player: ?*const fn (*const Player) minecraft.Position = null,
         dig_observers: usize = 16,
-        /// Whether a move too far for a tick is put back, as vanilla's "moved too quickly". Test
+        /// Whether moves are checked: one too far for a tick ("moved too quickly") or into a block
+        /// is put back, as vanilla. A player may turn its own off (Player.movement_checks). Test
         /// clients that place themselves where they please turn it off.
         quick_moves_put_back: bool = true,
     };
@@ -727,7 +728,7 @@ pub const Players = struct {
             if (self.movement_observer) |observer| try observer.vtable.call(observer.context, handle, accepted);
             return;
         }
-        if (accepted.position != null and player.first_good != null and self.config.quick_moves_put_back) {
+        if (accepted.position != null and player.first_good != null and self.config.quick_moves_put_back and player.movement_checks) {
             const position = accepted.position.?;
             const first_good = player.first_good.?;
             // handleMovePlayer: a move longer than ten blocks a move packet this tick, from where
@@ -1470,6 +1471,14 @@ test "a move too far from where the tick began is put back, as vanilla's moved t
     try players.applyMovement(handle, .{ .position = .{ .x = 25, .y = 65 + 10.5, .z = 0.5 }, .on_ground = true, .horizontal_collision = false });
     try std.testing.expectEqual(@as(f64, 65), records[0].position.y);
     try std.testing.expectEqual(Players.Stage.teleport, records[0].stage);
+    // A player that turned its checks off has the same step taken as sent.
+    records[0].stage = .ready;
+    records[0].first_good = records[0].position;
+    records[0].move_packets = 0;
+    records[0].movement_checks = false;
+    try players.applyMovement(handle, .{ .position = .{ .x = 25, .y = 65 + 10.5, .z = 0.5 }, .on_ground = true, .horizontal_collision = false });
+    try std.testing.expectEqual(@as(f64, 75.5), records[0].position.y);
+    try std.testing.expectEqual(Players.Stage.ready, records[0].stage);
 }
 
 test "lifecycle batches preserve saved state and leave rejoin ordering" {

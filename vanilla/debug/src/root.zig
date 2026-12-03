@@ -114,3 +114,44 @@ comptime {
     _ = &SleepDebug.init;
     _ = &SleepDebug.tick;
 }
+
+/// `/movementchecks`: the player who asks it has its moves taken as sent, unchecked for "moved too
+/// quickly" and for moving into blocks, as a fast fly mod needs. Asked again, they are checked
+/// again. Until the player leaves: it joins checked.
+pub const MovementChecks = struct {
+    pub const id = "lightning_rod:movement_checks";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct {
+        commands: *commands.Commands,
+        players: *Players,
+    };
+
+    pub const permission: commands.Permission = .{ .name = "lightning_rod.command.movementchecks", .description = "Turn the checks of your own moves off or on" };
+
+    deps: Dependencies,
+
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*MovementChecks {
+        const self = try allocator.create(MovementChecks);
+        self.* = .{ .deps = deps };
+        _ = try deps.commands.register(self, commands.leaf(MovementChecks, NoArguments, .{
+            .name = "movementchecks",
+            .description = "Turn the checks of your own moves off or on",
+            .permission = &permission,
+            .handler = toggle,
+            .arguments = .{},
+        }));
+        return self;
+    }
+
+    const NoArguments = struct {};
+
+    fn toggle(self: *MovementChecks, context: commands.Context, _: NoArguments) anyerror!void {
+        const player = self.deps.players.find(context.sender) orelse return error.UnknownPlayer;
+        player.movement_checks = !player.movement_checks;
+        context.reply(if (player.movement_checks) "Movement checks on: moves too fast or into blocks are put back" else "Movement checks off: your moves are taken as sent");
+    }
+};
+
+comptime {
+    _ = &MovementChecks.init;
+}
