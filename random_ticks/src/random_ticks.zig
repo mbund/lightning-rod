@@ -341,7 +341,7 @@ pub const RandomTicks = struct {
             section.* = .{ .cells = loaded.view(found).blocks };
         }
         assert(sections[layer.neighbour(0, 0, 0)] != null);
-        const count = try self.deps.registry.layer.evaluate(self.workspace, &sections, &self.recount_mask);
+        const count = self.deps.registry.layer.evaluate(self.workspace, &sections, &self.recount_mask);
         self.setCount(index, offset, count, self.cursor);
         if (count != 0) {
             const slot = self.column_states[index].slots[offset];

@@ -1086,23 +1086,23 @@ pub const Chunks = struct {
         return opened;
     }
 
+    /// A batch of each queue a poll, so what the terrain thread does besides takes its turn
+    /// between batches however many columns are asked for at once.
     fn answerTopologies(self: *Chunks) bool {
         var answered = false;
         var cursor = self.topologies;
         while (cursor) |queue| : (cursor = queue.next) {
-            while (true) {
-                const count = queue.claim(&queue.claimed);
-                if (count == 0) break;
-                const columns = queue.claimed[0..count];
-                const answers = queue.found[0..count];
-                // A failed read is answered too, so the asker may try again.
-                self.countColumns(queue, columns, answers) catch |err| {
-                    std.log.warn("event=topology_count_failed reason={t}", .{err});
-                    for (answers, columns) |*result, column| result.* = .{ .column = column, .result = .unavailable };
-                };
-                queue.answer(answers, queue.found_masks[0..count]);
-                answered = true;
-            }
+            const count = queue.claim(&queue.claimed);
+            if (count == 0) continue;
+            const columns = queue.claimed[0..count];
+            const answers = queue.found[0..count];
+            // A failed read is answered too, so the asker may try again.
+            self.countColumns(queue, columns, answers) catch |err| {
+                std.log.warn("event=topology_count_failed reason={t}", .{err});
+                for (answers, columns) |*result, column| result.* = .{ .column = column, .result = .unavailable };
+            };
+            queue.answer(answers, queue.found_masks[0..count]);
+            answered = true;
         }
         return answered;
     }
@@ -1158,75 +1158,123 @@ pub const Chunks = struct {
         if (count != 0) _ = self.cache.backend.store.putColumnRecords(.layer, written[0..count], writes[0..count]);
     }
 
-    /// Terrain thread. Finds what acts in each section of a column, reading the sections around
-    /// from memory where they are there and from the store elsewhere. Absent sections hold air.
-    /// False when a section it needs is still being generated.
+    /// Terrain thread. Finds what acts in each section of a column. Each section around is read
+    /// once, from memory where it is there and from the store elsewhere, and classified once for
+    /// every section it borders. Absent sections hold air. False when a section it needs is
+    /// still being generated.
     fn countColumn(self: *Chunks, queue: *topology.Topology, column: topology.Column, result: *topology.Answer, masks: *[topology.sections_max]topology.Mask) !bool {
+        const all: u32 = @truncate((@as(u64, 1) << @intCast(column.count)) - 1);
+        // The nine columns are numbered as `layer.neighbour` numbers them in its lowest level.
+        const center = layer.neighbour(0, -1, 0);
+        queue.present = @splat(0);
+        // The palettes of the column's own sections say which act, and which of those read the
+        // sections around.
+        if (!try self.classifyAround(queue, column, &.{center}, all, .held)) return false;
+        var acting: u32 = 0;
+        var spreading: u32 = 0;
         for (0..column.count) |offset| {
-            const y = column.minimum + @as(i32, @intCast(offset));
-            var around: layer.Neighbourhood = @splat(null);
-            if (!try self.readAround(queue, column, y, &.{layer.neighbour(0, 0, 0)}, &around)) return false;
-            const wanted = try queue.layer.candidates(around[layer.neighbour(0, 0, 0)]);
+            const wanted = queue.layer.candidatesOf(queue.held[offset]);
             if (wanted.rules == 0) continue;
-            if (wanted.neighbours) {
-                var others: [26]usize = undefined;
-                var count: usize = 0;
-                for (0..27) |place| {
-                    if (place == layer.neighbour(0, 0, 0)) continue;
-                    others[count] = place;
-                    count += 1;
-                }
-                if (!try self.readAround(queue, column, y, others[0..count], &around)) return false;
+            acting |= @as(u32, 1) << @intCast(offset);
+            if (wanted.neighbours) spreading |= @as(u32, 1) << @intCast(offset);
+        }
+        // Those that act are classified whole, with one above and below each that reads around.
+        const own = (acting | spreading << 1 | spreading >> 1) & all;
+        if (!try self.classifyAround(queue, column, &.{center}, own, .sets)) return false;
+        // The eight columns beside it, from a section below each that reads around to one above.
+        const beside = (spreading | spreading << 1 | spreading >> 1) & all;
+        if (beside != 0 and !try self.classifyAround(queue, column, &.{ 0, 1, 2, 3, 5, 6, 7, 8 }, beside, .sets)) return false;
+        while (acting != 0) : (acting &= acting - 1) {
+            const offset = @ctz(acting);
+            var around: layer.Neighbourhood = @splat(null);
+            for (&around, 0..) |*section, place| {
+                const level = @as(i32, offset) + @as(i32, @intCast(place / 9)) - 1;
+                if (level < 0 or level >= column.count) continue;
+                section.* = queue.source(place % 9, @intCast(level));
             }
-            const acting = try queue.layer.evaluate(queue.workspace, &around, &masks[result.masks]);
-            result.counts[offset] = acting;
-            if (acting != 0) result.masks += 1;
+            const count = queue.layer.evaluate(queue.workspace, &around, &masks[result.masks]);
+            result.counts[offset] = count;
+            if (count != 0) result.masks += 1;
         }
         return true;
     }
 
-    /// Reads the sections at `places` around the section at `y` of `column` into the
-    /// topology's buffers. False when one is still being generated.
-    fn readAround(self: *Chunks, queue: *topology.Topology, column: topology.Column, y: i32, places: []const usize, around: *layer.Neighbourhood) !bool {
-        var keys: [27][16]u8 = undefined;
-        var reads: [27]records.Get = undefined;
-        var slots: [27]usize = undefined;
-        var lengths: [27]?usize = undefined;
-        var stored: usize = 0;
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            try self.collectGenerated();
-            for (places) |place| {
-                const section_y = y + @as(i32, @intCast(place / 9)) - 1;
-                if (section_y < column.minimum or section_y >= column.minimum + @as(i32, column.count)) continue;
-                // Columns past the edge of the coordinate range hold air.
-                const x = std.math.add(i32, column.x, @as(i32, @intCast(place % 3)) - 1) catch continue;
-                const z = std.math.add(i32, column.z, @as(i32, @intCast(place / 3 % 3)) - 1) catch continue;
-                const key = encodeKey(.{ .world = column.world, .x = x, .y = section_y, .z = z });
-                if (self.cache.lookup.get(&key)) |slot| {
-                    if (self.generating[slot] != null) return false;
-                    if (self.cache.entries[slot].loaded) {
-                        // Memory holds the section as it is now, edits included.
-                        const lease = self.cache.pin(slot);
-                        defer lease.release();
-                        if (lease.read()) |bytes| {
-                            @memcpy(queue.around_bytes[place][0..bytes.len], bytes);
-                            around[place] = .{ .encoded = queue.around_bytes[place][0..bytes.len] };
-                        }
+    /// Reads the sections at `levels` of the columns at `places` around `column`, by
+    /// `layer.neighbour` within a level, as many at once as the topology has buffers for, and
+    /// classifies them whole or finds the sets their palettes hold. False when one is still
+    /// being generated.
+    fn classifyAround(self: *Chunks, queue: *topology.Topology, column: topology.Column, places: []const usize, levels: u32, comptime found_as: enum { held, sets }) !bool {
+        if (found_as == .held) {
+            // An absent section holds air.
+            const air = queue.layer.properties[0] & queue.layer.used;
+            var each = levels;
+            while (each != 0) : (each &= each - 1) queue.held[@ctz(each)] = air;
+        }
+        const buffers = queue.read_bytes.len;
+        var keys: [buffers][16]u8 = undefined;
+        var reads: [buffers]records.Get = undefined;
+        var asked: [buffers]usize = undefined;
+        var found: [buffers]?usize = undefined;
+        var wanted: [buffers]struct { place: usize, offset: usize } = undefined;
+        var lengths: [buffers]?usize = undefined;
+        var next_place: usize = 0;
+        var remaining = levels;
+        while (next_place < places.len) {
+            var held: usize = 0;
+            var stored: usize = 0;
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                try self.collectGenerated();
+                while (held < buffers and next_place < places.len) {
+                    if (remaining == 0) {
+                        next_place += 1;
+                        remaining = levels;
                         continue;
                     }
+                    const offset = @ctz(remaining);
+                    remaining &= remaining - 1;
+                    const place = places[next_place];
+                    // Columns past the edge of the coordinate range hold air.
+                    const x = std.math.add(i32, column.x, @as(i32, @intCast(place % 3)) - 1) catch continue;
+                    const z = std.math.add(i32, column.z, @as(i32, @intCast(place / 3)) - 1) catch continue;
+                    const key = encodeKey(.{ .world = column.world, .x = x, .y = column.minimum + @as(i32, offset), .z = z });
+                    wanted[held] = .{ .place = place, .offset = offset };
+                    if (self.cache.lookup.get(&key)) |slot| {
+                        if (self.generating[slot] != null) return false;
+                        if (self.cache.entries[slot].loaded) {
+                            // Memory holds the section as it is now, edits included.
+                            const lease = self.cache.pin(slot);
+                            defer lease.release();
+                            lengths[held] = if (lease.read()) |bytes| copied: {
+                                @memcpy(queue.read_bytes[held][0..bytes.len], bytes);
+                                break :copied bytes.len;
+                            } else null;
+                            held += 1;
+                            continue;
+                        }
+                    }
+                    keys[stored] = key;
+                    reads[stored] = .{ .key = &keys[stored], .destination = &queue.read_bytes[held] };
+                    asked[stored] = held;
+                    stored += 1;
+                    held += 1;
                 }
-                keys[stored] = key;
-                reads[stored] = .{ .key = &keys[stored], .destination = &queue.around_bytes[place] };
-                slots[stored] = place;
-                stored += 1;
             }
-        }
-        if (stored == 0) return true;
-        try self.cache.backend.store.decodeBatch(reads[0..stored], lengths[0..stored]);
-        for (slots[0..stored], lengths[0..stored]) |place, length| {
-            if (length) |n| around[place] = .{ .encoded = queue.around_bytes[place][0..n] };
+            if (stored != 0) {
+                try self.cache.backend.store.decodeBatch(reads[0..stored], found[0..stored]);
+                for (asked[0..stored], found[0..stored]) |buffer, length| lengths[buffer] = length;
+            }
+            for (wanted[0..held], lengths[0..held], queue.read_bytes[0..held]) |section, length, *bytes| {
+                const size = length orelse continue;
+                switch (found_as) {
+                    .held => queue.held[section.offset] = try queue.layer.palette(bytes[0..size]),
+                    .sets => {
+                        try queue.layer.classify(bytes[0..size], &queue.sets[section.place][section.offset]);
+                        queue.present[section.place] |= @as(u32, 1) << @intCast(section.offset);
+                    },
+                }
+            }
         }
         return true;
     }

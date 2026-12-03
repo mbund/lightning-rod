@@ -12,6 +12,8 @@ pub const maximum_decoded_bytes = biome_header_bytes + dense_block_bytes;
 pub const codec: records.Codec = .{ .encode = encode, .decode = decode };
 
 const palette_capacity = 2048;
+/// Bit planes of the widest palette.
+const bits_max = std.math.log2_int_ceil(usize, palette_capacity);
 const table_capacity = 4096;
 const empty = std.math.maxInt(u16);
 
@@ -283,6 +285,75 @@ pub const Packed = struct {
         return classifyPacked(self.bytes, properties, selected, true);
     }
 
+    /// The property bits of `wanted` some state of the section has, from its palette alone.
+    pub fn holds(self: Packed, properties: []const u8, wanted: u8) storage.Error!u8 {
+        var found: u8 = 0;
+        switch (self.bytes[0]) {
+            1 => for (0..blocks) |index| {
+                const value = std.mem.readInt(u16, self.bytes[1 + index * 2 ..][0..2], .little);
+                if (value >= properties.len) return error.Corrupt;
+                found |= properties[value];
+            },
+            else => for (0..self.paletteCount()) |rank| {
+                const value = self.state(rank);
+                if (value >= properties.len) return error.Corrupt;
+                found |= properties[value];
+            },
+        }
+        return found & wanted;
+    }
+
+    /// The cells of each property bit of `wanted`, `output[bit]`, in one pass over the bit planes
+    /// for them all. Bits not wanted are left as they were.
+    pub fn classifyAll(self: Packed, properties: []const u8, wanted: u8, output: *[8][64]u64) storage.Error!void {
+        for (output, 0..) |*cells, bit| {
+            if (wanted & (@as(u8, 1) << @intCast(bit)) != 0) cells.* = @splat(0);
+        }
+        if (self.bytes[0] == 1) {
+            for (0..blocks) |index| {
+                const value = std.mem.readInt(u16, self.bytes[1 + index * 2 ..][0..2], .little);
+                if (value >= properties.len) return error.Corrupt;
+                var flags = properties[value] & wanted;
+                while (flags != 0) : (flags &= flags - 1) output[@ctz(flags)][index / 64] |= @as(u64, 1) << @intCast(index % 64);
+            }
+            return;
+        }
+        const count = self.paletteCount();
+        var flags: [palette_capacity]u8 = undefined;
+        var common: u8 = wanted;
+        for (flags[0..count], 0..) |*flag, rank| {
+            const value = self.state(rank);
+            if (value >= properties.len) return error.Corrupt;
+            flag.* = properties[value] & wanted;
+            common &= flag.*;
+        }
+        // Bits every state has hold in every cell.
+        var everywhere = common;
+        while (everywhere != 0) : (everywhere &= everywhere - 1) output[@ctz(everywhere)] = @splat(std.math.maxInt(u64));
+        if (self.bytes[0] == 0) return;
+        const bits = std.math.log2_int_ceil(usize, count);
+        const planes = self.bytes[3 + count * 2 ..];
+        const Wide = @Vector(4, u64);
+        var word: usize = 0;
+        while (word < 64) : (word += 4) {
+            var lanes: [bits_max]Wide = undefined;
+            for (lanes[0..bits], 0..) |*lane, bit| {
+                const raw: Wide = std.mem.bytesAsValue([4]u64, planes[bit * 512 + word * 8 ..][0..32]).*;
+                lane.* = if (builtin.cpu.arch.endian() == .little) raw else @byteSwap(raw);
+            }
+            for (flags[0..count], 0..) |flag, rank| {
+                var each = flag & ~common;
+                if (each == 0) continue;
+                var equal: Wide = @splat(std.math.maxInt(u64));
+                for (lanes[0..bits], 0..) |lane, bit| equal &= if (rank & (@as(usize, 1) << @intCast(bit)) != 0) lane else ~lane;
+                while (each != 0) : (each &= each - 1) {
+                    const cells = &output[@ctz(each)];
+                    cells[word..][0..4].* = @as(Wide, cells[word..][0..4].*) | equal;
+                }
+            }
+        }
+    }
+
     pub fn paletteCount(self: Packed) usize {
         return switch (self.bytes[0]) {
             0 => 1,
@@ -482,4 +553,33 @@ pub fn valid(bytes: []const u8) bool {
         },
         else => false,
     };
+}
+
+test "every property at once matches each property alone, and palettes tell which are present" {
+    var prng: std.Random.DefaultPrng = .init(9);
+    const random = prng.random();
+    var properties: [1200]u8 = undefined;
+    random.bytes(&properties);
+    var dense: [dense_block_bytes]u8 = undefined;
+    var stored: [maximum_decoded_bytes]u8 = undefined;
+    for ([_]u16{ 1, 2, 3, 9, 16, 40, 256, 700, 1100 }) |distinct| {
+        dense[0] = 1;
+        var held: u8 = 0;
+        for (0..blocks) |cell| {
+            const state: u16 = 3 + if (cell < distinct) @as(u16, @intCast(cell)) else random.uintLessThan(u16, distinct);
+            held |= properties[state];
+            std.mem.writeInt(u16, dense[1 + cell * 2 ..][0..2], state, .little);
+        }
+        const section = try Packed.init(try encode(&dense, &stored));
+        // Two of the eight bits are not wanted and must stay as they were.
+        const wanted: u8 = 0b1101_1011;
+        var all: [8][64]u64 = @splat(@splat(0x5a5a));
+        try section.classifyAll(&properties, wanted, &all);
+        for (0..8) |bit| {
+            const selected = @as(u8, 1) << @intCast(bit);
+            const expected = if (wanted & selected != 0) (try section.classify(&properties, selected)).selected else @as([64]u64, @splat(0x5a5a));
+            try std.testing.expectEqualSlices(u64, &expected, &all[bit]);
+        }
+        try std.testing.expectEqual(held & wanted, try section.holds(&properties, wanted));
+    }
 }

@@ -245,11 +245,12 @@ const Across = struct {
     loaded: *WorldBlocks = undefined,
     hits: usize = 0,
     misplaced: usize = 0,
-    /// The cells acting only for a marker in another section, one for each axis.
-    seen: [3]bool = @splat(false),
+    /// The cells acting only for a marker in another section, one for each axis and one across
+    /// a column and a section at once.
+    seen: [4]bool = @splat(false),
 
-    const cells = [3]chunks.Position{ .{ .x = 14, .y = 5, .z = 3 }, .{ .x = 4, .y = 15, .z = 7 }, .{ .x = 6, .y = 4, .z = 15 } };
-    const offsets = [3][3]i8{ .{ 2, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    const cells = [4]chunks.Position{ .{ .x = 14, .y = 5, .z = 3 }, .{ .x = 4, .y = 15, .z = 7 }, .{ .x = 6, .y = 4, .z = 15 }, .{ .x = 14, .y = 15, .z = 8 } };
+    const offsets = [4][3]i8{ .{ 2, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 }, .{ 2, 1, 0 } };
 
     fn run(self: *Across, hit: Hit) !void {
         self.hits += 1;
@@ -302,8 +303,10 @@ test "what edits give work across sections and columns acts, and nothing else" {
         .{ .offset = .{ .of = 0, .by = Across.offsets[0] } },
         .{ .offset = .{ .of = 0, .by = Across.offsets[1] } },
         .{ .offset = .{ .of = 0, .by = Across.offsets[2] } },
+        .{ .offset = .{ .of = 0, .by = Across.offsets[3] } },
         .{ .either = .{ 1, 2 } },
-        .{ .either = .{ 4, 3 } },
+        .{ .either = .{ 3, 4 } },
+        .{ .either = .{ 5, 6 } },
     } }, .init(Across, &across, Across.run));
     const random = try RandomTicks.init(arena.allocator(), .{ .speed = 255 }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers });
     terrain.attach();
@@ -324,6 +327,68 @@ test "what edits give work across sections and columns acts, and nothing else" {
     for (0..400) |_| {
         domains.tick();
         try loaded.tick();
+        try random.tick();
+    }
+    for (across.seen) |seen| try std.testing.expect(seen);
+    try std.testing.expectEqual(@as(usize, 0), across.misplaced);
+}
+
+test "what lies across section and column borders before a column ticks is counted with it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    var store = try storage.Store.init(allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/random-ticks-before", .{directory.sub_path}) });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
+    defer registry.deinit();
+    const space = try store.openSpace(chunks.Chunks.id);
+    const terrain = try chunks.Chunks.init(arena.allocator(), io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 96 }, .{
+        .metrics = &registry,
+        .storage = space,
+        .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}),
+    });
+    var source: Source = .{};
+    terrain.setSource(chunks.Source.init(&source, Source.read));
+    const catalog = try Worlds.allocate(arena.allocator(), .{ .maximum = 1 });
+    const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 2 } });
+    var player_records = [_]Players.Player{.{ .handle = .{ .index = 0, .generation = 1 }, .world = world, .position = .{ .x = 8, .y = 4, .z = 8 } }};
+    var player_plugin: Players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try player_plugin.initIndexes(arena.allocator());
+    try player_plugin.rebuildIndexes();
+    const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
+    const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
+    const tickable = try handlers.addSet();
+    const marker = try handlers.addSet();
+    handlers.include(tickable, 1);
+    handlers.include(marker, 2);
+    var across: Across = .{ .loaded = loaded };
+    try handlers.register(.{ .selected = tickable, .nodes = &.{
+        .{ .set = marker },
+        .{ .offset = .{ .of = 0, .by = Across.offsets[0] } },
+        .{ .offset = .{ .of = 0, .by = Across.offsets[1] } },
+        .{ .offset = .{ .of = 0, .by = Across.offsets[2] } },
+        .{ .offset = .{ .of = 0, .by = Across.offsets[3] } },
+        .{ .either = .{ 1, 2 } },
+        .{ .either = .{ 3, 4 } },
+        .{ .either = .{ 5, 6 } },
+    } }, .init(Across, &across, Across.run));
+    const random = try RandomTicks.init(arena.allocator(), .{ .speed = 255 }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers });
+    terrain.attach();
+    defer terrain.stop();
+    // A marker past each border, in the column east, the section above and the column south,
+    // stored before any column ticks: the terrain thread finds what acts from the sections around.
+    for (Across.cells, Across.offsets) |cell, by| try terrain.setBlock(world, .{ .x = cell.x + by[0], .y = cell.y + by[1], .z = cell.z + by[2] }, 2);
+    try terrain.checkpoint(space);
+    for (0..1500) |_| {
+        domains.tick();
+        try loaded.tick();
+        _ = try terrain.generation.processBatch(io);
+        try terrain.poll();
         try random.tick();
     }
     for (across.seen) |seen| try std.testing.expect(seen);

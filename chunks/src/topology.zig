@@ -115,8 +115,14 @@ pub const Topology = struct {
     found: [batch_max]Answer = undefined,
     found_masks: *[batch_max][sections_max]Mask,
     workspace: *layer.Workspace,
-    /// The 27 sections around one section.
-    around_bytes: *[27][encoding.maximum_decoded_bytes]u8,
+    /// Sections read at once, before they are classified.
+    read_bytes: *[27][encoding.maximum_decoded_bytes]u8,
+    /// The column counted and the eight beside it, classified, by `layer.neighbour` within a
+    /// level and by section. A section not present holds air.
+    sets: *[9][sections_max]layer.Sets,
+    present: [9]u32 = @splat(0),
+    /// The sets the palette of each section of the column counted holds.
+    held: [sections_max]u8 = @splat(0),
     record_bytes: *[batch_max * record_max]u8,
     next: ?*Topology = null,
 
@@ -133,7 +139,8 @@ pub const Topology = struct {
             .masks = try allocator.alloc(Mask, mask_capacity),
             .found_masks = try allocator.create([batch_max][sections_max]Mask),
             .workspace = try allocator.create(layer.Workspace),
-            .around_bytes = try allocator.create([27][encoding.maximum_decoded_bytes]u8),
+            .read_bytes = try allocator.create([27][encoding.maximum_decoded_bytes]u8),
+            .sets = try allocator.create([9][sections_max]layer.Sets),
             .record_bytes = try allocator.create([batch_max * record_max]u8),
         };
         return self;
@@ -210,6 +217,12 @@ pub const Topology = struct {
             // Room for sections without masks is free again at once.
             self.masks_held -= found.column.count - found.masks;
         }
+    }
+
+    /// Terrain thread. A section of the column counted, as `sets` holds it.
+    pub fn source(self: *const Topology, place: usize, offset: usize) ?layer.Source {
+        if (self.present[place] & (@as(u32, 1) << @intCast(offset)) == 0) return null;
+        return .{ .sets = &self.sets[place][offset] };
     }
 
     pub fn pending(self: *Topology) bool {
