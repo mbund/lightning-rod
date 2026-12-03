@@ -109,7 +109,6 @@ pub const BlockChanges = struct {
 
     /// Everything changed since the last time, and what it exposes, to those who see it.
     pub fn send(self: *BlockChanges) !void {
-        const hull = self.deps.streaming.config.hull;
         while (true) {
             const changes = self.deps.world_blocks.changes.next(&self.cursor);
             if (changes.len == 0) break;
@@ -119,7 +118,6 @@ pub const BlockChanges = struct {
                 try self.mark(section, chunks.localIndex(position));
                 // A block opened may show its neighbours, which clients hold as hull filler: their
                 // true states go too.
-                if (!hull) continue;
                 var mask: [64]u64 = @splat(0);
                 var others: [6]block_sync.Exposed = undefined;
                 block_sync.exposure(section, &.{.{ .index = chunks.localIndex(position), .state = change.new }}, &mask, &others);

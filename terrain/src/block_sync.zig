@@ -270,9 +270,7 @@ pub const BlockSynchronization = struct {
     free_delta: ?usize = null,
     masks: [][64]u64,
     recipients: []sessions.Handle,
-    /// Terrain is delivered with hidden blocks replaced, see `section_hull`.
-    hull: bool,
-    /// `section_hull` flags per block state when `hull` is set.
+    /// Terrain is delivered with hidden blocks replaced: `section_hull` flags per block state.
     hull_table: section_hull.Table,
     selections: bit_sets.Matrix,
     remaining: []usize,
@@ -351,8 +349,7 @@ pub const BlockSynchronization = struct {
             .free_delta = 0,
             .masks = try allocator.alloc([64]u64, deltas.len),
             .recipients = try allocator.alloc(sessions.Handle, observers.len * 8),
-            .hull = deps.streaming.config.hull,
-            .hull_table = if (deps.streaming.config.hull) try section_hull.initTable(allocator) else &.{},
+            .hull_table = try section_hull.initTable(allocator),
         };
         try deps.chunks.observe(chunks.Observer.init(self, changed));
 
@@ -377,7 +374,7 @@ pub const BlockSynchronization = struct {
         for (edits) |edit| mask[edit.index / 64] |= @as(u64, 1) << @intCast(edit.index % 64);
         // Told of on the tick's thread as the store is written: whether the tick sent it is known here.
         const told = if (self.deps.world_blocks) |loaded| loaded.place(section.world, section.x, section.y, section.z) != null else false;
-        if (self.hull) self.exposeNeighbors(section, edits, &mask, told);
+        self.exposeNeighbors(section, edits, &mask, told);
         if (!self.staged.append(section, &mask, told)) self.staged.overflow(section, self.deps.players, self.side);
     }
 
@@ -400,7 +397,6 @@ pub const BlockSynchronization = struct {
     /// prediction see real blocks. A redelivered column carries filler again and is corrected
     /// again. Only sections the player already holds are corrected, after their column arrived.
     fn requestNearSections(self: *BlockSynchronization) !void {
-        assert(self.hull);
         const streaming = self.deps.streaming;
         for (self.views, self.observers, 0..) |view, *observer, index| {
             const handle = view.handle orelse continue;
@@ -692,7 +688,7 @@ pub const BlockSynchronization = struct {
             observer.full_bits[word] |= bits;
             if (observer.pending != 0) self.selections.row(0).insert(index);
         }
-        if (self.hull) try self.requestNearSections();
+        try self.requestNearSections();
         for (self.incoming.acknowledging.values()) |index| {
             const view = self.views[index];
             const handle = view.handle orelse continue;

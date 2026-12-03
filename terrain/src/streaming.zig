@@ -35,9 +35,6 @@ pub const Streaming = struct {
         delivery_workspace: ?*delivery_cache.Workspace = null,
         prefetch: u2 = 0,
         occlusion: bool = true,
-        /// Replace hidden blocks in delivered terrain, sending true states within one section of
-        /// each player and whenever an edit exposes them.
-        hull: bool = false,
         occlusion_columns: ?usize = null,
         occlusion_summary_columns: ?usize = null,
         occlusion_mixed_sections: ?usize = null,
@@ -790,7 +787,6 @@ pub const Streaming = struct {
 
         const metadata = try prepareMetadata(allocator, deps.chunks);
         if (config.occlusion) deps.lighting.includeClassification(metadata);
-        if (config.hull) try deps.lighting.includeHull(allocator);
         const properties = metadata.properties;
         const group_side: usize = deps.chunks.storageGroup(.{ .world = 0, .x = 0, .y = 0, .z = 0 }).side;
         const group_window = try deps.chunks.createGroupWindow(allocator, (section_views.maximum_sections + 2 * (group_side - 1)) / group_side);

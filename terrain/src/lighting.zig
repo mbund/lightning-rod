@@ -570,8 +570,8 @@ pub const Lighting = struct {
     /// the revisions it records say what it was made from and it may be kept.
     delivery_storable: bool = false,
     delivery_sections: [maximum_sections]Section = undefined,
-    /// Present when hidden blocks are replaced before terrain reaches clients.
-    hull: ?*Hull = null,
+    /// Hidden blocks are replaced before terrain reaches clients.
+    hull: *Hull,
     stored_hits: metrics.Counter,
     stored_decodes: metrics.Counter,
     stored_misses: metrics.Counter,
@@ -585,11 +585,14 @@ pub const Lighting = struct {
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Lighting {
         const registry = deps.blocks.light;
         const self = try allocator.create(Lighting);
+        const hull = try allocator.create(Hull);
+        hull.* = .{ .table = try section_hull.initTable(allocator) };
         self.* = .{
             .deps = deps,
+            .hull = hull,
             .background = try Workspace.init(allocator, try deps.chunks.client(.{ .name = "lighting", .sections = config.chunk_sections }), registry),
             .config = config,
-            .rules = rulesHash(registry, false),
+            .rules = rulesHash(registry),
             .stored_workspace = try chunks.Light.Workspace.init(allocator),
             .terrain_baker = try chunks.Prepared.Baker.init(allocator),
             .terrain_properties = try chunk_encoding.materialProperties(allocator, deps.blocks),
@@ -625,7 +628,7 @@ pub const Lighting = struct {
     }
 
     fn definitionsChanged(self: *Lighting) void {
-        self.rules = rulesHash(self.deps.blocks.light, self.hull != null);
+        self.rules = rulesHash(self.deps.blocks.light);
         self.stored_region = null;
         self.stored_view = null;
         for (&self.prepared) |*entry| entry.region = null;
@@ -640,7 +643,7 @@ pub const Lighting = struct {
         memory.sink = sink;
     }
 
-    fn rulesHash(registry: lighting.Registry, hull: bool) [32]u8 {
+    fn rulesHash(registry: lighting.Registry) [32]u8 {
         var hash = std.crypto.hash.Blake3.init(.{});
         var version: [20]u8 = undefined;
         std.mem.writeInt(u32, version[0..4], chunks.Light.algorithm_version, .little);
@@ -656,8 +659,8 @@ pub const Lighting = struct {
             hash.update(&bytes);
         }
         hash.update(registry.occlusion);
-        // Frames baked with hull replacement hold different terrain.
-        if (hull) hash.update("lightning_rod:hull:1");
+        // Frames hold terrain with hidden blocks replaced.
+        hash.update("lightning_rod:hull:1");
         var result: [32]u8 = undefined;
         hash.final(&result);
         return result;
@@ -736,20 +739,6 @@ pub const Lighting = struct {
             return entry.complete and entry.view != null;
         }
         return false;
-    }
-
-    /// Replaces hidden blocks in terrain delivered from now on. Frames baked without the hull
-    /// carry different rules and are rebuilt.
-    /// Called at startup, before any delivery. Repeated calls keep the first hull.
-    pub fn includeHull(self: *Lighting, allocator: std.mem.Allocator) !void {
-        assert(!self.delivery_active and !self.delivery_prepared);
-        if (self.hull != null) return;
-        const hull = try allocator.create(Hull);
-        hull.* = .{ .table = try section_hull.initTable(allocator) };
-        self.hull = hull;
-        self.rules = rulesHash(self.deps.blocks.light, true);
-        self.stored_region = null;
-        self.stored_view = null;
     }
 
     pub fn includeClassification(self: *Lighting, index: *const chunks.classification.Index) void {
@@ -1033,10 +1022,8 @@ pub const Lighting = struct {
                 },
                 else => {
                     for (0..256) |row| baker.states[row * 16 ..][0..16].* = section.view.row(@intCast(row));
-                    if (self.hull) |hull| {
-                        const faces = workspace.hullFaces(hull.table, index);
-                        _ = section_hull.apply(&baker.states, &faces, hull.table);
-                    }
+                    const faces = workspace.hullFaces(self.hull.table, index);
+                    _ = section_hull.apply(&baker.states, &faces, self.hull.table);
                     switch (try baker.encode(self.terrain_properties, destination)) {
                         .uniform => |state| frame.commitUniformTerrain(state),
                         .section => |bytes| frame.commitTerrain(bytes.len),
@@ -2289,7 +2276,6 @@ test "hull replacement hides an enclosed ore in baked and stored terrain until i
     var fixture: ConcurrentLighting = .{};
     try fixture.initHeight(1);
     defer fixture.deinit();
-    try fixture.service.includeHull(fixture.arena.allocator());
     var worker: LightingWorker = .{ .fixture = &fixture };
     try worker.start();
     defer worker.stop();

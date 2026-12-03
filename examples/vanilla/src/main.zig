@@ -35,7 +35,6 @@ pub fn main(init: std.process.Init) !void {
     var encryption_key_path: ?[]const u8 = null;
     var metrics_export: ?lightning_rod.metrics.Exporter.Configuration = null;
     var storage_path: []const u8 = "lightning-rod-data/world";
-    var hull = true;
     // Players prove to Mojang who they are, as vanilla's online mode. Off by default: an existing
     // world's players are saved under the UUIDs offline mode gives their names.
     var online_mode = false;
@@ -93,8 +92,6 @@ pub fn main(init: std.process.Init) !void {
             tps_bar = false;
         } else if (std.mem.eql(u8, argument, "--online-mode")) {
             online_mode = true;
-        } else if (std.mem.eql(u8, argument, "--no-hull")) {
-            hull = false;
         } else if (std.mem.eql(u8, argument, "--startup-report")) {
             startup.report = .stdout();
         } else return error.UnknownArgument;
@@ -105,7 +102,7 @@ pub fn main(init: std.process.Init) !void {
     const gameplay_plugins = lightning_rod.plugin.compose(.{
         // Every player is an operator here, instead of those vanilla's plugin lists.
         lightning_rod.plugin.replace(lightning_rod.plugin.remove(vanilla.plugins(), Operators), .{
-            lightning_rod.plugin.configured(Streaming, .{ .prefetch = prefetch, .hull = hull }),
+            lightning_rod.plugin.configured(Streaming, .{ .prefetch = prefetch }),
             lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = max_players, .render_distance = render_distance, .simulation_distance = simulation_distance }),
             lightning_rod.plugin.configured(Chunks, chunk_configuration),
             lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(max_players)),
