@@ -24,6 +24,7 @@ const worlds = @import("worlds");
 const storage = @import("storage");
 const Random = @import("vanilla_content").random.Random;
 const Players = @import("players").players.Players;
+const player_ticks = @import("players").player_ticks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const Input = @import("players").input.Input;
@@ -73,6 +74,7 @@ pub const Mining = struct {
         experience: *Experience,
         blocks: *block_changes.BlockChanges,
         actions: *block_actions.BlockActions,
+        player_ticks: *player_ticks.PlayerTicks,
     };
 
     const State = struct {
@@ -166,6 +168,8 @@ pub const Mining = struct {
         };
         try deps.players.observeDig(self, onDig);
         try deps.input.on(.arm_animation, self, onSwing);
+        try deps.player_ticks.on(.entity, .init(Mining, self, turn));
+        try deps.player_ticks.on(.after_entities, .init(Mining, self, afterEntities));
         return self;
     }
 
@@ -295,8 +299,8 @@ pub const Mining = struct {
         }
     }
 
+    /// At its turn: who mining keeps track of, and none mines who cannot.
     pub fn tick(self: *Mining) !void {
-        errdefer self.deps.storage.fail();
         const players = self.deps.players;
         for (players.activeSlots()) |index| self.actors.insert(index);
         var retiring: usize = 0;
@@ -306,6 +310,21 @@ pub const Mining = struct {
             if (players.records[index].handle == null and self.observers[index].generation == 0 and !view.watchers.view().any() and !view.pending.view().any()) self.actors.remove(index) else retiring += 1;
         }
         for (self.actors.values()) |index| {
+            const player = players.records[index];
+            const status = &self.deps.player_states.records[index];
+            if (player.handle == null or player.stage != .ready or status.health == 0 or status.gamemode == .spectator or status.gamemode == .adventure) {
+                self.states[index].active = false;
+                self.states[index].stage = -1;
+            }
+        }
+    }
+
+    /// ServerPlayerGameMode.tick, in ServerPlayer.tick at the player's place among entities: how far
+    /// its digging has come, and the block broken once it is done.
+    pub fn turn(self: *Mining, slots: []const usize) !void {
+        errdefer self.deps.storage.fail();
+        const players = self.deps.players;
+        for (slots) |index| {
             const player = players.records[index];
             const state = &self.states[index];
             const status = &self.deps.player_states.records[index];
@@ -476,6 +495,12 @@ pub const Mining = struct {
 
             state.stage = stage;
         }
+    }
+
+    /// Once every player took its turn: how far each has dug, to those who see it.
+    pub fn afterEntities(self: *Mining, _: []const usize) !void {
+        errdefer self.deps.storage.fail();
+        const players = self.deps.players;
 
         const changed = self.scratch.row(0);
         changed.clear();

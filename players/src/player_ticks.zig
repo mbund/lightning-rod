@@ -8,9 +8,12 @@ const Players = @import("players.zig").Players;
 
 const assert = std.debug.assert;
 
-pub const Phase = enum(u1) {
+pub const Phase = enum(u2) {
     /// ServerPlayer.tick: at its place in the entity order.
     entity,
+    /// Once the entities' pass is done: those who took their turn in it, for what goes out of
+    /// all of them at once.
+    after_entities,
     /// ServerPlayer.doTick: as connections tick, after the worlds, in the order players joined.
     connection,
 };
@@ -37,14 +40,17 @@ pub const PlayerTicks = struct {
     const handlers_max = 32;
 
     deps: Dependencies,
-    handlers: [2][handlers_max]Handler = undefined,
-    counts: [2]usize = .{ 0, 0 },
+    handlers: [3][handlers_max]Handler = undefined,
+    counts: [3]usize = .{ 0, 0, 0 },
+    /// Those who took their turn in this pass.
+    taken: []usize,
+    taken_count: usize = 0,
     /// Connected players in the order they joined, for the connection turn.
     joined: []usize,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*PlayerTicks {
         const self = try allocator.create(PlayerTicks);
-        self.* = .{ .deps = deps, .joined = try allocator.alloc(usize, deps.players.records.len) };
+        self.* = .{ .deps = deps, .joined = try allocator.alloc(usize, deps.players.records.len), .taken = try allocator.alloc(usize, deps.players.records.len) };
         const owned = deps.players.entities orelse return error.InvalidConfiguration;
         try owned.addTicker(.init(PlayerTicks, self, .of(&.{Players.entity_kind}), entities.Entities.run_max));
         return self;
@@ -58,13 +64,23 @@ pub const PlayerTicks = struct {
         self.counts[at] += 1;
     }
 
-    pub fn prepareTick(_: *PlayerTicks) !void {}
+    pub fn prepareTick(self: *PlayerTicks) !void {
+        self.taken_count = 0;
+    }
 
-    pub fn finishTick(_: *PlayerTicks) !void {}
+    pub fn finishTick(self: *PlayerTicks) !void {
+        const at = @intFromEnum(Phase.after_entities);
+        for (self.handlers[at][0..self.counts[at]]) |handler| try handler.run(handler.context, self.taken[0..self.taken_count]);
+    }
 
     /// Players met in the entity order, each its turn whole.
     pub fn tickRun(self: *PlayerTicks, run: []const entities.order.Entry) !void {
-        for (run) |entry| try self.turn(.entity, Players.playerOfEntity(entry.id));
+        for (run) |entry| {
+            const slot = Players.playerOfEntity(entry.id);
+            self.taken[self.taken_count] = slot;
+            self.taken_count += 1;
+            try self.turn(.entity, slot);
+        }
     }
 
     /// Every player's connection turn, in the order they joined.
@@ -139,13 +155,17 @@ test "players take their turns whole at their places among entities, and as conn
         fn second(self: *@This(), slots: []const usize) anyerror!void {
             self.note(1, slots);
         }
+        fn third(self: *@This(), slots: []const usize) anyerror!void {
+            self.note(2, slots);
+        }
     };
     var log: Log = .{};
     try turns.on(.entity, .init(Log, &log, Log.first));
     try turns.on(.entity, .init(Log, &log, Log.second));
     try turns.on(.connection, .init(Log, &log, Log.second));
+    try turns.on(.after_entities, .init(Log, &log, Log.third));
     try players.entities.?.tickAll();
-    try std.testing.expectEqualSlices([2]usize, &.{ .{ 0, 2 }, .{ 1, 2 }, .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }, log.taken[0..log.count]);
+    try std.testing.expectEqualSlices([2]usize, &.{ .{ 0, 2 }, .{ 1, 2 }, .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 }, .{ 2, 2 }, .{ 2, 0 }, .{ 2, 1 } }, log.taken[0..log.count]);
     log.count = 0;
     try turns.tickConnections();
     try std.testing.expectEqualSlices([2]usize, &.{ .{ 1, 2 }, .{ 1, 0 }, .{ 1, 1 } }, log.taken[0..log.count]);
@@ -156,7 +176,7 @@ test "players take their turns whole at their places among entities, and as conn
     try players.rebuildIndexes();
     log.count = 0;
     try players.entities.?.tickAll();
-    try std.testing.expectEqualSlices([2]usize, &.{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 }, .{ 0, 2 }, .{ 1, 2 } }, log.taken[0..log.count]);
+    try std.testing.expectEqualSlices([2]usize, &.{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 }, .{ 0, 2 }, .{ 1, 2 }, .{ 2, 0 }, .{ 2, 1 }, .{ 2, 2 } }, log.taken[0..log.count]);
     log.count = 0;
     try turns.tickConnections();
     try std.testing.expectEqualSlices([2]usize, &.{ .{ 1, 0 }, .{ 1, 1 }, .{ 1, 2 } }, log.taken[0..log.count]);

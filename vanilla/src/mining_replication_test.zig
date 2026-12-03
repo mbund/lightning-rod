@@ -37,6 +37,7 @@ const Input = @import("players").input.Input;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const Blocks = @import("terrain").block_sync.BlockSynchronization;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
+const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 const Protocol = protocols.implementations[0].Protocol;
 const selected_protocols = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
 const position: minecraft.BlockPosition = .{ .x = 8, .y = 65, .z = 8 };
@@ -117,7 +118,10 @@ const Fixture = struct {
         // Orbs hear of the columns that tick from the first tick on.
         domains.tick();
         try entity_columns.tick();
-        const mining = try Mining.allocate(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .block_definitions = gameplay_definitions.blocks, .attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = players, .player_states = player_states, .items = items, .enchantments = gameplay_definitions.enchantments, .client = gameplay_definitions.client }), .definitions = gameplay_definitions.mining, .visibility = try Visibility.init(allocator, .{}, .{ .players = players }), .metrics = registry, .storage = try store.openSpace("mining"), .players = players, .player_states = player_states, .world_border = world_border, .input = input, .inventories = ownership, .items = items, .durability = try Durability.init(allocator, .{ .items = items, .inventories = ownership, .enchantments = gameplay_definitions.enchantments }), .worlds = dimensions, .chunks = terrain, .world_blocks = physics.deps.levels.deps.world_blocks, .menus = menus, .loot = try BlockLoot.init(allocator, .{ .loot = gameplay_definitions.loot }), .experience = experience, .dropped = dropped, .blocks = blocks, .actions = try BlockActions.init(allocator, .{}) });
+        // Turns are taken by hand here: the handlers are only kept.
+        const turns = try allocator.create(PlayerTicks);
+        turns.* = .{ .deps = .{ .players = players }, .joined = &.{}, .taken = &.{} };
+        const mining = try Mining.allocate(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .block_definitions = gameplay_definitions.blocks, .attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = players, .player_states = player_states, .items = items, .enchantments = gameplay_definitions.enchantments, .client = gameplay_definitions.client }), .definitions = gameplay_definitions.mining, .visibility = try Visibility.init(allocator, .{}, .{ .players = players }), .metrics = registry, .storage = try store.openSpace("mining"), .players = players, .player_states = player_states, .world_border = world_border, .input = input, .inventories = ownership, .items = items, .durability = try Durability.init(allocator, .{ .items = items, .inventories = ownership, .enchantments = gameplay_definitions.enchantments }), .worlds = dimensions, .chunks = terrain, .world_blocks = physics.deps.levels.deps.world_blocks, .menus = menus, .loot = try BlockLoot.init(allocator, .{ .loot = gameplay_definitions.loot }), .experience = experience, .dropped = dropped, .blocks = blocks, .actions = try BlockActions.init(allocator, .{}), .player_ticks = turns });
         const tool: inventories.Stack = .{ .item = try items.define("minecraft:diamond_pickaxe"), .count = 1 };
         for (players.records) |player| try std.testing.expect(try ownership.set(.{ .owner = player.uuid, .index = 36 }, 0, tool));
         try terrain.setBlock(world, .{ .x = position.x, .y = position.y, .z = position.z }, game_data.registry.block_obsidian_default_state);
@@ -166,6 +170,9 @@ const Fixture = struct {
             errdefer self.service.endTick(false);
             self.mining.deps.visibility.tick();
             try self.mining.tick();
+            // Every player's turn, as the entities' pass gives them.
+            try self.mining.turn(self.mining.deps.players.activeSlots());
+            try self.mining.afterEntities(self.mining.deps.players.activeSlots());
         }
         self.service.endTick(true);
         self.service.flush();

@@ -32,7 +32,7 @@ fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage {
     const attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = fixture.players, .player_states = fixture.player_states, .items = fixture.items, .enchantments = fixture.definitions.enchantments, .client = fixture.definitions.client });
     // Turns are taken by hand here: the handlers are only kept.
     const turns = try allocator.create(PlayerTicks);
-    turns.* = .{ .deps = .{ .players = fixture.players }, .joined = &.{} };
+    turns.* = .{ .deps = .{ .players = fixture.players }, .joined = &.{}, .taken = &.{} };
     const cooldowns = try ItemCooldowns.init(allocator, .{}, .{ .players = fixture.players, .player_ticks = turns });
     return PlayerDamage.init(allocator, .{}, .{
         .players = fixture.players,

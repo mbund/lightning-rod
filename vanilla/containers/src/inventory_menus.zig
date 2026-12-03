@@ -160,7 +160,7 @@ pub const InventoryMenus = struct {
         }
     }
 
-    fn turn(self: *InventoryMenus, slots: []const usize) !void {
+    pub fn turn(self: *InventoryMenus, slots: []const usize) !void {
         const menu = self.deps.inventory;
         const service = self.deps.sessions;
         connections: for (slots) |player_index| {

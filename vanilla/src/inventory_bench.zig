@@ -113,7 +113,7 @@ pub fn benchmark() !void {
             .equipment = undefined,
             .dropped = undefined,
         });
-        var survival: InventoryMenus = .{ .deps = .{ .containers = undefined, .inventory = menu, .players = &players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service, .input = undefined } };
+        var survival: InventoryMenus = .{ .deps = .{ .containers = undefined, .inventory = menu, .players = &players, .player_states = player_states, .inventories = ownership, .items = items, .player_ticks = undefined, .packets = encoding, .sessions = service, .input = undefined } };
         service.credit[0].store((@as(u64, handle.generation) << 32) | sessions.Service.active, .release);
         const Mode = enum { survival_dirty_one, survival_dirty_many, survival_cursor, survival_full, full_direct, single_slot_direct };
         for (std.enums.values(Mode)) |mode| {
@@ -139,7 +139,7 @@ pub fn benchmark() !void {
             const slots_before = ownership.cache.metrics.acquired.value();
             service.beginTick();
             switch (mode) {
-                .survival_dirty_one, .survival_dirty_many, .survival_cursor, .survival_full => try survival.tick(),
+                .survival_dirty_one, .survival_dirty_many, .survival_cursor, .survival_full => try survival.turn(players.activeSlots()),
                 .full_direct => {
                     try menu.load(0, &slots, &contents);
                     try encoding.sendPacket(PlayerInventory.writeInventory, player.protocol, handle, .{ items, @as(i32, 12), &contents, player.uuid }, service.config.page_bytes);
