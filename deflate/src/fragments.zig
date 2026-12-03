@@ -346,8 +346,9 @@ fn writeHeader(table: *const Table, bytes: *[header_capacity]u8) usize {
 /// Room a stream needs around the fragments and literals it holds.
 pub const stream_overhead = 2 + header.bytes.len + Stream.tail_room + 2;
 
-/// Codes fragments with the shared table. Its costs are fixed, so the cheapest parse of the
-/// matches it finds is one pass of shortest paths, and no table is built per fragment.
+/// Codes fragments with the shared table, no table built per fragment. Each match is the longest
+/// the chains offer where it starts, unless the next position offers a longer one, and only
+/// where it costs fewer bits than its bytes as literals, as zlib's lazy matching chooses.
 pub const Baker = struct {
     /// Fragments are sections, light layers and heightmaps, all well below this.
     pub const maximum_input = 16384;
@@ -367,11 +368,13 @@ pub const Baker = struct {
         head: [1 << hash_bits]u32,
         base: u32,
         previous: [maximum_input]u16,
-        /// Bits to reach each position, then the steps of the chosen path in reverse.
-        cost: [maximum_input + 1]u32,
-        /// How each position is reached: a literal, or a length with its distance above bit 9.
-        step: [maximum_input + 1]u32,
+        /// What the bytes before each position cost as literals, so a match is weighed at once.
+        literal_bits: [maximum_input + 1]u32,
+        /// The steps chosen, in order: a literal, or a length with its distance above bit 9.
+        steps: [maximum_input]u32,
     };
+
+    const Parsed = struct { steps: []const u32, bits: usize };
 
     pub fn init(allocator: std.mem.Allocator) !Baker {
         const state = try allocator.create(State);
@@ -394,15 +397,11 @@ pub const Baker = struct {
     pub fn encode(self: *Baker, input: []const u8, output: []u8) error{ InputTooLarge, NoSpaceLeft }!Fragment {
         assert(input.len > 0);
         if (input.len > maximum_input) return error.InputTooLarge;
-        const bits = self.parse(input, &shared_costs);
-        if (bits / 8 + 1 > output.len) return error.NoSpaceLeft;
-        const steps = self.path(input.len);
+        const parsed = self.parse(input, &shared_costs);
+        if (parsed.bits / 8 + 1 > output.len) return error.NoSpaceLeft;
         var writer: Writer = .{ .bytes = output };
         var at: usize = 0;
-        var index = steps.len;
-        while (index > 0) {
-            index -= 1;
-            const step = steps[index];
+        for (parsed.steps) |step| {
             if (step == literal_step) {
                 writer.code(literal_codes[input[at]]);
                 at += 1;
@@ -418,23 +417,19 @@ pub const Baker = struct {
             writer.put(distance - distance_base[slot], distance_extra[slot]);
             at += length;
         }
-        assert(at == input.len and writer.end * 8 + writer.count == bits);
+        assert(at == input.len and writer.end * 8 + writer.count == parsed.bits);
         writer.put(1, 1);
         writer.pad();
         return .{ .bytes = output[0..writer.end], .decoded = @intCast(input.len), .checksum = deflate.checksum(input) };
     }
 
-    /// Bits the cheapest parse under a table costs, adding the symbols it used to counts.
+    /// Bits the parse under a table costs, adding the symbols it used to counts.
     pub fn measure(self: *Baker, input: []const u8, table: *const Table, counts: *Counts) usize {
         assert(input.len > 0 and input.len <= maximum_input and table.valid());
         const costs = Costs.of(table);
-        const bits = self.parse(input, &costs);
-        const steps = self.path(input.len);
+        const parsed = self.parse(input, &costs);
         var at: usize = 0;
-        var index = steps.len;
-        while (index > 0) {
-            index -= 1;
-            const step = steps[index];
+        for (parsed.steps) |step| {
             if (step == literal_step) {
                 counts.literal[input[at]] += 1;
                 at += 1;
@@ -444,13 +439,10 @@ pub const Baker = struct {
             counts.distance[distanceSlot(step >> 9)] += 1;
             at += step & 511;
         }
-        return bits;
+        return parsed.bits;
     }
 
-    /// Finds the cheapest bits to reach every position from the matches the chains offer.
-    /// Every length of every longer match is a candidate, so a shorter match that leaves a
-    /// cheaper continuation wins.
-    fn parse(self: *Baker, input: []const u8, costs: *const Costs) u32 {
+    fn parse(self: *Baker, input: []const u8, costs: *const Costs) Parsed {
         const state = self.state;
         const n = input.len;
         if (state.base > std.math.maxInt(u32) - 2 * maximum_input) {
@@ -459,67 +451,94 @@ pub const Baker = struct {
         }
         const base = state.base;
         state.base += @intCast(n + 1);
-        const cost = state.cost[0 .. n + 1];
-        @memset(cost[1..], std.math.maxInt(u32));
-        cost[0] = 0;
-        var skip_until: usize = 0;
-        for (0..n) |at| {
-            const here = cost[at];
-            const literal = here + costs.literal[input[at]];
-            if (literal < cost[at + 1]) {
-                cost[at + 1] = literal;
-                state.step[at + 1] = literal_step;
+        state.literal_bits[0] = 0;
+        for (input, 0..) |byte, at| state.literal_bits[at + 1] = state.literal_bits[at] + costs.literal[byte];
+        var count: usize = 0;
+        var bits: usize = 0;
+        var chains: Chains = .{ .state = state, .input = input, .base = base, .costs = costs };
+        var at: usize = 0;
+        var current = chains.longest(at);
+        while (at < n) {
+            if (current.length != 0 and current.length < nice_length and at + 1 < n) {
+                const next = chains.longest(at + 1);
+                if (next.length > current.length) {
+                    state.steps[count] = literal_step;
+                    count += 1;
+                    bits += costs.literal[input[at]];
+                    at += 1;
+                    current = next;
+                    continue;
+                }
             }
-            if (at + 3 > n) continue;
-            const key = @as(u32, input[at]) | @as(u32, input[at + 1]) << 8 | @as(u32, input[at + 2]) << 16;
-            const hash = (key *% 0x9e3779b1) >> (32 - hash_bits);
-            const tagged = state.head[hash];
-            state.head[hash] = base + @as(u32, @intCast(at));
-            state.previous[at] = if (tagged >= base) @intCast(tagged - base) else none;
-            // Inside a long match, positions join the chains but search nothing.
-            if (at < skip_until) continue;
-            var candidate = state.previous[at];
-            var best: usize = 2;
-            var remaining: usize = chain_limit;
+            if (current.length == 0) {
+                state.steps[count] = literal_step;
+                count += 1;
+                bits += costs.literal[input[at]];
+                at += 1;
+                if (at < n) current = chains.longest(at);
+                continue;
+            }
+            state.steps[count] = @as(u32, current.distance) << 9 | current.length;
+            count += 1;
+            bits += current.bits;
+            at += current.length;
+            if (at < n) current = chains.longest(at);
+        }
+        return .{ .steps = state.steps[0..count], .bits = bits };
+    }
+
+    /// The hash chains of one input, filled in order as far as the parse has looked.
+    const Chains = struct {
+        state: *State,
+        input: []const u8,
+        base: u32,
+        costs: *const Costs,
+        /// Positions before this are in the chains.
+        inserted: usize = 0,
+
+        const Match = struct { length: u16 = 0, distance: u16 = 0, bits: u32 = 0 };
+
+        /// The longest match the chains offer at `at` that costs fewer bits than its bytes as
+        /// literals, or none.
+        fn longest(self: *Chains, at: usize) Match {
+            const input = self.input;
+            const n = input.len;
+            const state = self.state;
+            while (self.inserted <= at) : (self.inserted += 1) {
+                const position = self.inserted;
+                if (position + 3 > n) {
+                    state.previous[position] = none;
+                    continue;
+                }
+                const key = @as(u32, input[position]) | @as(u32, input[position + 1]) << 8 | @as(u32, input[position + 2]) << 16;
+                const hash = (key *% 0x9e3779b1) >> (32 - hash_bits);
+                const tagged = state.head[hash];
+                state.head[hash] = self.base + @as(u32, @intCast(position));
+                state.previous[position] = if (tagged >= self.base) @intCast(tagged - self.base) else none;
+            }
+            if (at + 3 > n) return .{};
             const limit = @min(258, n - at);
+            var candidate = state.previous[at];
+            var best: Match = .{};
+            var best_length: usize = 2;
+            var remaining: usize = chain_limit;
             while (candidate != none and remaining > 0) : (remaining -= 1) {
                 const from: usize = candidate;
                 candidate = state.previous[from];
-                if (input[from + best] != input[at + best]) continue;
+                if (input[from + best_length] != input[at + best_length]) continue;
                 const length = matchLength(input, from, at, limit);
-                if (length <= best) continue;
-                const distance_cost = costs.distance[distanceSlot(at - from)];
-                const step: u32 = @intCast((at - from) << 9);
-                for (best + 1..length + 1) |each| {
-                    const total = here + costs.length[each] + distance_cost;
-                    if (total < cost[at + each]) {
-                        cost[at + each] = total;
-                        state.step[at + each] = step | @as(u32, @intCast(each));
-                    }
+                if (length <= best_length) continue;
+                const cost = @as(u32, self.costs.length[length]) + self.costs.distance[distanceSlot(at - from)];
+                const literals = state.literal_bits[at + length] - state.literal_bits[at];
+                if (cost < literals) {
+                    best = .{ .length = @intCast(length), .distance = @intCast(at - from), .bits = cost };
+                    best_length = length;
                 }
-                best = length;
-                if (length >= nice_length or length == limit) {
-                    skip_until = at + length;
-                    break;
-                }
+                if (length >= nice_length or length == limit) break;
             }
+            return best;
         }
-        return cost[n];
-    }
-
-    /// The chosen steps from the end back to the start, kept in the cost array.
-    fn path(self: *Baker, n: usize) []const u32 {
-        const state = self.state;
-        var position = n;
-        var count: usize = 0;
-        while (position > 0) {
-            const step = state.step[position];
-            state.cost[count] = step;
-            count += 1;
-            position -= if (step == literal_step) 1 else step & 511;
-        }
-        return state.cost[0..count];
-    }
+    };
 
     fn matchLength(input: []const u8, from: usize, at: usize, limit: usize) usize {
         var length: usize = 0;
