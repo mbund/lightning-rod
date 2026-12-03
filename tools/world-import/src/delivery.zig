@@ -17,7 +17,7 @@ pub const Compiler = struct {
     pub fn init(allocator: std.mem.Allocator, selected: *protocols.Default, blocks: *const BlockProperties) !Compiler {
         var catalog = try chunk_encoding.Workspace.initDeliveryCatalog(allocator, &selected.values);
         _ = try catalog.index(selected.values[0].number);
-        const workspace = try chunk_delivery.Workspace.init(allocator, selected.values.len);
+        const workspace = try chunk_delivery.Workspace.init(allocator);
         return .{ .workspace = workspace, .catalog = catalog, .encoder = try .init(allocator, 1 << 20, &selected.values, blocks) };
     }
 

@@ -58,6 +58,9 @@ pub const Counts = struct {
     incomplete_chunks: usize = 0,
     lit_columns: usize = 0,
     deferred_lighting: usize = 0,
+    /// Prewarmed: columns whose stored frame was still current, and those baked that could not be kept.
+    current_columns: usize = 0,
+    unstorable_columns: usize = 0,
     /// Lit columns whose whole neighbourhood has no biome data. Delivery falls back to the
     /// configured biome, so no record is compiled for them.
     uncompiled_columns: usize = 0,
@@ -318,8 +321,22 @@ pub const Import = struct {
                     continue;
                 }
                 const dimension = self.worlds.get(column_key.world).?.dimension;
-                const frame = try self.lighting.bakeFrame(column_key.world, column_key.x, column_key.z, dimension) orelse return error.LightingBakeIncomplete;
-                compiler.compile(self.chunks, column_key, &frame) catch |err| switch (err) {
+                // The server's own way: a frame still current is kept as it is, any other baked now.
+                const hits = self.lighting.stored_hits.value();
+                switch (try self.lighting.prepareDelivery(column_key.world, column_key.x, column_key.z, dimension, .{ .urgency = .required })) {
+                    .ready => {},
+                    .pending, .deferred => return error.LightingBakeIncomplete,
+                }
+                defer self.lighting.releaseDelivery();
+                if (self.lighting.stored_hits.value() != hits) {
+                    self.counts.current_columns += 1;
+                    continue;
+                }
+                if (!self.lighting.delivery_storable) {
+                    self.counts.unstorable_columns += 1;
+                    continue;
+                }
+                compiler.compile(self.chunks, column_key, self.lighting.stored_view.?) catch |err| switch (err) {
                     error.MissingBiomeData => self.counts.uncompiled_columns += 1,
                     else => return err,
                 };
@@ -332,7 +349,7 @@ pub const Import = struct {
         // A cache emptied or dropped along the way holds only part of the bake.
         if (cache.state.load(.acquire) != .ready or cache.generation.load(.acquire) != generation) return error.PrewarmLost;
         const after = (try cache.store.database.stat(self.io)).size;
-        std.log.info("event=lighting_bake_finished columns={d} deferred={d} uncompiled={d} before_bytes={d} after_bytes={d}", .{ self.counts.lit_columns, self.counts.deferred_lighting, self.counts.uncompiled_columns, before, after });
+        std.log.info("event=lighting_bake_finished columns={d} current={d} unstorable={d} deferred={d} uncompiled={d} before_bytes={d} after_bytes={d}", .{ self.counts.lit_columns, self.counts.current_columns, self.counts.unstorable_columns, self.counts.deferred_lighting, self.counts.uncompiled_columns, before, after });
     }
 
     fn checkDimensions(self: *Import) !void {
