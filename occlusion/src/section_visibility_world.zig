@@ -1857,6 +1857,26 @@ pub const World = struct {
         return view.ready and chunk_horizon.contains(key.radius, .{ .x = key.section.x, .z = key.section.z }, .{ .x = x, .z = z });
     }
 
+    /// The column's mask from the view's finished sweep, or from the sweep under way once it has
+    /// passed the column, or none.
+    pub fn decidedMask(self: *const World, index: usize, x: i32, z: i32) u32 {
+        if (self.readyColumn(index, x, z)) return self.mask(index, x, z);
+        const at = self.passedColumn(index, x, z) orelse return 0;
+        return self.query.masks[at];
+    }
+
+    /// The column's place in the sweep under way for the view, once the flood has passed it:
+    /// nothing the sweep does after changes what it decided there. A sweep an edit made outdated
+    /// decides nothing.
+    pub fn passedColumn(self: *const World, index: usize, x: i32, z: i32) ?usize {
+        if (self.active != index or self.outdated) return null;
+        const key = self.views[index].key orelse return null;
+        if (!chunk_horizon.contains(key.radius, .{ .x = key.section.x, .z = key.section.z }, .{ .x = x, .z = z })) return null;
+        const side: usize = @intCast(2 * key.radius + 1);
+        const at = @as(usize, @intCast(z - key.section.z + key.radius)) * side + @as(usize, @intCast(x - key.section.x + key.radius));
+        return if (self.query.decided(at)) at else null;
+    }
+
     pub fn mask(self: *const World, index: usize, x: i32, z: i32) u32 {
         assert(self.ready(index));
         if (!self.readyColumn(index, x, z)) return 0;

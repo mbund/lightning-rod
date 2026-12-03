@@ -768,7 +768,8 @@ test "streaming movement preserves planned owners while delivery catches up" {
             const occupied: u32 = 1 << 8;
             try std.testing.expectEqual(occupied, streaming.disclosed[index * streaming.grid.columns + streaming.grid.at(stream.center)] & occupied);
             try std.testing.expectEqual(occupied, ~streaming.occluded[index * streaming.grid.columns + streaming.grid.at(stream.center)] & occupied);
-            if (!streaming.sources[index].known) {
+            // Sent before any sweep decided it, only the section the player stands in shows.
+            if (!streaming.sources[index].known and streaming.columnView(index, stream.center) == null) {
                 try std.testing.expectEqual(occupied, streaming.disclosed[index * streaming.grid.columns + streaming.grid.at(stream.center)]);
                 try std.testing.expectEqual(occupied, ~streaming.occluded[index * streaming.grid.columns + streaming.grid.at(stream.center)] & ((1 << 24) - 1));
             }

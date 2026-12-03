@@ -173,11 +173,7 @@ pub const Query = struct {
         const layout: Layout = .{ .size = self.grid.size, .relative = relative, .radius = self.radius, .exterior = above or below };
         if (self.layout == null or !std.meta.eql(self.layout.?, layout)) {
             self.root_wave_count = 0;
-            var first: [2][2]i64 = undefined;
-            inline for (0..2) |axis| {
-                const extent: i64 = @intCast(self.grid.size[axis * 2]);
-                first[axis] = .{ if (layout.exterior) extent - 1 else @min(extent - 1, @max(-1, relative[axis] + 1)), if (layout.exterior) 0 else @min(extent, @max(0, relative[axis] - 1)) };
-            }
+            const first = firstWaves(layout);
             self.width = @intCast(@max(first[0][0] + 1, @as(i64, @intCast(self.grid.size[0])) - first[0][1]));
             self.height = @intCast(@max(first[1][0] + 1, @as(i64, @intCast(self.grid.size[2])) - first[1][1]));
             for (0..self.height) |z| for (0..self.width) |x| {
@@ -224,6 +220,44 @@ pub const Query = struct {
         } else for (self.root_waves[0..self.root_wave_count]) |seed| {
             if (self.roots[seed.root] != 0) self.pending_waves.set(seed.wave);
         }
+    }
+
+    /// Where each quadrant's waves begin, along x and then z: the first towards lower and the
+    /// first towards higher coordinates.
+    fn firstWaves(layout: Layout) [2][2]i64 {
+        var first: [2][2]i64 = undefined;
+        inline for (0..2) |axis| {
+            const extent: i64 = @intCast(layout.size[axis * 2]);
+            first[axis] = .{ if (layout.exterior) extent - 1 else @min(extent - 1, @max(-1, layout.relative[axis] + 1)), if (layout.exterior) 0 else @min(extent, @max(0, layout.relative[axis] - 1)) };
+        }
+        return first;
+    }
+
+    /// Whether the flood has passed the column, so that nothing it does after changes its mask.
+    /// A wave reads only the waves before it in its row and in the row before, and a column is
+    /// in a wave of each quadrant it lies in: once every one of those is behind the flood, the
+    /// column is decided. A column outside the horizon is in no wave and never decided.
+    pub fn decided(self: *const Query, column: usize) bool {
+        if (self.done) return true;
+        const layout = self.layout orelse return false;
+        const size_x = self.grid.size[0];
+        assert(column < size_x * self.grid.size[2]);
+        const first = firstWaves(layout);
+        const xx: i64 = @intCast(column % size_x);
+        const zz: i64 = @intCast(column / size_x);
+        var any = false;
+        inline for (0..4) |q| {
+            const x = if (q & 1 != 0) xx - first[0][1] else first[0][0] - xx;
+            const z = if (q & 2 != 0) zz - first[1][1] else first[1][0] - zz;
+            if (x >= 0 and z >= 0 and x < self.width and z < self.height) {
+                const wave: usize = @intCast(z * @as(i64, @intCast(self.width)) + x);
+                if (self.waves[wave].valid & (1 << q) != 0) {
+                    if (wave >= self.next_wave) return false;
+                    any = true;
+                }
+            }
+        }
+        return any;
     }
 
     inline fn nextWave(self: *const Query) ?usize {
@@ -834,4 +868,56 @@ test "a vertical shaft discloses a narrow cone of sky instead of whole quadrants
     // Through a 16 block opening 112 blocks up, the top layer is at most a few sections across.
     try std.testing.expect(widest <= 4);
     try std.testing.expect(narrowed * 20 < octant);
+}
+
+test "a column the flood has passed keeps its mask to the end" {
+    const grid_side = 21;
+    var query = try Query.init(std.testing.allocator, .{ grid_side, 6, grid_side });
+    defer query.deinit(std.testing.allocator);
+    var random = std.Random.DefaultPrng.init(0xdec1ded);
+    const columns = grid_side * grid_side;
+    var topologies: [columns]Column = undefined;
+    var snapshots: [columns]?u32 = undefined;
+    var early: usize = 0;
+    var horizon_columns: usize = 0;
+    var starts: [27]u6 = @splat(0);
+    starts[13] = 63;
+    for (0..40) |trial| {
+        const grid: visibility.Grid = .{ .minimum = .{ -10, 0, -10 }, .size = .{ grid_side, 6, grid_side } };
+        // Inside the grid, above it and below it, with and without direction cones.
+        const source: [3]i32 = .{ random.random().intRangeAtMost(i32, -4, 4), switch (trial % 4) {
+            0 => 8,
+            1 => -3,
+            else => random.random().intRangeAtMost(i32, 0, 5),
+        }, random.random().intRangeAtMost(i32, -4, 4) };
+        const radius = random.random().intRangeAtMost(i32, 3, 10);
+        // Open topologies often, so the flood reaches far, and random ones otherwise.
+        for (&topologies) |*topology| {
+            topology.* = .{};
+            for (0..6) |y| topology.set(y, if (random.random().uintLessThan(u8, 3) != 0) Topology.open else .{ .paths = random.random().int(u36) });
+        }
+        const eye: ?visibility.Bounds = if (trial % 2 == 0) .{ .minimum = .{ source[0] * 16 + 4, source[1] * 16 + 4, source[2] * 16 + 4 }, .maximum = .{ source[0] * 16 + 6, source[1] * 16 + 6, source[2] * 16 + 6 } } else null;
+        query.begin(grid, source, radius, 1 << 13, &starts, eye);
+        @memset(&snapshots, null);
+        while (true) {
+            for (0..columns) |column| {
+                if (snapshots[column] == null and query.decided(column)) {
+                    snapshots[column] = query.masks[column];
+                    if (!query.done) early += 1;
+                }
+                if (snapshots[column]) |mask| try std.testing.expectEqual(mask, query.masks[column]);
+            }
+            if (query.done) break;
+            for (query.advance()) |request| query.supply(request.index, &topologies[request.index], (1 << 6) - 1);
+        }
+        // At the end, every column in the horizon is decided and was decided as it ends.
+        for (0..columns) |column| {
+            const point = grid.position(column * 6);
+            if (!horizon.contains(radius, .{ .x = source[0], .z = source[2] }, .{ .x = point[0], .z = point[2] })) continue;
+            horizon_columns += 1;
+            try std.testing.expectEqual(query.masks[column], snapshots[column].?);
+        }
+    }
+    // A good part of the columns were decided while their floods went on.
+    try std.testing.expect(early * 3 > horizon_columns);
 }

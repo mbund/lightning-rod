@@ -409,6 +409,9 @@ pub const Streaming = struct {
         delivered: usize = 0,
         visibility_revision: u64 = 0,
         visibility_origin: Position = .{ .x = 0, .z = 0 },
+        /// Columns sent while a sweep was under way, checked again when one finishes: a sweep an
+        /// edit makes outdated may have decided them otherwise.
+        provisional: usize = 0,
         debug_history: bool = false,
 
         pub fn snapshot(self: *const Stream) Snapshot {
@@ -621,6 +624,8 @@ pub const Streaming = struct {
     // Changes since the last bulk or reveal snapshot received by the client.
     stale: []u32,
     disclosed: []u32,
+    /// By column, sent while a sweep was under way.
+    provisional: []bool,
     /// Completed chunk packets per column slot. Hull corrections follow each delivery.
     column_deliveries: []u32,
     /// The ticks seen as each column was last delivered, which tells whether the tick's view of
@@ -820,6 +825,8 @@ pub const Streaming = struct {
         @memset(stale, 0);
         const disclosed = try allocator.alloc(u32, occluded.len);
         @memset(disclosed, 0);
+        const provisional = try allocator.alloc(bool, occluded.len);
+        @memset(provisional, false);
         const column_deliveries = try allocator.alloc(u32, occluded.len);
         @memset(column_deliveries, 0);
         const delivered_at = try allocator.alloc(u64, occluded.len);
@@ -866,6 +873,7 @@ pub const Streaming = struct {
             .occluded = occluded,
             .stale = stale,
             .disclosed = disclosed,
+            .provisional = provisional,
             .column_deliveries = column_deliveries,
             .delivered_at = delivered_at,
             .painted = try allocator.dupe(u32, stale),
@@ -1422,6 +1430,7 @@ pub const Streaming = struct {
                     @memset(self.occluded[index * columns ..][0..columns], std.math.maxInt(u32));
                     @memset(self.stale[index * columns ..][0..columns], 0);
                     @memset(self.disclosed[index * columns ..][0..columns], 0);
+                    @memset(self.provisional[index * columns ..][0..columns], false);
                     @memset(self.painted[index * columns ..][0..columns], 0);
                     @memset(self.refresh_bits[index * self.grid.words ..][0..self.grid.words], 0);
                     @memset(self.sent[index * self.grid.words ..][0..self.grid.words], 0);
@@ -1967,6 +1976,10 @@ pub const Streaming = struct {
                 if (self.sources[handle.index].biome == null) self.sources[handle.index].biome = item.biome;
                 const was_sent = self.hasSent(handle.index, item.at);
                 const slot = self.columnIndex(handle.index, item.at);
+                if (self.config.occlusion and self.views[handle.index].occlusion and !self.geometry.ready(handle.index) and !self.provisional[slot]) {
+                    self.provisional[slot] = true;
+                    self.streams[handle.index].provisional += 1;
+                }
                 if (was_sent) self.deliveries.replacements.add(1) else self.deliveries.new_columns.add(1);
                 const known = if (was_sent) self.disclosed[slot] & ~self.stale[slot] else 0;
                 const valid = (@as(u32, 1) << @intCast(self.streams[handle.index].section_count)) - 1;
@@ -3000,7 +3013,7 @@ pub const Streaming = struct {
 
     fn sectionMask(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize, view: usize) u32 {
         assert(column.world == self.views[index].world);
-        const mask = self.geometry.mask(view, column.x, column.z);
+        const mask = self.geometry.decidedMask(view, column.x, column.z);
         assert(mask & ~((@as(u32, 1) << @intCast(count)) - 1) == 0);
         return mask;
     }
@@ -3008,6 +3021,8 @@ pub const Streaming = struct {
     fn frontierMask(self: *const Streaming, index: usize, at: Position) u32 {
         if (!self.views[index].frontier_debug) return 0;
         const query = self.columnView(index, at) orelse return 0;
+        // Frontiers are kept for finished sweeps.
+        if (!self.geometry.ready(query)) return 0;
         const stream = self.streams[index];
         const column: section_visibility_world.Column = .{ .world = self.views[index].world, .x = at.x, .z = at.z, .minimum = stream.minimum_section };
         return self.geometry.stoppingMask(query, at.x, at.z) & ~self.collisionMask(index, column, stream.section_count);
@@ -3022,9 +3037,13 @@ pub const Streaming = struct {
         return self.columnView(index, at) != null;
     }
 
-    fn columnView(self: *const Streaming, index: usize, at: Position) ?usize {
-        if (!self.config.occlusion or !self.sources[index].known or !self.views[index].occlusion) return null;
-        if (self.geometry.readyColumn(index, at.x, at.z)) return index;
+    /// The view that decides what of the column the player sees: its finished sweep, or the sweep
+    /// under way once the flood has passed the column, so the nearest columns go out while the
+    /// farthest are still being learned.
+    pub fn columnView(self: *const Streaming, index: usize, at: Position) ?usize {
+        if (!self.config.occlusion or !self.views[index].occlusion) return null;
+        if (self.sources[index].known and self.geometry.readyColumn(index, at.x, at.z)) return index;
+        if (self.geometry.passedColumn(index, at.x, at.z) != null) return index;
         return null;
     }
 
@@ -3544,9 +3563,11 @@ pub const Streaming = struct {
         self.streams[index].visibility_revision = revision;
         self.streams[index].visibility_origin = origin;
         if (previous == 0 or self.views[index].frontier_debug) {
+            self.forgetProvisional(index);
             self.refreshReady(index);
             return;
         }
+        self.recheckProvisional(index);
         var changed = self.geometry.changes(index);
         while (changed.next()) |at| self.scheduleColumn(index, at);
         // Collision disclosure also depends on the observer, even when world masks agree.
@@ -3558,6 +3579,33 @@ pub const Streaming = struct {
             }
         }
         self.advanceCursor(index);
+    }
+
+    /// Schedules the columns sent while a sweep was under way, now that one has finished.
+    fn recheckProvisional(self: *Streaming, index: usize) void {
+        if (self.streams[index].provisional == 0) return;
+        const side: usize = @intCast(self.deliveryRadius() * 2 + 1);
+        for (0..side * side) |rank| {
+            const at = self.order.at(self.streams[index].center, rank);
+            if (!chunk_horizon.contains(self.streamRadius(index), self.streams[index].center, at)) continue;
+            const slot = self.columnIndex(index, at);
+            if (!self.provisional[slot]) continue;
+            self.provisional[slot] = false;
+            self.scheduleColumn(index, at);
+        }
+        self.streams[index].provisional = 0;
+    }
+
+    /// A full refresh checks every column, provisional ones with them.
+    fn forgetProvisional(self: *Streaming, index: usize) void {
+        if (self.streams[index].provisional == 0) return;
+        const side: usize = @intCast(self.deliveryRadius() * 2 + 1);
+        for (0..side * side) |rank| {
+            const at = self.order.at(self.streams[index].center, rank);
+            if (!chunk_horizon.contains(self.streamRadius(index), self.streams[index].center, at)) continue;
+            self.provisional[self.columnIndex(index, at)] = false;
+        }
+        self.streams[index].provisional = 0;
     }
 
     fn refreshReady(self: *Streaming, index: usize) void {
@@ -3601,6 +3649,10 @@ pub const Streaming = struct {
             self.occluded[self.columnIndex(index, at)] = std.math.maxInt(u32);
             self.stale[self.columnIndex(index, at)] = 0;
             self.disclosed[self.columnIndex(index, at)] = 0;
+            if (self.provisional[self.columnIndex(index, at)]) {
+                self.provisional[self.columnIndex(index, at)] = false;
+                self.streams[index].provisional -= 1;
+            }
             self.clearRefresh(index, at);
         }
         self.sent[slot.word] = (self.sent[slot.word] & ~slot.mask) | (slot.mask * @intFromBool(value));
@@ -3849,6 +3901,7 @@ test "light receipts advance only for admitted recipients and reset on column un
     var sent: [2]u64 = @splat(1);
     var refresh: [2]u64 = @splat(0);
     var masks: [4][18]u32 = @splat(@splat(0));
+    var provisional: [18]bool = @splat(false);
     var streaming: Streaming = undefined;
     streaming.deps.players = &subjects;
     streaming.config = .{};
@@ -3859,6 +3912,7 @@ test "light receipts advance only for admitted recipients and reset on column un
     streaming.occluded = &masks[1];
     streaming.stale = &masks[2];
     streaming.disclosed = &masks[3];
+    streaming.provisional = &provisional;
     streaming.grid = .init(streaming.deliveryRadius() * 2 + 1);
     streaming.dirty_words = try .initEmpty(arena.allocator(), 2);
     const at: Streaming.Position = .{ .x = 0, .z = 0 };
