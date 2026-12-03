@@ -1,0 +1,11 @@
+.{
+    .name = .world_generate,
+    .fingerprint = 0xee6e2c2d1d6d117,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .anvil = .{ .path = "../../anvil" },
+        .nbt = .{ .path = "../../nbt" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
