@@ -426,27 +426,47 @@ pub const Streaming = struct {
         received: u32 = 0,
         desired: f32 = 9,
         quota: f32 = 0,
-        unacknowledged: u32 = 0,
-        allowed: u32 = 1,
+        /// Vanilla sends a tick's columns in one batch and lets `allowed` batches go
+        /// unacknowledged. A tick's columns go out here in a batch a pass, so what is let go
+        /// unacknowledged is ticks: the batches of each not acknowledged yet, oldest first.
+        waiting: [allowed_most]u32 = undefined,
+        oldest: u8 = 0,
+        ticks_waiting: u8 = 0,
+        /// This tick's batches are counted in the newest of `waiting`.
+        opened: bool = false,
+        allowed: u8 = 1,
         /// The columns this tick may still send, and those planned in this pass.
         grant: u32 = 0,
         planned: u32 = 0,
+
+        const allowed_most = 10;
 
         /// What the client acknowledged since, then `ticks` ticks of sendNextChunks.
         fn pace(self: *Sender, view: View, ticks: u64) void {
             const handle = view.handle orelse return;
             if (self.generation != handle.generation) self.* = .{ .generation = handle.generation, .received = view.batches_received };
-            const acknowledged = view.batches_received -% self.received;
+            var acknowledged = view.batches_received -% self.received;
             if (acknowledged != 0) {
                 self.received = view.batches_received;
-                self.unacknowledged -|= acknowledged;
+                // Clients acknowledge batches in the order they were sent.
+                while (acknowledged != 0 and self.ticks_waiting != 0) {
+                    const batches = &self.waiting[self.oldest];
+                    const taken = @min(batches.*, acknowledged);
+                    batches.* -= taken;
+                    acknowledged -= taken;
+                    if (batches.* != 0) break;
+                    self.oldest = (self.oldest + 1) % allowed_most;
+                    self.ticks_waiting -= 1;
+                    if (self.ticks_waiting == 0) self.opened = false;
+                }
                 self.desired = view.chunks_per_tick;
-                if (self.unacknowledged == 0) self.quota = 1;
-                self.allowed = 10;
+                if (self.ticks_waiting == 0) self.quota = 1;
+                self.allowed = allowed_most;
             }
             if (ticks == 0) return;
             self.grant = 0;
-            if (self.unacknowledged >= self.allowed) return;
+            self.opened = false;
+            if (self.ticks_waiting >= self.allowed) return;
             // Each tick adds what the client asks for, up to a tick's worth.
             const added = self.desired * @as(f32, @floatFromInt(@min(ticks, 64)));
             self.quota = @min(@max(1, self.desired), self.quota + added);
@@ -456,10 +476,16 @@ pub const Streaming = struct {
         /// A batch of `count` columns went out.
         fn sent(self: *Sender, count: u32) void {
             assert(count > 0 and count <= self.grant);
-            self.unacknowledged += 1;
+            if (!self.opened) {
+                // A grant is given only while fewer ticks wait than are allowed.
+                assert(self.ticks_waiting < self.allowed);
+                self.waiting[(self.oldest + self.ticks_waiting) % allowed_most] = 0;
+                self.ticks_waiting += 1;
+                self.opened = true;
+            }
+            self.waiting[(self.oldest + self.ticks_waiting - 1) % allowed_most] += 1;
             self.quota -= @floatFromInt(count);
             self.grant -= count;
-            if (self.unacknowledged >= self.allowed) self.grant = 0;
         }
     };
 
@@ -5083,4 +5109,44 @@ test "light solves waiting for the store keep the newest request of a column and
     try std.testing.expectEqual(@as(usize, 2), resolves.count);
     try std.testing.expectEqual(@as(?u64, 13), resolves.find(1, .{ .x = 1, .z = 1 }));
     try std.testing.expectEqual(@as(?u64, 14), resolves.find(0, .{ .x = 9, .z = 9 }));
+}
+
+test "a tick's batches count once against what may go unacknowledged, as vanilla's one batch a tick" {
+    var view: Streaming.View = .{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 0, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 }, .chunks_per_tick = 6 };
+    var sender: Streaming.Sender = .{};
+    // Before the first acknowledgement one tick may go unacknowledged, however many passes it
+    // sends its columns in.
+    // Nine a tick until the client says how many it takes, as vanilla.
+    sender.pace(view, 1);
+    try std.testing.expectEqual(@as(u32, 9), sender.grant);
+    sender.sent(2);
+    sender.sent(3);
+    sender.pace(view, 0);
+    try std.testing.expectEqual(@as(u32, 4), sender.grant);
+    sender.sent(1);
+    sender.pace(view, 1);
+    try std.testing.expectEqual(@as(u32, 0), sender.grant);
+    // Acknowledged batches free the tick they were sent in, and then ten ticks may wait.
+    view.batches_received = 3;
+    for (0..10) |_| {
+        sender.pace(view, 1);
+        try std.testing.expect(sender.grant >= 1);
+        sender.sent(1);
+        sender.pace(view, 0);
+        sender.sent(1);
+    }
+    sender.pace(view, 1);
+    try std.testing.expectEqual(@as(u32, 0), sender.grant);
+    // One of a tick's two batches acknowledged leaves that tick waiting; both free it.
+    view.batches_received += 1;
+    sender.pace(view, 1);
+    try std.testing.expectEqual(@as(u32, 0), sender.grant);
+    view.batches_received += 1;
+    sender.pace(view, 1);
+    try std.testing.expect(sender.grant >= 1);
+    // All acknowledged, the quota starts again from one column, as vanilla's does.
+    view.batches_received += 18;
+    sender.pace(view, 0);
+    try std.testing.expectEqual(@as(u8, 0), sender.ticks_waiting);
+    try std.testing.expectEqual(@as(f32, 1), sender.quota);
 }
