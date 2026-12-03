@@ -5,6 +5,7 @@ const std = @import("std");
 const game_data = @import("game_data");
 const wire = @import("wire_1_21_5");
 const Players = @import("players").players.Players;
+const player_ticks = @import("players").player_ticks;
 
 const assert = std.debug.assert;
 
@@ -14,7 +15,7 @@ pub const ItemCooldowns = struct {
     /// Most items one player can have cooling down at once: every kind, as a cooldown on an item
     /// replaces the one it had, so none is ever lost for room.
     const per_kind = game_data.registry.item_names.len;
-    pub const Dependencies = struct { players: *Players };
+    pub const Dependencies = struct { players: *Players, player_ticks: *player_ticks.PlayerTicks };
 
     const Cooldown = struct { kind: u32, ends: u64 };
     /// A player's cooldowns, for the connection they began on.
@@ -37,6 +38,8 @@ pub const ItemCooldowns = struct {
             .cooldowns = try allocator.alloc(Cooldown, try std.math.mul(usize, deps.players.records.len, per_kind)),
             .owners = owners,
         };
+        // Player.tick ticks its cooldowns, as its connection ticks.
+        try deps.player_ticks.on(.connection, .init(ItemCooldowns, self, turn));
         return self;
     }
 
@@ -75,7 +78,10 @@ pub const ItemCooldowns = struct {
     /// Ends the cooldowns that are due, as ServerItemCooldowns.onCooldownEnded tells the client.
     pub fn tick(self: *ItemCooldowns) void {
         self.now += 1;
-        for (self.deps.players.activeSlots()) |slot| {
+    }
+
+    fn turn(self: *ItemCooldowns, slots: []const usize) !void {
+        for (slots) |slot| {
             const current = self.of(slot);
             var kept: usize = 0;
             for (current) |cooldown| {

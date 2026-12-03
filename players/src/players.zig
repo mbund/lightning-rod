@@ -247,6 +247,9 @@ pub const Players = struct {
         const position: [3]f64 = .{ player.position.x, player.position.y, player.position.z };
         if (self.entity_slots[index] == entities.directory.none) {
             const made = try owned.enter(joined, entityKind());
+            // It takes its turns at its place among entities from the next pass, as vanilla's ServerPlayer
+            // joins the entity tick list, and never stops while it is here.
+            _ = try owned.places.order.joinSlot(made);
             var shape = entity_shape;
             shape.kind = entityKind();
             try space.insert(joined, player.world, position, shape);

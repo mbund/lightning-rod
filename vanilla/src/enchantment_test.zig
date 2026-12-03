@@ -21,6 +21,7 @@ const DamageTypes = @import("vanilla_survival").damage_types.DamageTypes;
 const ItemUsing = @import("vanilla_items").item_using.ItemUsing;
 const Difficulty = @import("vanilla_difficulty").Difficulty;
 const ItemCooldowns = @import("vanilla_items").item_cooldowns.ItemCooldowns;
+const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 const ItemActions = @import("vanilla_items").item_actions.ItemActions;
 const item_actions = @import("vanilla_items").item_actions;
 const menu_click = @import("vanilla_inventory").menu_click;
@@ -29,7 +30,10 @@ const menu_click = @import("vanilla_inventory").menu_click;
 fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage {
     const fixture = context.fixture;
     const attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = fixture.players, .player_states = fixture.player_states, .items = fixture.items, .enchantments = fixture.definitions.enchantments, .client = fixture.definitions.client });
-    const cooldowns = try ItemCooldowns.init(allocator, .{}, .{ .players = fixture.players });
+    // Turns are taken by hand here: the handlers are only kept.
+    const turns = try allocator.create(PlayerTicks);
+    turns.* = .{ .deps = .{ .players = fixture.players }, .joined = &.{} };
+    const cooldowns = try ItemCooldowns.init(allocator, .{}, .{ .players = fixture.players, .player_ticks = turns });
     return PlayerDamage.init(allocator, .{}, .{
         .players = fixture.players,
         .player_states = fixture.player_states,
@@ -43,7 +47,7 @@ fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage {
         .client = fixture.definitions.client,
         .damage_types = try DamageTypes.init(allocator, .{ .client = fixture.definitions.client }),
         .replication = undefined,
-        .using = try ItemUsing.init(allocator, .{ .players = fixture.players, .player_states = fixture.player_states, .inventories = fixture.ownership, .items = fixture.items, .actions = try ItemActions.init(allocator, .{}, .{ .player_states = fixture.player_states, .items = fixture.items }), .cooldowns = cooldowns }),
+        .using = try ItemUsing.init(allocator, .{ .players = fixture.players, .player_states = fixture.player_states, .inventories = fixture.ownership, .items = fixture.items, .actions = try ItemActions.init(allocator, .{}, .{ .player_states = fixture.player_states, .items = fixture.items }), .cooldowns = cooldowns, .player_ticks = turns }),
         .cooldowns = cooldowns,
         .difficulty = try Difficulty.allocate(allocator, .{}, .{ .players = fixture.players, .storage = undefined }),
     });

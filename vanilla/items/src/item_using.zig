@@ -8,6 +8,7 @@ const minecraft = @import("minecraft_model");
 const sessions = @import("sessions");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
+const player_ticks = @import("players").player_ticks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Items = @import("items.zig").Items;
 const item_actions = @import("item_actions.zig");
@@ -46,6 +47,7 @@ pub const ItemUsing = struct {
         items: *Items,
         actions: *item_actions.ItemActions,
         cooldowns: *ItemCooldowns,
+        player_ticks: *player_ticks.PlayerTicks,
     };
     const releases_max = 8;
     /// Item.getUseDuration of a shield.
@@ -63,6 +65,8 @@ pub const ItemUsing = struct {
         self.* = .{ .deps = deps, .uses = uses };
         try deps.actions.on(item_actions.Binding.bind(ItemUsing, self, onUse));
         try deps.players.observeDig(self, onDig);
+        // LivingEntity.tick goes on with the item in use, as the player's connection ticks.
+        try deps.player_ticks.on(.connection, .init(ItemUsing, self, turn));
         return self;
     }
 
@@ -140,8 +144,8 @@ pub const ItemUsing = struct {
     }
 
     /// LivingEntity.updatingUsingItem: a use ends when the item leaves the hand or its time is up.
-    pub fn tick(self: *ItemUsing) !void {
-        for (self.deps.players.activeSlots()) |slot| {
+    fn turn(self: *ItemUsing, slots: []const usize) !void {
+        for (slots) |slot| {
             const use = self.of(slot) orelse continue;
             if (!try self.holds(slot, use)) {
                 self.stop(slot);
