@@ -83,7 +83,13 @@ pub const Client = struct {
                 },
                 .configuration => {
                     const header = try Protocol.configuration.toClient.readHeader(body);
-                    if (header.id == Protocol.configuration.toClient.packetId(.finish_configuration)) {
+                    if (header.id == Protocol.configuration.toClient.packetId(.select_known_packs)) {
+                        // As vanilla's client, holding the core pack the server offers: the same list back.
+                        var reply: std.Io.Writer = .fixed(&packet);
+                        try varint(&reply, @intCast(Protocol.configuration.toServer.packetId(.select_known_packs)));
+                        try reply.writeAll(header.body);
+                        try send(&writer.interface, reply.buffered(), codec.compressed);
+                    } else if (header.id == Protocol.configuration.toClient.packetId(.finish_configuration)) {
                         try send(&writer.interface, (try Protocol.configuration.toServer.write(&packet).finish_configuration()).finish(), codec.compressed);
                         phase = .play;
                         self.played = true;
@@ -103,6 +109,14 @@ pub const Client = struct {
                     } else if (header.id == Protocol.play.toClient.packetId(.map_chunk)) {
                         self.chunks += 1;
                         self.chunk_bytes += length;
+                    } else if (header.id == Protocol.play.toClient.packetId(.chunk_batch_finished)) {
+                        // As vanilla's client acknowledges a batch, asking for as many as the server allows,
+                        // so that the bots never pace the server.
+                        try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).chunk_batch_received()).chunksPerTick(64)).finish(), codec.compressed);
+                    } else if (header.id == Protocol.play.toClient.packetId(.ping)) {
+                        const ping = try Protocol.play.toClient.readBody(.ping, header);
+                        const id, _ = try ping.id();
+                        try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).pong()).id(id)).finish(), codec.compressed);
                     } else if (header.id == Protocol.play.toClient.packetId(.unload_chunk)) {
                         self.unloads += 1;
                     } else if (header.id == Protocol.play.toClient.packetId(.kick_disconnect)) return;
