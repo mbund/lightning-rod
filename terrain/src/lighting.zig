@@ -578,6 +578,8 @@ pub const Lighting = struct {
     /// Frames baked for a delivery, and those of them that could not be kept.
     baked_frames: metrics.Counter,
     unbaked_dirty: metrics.Counter,
+    /// Frames kept from the light of columns that left memory.
+    saved_frames: metrics.Counter,
     bake_timers: struct { solve: metrics.Timer, frame: metrics.Timer },
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Lighting {
@@ -599,6 +601,7 @@ pub const Lighting = struct {
             .stored_misses = try deps.metrics.counter(.{ .name = "lighting.stored.misses", .description = "Chunk deliveries requiring lighting reconstruction" }),
             .baked_frames = try deps.metrics.counter(.{ .name = "lighting.delivery.baked", .description = "Frames baked for a delivery" }),
             .unbaked_dirty = try deps.metrics.counter(.{ .name = "lighting.delivery.unbaked_dirty", .description = "Frames baked for a delivery and not kept, their neighbourhood still being written" }),
+            .saved_frames = try deps.metrics.counter(.{ .name = "lighting.memory.saved_frames", .description = "Frames kept from the light of columns that left memory" }),
             .bake_timers = .{
                 .solve = try deps.metrics.timer(.{ .name = "lighting.bake.solve.cpu", .description = "Acquire and light a cold column neighbourhood", .clock = .thread_cpu, .detailed = true }),
                 .frame = try deps.metrics.timer(.{ .name = "lighting.bake.frame.cpu", .description = "Encode a solved column into a stored frame", .clock = .thread_cpu, .detailed = true }),
@@ -854,7 +857,7 @@ pub const Lighting = struct {
         const cpu = self.bake_timers.frame.start();
         defer cpu.end();
         const inputs = try self.frameInputs(self.background);
-        assert(try self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs));
+        assert(try self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs, null));
         self.fallback_view = try self.stored_workspace.decode(try self.stored_workspace.finish());
         self.stored_view = &self.fallback_view;
         self.stored_region = region;
@@ -929,6 +932,38 @@ pub const Lighting = struct {
         return self.persistBackground();
     }
 
+    pub const Save = enum { later, saved, dropped };
+
+    /// Terrain thread. Keeps the frame of a column that left memory, its blocks with the light memory had
+    /// for them, so it comes back without a solve. Only once nothing of its neighbourhood waits to be
+    /// written are the blocks kept those the light was for, and the revisions it records say so: later
+    /// until then. `watch` is on its neighbourhood from when it left: an edit there since, and its light is
+    /// not of what is kept, so it is dropped.
+    pub fn saveLight(self: *Lighting, world: u32, x: i32, z: i32, light: *const lighting.world_light.Sections, watch: *const chunks.Watch) !Save {
+        if (!watch.unchanged()) return .dropped;
+        if (self.delivery_active) return .later;
+        const terrain = self.deps.chunks;
+        const dimension = (self.deps.worlds.get(world) orelse return .dropped).dimension;
+        const column: chunks.Light.Column = .{ .world = world, .x = x, .z = z };
+        const written = terrain.writeMark();
+        if (!terrain.lightClean(column, dimension.minimumSection(), dimension.sectionCount())) return .later;
+        if (!try self.background.prepareInputsMode(terrain, world, x, z, dimension, .{})) return .later;
+        const inputs = try self.frameInputs(self.background);
+        if (!inputs.clean) return .later;
+        // The frame is made where a delivery's baked one was.
+        self.stored_region = null;
+        self.stored_view = null;
+        assert(try self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs, light));
+        const frame = try self.stored_workspace.finish();
+        // A write that began meanwhile may hold blocks the light was not for, and an edit since it left
+        // was made to blocks it was not for. One after this is in no revision the frame records.
+        if (terrain.writeMark() != written) return .later;
+        if (!watch.unchanged()) return .dropped;
+        _ = try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
+        self.saved_frames.add(1);
+        return .saved;
+    }
+
     pub fn persistBackground(self: *Lighting) !bool {
         if (!try self.prepareBackgroundFrame()) return false;
         const region = self.background.region.?;
@@ -963,10 +998,11 @@ pub const Lighting = struct {
     }
 
     /// Encodes a solved workspace into a frame.
-    fn encodeFrame(self: *const Lighting, workspace: *Workspace, frame: *chunks.Light.Workspace, baker: *chunks.Prepared.Baker, inputs: *const FrameInputs) !bool {
-        const region = workspace.region.?;
+    /// Encodes a workspace into a frame, with the light it solved, or with `light` for its centre.
+    fn encodeFrame(self: *const Lighting, workspace: *Workspace, frame: *chunks.Light.Workspace, baker: *chunks.Prepared.Baker, inputs: *const FrameInputs, light: ?*const lighting.world_light.Sections) !bool {
+        const region = workspace.pending orelse workspace.region.?;
         const all = (@as(u32, 1) << @intCast(region.count)) - 1;
-        if (workspace.coverage != all) return false;
+        if (light == null and workspace.coverage != all) return false;
         var biomes: [9]u32 = @splat(0);
         var uniform: u32 = 0;
         var states: [chunks.Light.maximum_sections]u16 = @splat(0);
@@ -1012,8 +1048,11 @@ pub const Lighting = struct {
             }
         }
         try frame.heightmap(&heights);
-        for ([_]lighting.Layer{ .block, .sky }) |layer| for (0..region.count + 2) |section| {
-            workspace.engine.packSection(layer, .{ 1, section, 1 }, frame.section());
+        for ([_]lighting.Layer{ .block, .sky }, 0..) |layer, index| for (0..region.count + 2) |section| {
+            if (light) |held| switch (held.light[index][section]) {
+                .uniform => |level| @memset(frame.section(), @as(u8, level) * 17),
+                .dense => |levels| @memcpy(frame.section(), levels),
+            } else workspace.engine.packSection(layer, .{ 1, section, 1 }, frame.section());
             try frame.commitSection();
         };
         _ = try frame.finish();
@@ -1030,7 +1069,7 @@ pub const Lighting = struct {
         if (!inputs.clean) return false;
         self.stored_region = null;
         self.stored_view = null;
-        return self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs);
+        return self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs, null);
     }
 
     pub fn prepare(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, player: usize) !bool {

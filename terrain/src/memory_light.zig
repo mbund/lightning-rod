@@ -77,6 +77,8 @@ const Result = struct {
     stamp: u64,
     shape: Shape,
     kind: enum { lit, missing },
+    /// Read from a frame kept for its blocks, rather than solved.
+    framed: bool = false,
     dense: [2]u32 = .{ 0, 0 },
     /// The level of a uniform section, or the index in the result's bytes of a dense one.
     slots: [2][sections_max]u8 = undefined,
@@ -91,8 +93,10 @@ const Results = struct {
 const Settled = enum { done, spent, waits };
 const PendingEntry = system.Sorted(Pages, u64, void).Entry;
 const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, solving: bool = false };
+/// The light of a column that left memory, kept for the terrain thread to save with its blocks.
+const Leaving = struct { key: Key, shape: Shape, bytes: u8, light: Sections = .{} };
 
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, frames: u64 = 0, solves: u64 = 0, hits: u64 = 0, misses: u64 = 0 };
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, frames: u64 = 0, solves: u64 = 0, hits: u64 = 0, misses: u64 = 0, kept: u64 = 0 };
 
 pub const MemoryLight = struct {
     owner: *Lighting,
@@ -123,6 +127,15 @@ pub const MemoryLight = struct {
     /// Rows whose light is solved again, kept meanwhile as it was: light lags an edit, as vanilla's
     /// does, and never reads dark.
     relighting: std.DynamicBitSetUnmanaged,
+    /// Rows whose light no kept frame holds: solved, or something around them changed since.
+    unsaved: std.DynamicBitSetUnmanaged,
+    /// Columns that left with light no kept frame holds, for the terrain thread to keep, and the room
+    /// their light is copied into. Past room a column is solved again when it comes back. Under `mutex`.
+    leaving: [in_flight]Leaving = undefined,
+    leaving_count: usize = 0,
+    leaving_free: u32 = (1 << in_flight) - 1,
+    leaving_bytes: *[in_flight][capacity][section_bytes]u8,
+    leaving_watches: [in_flight]*chunks.Watch,
     stamps: u64 = 0,
     sink: ?Lighting.Sink = null,
     counters: Counters = .{},
@@ -158,11 +171,15 @@ pub const MemoryLight = struct {
             .wanted = try allocator.alloc(u32, rows),
             .listed = try .initEmpty(allocator, rows),
             .relighting = try .initEmpty(allocator, rows),
+            .unsaved = try .initEmpty(allocator, rows),
+            .leaving_bytes = try allocator.create([in_flight][capacity][section_bytes]u8),
+            .leaving_watches = undefined,
             .results = try allocator.create(Results),
             .taken = try allocator.create(Results),
             .frames = try .init(allocator),
             .scratch = try allocator.create([capacity][section_bytes]u8),
         };
+        for (&self.leaving_watches) |*watch| watch.* = try chunks.Watch.initInvalidation(allocator, owner.deps.chunks);
         @memset(self.pending_counts, 0);
         @memset(self.pending_steps, 0);
         self.results.* = .{ .bytes = try allocator.create([in_flight][capacity][section_bytes]u8) };
@@ -229,7 +246,12 @@ pub const MemoryLight = struct {
         self.blocks.write() catch |err| {
             self.blocks.failure = err;
         };
+        // Each judged before any goes, as one going drops what its neighbours had pending.
+        for (self.domains.simulation.stopped(.readable)) |change| self.leave(change.row, .{ .world = change.column.world, .x = change.column.x, .z = change.column.z });
         for (self.domains.simulation.stopped(.readable)) |change| {
+            // Edits it had still to patch reach the columns around it, which stay: they are solved again.
+            if (self.pending_counts[change.row] != 0) self.relight(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z });
+            self.unsaved.unset(change.row);
             self.light.unload(change.row);
             self.relighting.unset(change.row);
             self.dropPending(change.row);
@@ -247,6 +269,93 @@ pub const MemoryLight = struct {
         self.takeResults();
         self.settle();
         self.ask();
+    }
+
+    /// A column leaving with light no kept frame holds: copied for the terrain thread to keep, and a
+    /// watch put on its neighbourhood, so any edit there from now on, by whatever path, drops it.
+    /// Light still to be patched or solved again, its own or a neighbour's, whose edits reach it, is
+    /// not what its blocks have.
+    fn leave(self: *MemoryLight, row: u32, key: Key) void {
+        if (!self.unsaved.isSet(row) or !self.light.isLit(row)) return;
+        for (0..9) |index| {
+            const near = self.rowOf(key.neighbour(index) orelse return) orelse continue;
+            if (self.relighting.isSet(near) or self.pending_counts[near] != 0) return;
+        }
+        // Those going too are no longer found, the column itself among them.
+        for (self.domains.simulation.stopped(.readable)) |going| {
+            if (!key.near(.{ .world = going.column.world, .x = going.column.x, .z = going.column.z })) continue;
+            if (self.relighting.isSet(going.row) or self.pending_counts[going.row] != 0) return;
+        }
+        if (self.changedNear(key)) return;
+        const shape = self.shapeOf(key.world) orelse return;
+        const io = self.owner.deps.chunks.io;
+        const bytes: u8 = room: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.leaving_free == 0) return;
+            const bytes: u8 = @intCast(@ctz(self.leaving_free));
+            self.leaving_free &= ~(@as(u32, 1) << @intCast(bytes));
+            break :room bytes;
+        };
+        var held: Sections = .{};
+        self.light.view(row, &held);
+        var copy: Leaving = .{ .key = key, .shape = shape, .bytes = bytes };
+        var used: usize = 0;
+        for (0..2) |layer| for (0..shape.sections()) |section| switch (held.light[layer][section]) {
+            .uniform => |level| copy.light.light[layer][section] = .{ .uniform = level },
+            .dense => |levels| {
+                self.leaving_bytes[bytes][used] = levels.*;
+                copy.light.light[layer][section] = .{ .dense = &self.leaving_bytes[bytes][used] };
+                used += 1;
+            },
+        };
+        // The tick's edits are written: an edit from here on is one the light was not for.
+        const top = shape.minimum + @as(i32, shape.count) - 1;
+        self.leaving_watches[bytes].observe(.{ .world = key.world, .minimum = .{ .x = key.x -| 1, .y = shape.minimum, .z = key.z -| 1 }, .maximum = .{ .x = key.x +| 1, .y = top, .z = key.z +| 1 } });
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.leaving[self.leaving_count] = copy;
+        self.leaving_count += 1;
+    }
+
+    /// Whether the tick changed something around a column that is not yet patched in: read ahead, as
+    /// the tick's changes are gathered after columns come and go.
+    fn changedNear(self: *const MemoryLight, key: Key) bool {
+        var ahead = self.cursor;
+        while (true) {
+            const changes = self.blocks.changes.next(&ahead);
+            if (changes.len == 0) return false;
+            for (changes) |change| if (key.near(.{ .world = change.world, .x = change.x >> 4, .z = change.z >> 4 })) return true;
+        }
+    }
+
+    /// Terrain thread. Keeps what columns left with, the oldest first, as their neighbourhoods are written.
+    fn saveLeaving(self: *MemoryLight) !bool {
+        const io = self.owner.deps.chunks.io;
+        var at: usize = 0;
+        var saved = false;
+        while (true) {
+            const left = left: {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                if (at >= self.leaving_count) return saved;
+                break :left self.leaving[at];
+            };
+            const outcome = try self.owner.saveLight(left.key.world, left.key.x, left.key.z, &left.light, self.leaving_watches[left.bytes]);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (outcome == .later) {
+                at += 1;
+                continue;
+            }
+            if (outcome == .saved) {
+                saved = true;
+                self.counters.kept += 1;
+            }
+            self.leaving_free |= @as(u32, 1) << @intCast(left.bytes);
+            self.leaving_count -= 1;
+            self.leaving[at] = self.leaving[self.leaving_count];
+        }
     }
 
     fn want(self: *MemoryLight, row: u32) void {
@@ -341,6 +450,7 @@ pub const MemoryLight = struct {
             self.relighting.unset(asked.row);
         }
         self.light.load(asked.row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
+        self.unsaved.setValue(asked.row, !entry.framed);
         self.domains.lightCame(asked.row);
         return true;
     }
@@ -415,7 +525,15 @@ pub const MemoryLight = struct {
         while (true) {
             const changes = self.blocks.changes.next(&self.cursor);
             if (changes.len == 0) return;
+            var last: ?Key = null;
             for (changes) |change| {
+                // The frame of every column around it is of other blocks now, its light changed or not.
+                const column: Key = .{ .world = change.world, .x = change.x >> 4, .z = change.z >> 4 };
+                if (last == null or !std.meta.eql(last.?, column)) for (0..9) |index| {
+                    const row = self.rowOf(column.neighbour(index) orelse continue) orelse continue;
+                    self.unsaved.set(row);
+                };
+                last = column;
                 if (change.old < registry.states.len and change.new < registry.states.len and registry.alike(change.old, change.new)) continue;
                 const key: Key = .{ .world = change.world, .x = change.x >> 4, .z = change.z >> 4 };
                 const shape = self.shapeOf(key.world) orelse continue;
@@ -527,9 +645,10 @@ pub const MemoryLight = struct {
             var sections: Sections = .{};
             const found = try self.readFrame(op, &sections);
             if (found) self.counters.frames += 1;
-            self.answer(op.stamp, op.shape, if (found) &sections else null);
+            self.answer(op.stamp, op.shape, if (found) &sections else null, true);
         }
-        return count > 0;
+        const saved = try self.saveLeaving();
+        return count > 0 or saved;
     }
 
     /// The light a frame holds, if it is of the blocks as they are: all around it is saved.
@@ -582,18 +701,18 @@ pub const MemoryLight = struct {
             used += 1;
         };
         self.counters.solves += 1;
-        self.answer(stamp, shape, &sections);
+        self.answer(stamp, shape, &sections, false);
         return true;
     }
 
-    fn answer(self: *MemoryLight, stamp: u64, shape: Shape, sections: ?*const Sections) void {
+    fn answer(self: *MemoryLight, stamp: u64, shape: Shape, sections: ?*const Sections, framed: bool) void {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         const results = self.results;
         // Every stamp is of a column on its way, which has one answer waiting at the most.
         assert(results.count < in_flight);
         const entry = &results.entries[results.count];
-        entry.* = .{ .stamp = stamp, .shape = shape, .kind = if (sections == null) .missing else .lit };
+        entry.* = .{ .stamp = stamp, .shape = shape, .kind = if (sections == null) .missing else .lit, .framed = framed };
         if (sections) |light| {
             var used: u8 = 0;
             for (0..2) |layer| for (0..shape.sections()) |section| switch (light.light[layer][section]) {

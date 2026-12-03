@@ -485,3 +485,85 @@ test "what a column that leaves had pending goes with it, and a spent column goe
     try fixture.settle();
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }
+
+test "light a column left with is kept, so it comes back unsolved, unless something near it changed after" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    // Frames for all of it, so only what edits patch is light no frame holds.
+    for (0..2) |pass| {
+        for (0..9) |x| for (0..9) |z| {
+            _ = try fixture.bake(@as(i32, @intCast(x)) - 4, @as(i32, @intCast(z)) - 4);
+        };
+        if (pass == 0) try fixture.checkpoint();
+    }
+    fixture.place(0, 0);
+    try fixture.settle();
+    try testing.expectEqual(@as(u64, 0), fixture.memory().counters.solves);
+    for ([_]bool{ false, true }) |changed_after| {
+        try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state(if (changed_after) "minecraft:torch" else "minecraft:glowstone"));
+        try fixture.settle();
+        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+        const kept = fixture.memory().counters.kept;
+        const solves = fixture.memory().counters.solves;
+        fixture.domains.simulation.move(0, null);
+        // They leave as the tick ends, and before the terrain thread could keep any, a block goes in the
+        // light the column next to it left with, which it holds no more.
+        fixture.domains.update();
+        try fixture.blocks.tick();
+        fixture.service.finishTick();
+        if (changed_after) try fixture.terrain.setBlock(0, .{ .x = 20, .y = 20, .z = 8 }, state("minecraft:stone"));
+        for (0..20) |_| try fixture.tick();
+        try fixture.checkpoint();
+        for (0..4) |_| try fixture.tick();
+        if (!changed_after) try testing.expect(fixture.memory().counters.kept > kept);
+        fixture.place(0, 0);
+        try fixture.settle();
+        if (changed_after) try testing.expect(fixture.memory().counters.solves > solves) else try testing.expectEqual(solves, fixture.memory().counters.solves);
+        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    }
+}
+
+test "a column whose neighbour has edits still to patch leaves with nothing kept" {
+    // A share of one step a tick, so an edit queued behind another waits a tick.
+    var fixture: Fixture = undefined;
+    try fixture.init(1);
+    defer fixture.deinit();
+    for (0..2) |pass| {
+        for (0..9) |x| for (0..9) |z| {
+            _ = try fixture.bake(@as(i32, @intCast(x)) - 4, @as(i32, @intCast(z)) - 4);
+        };
+        if (pass == 0) try fixture.checkpoint();
+    }
+    fixture.place(0, 0);
+    try fixture.settle();
+    // Light from the column next to it reaches it, once patched.
+    try fixture.terrain.setBlock(0, .{ .x = 40, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    try fixture.terrain.setBlock(0, .{ .x = 17, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    try fixture.tick();
+    fixture.domains.simulation.move(0, null);
+    for (0..20) |_| try fixture.tick();
+    try fixture.checkpoint();
+    for (0..4) |_| try fixture.tick();
+    fixture.place(0, 0);
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "edits a column leaves with unpatched are solved into the columns around it that stay" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    // The second waits behind the first, in a column at the edge, lighting the one inside it.
+    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    try fixture.terrain.setBlock(0, .{ .x = 49, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    try fixture.tick();
+    const edge = fixture.domains.simulation.find(.{ .world = 0, .x = 3, .z = 0 });
+    try testing.expect(fixture.memory().pending_counts[edge] != 0);
+    // The edge column goes, the one beside it stays.
+    fixture.place(-1, 0);
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
