@@ -509,7 +509,7 @@ pub const Streaming = struct {
         debug: bool,
     };
     const DeliveryColumn = struct { world: u32, at: Position };
-    /// Unknown columns classified per source preparation, about 8 ms of work.
+    /// Columns classified from their sections per source preparation, about 8 ms of work.
     const topology_budget = 16;
     /// Passes before a player whose urgent column waited on generation is tried again.
     const urgent_retry_passes = 16;
@@ -3259,7 +3259,11 @@ pub const Streaming = struct {
         return learned;
     }
 
-    fn learnTopologies(self: *Streaming, columns: []const chunks.classification.Column, player: usize) !bool {
+    /// What a batch of columns taught the geometry, and how many of them had to be classified
+    /// from their sections for want of a stored light prefix.
+    const Learned = struct { any: bool, classified: usize };
+
+    fn learnTopologies(self: *Streaming, columns: []const chunks.classification.Column, player: usize) !Learned {
         assert(columns.len > 0 and columns.len <= chunks.classification.column_batch_max);
         const dimension = self.deps.worlds.get(columns[0].world).?.dimension;
         const minimum = dimension.minimumSection();
@@ -3316,7 +3320,7 @@ pub const Streaming = struct {
             }
         }
         if (missing_count != 0) learned = try self.learnPrepared(missing[0..missing_count], player) or learned;
-        return learned;
+        return .{ .any = learned, .classified = unresolved_count };
     }
 
     fn learnClassifications(self: *Streaming, reads: []const chunks.Chunks.ClassificationRequest) !bool {
@@ -3396,9 +3400,12 @@ pub const Streaming = struct {
             }
             source.origin = self.geometry.sourceSnapshot(index);
         }
-        var learned_columns: usize = 0;
+        // Columns classified from their sections take about half a millisecond each, and a bound
+        // on those per call keeps one flood from holding the thread for a second. Columns read
+        // from their stored light prefix take little, and the advances of a call bound them.
+        var classified: usize = 0;
         for (0..maximum_batches) |_| {
-            if (learned_columns == topology_budget) break;
+            if (classified >= topology_budget) break;
             if (self.geometry.active == null) break;
             const advanced = evaluate: {
                 const timing = self.cpu.visibility.start();
@@ -3406,13 +3413,11 @@ pub const Streaming = struct {
                 break :evaluate self.geometry.advance();
             };
             if (advanced.requests.len != 0) {
-                // Unknown columns are classified from their sections at about half a millisecond
-                // each. A bound per call keeps one flood from holding the thread for a second.
-                const taken = @min(advanced.requests.len, topology_budget - learned_columns);
+                const taken = @min(advanced.requests.len, topology_budget - classified);
                 assert(taken > 0);
-                learned_columns += taken;
-                const topology_learned = try self.learnTopologies(advanced.requests[0..taken], index);
-                if (!topology_learned) {
+                const learned = try self.learnTopologies(advanced.requests[0..taken], index);
+                classified += learned.classified;
+                if (!learned.any) {
                     self.pending = true;
                     return;
                 }
@@ -3778,7 +3783,7 @@ test "stored topology supplies adjacent mixed sections without decoding block gr
     bounded.resize_fail_index = bounded.resize_index;
     const reads = terrain.cache.backend.store.bases.metrics.reads.value();
     const decoded = terrain.cache.backend.store.classification_decoded_bytes.value();
-    try std.testing.expect(try streaming.learnTopologies(&columns, 0));
+    try std.testing.expect((try streaming.learnTopologies(&columns, 0)).any);
     try std.testing.expectEqual(reads, terrain.cache.backend.store.bases.metrics.reads.value());
     try std.testing.expectEqual(decoded, terrain.cache.backend.store.classification_decoded_bytes.value());
     try std.testing.expect(streaming.geometry.hasTopology(first, 0, 4));
