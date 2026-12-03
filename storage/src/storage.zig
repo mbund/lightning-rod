@@ -1273,6 +1273,11 @@ pub const Store = struct {
     pub fn storeIdentity(self: *const Store) [16]u8 {
         return self.metadata.identity;
     }
+    /// Whether the WAL holds half the pages it may. A writer that checkpoints only when it must, as
+    /// an import does, commits and checkpoints then, long before a write finds no room.
+    pub fn walHalfFull(self: *const Store) bool {
+        return self.locations.count() * 2 >= self.limits.maximum_wal_pages;
+    }
     /// How much may be written before its pages should be committed.
     pub fn settleBytes(self: *const Store) u64 {
         return self.limits.checkpoint_bytes;

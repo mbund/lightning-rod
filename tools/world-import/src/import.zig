@@ -96,7 +96,6 @@ pub const Import = struct {
     entity_ids: std.AutoHashMap(u128, void),
     player_ids: std.AutoHashMap(u128, u128),
     sequence: u64 = 0,
-    columns_since_save: usize = 0,
     lighting: *Lighting,
     columns: std.AutoArrayHashMapUnmanaged(chunks.Light.Column, void),
     /// Inhabited times read since the last save.
@@ -187,7 +186,6 @@ pub const Import = struct {
             if (self.store.maintenance_io.active) try self.store.maintenance_io.drain();
             if (self.store.filesystem.pending) try self.store.filesystem.wait(null);
         }
-        self.columns_since_save = 0;
     }
 
     pub fn run(self: *Import) !void {
@@ -428,8 +426,9 @@ pub const Import = struct {
                     if (position.len() != 2 or position.get(0) != x or position.get(1) != z) return error.WrongCoordinates;
                 }
                 if (entities) try entity_import.column(self, scratch.allocator(), doc, world.id) else try self.column(scratch.allocator(), doc, world, x, z);
-                self.columns_since_save += 1;
-                if (self.columns_since_save == 8) try self.save();
+                // The WAL is checkpointed only when it fills, not every few columns: each save
+                // waits for the disk and copies the WAL into the database.
+                if (self.store.walHalfFull()) try self.save();
             }
             std.log.info("imported {s}/{s}", .{ path, name });
         }
