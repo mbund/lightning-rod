@@ -1358,9 +1358,16 @@ pub fn benchmarkBlockPlanning() !void {
         var retry = service.outputBatch();
         const packet = retry.next().?;
         try std.testing.expectEqual(count, packet.recipients.len);
-        const acknowledgment = retry.next().?;
         const Protocol = protocols.implementations[0].Protocol;
-        const header = try Protocol.play.toClient.readHeader(acknowledgment.bytes);
+        // The hull hid blocks next to the corrected one: they go to the same holders before the
+        // acknowledgement.
+        var acknowledgment = retry.next().?;
+        var header = try Protocol.play.toClient.readHeader(acknowledgment.bytes);
+        while (header.id == Protocol.play.toClient.packetId(.multi_block_change)) {
+            try std.testing.expectEqual(count, acknowledgment.recipients.len);
+            acknowledgment = retry.next().?;
+            header = try Protocol.play.toClient.readHeader(acknowledgment.bytes);
+        }
         try std.testing.expectEqual(Protocol.play.toClient.packetId(.acknowledge_player_digging), header.id);
         const sequence, const done = try Protocol.play.toClient.packet_acknowledge_player_digging.read(header.body).sequenceId();
         try done.finish();
