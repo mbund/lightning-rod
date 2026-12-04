@@ -1642,10 +1642,11 @@ pub const Chunks = struct {
     }
 
     /// Writes what waits to be written in a box of columns, inclusive, so what is made from them may
-    /// be kept: a frame records the revisions of written blocks only. Terrain thread.
+    /// be kept: a frame records the revisions of written blocks only. Terrain thread. Blocks the tick
+    /// holds in memory are not settled here, as the tick's writer runs on the tick's thread only: they
+    /// come at the tick's end, and make what was kept from the box stale.
     pub fn writeBox(self: *Chunks, world: u32, minimum: [2]i32, maximum: [2]i32) !void {
         assert(self.ownsCurrentThread() and minimum[0] <= maximum[0] and minimum[1] <= maximum[1]);
-        try self.settle();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (self.writing_count != 0) self.waitAvailableLocked();
