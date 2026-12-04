@@ -521,8 +521,6 @@ pub const Streaming = struct {
         debug: bool,
     };
     const DeliveryColumn = struct { world: u32, at: Position };
-    /// Columns classified from their sections per source preparation, about 8 ms of work.
-    const topology_budget = 16;
     /// Passes before a player whose urgent column waited on generation is tried again.
     const urgent_retry_passes = 16;
     const Tile = struct {
@@ -768,6 +766,8 @@ pub const Streaming = struct {
     warm_next: usize = 0,
     /// The tile being prepared, kept in hand until it is.
     producing: ?Producing = null,
+    /// The tile the visibility flood waits on: it is prepared before any player's next.
+    flood_waiting: ?Producing = null,
     next_visibility_player: usize = 0,
     encoding: *chunk_encoding.Workspace,
     delivery: *delivery_cache.Workspace,
@@ -1213,19 +1213,25 @@ pub const Streaming = struct {
     }
 
     /// Keeps every player's view prepared, nearest tiles first and a tile a player in turn, so what
-    /// is sent is read and never made while sending. One tile is in hand at a time, as the solver
-    /// has one window and a tile left half loaded for another would be loaded again, unless part of
-    /// its window is being generated: generation goes on without it, and another player's tile
-    /// is taken meanwhile. Answers whether a tile was kept.
+    /// is sent or flooded is read and never made while sending. A tile someone waits on comes
+    /// first. One tile is in hand at a time, as the solver has one window and a tile left half
+    /// loaded for another would be loaded again, unless part of its window is being generated:
+    /// generation goes on without it, and another tile is taken meanwhile. Answers whether a tile
+    /// was kept.
     fn produce(self: *Streaming) !bool {
+        if (self.producing == null) if (self.flood_waiting) |waiting| {
+            self.flood_waiting = null;
+            self.producing = waiting;
+        };
         if (self.producing) |held| {
-            if (try self.warmTile(held.player)) |wanted| {
-                if (wanted.world == held.world and std.meta.eql(wanted.at, held.at)) switch (try self.produceTile(held)) {
-                    .kept => return true,
-                    .waiting => return false,
-                    .set_aside => {},
-                };
-            }
+            const wanted = if (held.demanded)
+                if (self.deps.worlds.get(held.world)) |world| !try self.deps.lighting.tileCurrent(held.world, held.at.x * warm_tile, held.at.z * warm_tile, world.dimension) else false
+            else if (try self.warmTile(held.player)) |next| next.world == held.world and std.meta.eql(next.at, held.at) else false;
+            if (wanted) switch (try self.produceTile(held)) {
+                .kept => return true,
+                .waiting => return false,
+                .set_aside => {},
+            };
             // Kept by another, set aside, or the player moved on or left: its next tile is found
             // again at its turn.
             self.producing = null;
@@ -1246,7 +1252,8 @@ pub const Streaming = struct {
         return false;
     }
 
-    const Producing = struct { player: usize, world: u32, at: Position };
+    /// A tile in hand: the next of a player's view, or one a consumer waits on.
+    const Producing = struct { player: usize, world: u32, at: Position, demanded: bool = false };
 
     /// Sends each player's producer back to the tiles whose frames an edit in a column leaves stale:
     /// the column's own and those of neighbours it lies beside, whose frames hold its blocks too.
@@ -1272,7 +1279,7 @@ pub const Streaming = struct {
         const view = self.views[index];
         if (!view.ready or view.handle == null) return null;
         const dimension = (self.deps.worlds.get(view.world) orelse return null).dimension;
-        const radius = self.coverage(index);
+        const radius = self.warmRadius(index);
         const warm = &self.streams[index].warm;
         if (warm.world != view.world or !std.meta.eql(warm.center, view.center) or warm.radius != radius) {
             warm.* = .{ .world = view.world, .center = view.center, .radius = radius };
@@ -1294,25 +1301,38 @@ pub const Streaming = struct {
         return null;
     }
 
-    /// Whether a player holds, and is owed nothing again of, every column of a tile it is sent.
+    /// How far a player's view is kept prepared: what it is sent and, when its visibility is
+    /// solved, the margin the flood reads past it.
+    fn warmRadius(self: *const Streaming, index: usize) i32 {
+        return if (self.config.occlusion and self.views[index].occlusion) self.visibilityRadius(index) else self.coverage(index);
+    }
+
+    /// Whether a player holds what a tile's frames would give it: every column of it that it is
+    /// sent, owed nothing again, and, where its visibility is solved, every column the flood
+    /// reads known to the geometry. Changes keep those current, so an edit there does not make
+    /// the tile again.
     fn holdsTile(self: *const Streaming, index: usize, at: Position) bool {
         const stream = self.streams[index];
         if (stream.setup != .streaming) return false;
-        const radius = self.streamRadius(index);
+        const view = self.views[index];
+        const sent = self.streamRadius(index);
+        const warm = self.warmRadius(index);
+        const flooded = self.config.occlusion and view.occlusion;
         for (0..warm_tile * warm_tile) |cell| {
             const column: Position = .{ .x = at.x * warm_tile + @as(i32, @intCast(cell % warm_tile)), .z = at.z * warm_tile + @as(i32, @intCast(cell / warm_tile)) };
-            if (!chunk_horizon.contains(radius, stream.center, column)) continue;
-            if (!self.hasSent(index, column) or self.needsRefresh(index, column)) return false;
+            if (chunk_horizon.contains(sent, stream.center, column) and (!self.hasSent(index, column) or self.needsRefresh(index, column))) return false;
+            if (!flooded or !chunk_horizon.contains(warm, view.center, column)) continue;
+            if (self.geometry.knownTopology(.{ .world = view.world, .x = column.x, .z = column.z, .minimum = stream.minimum_section }, stream.section_count) == 0) return false;
         }
         return true;
     }
 
     fn produceTile(self: *Streaming, held: Producing) !enum { kept, waiting, set_aside } {
         const dimension = self.deps.worlds.get(held.world).?.dimension;
-        const priority: chunks.GenerationPriority = .{ .urgency = .streaming, .player = held.player };
+        const priority: chunks.GenerationPriority = .{ .urgency = if (held.demanded) .occupied else .streaming, .player = held.player };
         return switch (try self.deps.lighting.prepareTile(held.world, held.at.x * warm_tile, held.at.z * warm_tile, dimension, priority)) {
             .kept => kept: {
-                self.streams[held.player].warm.rank += 1;
+                if (!held.demanded) self.streams[held.player].warm.rank += 1;
                 self.producing = null;
                 break :kept .kept;
             },
@@ -3406,10 +3426,15 @@ pub const Streaming = struct {
         return learned;
     }
 
-    /// What a batch of columns taught the geometry, and how many of them had to be classified
-    /// from their sections for want of a stored light prefix.
-    const Learned = struct { any: bool, classified: usize };
+    /// What a batch of columns taught the geometry, and the first column it waits on the producer
+    /// for: one never prepared, or whose blocks changed since it was and that the geometry knows
+    /// nothing of.
+    const Learned = struct { any: bool, waiting: ?chunks.classification.Column = null };
 
+    /// Learns columns from what is stored of them: the classification of the frame kept for their
+    /// neighbourhood, else the records of their sections. Nothing is classified here. Sections an
+    /// edit made unknown are learned from their blocks, as every edit is, and a column the
+    /// geometry knows nothing of waits for its tile to be prepared.
     fn learnTopologies(self: *Streaming, columns: []const chunks.classification.Column, player: usize) !Learned {
         assert(columns.len > 0 and columns.len <= chunks.classification.column_batch_max);
         const dimension = self.deps.worlds.get(columns[0].world).?.dimension;
@@ -3444,19 +3469,26 @@ pub const Streaming = struct {
             @memcpy(unresolved[0..columns.len], columns);
             unresolved_count = columns.len;
         }
+        // An edit beside a column leaves its frame behind and its own records as they were.
         const summaries = self.column_summaries[0..unresolved_count];
-        if (unresolved_count != 0) try self.deps.chunks.summarize(unresolved[0..unresolved_count], summaries, self.geometry.properties, section_visibility_world.occluder_property);
+        if (unresolved_count != 0) try self.deps.chunks.storedSummaries(unresolved[0..unresolved_count], summaries, self.geometry.properties, section_visibility_world.occluder_property);
         learned = apply: {
             const timing = self.cpu.metadata.start();
             defer timing.end();
             break :apply (try self.geometry.learnColumnTopology(unresolved[0..unresolved_count], summaries)) or learned;
         };
+        var waiting: ?chunks.classification.Column = null;
         var missing: [section_visibility_world.World.batch_max]chunks.Section = undefined;
         var missing_count: usize = 0;
         for (columns) |column| {
             assert(column.world == columns[0].world and column.minimum == minimum and column.count == count);
             const all: u32 = @truncate((@as(u64, 1) << @intCast(count)) - 1);
-            var unavailable = all & ~self.geometry.knownTopology(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = minimum }, count);
+            const known = self.geometry.knownTopology(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = minimum }, count);
+            if (known == 0) {
+                if (waiting == null) waiting = column;
+                continue;
+            }
+            var unavailable = all & ~known;
             while (unavailable != 0) : (unavailable &= unavailable - 1) {
                 missing[missing_count] = .{ .world = column.world, .x = column.x, .z = column.z, .y = minimum + @as(i32, @intCast(@ctz(unavailable))) };
                 missing_count += 1;
@@ -3467,7 +3499,7 @@ pub const Streaming = struct {
             }
         }
         if (missing_count != 0) learned = try self.learnPrepared(missing[0..missing_count], player) or learned;
-        return .{ .any = learned, .classified = unresolved_count };
+        return .{ .any = learned, .waiting = waiting };
     }
 
     fn learnClassifications(self: *Streaming, reads: []const chunks.Chunks.ClassificationRequest) !bool {
@@ -3547,12 +3579,8 @@ pub const Streaming = struct {
             }
             source.origin = self.geometry.sourceSnapshot(index);
         }
-        // Columns classified from their sections take about half a millisecond each, and a bound
-        // on those per call keeps one flood from holding the thread for a second. Columns read
-        // from their stored light prefix take little, and the advances of a call bound them.
-        var classified: usize = 0;
+        // What the flood learns is read, so the advances of a call bound it.
         for (0..maximum_batches) |_| {
-            if (classified >= topology_budget) break;
             if (self.geometry.active == null) break;
             const advanced = evaluate: {
                 const timing = self.cpu.visibility.start();
@@ -3560,10 +3588,9 @@ pub const Streaming = struct {
                 break :evaluate self.geometry.advance();
             };
             if (advanced.requests.len != 0) {
-                const taken = @min(advanced.requests.len, topology_budget - classified);
-                assert(taken > 0);
+                const taken = @min(advanced.requests.len, chunks.classification.column_batch_max);
                 const learned = try self.learnTopologies(advanced.requests[0..taken], index);
-                classified += learned.classified;
+                if (learned.waiting) |column| self.flood_waiting = .{ .player = index, .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .demanded = true };
                 if (!learned.any) {
                     self.pending = true;
                     return;

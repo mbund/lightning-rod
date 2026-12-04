@@ -1289,7 +1289,18 @@ pub const Chunks = struct {
         return self.cache.backend.store.createGroupWindow(allocator, groups);
     }
 
+    /// The sections of columns, classified and kept for those that were not. Edits not written are seen.
     pub fn summarize(self: *Chunks, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) !void {
+        return self.summaries(columns, output, properties, selected, true);
+    }
+
+    /// What is stored of the sections of columns, as edits not written leave it. Nothing is
+    /// classified that was not.
+    pub fn storedSummaries(self: *Chunks, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) !void {
+        return self.summaries(columns, output, properties, selected, false);
+    }
+
+    fn summaries(self: *Chunks, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8, comptime make: bool) !void {
         assert(self.ownsCurrentThread() and columns.len == output.len and columns.len <= classification.column_batch_max);
         var dirty: [classification.column_batch_max]u32 = @splat(0);
         var available: [classification.column_batch_max]u32 = @splat(0);
@@ -1321,7 +1332,7 @@ pub const Chunks = struct {
                 }
             }
         }
-        try self.cache.backend.store.summarize(columns, output, properties, selected);
+        if (make) try self.cache.backend.store.summarize(columns, output, properties, selected) else self.cache.backend.store.storedSummaries(columns, output, properties, selected);
         for (output, dirty[0..output.len], available[0..output.len], common[0..output.len]) |*summary, pending, known, *flags| {
             assert(known & ~pending == 0);
             summary.known = (summary.known & ~pending) | known;

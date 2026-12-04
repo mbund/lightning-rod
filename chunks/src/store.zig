@@ -590,14 +590,26 @@ pub const Store = struct {
         index.table = records.Table.rooted(space, directory, 0, self.classifications.resources);
     }
 
-    pub fn summarize(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) !void {
+    /// What is stored of the sections of columns, without making what is not.
+    pub fn storedSummaries(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) void {
         self.derived_mutex.lockUncancelable(self.io);
         defer self.derived_mutex.unlock(self.io);
+        self.readSummaries(columns, output, properties, selected);
+    }
+
+    fn readSummaries(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) void {
         const generation = self.derived.generation.load(.acquire);
         self.summarizeCached(columns, output, properties, selected) catch |err| {
             self.failDerivedSince(err, generation);
             @memset(output, .{});
         };
+    }
+
+    /// The sections of columns, classified and kept for those that were not.
+    pub fn summarize(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) !void {
+        self.derived_mutex.lockUncancelable(self.io);
+        defer self.derived_mutex.unlock(self.io);
+        self.readSummaries(columns, output, properties, selected);
         const index = self.findClassification(properties, selected) orelse return;
         var keys: [192][16]u8 = undefined;
         var reads: [192]ClassificationRead = undefined;
