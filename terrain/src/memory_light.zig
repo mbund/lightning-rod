@@ -696,7 +696,7 @@ pub const MemoryLight = struct {
         var sections: Sections = .{};
         var used: usize = 0;
         inline for (.{ lighting.Layer.block, lighting.Layer.sky }, 0..) |layer, index| for (0..shape.sections()) |section| {
-            workspace.engine.packSection(layer, .{ 1, section, 1 }, &self.scratch[used]);
+            workspace.engine.packSection(layer, workspace.targetSection(section), &self.scratch[used]);
             sections.light[index][section] = .{ .dense = &self.scratch[used] };
             used += 1;
         };

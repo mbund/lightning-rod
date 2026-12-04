@@ -24,6 +24,10 @@ const assert = std.debug.assert;
 const section_views = @import("lighting").section_views;
 const maximum_sections = section_views.maximum_sections;
 const side = section_views.side;
+const tile = section_views.tile;
+const window_columns = section_views.window_columns;
+/// Columns in the lighting workspace.
+const columns = window_columns * window_columns;
 const height = (maximum_sections + 2) * 16;
 const Stamp = section_views.Stamp;
 const Section = section_views.Section;
@@ -58,10 +62,23 @@ pub const Workspace = struct {
         scroll: metrics.Timer = .{},
     };
 
+    /// What a window held before it moved, kept off the stack.
+    const Moved = struct {
+        copied: [columns * maximum_sections]bool,
+        versions: [columns * maximum_sections]u64,
+        stamps: [columns * maximum_sections]Stamp,
+        uniforms: [columns * maximum_sections]?u16,
+        biome_values: [columns * maximum_sections][64]u16,
+        biome_present: [columns * maximum_sections]bool,
+    };
+
     const Preparation = struct {
-        previous: [9 * maximum_sections]u64 = undefined,
-        positions: [9 * maximum_sections]chunks.Section = undefined,
-        indices: [9 * maximum_sections]usize = undefined,
+        previous: [columns * maximum_sections]u64 = undefined,
+        positions: [columns * maximum_sections]chunks.Section = undefined,
+        indices: [columns * maximum_sections]usize = undefined,
+        order: [columns * maximum_sections]u16 = undefined,
+        sorted_positions: [columns * maximum_sections]chunks.Section = undefined,
+        sorted_indices: [columns * maximum_sections]usize = undefined,
         leases: []chunks.Lease,
         requests: []chunks.Chunks.Preparation,
         ready: []bool,
@@ -70,27 +87,29 @@ pub const Workspace = struct {
     /// Reads block sections for the solver. Its budget bounds a batch.
     client: chunks.Chunks.Client,
     preparation: Preparation,
+    moved: *Moved,
     work: Work = .{},
     timings: Timings = .{},
     solved: ?Region = null,
-    solved_stamps: [9 * maximum_sections]Stamp = undefined,
+    solved_stamps: [columns * maximum_sections]Stamp = undefined,
     engine: lighting.Engine,
     states: []u16,
     origin: [2]usize = .{ 0, 0 },
     region: ?Region = null,
     pending: ?Region = null,
     watch: *chunks.Watch,
-    versions: [9 * maximum_sections]u64 = @splat(0),
-    copied: [9 * maximum_sections]bool = @splat(false),
-    masks: [2]u32 = .{ 0, 0 },
+    versions: [columns * maximum_sections]u64 = @splat(0),
+    copied: [columns * maximum_sections]bool = @splat(false),
+    /// The column of the tile the section views, hull faces, frame and light masks are of.
+    target: usize = window_columns + 1,
     coverage: u32 = 0,
     input_ready: bool = false,
-    stamps: [9 * maximum_sections]Stamp = @splat(.{}),
-    dirty: [9 * maximum_sections]bool = @splat(false),
-    uniforms: [9 * maximum_sections]?u16 = @splat(null),
+    stamps: [columns * maximum_sections]Stamp = @splat(.{}),
+    dirty: [columns * maximum_sections]bool = @splat(false),
+    uniforms: [columns * maximum_sections]?u16 = @splat(null),
     section_views: [maximum_sections]Section = undefined,
-    biome_values: [9 * maximum_sections][64]u16 = undefined,
-    biome_present: [9 * maximum_sections]bool = @splat(false),
+    biome_values: [columns * maximum_sections][64]u16 = undefined,
+    biome_present: [columns * maximum_sections]bool = @splat(false),
 
     pub fn init(allocator: std.mem.Allocator, client: chunks.Chunks.Client, registry: lighting.Registry) !*Workspace {
         const self = try allocator.create(Workspace);
@@ -98,9 +117,10 @@ pub const Workspace = struct {
         const capacity = client.budget();
         self.* = .{
             .client = client,
-            .watch = try chunks.Watch.init(allocator, terrain, 9 * maximum_sections),
+            .watch = try chunks.Watch.init(allocator, terrain, columns * maximum_sections),
             .engine = try lighting.Engine.init(allocator, .{ .x = side, .y = height, .z = side }, registry),
             .states = try allocator.alloc(u16, side * maximum_sections * 16 * side),
+            .moved = try allocator.create(Moved),
             .preparation = .{
                 .leases = try allocator.alloc(chunks.Lease, capacity),
                 .requests = try allocator.alloc(chunks.Chunks.Preparation, capacity),
@@ -113,12 +133,12 @@ pub const Workspace = struct {
     pub fn current(self: *const Workspace, terrain: *const chunks.Chunks, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) bool {
         const region = self.region orelse return false;
         assert(self.watch.owner == terrain);
-        for (0..9) |column| for (0..region.count) |section| {
+        for (0..columns) |column| for (0..region.count) |section| {
             const at = column * maximum_sections + section;
             if (!self.copied[at] or self.versions[at] != self.watch.revision(column * region.count + section)) return false;
         };
         return self.pending == null and
-            region.world == world and region.x == x and region.z == z and region.minimum == dimension.minimumSection() and
+            region.world == world and region.x == tileOrigin(x) and region.z == tileOrigin(z) and region.minimum == dimension.minimumSection() and
             region.count == dimension.sectionCount() and region.skylight == dimension.skylight;
     }
 
@@ -149,17 +169,20 @@ pub const Workspace = struct {
         assert(terrain == self.client.chunks);
         const count = dimension.sectionCount();
         if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
-        const region: Region = .{ .world = world, .x = x, .z = z, .minimum = dimension.minimumSection(), .count = count, .skylight = dimension.skylight };
+        const region: Region = .{ .world = world, .x = tileOrigin(x), .z = tileOrigin(z), .minimum = dimension.minimumSection(), .count = count, .skylight = dimension.skylight };
         assert(self.watch.owner == terrain);
         const same = if (self.region) |previous| std.meta.eql(previous, region) else false;
-        if (same and self.current(terrain, world, x, z, dimension)) return true;
+        if (same and self.current(terrain, world, x, z, dimension)) {
+            self.select(x, z);
+            return true;
+        }
         const continuing = if (self.pending) |previous| std.meta.eql(previous, region) else same;
         if (!continuing) {
             self.input_ready = false;
             const watched: chunks.Watch.Region = .{
                 .world = world,
-                .minimum = .{ .x = try std.math.sub(i32, x, 1), .y = region.minimum, .z = try std.math.sub(i32, z, 1) },
-                .maximum = .{ .x = try std.math.add(i32, x, 1), .y = try std.math.add(i32, region.minimum, @as(i32, @intCast(count)) - 1), .z = try std.math.add(i32, z, 1) },
+                .minimum = .{ .x = try std.math.sub(i32, region.x, 1), .y = region.minimum, .z = try std.math.sub(i32, region.z, 1) },
+                .maximum = .{ .x = try std.math.add(i32, region.x, tile), .y = try std.math.add(i32, region.minimum, @as(i32, @intCast(count)) - 1), .z = try std.math.add(i32, region.z, tile) },
             };
             const previous = &self.preparation.previous;
             self.watch.configure(watched, previous);
@@ -172,9 +195,9 @@ pub const Workspace = struct {
         const positions = &self.preparation.positions;
         const indices = &self.preparation.indices;
         var needed: usize = 0;
-        for (0..9) |column| {
-            const cx = try std.math.add(i32, x, @as(i32, @intCast(column % 3)) - 1);
-            const cz = try std.math.add(i32, z, @as(i32, @intCast(column / 3)) - 1);
+        for (0..columns) |column| {
+            const cx = try std.math.add(i32, region.x, @as(i32, @intCast(column % window_columns)) - 1);
+            const cz = try std.math.add(i32, region.z, @as(i32, @intCast(column / window_columns)) - 1);
             for (0..count) |section| {
                 const at = column * maximum_sections + section;
                 if (self.versions[at] != self.watch.revision(column * count + section)) self.copied[at] = false;
@@ -184,6 +207,7 @@ pub const Workspace = struct {
                 needed += 1;
             }
         }
+        self.groupOrder(terrain, needed);
         const capacity = self.client.budget();
         var begin: usize = 0;
         while (begin < needed) {
@@ -213,18 +237,76 @@ pub const Workspace = struct {
             begin = end;
         }
         var complete = true;
-        for (0..9) |column| for (0..count) |section| {
+        for (0..columns) |column| for (0..count) |section| {
             const at = column * maximum_sections + section;
             if (self.versions[at] != self.watch.revision(column * count + section)) self.copied[at] = false;
             complete = complete and self.copied[at];
         };
         if (!complete) return false;
         self.input_ready = true;
-        for (self.section_views[0..count], 0..) |*section, y| {
-            const at = 4 * maximum_sections + y;
-            section.* = .{ .stamp = self.stamps[at], .biomes = if (self.biome_present[at]) .{ .values = &self.biome_values[at] } else null, .view = if (self.uniforms[at]) |state| .{ .uniform = state } else .{ .rows = self.states[self.snapshotIndex(4, y, 0)..] } };
-        }
+        self.select(x, z);
         return true;
+    }
+
+    /// Orders the sections to read a storage group at a time, so each group is decompressed
+    /// once for the window and not again for a later batch.
+    fn groupOrder(self: *Workspace, terrain: *const chunks.Chunks, needed: usize) void {
+        const preparation = &self.preparation;
+        const Order = struct {
+            terrain: *const chunks.Chunks,
+            positions: []const chunks.Section,
+
+            fn less(order: @This(), a: u16, b: u16) bool {
+                const first = order.terrain.storageGroup(order.positions[a]).minimum;
+                const second = order.terrain.storageGroup(order.positions[b]).minimum;
+                if (first.y != second.y) return first.y < second.y;
+                if (first.z != second.z) return first.z < second.z;
+                if (first.x != second.x) return first.x < second.x;
+                return a < b;
+            }
+        };
+        const order = preparation.order[0..needed];
+        for (order, 0..) |*at, index| at.* = @intCast(index);
+        std.sort.pdq(u16, order, Order{ .terrain = terrain, .positions = preparation.positions[0..needed] }, Order.less);
+        for (order, preparation.sorted_positions[0..needed], preparation.sorted_indices[0..needed]) |from, *position, *index| {
+            position.* = preparation.positions[from];
+            index.* = preparation.indices[from];
+        }
+        @memcpy(preparation.positions[0..needed], preparation.sorted_positions[0..needed]);
+        @memcpy(preparation.indices[0..needed], preparation.sorted_indices[0..needed]);
+    }
+
+    fn tileOrigin(coordinate: i32) i32 {
+        return @divFloor(coordinate, tile) * tile;
+    }
+
+    /// Points the workspace at a column of its tile, whose inputs are ready.
+    pub fn select(self: *Workspace, x: i32, z: i32) void {
+        assert(self.input_ready);
+        const region = self.pending orelse self.region.?;
+        assert(tileOrigin(x) == region.x and tileOrigin(z) == region.z);
+        self.target = @as(usize, @intCast(z - region.z + 1)) * window_columns + @as(usize, @intCast(x - region.x + 1));
+        for (self.section_views[0..region.count], 0..) |*section, y| {
+            const at = self.target * maximum_sections + y;
+            section.* = .{ .stamp = self.stamps[at], .biomes = if (self.biome_present[at]) .{ .values = &self.biome_values[at] } else null, .view = if (self.uniforms[at]) |state| .{ .uniform = state } else .{ .rows = self.states[self.snapshotIndex(self.target, y, 0)..] } };
+        }
+    }
+
+    /// The window column of a neighbour of the target, neighbours numbered z * 3 + x around it.
+    pub fn around(self: *const Workspace, neighbor: usize) usize {
+        assert(neighbor < 9);
+        return self.target + neighbor / 3 * window_columns + neighbor % 3 - window_columns - 1;
+    }
+
+    /// Where the target column is in the world.
+    pub fn targetColumn(self: *const Workspace) struct { x: i32, z: i32 } {
+        const region = self.pending orelse self.region.?;
+        return .{ .x = region.x - 1 + @as(i32, @intCast(self.target % window_columns)), .z = region.z - 1 + @as(i32, @intCast(self.target / window_columns)) };
+    }
+
+    /// A section of the target column in the engine's sections, one of padding below.
+    pub fn targetSection(self: *const Workspace, section: usize) [3]usize {
+        return .{ self.target % window_columns, section, self.target / window_columns };
     }
 
     fn solve(self: *Workspace, selection: u32) !void {
@@ -251,7 +333,7 @@ pub const Workspace = struct {
             self.accountWork();
         } else if (!reuse) {
             var air = true;
-            for (0..9) |column| for (0..region.count) |section| {
+            for (0..columns) |column| for (0..region.count) |section| {
                 air = air and self.uniforms[column * maximum_sections + section] == 0;
             };
             {
@@ -269,7 +351,7 @@ pub const Workspace = struct {
         } else {
             const edits = &self.preparation.edits;
             var used: usize = 0;
-            for (0..9) |column| for (0..region.count) |section| {
+            for (0..columns) |column| for (0..region.count) |section| {
                 if (!self.dirty[column * maximum_sections + section]) continue;
                 if ((section + 2) * 16 <= minimum_y) continue;
                 for (0..4096) |local| {
@@ -298,12 +380,6 @@ pub const Workspace = struct {
         self.solved_stamps = self.stamps;
         self.coverage = if (requested == 0) 0 else all & (@as(u32, std.math.maxInt(u32)) << @intCast(first));
         self.pending = null;
-        self.masks = .{ 0, 0 };
-        for (0..region.count + 2) |section| {
-            inline for (.{ lighting.Layer.block, lighting.Layer.sky }, 0..) |layer, index| {
-                if (self.engine.sectionNonempty(layer, .{ 1, section, 1 })) self.masks[index] |= @as(u32, 1) << @intCast(section);
-            }
-        }
     }
 
     fn capture(self: *Workspace, count: usize, reuse: bool, leases: []const chunks.Lease, indices: []const usize) void {
@@ -331,16 +407,23 @@ pub const Workspace = struct {
         }
     }
 
-    fn move(self: *Workspace, target: Region, revisions: *const [9 * maximum_sections]u64) void {
+    fn move(self: *Workspace, target: Region, revisions: *const [columns * maximum_sections]u64) void {
         const timing = self.timings.snapshot.start();
         defer timing.end();
         const previous = self.pending orelse self.region;
-        const copied = self.copied;
-        const versions = self.versions;
-        const stamps = self.stamps;
-        const uniforms = self.uniforms;
-        const biome_values = self.biome_values;
-        const biome_present = self.biome_present;
+        const moved = self.moved;
+        @memcpy(&moved.copied, &self.copied);
+        @memcpy(&moved.versions, &self.versions);
+        @memcpy(&moved.stamps, &self.stamps);
+        @memcpy(&moved.uniforms, &self.uniforms);
+        @memcpy(&moved.biome_values, &self.biome_values);
+        @memcpy(&moved.biome_present, &self.biome_present);
+        const copied = &moved.copied;
+        const versions = &moved.versions;
+        const stamps = &moved.stamps;
+        const uniforms = &moved.uniforms;
+        const biome_values = &moved.biome_values;
+        const biome_present = &moved.biome_present;
         @memset(&self.copied, false);
         @memset(&self.versions, 0);
         @memset(&self.stamps, .{});
@@ -353,19 +436,19 @@ pub const Workspace = struct {
         };
         const dx = @as(i64, target.x) - old.x;
         const dz = @as(i64, target.z) - old.z;
-        if (old.world != target.world or old.minimum != target.minimum or old.count != target.count or old.skylight != target.skylight or @abs(dx) >= 3 or @abs(dz) >= 3) {
+        if (old.world != target.world or old.minimum != target.minimum or old.count != target.count or old.skylight != target.skylight or @abs(dx) >= window_columns or @abs(dz) >= window_columns) {
             self.origin = .{ 0, 0 };
             return;
         }
         self.origin = .{
-            @intCast(@mod(@as(i64, @intCast(self.origin[0])) + dx, 3)),
+            @intCast(@mod(@as(i64, @intCast(self.origin[0])) + dx, window_columns)),
             @intCast(@mod(@as(i64, @intCast(self.origin[1])) + dz * 16, side)),
         };
-        for (0..9) |column| {
-            const x = @as(i64, @intCast(column % 3)) + dx;
-            const z = @as(i64, @intCast(column / 3)) + dz;
-            if (x < 0 or x >= 3 or z < 0 or z >= 3) continue;
-            const from: usize = @intCast(z * 3 + x);
+        for (0..columns) |column| {
+            const x = @as(i64, @intCast(column % window_columns)) + dx;
+            const z = @as(i64, @intCast(column / window_columns)) + dz;
+            if (x < 0 or x >= window_columns or z < 0 or z >= window_columns) continue;
+            const from: usize = @intCast(z * window_columns + x);
             var all = true;
             for (0..target.count) |section| {
                 const source = from * maximum_sections + section;
@@ -389,12 +472,12 @@ pub const Workspace = struct {
         const old = self.solved orelse return null;
         const dx = @as(i64, target.x) - old.x;
         const dz = @as(i64, target.z) - old.z;
-        if (old.world != target.world or old.minimum != target.minimum or old.count != target.count or old.skylight != target.skylight or @abs(dx) >= 3 or @abs(dz) >= 3 or (dx == 0 and dz == 0)) return null;
-        for (0..9) |column| {
-            const x = @as(i64, @intCast(column % 3)) + dx;
-            const z = @as(i64, @intCast(column / 3)) + dz;
-            if (x < 0 or x >= 3 or z < 0 or z >= 3) continue;
-            const from: usize = @intCast(z * 3 + x);
+        if (old.world != target.world or old.minimum != target.minimum or old.count != target.count or old.skylight != target.skylight or @abs(dx) >= window_columns or @abs(dz) >= window_columns or (dx == 0 and dz == 0)) return null;
+        for (0..columns) |column| {
+            const x = @as(i64, @intCast(column % window_columns)) + dx;
+            const z = @as(i64, @intCast(column / window_columns)) + dz;
+            if (x < 0 or x >= window_columns or z < 0 or z >= window_columns) continue;
+            const from: usize = @intCast(z * window_columns + x);
             for (0..target.count) |section| {
                 if (!std.meta.eql(self.solved_stamps[from * maximum_sections + section], self.stamps[column * maximum_sections + section])) return null;
             }
@@ -428,8 +511,8 @@ pub const Workspace = struct {
     }
 
     fn snapshotIndex(self: *const Workspace, column: usize, section: usize, local: usize) usize {
-        const x = (column % 3 + self.origin[0]) % 3 * 16 + local % 16;
-        const z = (column / 3 * 16 + self.origin[1]) % side + local / 16 % 16;
+        const x = (column % window_columns + self.origin[0]) % window_columns * 16 + local % 16;
+        const z = (column / window_columns * 16 + self.origin[1]) % side + local / 16 % 16;
         const y = section * 16 + local / 256;
         return (y * side + z) * side + x;
     }
@@ -446,12 +529,11 @@ pub const Workspace = struct {
         const count = (self.pending orelse self.region.?).count;
         assert(section < count);
         const level: i64 = @intCast(section);
-        // Columns are numbered z * 3 + x around the center column 4.
-        const north = 1;
-        const west = 3;
-        const center = 4;
-        const east = 5;
-        const south = 7;
+        const north = self.around(1);
+        const west = self.around(3);
+        const center = self.target;
+        const east = self.around(5);
+        const south = self.around(7);
         const last = section_hull.side - 1;
         return .{
             self.facePlane(table, west, level, 0, last),
@@ -465,7 +547,7 @@ pub const Workspace = struct {
 
     /// Occluders of one plane of a neighbouring section, at coordinate `at` along `axis`.
     fn facePlane(self: *const Workspace, table: section_hull.Table, column: usize, section: i64, comptime axis: usize, at: usize) [section_hull.side]u16 {
-        assert(column < 9 and at < section_hull.side);
+        assert(column < columns and at < section_hull.side);
         const count = (self.pending orelse self.region.?).count;
         if (section < 0 or section >= count) return @splat(0);
         const index = column * maximum_sections + @as(usize, @intCast(section));
@@ -484,7 +566,7 @@ pub const Workspace = struct {
     }
 
     pub fn columnSections(self: *const Workspace, column: usize, output: []Section) void {
-        assert(self.input_ready and column < 9);
+        assert(self.input_ready and column < columns);
         assert(output.len == (self.pending orelse self.region.?).count);
         for (output, 0..) |*section, y| {
             const at = column * maximum_sections + y;
@@ -499,7 +581,13 @@ pub const Workspace = struct {
     pub fn data(self: *const Workspace) Data {
         assert(self.pending == null and self.engine.lit);
         const region = self.region.?;
-        return .{ .source = .{ .computed = &self.engine }, .count = region.count + 2, .masks = self.masks, .coverage = self.coverage };
+        var masks: [2]u32 = .{ 0, 0 };
+        for (0..region.count + 2) |section| {
+            inline for (.{ lighting.Layer.block, lighting.Layer.sky }, 0..) |layer, index| {
+                if (self.engine.sectionNonempty(layer, self.targetSection(section))) masks[index] |= @as(u32, 1) << @intCast(section);
+            }
+        }
+        return .{ .source = .{ .computed = &self.engine }, .column = .{ self.target % window_columns, self.target / window_columns }, .count = region.count + 2, .masks = masks, .coverage = self.coverage };
     }
 };
 
@@ -548,11 +636,18 @@ pub const Lighting = struct {
 
     deps: Dependencies,
     background: *Workspace,
+    /// The window tiles are prepared in, kept apart from the one deliveries and edits light, so a
+    /// tile half loaded is not loaded again. It reads through the same client: both run on the
+    /// terrain thread one after the other, and neither holds a lease between its batches.
+    tiles: *Workspace,
     /// The tick's: light in memory, for edits and gameplay.
     memory: ?*MemoryLight = null,
     config: Configuration,
     rules: [32]u8,
     stored_workspace: chunks.Light.Workspace,
+    /// Frames of a tile, kept as they are baked.
+    tile_workspace: chunks.Light.Workspace,
+    tile_prefixes: [tile * tile][chunks.Light.prefix_bytes + 32 + chunks.Light.maximum_metadata]u8 = undefined,
     terrain_baker: *chunks.Prepared.Baker,
     terrain_properties: []const u8,
     delivery_generation: u64 = 0,
@@ -580,20 +675,25 @@ pub const Lighting = struct {
     unbaked_dirty: metrics.Counter,
     /// Frames kept from the light of columns that left memory.
     saved_frames: metrics.Counter,
+    /// Frames kept for the columns of prepared tiles.
+    kept_frames: metrics.Counter,
     bake_timers: struct { solve: metrics.Timer, frame: metrics.Timer },
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Lighting {
         const registry = deps.blocks.light;
         const self = try allocator.create(Lighting);
         const hull = try allocator.create(Hull);
+        const client = try deps.chunks.client(.{ .name = "lighting", .sections = config.chunk_sections });
         hull.* = .{ .table = try section_hull.initTable(allocator) };
         self.* = .{
             .deps = deps,
             .hull = hull,
-            .background = try Workspace.init(allocator, try deps.chunks.client(.{ .name = "lighting", .sections = config.chunk_sections }), registry),
+            .background = undefined,
+            .tiles = undefined,
             .config = config,
             .rules = rulesHash(registry),
             .stored_workspace = try chunks.Light.Workspace.init(allocator),
+            .tile_workspace = try chunks.Light.Workspace.init(allocator),
             .terrain_baker = try chunks.Prepared.Baker.init(allocator),
             .terrain_properties = try chunk_encoding.materialProperties(allocator, deps.blocks),
             .stored_watch = try chunks.Watch.initInvalidation(allocator, deps.chunks),
@@ -605,11 +705,14 @@ pub const Lighting = struct {
             .baked_frames = try deps.metrics.counter(.{ .name = "lighting.delivery.baked", .description = "Frames baked for a delivery" }),
             .unbaked_dirty = try deps.metrics.counter(.{ .name = "lighting.delivery.unbaked_dirty", .description = "Frames baked for a delivery and not kept, their neighbourhood still being written" }),
             .saved_frames = try deps.metrics.counter(.{ .name = "lighting.memory.saved_frames", .description = "Frames kept from the light of columns that left memory" }),
+            .kept_frames = try deps.metrics.counter(.{ .name = "lighting.tile.kept", .description = "Frames kept for the columns of prepared tiles" }),
             .bake_timers = .{
                 .solve = try deps.metrics.timer(.{ .name = "lighting.bake.solve.cpu", .description = "Acquire and light a cold column neighbourhood", .clock = .thread_cpu, .detailed = true }),
                 .frame = try deps.metrics.timer(.{ .name = "lighting.bake.frame.cpu", .description = "Encode a solved column into a stored frame", .clock = .thread_cpu, .detailed = true }),
             },
         };
+        self.background = try Workspace.init(allocator, client, registry);
+        self.tiles = try Workspace.init(allocator, client, registry);
         self.fallback_watch = self.stored_watch;
         for (&self.prepared) |*entry| entry.* = .{
             .watch = try chunks.Watch.initInvalidation(allocator, deps.chunks),
@@ -622,6 +725,7 @@ pub const Lighting = struct {
             .scroll = try deps.metrics.timer(.{ .name = "lighting.scroll.cpu", .description = "Retain settled light and propagate incoming boundaries", .clock = .thread_cpu, .detailed = true }),
         };
         self.background.timings = timings;
+        self.tiles.timings = timings;
         if (deps.world_blocks) |blocks| self.memory = try MemoryLight.init(allocator, self, blocks, config.patch_cells, config.patch_steps);
         try deps.blocks.listen(Lighting, self, definitionsChanged);
         return self;
@@ -633,6 +737,7 @@ pub const Lighting = struct {
         self.stored_view = null;
         for (&self.prepared) |*entry| entry.region = null;
         self.background.forget(self.deps.blocks.light);
+        self.tiles.forget(self.deps.blocks.light);
         if (self.memory) |memory| memory.changeRules();
     }
 
@@ -765,6 +870,68 @@ pub const Lighting = struct {
     }
 
     pub const DeliveryStatus = enum { ready, pending, deferred };
+
+    pub const TileStatus = enum {
+        /// Every column of the tile has its frame kept.
+        kept,
+        /// Its window is still loading.
+        pending,
+        /// Part of its window is being generated: the solver's window is better used for another
+        /// tile meanwhile, and generation goes on without it.
+        generating,
+        /// Something near it waits to be written, so frames made now could not be kept.
+        dirty,
+    };
+
+    /// Whether every column of a tile has a frame kept for what its neighbourhood holds now: one
+    /// batch of prefixes, read under the revisions it has now.
+    pub fn tileCurrent(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !bool {
+        assert(@mod(x, tile) == 0 and @mod(z, tile) == 0);
+        var requests: [tile * tile]chunks.Light.PrefixRequest = undefined;
+        var snapshots: [tile * tile]chunks.Light.PrefixSnapshot = undefined;
+        for (&requests, &self.tile_prefixes, 0..) |*request, *buffer, index| request.* = .{
+            .column = .{ .world = world, .x = x + @as(i32, @intCast(index % tile)), .z = z + @as(i32, @intCast(index / tile)) },
+            .minimum = dimension.minimumSection(),
+            .count = dimension.sectionCount(),
+            .destination = buffer,
+        };
+        try self.deps.chunks.lightPrefixes(&requests, &snapshots);
+        for (snapshots, &self.tile_prefixes) |snapshot, *buffer| {
+            if (!snapshot.clean) return false;
+            const length = snapshot.length orelse return false;
+            const prefix = try chunks.Light.Prefix.read(buffer[0..length]);
+            if (prefix.minimum != dimension.minimumSection() or prefix.count != dimension.sectionCount() or !std.mem.eql(u8, &prefix.rules, &self.rules)) return false;
+        }
+        return true;
+    }
+
+    /// Solves a storage tile once and keeps the frame of each of its columns, which deliveries and
+    /// memory light then read. The tile is given by its first column. Terrain thread.
+    pub fn prepareTile(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !TileStatus {
+        const terrain = self.deps.chunks;
+        assert(terrain.ownsCurrentThread() and @mod(x, tile) == 0 and @mod(z, tile) == 0);
+        const count = dimension.sectionCount();
+        if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
+        if (try terrain.generatingIn(world, .{ x - 1, z - 1 }, .{ x + tile, z + tile })) return .generating;
+        const workspace = self.tiles;
+        // A frame is kept only from written blocks, so what was generated or edited in the window and
+        // not written yet is written before the window is read. What is generated while it is read
+        // is written at the next try.
+        try terrain.writeBox(world, .{ x - 1, z - 1 }, .{ x + tile, z + tile });
+        if (!try workspace.prepareInputsMode(terrain, world, x, z, dimension, priority)) return .pending;
+        try workspace.solve(std.math.maxInt(u32));
+        for (0..tile * tile) |index| {
+            const column: chunks.Light.Column = .{ .world = world, .x = x + @as(i32, @intCast(index % tile)), .z = z + @as(i32, @intCast(index / tile)) };
+            workspace.select(column.x, column.z);
+            const inputs = try self.frameInputs(workspace);
+            if (!inputs.clean) return .dirty;
+            assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, null));
+            const frame = try self.tile_workspace.finish();
+            if (!try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame)) return .dirty;
+            self.kept_frames.add(1);
+        }
+        return .kept;
+    }
 
     /// The column's frame, which every delivery is made from: the one the batch read, or else baked
     /// now from its neighbourhood, solved. Pending while its inputs load or generate.
@@ -956,8 +1123,9 @@ pub const Lighting = struct {
     pub fn persistBackground(self: *Lighting) !bool {
         if (!try self.prepareBackgroundFrame()) return false;
         const region = self.background.region.?;
+        const at = self.background.targetColumn();
         const frame = try self.stored_workspace.finish();
-        return self.deps.chunks.putLight(.{ .world = region.world, .x = region.x, .z = region.z }, try chunks.Light.Prefix.revisions(frame), frame);
+        return self.deps.chunks.putLight(.{ .world = region.world, .x = at.x, .z = at.z }, try chunks.Light.Prefix.revisions(frame), frame);
     }
 
     /// Store facts a stored frame records, read while the workspace inputs are current. Revisions
@@ -972,13 +1140,14 @@ pub const Lighting = struct {
     fn frameInputs(self: *Lighting, workspace: *const Workspace) !FrameInputs {
         assert(self.deps.chunks.ownsCurrentThread() and workspace.input_ready);
         const region = workspace.pending orelse workspace.region.?;
-        const column: chunks.Light.Column = .{ .world = region.world, .x = region.x, .z = region.z };
+        const at = workspace.targetColumn();
+        const column: chunks.Light.Column = .{ .world = region.world, .x = at.x, .z = at.z };
         var snapshots: [1]chunks.Light.Dependencies = undefined;
         try self.deps.chunks.lightDependencies(&.{.{ .column = column, .minimum = region.minimum, .count = region.count }}, &snapshots);
         var inputs: FrameInputs = .{ .clean = snapshots[0].clean, .revisions = snapshots[0].revisions };
         if (self.classification) |index| {
             var summaries: [1]chunks.classification.ColumnSummary = undefined;
-            try self.deps.chunks.summarize(&.{.{ .world = region.world, .x = region.x, .z = region.z, .minimum = region.minimum, .count = @intCast(region.count) }}, &summaries, index.properties, index.selected);
+            try self.deps.chunks.summarize(&.{.{ .world = region.world, .x = at.x, .z = at.z, .minimum = region.minimum, .count = @intCast(region.count) }}, &summaries, index.properties, index.selected);
             const codec = index.codec.?.column.?;
             inputs.metadata_length = try codec.encode(&summaries[0], inputs.metadata[0..codec.maximum]);
             assert(inputs.metadata_length > 0 and inputs.metadata_length <= codec.maximum);
@@ -995,12 +1164,12 @@ pub const Lighting = struct {
         var biomes: [9]u32 = @splat(0);
         var uniform: u32 = 0;
         var states: [chunks.Light.maximum_sections]u16 = @splat(0);
-        for (0..region.count) |section| if (workspace.uniforms[4 * maximum_sections + section]) |state| {
+        for (0..region.count) |section| if (workspace.uniforms[workspace.target * maximum_sections + section]) |state| {
             uniform |= @as(u32, 1) << @intCast(section);
             states[section] = state;
         };
         for (0..9) |neighbor| for (0..region.count) |section| {
-            if (workspace.biome_present[neighbor * maximum_sections + section]) biomes[neighbor] |= @as(u32, 1) << @intCast(section);
+            if (workspace.biome_present[workspace.around(neighbor) * maximum_sections + section]) biomes[neighbor] |= @as(u32, 1) << @intCast(section);
         };
         frame.begin(.{ .rules = self.rules, .minimum = region.minimum, .count = @intCast(region.count), .skylight = region.skylight, .coverage = all, .revisions = inputs.revisions, .biomes = biomes, .uniform = uniform, .states = states });
         if (self.classification) |index| {
@@ -1008,7 +1177,7 @@ pub const Lighting = struct {
             frame.metadata(index.identity, inputs.metadata[0..inputs.metadata_length]);
         }
         for (0..9) |neighbor| for (0..region.count) |section| {
-            if (biomes[neighbor] & (@as(u32, 1) << @intCast(section)) != 0) frame.biome(&workspace.biome_values[neighbor * maximum_sections + section]);
+            if (biomes[neighbor] & (@as(u32, 1) << @intCast(section)) != 0) frame.biome(&workspace.biome_values[workspace.around(neighbor) * maximum_sections + section]);
         };
         var heights: [256]u16 = @splat(0);
         for (workspace.sections(), 0..) |section, index| {
@@ -1039,7 +1208,7 @@ pub const Lighting = struct {
             if (light) |held| switch (held.light[index][section]) {
                 .uniform => |level| @memset(frame.section(), @as(u8, level) * 17),
                 .dense => |levels| @memcpy(frame.section(), levels),
-            } else workspace.engine.packSection(layer, .{ 1, section, 1 }, frame.section());
+            } else workspace.engine.packSection(layer, workspace.targetSection(section), frame.section());
             try frame.commitSection();
         };
         _ = try frame.finish();
@@ -1051,7 +1220,8 @@ pub const Lighting = struct {
         const region = self.background.region.?;
         if (self.background.coverage != (@as(u32, 1) << @intCast(region.count)) - 1) return false;
         const definition = self.deps.worlds.get(region.world).?.dimension;
-        if (!self.background.current(self.deps.chunks, region.world, region.x, region.z, definition)) return false;
+        const at = self.background.targetColumn();
+        if (!self.background.current(self.deps.chunks, region.world, at.x, at.z, definition)) return false;
         const inputs = try self.frameInputs(self.background);
         if (!inputs.clean) return false;
         self.stored_region = null;
@@ -1064,6 +1234,7 @@ pub const Lighting = struct {
         const all = (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1;
         const solved = self.background.coverage == all and self.background.current(self.deps.chunks, world, x, z, dimension);
         if (!solved and !try self.background.prepare(self.deps.chunks, world, x, z, dimension, player)) return false;
+        if (solved) self.background.select(x, z);
         return true;
     }
 
@@ -1119,8 +1290,8 @@ pub const Lighting = struct {
 };
 
 fn stateIndex(column: usize, section: usize, local: usize) usize {
-    const x = column % 3 * 16 + local % 16;
-    const z = column / 3 * 16 + local / 16 % 16;
+    const x = column % window_columns * 16 + local % 16;
+    const z = column / window_columns * 16 + local / 16 % 16;
     const y = (section + 1) * 16 + local / 256;
     return (y * side + z) * side + x;
 }
@@ -1165,6 +1336,8 @@ pub const Data = struct {
         patched: *const memory_light.Sections,
     },
     count: usize,
+    /// The column of a computed source's engine the light is of, in columns along x and z.
+    column: [2]usize = .{ 1, 1 },
     masks: [2]u32,
     coverage: u32 = std.math.maxInt(u32),
 
@@ -1227,7 +1400,7 @@ pub const Data = struct {
             const bit = @as(u32, 1) << @intCast(section);
             const level = switch (self.source) {
                 .stored => |view| view.layers[1][section].level(),
-                .computed => |engine| engine.sectionUniform(.sky, .{ 1, section, 1 }),
+                .computed => |engine| engine.sectionUniform(.sky, .{ self.column[0], section, self.column[1] }),
                 .patched => unreachable,
             };
             if (lit & bit == 0 or level != 15) break;
@@ -1325,7 +1498,7 @@ pub const Data = struct {
                 switch (self.source) {
                     .computed => |engine| {
                         const bytes = try writer.writableSlice(2048);
-                        engine.packSection(layer, .{ 1, section, 1 }, bytes[0..2048]);
+                        engine.packSection(layer, .{ self.column[0], section, self.column[1] }, bytes[0..2048]);
                     },
                     .stored => |view| {
                         const plane = view.layer(index, section);
@@ -1821,7 +1994,7 @@ test "terrain lighting crosses chunk boundaries and reconstructs after persisten
     const position: chunks.Position = .{ .x = -1, .y = 8, .z = 8 };
     try terrain.setBlock(0, position, glowstone);
     try settle(workspace, terrain, dimension);
-    const center = stateIndex(4, 0, 8 * 256 + 8 * 16);
+    const center = stateIndex(window_columns + 1, 0, 8 * 256 + 8 * 16);
     try std.testing.expectEqual(@as(u8, 14), workspace.engine.get(.block, center));
     try std.testing.expectEqual(@as(u8, 0), workspace.engine.get(.sky, center));
     var before: [2048]u8 = undefined;
@@ -1965,7 +2138,7 @@ const ConcurrentLighting = struct {
 };
 
 const LightingWorker = struct {
-    const Mode = enum { prepare, snapshot, settle, selected, bake, delivery, batch_delivery, batch_prepare };
+    const Mode = enum { prepare, snapshot, settle, selected, bake, delivery, batch_delivery, batch_prepare, tile };
     const Command = struct { mode: Mode, reverse: bool = false, world: u32 = 0, x: i32 = 0, selection: u32 = std.math.maxInt(u32), additional: ?u32 = null };
 
     fixture: *ConcurrentLighting,
@@ -2033,6 +2206,17 @@ const LightingWorker = struct {
             },
             .prepare => _ = try fixture.service.prepare(command.world, command.x, 0, dimension, 0),
             .bake => if (!try fixture.service.persistBackground()) return error.LightDependenciesDirty,
+            .tile => for (0..128) |_| {
+                fixture.terrain.ready().reset();
+                switch (try fixture.service.prepareTile(command.world, command.x, 0, dimension, .{})) {
+                    .kept => return,
+                    .dirty => return error.LightDependenciesDirty,
+                    .pending, .generating => {
+                        try fixture.terrain.ready().waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+                        try fixture.terrain.poll();
+                    },
+                }
+            } else return error.LightingDidNotSettle,
             .snapshot, .settle, .selected, .delivery => {
                 for (0..128) |_| {
                     fixture.terrain.ready().reset();
@@ -2102,12 +2286,17 @@ test "lighting windows retain settled overlap and rebuild after an overlapping e
     defer std.testing.allocator.free(expected);
     const glowstone: u16 = @intCast(game_data.registry.blockStateId("minecraft:glowstone").?);
     const stone: u16 = @intCast(game_data.registry.blockStateId("minecraft:stone").?);
+    // The window moves a tile at a time. Each tile's last column holds glowstone, which the
+    // windows of that tile and the next one share.
+    const last = tile - 1;
     for ([_]i32{ -1, 0, 1, 2 }) |x| {
-        try fixture.terrain.setBlock(0, .{ .x = x * 16 + 5, .y = 8, .z = 8 }, glowstone);
+        try fixture.terrain.setBlock(0, .{ .x = (x * tile + last) * 16 + 5, .y = 8, .z = 8 }, glowstone);
     }
+    var held: [1]Section = undefined;
     for ([_]i32{ 0, 1, 2, 1, 0, -1, 0 }, 0..) |x, step| {
-        if (step == 3) try fixture.terrain.setBlock(0, .{ .x = 21, .y = 8, .z = 8 }, stone);
-        try worker.begin(.{ .mode = .snapshot, .x = x });
+        // Moving back from the third tile, the edit is in the overlap the window keeps.
+        if (step == 3) try fixture.terrain.setBlock(0, .{ .x = (tile + last) * 16 + 5, .y = 8, .z = 8 }, stone);
+        try worker.begin(.{ .mode = .snapshot, .x = x * tile });
         try worker.finish();
         try fresh.load(.{ .ring = .{ .states = workspace.states, .origin = workspace.origin, .sections = .{ .uniforms = &workspace.uniforms, .first = 1, .count = workspace.region.?.count, .stride = maximum_sections } } });
         fresh.relight(true);
@@ -2116,7 +2305,8 @@ test "lighting windows retain settled overlap and rebuild after an overlapping e
             fresh.pack(layer, expected);
             try std.testing.expectEqualSlices(u8, expected, actual);
         }
-        try std.testing.expectEqual(if (x == 1 and step >= 3) stone else glowstone, workspace.sections()[0].view.get(8 * 256 + 8 * 16 + 5));
+        workspace.columnSections(window_columns + 1 + last, &held);
+        try std.testing.expectEqual(if (x == 1 and step >= 3) stone else glowstone, held[0].view.get(8 * 256 + 8 * 16 + 5));
     }
     try std.testing.expect(workspace.work.scrolls >= 4);
     try std.testing.expectEqual(@as(usize, 2), workspace.work.relights);
@@ -2164,7 +2354,7 @@ test "stored lighting matches computed packets, and a dirty neighbourhood is bak
     try worker.finish();
     // The stored frame is older than the edit, so the column is baked from what it holds now.
     try std.testing.expect(fixture.service.delivery_prepared and !fixture.service.delivery_storable);
-    try std.testing.expectEqual(@as(u8, 0), fixture.service.background.engine.get(.block, stateIndex(4, 0, 8 * 256 + 8 * 16)));
+    try std.testing.expectEqual(@as(u8, 0), fixture.service.background.engine.get(.block, stateIndex(window_columns + 1, 0, 8 * 256 + 8 * 16)));
     try worker.begin(.{ .mode = .bake });
     try std.testing.expectError(error.LightDependenciesDirty, worker.finish());
     try fixture.terrain.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
@@ -2178,6 +2368,50 @@ test "stored lighting matches computed packets, and a dirty neighbourhood is bak
     var plane: [2048]u8 = undefined;
     try data.source.stored.layer(0, 1).write(&plane);
     try std.testing.expect(std.mem.allEqual(u8, &plane, 0));
+    try std.testing.expect(!fixture.bounded.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
+}
+
+test "a tile is solved once and keeps the frame of every column, which deliveries then read" {
+    var fixture: ConcurrentLighting = .{ .metrics_enabled = true };
+    try fixture.init();
+    defer fixture.deinit();
+    var worker: LightingWorker = .{ .fixture = &fixture };
+    try worker.start();
+    defer worker.stop();
+    const expected = try std.testing.allocator.alloc(u8, Data.capacity);
+    defer std.testing.allocator.free(expected);
+    const actual = try std.testing.allocator.alloc(u8, Data.capacity);
+    defer std.testing.allocator.free(actual);
+    const glowstone: u16 = @intCast(game_data.registry.blockStateId("minecraft:glowstone").?);
+    // Light from inside the tile and from its border reaches its columns.
+    for ([_]i32{ -1, 1, 3 }) |column| try fixture.terrain.setBlock(0, .{ .x = column * 16 + 14, .y = 8, .z = 8 }, glowstone);
+    // The edits and the window generated for the tile are not written yet: the tile writes them, as
+    // a frame is kept only from written blocks.
+    try worker.begin(.{ .mode = .tile });
+    try worker.finish();
+    try fixture.store.waitDurable(try fixture.store.commit(1));
+    try std.testing.expectEqual(@as(u64, 1), fixture.service.tiles.work.relights);
+    for (0..tile) |column| {
+        const x: i32 = @intCast(column);
+        try worker.begin(.{ .mode = .snapshot, .x = x });
+        try worker.finish();
+        var solved: std.Io.Writer = .fixed(expected);
+        try fixture.service.background.data().write(&solved);
+        const solves = fixture.service.background.work.relights + fixture.service.background.work.scrolls;
+        const deliveries = [_]Lighting.Delivery{.{ .world = 0, .x = x, .z = 0, .dimension = fixture.dimensions.get(0).?.dimension }};
+        try fixture.prepareDeliveries(&deliveries);
+        try worker.begin(.{ .mode = .delivery, .x = x });
+        try worker.finish();
+        try std.testing.expect(fixture.service.delivery_prepared and fixture.service.stored_view != &fixture.service.fallback_view);
+        var stored: std.Io.Writer = .fixed(actual);
+        try fixture.service.deliveryData().write(&stored);
+        try std.testing.expectEqualSlices(u8, solved.buffered(), stored.buffered());
+        // Delivered from the kept frame, not solved again.
+        try std.testing.expectEqual(solves, fixture.service.background.work.relights + fixture.service.background.work.scrolls);
+    }
+    try std.testing.expectEqual(@as(u64, 1), fixture.service.tiles.work.relights);
+    try std.testing.expectEqual(@as(u64, tile * tile), fixture.service.kept_frames.value());
     try std.testing.expect(!fixture.bounded.has_induced_failure);
     try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
 }
@@ -2374,7 +2608,8 @@ test "moving partial lighting uses requested depth and matches a complete solve"
     var fresh = try lighting.Engine.init(std.testing.allocator, workspace.engine.dimensions, workspace.engine.registry);
     defer fresh.deinit();
     const glowstone: u16 = @intCast(game_data.registry.blockStateId("minecraft:glowstone").?);
-    for ([_]i32{ -1, 0, 1, 2, 3 }) |x| try fixture.terrain.setBlock(0, .{ .x = x * 16 + 8, .y = 31, .z = 8 }, glowstone);
+    // The window moves a tile at a time.
+    for ([_]i32{ -1, 0, 1, 2, 3 }) |x| try fixture.terrain.setBlock(0, .{ .x = x * 16 * tile + 8, .y = 31, .z = 8 }, glowstone);
     const Step = struct { x: i32, selection: u32, coverage: u32, first: usize };
     const steps = [_]Step{
         .{ .x = 0, .selection = 2, .coverage = 6, .first = 1 },
@@ -2387,7 +2622,7 @@ test "moving partial lighting uses requested depth and matches a complete solve"
         .{ .x = 3, .selection = 0, .coverage = 0, .first = 4 },
     };
     for (steps) |step| {
-        try worker.begin(.{ .mode = .selected, .x = step.x, .selection = step.selection });
+        try worker.begin(.{ .mode = .selected, .x = step.x * tile, .selection = step.selection });
         try worker.finish();
         try std.testing.expectEqual(step.coverage, workspace.coverage);
         try std.testing.expectEqual(step.first * side * side, workspace.engine.minimum);
@@ -2398,7 +2633,7 @@ test "moving partial lighting uses requested depth and matches a complete solve"
         try fresh.load(.{ .ring = .{ .states = workspace.states, .origin = workspace.origin, .sections = .{ .uniforms = &workspace.uniforms, .first = 1, .count = 3, .stride = maximum_sections } } });
         fresh.relight(true);
         for ([_]lighting.Layer{ .block, .sky }) |layer| for (@min(step.first, 3)..3) |section| for (0..4096) |local| {
-            const index = stateIndex(4, section, local);
+            const index = stateIndex(window_columns + 1, section, local);
             try std.testing.expectEqual(fresh.get(layer, index), workspace.engine.get(layer, index));
         };
     }
@@ -2443,10 +2678,10 @@ test "persisted lighting and generated eviction fit the worker stack without run
     var source: Source = .{};
     terrain.setSource(chunks.Source.init(&source, Source.read));
     const reader = try terrain.client(.{ .name = "test", .sections = maximum_sections });
-    for (0..9) |column| {
+    for (0..columns) |column| {
         var sections: [maximum_sections]chunks.Section = undefined;
         var leases: [maximum_sections]chunks.Lease = undefined;
-        for (&sections, 0..) |*section, index| section.* = .{ .world = 0, .x = @as(i32, @intCast(column % 3)) - 1, .z = @as(i32, @intCast(column / 3)) - 1, .y = @as(i32, @intCast(index)) - 4 };
+        for (&sections, 0..) |*section, index| section.* = .{ .world = 0, .x = @as(i32, @intCast(column % window_columns)) - 1, .z = @as(i32, @intCast(column / window_columns)) - 1, .y = @as(i32, @intCast(index)) - 4 };
         try reader.acquireMany(&sections, &leases);
         terrain.releaseMany(&leases);
     }
@@ -2479,7 +2714,7 @@ test "persisted lighting and generated eviction fit the worker stack without run
 
         fn prepare(self: *@This()) !void {
             const dimension: worlds.Worlds.Dimension = .{ .name = "test:cold", .minimum_section = -4, .section_count = maximum_sections, .skylight = true };
-            for (0..9 * maximum_sections) |_| {
+            for (0..columns * maximum_sections) |_| {
                 if (try self.workspace.prepare(self.terrain, 0, 0, 0, dimension, 0)) return;
             }
             return error.MissingPersistedTerrain;
@@ -2490,7 +2725,7 @@ test "persisted lighting and generated eviction fit the worker stack without run
     const thread = try std.Thread.spawn(.{ .stack_size = 192 * 1024 }, Actor.run, .{&actor});
     thread.join();
     try actor.result;
-    try std.testing.expectEqual(@as(u64, 9 * maximum_sections), workspace.work.acquired_sections);
+    try std.testing.expectEqual(@as(u64, columns * maximum_sections), workspace.work.acquired_sections);
     try std.testing.expect(restored.cache.backend.store.discovery_revision != 0);
     try std.testing.expectEqual(@as(u8, 15), workspace.engine.get(.sky, ((height - 17) * side + side / 2) * side + side / 2));
     try std.testing.expectEqual(@as(usize, 0), restored.borrowed_count);

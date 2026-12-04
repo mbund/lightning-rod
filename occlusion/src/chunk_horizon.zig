@@ -144,6 +144,24 @@ pub const Order = struct {
     }
 };
 
+/// The index `spiral` gives a position at.
+pub fn spiralIndex(position: Position) usize {
+    const ring = @max(@abs(position.x), @abs(position.z));
+    if (ring == 0) return 0;
+    const side: usize = 2 * @as(usize, ring);
+    const start = (side - 1) * (side - 1);
+    const r: i64 = ring;
+    const offset: usize = @intCast(if (position.x == r and position.z > -r)
+        position.z + r - 1
+    else if (position.z == r)
+        @as(i64, @intCast(side)) + (r - 1 - position.x)
+    else if (position.x == -r)
+        2 * @as(i64, @intCast(side)) + (r - 1 - position.z)
+    else
+        3 * @as(i64, @intCast(side)) + (position.x + r - 1));
+    return start + offset;
+}
+
 pub fn spiral(index: usize) Position {
     if (index == 0) return .{ .x = 0, .z = 0 };
     const ring: i32 = @intCast((std.math.sqrt(index) + 1) / 2);
@@ -383,4 +401,8 @@ test "ring indexing matches signed modulo across widths coordinates and bitmap b
             try std.testing.expectEqual(@as(u64, 1) << @as(u6, @intCast(expected % 64)), actual.mask);
         }
     }
+}
+
+test "spiralIndex is the inverse of spiral" {
+    for (0..25 * 25) |index| try std.testing.expectEqual(index, spiralIndex(spiral(index)));
 }

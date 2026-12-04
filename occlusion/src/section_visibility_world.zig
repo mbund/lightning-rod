@@ -2491,10 +2491,10 @@ test "section queries remain pending on missing metadata and sealed sources cann
     var unavailable: Source = undefined;
     try std.testing.expect(world.source(0, 0, 4, .{ 8, 24, 8 }, &unavailable) == null);
     const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
-    const states = try arena.allocator().alloc(u16, 48 * 48 * 48);
+    const states = try arena.allocator().alloc(u16, 16 * section_views.side * section_views.side);
     @memset(states, stone);
     for (4..12) |y| for (4..12) |z| for (4..12) |x| {
-        states[y * 48 * 48 + z * 48 + x] = 0;
+        states[y * section_views.side * section_views.side + z * section_views.side + x] = 0;
     };
     var sections: [4]section_views.Section = @splat(.{ .stamp = .{}, .view = .{ .uniform = stone } });
     for (0..25) |index| world.learn(.{ .world = 0, .x = @as(i32, @intCast(index % 5)) - 2, .z = @as(i32, @intCast(index / 5)) - 2, .minimum = 0 }, &sections);
@@ -2564,7 +2564,7 @@ test "row classification preserves scalar opacity air and stone flags for every 
     var world = try World.init(arena.allocator(), .{ .columns = 1, .views = 1, .radius = 0 });
     var states: [4096]u16 = undefined;
     var bytes: [8193]u8 = undefined;
-    const side = 3 * 16;
+    const side = section_views.side;
     const strided = try arena.allocator().alloc(u16, side * side * 16);
     const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
     const air: u16 = @intCast(game_data.registry.block_cave_air_default_state);

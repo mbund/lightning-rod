@@ -172,7 +172,7 @@ const Fixture = struct {
         try testing.expect(self.service.storedLight(0, x, z, &held));
         var truth: [2048]u8 = undefined;
         inline for (.{ lighting.Layer.block, lighting.Layer.sky }, 0..) |layer, index| for (0..count + 2) |section| {
-            self.reference.engine.packSection(layer, .{ 1, section, 1 }, &truth);
+            self.reference.engine.packSection(layer, self.reference.targetSection(section), &truth);
             const same = switch (held.light[index][section]) {
                 .dense => |levels| std.mem.eql(u8, &truth, levels),
                 .uniform => |value| std.mem.allEqual(u8, &truth, @as(u8, value) * 17),

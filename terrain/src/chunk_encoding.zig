@@ -1418,7 +1418,7 @@ test "stored bitplanes produce protocol words without changing block states" {
 test "four bit packet words match scalar encoding for every section layout" {
     const dense = try std.testing.allocator.alloc(u16, 4096);
     defer std.testing.allocator.free(dense);
-    const strided = try std.testing.allocator.alloc(u16, 16 * 48 * 48);
+    const strided = try std.testing.allocator.alloc(u16, 16 * section_views.side * section_views.side);
     defer std.testing.allocator.free(strided);
     const palette = try std.testing.allocator.create([1 << game_data.registry.block_state_bits]u16);
     defer std.testing.allocator.destroy(palette);
@@ -1431,7 +1431,7 @@ test "four bit packet words match scalar encoding for every section layout" {
         for (0..count) |rank| palette[200 + rank * 17] = count - 1 - @as(u16, @intCast(rank));
         for (dense, 0..) |*value, index| {
             value.* = @intCast(200 + ((index * 331 + index / 17) % count) * 17);
-            strided[index / 256 * 48 * 48 + index / 16 % 16 * 48 + index % 16] = value.*;
+            strided[index / 256 * section_views.side * section_views.side + index / 16 % 16 * section_views.side + index % 16] = value.*;
             std.mem.writeInt(u16, chunk[1 + index * 2 ..][0..2], value.*, .little);
         }
         for ([_]section_views.Section.View{ .{ .dense = dense[0..4096] }, .{ .rows = strided }, .{ .chunk = .{ .dense = chunk[1..] } }, .{ .uniform = 200 } }) |view| {
@@ -1551,13 +1551,13 @@ test "all vanilla air variants have empty section counts and heightmaps" {
         try std.testing.expectEqual(@as(u16, 0), summary.state.count);
         for (summary.heights) |height| try std.testing.expectEqual(@as(u8, 0), height);
     }
-    const states = try arena.allocator().alloc(u16, 16 * 48 * 48);
+    const states = try arena.allocator().alloc(u16, 16 * section_views.side * section_views.side);
     @memset(states, @intCast(game_data.registry.block_void_air_default_state));
     sections[0].view = .{ .rows = states };
     sections[0].stamp.revision += 1;
     try workspace.prepareSections(&sections);
     try std.testing.expectEqual(@as(u16, 0), workspace.summaries[0].state.count);
-    states[15 * 48 + 15] = @intCast(game_data.registry.block_stone_default_state);
+    states[15 * section_views.side + 15] = @intCast(game_data.registry.block_stone_default_state);
     sections[0].stamp.revision += 1;
     try workspace.prepareSections(&sections);
     try std.testing.expectEqual(@as(u16, 1), workspace.summaries[0].state.count);

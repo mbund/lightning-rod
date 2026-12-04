@@ -1,5 +1,7 @@
 const std = @import("std");
 const section_views = @import("lighting").section_views;
+/// Row views stride by the lighting workspace's width.
+const stride = section_views.side;
 const geometry = @import("bounds.zig");
 const production = @import("section_visibility_world.zig");
 const game_data = @import("game_data");
@@ -17,10 +19,10 @@ const Fixture = struct {
         const self = try allocator.create(Fixture);
         self.* = .{
             .world = try .init(allocator, .{ .columns = 9, .views = 1, .radius = 1 }),
-            .states = try allocator.alloc(u16, count * 16 * 48 * 48),
+            .states = try allocator.alloc(u16, count * 16 * stride * stride),
         };
         for (0..9) |neighbor| for (0..count) |y| {
-            self.sections[neighbor * count + y] = .{ .stamp = .{}, .view = .{ .rows = self.states[(y * 16 * 48 + neighbor / 3 * 16) * 48 + neighbor % 3 * 16 ..] } };
+            self.sections[neighbor * count + y] = .{ .stamp = .{}, .view = .{ .rows = self.states[(y * 16 * stride + neighbor / 3 * 16) * stride + neighbor % 3 * 16 ..] } };
         };
         return self;
     }
@@ -29,7 +31,7 @@ const Fixture = struct {
         const x: usize = @intCast(point[0] + 16);
         const y: usize = @intCast(point[1] + 64);
         const z: usize = @intCast(point[2] + 16);
-        self.states[(y * 48 + z) * 48 + x] = state;
+        self.states[(y * stride + z) * stride + x] = state;
     }
 
     fn fill(self: *Fixture, box: geometry.Box, state: u16) void {
@@ -72,7 +74,7 @@ const Fixture = struct {
         const y = point[1] + 64;
         const z = point[2] + 16;
         if (x < 0 or x >= 48 or z < 0 or z >= 48 or y < 0 or y >= count * 16) return null;
-        return self.states[@as(usize, @intCast((y * 48 + z) * 48 + x))];
+        return self.states[@as(usize, @intCast((y * stride + z) * stride + x))];
     }
 
     fn witness(self: *Fixture, eye: [3]i32, target: [3]i32) bool {

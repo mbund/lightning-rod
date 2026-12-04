@@ -449,6 +449,8 @@ pub const Chunks = struct {
     writing: []bool,
     writing_count: usize = 0,
     checkpoint_leases: []Cache.Lease,
+    /// Sections `writeBox` pins while it writes them.
+    box_leases: []Cache.Lease,
     checkpointing: bool = false,
     watches: ?*Watch = null,
     background_owner: std.atomic.Value(std.Thread.Id) = .init(0),
@@ -519,6 +521,7 @@ pub const Chunks = struct {
             .generating_owner = try allocator.alloc(u8, configuration.cache_sections),
             .writing = try allocator.alloc(bool, configuration.cache_sections),
             .checkpoint_leases = try allocator.alloc(Cache.Lease, configuration.cache_sections),
+            .box_leases = try allocator.alloc(Cache.Lease, configuration.cache_sections),
             .read_workspaces = try ReadWorkspace.init(allocator, deps.record_workspaces.resources.readers.slots.len, @min(192, configuration.cache_sections)),
         };
         @memset(self.generating, null);
@@ -969,6 +972,7 @@ pub const Chunks = struct {
                 self.cache.metrics.reads.add(count);
             } else |err| {
                 for (fills[0..count]) |fill| fill.cancel();
+                std.log.err("event=chunk_read_failed sections={d} reason={t}", .{ count, err });
                 self.cache.failed = true;
                 return err;
             }
@@ -1031,6 +1035,7 @@ pub const Chunks = struct {
         }
         self.available.broadcast(self.io);
         result catch |err| {
+            std.log.err("event=chunk_write_failed reason={t}", .{err});
             self.cache.failed = true;
             return err;
         };
@@ -1604,6 +1609,58 @@ pub const Chunks = struct {
     fn settle(self: *Chunks) !void {
         if (self.notifying) return;
         if (self.writer) |writer| try writer.run(writer.context);
+    }
+
+    /// Whether a section in a box of columns, inclusive, is being generated.
+    pub fn generatingIn(self: *Chunks, world: u32, minimum: [2]i32, maximum: [2]i32) !bool {
+        assert(self.ownsCurrentThread());
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        // What finished generating is taken in first, so it is not counted as still going.
+        try self.collectGenerated();
+        if (self.generating_count == 0) return false;
+        for (self.generating, 0..) |fill, index| {
+            if (fill == null) continue;
+            const key = self.cache.keys[index * self.cache.key_bytes ..][0..16];
+            if (std.mem.readInt(u32, key[0..4], .big) != world) continue;
+            const x = std.mem.readInt(i32, key[4..8], .big);
+            const z = std.mem.readInt(i32, key[8..12], .big);
+            if (x >= minimum[0] and x <= maximum[0] and z >= minimum[1] and z <= maximum[1]) return true;
+        }
+        return false;
+    }
+
+    /// Writes what waits to be written in a box of columns, inclusive, so what is made from them may
+    /// be kept: a frame records the revisions of written blocks only. Terrain thread.
+    pub fn writeBox(self: *Chunks, world: u32, minimum: [2]i32, maximum: [2]i32) !void {
+        assert(self.ownsCurrentThread() and minimum[0] <= maximum[0] and minimum[1] <= maximum[1]);
+        try self.settle();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.writing_count != 0) self.waitAvailableLocked();
+        if (self.cache.failed) return error.FailedTransaction;
+        // Writing releases the lock and changes what is dirty, so the box's entries are pinned first.
+        var count: usize = 0;
+        for (self.cache.dirty_entries.values()) |index| {
+            const key = self.cache.keys[index * self.cache.key_bytes ..][0..16];
+            if (std.mem.readInt(u32, key[0..4], .big) != world) continue;
+            const x = std.mem.readInt(i32, key[4..8], .big);
+            const z = std.mem.readInt(i32, key[8..12], .big);
+            if (x < minimum[0] or x > maximum[0] or z < minimum[1] or z > maximum[1]) continue;
+            const entry = self.cache.entries[index];
+            assert(!entry.editing and !entry.filling and !self.writing[index]);
+            if (count == self.box_leases.len) break;
+            self.box_leases[count] = self.cache.pin(index);
+            count += 1;
+        }
+        var written: usize = 0;
+        defer if (count != 0) self.ready().set(self.io);
+        errdefer for (self.box_leases[written..count]) |lease| lease.release();
+        while (written < count) {
+            const batch = self.box_leases[written..@min(written + 192, count)];
+            written += batch.len;
+            try self.writebackLocked(batch);
+        }
     }
 
     pub fn checkpoint(self: *Chunks, _: storage.Space) !void {

@@ -6,6 +6,8 @@ const SpatialIndex = @import("players").player_spatial.Grid(64);
 const metrics = @import("metrics");
 const std = @import("std");
 const section_views = @import("lighting").section_views;
+/// Columns a side of the storage tiles views are prepared by.
+const warm_tile = section_views.tile;
 const wire_1_21_5 = @import("wire_1_21_5");
 const lightning_rod = @import("lightning_rod");
 const chunks = @import("chunks");
@@ -385,6 +387,13 @@ pub const Streaming = struct {
         view_distance: i32 = std.math.maxInt(i32),
     };
 
+    const Warm = struct {
+        world: u32 = std.math.maxInt(u32),
+        center: Position = .{ .x = 0, .z = 0 },
+        radius: i32 = -1,
+        rank: usize = 0,
+    };
+
     const Stream = struct {
         generation: u32 = 0,
         life: u32 = 0,
@@ -410,6 +419,9 @@ pub const Streaming = struct {
         /// edit makes outdated may have decided them otherwise.
         provisional: usize = 0,
         debug_history: bool = false,
+        /// How far the tiles of this player's view are known to be prepared: a rank in the spiral of
+        /// tiles around the tile of `center`, for `radius` columns around it.
+        warm: Warm = .{},
 
         pub fn snapshot(self: *const Stream) Snapshot {
             return .{ .generation = self.generation, .life = self.life, .prepared_teleport = self.prepared_teleport, .setup = self.setup, .center = self.center, .minimum_section = self.minimum_section, .section_count = self.section_count, .cursor = self.cursor, .view_distance = self.view_distance };
@@ -752,6 +764,10 @@ pub const Streaming = struct {
     dirty_words: std.DynamicBitSetUnmanaged,
     next_player: usize = 0,
     next_occupied_player: usize = 0,
+    /// The player whose view is prepared next.
+    warm_next: usize = 0,
+    /// The tile being prepared, kept in hand until it is.
+    producing: ?Producing = null,
     next_visibility_player: usize = 0,
     encoding: *chunk_encoding.Workspace,
     delivery: *delivery_cache.Workspace,
@@ -1189,10 +1205,121 @@ pub const Streaming = struct {
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         defer self.deps.sessions.retryBackground(self.epoch);
         const turn = self.config.work.maximum(1) catch unreachable;
-        const progressed = try self.sendBatch(io, turn.operations);
+        const produced = try self.produce();
+        const progressed = (try self.sendBatch(io, turn.operations)) or produced;
         self.waits_for_ticks.store(self.pending, .release);
         if (progressed) self.changed.set(io);
         return progressed;
+    }
+
+    /// Keeps every player's view prepared, nearest tiles first and a tile a player in turn, so what
+    /// is sent is read and never made while sending. One tile is in hand at a time, as the solver
+    /// has one window and a tile left half loaded for another would be loaded again, unless part of
+    /// its window is being generated: generation goes on without it, and another player's tile
+    /// is taken meanwhile. Answers whether a tile was kept.
+    fn produce(self: *Streaming) !bool {
+        if (self.producing) |held| {
+            if (try self.warmTile(held.player)) |wanted| {
+                if (wanted.world == held.world and std.meta.eql(wanted.at, held.at)) switch (try self.produceTile(held)) {
+                    .kept => return true,
+                    .waiting => return false,
+                    .set_aside => {},
+                };
+            }
+            // Kept by another, set aside, or the player moved on or left: its next tile is found
+            // again at its turn.
+            self.producing = null;
+        }
+        const count = self.background_players.count;
+        for (0..count) |offset| {
+            const position = (self.warm_next + offset) % count;
+            const index = self.background_players.indices[position];
+            const wanted = (try self.warmTile(index)) orelse continue;
+            self.warm_next = (position + 1) % count;
+            self.producing = wanted;
+            switch (try self.produceTile(wanted)) {
+                .kept => return true,
+                .waiting => return false,
+                .set_aside => self.producing = null,
+            }
+        }
+        return false;
+    }
+
+    const Producing = struct { player: usize, world: u32, at: Position };
+
+    /// Sends each player's producer back to the tiles whose frames an edit in a column leaves stale:
+    /// the column's own and those of neighbours it lies beside, whose frames hold its blocks too.
+    fn rewarm(self: *Streaming, world: u32, x: i32, z: i32) void {
+        for (self.background_players.values()) |index| {
+            const warm = &self.streams[index].warm;
+            if (warm.world != world) continue;
+            const middle: Position = .{ .x = @divFloor(warm.center.x, warm_tile), .z = @divFloor(warm.center.z, warm_tile) };
+            var dz: i32 = -1;
+            while (dz <= 1) : (dz += 1) {
+                var dx: i32 = -1;
+                while (dx <= 1) : (dx += 1) {
+                    const at: Position = .{ .x = @divFloor(x + dx, warm_tile) - middle.x, .z = @divFloor(z + dz, warm_tile) - middle.z };
+                    warm.rank = @min(warm.rank, chunk_horizon.spiralIndex(at));
+                }
+            }
+        }
+    }
+
+    /// The nearest tile of a player's view that is not prepared, in the spiral of tiles around the
+    /// tile of its centre, or null when all are.
+    fn warmTile(self: *Streaming, index: usize) !?Producing {
+        const view = self.views[index];
+        if (!view.ready or view.handle == null) return null;
+        const dimension = (self.deps.worlds.get(view.world) orelse return null).dimension;
+        const radius = self.coverage(index);
+        const warm = &self.streams[index].warm;
+        if (warm.world != view.world or !std.meta.eql(warm.center, view.center) or warm.radius != radius) {
+            warm.* = .{ .world = view.world, .center = view.center, .radius = radius };
+        }
+        const first: Position = .{ .x = @divFloor(view.center.x - radius, warm_tile), .z = @divFloor(view.center.z - radius, warm_tile) };
+        const last: Position = .{ .x = @divFloor(view.center.x + radius, warm_tile), .z = @divFloor(view.center.z + radius, warm_tile) };
+        const middle: Position = .{ .x = @divFloor(view.center.x, warm_tile), .z = @divFloor(view.center.z, warm_tile) };
+        const rings: usize = @intCast(@max(@max(middle.x - first.x, last.x - middle.x), @max(middle.z - first.z, last.z - middle.z)));
+        const ranks = (2 * rings + 1) * (2 * rings + 1);
+        while (warm.rank < ranks) : (warm.rank += 1) {
+            const step = chunk_horizon.spiral(warm.rank);
+            const at: Position = .{ .x = middle.x + step.x, .z = middle.z + step.z };
+            if (at.x < first.x or at.x > last.x or at.z < first.z or at.z > last.z) continue;
+            if (try self.deps.lighting.tileCurrent(view.world, at.x * warm_tile, at.z * warm_tile, dimension)) continue;
+            // A tile the player holds every column of is kept current for it by changes: an edit
+            // there makes its frames stale, but they are made again only for someone still owed it.
+            if (!self.holdsTile(index, at)) return .{ .player = index, .world = view.world, .at = at };
+        }
+        return null;
+    }
+
+    /// Whether a player holds, and is owed nothing again of, every column of a tile it is sent.
+    fn holdsTile(self: *const Streaming, index: usize, at: Position) bool {
+        const stream = self.streams[index];
+        if (stream.setup != .streaming) return false;
+        const radius = self.streamRadius(index);
+        for (0..warm_tile * warm_tile) |cell| {
+            const column: Position = .{ .x = at.x * warm_tile + @as(i32, @intCast(cell % warm_tile)), .z = at.z * warm_tile + @as(i32, @intCast(cell / warm_tile)) };
+            if (!chunk_horizon.contains(radius, stream.center, column)) continue;
+            if (!self.hasSent(index, column) or self.needsRefresh(index, column)) return false;
+        }
+        return true;
+    }
+
+    fn produceTile(self: *Streaming, held: Producing) !enum { kept, waiting, set_aside } {
+        const dimension = self.deps.worlds.get(held.world).?.dimension;
+        const priority: chunks.GenerationPriority = .{ .urgency = .streaming, .player = held.player };
+        return switch (try self.deps.lighting.prepareTile(held.world, held.at.x * warm_tile, held.at.z * warm_tile, dimension, priority)) {
+            .kept => kept: {
+                self.streams[held.player].warm.rank += 1;
+                self.producing = null;
+                break :kept .kept;
+            },
+            // Its window still loads, or an edit came while it was made: the same tile again.
+            .pending, .dirty => .waiting,
+            .generating => .set_aside,
+        };
     }
 
     fn sendBatch(self: *Streaming, _: std.Io, maximum_items: usize) !bool {
@@ -1258,6 +1385,10 @@ pub const Streaming = struct {
                 self.senders[index].pace(self.views[index], ticks);
                 self.senders[index].planned = 0;
             }
+            // An edit leaves the frames around it stale: each player's producer goes back to the tiles.
+            if (geometry_overflow) {
+                for (self.background_players.values()) |index| self.streams[index].warm.rank = 0;
+            } else for (self.geometry_changes[0..geometry_count]) |change| self.rewarm(change.section.world, change.section.x, change.section.z);
             if (geometry_overflow) {
                 self.geometry.invalidate();
             } else for (self.geometry_changes[0..geometry_count]) |change| {
@@ -1720,17 +1851,17 @@ pub const Streaming = struct {
             }
             try self.deps.lighting.prepareDeliveries(deliveries[0..distinct], cache_read);
         }
-        // Every packet is made one way, from the column's frame. A column without a stored one is
-        // baked first, a neighbourhood solve, so as vanilla sends a player's columns nearest first,
-        // the batch is the stored columns before the first to bake, or else the first of them that
-        // bakes: one still generating holds back no other.
+        // Every packet is made one way, from the column's kept frame, which the producer makes for
+        // every column in view before it is sent. A column it has not reached yet waits, and holds
+        // back no other.
         var stored: usize = 0;
-        while (stored < count and self.deps.lighting.deliveryStored(pending[stored].world, pending[stored].at.x, pending[stored].at.z)) stored += 1;
-        var bakes: usize = 0;
-        if (stored != 0) count = stored else {
-            // The rest stay behind the run: a column still generating holds back no other.
-            bakes = neighbourRun(pending[0..count]);
+        for (pending[0..count]) |item| {
+            if (!self.deps.lighting.deliveryStored(item.world, item.at.x, item.at.z)) continue;
+            pending[stored] = item;
+            stored += 1;
         }
+        if (stored == 0) return progressed;
+        count = stored;
         const last_owner = pending[count - 1].owner;
         assert(self.background_players.contains(last_owner));
         self.next_player = (self.background_players.positions[last_owner] + 1) % self.background_players.count;
@@ -1751,7 +1882,6 @@ pub const Streaming = struct {
             self.planRecipients(pending[0..count], recipient_counts[0..count]);
         }
         for (pending[0..count], recipient_counts[0..count], 0..) |*item, recipient_count, i| {
-            if (stored == 0 and bakes == 0) break;
             var recipients = recipient_count;
             const targets = self.recipients[i * self.views.len ..][0..self.views.len];
             const dimension = self.deps.worlds.get(item.world).?.dimension;
@@ -1780,7 +1910,6 @@ pub const Streaming = struct {
                 },
                 .deferred => continue,
             }
-            bakes -|= 1;
             const frame = self.deps.lighting.deliveryFrame().?;
             const light_column: chunks.Light.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z };
             // Baked now, it serves the deliveries after it too, if what it was made from is known.
@@ -2125,22 +2254,6 @@ pub const Streaming = struct {
     }
 
     /// Whether a column nearer to `item`'s player than it waits for the baker.
-    /// Orders a pass that bakes into a run from its first column, each next one beside the last:
-    /// the solver keeps its window and scrolls it a column instead of solving the
-    /// neighbourhood afresh. Returns the length of the run, the most the pass bakes.
-    fn neighbourRun(pending: []Pending) usize {
-        assert(pending.len != 0);
-        var length: usize = 1;
-        while (length < pending.len) : (length += 1) {
-            const last = pending[length - 1];
-            const next = for (pending[length..], length..) |item, index| {
-                if (item.world == last.world and @abs(item.at.x - last.at.x) <= 1 and @abs(item.at.z - last.at.z) <= 1) break index;
-            } else break;
-            std.mem.swap(Pending, &pending[length], &pending[next]);
-        }
-        return length;
-    }
-
     fn nearerFirst(self: *const Streaming, a: Pending, b: Pending) bool {
         return self.distanceSquared(a) < self.distanceSquared(b);
     }
@@ -5223,20 +5336,4 @@ test "a tick's batches count once against what may go unacknowledged, as vanilla
     sender.pace(view, 0);
     try std.testing.expectEqual(@as(u8, 0), sender.ticks_waiting);
     try std.testing.expectEqual(@as(f32, 1), sender.quota);
-}
-
-test "a pass that bakes orders a run of neighbours from its first column" {
-    const at = struct {
-        fn pending(x: i32, z: i32, owner: usize) Streaming.Pending {
-            return .{ .at = .{ .x = x, .z = z }, .world = 0, .protocol = 0, .owner = owner };
-        }
-    };
-    var pending = [_]Streaming.Pending{ at.pending(0, 0, 0), at.pending(5, 5, 1), at.pending(2, 1, 0), at.pending(1, 0, 0), at.pending(9, 9, 2) };
-    try std.testing.expectEqual(@as(usize, 3), Streaming.neighbourRun(&pending));
-    try std.testing.expectEqual(Streaming.Position{ .x = 0, .z = 0 }, pending[0].at);
-    try std.testing.expectEqual(Streaming.Position{ .x = 1, .z = 0 }, pending[1].at);
-    try std.testing.expectEqual(Streaming.Position{ .x = 2, .z = 1 }, pending[2].at);
-    var other_world = [_]Streaming.Pending{ at.pending(0, 0, 0), at.pending(1, 0, 0) };
-    other_world[1].world = 1;
-    try std.testing.expectEqual(@as(usize, 1), Streaming.neighbourRun(&other_world));
 }

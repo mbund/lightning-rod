@@ -8,6 +8,9 @@ const worlds = @import("worlds");
 const game_data = @import("game_data");
 const lighting = @import("lighting.zig");
 const Scene = @import("lighting_load.zig").Scene;
+const window = @import("lighting").section_views;
+/// Columns in a lighting window.
+const columns = window.window_columns * window.window_columns;
 
 const Mode = enum { cold, unrelated, other_world, local };
 const passes_max = 18;
@@ -62,7 +65,8 @@ test "lighting pipeline makes progress under sustained edits" {
         try output.interface.print("{s:<14} {d:>6} {s:>9} {d:>9} {d:>6}\n", .{ @tagName(mode), passes, if (complete) "yes" else "no", terrain.cache.metrics.acquired.value() - before_acquired, terrain.cache.metrics.reads.value() - before_reads });
         try output.interface.flush();
         try std.testing.expect(complete);
-        const center = workspace.engine.dimensions.x / 2;
+        // Block 8 of column 0, one column into the window.
+        const center = 16 + 8;
         const index = (24 * workspace.engine.dimensions.z + center) * workspace.engine.dimensions.x + center;
         try std.testing.expectEqual(@as(u4, if (mode == .local and passes % 2 != 0) 15 else 0), workspace.engine.get(.block, index));
     }
@@ -83,18 +87,20 @@ test "lighting pipeline retains overlapping neighborhoods in every direction" {
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
-    const terrain = try chunks.Chunks.init(allocator, io, .{ .simulation_sections = 0, .cache_sections = 48 }, .{ .metrics = &registry, .storage = try store.openSpace("terrain"), .record_workspaces = resources });
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .simulation_sections = 0, .cache_sections = 24 + columns }, .{ .metrics = &registry, .storage = try store.openSpace("terrain"), .record_workspaces = resources });
     const workspace = try lighting.Workspace.init(allocator, try terrain.client(.{ .name = "lighting", .sections = @min(192, terrain.unbudgeted()) }), try game_data.lighting.init(allocator));
     var source: Scene = .{};
     terrain.setSource(chunks.Source.init(&source, Scene.read));
     const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 4, .section_count = 1, .skylight = true };
     const Position = struct { x: i32, z: i32, retained: usize };
+    // In tiles. A tile along an axis keeps two of the window's six columns a row, a diagonal two
+    // of each.
     const path_positions = [_]Position{
         .{ .x = 0, .z = 0, .retained = 0 },
-        .{ .x = 1, .z = 0, .retained = 6 },
-        .{ .x = 1, .z = 1, .retained = 6 },
-        .{ .x = 0, .z = 1, .retained = 6 },
-        .{ .x = 0, .z = 0, .retained = 6 },
+        .{ .x = 1, .z = 0, .retained = 12 },
+        .{ .x = 1, .z = 1, .retained = 12 },
+        .{ .x = 0, .z = 1, .retained = 12 },
+        .{ .x = 0, .z = 0, .retained = 12 },
         .{ .x = -1, .z = -1, .retained = 4 },
         .{ .x = 0, .z = 0, .retained = 4 },
         .{ .x = 5, .z = 5, .retained = 0 },
@@ -108,7 +114,7 @@ test "lighting pipeline retains overlapping neighborhoods in every direction" {
         var complete = false;
         for (0..18) |_| {
             const batches = workspace.work.acquisition_batches;
-            complete = try workspace.prepare(terrain, 0, position.x, position.z, dimension, 0);
+            complete = try workspace.prepare(terrain, 0, position.x * window.tile, position.z * window.tile, dimension, 0);
             try std.testing.expectEqual(@as(u64, 1), workspace.work.acquisition_batches - batches);
             if (complete) break;
             while (try terrain.generation.processOne(io)) {}
@@ -118,13 +124,13 @@ test "lighting pipeline retains overlapping neighborhoods in every direction" {
         const retained = workspace.work.retained_columns - before.retained_columns;
         const decoded = workspace.work.decoded_sections - before.decoded_sections;
         try std.testing.expectEqual(position.retained, retained);
-        try std.testing.expectEqual(9 - position.retained, decoded);
-        for (0..9) |column| for (0..4096) |local| {
-            const section: chunks.Section = .{ .world = 0, .x = position.x + @as(i32, @intCast(column % 3)) - 1, .y = 4, .z = position.z + @as(i32, @intCast(column / 3)) - 1 };
-            const x = column % 3 * 16 + local % 16;
-            const z = column / 3 * 16 + local / 16 % 16;
+        try std.testing.expectEqual(columns - position.retained, decoded);
+        for (0..columns) |column| for (0..4096) |local| {
+            const section: chunks.Section = .{ .world = 0, .x = position.x * window.tile + @as(i32, @intCast(column % window.window_columns)) - 1, .y = 4, .z = position.z * window.tile + @as(i32, @intCast(column / window.window_columns)) - 1 };
+            const x = column % window.window_columns * 16 + local % 16;
+            const z = column / window.window_columns * 16 + local / 16 % 16;
             const y = 16 + local / 256;
-            const index = (y * 48 + z) * 48 + x;
+            const index = (y * window.side + z) * window.side + x;
             try std.testing.expectEqual(Scene.state(section, local), workspace.engine.blockState(index));
         };
         try output.interface.print("{d:>3} {d:>3} {d:>8} {d:>16}\n", .{ position.x, position.z, retained, decoded });

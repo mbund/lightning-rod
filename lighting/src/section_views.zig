@@ -3,9 +3,12 @@ const chunks = @import("chunks");
 
 /// Sections in the tallest dimension a column holds.
 pub const maximum_sections = 24;
-/// Width of the lighting workspace in blocks, a column and its neighbours on each side.
-/// Row views stride by it.
-pub const side = 48;
+/// Columns the lighting workspace solves together: a storage tile.
+pub const tile = 4;
+/// Columns across the lighting workspace: a tile and a neighbour on each side.
+pub const window_columns = tile + 2;
+/// Width of the lighting workspace in blocks. Row views stride by it.
+pub const side = window_columns * 16;
 
 pub const Stamp = struct { generation: u64 = 0, revision: u64 = 0, index: usize = 0, constant: ?u16 = null, storage: enum { decoded, encoded, baked, hulled } = .decoded };
 

@@ -19,6 +19,7 @@ const Lighting = @import("lighting.zig").Lighting;
 const Streaming = @import("streaming.zig").Streaming;
 const BlockSynchronization = @import("block_sync.zig").BlockSynchronization;
 const Terrain = @import("terrain.zig").Terrain;
+const section_views = @import("lighting").section_views;
 
 /// Sections streaming and the lighting solver each read at once in these pipelines.
 const load_budget = 24;
@@ -138,6 +139,9 @@ test "cold lighting streams progress across separated player groups" {
 }
 
 test "cold lighting streams do not block a ready player behind a paused generator" {
+    // The solver holds two windows of these one-section worlds, so one waiting on the paused
+    // generator leaves room for the other.
+    const light_budget = 2 * section_views.window_columns * section_views.window_columns;
     for ([_]usize{ 1, 16 }) |pages| {
         const io = std.testing.io;
         var directory = std.testing.tmpDir(.{});
@@ -166,9 +170,10 @@ test "cold lighting streams do not block a ready player behind a paused generato
         var players: Players = .{ .deps = undefined, .config = .{ .maximum = player_records.len, .render_distance = 1 }, .spawn_world = 0, .records = &player_records, .dig_handlers = &.{} };
         try players.initIndexes(allocator);
         try players.rebuildIndexes();
-        const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace(chunks.Chunks.id), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
-        for (0..25) |index| {
-            const position: chunks.Position = .{ .x = (@as(i32, @intCast(index % 5)) - 2) * 16, .y = 0, .z = (@as(i32, @intCast(index / 5)) - 2) * 16 };
+        const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache - load_budget + light_budget, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace(chunks.Chunks.id), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+        // The ready world holds every column the tile windows of its player's view read.
+        for (0..100) |index| {
+            const position: chunks.Position = .{ .x = (@as(i32, @intCast(index % 10)) - 5) * 16, .y = 0, .z = (@as(i32, @intCast(index / 10)) - 5) * 16 };
             try terrain.setBlock(1, position, game_data.registry.block_stone_default_state);
             try terrain.setBlock(1, position, 0);
         }
@@ -176,7 +181,7 @@ test "cold lighting streams do not block a ready player behind a paused generato
         terrain.setSource(chunks.Source.init(&source, Scene.read));
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         const block_properties = try test_blocks.vanilla(allocator);
-        const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
+        const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = light_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
         defer service.unsubscribeOutput(streaming.changed);
         defer terrain.unsubscribeReady(streaming.changed);
         terrain.attach();
@@ -621,7 +626,7 @@ fn solveColumn(workspace: *@import("lighting.zig").Workspace, terrain: *chunks.C
     }
     if (!solved) return error.LightingDidNotSettle;
     for (0..2) |layer| for (0..dimension.sectionCount() + 2) |section| {
-        workspace.engine.packSection(if (layer == 0) .block else .sky, .{ 1, section, 1 }, &output.layers[layer][section]);
+        workspace.engine.packSection(if (layer == 0) .block else .sky, workspace.targetSection(section), &output.layers[layer][section]);
     };
 }
 
