@@ -19,6 +19,8 @@ const player_import = @import("players.zig");
 const entity_import = @import("entities.zig");
 const block_import = @import("blocks.zig");
 const delivery = @import("delivery.zig");
+const delivery_cache = @import("terrain").delivery_cache;
+const light_tile = @import("terrain").lighting.tile;
 const protocols = @import("protocols");
 const assert = std.debug.assert;
 
@@ -233,18 +235,6 @@ pub const Import = struct {
             if (!result.more) break;
         }
         const partial = try self.discoverStored(footprints.keys(), side, index);
-        // Row order lets each bake scroll the lighting neighbourhood by one column.
-        const Order = struct {
-            keys: []const chunks.Light.Column,
-            pub fn lessThan(order: @This(), a: usize, b: usize) bool {
-                const left = order.keys[a];
-                const right = order.keys[b];
-                if (left.world != right.world) return left.world < right.world;
-                if (left.z != right.z) return left.z < right.z;
-                return left.x < right.x;
-            }
-        };
-        self.columns.sort(Order{ .keys = self.columns.keys() });
         std.log.info("event=prewarm_discovered footprints={d} columns={d} partial={d}", .{ footprints.count(), self.columns.count(), partial });
         try self.bakeLighting();
     }
@@ -294,60 +284,96 @@ pub const Import = struct {
         return partial;
     }
 
+    /// The server's own way: each storage tile is prepared once, in row order, and the frames of
+    /// its columns are compiled for delivery. A tile still current is left as it is. A tile whose
+    /// light window reaches a column the import has not is left for the server, which generates
+    /// what it lacks.
     fn bakeLighting(self: *Import) !void {
         const cache = self.chunks.cache.backend.store.derived;
         const before = (try cache.store.database.stat(self.io)).size;
         const generation = cache.generation.load(.acquire);
         self.chunks.attach();
         defer self.chunks.stop();
-        std.log.info("event=lighting_bake_started columns={d} cache_bytes={d}", .{ self.columns.count(), before });
+        var tiles: std.AutoArrayHashMapUnmanaged(chunks.Light.Column, void) = .empty;
+        defer tiles.deinit(self.allocator);
+        for (self.columns.keys()) |imported_column| try tiles.put(self.allocator, .{ .world = imported_column.world, .x = imported_column.x - @mod(imported_column.x, light_tile), .z = imported_column.z - @mod(imported_column.z, light_tile) }, {});
+        const Order = struct {
+            keys: []const chunks.Light.Column,
+            pub fn lessThan(order: @This(), a: usize, b: usize) bool {
+                const left = order.keys[a];
+                const right = order.keys[b];
+                if (left.world != right.world) return left.world < right.world;
+                if (left.z != right.z) return left.z < right.z;
+                return left.x < right.x;
+            }
+        };
+        tiles.sort(Order{ .keys = tiles.keys() });
+        std.log.info("event=lighting_bake_started columns={d} tiles={d} cache_bytes={d}", .{ self.columns.count(), tiles.count(), before });
         var selected = try protocols.Default.init(self.allocator);
         defer selected.deinit(self.allocator);
         var compiler = try delivery.Compiler.init(self.allocator, &selected, &self.content.blocks.published);
         defer compiler.workspace.cancel();
-        const columns = self.columns.keys();
-        var offset: usize = 0;
-        while (offset < columns.len) {
-            const batch = columns[offset..@min(columns.len, offset + compiler.capacity())];
-            try compiler.begin(batch);
-            for (batch) |column_key| {
-                const neighbors = try column_key.neighbors();
-                var complete = true;
-                for (neighbors) |neighbor| complete = complete and self.columns.contains(neighbor);
-                if (!complete) {
-                    self.counts.deferred_lighting += 1;
-                    continue;
-                }
-                const dimension = self.worlds.get(column_key.world).?.dimension;
-                // The server's own way: a frame still current is kept as it is, any other baked now.
-                const hits = self.lighting.stored_hits.value();
-                switch (try self.lighting.prepareDelivery(column_key.world, column_key.x, column_key.z, dimension, .{ .urgency = .occupied })) {
-                    .ready => {},
-                    .pending, .deferred => return error.LightingBakeIncomplete,
-                }
-                defer self.lighting.releaseDelivery();
-                if (self.lighting.stored_hits.value() != hits) {
-                    self.counts.current_columns += 1;
-                    continue;
-                }
-                if (!self.lighting.delivery_storable) {
-                    self.counts.unstorable_columns += 1;
-                    continue;
-                }
-                compiler.compile(self.chunks, column_key, self.lighting.stored_view.?) catch |err| switch (err) {
-                    error.MissingBiomeData => self.counts.uncompiled_columns += 1,
-                    else => return err,
-                };
-                self.counts.lit_columns += 1;
+        var kept: [delivery_cache.batch_max]chunks.Light.Column = undefined;
+        var kept_count: usize = 0;
+        for (tiles.keys(), 0..) |origin, index| {
+            const dimension = self.worlds.get(origin.world).?.dimension;
+            var imported: usize = 0;
+            var window = true;
+            for (0..light_tile + 2) |dz| for (0..light_tile + 2) |dx| {
+                const neighbour: chunks.Light.Column = .{ .world = origin.world, .x = origin.x + @as(i32, @intCast(dx)) - 1, .z = origin.z + @as(i32, @intCast(dz)) - 1 };
+                const present = self.columns.contains(neighbour);
+                window = window and present;
+                if (present and dx >= 1 and dx <= light_tile and dz >= 1 and dz <= light_tile) imported += 1;
+            };
+            if (!window) {
+                self.counts.deferred_lighting += imported;
+                continue;
             }
-            try compiler.finish(self.chunks);
-            offset += batch.len;
-            if (offset / 16384 != (offset - batch.len) / 16384) std.log.info("event=lighting_bake_progress columns={d}/{d}", .{ offset, columns.len });
+            if (try self.lighting.tileCurrent(origin.world, origin.x, origin.z, dimension)) {
+                self.counts.current_columns += imported;
+                continue;
+            }
+            switch (try self.lighting.prepareTile(origin.world, origin.x, origin.z, dimension, .{ .urgency = .occupied })) {
+                .kept => {},
+                .pending, .generating => return error.LightingBakeIncomplete,
+                .dirty => {
+                    self.counts.unstorable_columns += imported;
+                    continue;
+                },
+            }
+            if (kept_count + light_tile * light_tile > compiler.capacity()) {
+                try self.compileFrames(&compiler, kept[0..kept_count]);
+                kept_count = 0;
+            }
+            for (0..light_tile * light_tile) |cell| {
+                kept[kept_count] = .{ .world = origin.world, .x = origin.x + @as(i32, @intCast(cell % light_tile)), .z = origin.z + @as(i32, @intCast(cell / light_tile)) };
+                kept_count += 1;
+            }
+            if ((index + 1) % 1024 == 0) std.log.info("event=lighting_bake_progress tiles={d}/{d}", .{ index + 1, tiles.count() });
         }
+        if (kept_count != 0) try self.compileFrames(&compiler, kept[0..kept_count]);
         // A cache emptied or dropped along the way holds only part of the bake.
         if (cache.state.load(.acquire) != .ready or cache.generation.load(.acquire) != generation) return error.PrewarmLost;
         const after = (try cache.store.database.stat(self.io)).size;
         std.log.info("event=lighting_bake_finished columns={d} current={d} unstorable={d} deferred={d} uncompiled={d} before_bytes={d} after_bytes={d}", .{ self.counts.lit_columns, self.counts.current_columns, self.counts.unstorable_columns, self.counts.deferred_lighting, self.counts.uncompiled_columns, before, after });
+    }
+
+    /// Compiles the frames tiles just kept into what deliveries send.
+    fn compileFrames(self: *Import, compiler: *delivery.Compiler, columns: []const chunks.Light.Column) !void {
+        try compiler.begin(columns);
+        for (columns) |imported_column| {
+            const dimension = self.worlds.get(imported_column.world).?.dimension;
+            const frame = (try self.lighting.storedFrame(imported_column.world, imported_column.x, imported_column.z, dimension)) orelse return error.LightingBakeIncomplete;
+            compiler.compile(self.chunks, imported_column, frame) catch |err| switch (err) {
+                error.MissingBiomeData => {
+                    self.counts.uncompiled_columns += 1;
+                    continue;
+                },
+                else => return err,
+            };
+            self.counts.lit_columns += 1;
+        }
+        try compiler.finish(self.chunks);
     }
 
     fn checkDimensions(self: *Import) !void {

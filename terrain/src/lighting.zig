@@ -24,7 +24,8 @@ const assert = std.debug.assert;
 const section_views = @import("lighting").section_views;
 const maximum_sections = section_views.maximum_sections;
 const side = section_views.side;
-const tile = section_views.tile;
+/// Columns a side of the storage tile light is prepared by.
+pub const tile = section_views.tile;
 const window_columns = section_views.window_columns;
 /// Columns in the lighting workspace.
 const columns = window_columns * window_columns;
@@ -933,6 +934,32 @@ pub const Lighting = struct {
         return .kept;
     }
 
+    /// The frame kept for a column, if it is of what its neighbourhood holds now. Borrowed until
+    /// the next read or delivery. Terrain thread.
+    pub fn storedFrame(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !?*const chunks.Light.View {
+        const count = dimension.sectionCount();
+        if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
+        assert(!self.delivery_active);
+        self.stored_region = null;
+        self.stored_view = null;
+        return self.readFrame(.{ .world = world, .x = x, .z = z, .minimum = dimension.minimumSection(), .count = count, .skylight = dimension.skylight });
+    }
+
+    fn readFrame(self: *Lighting, region: Workspace.Region) !?*const chunks.Light.View {
+        self.stored_watch = self.fallback_watch;
+        try watchDelivery(self.stored_watch, region);
+        var frames: [1]?[]const u8 = undefined;
+        var complete: [1]bool = undefined;
+        var clean: [1]bool = undefined;
+        var batch: chunks.Light.FrameBatch = .{ .bytes = self.stored_workspace.raw, .frames = &frames, .complete = &complete, .clean = &clean };
+        try self.deps.chunks.lightFrames(&.{.{ .column = .{ .world = region.world, .x = region.x, .z = region.z }, .minimum = region.minimum, .count = region.count }}, &batch);
+        assert(complete[0]);
+        const frame = frames[0] orelse return null;
+        self.stored_decodes.add(1);
+        self.fallback_view = self.stored_workspace.decode(frame) catch return null;
+        return if (self.validStored(&self.fallback_view, clean[0], self.stored_watch, region)) &self.fallback_view else null;
+    }
+
     /// The column's frame, which every delivery is made from: the one the batch read, or else baked
     /// now from its neighbourhood, solved. Pending while its inputs load or generate.
     pub fn prepareDelivery(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !DeliveryStatus {
@@ -957,31 +984,14 @@ pub const Lighting = struct {
                 prepared = entry;
                 break;
             }
-            var clean = false;
-            const decoded: ?*const chunks.Light.View = if (prepared) |entry| prefetched: {
-                clean = entry.clean;
-                break :prefetched if (entry.view) |*view| view else null;
-            } else fallback: {
-                self.stored_watch = self.fallback_watch;
-                try watchDelivery(self.stored_watch, region);
-                var frames: [1]?[]const u8 = undefined;
-                var complete: [1]bool = undefined;
-                var cleanliness: [1]bool = undefined;
-                var batch: chunks.Light.FrameBatch = .{ .bytes = self.stored_workspace.raw, .frames = &frames, .complete = &complete, .clean = &cleanliness };
-                try self.deps.chunks.lightFrames(&.{.{ .column = .{ .world = world, .x = x, .z = z }, .minimum = region.minimum, .count = count }}, &batch);
-                assert(complete[0]);
-                clean = cleanliness[0];
-                const frame = frames[0] orelse break :fallback null;
-                self.stored_decodes.add(1);
-                self.fallback_view = self.stored_workspace.decode(frame) catch break :fallback null;
-                break :fallback &self.fallback_view;
-            };
-            if (decoded) |view| {
-                valid = self.validStored(view, clean, self.stored_watch, region);
-                if (valid) {
-                    self.stored_region = region;
-                    self.stored_view = view;
-                }
+            const found: ?*const chunks.Light.View = if (prepared) |entry| prefetched: {
+                const view = if (entry.view) |*view| view else break :prefetched null;
+                break :prefetched if (self.validStored(view, entry.clean, self.stored_watch, region)) view else null;
+            } else try self.readFrame(region);
+            if (found) |view| {
+                valid = true;
+                self.stored_region = region;
+                self.stored_view = view;
             }
         }
         if (!valid) {
