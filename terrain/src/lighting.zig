@@ -616,13 +616,10 @@ pub const Lighting = struct {
         /// by layer and by column of the nine, the edited one being 4. Their light can be
         /// read with `storedLight` until the callback returns.
         patched: *const fn (*anyopaque, u32, i32, i32, [2][9]u32) void,
-        /// The stored light of the nine columns around this one is gone, and whoever was
-        /// sent them needs their light from a solve. A stamp names the solve that may
-        /// bring its column back with `offer`. Zero is a column outside the world.
-        unlit: *const fn (*anyopaque, u32, i32, i32, [9]u64) void,
-        /// Gameplay asked for the light of this column and no stage has it. The stamp
-        /// names the solve that may bring it in with `offer`.
-        wanted: *const fn (*anyopaque, u32, i32, i32, u64) void,
+        /// No patch could follow an edit of this column: the light of the nine around it is
+        /// gone from memory, and whoever was sent them is owed it from the frames made for
+        /// their blocks as they are now.
+        unlit: *const fn (*anyopaque, u32, i32, i32) void,
     };
 
     pub const Delivery = struct { world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, selection: u32 = std.math.maxInt(u32) };
@@ -636,11 +633,10 @@ pub const Lighting = struct {
     };
 
     deps: Dependencies,
-    background: *Workspace,
-    /// The window tiles are prepared in, kept apart from the one deliveries and edits light, so a
-    /// tile half loaded is not loaded again. It reads through the same client: both run on the
-    /// terrain thread one after the other, and neither holds a lease between its batches.
+    /// The window tiles are prepared in, the only one light is solved in.
     tiles: *Workspace,
+    /// Tiles kept so far: a column that had no frame may have one once it changes. Read by the tick.
+    tiles_kept: std.atomic.Value(u64) = .init(0),
     /// The tick's: light in memory, for edits and gameplay.
     memory: ?*MemoryLight = null,
     config: Configuration,
@@ -662,23 +658,14 @@ pub const Lighting = struct {
     delivery_prepared: bool = false,
     delivery_metadata_ready: bool = false,
     delivery_active: bool = false,
-    /// The frame prepared was baked now from a neighbourhood with nothing waiting to be written, so
-    /// the revisions it records say what it was made from and it may be kept.
-    delivery_storable: bool = false,
     delivery_sections: [maximum_sections]Section = undefined,
     /// Hidden blocks are replaced before terrain reaches clients.
     hull: *Hull,
     stored_hits: metrics.Counter,
     stored_decodes: metrics.Counter,
     stored_misses: metrics.Counter,
-    /// Frames baked for a delivery, and those of them that could not be kept.
-    baked_frames: metrics.Counter,
-    unbaked_dirty: metrics.Counter,
-    /// Frames kept from the light of columns that left memory.
-    saved_frames: metrics.Counter,
     /// Frames kept for the columns of prepared tiles.
     kept_frames: metrics.Counter,
-    bake_timers: struct { solve: metrics.Timer, frame: metrics.Timer },
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Lighting {
         const registry = deps.blocks.light;
@@ -689,7 +676,6 @@ pub const Lighting = struct {
         self.* = .{
             .deps = deps,
             .hull = hull,
-            .background = undefined,
             .tiles = undefined,
             .config = config,
             .rules = rulesHash(registry),
@@ -703,16 +689,8 @@ pub const Lighting = struct {
             .stored_hits = try deps.metrics.counter(.{ .name = "lighting.stored.hits", .description = "Chunk deliveries using persisted lighting" }),
             .stored_decodes = try deps.metrics.counter(.{ .name = "lighting.stored.decodes", .description = "Persisted lighting frames decoded" }),
             .stored_misses = try deps.metrics.counter(.{ .name = "lighting.stored.misses", .description = "Chunk deliveries requiring lighting reconstruction" }),
-            .baked_frames = try deps.metrics.counter(.{ .name = "lighting.delivery.baked", .description = "Frames baked for a delivery" }),
-            .unbaked_dirty = try deps.metrics.counter(.{ .name = "lighting.delivery.unbaked_dirty", .description = "Frames baked for a delivery and not kept, their neighbourhood still being written" }),
-            .saved_frames = try deps.metrics.counter(.{ .name = "lighting.memory.saved_frames", .description = "Frames kept from the light of columns that left memory" }),
             .kept_frames = try deps.metrics.counter(.{ .name = "lighting.tile.kept", .description = "Frames kept for the columns of prepared tiles" }),
-            .bake_timers = .{
-                .solve = try deps.metrics.timer(.{ .name = "lighting.bake.solve.cpu", .description = "Acquire and light a cold column neighbourhood", .clock = .thread_cpu, .detailed = true }),
-                .frame = try deps.metrics.timer(.{ .name = "lighting.bake.frame.cpu", .description = "Encode a solved column into a stored frame", .clock = .thread_cpu, .detailed = true }),
-            },
         };
-        self.background = try Workspace.init(allocator, client, registry);
         self.tiles = try Workspace.init(allocator, client, registry);
         self.fallback_watch = self.stored_watch;
         for (&self.prepared) |*entry| entry.* = .{
@@ -725,7 +703,6 @@ pub const Lighting = struct {
             .propagate = try deps.metrics.timer(.{ .name = "lighting.propagate.cpu", .description = "Propagate a fresh lighting field", .clock = .thread_cpu, .detailed = true }),
             .scroll = try deps.metrics.timer(.{ .name = "lighting.scroll.cpu", .description = "Retain settled light and propagate incoming boundaries", .clock = .thread_cpu, .detailed = true }),
         };
-        self.background.timings = timings;
         self.tiles.timings = timings;
         if (deps.world_blocks) |blocks| self.memory = try MemoryLight.init(allocator, self, blocks, config.patch_cells, config.patch_steps);
         try deps.blocks.listen(Lighting, self, definitionsChanged);
@@ -737,7 +714,6 @@ pub const Lighting = struct {
         self.stored_region = null;
         self.stored_view = null;
         for (&self.prepared) |*entry| entry.region = null;
-        self.background.forget(self.deps.blocks.light);
         self.tiles.forget(self.deps.blocks.light);
         if (self.memory) |memory| memory.changeRules();
     }
@@ -782,7 +758,7 @@ pub const Lighting = struct {
     }
 
     pub fn currentDelivery(self: *const Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) bool {
-        if (!self.delivery_prepared) return self.background.current(self.deps.chunks, world, x, z, dimension);
+        if (!self.delivery_prepared) return false;
         const region: Workspace.Region = .{ .world = world, .x = x, .z = z, .minimum = dimension.minimumSection(), .count = dimension.sectionCount(), .skylight = dimension.skylight };
         return self.stored_region != null and std.meta.eql(self.stored_region.?, region) and self.stored_watch.unchanged();
     }
@@ -870,7 +846,8 @@ pub const Lighting = struct {
             std.mem.eql(u8, &view.header.rules, &self.rules);
     }
 
-    pub const DeliveryStatus = enum { ready, pending, deferred };
+    /// Deferred: the column has no frame kept for its blocks as they are, which its tile brings.
+    pub const DeliveryStatus = enum { ready, deferred };
 
     pub const TileStatus = enum {
         /// Every column of the tile has its frame kept.
@@ -931,6 +908,7 @@ pub const Lighting = struct {
             if (!try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame)) return .dirty;
             self.kept_frames.add(1);
         }
+        _ = self.tiles_kept.fetchAdd(1, .release);
         return .kept;
     }
 
@@ -960,9 +938,8 @@ pub const Lighting = struct {
         return if (self.validStored(&self.fallback_view, clean[0], self.stored_watch, region)) &self.fallback_view else null;
     }
 
-    /// The column's frame, which every delivery is made from: the one the batch read, or else baked
-    /// now from its neighbourhood, solved. Pending while its inputs load or generate.
-    pub fn prepareDelivery(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !DeliveryStatus {
+    /// The column's frame, which every delivery is made from: the one the batch read, or else read now.
+    pub fn prepareDelivery(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !DeliveryStatus {
         const count = dimension.sectionCount();
         if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
         if (self.delivery_active and self.currentDelivery(world, x, z, dimension)) return .ready;
@@ -970,7 +947,6 @@ pub const Lighting = struct {
         assert(self.delivery_generation < std.math.maxInt(u64));
         self.delivery_generation += 1;
         self.delivery_prepared = false;
-        self.delivery_storable = false;
         const region: Workspace.Region = .{ .world = world, .x = x, .z = z, .minimum = dimension.minimumSection(), .count = count, .skylight = dimension.skylight };
         var valid = self.stored_region != null and std.meta.eql(self.stored_region.?, region) and self.stored_watch.unchanged();
         if (!valid) {
@@ -996,7 +972,7 @@ pub const Lighting = struct {
         }
         if (!valid) {
             self.stored_misses.add(1);
-            return self.bakeDelivery(region, dimension, priority);
+            return .deferred;
         }
         const view = self.stored_view.?;
         var uniform = view.header.uniform;
@@ -1006,33 +982,6 @@ pub const Lighting = struct {
         self.delivery_prepared = true;
         self.delivery_active = true;
         self.stored_hits.add(1);
-        return .ready;
-    }
-
-    /// Solves the column's neighbourhood and bakes its frame. Edits that come while it is made are
-    /// told after it, as for a stored frame, so it is sent even then: only kept it is not.
-    fn bakeDelivery(self: *Lighting, region: Workspace.Region, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !DeliveryStatus {
-        self.stored_watch = self.fallback_watch;
-        try watchDelivery(self.fallback_watch, region);
-        {
-            const cpu = self.bake_timers.solve.start();
-            defer cpu.end();
-            if (!try self.background.prepareInputsMode(self.deps.chunks, region.world, region.x, region.z, dimension, priority)) return .pending;
-            try self.background.solve(std.math.maxInt(u32));
-        }
-        const cpu = self.bake_timers.frame.start();
-        defer cpu.end();
-        const inputs = try self.frameInputs(self.background);
-        assert(try self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs, null));
-        self.fallback_view = try self.stored_workspace.decode(try self.stored_workspace.finish());
-        self.stored_view = &self.fallback_view;
-        self.stored_region = region;
-        self.delivery_prepared = true;
-        self.delivery_active = true;
-        self.delivery_metadata_ready = false;
-        self.delivery_storable = inputs.clean and self.background.current(self.deps.chunks, region.world, region.x, region.z, dimension) and self.fallback_watch.unchanged();
-        self.baked_frames.add(1);
-        if (!self.delivery_storable) self.unbaked_dirty.add(1);
         return .ready;
     }
 
@@ -1089,53 +1038,12 @@ pub const Lighting = struct {
 
     pub fn deliveryData(self: *const Lighting) Data {
         assert(self.delivery_prepared);
-        const view = self.stored_view.?;
+        return frameData(self.stored_view.?);
+    }
+
+    /// The light a frame holds, as updates and deliveries send it.
+    pub fn frameData(view: *const chunks.Light.View) Data {
         return .{ .source = .{ .stored = view }, .count = @as(usize, view.header.count) + 2, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = view.header.coverage };
-    }
-
-    pub fn bake(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !bool {
-        if (!try self.background.prepare(self.deps.chunks, world, x, z, dimension, 0)) return false;
-        return self.persistBackground();
-    }
-
-    pub const Save = enum { later, saved, dropped };
-
-    /// Terrain thread. Keeps the frame of a column that left memory, its blocks with the light memory had
-    /// for them, so it comes back without a solve. Only once nothing of its neighbourhood waits to be
-    /// written are the blocks kept those the light was for, and the revisions it records say so: later
-    /// until then. `watch` is on its neighbourhood from when it left: an edit there since, and its light is
-    /// not of what is kept, so it is dropped.
-    pub fn saveLight(self: *Lighting, world: u32, x: i32, z: i32, light: *const lighting.world_light.Sections, watch: *const chunks.Watch) !Save {
-        if (!watch.unchanged()) return .dropped;
-        if (self.delivery_active) return .later;
-        const terrain = self.deps.chunks;
-        const dimension = (self.deps.worlds.get(world) orelse return .dropped).dimension;
-        const column: chunks.Light.Column = .{ .world = world, .x = x, .z = z };
-        const written = terrain.writeMark();
-        if (!terrain.lightClean(column, dimension.minimumSection(), dimension.sectionCount())) return .later;
-        if (!try self.background.prepareInputsMode(terrain, world, x, z, dimension, .{})) return .later;
-        const inputs = try self.frameInputs(self.background);
-        if (!inputs.clean) return .later;
-        // The frame is made where a delivery's baked one was.
-        self.stored_region = null;
-        self.stored_view = null;
-        assert(try self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs, light));
-        const frame = try self.stored_workspace.finish();
-        // A write that began meanwhile may hold blocks the light was not for, and an edit since it left
-        // was made to blocks it was not for. One after this is in no revision the frame records.
-        if (terrain.writeMark() != written) return .later;
-        if (!watch.unchanged()) return .dropped;
-        _ = try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
-        self.saved_frames.add(1);
-        return .saved;
-    }
-
-    pub fn persistBackground(self: *Lighting) !bool {
-        if (!try self.prepareBackgroundFrame()) return false;
-        const region = self.background.region.?;
-        const at = self.background.targetColumn();
-        const frame = try self.stored_workspace.finish();
-        return self.deps.chunks.putLight(.{ .world = region.world, .x = at.x, .z = at.z }, try chunks.Light.Prefix.revisions(frame), frame);
     }
 
     /// Store facts a stored frame records, read while the workspace inputs are current. Revisions
@@ -1225,34 +1133,6 @@ pub const Lighting = struct {
         return true;
     }
 
-    fn prepareBackgroundFrame(self: *Lighting) !bool {
-        assert(self.deps.chunks.ownsCurrentThread());
-        const region = self.background.region.?;
-        if (self.background.coverage != (@as(u32, 1) << @intCast(region.count)) - 1) return false;
-        const definition = self.deps.worlds.get(region.world).?.dimension;
-        const at = self.background.targetColumn();
-        if (!self.background.current(self.deps.chunks, region.world, at.x, at.z, definition)) return false;
-        const inputs = try self.frameInputs(self.background);
-        if (!inputs.clean) return false;
-        self.stored_region = null;
-        self.stored_view = null;
-        return self.encodeFrame(self.background, &self.stored_workspace, self.terrain_baker, &inputs, null);
-    }
-
-    pub fn prepare(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, player: usize) !bool {
-        if (dimension.sectionCount() == 0 or dimension.sectionCount() > maximum_sections) return error.UnsupportedLightingHeight;
-        const all = (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1;
-        const solved = self.background.coverage == all and self.background.current(self.deps.chunks, world, x, z, dimension);
-        if (!solved and !try self.background.prepare(self.deps.chunks, world, x, z, dimension, player)) return false;
-        if (solved) self.background.select(x, z);
-        return true;
-    }
-
-    /// Bits select sections from the dimension minimum. Their lighting dependencies remain included.
-    pub fn lightPrepared(self: *Lighting, selection: u32) !void {
-        try self.background.solve(selection);
-    }
-
     /// Simulation thread. Skylight is raw propagation light. Time and weather belong to the caller.
     /// Preserves input order. A position whose column has no light in memory answers null. Light is
     /// as of the tick before, as it lags in vanilla.
@@ -1290,12 +1170,17 @@ pub const Lighting = struct {
         return if (self.memory) |memory| try memory.poll() else false;
     }
 
-    /// Terrain thread. Hands over the light of the column the background workspace has just solved
-    /// in full, in answer to the request a stamp names.
-    pub fn offer(self: *Lighting, stamp: u64) bool {
-        assert(stamp != 0 and self.deps.chunks.ownsCurrentThread());
-        const memory = self.memory orelse return false;
-        return memory.offer(stamp, self.background);
+    /// Terrain thread. A tile not prepared for its blocks as they are, of a column the tick waits on
+    /// for its light, by its first column.
+    pub fn waitingTile(self: *Lighting) !?chunks.Light.Column {
+        const memory = self.memory orelse return null;
+        var keys: [memory_light.in_flight]memory_light.Key = undefined;
+        for (memory.waitingColumns(&keys)) |key| {
+            const dimension = (self.deps.worlds.get(key.world) orelse continue).dimension;
+            const origin: chunks.Light.Column = .{ .world = key.world, .x = key.x - @mod(key.x, tile), .z = key.z - @mod(key.z, tile) };
+            if (!try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
+        }
+        return null;
     }
 };
 
@@ -2205,7 +2090,7 @@ const LightingWorker = struct {
                 try fixture.prepareDeliveries(&deliveries);
                 if (command.mode == .batch_prepare) return;
                 for (deliveries, 0..) |delivery, index| {
-                    try std.testing.expectEqual(.ready, try fixture.service.prepareDelivery(delivery.world, delivery.x, delivery.z, dimension, .{}));
+                    try std.testing.expectEqual(.ready, try fixture.service.prepareDelivery(delivery.world, delivery.x, delivery.z, dimension));
                     try std.testing.expect(fixture.service.validateDelivery());
                     if (command.additional != null) try std.testing.expect(fixture.service.validateDelivery());
                     const terrain = fixture.service.deliveryTerrain(command.selection | (command.additional orelse 0));
@@ -2214,8 +2099,20 @@ const LightingWorker = struct {
                     if (command.additional != null) self.states[index + 2] = try self.deliveredState(terrain, 1);
                 }
             },
-            .prepare => _ = try fixture.service.prepare(command.world, command.x, 0, dimension, 0),
-            .bake => if (!try fixture.service.persistBackground()) return error.LightDependenciesDirty,
+            .prepare => _ = try fixture.service.tiles.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
+            // Keeps the frame of the window's target column, as a tile keeps each of its own.
+            .bake => {
+                const service = fixture.service;
+                const workspace = service.tiles;
+                const region = workspace.region orelse return error.LightDependenciesDirty;
+                const at = workspace.targetColumn();
+                if (workspace.coverage != (@as(u32, 1) << @intCast(region.count)) - 1 or !workspace.current(fixture.terrain, region.world, at.x, at.z, dimension)) return error.LightDependenciesDirty;
+                const inputs = try service.frameInputs(workspace);
+                if (!inputs.clean) return error.LightDependenciesDirty;
+                assert(try service.encodeFrame(workspace, &service.tile_workspace, service.terrain_baker, &inputs, null));
+                const frame = try service.tile_workspace.finish();
+                if (!try fixture.terrain.putLight(.{ .world = region.world, .x = at.x, .z = at.z }, try chunks.Light.Prefix.revisions(frame), frame)) return error.LightDependenciesDirty;
+            },
             .tile => for (0..128) |_| {
                 fixture.terrain.ready().reset();
                 switch (try fixture.service.prepareTile(command.world, command.x, 0, dimension, .{})) {
@@ -2231,13 +2128,16 @@ const LightingWorker = struct {
                 for (0..128) |_| {
                     fixture.terrain.ready().reset();
                     const complete = switch (command.mode) {
-                        .snapshot => try fixture.service.background.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
-                        .selected => try fixture.service.background.prepareInputs(fixture.terrain, command.world, command.x, 0, dimension, 0),
-                        .delivery => (try fixture.service.prepareDelivery(command.world, command.x, 0, dimension, .{})) == .ready and fixture.service.validateDelivery(),
-                        else => try fixture.service.prepare(command.world, command.x, 0, dimension, 0),
+                        .snapshot => try fixture.service.tiles.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
+                        .selected => try fixture.service.tiles.prepareInputs(fixture.terrain, command.world, command.x, 0, dimension, 0),
+                        .delivery => switch (try fixture.service.prepareDelivery(command.world, command.x, 0, dimension)) {
+                            .ready => fixture.service.validateDelivery(),
+                            .deferred => return error.NoKeptFrame,
+                        },
+                        else => try fixture.service.tiles.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
                     };
                     if (complete) {
-                        if (command.mode == .selected) try fixture.service.lightPrepared(command.selection);
+                        if (command.mode == .selected) try fixture.service.tiles.solve(command.selection);
                         if (command.mode == .delivery) {
                             if (command.additional != null) {
                                 if (!fixture.service.validateDelivery()) continue;
@@ -2287,7 +2187,7 @@ test "lighting windows retain settled overlap and rebuild after an overlapping e
     var worker: LightingWorker = .{ .fixture = &fixture };
     try worker.start();
     defer worker.stop();
-    const workspace = fixture.service.background;
+    const workspace = fixture.service.tiles;
     var fresh = try lighting.Engine.init(std.testing.allocator, workspace.engine.dimensions, workspace.engine.registry);
     defer fresh.deinit();
     const actual = try std.testing.allocator.alloc(u8, workspace.engine.dimensions.volume() / 2);
@@ -2340,18 +2240,18 @@ test "stored lighting matches computed packets, and a dirty neighbourhood is bak
     try worker.begin(.{ .mode = .snapshot });
     try worker.finish();
     var before: std.Io.Writer = .fixed(expected);
-    try fixture.service.background.data().write(&before);
+    try fixture.service.tiles.data().write(&before);
     try fixture.terrain.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
     try worker.begin(.{ .mode = .bake });
     try worker.finish();
     try fixture.store.waitDurable(try fixture.store.commit(1));
-    const solves = fixture.service.background.work.relights;
+    const solves = fixture.service.tiles.work.relights;
     const deliveries = [_]Lighting.Delivery{.{ .world = 0, .x = 0, .z = 0, .dimension = fixture.dimensions.get(0).?.dimension }};
     try fixture.prepareDeliveries(&deliveries);
     try worker.begin(.{ .mode = .delivery });
     try worker.finish();
     try std.testing.expect(fixture.service.delivery_prepared);
-    try std.testing.expectEqual(solves, fixture.service.background.work.relights);
+    try std.testing.expectEqual(solves, fixture.service.tiles.work.relights);
     var after: std.Io.Writer = .fixed(actual);
     try fixture.service.deliveryData().write(&after);
     try std.testing.expectEqualSlices(u8, before.buffered(), after.buffered());
@@ -2360,17 +2260,19 @@ test "stored lighting matches computed packets, and a dirty neighbourhood is bak
     var dirty: [1]chunks.Light.Dependencies = undefined;
     try fixture.terrain.lightDependencies(&.{.{ .column = .{ .world = 0, .x = 0, .z = 0 }, .minimum = 0, .count = 1 }}, &dirty);
     try std.testing.expect(!dirty[0].clean);
+    // The stored frame is older than the edit, so the column waits for its tile: nothing is baked for it.
     try worker.begin(.{ .mode = .delivery });
+    try std.testing.expectError(error.NoKeptFrame, worker.finish());
+    try worker.begin(.{ .mode = .snapshot });
     try worker.finish();
-    // The stored frame is older than the edit, so the column is baked from what it holds now.
-    try std.testing.expect(fixture.service.delivery_prepared and !fixture.service.delivery_storable);
-    try std.testing.expectEqual(@as(u8, 0), fixture.service.background.engine.get(.block, stateIndex(window_columns + 1, 0, 8 * 256 + 8 * 16)));
+    try std.testing.expectEqual(@as(u8, 0), fixture.service.tiles.engine.get(.block, stateIndex(window_columns + 1, 0, 8 * 256 + 8 * 16)));
     try worker.begin(.{ .mode = .bake });
     try std.testing.expectError(error.LightDependenciesDirty, worker.finish());
     try fixture.terrain.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
-    try worker.begin(.{ .mode = .delivery });
+    try worker.begin(.{ .mode = .snapshot });
     try worker.finish();
-    try std.testing.expect(fixture.service.delivery_prepared);
+    try worker.begin(.{ .mode = .bake });
+    try worker.finish();
     try worker.begin(.{ .mode = .delivery });
     try worker.finish();
     try std.testing.expect(fixture.service.delivery_prepared);
@@ -2407,8 +2309,8 @@ test "a tile is solved once and keeps the frame of every column, which deliverie
         try worker.begin(.{ .mode = .snapshot, .x = x });
         try worker.finish();
         var solved: std.Io.Writer = .fixed(expected);
-        try fixture.service.background.data().write(&solved);
-        const solves = fixture.service.background.work.relights + fixture.service.background.work.scrolls;
+        try fixture.service.tiles.data().write(&solved);
+        const solves = fixture.service.tiles.work.relights + fixture.service.tiles.work.scrolls;
         const deliveries = [_]Lighting.Delivery{.{ .world = 0, .x = x, .z = 0, .dimension = fixture.dimensions.get(0).?.dimension }};
         try fixture.prepareDeliveries(&deliveries);
         try worker.begin(.{ .mode = .delivery, .x = x });
@@ -2418,7 +2320,7 @@ test "a tile is solved once and keeps the frame of every column, which deliverie
         try fixture.service.deliveryData().write(&stored);
         try std.testing.expectEqualSlices(u8, solved.buffered(), stored.buffered());
         // Delivered from the kept frame, not solved again.
-        try std.testing.expectEqual(solves, fixture.service.background.work.relights + fixture.service.background.work.scrolls);
+        try std.testing.expectEqual(solves, fixture.service.tiles.work.relights + fixture.service.tiles.work.scrolls);
     }
     try std.testing.expectEqual(@as(u64, 1), fixture.service.tiles.work.relights);
     try std.testing.expectEqual(@as(u64, tile * tile), fixture.service.kept_frames.value());
@@ -2516,7 +2418,7 @@ test "stored delivery selects prepared sections without borrowing voxel groups" 
     try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
 }
 
-test "hull replacement hides an enclosed ore in baked and stored terrain until it is exposed" {
+test "hull replacement hides an enclosed ore in kept terrain until it is exposed" {
     var fixture: ConcurrentLighting = .{};
     try fixture.initHeight(1);
     defer fixture.deinit();
@@ -2528,19 +2430,18 @@ test "hull replacement hides an enclosed ore in baked and stored terrain until i
     const air: u16 = 0;
     try fixture.terrain.setBlock(0, .{ .x = 8, .y = 8, .z = 8 }, ore);
     for ([_][3]i32{ .{ 7, 8, 8 }, .{ 9, 8, 8 }, .{ 8, 7, 8 }, .{ 8, 9, 8 }, .{ 8, 8, 7 }, .{ 8, 8, 9 } }) |at| try fixture.terrain.setBlock(0, .{ .x = at[0], .y = at[1], .z = at[2] }, stone);
-    try worker.begin(.{ .mode = .delivery, .selection = 1 });
-    try worker.finish();
-    try std.testing.expectEqual(stone, worker.states[0]);
-    try worker.begin(.{ .mode = .snapshot });
-    try worker.finish();
-    try fixture.terrain.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
-    try worker.begin(.{ .mode = .bake });
+    try worker.begin(.{ .mode = .tile });
     try worker.finish();
     try worker.begin(.{ .mode = .delivery, .selection = 1 });
     try worker.finish();
     try std.testing.expect(worker.baked_delivery);
     try std.testing.expectEqual(stone, worker.states[0]);
     try fixture.terrain.setBlock(0, .{ .x = 9, .y = 8, .z = 8 }, air);
+    // Its frame is of the blocks before: the delivery waits for its tile again.
+    try worker.begin(.{ .mode = .delivery, .selection = 1 });
+    try std.testing.expectError(error.NoKeptFrame, worker.finish());
+    try worker.begin(.{ .mode = .tile });
+    try worker.finish();
     try worker.begin(.{ .mode = .delivery, .selection = 1 });
     try worker.finish();
     try std.testing.expectEqual(ore, worker.states[0]);
@@ -2555,7 +2456,7 @@ test "stored delivery exceeds decoded cache capacity without expanding sections"
     try worker.start();
     defer worker.stop();
     const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
-    const count = fixture.service.background.client.budget() + 1;
+    const count = fixture.service.tiles.client.budget() + 1;
     try std.testing.expect(count <= 8);
     for (0..count) |index| try fixture.terrain.setBlock(0, .{ .x = 8, .y = @intCast(index * 16 + 8), .z = 8 }, stone);
     try worker.begin(.{ .mode = .snapshot });
@@ -2581,14 +2482,11 @@ test "stored lighting delivery stays current while edited dependencies are check
     const glowstone: u16 = @intCast(game_data.registry.blockStateId("minecraft:glowstone").?);
     const position: chunks.Position = .{ .x = -1, .y = 8, .z = 8 };
     const space = try fixture.store.openSpace(chunks.Chunks.id);
-    try worker.begin(.{ .mode = .snapshot });
-    try worker.finish();
-    try fixture.terrain.checkpoint(space);
-    try worker.begin(.{ .mode = .bake });
-    try worker.finish();
     for (0..32) |iteration| {
         const lit = iteration % 2 == 0;
         try fixture.terrain.setBlock(0, position, if (lit) glowstone else 0);
+        try worker.begin(.{ .mode = .tile });
+        try worker.finish();
         try worker.begin(.{ .mode = .delivery });
         try fixture.terrain.checkpoint(space);
         try worker.finish();
@@ -2600,8 +2498,6 @@ test "stored lighting delivery stays current while edited dependencies are check
         }
         const local = 8 * 256 + 8 * 16;
         try std.testing.expectEqual(@as(u8, if (lit) 14 else 0), plane[local / 2] & 15);
-        try worker.begin(.{ .mode = .bake });
-        try worker.finish();
     }
     try std.testing.expect(!fixture.bounded.has_induced_failure);
     try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
@@ -2614,7 +2510,7 @@ test "moving partial lighting uses requested depth and matches a complete solve"
     var worker: LightingWorker = .{ .fixture = &fixture };
     try worker.start();
     defer worker.stop();
-    const workspace = fixture.service.background;
+    const workspace = fixture.service.tiles;
     var fresh = try lighting.Engine.init(std.testing.allocator, workspace.engine.dimensions, workspace.engine.registry);
     defer fresh.deinit();
     const glowstone: u16 = @intCast(game_data.registry.blockStateId("minecraft:glowstone").?);

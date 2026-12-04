@@ -319,7 +319,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
             if (complete) break;
         }
         if (!complete) {
-            std.debug.print("stream stalled players={d} spread={} sections={d} phase={d} cursor={d} queued={d} copied={d} decoded={d}\n", .{ count, spread, section_count, phase, streaming.streams[0].cursor, terrain.generation.queued_count, std.mem.count(bool, &streaming.deps.lighting.background.copied, &.{true}), streaming.deps.lighting.background.work.decoded_sections });
+            std.debug.print("stream stalled players={d} spread={} sections={d} phase={d} cursor={d} queued={d} copied={d} decoded={d}\n", .{ count, spread, section_count, phase, streaming.streams[0].cursor, terrain.generation.queued_count, std.mem.count(bool, &streaming.deps.lighting.tiles.copied, &.{true}), streaming.deps.lighting.tiles.work.decoded_sections });
             return error.LightingStreamStalled;
         }
     }
@@ -345,7 +345,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
     try std.testing.expect(settled);
     try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
     const elapsed = std.Io.Clock.now(.cpu_thread, io).nanoseconds - started;
-    const work = streaming.deps.lighting.background.work;
+    const work = streaming.deps.lighting.tiles.work;
     try output.print("{d:>7} {s:<9} {d:>8} {d:>6} {d:>7} {d:>10} {d:>8} {d:>7} {d:>8} {d:>6.2}\n", .{ count, if (spread) "spread" else "clustered", section_count, passes, packet_count, deliveries, work.relights, work.decoded_sections, work.retained_columns, @as(f64, @floatFromInt(elapsed)) / 1_000_000 });
     try output.flush();
 }
@@ -1213,7 +1213,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     while (!complete) {
         passes += 1;
         if (passes > 100000 * count) return error.StreamingStalled;
-        if (!retain_lighting) streaming.deps.lighting.background.solved = null;
+        if (!retain_lighting) streaming.deps.lighting.tiles.solved = null;
         {
             const timing = terrain_cpu.start();
             defer timing.end();
@@ -1333,7 +1333,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     try output.interface.print("Visibility operations: column_acquisitions={d} section_resolutions={d}\n", .{ streaming.geometry.acquisitions, streaming.geometry.section_resolutions });
     try output.interface.print("Storage reads: batches={d} pages={d} bytes={d}\n", .{ store.read_batches.value(), store.read_pages.value(), store.read_bytes.value() });
     try output.interface.print("{s} observer x={d:.1} y={d:.1} z={d:.1}\n", .{ if (cave) "cave" else "surface", player_records[0].position.x, player_records[0].position.y, player_records[0].position.z });
-    const work = streaming.deps.lighting.background.work;
+    const work = streaming.deps.lighting.tiles.work;
     try output.interface.print("Lighting reuse: {} full_solves={d} scrolls={d} material_rows={d} retained_rows={d} propagated_rows={d} candidate_rows={d} source_rows={d} darkened_rows={d}\n", .{ retain_lighting, work.relights, work.scrolls, work.loaded_rows, work.retained_rows, work.propagated_rows, work.candidate_rows, work.source_rows, work.darkened_rows });
     try output.interface.print("{s} {d}  {d:.2}  {d:.2}  {d:.2}  {d:.2}  {d:.2}  {d}  {d}  {d}  {d} {d} {d} {d} {d} {d} {d} {x}\n", .{
         if (concealment) "on " else "off",
@@ -1425,7 +1425,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                 polls += 1;
                 if (polls > 100000) return error.StreamingStalled;
                 const poll_started = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
-                if (!retain_lighting) streaming.deps.lighting.background.solved = null;
+                if (!retain_lighting) streaming.deps.lighting.tiles.solved = null;
                 {
                     const timing = terrain_cpu.start();
                     defer timing.end();

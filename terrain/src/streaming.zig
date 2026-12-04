@@ -287,65 +287,9 @@ pub const Streaming = struct {
         }
     };
 
-    /// A column whose stored light is gone and that a full solve may bring back.
-    const LightResolve = struct {
-        world: u32,
-        at: Position,
-        /// Names the request to the light store. Only the newest one of a column counts.
-        stamp: u64,
-        /// Gameplay asked for it, so it is solved even while no player holds the column.
-        wanted: bool,
-    };
-
-    /// Solves the light store is waiting for, oldest first. A full list drops its oldest
-    /// entry. That column stays unlit until an edit or gameplay asks again.
-    const LightResolves = struct {
-        items: []LightResolve,
-        count: usize = 0,
-
-        fn init(allocator: std.mem.Allocator, slots: usize) !LightResolves {
-            return .{ .items = try allocator.alloc(LightResolve, 64 + 16 * slots) };
-        }
-
-        fn add(self: *LightResolves, entry: LightResolve) void {
-            assert(entry.stamp != 0);
-            self.remove(entry.world, entry.at);
-            if (self.count == self.items.len) {
-                std.mem.copyForwards(LightResolve, self.items[0 .. self.count - 1], self.items[1..self.count]);
-                self.count -= 1;
-            }
-            self.items[self.count] = entry;
-            self.count += 1;
-        }
-
-        fn find(self: *const LightResolves, world: u32, at: Position) ?u64 {
-            for (self.items[0..self.count]) |entry| {
-                if (entry.world == world and std.meta.eql(entry.at, at)) return entry.stamp;
-            }
-            return null;
-        }
-
-        fn remove(self: *LightResolves, world: u32, at: Position) void {
-            for (self.items[0..self.count], 0..) |entry, index| {
-                if (entry.world != world or !std.meta.eql(entry.at, at)) continue;
-                std.mem.copyForwards(LightResolve, self.items[index .. self.count - 1], self.items[index + 1 .. self.count]);
-                self.count -= 1;
-                return;
-            }
-        }
-
-        fn wanted(self: *const LightResolves) ?LightResolve {
-            for (self.items[0..self.count]) |entry| {
-                if (entry.wanted) return entry;
-            }
-            return null;
-        }
-    };
-
     const Published = struct {
         /// Patched light the streaming thread has not taken yet.
         light_mail: *LightMail,
-        light_resolves: LightResolves,
         mutex: std.Io.Mutex = .init,
         views: []View,
         streams: []Snapshot,
@@ -669,8 +613,8 @@ pub const Streaming = struct {
         patched: metrics.Counter = .{},
         unsent: metrics.Counter = .{},
         unlit: metrics.Counter = .{},
-        solved: metrics.Counter = .{},
-        offered: metrics.Counter = .{},
+        /// Light updates read from the frames of a tile prepared again.
+        framed: metrics.Counter = .{},
         /// Holders of a patched column whose clients relight it themselves, as vanilla's do.
         relit_by_client: metrics.Counter = .{},
     } = .{},
@@ -778,8 +722,6 @@ pub const Streaming = struct {
     light_pending: LightChanges,
     /// Patched light being sent. Only the streaming thread touches it.
     light_mail: *LightMail,
-    /// Solves the light store waits for. Only the streaming thread touches them.
-    light_resolves: LightResolves,
     /// Holders of a patched column that are owed exactly its changed sections.
     light_fresh: []bool,
     /// Simulation thread. Something was put in the published mail during this tick.
@@ -854,7 +796,6 @@ pub const Streaming = struct {
         published.* = .{
             .geometry_changes = geometry_changes,
             .light_mail = try LightMail.create(allocator, streams.len),
-            .light_resolves = try LightResolves.init(allocator, streams.len),
             .views = try allocator.alloc(View, streams.len),
             .streams = try allocator.alloc(Snapshot, streams.len),
             .sent = try allocator.alloc(u64, sent.len),
@@ -922,10 +863,9 @@ pub const Streaming = struct {
             .encoded_packets = try deps.metrics.counter(.{ .name = "streaming.encoded_packets", .description = "Chunk packets written into reserved output storage" }),
             .light_edit_counts = .{
                 .patched = try deps.metrics.counter(.{ .name = "streaming.light_edits.patched", .description = "Columns whose patched light sections were sent as they were patched" }),
-                .unsent = try deps.metrics.counter(.{ .name = "streaming.light_edits.unsent", .description = "Patched columns the hand-off had no room for, which are solved instead" }),
+                .unsent = try deps.metrics.counter(.{ .name = "streaming.light_edits.unsent", .description = "Patched columns the hand-off had no room for, which are sent from frames instead" }),
                 .unlit = try deps.metrics.counter(.{ .name = "streaming.light_edits.unlit", .description = "Columns whose stored light an edit took away" }),
-                .solved = try deps.metrics.counter(.{ .name = "streaming.light_edits.solved", .description = "Light updates that needed a solve" }),
-                .offered = try deps.metrics.counter(.{ .name = "streaming.light_edits.offered", .description = "Solved columns handed back to the light store" }),
+                .framed = try deps.metrics.counter(.{ .name = "streaming.light_edits.framed", .description = "Light updates read from the frames of a tile prepared again" }),
                 .relit_by_client = try deps.metrics.counter(.{ .name = "streaming.light_edits.relit_by_client", .description = "Holders of a patched column whose clients relight it from block changes" }),
             },
             .stalls = .{
@@ -968,7 +908,6 @@ pub const Streaming = struct {
             .delivery_catalog = try chunk_encoding.Workspace.initDeliveryCatalog(allocator, deps.sessions.config.protocols),
             .light_pending = try LightChanges.init(allocator, sent.len),
             .light_mail = try LightMail.create(allocator, streams.len),
-            .light_resolves = try LightResolves.init(allocator, streams.len),
             .light_fresh = try allocator.alloc(bool, streams.len),
             .deps = deps,
             .chunk_client = chunk_client,
@@ -1018,7 +957,7 @@ pub const Streaming = struct {
         @memset(self.light_fresh, false);
         @memset(self.urgent_waits, null);
         // Light kept in memory scales with the player limit and with nothing else.
-        deps.lighting.setSink(.{ .context = self, .patched = lightPatched, .unlit = lightUnlit, .wanted = lightWanted });
+        deps.lighting.setSink(.{ .context = self, .patched = lightPatched, .unlit = lightUnlit });
         try deps.sessions.subscribeOutput(self.changed);
         try deps.chunks.subscribeReady(self.changed);
         deps.players.gateTeleports(players.Players.TeleportGate.init(Streaming, self, teleportReady));
@@ -1214,15 +1153,19 @@ pub const Streaming = struct {
 
     /// Keeps every player's view prepared, nearest tiles first and a tile a player in turn, so what
     /// is sent or flooded is read and never made while sending. A tile someone waits on comes
-    /// first. One tile is in hand at a time, as the solver has one window and a tile left half
-    /// loaded for another would be loaded again, unless part of its window is being generated:
-    /// generation goes on without it, and another tile is taken meanwhile. Answers whether a tile
-    /// was kept.
+    /// first: the tick's for light, then the flood's. One tile is in hand at a time, as the solver
+    /// has one window and a tile left half loaded for another would be loaded again, unless part
+    /// of its window is being generated: generation goes on without it, and another tile is taken
+    /// meanwhile. Answers whether a tile was kept.
     fn produce(self: *Streaming) !bool {
-        if (self.producing == null) if (self.flood_waiting) |waiting| {
-            self.flood_waiting = null;
-            self.producing = waiting;
-        };
+        if (self.producing == null) {
+            if (try self.deps.lighting.waitingTile()) |column| {
+                self.producing = .{ .player = 0, .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .demanded = true };
+            } else if (self.flood_waiting) |waiting| {
+                self.flood_waiting = null;
+                self.producing = waiting;
+            }
+        }
         if (self.producing) |held| {
             const wanted = if (held.demanded)
                 if (self.deps.worlds.get(held.world)) |world| !try self.deps.lighting.tileCurrent(held.world, held.at.x * warm_tile, held.at.z * warm_tile, world.dimension) else false
@@ -1308,9 +1251,9 @@ pub const Streaming = struct {
     }
 
     /// Whether a player holds what a tile's frames would give it: every column of it that it is
-    /// sent, owed nothing again, and, where its visibility is solved, every column the flood
-    /// reads known to the geometry. Changes keep those current, so an edit there does not make
-    /// the tile again.
+    /// sent, owed neither terrain nor light again, and, where its visibility is solved, every
+    /// column the flood reads known to the geometry. Changes keep those current, so an edit there
+    /// does not make the tile again.
     fn holdsTile(self: *const Streaming, index: usize, at: Position) bool {
         const stream = self.streams[index];
         if (stream.setup != .streaming) return false;
@@ -1320,11 +1263,17 @@ pub const Streaming = struct {
         const flooded = self.config.occlusion and view.occlusion;
         for (0..warm_tile * warm_tile) |cell| {
             const column: Position = .{ .x = at.x * warm_tile + @as(i32, @intCast(cell % warm_tile)), .z = at.z * warm_tile + @as(i32, @intCast(cell / warm_tile)) };
-            if (chunk_horizon.contains(sent, stream.center, column) and (!self.hasSent(index, column) or self.needsRefresh(index, column))) return false;
+            if (chunk_horizon.contains(sent, stream.center, column) and (!self.hasSent(index, column) or self.needsRefresh(index, column) or self.owesLightUpdate(index, column))) return false;
             if (!flooded or !chunk_horizon.contains(warm, view.center, column)) continue;
             if (self.geometry.knownTopology(.{ .world = view.world, .x = column.x, .z = column.z, .minimum = stream.minimum_section }, stream.section_count) == 0) return false;
         }
         return true;
+    }
+
+    /// Whether a player waits for the light of a column it holds, which a patch could not bring it.
+    fn owesLightUpdate(self: *const Streaming, index: usize, at: Position) bool {
+        const slot = self.sentIndex(index, at);
+        return self.light_pending.bits[slot.word] & slot.mask != 0;
     }
 
     fn produceTile(self: *Streaming, held: Producing) !enum { kept, waiting, set_aside } {
@@ -1380,8 +1329,6 @@ pub const Streaming = struct {
                 self.light_mail.clear();
                 std.mem.swap(*LightMail, &self.light_mail, &self.published.light_mail);
             }
-            for (self.published.light_resolves.items[0..self.published.light_resolves.count]) |entry| self.light_resolves.add(entry);
-            self.published.light_resolves.count = 0;
             if (!self.pending) {
                 self.published.mutex.unlock(self.native_io);
                 self.stalls.idle.add(1);
@@ -1906,37 +1853,19 @@ pub const Streaming = struct {
             const targets = self.recipients[i * self.views.len ..][0..self.views.len];
             const dimension = self.deps.worlds.get(item.world).?.dimension;
             const column: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = dimension.minimumSection() };
-            const priority: chunks.GenerationPriority = .{
-                .urgency = if (self.missingSections(item.owner, item.at, self.collisionMask(item.owner, column, dimension.sectionCount())) != 0) .occupied else .streaming,
-                .player = item.owner,
-            };
             const ready = inputs: {
                 const timing = self.lighting_duration.start();
                 defer timing.end();
                 const cpu = self.lighting_cpu.start();
                 defer cpu.end();
-                break :inputs try self.deps.lighting.prepareDelivery(item.world, item.at.x, item.at.z, dimension, priority);
+                break :inputs try self.deps.lighting.prepareDelivery(item.world, item.at.x, item.at.z, dimension);
             };
             if (service.backgroundEpoch() != self.epoch) {
                 break;
             }
-            switch (ready) {
-                .ready => {},
-                .pending => {
-                    // Pending generation must not monopolize the urgent delivery lane.
-                    self.occupied_players.remove(item.owner);
-                    self.urgent_waits[item.owner] = self.passes;
-                    continue;
-                },
-                .deferred => continue,
-            }
+            // An edit since its tile was prepared: it waits for the tile again.
+            if (ready == .deferred) continue;
             const frame = self.deps.lighting.deliveryFrame().?;
-            const light_column: chunks.Light.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z };
-            // Baked now, it serves the deliveries after it too, if what it was made from is known.
-            if (self.deps.lighting.delivery_storable) self.encoding.storeFrame(self.delivery, light_column, frame, @intCast(self.config.fallback_biome)) catch |err| switch (err) {
-                error.DeliveryDeferred => {},
-                else => return err,
-            };
             {
                 const cpu = self.cpu.geometry.start();
                 defer cpu.end();
@@ -2334,16 +2263,6 @@ pub const Streaming = struct {
         }
     }
 
-    fn prepareLight(self: *Streaming, world: u32, at: Position, dimension: worlds.Worlds.Dimension, player: usize, selection: u32) !bool {
-        const timing = self.lighting_duration.start();
-        defer timing.end();
-        const cpu = self.lighting_cpu.start();
-        defer cpu.end();
-        if (!try self.deps.lighting.background.prepareInputs(self.deps.chunks, world, at.x, at.z, dimension, player)) return false;
-        try self.deps.lighting.lightPrepared(selection);
-        return true;
-    }
-
     fn blocksChanged(self: *Streaming, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
         assert(edits.len == previous.len);
         const dimension = (self.deps.worlds.get(section.world) orelse return).dimension;
@@ -2398,34 +2317,22 @@ pub const Streaming = struct {
         }
     }
 
-    /// Simulation thread, from the lighting service. No patch could follow an edit, so
-    /// the stored light of the nine columns around it is gone. Every player near one of
-    /// them gets its light from a solve, and the solve may light the store again.
-    fn lightUnlit(raw: *anyopaque, world: u32, x: i32, z: i32, stamps: [9]u64) void {
+    /// Simulation thread, from the lighting service. No patch could follow an edit, so the
+    /// light of the nine columns around it is gone from memory. Every player near one of them
+    /// is sent its light from the frames of its tile, prepared again.
+    fn lightUnlit(raw: *anyopaque, world: u32, x: i32, z: i32) void {
         const self: *Streaming = @ptrCast(@alignCast(raw));
         const published = self.published;
-        for (stamps, 0..) |stamp, column| {
-            if (stamp == 0) continue;
-            const at: Position = .{ .x = x + @as(i32, @intCast(column % 3)) - 1, .z = z + @as(i32, @intCast(column / 3)) - 1 };
+        for (0..9) |column| {
+            const at: Position = .{
+                .x = std.math.add(i32, x, @as(i32, @intCast(column % 3)) - 1) catch continue,
+                .z = std.math.add(i32, z, @as(i32, @intCast(column / 3)) - 1) catch continue,
+            };
             self.light_edit_counts.unlit.add(1);
             published.mutex.lockUncancelable(self.native_io);
             defer published.mutex.unlock(self.native_io);
             published.light_mail.lose(world, at);
-            published.light_resolves.add(.{ .world = world, .at = at, .stamp = stamp, .wanted = false });
         }
-        self.light_mailed = true;
-    }
-
-    /// Simulation thread, from the lighting service. Gameplay asked for the light of a
-    /// column no stage has.
-    fn lightWanted(raw: *anyopaque, world: u32, x: i32, z: i32, stamp: u64) void {
-        const self: *Streaming = @ptrCast(@alignCast(raw));
-        const published = self.published;
-        published.mutex.lockUncancelable(self.native_io);
-        defer published.mutex.unlock(self.native_io);
-        published.light_resolves.add(.{ .world = world, .at = at: {
-            break :at .{ .x = x, .z = z };
-        }, .stamp = stamp, .wanted = true });
         self.light_mailed = true;
     }
 
@@ -2440,10 +2347,10 @@ pub const Streaming = struct {
         return false;
     }
 
-    /// No patched light waits to be sent, no light update waits for a solve, and
+    /// No patched light waits to be sent, no light update waits for its frame, and
     /// gameplay waits for no column.
     pub fn lightSettled(self: *const Streaming) bool {
-        return self.light_mail.empty() and self.light_pending.words.count == 0 and self.light_resolves.wanted() == null and self.deps.lighting.memoryIdle();
+        return self.light_mail.empty() and self.light_pending.words.count == 0 and self.deps.lighting.memoryIdle();
     }
 
     /// Sends the light sections that patches changed, as they were when each patch
@@ -2632,44 +2539,17 @@ pub const Streaming = struct {
         return marked;
     }
 
-    /// Solves a column in full for the light store, which lost its light there.
-    fn solveLight(self: *Streaming, world: u32, at: Position, dimension: worlds.Worlds.Dimension, player: usize) !bool {
-        const timing = self.lighting_duration.start();
-        defer timing.end();
-        const cpu = self.lighting_cpu.start();
-        defer cpu.end();
-        return self.deps.lighting.prepare(world, at.x, at.z, dimension, player);
-    }
-
-    /// Lights one column gameplay asked for, while no delivery waits for the solver.
-    fn solveWanted(self: *Streaming) !bool {
-        if (self.pending) return false;
-        const entry = self.light_resolves.wanted() orelse return false;
-        self.light_resolves.remove(entry.world, entry.at);
-        const dimension = (self.deps.worlds.get(entry.world) orelse return true).dimension;
-        if (!try self.solveLight(entry.world, entry.at, dimension, 0)) {
-            // Its terrain is still loading. It goes to the back and others get their turn.
-            self.light_resolves.add(entry);
-            return false;
-        }
-        self.light_edit_counts.solved.add(1);
-        if (self.deps.lighting.offer(entry.stamp)) self.light_edit_counts.offered.add(1);
-        self.changed.set(self.io);
-        return true;
-    }
-
     pub fn pollLight(self: *Streaming) !bool {
         const cpu = self.cpu.light_updates.start();
         defer cpu.end();
-        // A tick that begins during a solve voids it. The end of that tick wakes this thread again.
+        // A tick that begins during a send voids it. The end of that tick wakes this thread again.
         defer if (!self.lightSettled()) self.deps.sessions.retryBackground(self.epoch);
         // The light store's disk work does not depend on the blocks clients were sent.
         const stored = try self.deps.lighting.pollMemory();
         if (stored) self.changed.set(self.io);
-        if (self.deps.lighting.background.pending != null and self.pending) return stored;
         if (self.epoch != self.deps.sessions.backgroundEpoch()) return stored;
         const patched = (try self.sendLightDeltas()) or stored;
-        if (self.light_pending.words.count == 0) return (try self.solveWanted()) or patched;
+        if (self.light_pending.words.count == 0) return patched;
         // As for deltas, each packet is reserved at the size of the light it was solved for.
         var output: [batch_max]sessions.Service.Packet = undefined;
         var reserved: usize = 0;
@@ -2734,26 +2614,22 @@ pub const Streaming = struct {
             const disclosure = ~self.occludedMask(index, at);
             const light_count = dimension.sectionCount() + 2;
             const selection = (disclosure << 1 | 1 | (@as(u32, 1) << @intCast(light_count - 1))) & ((@as(u32, 1) << @intCast(light_count)) - 1);
-            if (planned != 0 and !self.deps.lighting.background.current(self.deps.chunks, view.world, at.x, at.z, dimension)) break;
-            // The light store lost this column to an edit no patch could follow. One
-            // solve of the whole column serves the players and lights the store again.
-            const lost = self.light_resolves.find(view.world, at);
-            const lit = if (lost != null) try self.solveLight(view.world, at, dimension, index) else try self.prepareLight(view.world, at, dimension, index, disclosure);
-            if (lit) {
-                self.light_edit_counts.solved.add(1);
-                if (lost) |stamp| {
-                    // The store checks the stamp against edits made since, so the solve
-                    // may be handed over whatever tick has begun meanwhile.
-                    self.light_resolves.remove(view.world, at);
-                    if (self.deps.lighting.offer(stamp)) self.light_edit_counts.offered.add(1);
-                }
-            }
+            // What it is owed comes from the frame its tile keeps, prepared again since the edit
+            // first, as a player owed light holds no tile of it.
+            const frame = frame: {
+                const timing = self.lighting_duration.start();
+                defer timing.end();
+                const lighting_cpu = self.lighting_cpu.start();
+                defer lighting_cpu.end();
+                break :frame try self.deps.lighting.storedFrame(view.world, at.x, at.z, dimension);
+            };
             if (self.deps.sessions.backgroundEpoch() != self.epoch) break;
-            if (!lit) {
+            const kept = frame orelse {
                 cursor += 1;
                 continue;
-            }
-            var light = self.deps.lighting.background.data();
+            };
+            self.light_edit_counts.framed.add(1);
+            var light = lighting.Lighting.frameData(kept);
             assert(light.count == light_count);
             light.disclosure = disclosure;
             light.selection = selection;
@@ -5022,7 +4898,6 @@ test "visibility snapshots remain stable until the simulation captures another p
     var published: Streaming.Published = .{
         .occluded = &published_occluded,
         .light_mail = undefined,
-        .light_resolves = .{ .items = &.{} },
         .views = &.{},
         .streams = &streams,
         .sent = &sent,
@@ -5101,7 +4976,6 @@ test "region refresh keeps completed section visibility and block delivery until
     var published_occluded = occluded;
     var published: Streaming.Published = .{
         .light_mail = undefined,
-        .light_resolves = .{ .items = &.{} },
         .views = &views,
         .streams = &published_streams,
         .sent = &published_sent,
@@ -5299,30 +5173,6 @@ test "light mail carries each patched section as it was and refuses what it has 
     try std.testing.expect(mail.empty());
     mail.clear();
     try std.testing.expectEqual(@as(usize, 0), mail.used);
-}
-
-test "light solves waiting for the store keep the newest request of a column and drop the oldest column" {
-    var slots: [3]Streaming.LightResolve = undefined;
-    var resolves: Streaming.LightResolves = .{ .items = &slots };
-    resolves.add(.{ .world = 0, .at = .{ .x = 1, .z = 1 }, .stamp = 10, .wanted = false });
-    resolves.add(.{ .world = 0, .at = .{ .x = 2, .z = 1 }, .stamp = 11, .wanted = true });
-    // A later edit darkens the column again. Only a solve made after it may light the store.
-    resolves.add(.{ .world = 0, .at = .{ .x = 1, .z = 1 }, .stamp = 12, .wanted = false });
-    try std.testing.expectEqual(@as(usize, 2), resolves.count);
-    try std.testing.expectEqual(@as(?u64, 12), resolves.find(0, .{ .x = 1, .z = 1 }));
-    try std.testing.expectEqual(@as(?u64, null), resolves.find(1, .{ .x = 1, .z = 1 }));
-    try std.testing.expectEqual(@as(u64, 11), resolves.wanted().?.stamp);
-    resolves.add(.{ .world = 1, .at = .{ .x = 1, .z = 1 }, .stamp = 13, .wanted = false });
-    resolves.add(.{ .world = 0, .at = .{ .x = 9, .z = 9 }, .stamp = 14, .wanted = false });
-    // The list was full, so the request that waited longest gave way.
-    try std.testing.expectEqual(@as(usize, 3), resolves.count);
-    try std.testing.expectEqual(@as(?u64, null), resolves.find(0, .{ .x = 2, .z = 1 }));
-    try std.testing.expect(resolves.wanted() == null);
-    resolves.remove(0, .{ .x = 1, .z = 1 });
-    resolves.remove(0, .{ .x = 1, .z = 1 });
-    try std.testing.expectEqual(@as(usize, 2), resolves.count);
-    try std.testing.expectEqual(@as(?u64, 13), resolves.find(1, .{ .x = 1, .z = 1 }));
-    try std.testing.expectEqual(@as(?u64, 14), resolves.find(0, .{ .x = 9, .z = 9 }));
 }
 
 test "a tick's batches count once against what may go unacknowledged, as vanilla's one batch a tick" {

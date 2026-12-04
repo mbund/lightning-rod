@@ -545,7 +545,7 @@ fn reservations(process: *Process, output: *std.Io.Writer) !void {
     }
     var lighting_engines: usize = 0;
     var lighting_states: usize = 0;
-    inline for (.{lighting.background}) |workspace| {
+    inline for (.{lighting.tiles}) |workspace| {
         lighting_states += std.mem.sliceAsBytes(workspace.states).len;
         inline for (.{ "materials", "rows", "blocks", "links", "decreases", "decrease_queue", "decrease_queued", "source_bounds", "restore_rows", "horizontal", "window_columns", "cursors", "scroll_edges", "scroll_masks" }) |field|
             lighting_engines += std.mem.sliceAsBytes(@field(workspace.engine, field)).len;
@@ -619,7 +619,7 @@ fn usage(process: *Process, output: *std.Io.Writer) !void {
     const lighting = simulation.get(Lighting);
     if (lighting.memory) |memory| {
         const did = memory.counters;
-        try output.print("Lighting: patched={d} steps={d} relit={d} deferred={d} frames={d} solves={d} sample_hits={d} sample_misses={d} dense_sections={d} background_relights={d}\n", .{ did.patched, did.steps, did.relit, did.deferred, did.frames, did.solves, did.hits, did.misses, memory.light.dense.len, lighting.background.work.relights });
+        try output.print("Lighting: patched={d} steps={d} relit={d} deferred={d} frames={d} sample_hits={d} sample_misses={d} dense_sections={d} tiles_kept={d}\n", .{ did.patched, did.steps, did.relit, did.deferred, did.frames, did.hits, did.misses, memory.light.dense.len, lighting.tiles_kept.load(.monotonic) });
     }
     try output.writeAll("\nPlugin                             reserved MiB\n");
     for (simulation.plugin_metrics) |instrument| {

@@ -27,7 +27,6 @@ const Fixture = struct {
             for (batch.requests) |*request| request.result = chunks.uniform(if (request.section.y == 0) self.stone else 0, request.output);
         }
     };
-    const Ask = struct { x: i32, z: i32, stamp: u64 };
 
     directory: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
@@ -44,12 +43,10 @@ const Fixture = struct {
     ground: Ground,
     commits: u64 = 0,
     path: [256]u8 = undefined,
-    asks: [512]Ask = undefined,
-    ask_count: usize = 0,
     patched: usize = 0,
     unlit: usize = 0,
-    /// Whether the terrain thread answers what it was asked to solve.
-    solving: bool = true,
+    /// Whether the terrain thread prepares the tiles the tick waits on for light.
+    producing: bool = true,
 
     fn init(self: *Fixture, patch_steps: u64) !void {
         const io = testing.io;
@@ -73,7 +70,7 @@ const Fixture = struct {
         self.blocks = try WorldBlocks.init(allocator, .{ .memory = 24 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = catalog });
         const properties = try test_blocks.vanilla(allocator);
         self.service = try Lighting.init(allocator, .{ .chunk_sections = 48, .patch_cells = 1 << 18, .patch_steps = patch_steps }, .{ .metrics = &self.registry, .blocks = properties, .chunks = self.terrain, .worlds = catalog, .world_blocks = self.blocks });
-        self.service.setSink(.{ .context = self, .patched = onPatched, .unlit = onUnlit, .wanted = onWanted });
+        self.service.setSink(.{ .context = self, .patched = onPatched, .unlit = onUnlit });
         self.reference = try Workspace.init(allocator, try self.terrain.client(.{ .name = "reference", .sections = 48 }), properties.light);
     }
 
@@ -89,19 +86,9 @@ const Fixture = struct {
         self.patched += 1;
     }
 
-    fn onUnlit(raw: *anyopaque, _: u32, _: i32, _: i32, _: [9]u64) void {
+    fn onUnlit(raw: *anyopaque, _: u32, _: i32, _: i32) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.unlit += 1;
-    }
-
-    fn onWanted(raw: *anyopaque, _: u32, x: i32, z: i32, stamp: u64) void {
-        const self: *Fixture = @ptrCast(@alignCast(raw));
-        for (self.asks[0..self.ask_count]) |*known| if (known.x == x and known.z == z) {
-            known.stamp = stamp;
-            return;
-        };
-        self.asks[self.ask_count] = .{ .x = x, .z = z, .stamp = stamp };
-        self.ask_count += 1;
     }
 
     fn memory(self: *Fixture) *memory_light.MemoryLight {
@@ -122,19 +109,24 @@ const Fixture = struct {
             try self.terrain.poll();
         }
         _ = try self.service.pollMemory();
-        if (!self.solving) return;
-        for (self.asks[0..self.ask_count]) |ask| {
-            try self.solve(self.service.background, ask.x, ask.z);
-            try testing.expect(self.service.offer(ask.stamp));
+        if (self.producing) try self.prepareWaiting();
+    }
+
+    /// Prepares the tiles the tick waits on for light, as the producer does first. They are read
+    /// again at the next tick.
+    fn prepareWaiting(self: *Fixture) !void {
+        for (0..64) |_| {
+            const waiting = (try self.service.waitingTile()) orelse return;
+            _ = try self.bake(waiting.x, waiting.z);
         }
-        self.ask_count = 0;
+        return error.TestTilesDidNotSettle;
     }
 
     /// Ticks until nothing is asked for, on its way or waiting.
     fn settle(self: *Fixture) !void {
         for (0..800) |_| {
             try self.tick();
-            if (self.service.memoryIdle() and self.ask_count == 0 and self.allThere()) return;
+            if (self.service.memoryIdle() and self.allThere()) return;
         }
         return error.TestLightDidNotSettle;
     }
@@ -160,10 +152,19 @@ const Fixture = struct {
         return error.TestSolveDidNotFinish;
     }
 
-    /// Bakes the frame of a column as a delivery does, if its blocks are saved.
+    /// Prepares the tile of a column and keeps its frames, as the producer does. Answers whether
+    /// they were kept.
     fn bake(self: *Fixture, x: i32, z: i32) !bool {
-        try self.solve(self.service.background, x, z);
-        return self.service.persistBackground();
+        for (0..256) |_| {
+            switch (try self.service.prepareTile(0, x - @mod(x, lighting_module.tile), z - @mod(z, lighting_module.tile), self.dimension, .{})) {
+                .kept => return true,
+                .dirty => return false,
+                .pending, .generating => {},
+            }
+            while (try self.terrain.generation.processOne(testing.io)) {}
+            try self.terrain.poll();
+        }
+        return error.TestSolveDidNotFinish;
     }
 
     fn expectExact(self: *Fixture, x: i32, z: i32) !void {
@@ -181,6 +182,19 @@ const Fixture = struct {
             std.debug.print("light differs column={d},{d} layer={d} section={d}\n", .{ x, z, index, section });
             return error.TestUnexpectedResult;
         };
+    }
+
+    /// Every column lit and not waiting to be lit again must be exact: light lags an edit no patch
+    /// could follow until its columns are lit again. Answers how many there were.
+    fn expectSettledExact(self: *Fixture) !usize {
+        var seen: usize = 0;
+        var rows = self.domains.simulation.iterator(.readable);
+        while (rows.next()) |change| {
+            if (!self.memory().light.isLit(change.row) or self.memory().relighting.isSet(change.row)) continue;
+            try self.expectExact(change.column.x, change.column.z);
+            seen += 1;
+        }
+        return seen;
     }
 
     /// Every column lit must be exact. Answers how many there were.
@@ -260,18 +274,19 @@ test "light comes from frames baked for the blocks as saved, and never from one 
     fixture.place(0, 0);
     try fixture.settle();
     try testing.expectEqual(@as(u64, 49), fixture.memory().counters.frames);
-    try testing.expectEqual(@as(u64, 0), fixture.memory().counters.solves);
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
-    // Gone, edited while gone, unsaved and then saved: solved both times.
+    // Gone, edited while gone, unsaved and then saved: read both times from its tile prepared again.
     for ([_]bool{ false, true }) |saved| {
         fixture.domains.simulation.move(0, null);
         for (0..20) |_| try fixture.tick();
-        const solves = fixture.memory().counters.solves;
+        const frames = fixture.memory().counters.frames;
+        const tiles = fixture.service.tiles_kept.load(.acquire);
         try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state(if (saved) "minecraft:torch" else "minecraft:glowstone"));
         if (saved) try fixture.checkpoint();
         fixture.place(0, 0);
         try fixture.settle();
-        try testing.expect(fixture.memory().counters.solves >= solves + 9);
+        try testing.expect(fixture.service.tiles_kept.load(.acquire) > tiles);
+        try testing.expectEqual(frames + 49, fixture.memory().counters.frames);
         try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
     }
 }
@@ -281,47 +296,37 @@ test "light on its way as a block near it changes is asked for again" {
     try fixture.init(1 << 15);
     defer fixture.deinit();
     fixture.place(0, 0);
-    fixture.solving = false;
-    // What is asked for is solved, as of now, and then a lamp is set before the tick takes it.
+    fixture.producing = false;
+    // What is asked for is read, as of now, and then a lamp is set before the tick takes it.
     for (0..60) |_| try fixture.tick();
-    try testing.expect(fixture.ask_count > 0);
-    for (fixture.asks[0..fixture.ask_count]) |ask| {
-        try fixture.solve(fixture.service.background, ask.x, ask.z);
-        try testing.expect(fixture.service.offer(ask.stamp));
-    }
-    fixture.ask_count = 0;
+    try testing.expect((try fixture.service.waitingTile()) != null);
+    try fixture.prepareWaiting();
+    try testing.expect((try fixture.service.waitingTile()) == null);
+    try fixture.tick();
     try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state("minecraft:glowstone"));
-    fixture.solving = true;
+    fixture.producing = true;
     try fixture.settle();
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }
 
-test "light solved before an edit and handed over after it is not taken" {
+test "a tile prepared before an edit and read after it is not light of other blocks" {
     var fixture: Fixture = undefined;
     try fixture.init(1 << 15);
     defer fixture.deinit();
     fixture.place(0, 0);
-    fixture.solving = false;
+    fixture.producing = false;
     for (0..60) |_| try fixture.tick();
-    const ask = for (fixture.asks[0..fixture.ask_count]) |ask| {
-        if (@abs(ask.x) <= 1 and @abs(ask.z) <= 1) break ask;
-    } else return error.TestUnexpectedResult;
-    // Solved, and held back while a lamp is set and the tick ends.
-    try fixture.solve(fixture.service.background, ask.x, ask.z);
-    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    // Prepared and read, and taken only once a lamp is set beside it.
+    try testing.expect(try fixture.bake(0, 0));
     try fixture.tick();
-    try testing.expect(fixture.service.offer(ask.stamp));
-    for (fixture.asks[0..fixture.ask_count], 0..) |other, at| if (other.stamp == ask.stamp) {
-        fixture.ask_count -= 1;
-        fixture.asks[at] = fixture.asks[fixture.ask_count];
-        break;
-    };
-    // What is taken is never light of other blocks, at any tick on the way.
+    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    // What is taken is the light of the blocks it was read for, and the lamp is patched or lit
+    // into it: never light of other blocks, at any tick on the way.
     for (0..4) |_| {
         try fixture.tick();
-        _ = try fixture.expectAllExact();
+        _ = try fixture.expectSettledExact();
     }
-    fixture.solving = true;
+    fixture.producing = true;
     try fixture.settle();
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }
@@ -387,7 +392,7 @@ test "when the light rules change all light comes again by the new ones" {
     try testing.expectEqual(@as(u4, 7), samples[0].?.block);
 }
 
-test "edits nobody has light in memory for are told of, so clients get theirs from a solve" {
+test "edits nobody has light in memory for are told of, so clients get theirs from frames made again" {
     var fixture: Fixture = undefined;
     try fixture.init(1 << 15);
     defer fixture.deinit();
@@ -486,45 +491,7 @@ test "what a column that leaves had pending goes with it, and a spent column goe
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }
 
-test "light a column left with is kept, so it comes back unsolved, unless something near it changed after" {
-    var fixture: Fixture = undefined;
-    try fixture.init(1 << 15);
-    defer fixture.deinit();
-    // Frames for all of it, so only what edits patch is light no frame holds.
-    for (0..2) |pass| {
-        for (0..9) |x| for (0..9) |z| {
-            _ = try fixture.bake(@as(i32, @intCast(x)) - 4, @as(i32, @intCast(z)) - 4);
-        };
-        if (pass == 0) try fixture.checkpoint();
-    }
-    fixture.place(0, 0);
-    try fixture.settle();
-    try testing.expectEqual(@as(u64, 0), fixture.memory().counters.solves);
-    for ([_]bool{ false, true }) |changed_after| {
-        try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state(if (changed_after) "minecraft:torch" else "minecraft:glowstone"));
-        try fixture.settle();
-        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
-        const kept = fixture.memory().counters.kept;
-        const solves = fixture.memory().counters.solves;
-        fixture.domains.simulation.move(0, null);
-        // They leave as the tick ends, and before the terrain thread could keep any, a block goes in the
-        // light the column next to it left with, which it holds no more.
-        fixture.domains.update();
-        try fixture.blocks.tick();
-        fixture.service.finishTick();
-        if (changed_after) try fixture.terrain.setBlock(0, .{ .x = 20, .y = 20, .z = 8 }, state("minecraft:stone"));
-        for (0..20) |_| try fixture.tick();
-        try fixture.checkpoint();
-        for (0..4) |_| try fixture.tick();
-        if (!changed_after) try testing.expect(fixture.memory().counters.kept > kept);
-        fixture.place(0, 0);
-        try fixture.settle();
-        if (changed_after) try testing.expect(fixture.memory().counters.solves > solves) else try testing.expectEqual(solves, fixture.memory().counters.solves);
-        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
-    }
-}
-
-test "a column whose neighbour has edits still to patch leaves with nothing kept" {
+test "a column that leaves while a neighbour's edits wait to be patched comes back as its blocks are" {
     // A share of one step a tick, so an edit queued behind another waits a tick.
     var fixture: Fixture = undefined;
     try fixture.init(1);
@@ -550,7 +517,7 @@ test "a column whose neighbour has edits still to patch leaves with nothing kept
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }
 
-test "edits a column leaves with unpatched are solved into the columns around it that stay" {
+test "edits a column leaves with unpatched are relit into the columns around it that stay" {
     var fixture: Fixture = undefined;
     try fixture.init(1);
     defer fixture.deinit();
