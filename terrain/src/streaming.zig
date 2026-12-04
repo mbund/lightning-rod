@@ -44,7 +44,13 @@ pub const Streaming = struct {
         work: lightning_rod.system.work.Limits = .{ .guaranteed = .{ .operations = 1 }, .burst = .{ .operations = batch_max - 1 } },
         /// Shown where a chunk source stores no biomes. Plains, as vanilla generates by default.
         fallback_biome: i32 = game_data.registry.biomeId("minecraft:plains").?,
+        /// How many columns a player is sent a tick: as many as its client asks for, up to vanilla's
+        /// 64, or every column ready. Either way no more go while the batches of ten ticks wait for
+        /// the client's acknowledgement, so a client that stops answering stops being sent.
+        column_rate: ColumnRate = .client,
     };
+
+    pub const ColumnRate = enum { client, unlimited };
 
     pub const Dependencies = struct {
         metrics: *metrics.Registry,
@@ -398,7 +404,7 @@ pub const Streaming = struct {
         const allowed_most = 10;
 
         /// What the client acknowledged since, then `ticks` ticks of sendNextChunks.
-        fn pace(self: *Sender, view: View, ticks: u64) void {
+        fn pace(self: *Sender, view: View, ticks: u64, rate: ColumnRate) void {
             const handle = view.handle orelse return;
             if (self.generation != handle.generation) self.* = .{ .generation = handle.generation, .received = view.batches_received };
             var acknowledged = view.batches_received -% self.received;
@@ -423,6 +429,10 @@ pub const Streaming = struct {
             self.grant = 0;
             self.opened = false;
             if (self.ticks_waiting >= self.allowed) return;
+            if (rate == .unlimited) {
+                self.grant = std.math.maxInt(u32);
+                return;
+            }
             // Each tick adds what the client asks for, up to a tick's worth.
             const added = self.desired * @as(f32, @floatFromInt(@min(ticks, 64)));
             self.quota = @min(@max(1, self.desired), self.quota + added);
@@ -1349,7 +1359,7 @@ pub const Streaming = struct {
             self.published.changed_views.clear();
             self.published.mutex.unlock(self.native_io);
             for (self.background_players.values()) |index| {
-                self.senders[index].pace(self.views[index], ticks);
+                self.senders[index].pace(self.views[index], ticks, self.config.column_rate);
                 self.senders[index].planned = 0;
             }
             // An edit leaves the frames around it stale: each player's producer goes back to the tiles.
@@ -5175,42 +5185,61 @@ test "light mail carries each patched section as it was and refuses what it has 
     try std.testing.expectEqual(@as(usize, 0), mail.used);
 }
 
+test "an unlimited column rate sends every column ready, until ten ticks wait for acknowledgement" {
+    var view: Streaming.View = .{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 0, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 }, .chunks_per_tick = 6 };
+    var sender: Streaming.Sender = .{};
+    sender.pace(view, 1, .unlimited);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), sender.grant);
+    sender.sent(500);
+    // Before the first acknowledgement one tick may wait.
+    sender.pace(view, 1, .unlimited);
+    try std.testing.expectEqual(@as(u32, 0), sender.grant);
+    view.batches_received = 1;
+    for (0..10) |_| {
+        sender.pace(view, 1, .unlimited);
+        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), sender.grant);
+        sender.sent(200);
+    }
+    sender.pace(view, 1, .unlimited);
+    try std.testing.expectEqual(@as(u32, 0), sender.grant);
+}
+
 test "a tick's batches count once against what may go unacknowledged, as vanilla's one batch a tick" {
     var view: Streaming.View = .{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 0, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 }, .chunks_per_tick = 6 };
     var sender: Streaming.Sender = .{};
     // Before the first acknowledgement one tick may go unacknowledged, however many passes it
     // sends its columns in.
     // Nine a tick until the client says how many it takes, as vanilla.
-    sender.pace(view, 1);
+    sender.pace(view, 1, .client);
     try std.testing.expectEqual(@as(u32, 9), sender.grant);
     sender.sent(2);
     sender.sent(3);
-    sender.pace(view, 0);
+    sender.pace(view, 0, .client);
     try std.testing.expectEqual(@as(u32, 4), sender.grant);
     sender.sent(1);
-    sender.pace(view, 1);
+    sender.pace(view, 1, .client);
     try std.testing.expectEqual(@as(u32, 0), sender.grant);
     // Acknowledged batches free the tick they were sent in, and then ten ticks may wait.
     view.batches_received = 3;
     for (0..10) |_| {
-        sender.pace(view, 1);
+        sender.pace(view, 1, .client);
         try std.testing.expect(sender.grant >= 1);
         sender.sent(1);
-        sender.pace(view, 0);
+        sender.pace(view, 0, .client);
         sender.sent(1);
     }
-    sender.pace(view, 1);
+    sender.pace(view, 1, .client);
     try std.testing.expectEqual(@as(u32, 0), sender.grant);
     // One of a tick's two batches acknowledged leaves that tick waiting; both free it.
     view.batches_received += 1;
-    sender.pace(view, 1);
+    sender.pace(view, 1, .client);
     try std.testing.expectEqual(@as(u32, 0), sender.grant);
     view.batches_received += 1;
-    sender.pace(view, 1);
+    sender.pace(view, 1, .client);
     try std.testing.expect(sender.grant >= 1);
     // All acknowledged, the quota starts again from one column, as vanilla's does.
     view.batches_received += 18;
-    sender.pace(view, 0);
+    sender.pace(view, 0, .client);
     try std.testing.expectEqual(@as(u8, 0), sender.ticks_waiting);
     try std.testing.expectEqual(@as(f32, 1), sender.quota);
 }
