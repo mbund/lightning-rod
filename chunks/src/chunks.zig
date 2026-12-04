@@ -972,7 +972,7 @@ pub const Chunks = struct {
                 self.cache.metrics.reads.add(count);
             } else |err| {
                 for (fills[0..count]) |fill| fill.cancel();
-                std.log.err("event=chunk_read_failed sections={d} reason={t}", .{ count, err });
+                std.log.warn("event=chunk_read_failed sections={d} reason={t}", .{ count, err });
                 self.cache.failed = true;
                 return err;
             }
@@ -1035,7 +1035,7 @@ pub const Chunks = struct {
         }
         self.available.broadcast(self.io);
         result catch |err| {
-            std.log.err("event=chunk_write_failed reason={t}", .{err});
+            std.log.warn("event=chunk_write_failed reason={t}", .{err});
             self.cache.failed = true;
             return err;
         };
