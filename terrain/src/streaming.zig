@@ -1726,8 +1726,11 @@ pub const Streaming = struct {
         // bakes: one still generating holds back no other.
         var stored: usize = 0;
         while (stored < count and self.deps.lighting.deliveryStored(pending[stored].world, pending[stored].at.x, pending[stored].at.z)) stored += 1;
-        var bakes: usize = if (stored == 0) 1 else 0;
-        if (stored != 0) count = stored;
+        var bakes: usize = 0;
+        if (stored != 0) count = stored else {
+            // The rest stay behind the run: a column still generating holds back no other.
+            bakes = neighbourRun(pending[0..count]);
+        }
         const last_owner = pending[count - 1].owner;
         assert(self.background_players.contains(last_owner));
         self.next_player = (self.background_players.positions[last_owner] + 1) % self.background_players.count;
@@ -2122,6 +2125,22 @@ pub const Streaming = struct {
     }
 
     /// Whether a column nearer to `item`'s player than it waits for the baker.
+    /// Orders a pass that bakes into a run from its first column, each next one beside the last:
+    /// the solver keeps its window and scrolls it a column instead of solving the
+    /// neighbourhood afresh. Returns the length of the run, the most the pass bakes.
+    fn neighbourRun(pending: []Pending) usize {
+        assert(pending.len != 0);
+        var length: usize = 1;
+        while (length < pending.len) : (length += 1) {
+            const last = pending[length - 1];
+            const next = for (pending[length..], length..) |item, index| {
+                if (item.world == last.world and @abs(item.at.x - last.at.x) <= 1 and @abs(item.at.z - last.at.z) <= 1) break index;
+            } else break;
+            std.mem.swap(Pending, &pending[length], &pending[next]);
+        }
+        return length;
+    }
+
     fn nearerFirst(self: *const Streaming, a: Pending, b: Pending) bool {
         return self.distanceSquared(a) < self.distanceSquared(b);
     }
@@ -5204,4 +5223,20 @@ test "a tick's batches count once against what may go unacknowledged, as vanilla
     sender.pace(view, 0);
     try std.testing.expectEqual(@as(u8, 0), sender.ticks_waiting);
     try std.testing.expectEqual(@as(f32, 1), sender.quota);
+}
+
+test "a pass that bakes orders a run of neighbours from its first column" {
+    const at = struct {
+        fn pending(x: i32, z: i32, owner: usize) Streaming.Pending {
+            return .{ .at = .{ .x = x, .z = z }, .world = 0, .protocol = 0, .owner = owner };
+        }
+    };
+    var pending = [_]Streaming.Pending{ at.pending(0, 0, 0), at.pending(5, 5, 1), at.pending(2, 1, 0), at.pending(1, 0, 0), at.pending(9, 9, 2) };
+    try std.testing.expectEqual(@as(usize, 3), Streaming.neighbourRun(&pending));
+    try std.testing.expectEqual(Streaming.Position{ .x = 0, .z = 0 }, pending[0].at);
+    try std.testing.expectEqual(Streaming.Position{ .x = 1, .z = 0 }, pending[1].at);
+    try std.testing.expectEqual(Streaming.Position{ .x = 2, .z = 1 }, pending[2].at);
+    var other_world = [_]Streaming.Pending{ at.pending(0, 0, 0), at.pending(1, 0, 0) };
+    other_world[1].world = 1;
+    try std.testing.expectEqual(@as(usize, 1), Streaming.neighbourRun(&other_world));
 }
