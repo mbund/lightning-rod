@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 pub fn run(init: std.process.Init, config: Configuration) !void {
-    var memory = lightning_rod.Memory.init(lightning_rod.system.huge_page_allocator, init.io);
+    var memory = lightning_rod.Memory.init(std.heap.page_allocator, init.io);
     defer memory.deinit();
     const allocator = memory.allocator("bootstrap");
     var registry = try lightning_rod.metrics.Registry.init(memory.allocator("metrics"), init.io, .{ .capacity = 512 });

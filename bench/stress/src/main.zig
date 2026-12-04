@@ -246,7 +246,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     if (player_count == 0 or player_count > maximum) return error.InvalidPlayerCount;
     if (burst_slots == 0 or burst_slots > 8) return error.InvalidBurstCapacity;
     if (workload.edit_size == 0 or workload.edit_size > Cube.side_max) return error.InvalidEditSize;
-    var memory = lightning_rod.Memory.init(lightning_rod.system.huge_page_allocator, init.io);
+    var memory = lightning_rod.Memory.init(std.heap.page_allocator, init.io);
     defer memory.deinit();
     const allocator = memory.allocator("bootstrap");
     var catalog = try protocols.Default.init(allocator);

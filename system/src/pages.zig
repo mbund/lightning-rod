@@ -8,21 +8,19 @@ const std = @import("std");
 
 const assert = std.debug.assert;
 
-/// A huge page: the arena starts on one, so the system can back it with them.
-pub const huge_page_bytes = 2 * 1024 * 1024;
 /// What every byte holds until a table writes it, so a read of memory never written stands out.
 pub const poison: u8 = 0xaa;
 /// Cache lines a page of a level-one cache spans, across which page tables are spread.
 const table_colors = 4096 / std.atomic.cache_line;
 
 pub fn Pages(comptime bytes_in_page: usize) type {
-    comptime assert(std.math.isPowerOfTwo(bytes_in_page) and bytes_in_page >= 4096 and bytes_in_page <= huge_page_bytes);
+    comptime assert(std.math.isPowerOfTwo(bytes_in_page) and bytes_in_page >= 4096);
     return struct {
         pub const page_bytes = bytes_in_page;
         pub const Page = *align(page_bytes) [page_bytes]u8;
 
         pub const Pool = struct {
-            memory: []align(huge_page_bytes) u8,
+            memory: []align(page_bytes) u8,
             free: []u32,
             free_count: usize,
             /// Page tables handed out, each begun a cache line further than the last.
@@ -32,13 +30,12 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 const count = size / page_bytes;
                 if (count == 0 or count >= std.math.maxInt(u32)) return error.InvalidConfiguration;
                 const self: Pool = .{
-                    .memory = try allocator.alignedAlloc(u8, .fromByteUnits(huge_page_bytes), count * page_bytes),
+                    .memory = try allocator.alignedAlloc(u8, .fromByteUnits(page_bytes), count * page_bytes),
                     .free = try allocator.alloc(u32, count),
                     .free_count = count,
                 };
-                // Asked for huge pages, then touched throughout: the memory is the process's from
-                // now on, and not the system's to find later.
-                adviseHuge(self.memory);
+                // Touched throughout: the memory is the process's from now on, and not the system's to
+                // find later.
                 @memset(self.memory, poison);
                 // Taken from the back, the lowest first.
                 for (self.free, 0..) |*page, at| page.* = @intCast(count - 1 - at);
@@ -49,13 +46,6 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 allocator.free(self.memory);
                 allocator.free(self.free);
                 self.* = undefined;
-            }
-
-            fn adviseHuge(memory: []align(huge_page_bytes) u8) void {
-                if (@import("builtin").os.tag != .linux) return;
-                const linux = std.os.linux;
-                // Best effort: without transparent huge pages it stays on small ones.
-                _ = linux.madvise(memory.ptr, memory.len, linux.MADV.HUGEPAGE);
             }
 
             pub fn pageCount(self: *const Pool) usize {
