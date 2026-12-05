@@ -144,6 +144,16 @@ const Fixture = struct {
         try self.live.append(self.allocator, id);
     }
 
+    /// An entity of a kind, where it is asked to be.
+    fn place(self: *Fixture, kind: u32, position: [3]f64) !void {
+        const id = self.next_id;
+        self.next_id += 1;
+        _ = try self.entities.enter(id, kind);
+        try self.entities.places.insert(id, 0, position, .{ .kind = kind, .half_width = 0.25, .height = 0.5 });
+        self.plans[self.entities.directory.slotOf(id).?] = .{};
+        try self.live.append(self.allocator, id);
+    }
+
     fn despawn(self: *Fixture, at: usize) void {
         const id = self.live.swapRemove(at);
         const slot = self.entities.directory.slotOf(id).?;
@@ -403,4 +413,40 @@ test "past 512 players, with as many ranges as a server has, a tile takes more t
             try fixture.tracking.check();
         }
     }
+}
+
+test "entities in more tiles than any number set aside are each tracked, and empty tiles go" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(arena.allocator(), 4, 1 << 20, 7);
+    // A tile is 8 by 8 columns: one entity in each of 6,000 of them, across 9,600 by 10,240 blocks.
+    for (0..6000) |at| try fixture.place(if (at % 2 == 0) 1 else 2, .{ @as(f64, @floatFromInt(at % 75)) * 128 + 3, 64, @as(f64, @floatFromInt(at / 75)) * 128 + 3 });
+    // Players among them, walking about.
+    for (fixture.records, 0..) |*player, index| player.position = .{ .x = @floatFromInt(index * 2000 + 500), .y = 64, .z = 2000 };
+    try fixture.players.rebuildIndexes();
+    for (0..3) |_| {
+        try fixture.tracking.tick();
+        fixture.deliver(&everyone);
+        try fixture.tracking.check();
+        for (fixture.records) |*player| player.position.x += 40;
+        try fixture.players.rebuildIndexes();
+    }
+    try std.testing.expect(fixture.tracking.tiles.count >= 6000);
+    // They go: their tiles hold nothing, and are let go once the tiles made since double them.
+    while (fixture.live.items.len > 0) fixture.despawn(fixture.live.items.len - 1);
+    // As the entities' tick ends, the columns left empty go.
+    fixture.entities.places.space.releaseEmptied();
+    for (0..2) |_| {
+        try fixture.tracking.tick();
+        fixture.deliver(&everyone);
+        try fixture.tracking.check();
+    }
+    for (0..2500) |at| try fixture.place(1, .{ @as(f64, @floatFromInt(at % 50)) * 128 + 3, 64, -1000 - @as(f64, @floatFromInt(at / 50)) * 128 });
+    for (0..2) |_| {
+        try fixture.tracking.tick();
+        fixture.deliver(&everyone);
+        try fixture.tracking.check();
+    }
+    try std.testing.expect(fixture.tracking.tiles.count < 6000);
 }
