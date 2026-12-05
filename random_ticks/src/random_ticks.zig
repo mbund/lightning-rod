@@ -21,6 +21,7 @@ const Worlds = @import("worlds").Worlds;
 const assert = std.debug.assert;
 const layer = chunks.layer;
 const Topology = chunks.topology.Topology;
+const Pages = chunks.section_tables.Pages;
 
 pub const Set = layer.Set;
 pub const Node = layer.Node;
@@ -127,8 +128,6 @@ pub const RandomTicks = struct {
     pub const Configuration = struct {
         /// Cells vanilla picks in each section per game tick, its randomTickSpeed.
         speed: u8 = 3,
-        /// Sections with acting cells tracked at once, each with its 512 byte mask.
-        sections: u32 = 1 << 13,
         /// Columns asked for and not yet answered.
         requests: u32 = 64,
         /// Masks answers may carry at once. Each request holds one per section.
@@ -185,9 +184,11 @@ pub const RandomTicks = struct {
     random: std.Random.DefaultPrng,
     /// By the column's row in the domains.
     column_states: []ColumnState,
-    slots: []SectionSlot,
-    slot_free: u32 = 0,
-    heap: []u32,
+    /// The sections with acting cells, as many as there are, in pages of the blocks' pool, and the
+    /// heap of their next hits, as long.
+    slots: Pages.Array(SectionSlot),
+    slot_free: u32 = none,
+    heap: Pages.Array(u32),
     heap_count: u32 = 0,
     /// Columns to ask for, each at most once.
     unasked: []u32,
@@ -204,26 +205,25 @@ pub const RandomTicks = struct {
     tick_count: u64 = 0,
     /// The next pick not drawn yet. Counts that change draw their next hit from here.
     cursor: u64 = 0,
+    /// The blocks' pool ran out under a section that came to act: its owner's budget is too small.
     overflow: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*RandomTicks {
-        if (config.speed == 0 or config.sections == 0 or config.requests == 0) return error.InvalidConfiguration;
+        if (config.speed == 0 or config.requests == 0) return error.InvalidConfiguration;
         const columns = deps.domains.simulation.capacity();
         if (columns >= none) return error.InvalidConfiguration;
         try deps.registry.seal();
         const self = try allocator.create(RandomTicks);
         const column_states = try allocator.alloc(ColumnState, columns);
         @memset(column_states, .{ .world = 0, .x = 0, .z = 0 });
-        const slots = try allocator.alloc(SectionSlot, config.sections);
-        for (slots, 0..) |*slot, index| slot.* = .{ .column = none, .offset = 0, .next = 0, .heap = none, .next_free = if (index + 1 < slots.len) @intCast(index + 1) else none };
         self.* = .{
             .deps = deps,
             .config = config,
             .topology = try deps.chunks.openTopology(allocator, &deps.registry.layer, id, config.requests, config.masks),
             .random = .init(config.seed),
             .column_states = column_states,
-            .slots = slots,
-            .heap = try allocator.alloc(u32, config.sections),
+            .slots = try .init(allocator, &deps.world_blocks.pool),
+            .heap = try .init(allocator, &deps.world_blocks.pool),
             .unasked = try allocator.alloc(u32, columns),
             .recounting = try allocator.alloc(u32, columns),
             .workspace = try allocator.create(layer.Workspace),
@@ -345,12 +345,12 @@ pub const RandomTicks = struct {
         self.setCount(index, offset, count, self.cursor);
         if (count != 0) {
             const slot = self.column_states[index].slots[offset];
-            if (slot != none) self.slots[slot].mask = self.recount_mask;
+            if (slot != none) self.slotAt(slot).mask = self.recount_mask;
         }
     }
 
     pub fn tick(self: *RandomTicks) !void {
-        if (self.overflow) return error.RandomTickCapacity;
+        if (self.overflow) return error.MemoryExhausted;
         try self.deps.world_blocks.catchUp();
         // Terrain counts what the store holds.
         try self.deps.world_blocks.write();
@@ -362,8 +362,8 @@ pub const RandomTicks = struct {
         const end = start + self.config.speed;
         self.cursor = @max(self.cursor, start);
         while (self.heap_count != 0) {
-            const slot_index = self.heap[0];
-            if (self.slots[slot_index].next >= end) break;
+            const slot_index = self.heapAt(0).*;
+            if (self.slotAt(slot_index).next >= end) break;
             try self.hitSection(slot_index, end);
         }
         self.tick_count += 1;
@@ -412,7 +412,7 @@ pub const RandomTicks = struct {
             self.setCount(index, @intCast(offset), count, self.cursor);
             if (count == 0) continue;
             const slot_index = state.slots[offset];
-            if (slot_index != none) self.slots[slot_index].mask = self.answer_masks[mask];
+            if (slot_index != none) self.slotAt(slot_index).mask = self.answer_masks[mask];
             mask += 1;
         }
         assert(mask == answer.masks);
@@ -420,12 +420,12 @@ pub const RandomTicks = struct {
 
     /// Runs every hit due this tick on one section.
     fn hitSection(self: *RandomTicks, slot_index: u32, end: u64) !void {
-        const column = self.slots[slot_index].column;
-        const offset = self.slots[slot_index].offset;
+        const column = self.slotAt(slot_index).column;
+        const offset = self.slotAt(slot_index).offset;
         const state = self.column_states[column];
         const y = state.minimum + offset;
         while (true) {
-            const slot = &self.slots[slot_index];
+            const slot = self.slotAt(slot_index);
             // A hit may have left the section without acting cells, which frees its slot.
             if (slot.column != column or slot.offset != offset or slot.heap == none) return;
             const pick = slot.next;
@@ -444,7 +444,7 @@ pub const RandomTicks = struct {
                 const handler = self.deps.registry.handlers[rule];
                 try handler.run(handler.context, hit);
             }
-            const after = self.slots[slot_index];
+            const after = self.slotAt(slot_index).*;
             if (after.column == column and after.offset == offset and after.heap != none and after.next == pick) self.reschedule(slot_index, pick + 1);
             // What the hit changed acts, or stops, from the next one on.
             try self.recount();
@@ -494,13 +494,11 @@ pub const RandomTicks = struct {
             return;
         }
         if (slot_index == none) {
-            const index = self.slot_free;
-            if (index == none) {
+            const index = self.takeSlot() orelse {
                 self.overflow = true;
                 return;
-            }
-            self.slot_free = self.slots[index].next_free;
-            self.slots[index] = .{ .column = column, .offset = offset, .next = 0, .heap = none, .next_free = none };
+            };
+            self.slotAt(index).* = .{ .column = column, .offset = offset, .next = 0, .heap = none, .next_free = none };
             state.slots[offset] = index;
             self.reschedule(index, pick);
             return;
@@ -510,13 +508,13 @@ pub const RandomTicks = struct {
     }
 
     fn reschedule(self: *RandomTicks, slot_index: u32, from: u64) void {
-        const slot = &self.slots[slot_index];
+        const slot = self.slotAt(slot_index);
         const count = self.column_states[slot.column].counts[slot.offset];
         assert(count > 0);
         slot.next = from + self.gap(count) - 1;
         if (slot.heap == none) self.push(slot_index) else {
             self.siftUp(slot.heap);
-            self.siftDown(self.slots[slot_index].heap);
+            self.siftDown(self.slotAt(slot_index).heap);
         }
     }
 
@@ -529,8 +527,31 @@ pub const RandomTicks = struct {
         return 1 + @as(u64, @intFromFloat(@min(g, 1e15)));
     }
 
+    fn slotAt(self: *const RandomTicks, index: u32) *SectionSlot {
+        return self.slots.at(index);
+    }
+
+    fn heapAt(self: *const RandomTicks, at: u32) *u32 {
+        return self.heap.at(at);
+    }
+
+    /// A slot let go before, or a new one, with room in the heap for it.
+    fn takeSlot(self: *RandomTicks) ?u32 {
+        if (self.slot_free != none) {
+            const index = self.slot_free;
+            self.slot_free = self.slotAt(index).next_free;
+            return index;
+        }
+        const index = self.slots.append(undefined) catch return null;
+        _ = self.heap.append(none) catch {
+            self.slots.pop();
+            return null;
+        };
+        return @intCast(index);
+    }
+
     fn freeSlot(self: *RandomTicks, slot_index: u32) void {
-        const slot = &self.slots[slot_index];
+        const slot = self.slotAt(slot_index);
         if (slot.heap != none) self.heapRemove(slot.heap);
         self.column_states[slot.column].slots[slot.offset] = none;
         slot.column = none;
@@ -548,8 +569,8 @@ pub const RandomTicks = struct {
     }
 
     fn place(self: *RandomTicks, at: u32, index: u32) void {
-        self.heap[at] = index;
-        self.slots[index].heap = at;
+        self.heapAt(at).* = index;
+        self.slotAt(index).heap = at;
     }
 
     fn push(self: *RandomTicks, index: u32) void {
@@ -560,22 +581,22 @@ pub const RandomTicks = struct {
     }
 
     fn heapRemove(self: *RandomTicks, at: u32) void {
-        const removed = self.heap[at];
-        self.slots[removed].heap = none;
+        const removed = self.heapAt(at).*;
+        self.slotAt(removed).heap = none;
         self.heap_count -= 1;
         if (at == self.heap_count) return;
-        self.place(at, self.heap[self.heap_count]);
+        self.place(at, self.heapAt(self.heap_count).*);
         self.siftDown(at);
-        self.siftUp(self.slots[self.heap[at]].heap);
+        self.siftUp(self.slotAt(self.heapAt(at).*).heap);
     }
 
     fn siftUp(self: *RandomTicks, start: u32) void {
         var at = start;
         while (at > 0) {
             const parent = (at - 1) / 2;
-            if (self.slots[self.heap[at]].next >= self.slots[self.heap[parent]].next) break;
-            const moved = self.heap[parent];
-            self.place(parent, self.heap[at]);
+            if (self.slotAt(self.heapAt(at).*).next >= self.slotAt(self.heapAt(parent).*).next) break;
+            const moved = self.heapAt(parent).*;
+            self.place(parent, self.heapAt(at).*);
             self.place(at, moved);
             at = parent;
         }
@@ -586,11 +607,11 @@ pub const RandomTicks = struct {
         while (true) {
             var best = at;
             for ([_]u32{ 2 * at + 1, 2 * at + 2 }) |child| {
-                if (child < self.heap_count and self.slots[self.heap[child]].next < self.slots[self.heap[best]].next) best = child;
+                if (child < self.heap_count and self.slotAt(self.heapAt(child).*).next < self.slotAt(self.heapAt(best).*).next) best = child;
             }
             if (best == at) return;
-            const moved = self.heap[best];
-            self.place(best, self.heap[at]);
+            const moved = self.heapAt(best).*;
+            self.place(best, self.heapAt(at).*);
             self.place(at, moved);
             at = best;
         }
