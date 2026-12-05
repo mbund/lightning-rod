@@ -47,6 +47,16 @@ const Mobs = @import("mobs.zig").Mobs;
 const playerBox = @import("mobs.zig").playerBox;
 const Domains = @import("domains").domains.Domains;
 const DomainColumn = @import("domains").domains.Column;
+/// Columns by world, then x and z, each flipped to sort as unsigned, to a tick.
+const ColumnTicks = @import("lightning_rod").system.Sorted(entities.pool.Pages, u128, u64);
+
+fn columnKey(column: DomainColumn) u128 {
+    return @as(u128, column.world) << 64 | @as(u128, @as(u32, @bitCast(column.x)) ^ 0x8000_0000) << 32 | (@as(u32, @bitCast(column.z)) ^ 0x8000_0000);
+}
+
+fn columnOfKey(key: u128) DomainColumn {
+    return .{ .world = @truncate(key >> 64), .x = @bitCast(@as(u32, @truncate(key >> 32)) ^ 0x8000_0000), .z = @bitCast(@as(u32, @truncate(key)) ^ 0x8000_0000) };
+}
 const Mob = @import("mob.zig").Mob;
 /// AbstractArrow's entity data: its flags, how many it pierces, whether it is stuck, and a
 /// trident's loyalty and glint.
@@ -272,8 +282,6 @@ const Seen = struct { generation: u32 = 0, world: u32 = 0, position: [3]f64 = @s
 pub const Projectiles = struct {
     pub const id = "minecraft:projectiles";
     pub const Configuration = struct {
-        /// Columns stopped ticking with stuck arrows in them.
-        frozen_columns: usize = 4096,
         /// Sections whose blocks of 4x4x4 are known to hold, or not, what affects projectiles: a
         /// power of two. Forgetting one only means looking at it again.
         space_sections: usize = 4096,
@@ -344,10 +352,10 @@ pub const Projectiles = struct {
     /// projectiles.
     tick_order: *entities.Order,
     kinds: entities.Kinds,
-    /// Columns that stopped ticking with stuck arrows in them, and the tick they stopped on.
-    frozen_columns: std.AutoHashMapUnmanaged(DomainColumn, u64),
+    /// Columns that stopped ticking with stuck arrows in them, and the tick they stopped on, as
+    /// many as there are, in the entities' pages.
+    frozen_columns: ColumnTicks,
     /// Whether every projectile kept was brought in at once, where nothing follows the loaded domain.
-    frozen_limit: usize,
     frozen_changed: bool = false,
     /// The runs before this one, oldest first, and the tick this one began at.
     runs: entities.durable.Runs,
@@ -458,24 +466,20 @@ pub const Projectiles = struct {
 
     /// Everything but what the world kept.
     pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Projectiles {
-        if (configuration.frozen_columns == 0) return error.InvalidConfiguration;
         const self = try allocator.create(Projectiles);
         const row_words = (deps.players.records.len + 63) / 64;
         const record_bytes = @sizeOf(Projectile);
         const players = deps.players.records.len;
         const cells = try allocator.alloc(u16, cell_count);
         @memset(cells, 0);
-        var frozen_columns: std.AutoHashMapUnmanaged(DomainColumn, u64) = .empty;
-        try frozen_columns.ensureTotalCapacity(allocator, @intCast(configuration.frozen_columns));
         const bound = deps.entities.directory.capacity();
         self.* = .{
             .deps = deps,
             .records = try .init(allocator, deps.entities),
             .index = try store.Index.init(allocator, &deps.entities.pool),
-            .frozen_columns = frozen_columns,
+            .frozen_columns = try .init(allocator, &deps.entities.pool),
             .tick_order = &deps.entities.places.order,
             .kinds = .{},
-            .frozen_limit = configuration.frozen_columns,
             .dirty = try allocator.alloc(u64, bound),
             .gone = try allocator.alloc(Gone, bound),
             .id_scratch = try allocator.alloc(u64, bound),
@@ -539,8 +543,7 @@ pub const Projectiles = struct {
             const column = change.column;
             // Only stuck arrows keep time, and none can come to be stuck where nothing ticks.
             if (self.columnHoldsStuck(column)) {
-                if (!self.frozen_columns.contains(column) and self.frozen_columns.count() >= self.frozen_limit) return error.FrozenColumnsFull;
-                self.frozen_columns.putAssumeCapacity(column, self.now);
+                (try self.frozen_columns.getOrAdd(columnKey(column))).value.* = self.now;
                 self.frozen_changed = true;
             }
             const low: [3]f64 = .{ @floatFromInt(column.x * 16), -2.0e7, @floatFromInt(column.z * 16) };
@@ -548,7 +551,7 @@ pub const Projectiles = struct {
         }
         for (self.deps.domains.started(.entities)) |change| {
             const column = change.column;
-            const stopped_at = (self.frozen_columns.fetchRemove(column) orelse continue).value;
+            const stopped_at = self.frozen_columns.remove(columnKey(column)) orelse continue;
             self.frozen_changed = true;
             try self.resumeColumn(column, self.now - stopped_at);
         }
@@ -634,9 +637,9 @@ pub const Projectiles = struct {
             const found = try frozen.next(&frozen_rows);
             if (found.len == 0) break;
             for (found, frozen.keys[0..found.len]) |row, key| {
-                if (row.value.len != 8 or self.frozen_columns.count() >= self.frozen_limit) return error.Corrupt;
+                if (row.value.len != 8) return error.Corrupt;
                 const column = entities.durable.columnOf(&key);
-                self.frozen_columns.putAssumeCapacity(.{ .world = column.world, .x = column.x, .z = column.z }, std.mem.readInt(u64, row.value[0..8], .little));
+                (try self.frozen_columns.getOrAdd(columnKey(.{ .world = column.world, .x = column.x, .z = column.z }))).value.* = std.mem.readInt(u64, row.value[0..8], .little);
             }
         }
     }
@@ -684,14 +687,13 @@ pub const Projectiles = struct {
                 // Out of memory nothing ticked it: it comes back as it left, its times moved on by
                 // as long, but for a stuck one in a frozen column, which thawing moves on.
                 const domain_column: DomainColumn = .{ .world = column.world, .x = column.x, .z = column.z };
-                const frozen = self.frozen_columns.contains(domain_column);
+                const frozen = self.frozen_columns.get(columnKey(domain_column)) != null;
                 const through = try self.heldThrough(projectile);
                 if (through > self.now) return error.Corrupt;
                 if (!(projectile.parked and frozen)) projectile.standStill(self.now - through);
                 // Stuck where nothing ticks, it waits for its column as one that stopped does.
                 if (projectile.parked and !frozen and !self.deps.domains.ticks(domain_column)) {
-                    if (self.frozen_columns.count() >= self.frozen_limit) return error.FrozenColumnsFull;
-                    self.frozen_columns.putAssumeCapacity(domain_column, self.now + 1);
+                    (try self.frozen_columns.getOrAdd(columnKey(domain_column))).value.* = self.now + 1;
                     self.frozen_changed = true;
                 }
                 if (self.op_count + keys_per_projectile > self.ops.len) try self.applyIndex();
@@ -780,7 +782,7 @@ pub const Projectiles = struct {
         try self.checkpoint(self.deps.storage);
         self.records.clear();
         self.index.clear();
-        self.frozen_columns.clearRetainingCapacity();
+        self.frozen_columns.clear();
         @memset(self.cells, 0);
         self.count = 0;
         self.ticking = 0;
@@ -928,11 +930,11 @@ pub const Projectiles = struct {
                 for (reader.keys[0..found.len]) |key| try batch.delete(key);
                 try batch.flush();
             }
-            var columns = self.frozen_columns.iterator();
+            var columns = self.frozen_columns.range(0, std.math.maxInt(u128));
             while (columns.next()) |entry| {
                 var value: [8]u8 = undefined;
-                std.mem.writeInt(u64, &value, entry.value_ptr.*, .little);
-                const column = entry.key_ptr.*;
+                std.mem.writeInt(u64, &value, entry.value.*, .little);
+                const column = columnOfKey(entry.key);
                 try batch.put(entities.durable.key(frozen_prefix, .{ .world = column.world, .x = column.x, .z = column.z }, 0), &value);
             }
             self.frozen_changed = false;
@@ -2852,3 +2854,18 @@ const Records = struct {
         self.table.clear();
     }
 };
+
+test "a frozen column's key gives the column back and sorts by world, x and z" {
+    const columns = [_]DomainColumn{
+        .{ .world = 0, .x = std.math.minInt(i32), .z = 5 },
+        .{ .world = 0, .x = -1, .z = std.math.maxInt(i32) },
+        .{ .world = 0, .x = 0, .z = std.math.minInt(i32) },
+        .{ .world = 0, .x = 0, .z = -1 },
+        .{ .world = 0, .x = 0, .z = 0 },
+        .{ .world = 1, .x = std.math.minInt(i32), .z = 0 },
+    };
+    for (columns, 0..) |column, at| {
+        try std.testing.expectEqual(column, columnOfKey(columnKey(column)));
+        if (at > 0) try std.testing.expect(columnKey(columns[at - 1]) < columnKey(column));
+    }
+}
