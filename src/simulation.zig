@@ -183,7 +183,8 @@ pub fn Simulation(comptime Selections: type) type {
             defer if (!tick_finished) if (self.boundary) |boundary| boundary.end(boundary.context, false);
             try runtime.tick(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction);
             try transaction.progress();
-            const scheduled = if (self.autosave.ticks) |interval| next_tick - self.saved_tick >= interval else false;
+            // Sooner as the store asks, as its WAL fills, so no write finds it full.
+            const scheduled = if (self.autosave.ticks) |interval| next_tick - self.saved_tick >= interval or self.storage.commitWanted() else false;
             self.completed_tick = next_tick;
             if (self.save_requested.requested or scheduled) {
                 self.save_requested.requested = true;

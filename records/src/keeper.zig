@@ -86,6 +86,8 @@ pub const Keeper = struct {
     commits: std.atomic.Value(u64) = .init(0),
     tick: std.atomic.Value(u64),
     rows_since_commit: std.atomic.Value(bool) = .init(false),
+    /// The store's WAL fills, or a commit's worth was written: whoever commits is asked to now.
+    wanted: std.atomic.Value(bool) = .init(false),
     /// Commits in the log, those synced, and those the sync under way covers.
     logged: u64 = 0,
     synced: std.atomic.Value(u64) = .init(0),
@@ -519,7 +521,7 @@ pub const Keeper = struct {
 
     fn journalState(context: *anyopaque) storage.Journal.State {
         const self: *Keeper = @ptrCast(@alignCast(context));
-        return .{ .tick = self.tick.load(.acquire), .durable = self.durable_tick.load(.acquire), .commits = self.commits.load(.acquire), .written = self.rows_since_commit.load(.acquire) };
+        return .{ .tick = self.tick.load(.acquire), .durable = self.durable_tick.load(.acquire), .commits = self.commits.load(.acquire), .written = self.rows_since_commit.load(.acquire), .wanted = self.wanted.load(.acquire) };
     }
 
     // The keeper's thread.
@@ -615,7 +617,26 @@ pub const Keeper = struct {
         var count: usize = 0;
         while (try rows.next()) |row| : (count += 1) self.scratch[count] = .{ .key = row.key, .value = row.value };
         self.since_settled += bytes.len;
+        try self.awaitWal();
         try table.putBatch(self.scratch[0..count]);
+        const use = self.store.walUse();
+        self.wanted.store(self.since_settled >= self.store.settleBytes() or (use.halfFull() and use.uncommitted != 0), .release);
+    }
+
+    /// Rows go into pages the store's WAL holds until a checkpoint lets go of them, which it does
+    /// for committed pages only. Commits come once it is half full, so the other half is for what
+    /// is written meanwhile: past three quarters with committed pages in it, the keeper waits for
+    /// maintenance to give them back, and the game waits for the keeper, instead of a write
+    /// finding no room. Only one commit's own pages past the whole WAL cannot wait: the owner's
+    /// budget for the log on disk.
+    fn awaitWal(self: *Keeper) !void {
+        while (true) {
+            const use = self.store.walUse();
+            if (use.pages * 4 < use.limit * 3 or use.pages == use.uncommitted) return;
+            try self.pollSync(false);
+            try self.pollSettled();
+            if (try self.store.pollMaintenance(self.store.maintenanceBudget()) != .progressed) self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
     }
 
     fn commit(self: *Keeper, tick: u64) !void {
@@ -625,7 +646,7 @@ pub const Keeper = struct {
         if (!self.sync_active) try self.beginSync();
         // The store commits its pages only here, between one commit and the next, and only once
         // the log has all of it synced.
-        if (self.settling == null and (self.since_settled >= self.store.settleBytes() or self.log.full())) {
+        if (self.settling == null and (self.since_settled >= self.store.settleBytes() or self.log.full() or self.store.walUse().halfFull())) {
             while (self.sync_active) try self.pollSync(true);
             try self.settle();
         }

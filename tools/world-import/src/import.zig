@@ -454,7 +454,7 @@ pub const Import = struct {
                 if (entities) try entity_import.column(self, scratch.allocator(), doc, world.id) else try self.column(scratch.allocator(), doc, world, x, z);
                 // The WAL is checkpointed only when it fills, not every few columns: each save
                 // waits for the disk and copies the WAL into the database.
-                if (self.store.walHalfFull()) try self.save();
+                if (self.store.walUse().halfFull()) try self.save();
             }
             std.log.info("imported {s}/{s}", .{ path, name });
         }

@@ -662,7 +662,8 @@ pub const DiskCache = struct {
 /// Whoever keeps a store's tables on a thread of its own: from any other thread, commits and waits
 /// go to it.
 pub const Journal = struct {
-    pub const State = struct { tick: u64, durable: u64, commits: u64, written: bool };
+    /// `wanted`: the journal asks for a commit at once, as its store's WAL fills.
+    pub const State = struct { tick: u64, durable: u64, commits: u64, written: bool, wanted: bool };
 
     context: *anyopaque,
     /// Whether this thread uses the store directly.
@@ -1273,10 +1274,36 @@ pub const Store = struct {
     pub fn storeIdentity(self: *const Store) [16]u8 {
         return self.metadata.identity;
     }
-    /// Whether the WAL holds half the pages it may. A writer that checkpoints only when it must, as
-    /// an import does, commits and checkpoints then, long before a write finds no room.
-    pub fn walHalfFull(self: *const Store) bool {
-        return self.locations.count() * 2 >= self.limits.maximum_wal_pages;
+    /// What the WAL holds: its pages, those written since the last commit, and how many it may hold,
+    /// the owner's budget for the log on disk. A checkpoint lets go of committed pages only, so a
+    /// writer commits once half of it is taken and maintenance checkpoints then: the other half is
+    /// for what the next commit writes meanwhile.
+    pub const WalUse = struct {
+        pages: usize,
+        uncommitted: usize,
+        limit: usize,
+
+        pub fn halfFull(self: WalUse) bool {
+            return self.pages * 2 >= self.limit;
+        }
+
+        /// Half full with pages a checkpoint gives back: a writer that waits for it loses nothing.
+        pub fn awaitsCheckpoint(self: WalUse) bool {
+            return self.halfFull() and self.pages > self.uncommitted;
+        }
+    };
+
+    pub fn walUse(self: *Store) WalUse {
+        const operation = self.enter(.read);
+        defer operation.end();
+        return .{ .pages = self.locations.count(), .uncommitted = self.dirty_count, .limit = self.limits.maximum_wal_pages };
+    }
+
+    /// Whether whoever commits should do so now rather than at its next turn: the WAL is half full,
+    /// or so much was written that its commit is due.
+    pub fn commitWanted(self: *Store) bool {
+        if (self.handed()) |journal| return journal.state(journal.context).wanted;
+        return self.walUse().halfFull();
     }
     /// How much may be written before its pages should be committed.
     pub fn settleBytes(self: *const Store) u64 {
@@ -2241,7 +2268,8 @@ pub const Store = struct {
         const buffers = self.maintenance_buffers;
         switch (self.phase) {
             .idle => {
-                const pressured = self.locations.count() + batch_size + 1 >= self.limits.maximum_wal_pages;
+                // Half full, as writers commit then: the room the other half holds is for them.
+                const pressured = self.locations.count() * 2 >= self.limits.maximum_wal_pages or self.locations.count() + batch_size + 1 >= self.limits.maximum_wal_pages;
                 if (budget.pages == 0 or budget.index_entries == 0 or self.end == format.header_size or self.saved.sequence == self.checkpointed_sequence or (!pressured and self.end < self.limits.checkpoint_bytes)) return .idle;
                 if (self.durable_sequence < self.saved.sequence) return .pending;
                 self.checkpoint_metadata = self.saved;

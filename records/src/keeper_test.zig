@@ -59,11 +59,15 @@ const World = struct {
     tables: [2]records.Table,
 
     fn open(self: *World, io: std.Io, directory: std.Io.Dir) !void {
+        return self.openSized(io, directory, 4096, 2 * 1024 * 1024);
+    }
+
+    fn openSized(self: *World, io: std.Io, directory: std.Io.Dir, wal_pages: u32, checkpoint_bytes: u64) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = try std.fs.path.join(allocator, &.{ buffer[0..try directory.realPath(io, &buffer)], "world" });
-        self.store = try storage.Store.init(allocator, io, .{ .path = path, .maximum_wal_pages = 4096, .checkpoint_bytes = 2 * 1024 * 1024 });
+        self.store = try storage.Store.init(allocator, io, .{ .path = path, .maximum_wal_pages = wal_pages, .checkpoint_bytes = checkpoint_bytes });
         self.keeper = try Keeper.open(allocator, io, &self.store, .{ .ring_bytes = 1024 * 1024, .buffer_bytes = 512 });
         self.resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 1 });
         self.tables = .{ records.Table.init(try self.store.openSpace("first"), self.resources), records.Table.init(try self.store.openSpace("second"), self.resources) };
@@ -161,6 +165,50 @@ test "rows handed to the keeper are read back at once, and a copy of the files h
         try world.keeper.check();
         try expectHolds(&world.tables, &model);
     }
+}
+
+test "a WAL far smaller than what is written is committed early and waits for checkpoints, never full" {
+    const io = testing.io;
+    var prng: std.Random.DefaultPrng = .init(11);
+    const random = prng.random();
+    var temporary = testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var world: World = undefined;
+    // 256 pages, about a page a row over 4,000 keys, and no commit for bytes written: only the
+    // WAL's own room asks for one.
+    try world.openSized(io, temporary.dir, 256, 1 << 40);
+    defer world.close();
+    try world.keeper.start();
+    const spread = 4000;
+    var values: [spread]?u32 = @splat(null);
+    var count: u32 = 0;
+    for (1..700) |tick| {
+        var key_bytes: [8][8]u8 = undefined;
+        var value_bytes: [8][2048]u8 = undefined;
+        var writes: [8]records.Write = undefined;
+        for (&writes, &key_bytes, &value_bytes) |*entry, *key, *value| {
+            const number = random.uintLessThan(usize, spread);
+            count += 1;
+            values[number] = count;
+            entry.* = .{ .key = keyOf(key, number), .value = valueOf(value, number, count) };
+        }
+        try world.tables[0].putBatch(&writes);
+        // As the simulation commits: every twenty ticks, or at once when the store asks.
+        if (tick % 20 == 0 or world.store.commitWanted()) _ = try world.store.commit(tick);
+    }
+    _ = try world.store.commit(700);
+    for (values, 0..) |expected, number| {
+        var key: [8]u8 = undefined;
+        var bytes: [2048]u8 = undefined;
+        const length = try world.tables[0].get(keyOf(&key, number), &bytes);
+        if (expected) |written| {
+            var wanted: [2048]u8 = undefined;
+            try testing.expectEqualSlices(u8, valueOf(&wanted, number, written), bytes[0 .. length orelse return error.TestUnexpectedResult]);
+        } else try testing.expectEqual(null, length);
+    }
+    try testing.expect(world.store.walUse().pages <= 256);
+    world.keeper.stop();
+    try world.keeper.check();
 }
 
 test "what a stopped keeper held is there when the store is opened again" {
