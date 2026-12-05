@@ -76,12 +76,8 @@ pub const WorldBlocks = struct {
         memory: usize = 256 * 1024 * 1024,
         /// Columns on their way from the terrain thread at once, each with room for its widest sections.
         loads: usize = 64,
-        /// Changes one tick may make, at least as many as vanilla lets updates chain: more fail the tick.
-        changes: usize = 1_000_000,
         /// Updates one change may set off, as vanilla bounds them. More are not run.
         updates: usize = 1_000_000,
-        /// Memory block events wait in, an owner's budget: more than it holds in a tick fail the tick.
-        events: usize = 2 * 1024 * 1024,
         /// By state, the block it is of, as the registry has them.
         blocks_of: []const u16,
     };
@@ -124,7 +120,7 @@ pub const WorldBlocks = struct {
     wanted_head: usize = 0,
     wanted_count: usize = 0,
     wanted_listed: std.DynamicBitSetUnmanaged,
-    change_pool: Pages.Pool,
+    /// What ticks changed, in pages of `pool`: as many as its memory holds.
     changes: Changes,
     /// Where the list ended as the last two ticks began: what is before both has been read.
     ends: [2]u64 = @splat(0),
@@ -145,8 +141,8 @@ pub const WorldBlocks = struct {
     handlers: reactions.Handlers,
     updates: reactions.Updates,
     events: block_events.Queue,
-    /// Those not run this tick, as their columns do not tick.
-    put_back: std.ArrayList(block_events.Event) = .empty,
+    /// Those not run this tick, as their columns do not tick, in pages of `pool`.
+    put_back: system.CursorList(Pages, block_events.Event),
     event_handlers: []?block_events.Handler,
     /// Sets within handlers of sets.
     depth: usize = 0,
@@ -158,7 +154,7 @@ pub const WorldBlocks = struct {
     const Changed = struct { section: chunks.Section, cell: u12 };
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*WorldBlocks {
-        if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.changes == 0 or configuration.updates == 0) return error.InvalidConfiguration;
+        if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.updates == 0) return error.InvalidConfiguration;
         const self = try allocator.create(WorldBlocks);
         const capacity = deps.domains.simulation.capacity();
         var blocks: usize = 0;
@@ -176,24 +172,25 @@ pub const WorldBlocks = struct {
             .client = try deps.chunks.simulation(1),
             .wanted = try allocator.alloc(u32, capacity),
             .wanted_listed = try .initEmpty(allocator, capacity),
-            .change_pool = try .init(allocator, std.mem.alignForward(usize, configuration.changes * @sizeOf(Change), Pages.page_bytes) + 2 * Pages.page_bytes),
             .changes = undefined,
             .blocks_of = configuration.blocks_of,
             .handlers = try .init(allocator, configuration.blocks_of.len),
             .updates = try .init(allocator, configuration.updates),
-            .events = try .init(allocator, configuration.events),
+            .events = undefined,
+            .put_back = undefined,
             .sorted = try allocator.alloc(Changed, write_max),
             .write_edits = try allocator.alloc(chunks.BlockEdit, write_max),
             .event_handlers = try allocator.alloc(?block_events.Handler, blocks),
         };
         @memset(self.event_handlers, null);
-        try self.put_back.ensureTotalCapacity(allocator, self.events.most());
         const marks = try allocator.alloc(u8, configuration.blocks_of.len);
         @memset(marks, 0);
         self.sections = try .init(allocator, &self.pool, marks, capacity, sections_max);
         self.biomes = try .init(allocator, &self.pool);
         self.biome_free = try .init(allocator, &self.pool);
-        self.changes = try .init(allocator, &self.change_pool);
+        self.changes = try .init(allocator, &self.pool);
+        self.events = try .init(allocator, &self.pool);
+        self.put_back = try .init(allocator, &self.pool);
         @memset(self.biome_refs, no_biomes);
         @memset(self.rows, .{});
         deps.domains.waitForBlocks();
@@ -282,10 +279,10 @@ pub const WorldBlocks = struct {
     /// ServerLevel.runBlockEvents: those added meanwhile run as well, and those whose columns do not
     /// tick wait for the next time, in their order. Whoever is told is told of each that did something.
     pub fn runEvents(self: *WorldBlocks, ticks: block_events.Handler, tell_near: block_events.Handler) !void {
-        assert(self.put_back.items.len == 0);
+        assert(self.put_back.first == self.put_back.end);
         while (self.events.take()) |event| {
             if (!try ticks.run(ticks.context, event)) {
-                self.put_back.appendAssumeCapacity(event);
+                (try self.put_back.add()).* = event;
                 continue;
             }
             const state = (try self.read(1, event.world, .{event.position}))[0];
@@ -293,8 +290,10 @@ pub const WorldBlocks = struct {
             const handler = self.event_handlers[event.block] orelse continue;
             if (try handler.run(handler.context, event)) _ = try tell_near.run(tell_near.context, event);
         }
-        try self.addEvents(self.put_back.items);
-        self.put_back.clearRetainingCapacity();
+        while (self.put_back.first < self.put_back.end) {
+            try self.events.add(self.put_back.at(self.put_back.first).*);
+            self.put_back.drop(self.put_back.first + 1);
+        }
     }
 
     /// Sets blocks in order, each with all that comes of it before the next, as Level.setBlock. Within

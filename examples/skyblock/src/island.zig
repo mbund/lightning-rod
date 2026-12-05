@@ -63,7 +63,7 @@ fn selections(content: vanilla.definition_provider.Dependencies, config: IslandC
             // Small worlds of few players, dozens of them in memory at once: entities and all sized by
             // how many there could be take what a full server's would not leave room for.
             lightning_rod.plugin.configured(vanilla.Entities, .{ .memory = if (config.index == 0) 16 * 1024 * 1024 else 8 * 1024 * 1024 }),
-            lightning_rod.plugin.configured(vanilla.WorldBlocks, .{ .memory = 8 * 1024 * 1024, .loads = 2, .changes = 64 * 1024, .blocks_of = game_data.registry.block_state_to_block }),
+            lightning_rod.plugin.configured(vanilla.WorldBlocks, .{ .memory = 8 * 1024 * 1024, .loads = 2, .blocks_of = game_data.registry.block_state_to_block }),
             lightning_rod.plugin.configured(BlockSynchronization, .{ .delta_sections = 32, .queued_sections = 32 }),
             lightning_rod.plugin.configured(Players, .{ .maximum = if (config.index == 0) catalog.maximum_players else catalog.island_connections, .render_distance = 4, .spawn = .{ .x = 0.5, .y = 65, .z = 0.5 } }),
             lightning_rod.plugin.configured(vanilla.WorldBorder, .{ .size = 512 }),

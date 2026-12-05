@@ -25,17 +25,15 @@ pub const Handler = struct {
     }
 };
 
-/// Those that wait.
+/// Those that wait, in pages of the blocks' pool, as many as it holds.
 pub const Queue = struct {
-    const Pages = system.Pages(4096);
+    pub const Pages = chunks.section_tables.Pages;
 
     pool: *Pages.Pool,
     list: system.CursorList(Pages, Event),
     waiting: system.Sorted(Pages, u128, void),
 
-    pub fn init(allocator: std.mem.Allocator, memory: usize) !Queue {
-        const pool = try allocator.create(Pages.Pool);
-        pool.* = try .init(allocator, memory);
+    pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool) !Queue {
         return .{ .pool = pool, .list = try .init(allocator, pool), .waiting = try .init(allocator, pool) };
     }
 
@@ -43,11 +41,6 @@ pub const Queue = struct {
         if (!try self.waiting.add(keyOf(event), {})) return;
         errdefer _ = self.waiting.remove(keyOf(event));
         (try self.list.add()).* = event;
-    }
-
-    /// How many may wait at the most.
-    pub fn most(self: *const Queue) usize {
-        return self.pool.pageCount() * @TypeOf(self.list).per_page;
     }
 
     pub fn count(self: *const Queue) usize {
@@ -77,7 +70,9 @@ const testing = std.testing;
 test "events wait in the order they were added, each once, and memory used up loses none" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var queue = try Queue.init(arena.allocator(), 24 * 4096);
+    const pool = try arena.allocator().create(Queue.Pages.Pool);
+    pool.* = try .init(arena.allocator(), 3 * Queue.Pages.page_bytes);
+    var queue = try Queue.init(arena.allocator(), pool);
     var model: std.ArrayList(Event) = .empty;
     defer model.deinit(testing.allocator);
     var prng: std.Random.DefaultPrng = .init(2);

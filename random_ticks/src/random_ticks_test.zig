@@ -68,7 +68,7 @@ test "hits land on tickable cells at vanilla's rate, follow edits and read count
     try player_plugin.initIndexes(arena.allocator());
     try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
-    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
     handlers.include(tickable, 1);
@@ -183,7 +183,7 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
     try player_plugin.initIndexes(arena.allocator());
     try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
-    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
     const marker = try handlers.addSet();
@@ -291,7 +291,7 @@ test "what edits give work across sections and columns acts, and nothing else" {
     try player_plugin.initIndexes(arena.allocator());
     try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
-    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
     const marker = try handlers.addSet();
@@ -360,7 +360,7 @@ test "what lies across section and column borders before a column ticks is count
     try player_plugin.initIndexes(arena.allocator());
     try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
-    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .changes = 100_000, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
     const marker = try handlers.addSet();

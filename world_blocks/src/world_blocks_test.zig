@@ -270,8 +270,9 @@ test "with no memory left columns wait, and come once others go" {
     defer directory.cleanup();
     var path: [256]u8 = undefined;
     var fixture: Fixture = undefined;
-    // Less than both players' columns take, as each is asked for with room for the widest.
-    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/full", .{directory.sub_path}), 34 * 64 * 1024);
+    // Less than both players' columns take, as each is asked for with room for the widest, and
+    // three pages more for what the tick changes and the block events wait in.
+    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/full", .{directory.sub_path}), 37 * 64 * 1024);
     defer fixture.deinit();
     fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
     fixture.domains.simulation.move(1, .{ .world = 1, .x = 0, .z = 0, .radius = 1 });
