@@ -25,7 +25,6 @@ const lighting = @import("lighting.zig");
 const BlockProperties = @import("block_properties").BlockProperties;
 const memory_light = @import("memory_light.zig");
 const assert = std.debug.assert;
-const geometry_change_capacity = 256;
 
 pub const Streaming = struct {
     pub const id = "minecraft:chunk_streaming";
@@ -48,6 +47,9 @@ pub const Streaming = struct {
         /// 64, or every column ready. Either way no more go while the batches of ten ticks wait for
         /// the client's acknowledgement, so a client that stops answering stops being sent.
         column_rate: ColumnRate = .client,
+        /// Memory the sections changed between two terrain passes are kept in, two sets of them,
+        /// an owner's budget: with none left, every view is looked at again, as if all had changed.
+        geometry_memory: usize = 4 * 1024 * 1024,
     };
 
     pub const ColumnRate = enum { client, unlimited };
@@ -78,6 +80,39 @@ pub const Streaming = struct {
         occlusion: bool,
 
         const Extent = struct { bounds: geometry_bounds.Box, occlusion: bool };
+        /// Sections whose blocks changed, by section: world, then x, z and y, each flipped to sort
+        /// as unsigned.
+        const Set = lightning_rod.system.Sorted(chunks.section_tables.Pages, u128, Extent);
+        const flip = 0x8000_0000;
+
+        fn key(section: chunks.Section) u128 {
+            return @as(u128, section.world) << 96 | @as(u128, @as(u32, @bitCast(section.x)) ^ flip) << 64 |
+                @as(u128, @as(u32, @bitCast(section.z)) ^ flip) << 32 | (@as(u32, @bitCast(section.y)) ^ flip);
+        }
+
+        fn of(entry_key: u128, extent: Extent) GeometryChange {
+            const section: chunks.Section = .{
+                .world = @truncate(entry_key >> 96),
+                .x = @bitCast(@as(u32, @truncate(entry_key >> 64)) ^ flip),
+                .z = @bitCast(@as(u32, @truncate(entry_key >> 32)) ^ flip),
+                .y = @bitCast(@as(u32, @truncate(entry_key)) ^ flip),
+            };
+            return .{ .section = section, .bounds = extent.bounds, .occlusion = extent.occlusion };
+        }
+
+        /// Every change of a set, in key order.
+        const Walk = struct {
+            range: Set.Range,
+
+            fn init(set: *Set) Walk {
+                return .{ .range = set.range(0, std.math.maxInt(u128)) };
+            }
+
+            fn next(self: *Walk) ?GeometryChange {
+                const entry = self.range.next() orelse return null;
+                return of(entry.key, entry.value.*);
+            }
+        };
 
         fn boundsFor(section: chunks.Section, edits: []const chunks.BlockEdit) ?geometry_bounds.Box {
             assert(edits.len > 0 and edits.len <= 4096);
@@ -305,12 +340,63 @@ pub const Streaming = struct {
         changed_views: lightning_rod.system.IndexSet,
         dirty_streams: lightning_rod.system.IndexSet,
         geometry_revision: u64 = 0,
-        geometry_changes: std.AutoHashMapUnmanaged(chunks.Section, GeometryChange.Extent) = .{},
+        /// The sections whose blocks changed, two sets in the simulation thread's pool: it adds to
+        /// the one it writes while the terrain thread reads the other, which it empties once the
+        /// terrain thread is done with it. The terrain thread takes the written set whole, when
+        /// the one before is empty.
+        geometry_pool: chunks.section_tables.Pages.Pool,
+        geometry_sets: [2]GeometryChange.Set,
+        geometry_writing: u1 = 0,
+        geometry_reading: enum { idle, reading, done } = .idle,
+        /// The set written ran out of memory: it is taken as if every section changed.
         geometry_overflow: bool = false,
         epoch: u64 = 0,
         /// Ticks completed, each a turn of every client's chunk sender.
         ticks: u64 = 0,
         updated: bool = true,
+
+        /// The simulation thread, holding `mutex`: the set the terrain thread is done with is emptied.
+        fn releaseGeometry(self: *Published) void {
+            if (self.geometry_reading != .done) return;
+            self.geometry_sets[self.geometry_writing ^ 1].clear();
+            self.geometry_reading = .idle;
+        }
+
+        /// The simulation thread, holding `mutex`: a section's blocks changed within these bounds.
+        fn addGeometry(self: *Published, section: chunks.Section, bounds: geometry_bounds.Box, occlusion: bool) void {
+            self.releaseGeometry();
+            self.geometry_revision += 1;
+            self.updated = true;
+            // Past its memory, everything is looked at again, so nothing more needs keeping.
+            if (self.geometry_overflow) return;
+            const found = self.geometry_sets[self.geometry_writing].getOrAdd(GeometryChange.key(section)) catch {
+                self.geometry_overflow = true;
+                return;
+            };
+            if (!found.existing) {
+                found.value.* = .{ .bounds = bounds, .occlusion = occlusion };
+                return;
+            }
+            const known = found.value;
+            for (0..3) |axis| {
+                known.bounds.minimum[axis] = @min(known.bounds.minimum[axis], bounds.minimum[axis]);
+                known.bounds.maximum[axis] = @max(known.bounds.maximum[axis], bounds.maximum[axis]);
+            }
+            known.occlusion = known.occlusion or occlusion;
+        }
+
+        const Taken = struct { set: *GeometryChange.Set, overflow: bool };
+
+        /// The terrain thread, holding `mutex`: the set written so far, while the simulation writes
+        /// the other. Null while the one taken before is not emptied yet.
+        fn takeGeometry(self: *Published) ?Taken {
+            if (self.geometry_reading != .idle) return null;
+            const taken: Taken = .{ .set = &self.geometry_sets[self.geometry_writing], .overflow = self.geometry_overflow };
+            self.geometry_overflow = false;
+            self.geometry_reading = .reading;
+            self.geometry_writing ^= 1;
+            return taken;
+        }
 
         pub fn setStream(self: *Published, index: usize, stream: Snapshot) void {
             if (std.meta.eql(self.streams[index], stream)) return;
@@ -573,7 +659,6 @@ pub const Streaming = struct {
         frontier: u32 = 0,
     };
 
-    geometry_changes: []GeometryChange,
     geometry: section_visibility_world.World,
     classifications: []chunks.encoding.Classification,
     column_summaries: []chunks.classification.ColumnSummary,
@@ -800,11 +885,11 @@ pub const Streaming = struct {
         const light_receipts = try lighting.Receipts.init(allocator, occluded.len, deps.lighting.rules);
         const refresh_bits = try allocator.alloc(u64, sent.len);
         @memset(refresh_bits, 0);
-        var geometry_changes: std.AutoHashMapUnmanaged(chunks.Section, GeometryChange.Extent) = .{};
-        try geometry_changes.ensureTotalCapacity(allocator, geometry_change_capacity);
+        if (config.geometry_memory < 4 * chunks.section_tables.Pages.page_bytes) return error.InvalidConfiguration;
         const published = try allocator.create(Published);
         published.* = .{
-            .geometry_changes = geometry_changes,
+            .geometry_pool = try .init(allocator, config.geometry_memory),
+            .geometry_sets = undefined,
             .light_mail = try LightMail.create(allocator, streams.len),
             .views = try allocator.alloc(View, streams.len),
             .streams = try allocator.alloc(Snapshot, streams.len),
@@ -814,13 +899,13 @@ pub const Streaming = struct {
             .changed_views = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .dirty_streams = try lightning_rod.system.IndexSet.init(allocator, streams.len),
         };
+        for (&published.geometry_sets) |*set| set.* = try .init(allocator, &published.geometry_pool);
         @memset(published.streams, .{});
         @memset(published.sent, 0);
         for (deps.players.records, published.views) |player, *view| view.* = View.capture(player);
         for (deps.players.activeSlots()) |index| published.changed_views.insert(index);
         self.* = .{
             .classification = metadata,
-            .geometry_changes = try allocator.alloc(GeometryChange, geometry_change_capacity),
             .column_summaries = try allocator.alloc(chunks.classification.ColumnSummary, chunks.classification.column_batch_max),
             .classifications = try allocator.alloc(chunks.encoding.Classification, section_visibility_world.World.batch_max),
             .classification_requests = try allocator.alloc(chunks.Chunks.ClassificationRequest, section_visibility_world.World.batch_max),
@@ -1083,6 +1168,7 @@ pub const Streaming = struct {
         const published = self.published;
         published.mutex.lockUncancelable(self.native_io);
         defer published.mutex.unlock(self.native_io);
+        published.releaseGeometry();
         // Disk work for the light store wakes the terrain thread as well.
         var changed = self.light_mailed or !self.deps.lighting.memoryIdle() or self.waits_for_ticks.load(.acquire);
         published.ticks += 1;
@@ -1311,24 +1397,28 @@ pub const Streaming = struct {
             changed.clear();
             self.published.mutex.lockUncancelable(self.native_io);
             self.epoch = self.published.epoch;
-            const geometry_overflow = self.published.geometry_overflow;
-            var geometry_count: usize = 0;
-            // The changes that alter occlusion come first, and only they are learned again.
-            var occluding_count: usize = 0;
+            // The changed sections, taken whole: the simulation writes the other set meanwhile.
+            var geometry_overflow = false;
+            var reading: ?*GeometryChange.Set = null;
             if (self.geometry_revision != self.published.geometry_revision) {
-                self.geometry_revision = self.published.geometry_revision;
-                var changed_sections = self.published.geometry_changes.iterator();
-                while (changed_sections.next()) |entry| {
-                    const change: GeometryChange = .{ .section = entry.key_ptr.*, .bounds = entry.value_ptr.bounds, .occlusion = entry.value_ptr.occlusion };
-                    self.geometry_changes[geometry_count] = change;
-                    if (change.occlusion) {
-                        std.mem.swap(GeometryChange, &self.geometry_changes[occluding_count], &self.geometry_changes[geometry_count]);
-                        occluding_count += 1;
-                    }
-                    geometry_count += 1;
-                }
-                self.published.geometry_changes.clearRetainingCapacity();
-                self.published.geometry_overflow = false;
+                if (self.published.takeGeometry()) |taken| {
+                    self.geometry_revision = self.published.geometry_revision;
+                    geometry_overflow = taken.overflow;
+                    reading = taken.set;
+                } else self.pending = true; // The set read last is emptied as the tick ends.
+            }
+            // Read whatever this pass does, so the simulation may empty it at its next turn.
+            defer if (reading != null) {
+                self.published.mutex.lockUncancelable(self.native_io);
+                self.published.geometry_reading = .done;
+                self.published.mutex.unlock(self.native_io);
+            };
+            const changes: ?*GeometryChange.Set = if (geometry_overflow) null else reading;
+            // Only changes in what sections occlude are learned again.
+            var occluding = false;
+            if (changes) |set| {
+                var walk: GeometryChange.Walk = .init(set);
+                while (walk.next()) |change| occluding = occluding or change.occlusion;
             }
             self.pending = self.pending or self.published.updated;
             self.published.updated = false;
@@ -1366,10 +1456,13 @@ pub const Streaming = struct {
             // An edit leaves the frames around it stale: each player's producer goes back to the tiles.
             if (geometry_overflow) {
                 for (self.background_players.values()) |index| self.streams[index].warm.rank = 0;
-            } else for (self.geometry_changes[0..geometry_count]) |change| self.rewarm(change.section.world, change.section.x, change.section.z);
-            if (geometry_overflow) {
-                self.geometry.invalidate();
-            } else for (self.geometry_changes[0..geometry_count]) |change| {
+            } else if (changes) |set| {
+                var walk: GeometryChange.Walk = .init(set);
+                while (walk.next()) |change| self.rewarm(change.section.world, change.section.x, change.section.z);
+            }
+            if (geometry_overflow) self.geometry.invalidate();
+            var each: ?GeometryChange.Walk = if (changes) |set| .init(set) else null;
+            while (if (each) |*walk| walk.next() else null) |change| {
                 const section = change.section;
                 const dimension = self.deps.worlds.get(section.world).?.dimension;
                 // With occlusion the section is learned again below, and only a change in what
@@ -1404,24 +1497,29 @@ pub const Streaming = struct {
                     if (self.streams[index].setup == .streaming) self.refreshReady(index);
                 }
             }
-            if (self.config.occlusion and !geometry_overflow and occluding_count != 0) {
+            if (self.config.occlusion and occluding) {
                 var window = chunks.ReadWindow(section_visibility_world.World.batch_max).init(self.chunk_client);
                 defer window.deinit();
                 var views: [192]chunks.View = undefined;
-                var begin: usize = 0;
-                while (begin < occluding_count) {
-                    const count = @min(occluding_count - begin, views.len, self.chunk_client.budget());
+                var walk: GeometryChange.Walk = .init(changes.?);
+                var walked = false;
+                while (!walked) {
+                    const count = @min(views.len, self.chunk_client.budget());
                     var sections: [192]chunks.Section = undefined;
                     // A column the geometry holds no tile for is learned when a view needs it,
                     // from the blocks as they are then, so learning it now would be wasted.
                     var held: usize = 0;
-                    for (self.geometry_changes[begin..][0..count]) |change| {
+                    while (held < count) {
+                        const change = walk.next() orelse {
+                            walked = true;
+                            break;
+                        };
+                        if (!change.occlusion) continue;
                         const minimum = self.deps.worlds.get(change.section.world).?.dimension.minimumSection();
                         if (!self.geometry.holds(.{ .world = change.section.world, .x = change.section.x, .z = change.section.z, .minimum = minimum })) continue;
                         sections[held] = change.section;
                         held += 1;
                     }
-                    begin += count;
                     if (held == 0) continue;
                     try window.readMany(sections[0..held], views[0..held]);
                     for (sections[0..held], views[0..held]) |section, view| {
@@ -1434,20 +1532,21 @@ pub const Streaming = struct {
             }
             // What could not be compared on relearn invalidates the views that may see it.
             self.geometry.settleChanges();
-            if (occluding_count != 0 or geometry_overflow) {
+            if (occluding or geometry_overflow) {
                 for (self.background_players.values()) |index| {
                     const view = self.views[index];
                     const source = &self.sources[index];
                     var source_changed = geometry_overflow;
-                    if (source.origin) |origin| {
+                    if (source.origin) |origin| if (changes) |set| {
                         const bounds = origin.bounds();
-                        for (self.geometry_changes[0..occluding_count]) |change| {
-                            if (change.section.world != view.world) continue;
+                        var walk: GeometryChange.Walk = .init(set);
+                        while (walk.next()) |change| {
+                            if (!change.occlusion or change.section.world != view.world) continue;
                             var touches = true;
                             for (0..3) |axis| touches = touches and change.bounds.minimum[axis] < bounds.maximum[axis] and change.bounds.maximum[axis] > bounds.minimum[axis];
                             source_changed = source_changed or touches;
                         }
-                    }
+                    };
                     if (source_changed) self.refresh(index, true);
                     if (self.needsSource(index)) self.source_players.insert(index);
                 }
@@ -2286,18 +2385,8 @@ pub const Streaming = struct {
             if (properties[edit.state] != properties[old]) break true;
         } else false;
         self.published.mutex.lockUncancelable(self.native_io);
-        self.published.geometry_revision += 1;
-        if (self.published.geometry_changes.getPtr(section)) |known| {
-            for (0..3) |axis| {
-                known.bounds.minimum[axis] = @min(known.bounds.minimum[axis], bounds.minimum[axis]);
-                known.bounds.maximum[axis] = @max(known.bounds.maximum[axis], bounds.maximum[axis]);
-            }
-            known.occlusion = known.occlusion or occlusion;
-        } else if (self.published.geometry_changes.count() == geometry_change_capacity) {
-            self.published.geometry_overflow = true;
-        } else self.published.geometry_changes.putAssumeCapacityNoClobber(section, .{ .bounds = bounds, .occlusion = occlusion });
-        self.published.updated = true;
-        self.published.mutex.unlock(self.native_io);
+        defer self.published.mutex.unlock(self.native_io);
+        self.published.addGeometry(section, bounds, occlusion);
     }
 
     /// Simulation thread, from the lighting service. The edits to a column were patched
@@ -3920,6 +4009,72 @@ test "geometry edit bounds retain individual blocks and span batched edits in ne
     try std.testing.expect(Streaming.GeometryChange.boundsFor(.{ .world = 0, .x = std.math.maxInt(i32), .y = 0, .z = std.math.minInt(i32) }, &.{.{ .index = 0, .state = 1 }}) == null);
 }
 
+test "sections changed between passes are all kept, whatever their number, taken whole while the other set fills" {
+    const Pages = chunks.section_tables.Pages;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Fixture = struct {
+        fn published(memory: std.mem.Allocator, pages: usize) !*Streaming.Published {
+            const self = try memory.create(Streaming.Published);
+            self.geometry_pool = try .init(memory, pages * Pages.page_bytes);
+            for (&self.geometry_sets) |*set| set.* = try .init(memory, &self.geometry_pool);
+            self.geometry_writing = 0;
+            self.geometry_reading = .idle;
+            self.geometry_overflow = false;
+            self.geometry_revision = 0;
+            self.updated = false;
+            return self;
+        }
+
+        // Spread over worlds, signs and heights, so every part of a key counts.
+        fn section(at: usize) chunks.Section {
+            const n: i32 = @intCast(at);
+            return .{ .world = @intCast(at % 3), .x = @divFloor(n, 7) - 300, .y = @mod(n, 5) - 2, .z = 150 - @divFloor(n, 11) };
+        }
+
+        fn edit(at: usize, index: u12) geometry_bounds.Box {
+            return Streaming.GeometryChange.boundsFor(section(at), &.{.{ .index = index, .state = 1 }}).?;
+        }
+    };
+    const published = try Fixture.published(allocator, 32);
+    const count = 5000;
+    // Far more than a pass could once take, each section twice, the second within other bounds.
+    for (0..count) |at| published.addGeometry(Fixture.section(at), Fixture.edit(at, 0), at % 3 == 0);
+    for (0..count) |at| published.addGeometry(Fixture.section(at), Fixture.edit(at, 4095), at % 4 == 0);
+    const taken = published.takeGeometry().?;
+    try std.testing.expect(!taken.overflow);
+    try std.testing.expectEqual(@as(usize, count), taken.set.len);
+    for (0..count) |at| {
+        const extent = taken.set.get(Streaming.GeometryChange.key(Fixture.section(at))).?;
+        const whole = Streaming.GeometryChange.boundsFor(Fixture.section(at), &.{ .{ .index = 0, .state = 1 }, .{ .index = 4095, .state = 1 } }).?;
+        try std.testing.expectEqual(whole, extent.bounds);
+        try std.testing.expectEqual(at % 3 == 0 or at % 4 == 0, extent.occlusion);
+    }
+    var walk: Streaming.GeometryChange.Walk = .init(taken.set);
+    var walked: usize = 0;
+    while (walk.next()) |change| : (walked += 1) try std.testing.expect(taken.set.get(Streaming.GeometryChange.key(change.section)) != null);
+    try std.testing.expectEqual(@as(usize, count), walked);
+    // While it is read, changes go to the other set, and nothing more is taken.
+    published.addGeometry(Fixture.section(count), Fixture.edit(count, 7), true);
+    try std.testing.expectEqual(@as(usize, count), taken.set.len);
+    try std.testing.expect(published.takeGeometry() == null);
+    // Read: the simulation empties it at its next turn, and the other is taken.
+    published.geometry_reading = .done;
+    published.addGeometry(Fixture.section(count + 1), Fixture.edit(count + 1, 7), false);
+    try std.testing.expectEqual(@as(usize, 0), taken.set.len);
+    const next = published.takeGeometry().?;
+    try std.testing.expect(next.set != taken.set and !next.overflow);
+    try std.testing.expectEqual(@as(usize, 2), next.set.len);
+
+    // An owner's budget too small for a burst says so, and the set is taken as if all changed.
+    const small = try Fixture.published(allocator, 4);
+    var at: usize = 0;
+    while (!small.geometry_overflow) : (at += 1) small.addGeometry(Fixture.section(at), Fixture.edit(at, 0), true);
+    try std.testing.expect(at > 256);
+    try std.testing.expect(small.takeGeometry().?.overflow);
+}
+
 test "column order visits every coordinate once in nondecreasing distance rings" {
     const radius = 35;
     const side = radius * 2 + 1;
@@ -4911,6 +5066,8 @@ test "visibility snapshots remain stable until the simulation captures another p
     var published: Streaming.Published = .{
         .occluded = &published_occluded,
         .light_mail = undefined,
+        .geometry_pool = undefined,
+        .geometry_sets = undefined,
         .views = &.{},
         .streams = &streams,
         .sent = &sent,
@@ -4989,6 +5146,8 @@ test "region refresh keeps completed section visibility and block delivery until
     var published_occluded = occluded;
     var published: Streaming.Published = .{
         .light_mail = undefined,
+        .geometry_pool = undefined,
+        .geometry_sets = undefined,
         .views = &views,
         .streams = &published_streams,
         .sent = &published_sent,

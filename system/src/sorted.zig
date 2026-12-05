@@ -47,6 +47,20 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
             return self;
         }
 
+        /// Empty again, its pages given back but the first leaf's, as for a set drained whole.
+        pub fn clear(self: *Self) void {
+            self.leaves.clear();
+            self.inners.clear();
+            self.free_leaf = none;
+            self.free_inner = none;
+            self.spare_leaves = 0;
+            self.depth = 0;
+            self.len = 0;
+            // The page a leaf takes is given back above and taken again at once, so this cannot fail.
+            self.root = self.newLeaf() catch unreachable;
+            self.last = self.root;
+        }
+
         /// The first of the keys that is not below `key`, by a search without branches.
         fn lower(keys: []const Key, key: Key) usize {
             var base: usize = 0;
@@ -473,4 +487,24 @@ test "running out of memory leaves a sorted set as it was" {
     for (held.items) |key| try testing.expect(sorted.remove(key) != null);
     for (held.items) |key| try testing.expect(try sorted.add(key, 1));
     try sorted.check();
+}
+
+test "a cleared sorted set gives its pages back and fills again as a new one" {
+    const P = pages.Pages(8 * 1024);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pool = try P.Pool.init(arena.allocator(), 64 * P.page_bytes);
+    var sorted = try Sorted(P, u64, u32).init(arena.allocator(), &pool);
+    const empty = pool.freeCount();
+    var prng: std.Random.DefaultPrng = .init(3);
+    for (0..3) |_| {
+        // Deep enough for inner nodes, then nothing.
+        for (0..5000) |at| _ = try sorted.add(prng.random().int(u64), @intCast(at));
+        try testing.expect(sorted.depth > 0 and pool.freeCount() < empty);
+        sorted.clear();
+        try testing.expectEqual(@as(usize, 0), sorted.len);
+        try testing.expectEqual(empty, pool.freeCount());
+        try testing.expectEqual(null, sorted.first(0));
+        try sorted.check();
+    }
 }
