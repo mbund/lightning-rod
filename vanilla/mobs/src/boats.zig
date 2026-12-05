@@ -1144,7 +1144,10 @@ pub const Boats = struct {
             if (piece.intersects(now) and !piece.intersects(was)) return true;
         };
         const context: body.Context = .{ .bottom = old_box.min[1], .slot = slot, .vehicle = true };
-        for (try body.entityCollisions(&level, now, context, &level.colliders.?.entity_boxes)) |other| if (!other.intersects(was)) return true;
+        const others = &level.colliders.?.entity_boxes;
+        var found: body.Found = .{ .list = others };
+        try body.entityCollisions(&level, now, context, &found);
+        for (0..others.len) |at| if (!others.at(at).intersects(was)) return true;
         if (body.borderFor(&level, now, now)) |border| for (border) |side| if (side.intersects(now) and !side.intersects(was)) return true;
         return false;
     }

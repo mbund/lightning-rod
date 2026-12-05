@@ -166,7 +166,7 @@ test "shape scans in a window and supporting blocks from gathered shapes find wh
     const blocks = try mob_blocks.MobBlocks.init(allocator, deps.blocks);
     var terrain = try Terrain.init(allocator);
     const colliders = try allocator.create(body.Colliders);
-    colliders.* = .{};
+    colliders.* = try .initAlone(allocator);
     const window = try allocator.create(body.Window);
     window.* = .{};
     var prng = std.Random.DefaultPrng.init(0x5ca1e);
@@ -195,7 +195,7 @@ test "shape scans in a window and supporting blocks from gathered shapes find wh
             }
             try std.testing.expectEqual(@as(?body.Shape, null), try found.next());
             // A box within what a move gathered, as the sliver under a body that moved is.
-            try colliders.gather(&windowed, query, context, &.{}, null);
+            try colliders.gather(&windowed, query, context, &body.no_boxes, null);
             const within = shrink(random, query);
             const position: [3]f64 = .{ (within.min[0] + within.max[0]) / 2, within.min[1], (within.min[2] + within.max[2]) / 2 };
             if (colliders.supportingWithin(&windowed, within, position)) |kept| {

@@ -37,7 +37,8 @@ pub const Levels = struct {
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Levels {
         const self = try allocator.create(Levels);
         const colliders = try allocator.create(body.Colliders);
-        colliders.* = .{};
+        // The tick's pool: what a move meets takes pages while it is gathered, however much.
+        colliders.* = try .init(allocator, &deps.world_blocks.pool);
         self.* = .{
             .deps = deps,
             .blocks = try mob_blocks.MobBlocks.init(allocator, deps.block_definitions),

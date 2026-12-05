@@ -135,7 +135,7 @@ test "boats float, drift and slide as vanilla's on random terrain" {
     const deps = try defaults.prepare(allocator);
     const blocks = try mob_blocks.MobBlocks.init(allocator, deps.blocks);
     var terrain = try Terrain.init(allocator);
-    var colliders: body.Colliders = .{};
+    var colliders: body.Colliders = try .initAlone(allocator);
     const scratch = try allocator.create(boat_module.Scratch);
     scratch.* = .{};
     var quiet: Quiet = .{ .terrain = &terrain };
@@ -206,7 +206,7 @@ test "clips through outlines, fluids and collision shapes hit what vanilla's do,
     const deps = try defaults.prepare(allocator);
     const blocks = try mob_blocks.MobBlocks.init(allocator, deps.blocks);
     var terrain = try Terrain.init(allocator);
-    var colliders: body.Colliders = .{};
+    var colliders: body.Colliders = try .initAlone(allocator);
     var lines = std.mem.tokenizeScalar(u8, golden_clips, '\n');
     var rays: usize = 0;
     var hits: usize = 0;

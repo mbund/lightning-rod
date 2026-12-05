@@ -114,11 +114,9 @@ fn itemPhysicsProbe(output: *std.Io.Writer) !void {
     // Landing on a solid entity, with no block under it: Entity.onGroundNoBlocks, which the next
     // move goes by.
     const Floor = struct {
-        fn gather(_: *anyopaque, _: u32, query: body_module.Box, _: body_module.Context, found: []body_module.Box) anyerror![]body_module.Box {
+        fn gather(_: *anyopaque, _: u32, query: body_module.Box, _: body_module.Context, found: *body_module.Found) anyerror!void {
             const floor: body_module.Box = .{ .min = .{ 7, 99, 7 }, .max = .{ 9, 100, 9 } };
-            if (!floor.intersects(query)) return found[0..0];
-            found[0] = floor;
-            return found[0..1];
+            if (floor.intersects(query)) _ = try found.add(floor);
         }
     };
     var on_entity = level;
@@ -129,6 +127,25 @@ fn itemPhysicsProbe(output: *std.Io.Writer) !void {
     const landed = try physics.step(&on_entity, 1, 1, landing, false, false);
     try std.testing.expect(landed.ground.on and landed.ground.no_blocks and landed.ground.supporting == null);
     try std.testing.expectEqual(@as(f64, 100), landed.body.position[1]);
+    // Thousands of solid entities in one move's way, their tops at a hundred heights below a step,
+    // as a stack of boats can be: each one meets the move, and the step goes over the highest.
+    const Stack = struct {
+        fn gather(_: *anyopaque, _: u32, query: body_module.Box, _: body_module.Context, found: *body_module.Found) anyerror!void {
+            for (0..3000) |at| {
+                const top = 200 + @as(f64, @floatFromInt(at % 100)) * 0.005;
+                const slab: body_module.Box = .{ .min = .{ 9, 199, 7 }, .max = .{ 10, top, 9 } };
+                if (slab.intersects(query)) _ = try found.add(slab);
+            }
+        }
+    };
+    var stacked = level;
+    stacked.entities = .{ .context = &source, .gather = Stack.gather };
+    const walker: body_module.Box = .{ .min = .{ 8.2, 200, 7.7 }, .max = .{ 8.8, 201.8, 8.3 } };
+    const climbed = try body_module.collide(&stacked, walker, .{ 0.5, 0, 0 }, .{ .bottom = 200 }, true, 0.6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), climbed[0], 0.000001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.495), climbed[1], 0.000001);
+    try std.testing.expectEqual(@as(usize, 3000), stacked.colliders.?.entity_boxes.len);
+    try std.testing.expect(stacked.colliders.?.heights.len > 64);
     // Inside a block, with noPhysics, it slows by the block it last stood on, which that move
     // leaves as it was: ice beside the stone it is in, not the stone under it.
     const ice: u16 = @intCast(game_data.registry.blockStateId("minecraft:ice").?);

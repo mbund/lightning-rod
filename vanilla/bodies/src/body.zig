@@ -490,11 +490,38 @@ pub const Context = struct {
 
 pub const no_slot = std.math.maxInt(u32);
 
+const Pages = chunks.section_tables.Pages;
+/// Boxes of entities a move meets, as many as there are, in pages of the tick's pool.
+pub const Boxes = Pages.Array(Box);
+/// Heights a step may go to, as many as the edges give, in pages of the tick's pool.
+pub const Heights = Pages.Array(f32);
+/// None, for a question whose answer no entity changes.
+pub const no_boxes: Boxes = .{ .pool = undefined, .pages = undefined };
+
 /// Level.getEntityCollisions, answered by whoever keeps the entities: the boxes of those the mover
-/// collides with that meet `query`, in the level's order, into `output`.
+/// collides with that meet `query`, in the level's order, into `found`.
 pub const EntitySource = struct {
     context: *anyopaque,
-    gather: *const fn (context: *anyopaque, world: u32, query: Box, mover: Context, output: []Box) anyerror![]Box,
+    gather: *const fn (context: *anyopaque, world: u32, query: Box, mover: Context, found: *Found) anyerror!void,
+};
+
+/// Where a gather puts what it finds: into pages, all of it, or into room it stops at once full,
+/// for a question whether there is any.
+pub const Found = struct {
+    list: ?*Boxes = null,
+    room: []Box = &.{},
+    count: usize = 0,
+
+    /// Whether the gather may stop: its room is full.
+    pub fn add(self: *Found, value: Box) !bool {
+        self.count += 1;
+        if (self.list) |list| {
+            _ = try list.append(value);
+            return false;
+        }
+        self.room[self.count - 1] = value;
+        return self.count == self.room.len;
+    }
 };
 
 /// AABB.getSize: the mean of its sides.
@@ -503,10 +530,12 @@ pub fn sizeOf(value: Box) f64 {
 }
 
 /// Level.getEntityCollisions: none for a box of no size, else the source's, a little wider.
-pub fn entityCollisions(level: *const Level, query: Box, context: Context, output: []Box) ![]Box {
-    const source = level.entities orelse return output[0..0];
-    if (sizeOf(query) < 1.0e-7) return output[0..0];
-    return source.gather(source.context, level.world, query.inflate(1.0e-7, 1.0e-7, 1.0e-7), context, output);
+pub fn entityCollisions(level: *const Level, query: Box, context: Context, found: *Found) !void {
+    if (found.list) |list| list.clear();
+    found.count = 0;
+    const source = level.entities orelse return;
+    if (sizeOf(query) < 1.0e-7) return;
+    try source.gather(source.context, level.world, query.inflate(1.0e-7, 1.0e-7, 1.0e-7), context, found);
 }
 
 /// The collision boxes of a block state at a position, for an entity.
@@ -688,11 +717,11 @@ pub const Shapes = struct {
 };
 
 /// Shapes.collide along one axis, against every shape the query yields, the border's first.
-fn collideAxis(level: *const Level, query: Box, context: Context, others: []const Box, border: ?[4]Box, moving: Box, axis: usize, distance: f64) !f64 {
+fn collideAxis(level: *const Level, query: Box, context: Context, others: *const Boxes, border: ?[4]Box, moving: Box, axis: usize, distance: f64) !f64 {
     var result = distance;
-    for (others) |other| {
+    for (0..others.len) |at| {
         if (@abs(result) < 1.0e-7) return 0;
-        result = collideBox(other, moving, axis, result);
+        result = collideBox(others.at(at).*, moving, axis, result);
     }
     if (border) |outside| {
         if (@abs(result) < 1.0e-7) return 0;
@@ -745,8 +774,10 @@ fn anyShape(level: *const Level, query: Box, context: Context) !bool {
 /// so every axis and every step height after reads them from here and not the world.
 pub const Colliders = struct {
     boxes: [box_capacity]Box = undefined,
-    /// The entities' boxes one move collides with, found once for all its tries.
-    entity_boxes: [entity_capacity]Box = undefined,
+    /// The entities' boxes one move collides with, found once for all its tries, however many.
+    entity_boxes: Boxes,
+    /// The heights a step may go to, sorted, however many the edges give.
+    heights: Heights,
     /// Where each shape's boxes end, as Shapes.collide checks its tolerance between shapes.
     ends: [box_capacity]u16 = undefined,
     box_count: usize = 0,
@@ -765,12 +796,24 @@ pub const Colliders = struct {
     /// Whether the last gather finished, its shapes all kept: until the next move's starts.
     fresh: bool = false,
 
+    /// The boxes of one gather kept to go over again, past which a move walks the world instead.
     const box_capacity = 256;
-    pub const entity_capacity = 1024;
+
+    /// Its lists in pages of the tick's pool.
+    pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool) !Colliders {
+        return .{ .entity_boxes = try .init(allocator, pool), .heights = try .init(allocator, pool) };
+    }
+
+    /// With a small pool of its own, for bodies moved with no tick to lend one, as tests move them.
+    pub fn initAlone(allocator: std.mem.Allocator) !Colliders {
+        const pool = try allocator.create(Pages.Pool);
+        pool.* = try .init(allocator, 4 * Pages.page_bytes);
+        return init(allocator, pool);
+    }
 
     /// Fills in place, as the boxes are too many to copy around. The other entities' boxes come
     /// first, a shape each, as Entity.collectColliders puts them.
-    pub fn gather(self: *Colliders, level: *const Level, query: Box, context: Context, others: []const Box, border: ?[4]Box) !void {
+    pub fn gather(self: *Colliders, level: *const Level, query: Box, context: Context, others: *const Boxes, border: ?[4]Box) !void {
         self.box_count = 0;
         self.shape_count = 0;
         self.complete = true;
@@ -781,7 +824,8 @@ pub const Colliders = struct {
             self.complete = false;
             return;
         }
-        for (others) |other| {
+        for (0..others.len) |at| {
+            const other = others.at(at).*;
             self.boxes[self.box_count] = other;
             self.box_count += 1;
             self.ends[self.shape_count] = @intCast(self.box_count);
@@ -869,16 +913,14 @@ pub const Colliders = struct {
 
     /// Entity.collectCandidateStepUpHeights: the heights above the box's bottom of shape edges
     /// no higher than the step, sorted. Shape edges are box bottoms and tops here.
-    fn stepHeights(self: *const Colliders, base: Box, max_up_step: f32, skip: f32, output: *[64]f32) usize {
-        var count: usize = 0;
-        for (self.boxes[0..self.box_count]) |value| count = stepEdges(value, base, max_up_step, skip, output, count);
-        std.sort.insertion(f32, output[0..count], {}, std.sort.asc(f32));
-        return count;
+    fn stepHeights(self: *Colliders, base: Box, max_up_step: f32, skip: f32) !void {
+        self.heights.clear();
+        for (self.boxes[0..self.box_count]) |value| try stepEdges(value, base, max_up_step, skip, &self.heights);
     }
 };
 
 /// Entity.collideWithShapes against what a query gathers, or the world itself past what fits.
-fn collideWithShapes(level: *const Level, query: Box, context: Context, others: []const Box, movement: [3]f64, start: Box) ![3]f64 {
+fn collideWithShapes(level: *const Level, query: Box, context: Context, others: *const Boxes, movement: [3]f64, start: Box) ![3]f64 {
     const colliders = level.colliders.?;
     const border = borderFor(level, start, query);
     try colliders.gather(level, query, context, others, border);
@@ -910,8 +952,9 @@ pub fn borderFor(level: *const Level, start: Box, query: Box) ?[4]Box {
 pub fn collide(level: *const Level, start: Box, movement: [3]f64, context: Context, on_ground: bool, max_up_step: f32) ![3]f64 {
     // What an earlier move gathered answers nothing about this one.
     level.colliders.?.fresh = false;
-    const others: []const Box = try entityCollisions(level, start.expandTowards(movement), context, &level.colliders.?.entity_boxes);
-    if (others.len == Colliders.entity_capacity) return error.TooManyEntityColliders;
+    const others = &level.colliders.?.entity_boxes;
+    var found: Found = .{ .list = others };
+    try entityCollisions(level, start.expandTowards(movement), context, &found);
     const length_squared = movement[0] * movement[0] + movement[1] * movement[1] + movement[2] * movement[2];
     const collided = if (length_squared == 0) movement else try collideWithShapes(level, start.expandTowards(movement), context, others, movement, start);
     const blocked_x = movement[0] != collided[0];
@@ -924,9 +967,10 @@ pub fn collide(level: *const Level, start: Box, movement: [3]f64, context: Conte
         if (!landed) query = query.expandTowards(.{ 0, -@as(f64, @as(f32, 1.0e-5)), 0 });
         const colliders = level.colliders.?;
         try colliders.gather(level, query, context, others, borderFor(level, start, query));
-        var heights: [64]f32 = undefined;
-        const count = if (colliders.complete) colliders.stepHeights(base, max_up_step, @floatCast(collided[1]), &heights) else try stepHeights(level, query, context, others, base, max_up_step, @floatCast(collided[1]), &heights);
-        for (heights[0..count]) |height| {
+        if (colliders.complete) try colliders.stepHeights(base, max_up_step, @floatCast(collided[1])) else try stepHeights(level, query, context, others, base, max_up_step, @floatCast(collided[1]), &colliders.heights);
+        const heights = &colliders.heights;
+        for (0..heights.len) |at| {
+            const height = heights.at(at).*;
             const stepped = if (colliders.complete) colliders.collideWith(.{ movement[0], height, movement[2] }, base) else try collideWithShapes(level, query, context, others, .{ movement[0], height, movement[2] }, base);
             if (stepped[0] * stepped[0] + stepped[2] * stepped[2] > collided[0] * collided[0] + collided[2] * collided[2]) {
                 const lowered = start.min[1] - base.min[1];
@@ -939,31 +983,29 @@ pub fn collide(level: *const Level, start: Box, movement: [3]f64, context: Conte
 
 /// Entity.collectCandidateStepUpHeights: the heights above the box's bottom of shape edges no
 /// higher than the step, sorted. Shape edges are box bottoms and tops here.
-fn stepHeights(level: *const Level, query: Box, context: Context, others: []const Box, base: Box, max_up_step: f32, skip: f32, output: *[64]f32) !usize {
-    var count: usize = 0;
-    for (others) |value| count = stepEdges(value, base, max_up_step, skip, output, count);
+fn stepHeights(level: *const Level, query: Box, context: Context, others: *const Boxes, base: Box, max_up_step: f32, skip: f32, output: *Heights) !void {
+    output.clear();
+    for (0..others.len) |at| try stepEdges(others.at(at).*, base, max_up_step, skip, output);
     var shapes: Shapes = try .init(level, query, context);
     while (try shapes.next()) |shape| {
-        for (0..shape.boxes.count) |index| count = stepEdges(shape.get(index), base, max_up_step, skip, output, count);
+        for (0..shape.boxes.count) |index| try stepEdges(shape.get(index), base, max_up_step, skip, output);
     }
-    std.sort.insertion(f32, output[0..count], {}, std.sort.asc(f32));
-    return count;
 }
 
-/// The bottom and top of a box as heights above the base, those no higher than the step and new
-/// added after the `count` already held: how many are held then.
-fn stepEdges(value: Box, base: Box, max_up_step: f32, skip: f32, output: *[64]f32, held: usize) usize {
-    var count = held;
+/// The bottom and top of a box as heights above the base, those no higher than the step, each
+/// put in its place among the heights held, once.
+fn stepEdges(value: Box, base: Box, max_up_step: f32, skip: f32, output: *Heights) !void {
     for ([2]f64{ value.min[1], value.max[1] }) |coordinate| {
         const height: f32 = @floatCast(coordinate - base.min[1]);
         if (height < 0 or height == skip or height > max_up_step) continue;
-        if (std.mem.indexOfScalar(f32, output[0..count], height) != null) continue;
-        // Distinct edges below one step cannot run out in any block vanilla has.
-        assert(count < output.len);
-        output[count] = height;
-        count += 1;
+        var place = output.len;
+        while (place > 0 and output.at(place - 1).* > height) place -= 1;
+        if (place > 0 and output.at(place - 1).* == height) continue;
+        _ = try output.append(height);
+        var at = output.len - 1;
+        while (at > place) : (at -= 1) output.at(at).* = output.at(at - 1).*;
+        output.at(place).* = height;
     }
-    return count;
 }
 
 /// Entity.push(Entity)'s step apart: how far the entity at `there` moves from the one at `here`,
@@ -1078,8 +1120,10 @@ pub fn canDismountTo(level: *const Level, query: Box, context: Context) !bool {
 /// world border's outside within the box.
 pub fn noCollision(level: *const Level, query: Box, context: Context) !bool {
     if (try anyShape(level, query, context)) return false;
-    var found: [1]Box = undefined;
-    if ((try entityCollisions(level, query, context, &found)).len > 0) return false;
+    var room: [1]Box = undefined;
+    var found: Found = .{ .room = &room };
+    try entityCollisions(level, query, context, &found);
+    if (found.count > 0) return false;
     if (context.empty) return true;
     const border = borderFor(level, query, query) orelse return true;
     for (border) |side| if (side.intersects(query)) return false;
@@ -1106,7 +1150,7 @@ pub fn contextFreeBoxes(state: u16, x: i32, z: i32) game_data.physics.Boxes {
 
 /// Shapes.collide along Y against the shapes a query yields, as EntityType.getYOffset asks.
 pub fn collideVertical(level: *const Level, query: Box, context: Context, moving: Box, distance: f64) !f64 {
-    return collideAxis(level, query, context, &.{}, null, moving, 1, distance);
+    return collideAxis(level, query, context, &no_boxes, null, moving, 1, distance);
 }
 
 test "the world border stops a body near it and leaves the far ones alone" {

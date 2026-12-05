@@ -192,21 +192,20 @@ pub const EntityCollisions = struct {
         }
     };
 
-    fn gather(context: *anyopaque, world: u32, query: Box, mover: body.Context, output: []Box) anyerror![]Box {
+    fn gather(context: *anyopaque, world: u32, query: Box, mover: body.Context, output: *body.Found) anyerror!void {
         const self: *EntityCollisions = @ptrCast(@alignCast(context));
         // CollisionContext.empty has no entity: EntitySelector.CAN_BE_COLLIDED_WITH alone.
         const vehicle = mover.vehicle and !mover.empty;
         const kinds = if (vehicle) self.solid.with(self.pushable) else self.solid;
         const owned = self.deps.entities;
-        if (owned.places.space.countOf(kinds) == 0) return output[0..0];
+        if (owned.places.space.countOf(kinds) == 0) return;
         const Find = struct {
             collisions: *EntityCollisions,
             query: Box,
             vehicle: bool,
             mover: u32,
             root: u32,
-            output: []Box,
-            count: usize = 0,
+            output: *body.Found,
 
             fn visit(find: *@This(), entry: entities.space.Entry) anyerror!bool {
                 const collisions = find.collisions;
@@ -220,9 +219,7 @@ pub const EntityCollisions = struct {
                 };
                 const value = found orelse return false;
                 if (!value.intersects(find.query)) return false;
-                find.output[find.count] = value;
-                find.count += 1;
-                return find.count == find.output.len;
+                return find.output.add(value);
             }
         };
         const slot = if (mover.empty) body.no_slot else mover.slot;
@@ -235,6 +232,5 @@ pub const EntityCollisions = struct {
             .output = output,
         };
         try owned.places.space.each(world, .{ .min = query.min, .max = query.max }, kinds, &find, Find.visit);
-        return output[0..find.count];
     }
 };
