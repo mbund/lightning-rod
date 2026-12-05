@@ -1154,8 +1154,9 @@ pub const Streaming = struct {
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         defer self.deps.sessions.retryBackground(self.epoch);
         const turn = self.config.work.maximum(1) catch unreachable;
-        const produced = try self.produce();
-        const progressed = (try self.sendBatch(io, turn.operations)) or produced;
+        // A pass is cheap and a player may wait on it: tiles are made only once one has nothing to do.
+        const sent = try self.sendBatch(io, turn.operations);
+        const progressed = sent or try self.produce();
         self.waits_for_ticks.store(self.pending, .release);
         if (progressed) self.changed.set(io);
         return progressed;
@@ -1638,7 +1639,7 @@ pub const Streaming = struct {
                 break;
             }
             if (self.tile != null and !self.tile_watch.unchanged()) self.releaseTile();
-            if (selected == null and !setup_progress) try self.prepareSources(batch_limit);
+            if (selected == null and !setup_progress) progressed = try self.prepareSources(batch_limit) or progressed;
             if (selected == null) selected = self.nextTileColumn();
             if (self.tile == null and !setup_progress) {
                 for (0..self.background_players.count) |offset| {
@@ -3416,11 +3417,12 @@ pub const Streaming = struct {
         return learned;
     }
 
-    fn prepareSources(self: *Streaming, maximum_batches: usize) !void {
+    /// Answers whether a player's flood went on, so a pass that only did that is not idle.
+    fn prepareSources(self: *Streaming, maximum_batches: usize) !bool {
         assert(maximum_batches > 0 and maximum_batches <= batch_max);
         const cpu = self.cpu.sources.start();
         defer cpu.end();
-        if (!self.config.occlusion) return;
+        if (!self.config.occlusion) return false;
         var owner = self.geometry.active;
         if (owner == null) {
             while (self.source_players.count != 0) {
@@ -3436,7 +3438,7 @@ pub const Streaming = struct {
                 break;
             }
         }
-        const index = owner orelse return;
+        const index = owner orelse return false;
         const source = &self.sources[index];
         if (self.geometry.active == null) {
             const view = self.views[index];
@@ -3448,7 +3450,7 @@ pub const Streaming = struct {
                 self.source_players.remove(index);
                 self.refreshVisibility(index);
                 self.changed.set(self.io);
-                return;
+                return true;
             }
             if (source.origin == null or self.geometry.sourceInvalidated(index)) {
                 var required: [27]chunks.Section = undefined;
@@ -3456,7 +3458,7 @@ pub const Streaming = struct {
                 _ = try self.learnSources(requirements, index);
                 // Slow heads get rays from their head cell. Fast heads keep section-wide reuse.
                 source.origin = self.geometry.narrowSource(view.world, dimension.minimumSection(), dimension.sectionCount(), point, source.pace.precision(), &self.origin_scratch);
-                if (source.origin == null) return;
+                if (source.origin == null) return false;
             }
             {
                 const timing = self.cpu.visibility.start();
@@ -3466,7 +3468,7 @@ pub const Streaming = struct {
             source.origin = self.geometry.sourceSnapshot(index);
         }
         // What the flood learns is read, so the advances of a call bound it.
-        for (0..maximum_batches) |_| {
+        for (0..maximum_batches) |batch| {
             if (self.geometry.active == null) break;
             const advanced = evaluate: {
                 const timing = self.cpu.visibility.start();
@@ -3479,14 +3481,14 @@ pub const Streaming = struct {
                 if (learned.waiting) |column| self.flood_waiting = .{ .player = index, .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .demanded = true };
                 if (!learned.any) {
                     self.pending = true;
-                    return;
+                    return batch != 0;
                 }
             } else assert(advanced.progressed);
         }
         if (self.geometry.active != null) {
             self.pending = true;
             self.changed.set(self.io);
-            return;
+            return true;
         }
         const current = self.views[index];
         const point: [3]i32 = .{ current.eye_min[0], current.eye_max, current.eye_min[2] };
@@ -3498,6 +3500,7 @@ pub const Streaming = struct {
         } else source.origin = null;
         self.pending = true;
         self.changed.set(self.io);
+        return true;
     }
 
     fn advanceCursor(self: *Streaming, index: usize) void {
