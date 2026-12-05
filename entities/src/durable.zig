@@ -144,6 +144,8 @@ fn columnRange(prefix: u8, column: Column) struct { first: [13]u8, next: [13]u8 
 
 /// Columns that hold records, found among many in one turn of the store's keeper, each then read
 /// whole: most columns hold none, and a turn costs a wake and a wait however little it reads.
+/// Columns next to each other along z lie next to each other in the store, so a run of them is
+/// one range: a player's square is a range a row.
 pub fn Prefetch(comptime value_bytes: usize) type {
     return struct {
         const Self = @This();
@@ -161,25 +163,48 @@ pub fn Prefetch(comptime value_bytes: usize) type {
         pub fn load(self: *Self, table: records.Table, prefix: u8, columns: []const Column, comptime Context: type, context: *Context, comptime each: fn (*Context, Column, *Reader) anyerror!void) !void {
             var start: usize = 0;
             while (start < columns.len) {
-                const some = columns[start..@min(columns.len, start + batch)];
-                start += some.len;
+                var ends: [batch]usize = undefined;
+                var firsts: [batch]usize = undefined;
                 var cursors: [batch]records.ScanCursor = undefined;
                 var scans: [batch]records.Table.Scan = undefined;
-                for (some, 0..) |column, at| {
-                    const range = columnRange(prefix, column);
-                    @memcpy(self.afters[at][0..13], &range.first);
-                    self.befores[at] = range.next;
-                    self.entries[at] = .{ .key = &self.keys[at], .value = &self.values[at] };
-                    cursors[at] = .{ .after = &self.afters[at], .after_len = 13, .before = &self.befores[at] };
-                    scans[at] = .{ .cursor = &cursors[at], .output = self.entries[at..][0..1] };
+                var runs: usize = 0;
+                while (runs < batch and start < columns.len) : (runs += 1) {
+                    var end = start + 1;
+                    while (end < columns.len and nextAlongZ(columns[end - 1], columns[end])) end += 1;
+                    firsts[runs] = start;
+                    ends[runs] = end;
+                    @memcpy(self.afters[runs][0..13], &columnRange(prefix, columns[start]).first);
+                    self.befores[runs] = columnRange(prefix, columns[end - 1]).next;
+                    self.entries[runs] = .{ .key = &self.keys[runs], .value = &self.values[runs] };
+                    cursors[runs] = .{ .after = &self.afters[runs], .after_len = 13, .before = &self.befores[runs] };
+                    scans[runs] = .{ .cursor = &cursors[runs], .output = self.entries[runs..][0..1] };
+                    start = end;
                 }
-                try table.scanMany(scans[0..some.len]);
-                for (some, scans[0..some.len]) |column, scan| {
-                    if (scan.result.count == 0) continue;
-                    self.reader = .init(table, prefix, column);
-                    try each(context, column, &self.reader);
+                try table.scanMany(scans[0..runs]);
+                for (scans[0..runs], firsts[0..runs], ends[0..runs], 0..) |scan, first, end, at| {
+                    var found = scan.result.count;
+                    var index = first;
+                    while (found != 0) {
+                        // The first column of the rest of the run that holds records.
+                        const entry = self.entries[at];
+                        if (entry.key_len != key_bytes) return error.Corrupt;
+                        const holder = columnOf(entry.key[0..key_bytes]);
+                        while (index < end and !std.meta.eql(columns[index], holder)) index += 1;
+                        if (index == end) return error.Corrupt;
+                        self.reader = .init(table, prefix, holder);
+                        try each(context, holder, &self.reader);
+                        index += 1;
+                        if (index == end) break;
+                        @memcpy(self.afters[at][0..13], &columnRange(prefix, columns[index]).first);
+                        var rest: records.ScanCursor = .{ .after = &self.afters[at], .after_len = 13, .before = &self.befores[at] };
+                        found = (try table.scan(&rest, self.entries[at..][0..1])).count;
+                    }
                 }
             }
+        }
+
+        fn nextAlongZ(a: Column, b: Column) bool {
+            return a.world == b.world and a.x == b.x and @as(i64, a.z) + 1 == b.z;
         }
     };
 }
@@ -369,4 +394,68 @@ test "columns read a run at a time give each column's rows as reading it alone d
         total += found.len;
     }
     try std.testing.expectEqual(total, context.seen);
+}
+
+test "a square read a row at a time gives the columns holding records, in order, and none beside it" {
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/square", .{temporary.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    defer store.deinit();
+    const workspaces = try records.Workspaces.init(arena.allocator(), io, .{});
+    const table = records.Table.init(try store.openSpace("square"), workspaces.resources);
+    var random = std.Random.DefaultPrng.init(17);
+    // A square of 20 by 20 in key order, more columns than a batch, as an area hands them over.
+    const side = 20;
+    var columns: [side * side]Column = undefined;
+    for (&columns, 0..) |*column, at| column.* = .{ .world = 1, .x = @as(i32, @intCast(at / side)) - 10, .z = @as(i32, @intCast(at % side)) - 10 };
+    var holding: [side * side]bool = @splat(false);
+    var held: usize = 0;
+    for (columns, &holding) |column, *holds| {
+        if (random.random().uintLessThan(u8, 5) != 0) continue;
+        holds.* = true;
+        held += 1;
+        // Some with more rows than one scan takes.
+        for (0..1 + random.random().uintLessThan(usize, 20)) |row| try table.put(&key(3, column, row + 1), &@as([4]u8, @splat(@intCast(row))));
+    }
+    // Rows beside the square, on its rows and past its ends, of another world, and of another prefix.
+    for (0..side) |row| {
+        const x = @as(i32, @intCast(row)) - 10;
+        try table.put(&key(3, .{ .world = 1, .x = x, .z = -11 }, 1), &@as([4]u8, @splat(9)));
+        try table.put(&key(3, .{ .world = 1, .x = x, .z = side - 10 }, 1), &@as([4]u8, @splat(9)));
+        try table.put(&key(3, .{ .world = 2, .x = x, .z = 0 }, 1), &@as([4]u8, @splat(9)));
+        try table.put(&key(4, .{ .world = 1, .x = x, .z = 0 }, 1), &@as([4]u8, @splat(9)));
+    }
+    const Context = struct {
+        table: records.Table,
+        given: [side * side]Column = undefined,
+        count: usize = 0,
+
+        fn each(self: *@This(), column: Column, reader: *Prefetch(4).Reader) anyerror!void {
+            self.given[self.count] = column;
+            self.count += 1;
+            var alone: ColumnReader(4) = .init(self.table, 3, column);
+            var rows: [16]ColumnReader(4).Row = undefined;
+            var expected: [16]ColumnReader(4).Row = undefined;
+            while (true) {
+                const found = try reader.next(&rows);
+                const wanted = try alone.next(&expected);
+                try std.testing.expectEqual(wanted.len, found.len);
+                for (wanted, found) |a, b| try std.testing.expectEqual(a.id, b.id);
+                if (found.len == 0) return;
+            }
+        }
+    };
+    var reads = try arena.allocator().create(Prefetch(4));
+    var context: Context = .{ .table = table };
+    try reads.load(table, 3, &columns, Context, &context, Context.each);
+    try std.testing.expectEqual(held, context.count);
+    var next: usize = 0;
+    for (columns, holding) |column, holds| if (holds) {
+        try std.testing.expectEqual(column, context.given[next]);
+        next += 1;
+    };
 }
