@@ -100,6 +100,12 @@ pub const Queue = struct {
 
     const Run = struct { at: u32, end: u32 };
 
+    /// The most events a pool holds: each has at least its slot and its place in it, so no column
+    /// has more, whatever else they share it with.
+    pub fn most(pool: *const Pages.Pool) usize {
+        return pool.pageCount() * Pages.page_bytes / (@sizeOf(Slot) + @sizeOf(u64) + @sizeOf(u32));
+    }
+
     pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, rows: usize) !Queue {
         if (rows == 0 or rows > 1 << 24) return error.InvalidConfiguration;
         const self: Queue = .{

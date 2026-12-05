@@ -29,8 +29,6 @@ pub const Ticks = struct {
         memory: usize = 16 * 1024 * 1024,
         /// Ticks run in one game tick. Vanilla runs at most 65536.
         per_tick: u32 = 1 << 16,
-        /// Ticks one column may save.
-        column_events: u32 = 1 << 14,
         /// Kinds of tick that may be registered.
         kinds: u16 = 64,
     };
@@ -99,7 +97,7 @@ pub const Ticks = struct {
     dropped: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Ticks {
-        if (config.per_tick == 0 or config.column_events == 0 or config.kinds == 0) return error.InvalidConfiguration;
+        if (config.per_tick == 0 or config.kinds == 0) return error.InvalidConfiguration;
         const self = try allocator.create(Ticks);
         self.* = .{
             .deps = deps,
@@ -110,9 +108,13 @@ pub const Ticks = struct {
             .kinds = try allocator.alloc(KindEntry, config.kinds),
             .saved_kinds = try allocator.alloc(?Kind, config.kinds),
             .due = try allocator.alloc(Event, config.per_tick),
-            .record = try allocator.alloc(u8, header_bytes + @as(usize, config.column_events) * entry_bytes),
-            .pending = try allocator.alloc(queue.Pending, config.column_events),
+            .record = undefined,
+            .pending = undefined,
         };
+        // A column saves or reads at most what the memory holds, all of it its own.
+        const most = queue.Queue.most(&self.pool);
+        self.record = try allocator.alloc(u8, header_bytes + most * entry_bytes);
+        self.pending = try allocator.alloc(queue.Pending, most);
         self.queue = try .init(allocator, &self.pool, deps.domains.simulation.capacity());
         self.away = try .init(allocator, &self.pool);
         return self;
@@ -443,7 +445,7 @@ pub const Ticks = struct {
 
     fn save(self: *Ticks, row: u32, left: u64) !void {
         const count = self.queue.pending(row, self.pending);
-        if (count > self.pending.len) return error.ColumnTickCapacity;
+        assert(count <= self.pending.len);
         try self.write(self.queue.rows[row].column, self.pending[0..count], left);
         self.queue.rows[row].dirty = false;
     }

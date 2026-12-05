@@ -38,7 +38,7 @@ const World = struct {
         try self.plugin.rebuildIndexes();
         self.domains = try Domains.init(allocator, .{}, .{ .players = &self.plugin });
         const workspaces = try records.Workspaces.init(allocator, store.io, .{});
-        self.ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024, .per_tick = 64, .column_events = 64 }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id) });
+        self.ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024, .per_tick = 64 }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id) });
         self.recorder = .{ .owner = self.ticks };
         if (before) |name| _ = try self.ticks.register(name, .block, .init(Recorder, &self.recorder, Recorder.run));
         self.kind = try self.ticks.register("test:mark", .block, .init(Recorder, &self.recorder, Recorder.run));
