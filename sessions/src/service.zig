@@ -133,6 +133,10 @@ pub const Service = struct {
     batch: []Event,
     input_events: []const Event = &.{},
     tick_active: bool = false,
+    /// A tick's packets are published and the next has not begun, held under `publication`: what
+    /// the background publishes now is made from the tick that ended, so it goes straight out
+    /// after it, as a tick's end would splice it, instead of waiting for the next tick to end.
+    between_ticks: bool = false,
     published_since_flush: std.atomic.Value(usize) = .init(0),
     publication: std.Io.Mutex = .init,
     /// Which tick's state background work is made from: it rises as each tick ends.
@@ -496,6 +500,7 @@ pub const Service = struct {
                 error.OutputExhausted => if (self.role == .background) return error.Stale else return err,
                 else => return err,
             };
+            if (self.role == .background) self.owner.spliceBetweenTicks();
         }
 
         /// Consumes the packet. Compacts recipients to exactly those admitted.
@@ -760,6 +765,16 @@ pub const Service = struct {
                 };
             },
         };
+        if (role == .background) self.spliceBetweenTicks();
+    }
+
+    /// Holding `publication`: the background's packets go out now, when no tick is between them
+    /// and the tick they were made from.
+    fn spliceBetweenTicks(self: *Service) void {
+        if (!self.between_ticks or self.background.end == 0) return;
+        self.log.splice(&self.background);
+        _ = self.published_since_flush.fetchAdd(1, .release);
+        self.flushLocked();
     }
 
     fn publishPlain(self: *Service, role: staging_module.Staging.Role, packet: Plain) SendError!usize {
@@ -1034,6 +1049,7 @@ pub const Service = struct {
         self.publication.lockUncancelable(self.io);
         defer self.publication.unlock(self.io);
         self.flushLocked();
+        self.between_ticks = true;
         // With no worker whoever takes the packets lets go of them.
         if (self.owner == null) return;
         // What everyone was given goes, and whoever is too far behind for the next tick's room.
@@ -1167,6 +1183,11 @@ pub const Service = struct {
     pub fn beginTick(self: *Service) void {
         assert(!self.tick_active and self.staged_move == null);
         self.tick_active = true;
+        {
+            self.publication.lockUncancelable(self.io);
+            defer self.publication.unlock(self.io);
+            self.between_ticks = false;
+        }
         var count: usize = 0;
 
         var events: usize = 0;

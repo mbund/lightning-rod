@@ -1441,6 +1441,11 @@ const OutputTest = struct {
             };
             try std.testing.expectEqual(expected_count, count);
         }
+        // Between ticks it goes out at once, after the tick it was made from.
+        if (service.between_ticks) for (&self.clients) |*client| {
+            try client.expected.appendSlice(std.testing.allocator, client.background.items);
+            client.background.clearRetainingCapacity();
+        };
     }
 };
 
