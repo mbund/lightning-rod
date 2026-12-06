@@ -17,18 +17,14 @@ pub const empty: u16 = 0;
 const boxes_max = 32;
 
 /// Fills each state's class. Startup only: it compares shapes that share bounds cell by cell.
+/// Shapes and classes are numbered in the order their first state comes.
 pub fn classify(allocator: std.mem.Allocator, classes: []u16) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    // Distinct box lists by where they start in the box table, to a geometric shape.
-    var shape_of_list: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    // Shapes by their bounds, each bucket a chain of representatives.
-    var buckets: std.AutoHashMapUnmanaged([6]u64, u32) = .empty;
-    var representatives: std.ArrayList(struct { boxes: Boxes, next: ?u32 }) = .empty;
-    // A state's class is its shape and how that shape moves with position.
-    var class_of_key: std.AutoHashMapUnmanaged(struct { shape: u32, horizontal: u32, vertical: u32 }, u16) = .empty;
-    var class_count: u32 = 1;
+    // Each state with a shape: its box list, the bounds that list has, and how it moves.
+    const Shaped = struct { state: u16, boxes: Boxes, bounds: [6]u64, limits: [2]u32, list: u32 = 0, shape: u32 = 0 };
+    var shaped: std.ArrayList(Shaped) = .empty;
     for (classes, 0..) |*class, index| {
         const state: u16 = @intCast(index);
         var boxes = body.contextFreeBoxes(state, 0, 0);
@@ -38,32 +34,86 @@ pub fn classify(allocator: std.mem.Allocator, classes: []u16) !void {
             continue;
         }
         if (boxes.count > boxes_max) return error.ShapeTooComplex;
-        const list = try shape_of_list.getOrPut(scratch, boxes.offset);
-        if (!list.found_existing) {
-            const bucket = try buckets.getOrPut(scratch, boundsKey(boxes));
-            var found: ?u32 = null;
-            var at: ?u32 = if (bucket.found_existing) bucket.value_ptr.* else null;
-            while (at) |candidate| : (at = representatives.items[candidate].next) {
-                if (sameSpace(representatives.items[candidate].boxes, boxes)) {
-                    found = candidate;
-                    break;
-                }
-            }
-            list.value_ptr.* = found orelse made: {
-                const shape: u32 = @intCast(representatives.items.len);
-                try representatives.append(scratch, .{ .boxes = boxes, .next = if (bucket.found_existing) bucket.value_ptr.* else null });
-                bucket.value_ptr.* = shape;
-                break :made shape;
-            };
-        }
         const limits = physics.offsetLimits(state);
-        const key = try class_of_key.getOrPut(scratch, .{ .shape = list.value_ptr.*, .horizontal = @bitCast(limits[0]), .vertical = @bitCast(limits[1]) });
-        if (!key.found_existing) {
+        try shaped.append(scratch, .{ .state = state, .boxes = boxes, .bounds = boundsKey(boxes), .limits = .{ @bitCast(limits[0]), @bitCast(limits[1]) } });
+    }
+    const all = shaped.items;
+    // Distinct box lists, by where they start in the box table: a state's list is the first state
+    // with the same start.
+    const by_list = try scratch.alloc(u32, all.len);
+    for (by_list, 0..) |*at, index| at.* = @intCast(index);
+    std.sort.block(u32, by_list, all, struct {
+        fn before(items: []const Shaped, a: u32, b: u32) bool {
+            return items[a].boxes.offset < items[b].boxes.offset;
+        }
+    }.before);
+    for (by_list, 0..) |at, position| all[at].list = if (position > 0 and all[by_list[position - 1]].boxes.offset == all[at].boxes.offset) all[by_list[position - 1]].list else at;
+    // Lists by their bounds, so a list is compared only with those of the same bounds: each group
+    // keeps a chain of the shapes found in it, as their first lists came.
+    const firsts = try scratch.alloc(u32, all.len);
+    var list_count: usize = 0;
+    for (all, 0..) |item, at| if (item.list == at) {
+        firsts[list_count] = @intCast(at);
+        list_count += 1;
+    };
+    const by_bounds = try scratch.dupe(u32, firsts[0..list_count]);
+    std.sort.block(u32, by_bounds, all, struct {
+        fn before(items: []const Shaped, a: u32, b: u32) bool {
+            return std.mem.order(u64, &items[a].bounds, &items[b].bounds) == .lt;
+        }
+    }.before);
+    const group_of = try scratch.alloc(u32, all.len);
+    var groups: u32 = 0;
+    for (by_bounds, 0..) |at, position| {
+        if (position == 0 or !std.mem.eql(u64, &all[by_bounds[position - 1]].bounds, &all[at].bounds)) groups += 1;
+        group_of[at] = groups - 1;
+    }
+    const heads = try scratch.alloc(?u32, groups);
+    @memset(heads, null);
+    var representatives: std.ArrayList(struct { boxes: Boxes, next: ?u32 }) = .empty;
+    for (firsts[0..list_count]) |at| {
+        const group = group_of[at];
+        var found: ?u32 = null;
+        var candidate = heads[group];
+        while (candidate) |shape| : (candidate = representatives.items[shape].next) {
+            if (sameSpace(representatives.items[shape].boxes, all[at].boxes)) {
+                found = shape;
+                break;
+            }
+        }
+        all[at].shape = found orelse made: {
+            const shape: u32 = @intCast(representatives.items.len);
+            try representatives.append(scratch, .{ .boxes = all[at].boxes, .next = heads[group] });
+            heads[group] = shape;
+            break :made shape;
+        };
+    }
+    for (all) |*item| item.shape = all[item.list].shape;
+    // A state's class is its shape and how that shape moves with position, numbered as each first
+    // comes: sorted by class, each class takes the first state of it, and those firsts in order.
+    const Key = struct {
+        fn of(item: Shaped) [3]u32 {
+            return .{ item.shape, item.limits[0], item.limits[1] };
+        }
+    };
+    const by_class = try scratch.alloc(u32, all.len);
+    for (by_class, 0..) |*at, index| at.* = @intCast(index);
+    std.sort.block(u32, by_class, all, struct {
+        fn before(items: []const Shaped, a: u32, b: u32) bool {
+            return std.mem.order(u32, &Key.of(items[a]), &Key.of(items[b])) == .lt;
+        }
+    }.before);
+    const first_of = try scratch.alloc(u32, all.len);
+    for (by_class, 0..) |at, position| first_of[at] = if (position > 0 and std.mem.eql(u32, &Key.of(all[by_class[position - 1]]), &Key.of(all[at]))) first_of[by_class[position - 1]] else at;
+    const number = try scratch.alloc(u16, all.len);
+    var class_count: u32 = 1;
+    for (all, 0..) |item, at| {
+        if (first_of[at] == at) {
             if (class_count > std.math.maxInt(u16)) return error.TooManyShapeClasses;
-            key.value_ptr.* = @intCast(class_count);
+            number[at] = @intCast(class_count);
             class_count += 1;
         }
-        class.* = key.value_ptr.*;
+        classes[item.state] = number[first_of[at]];
     }
 }
 
