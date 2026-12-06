@@ -21,6 +21,7 @@ pub const Store = struct {
     breeding: Records(mob_state.Breeding),
     ageing: Records(mob_state.Ageing),
     hurt: Records(mob_state.Hurt),
+    effects: Records(mob_state.Effects),
 
     const Links = struct { parts: [parts.len]u32 = @splat(none) };
 

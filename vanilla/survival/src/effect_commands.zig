@@ -1,5 +1,6 @@
 //! The /effect command, as EffectCommands has it: give an effect for a time, at a strength,
-//! with or without particles, or clear one effect or all of them, of the players named.
+//! with or without particles, or clear one effect or all of them, of the players named, and of the
+//! other living entities a kind lets it reach.
 
 const std = @import("std");
 const game_data = @import("game_data");
@@ -9,6 +10,21 @@ const Players = @import("players").players.Players;
 const Random = @import("vanilla_content").random.Random;
 const effects = @import("effects.zig");
 const StatusEffects = @import("status_effects.zig").StatusEffects;
+
+/// What the command does to each target.
+pub const Change = union(enum) { give: effects.Instance, remove: u8, clear };
+
+/// How many entities a change reached, and how many it changed.
+pub const Reached = struct { targets: usize = 0, changed: usize = 0 };
+
+/// The living entities beside players a kind lets the command reach.
+pub const Others = struct {
+    context: *anyopaque,
+    /// The change to the entity with this uuid, null if the kind has none: whether it changed.
+    one: *const fn (context: *anyopaque, uuid: u128, change: Change) anyerror!?bool,
+    /// The change to every one of them in the world, as @e reaches them.
+    every: *const fn (context: *anyopaque, change: Change) anyerror!Reached,
+};
 
 pub const EffectCommands = struct {
     pub const id = "minecraft:effect_commands";
@@ -31,6 +47,7 @@ pub const EffectCommands = struct {
     deps: Dependencies,
     random: Random,
     targets: []usize,
+    others: ?Others = null,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*EffectCommands {
         const self = try allocator.create(EffectCommands);
@@ -56,6 +73,12 @@ pub const EffectCommands = struct {
         return self;
     }
 
+    /// The kind of other living entities the command reaches, which only one may be.
+    pub fn useOthers(self: *EffectCommands, others: Others) !void {
+        if (self.others != null) return error.DuplicateEffectTargets;
+        self.others = others;
+    }
+
     pub fn checkpoint(self: *EffectCommands, space: storage.Space) !void {
         try self.random.checkpoint(space);
     }
@@ -68,16 +91,10 @@ pub const EffectCommands = struct {
     }
 
     fn execute(self: *EffectCommands, context: commands.Context, args: Arguments) !void {
-        const count = try self.select(context, args.target orelse "@s");
-        if (count == 0) {
-            context.reply("No player was found");
-            return;
-        }
+        const target = args.target orelse "@s";
         const effect: ?u8 = if (args.effect) |name| effectOf(name) orelse return error.InvalidArgument else null;
-        var text: [160]u8 = undefined;
-        var changed: usize = 0;
-        switch (args.action) {
-            .give => {
+        const change: Change = switch (args.action) {
+            .give => give: {
                 const given = effect orelse return error.InvalidArgument;
                 const instant = game_data.physics.effect(given).instantaneous;
                 const duration: i32 = if (args.seconds) |seconds| duration: {
@@ -86,35 +103,78 @@ pub const EffectCommands = struct {
                     if (value < 1 or value > max_seconds) return error.InvalidArgument;
                     break :duration if (instant) value else value * 20;
                 } else if (instant) 1 else 600;
-                const hide = args.hide_particles orelse false;
-                for (self.targets[0..count]) |slot| {
-                    if (try self.deps.status_effects.add(slot, .{ .effect = given, .amplifier = args.amplifier orelse 0, .duration = duration, .visible = !hide })) changed += 1;
-                }
-                if (changed == 0) return context.reply("Unable to apply this effect (target is either immune to effects, or has something stronger)");
-                const name = game_data.physics.effect(given).name;
-                context.reply(if (count == 1)
-                    try std.fmt.bufPrint(&text, "Applied effect {s} to {s}", .{ name, self.nameOf(self.targets[0]) })
+                break :give .{ .give = .{ .effect = given, .amplifier = args.amplifier orelse 0, .duration = duration, .visible = !(args.hide_particles orelse false) } };
+            },
+            .clear => if (effect) |which| .{ .remove = which } else .clear,
+        };
+        const players = try self.select(context, target);
+        var reached: Reached = .{ .targets = players };
+        for (self.targets[0..players]) |slot| {
+            if (try self.applyTo(slot, change)) reached.changed += 1;
+        }
+        if (self.others) |others| {
+            if (std.mem.eql(u8, target, "@e")) {
+                const more = try others.every(others.context, change);
+                reached.targets += more.targets;
+                reached.changed += more.changed;
+            } else if (players == 0) if (try uuidOf(target)) |uuid| if (try others.one(others.context, uuid, change)) |changed| {
+                reached.targets += 1;
+                if (changed) reached.changed += 1;
+            };
+        }
+        if (reached.targets == 0) return context.reply("No entity was found");
+        // One target is named: a player by name, anything else as it was given.
+        const named = if (reached.targets == 1 and players == 1) self.nameOf(self.targets[0]) else target;
+        var text: [160]u8 = undefined;
+        switch (change) {
+            .give => |given| {
+                if (reached.changed == 0) return context.reply("Unable to apply this effect (target is either immune to effects, or has something stronger)");
+                const name = game_data.physics.effect(given.effect).name;
+                context.reply(if (reached.targets == 1)
+                    try std.fmt.bufPrint(&text, "Applied effect {s} to {s}", .{ name, named })
                 else
-                    try std.fmt.bufPrint(&text, "Applied effect {s} to {d} targets", .{ name, count }));
+                    try std.fmt.bufPrint(&text, "Applied effect {s} to {d} targets", .{ name, reached.targets }));
+            },
+            .remove => |which| {
+                if (reached.changed == 0) return context.reply("Target doesn't have the requested effect");
+                const name = game_data.physics.effect(which).name;
+                context.reply(if (reached.targets == 1)
+                    try std.fmt.bufPrint(&text, "Removed effect {s} from {s}", .{ name, named })
+                else
+                    try std.fmt.bufPrint(&text, "Removed effect {s} from {d} targets", .{ name, reached.targets }));
             },
             .clear => {
-                for (self.targets[0..count]) |slot| {
-                    const removed = if (effect) |which| try self.deps.status_effects.remove(slot, which) else try self.deps.status_effects.clear(slot);
-                    if (removed) changed += 1;
-                }
-                if (changed == 0) return context.reply(if (effect == null) "Target has no effects to remove" else "Target doesn't have the requested effect");
-                if (effect) |which| {
-                    const name = game_data.physics.effect(which).name;
-                    context.reply(if (count == 1)
-                        try std.fmt.bufPrint(&text, "Removed effect {s} from {s}", .{ name, self.nameOf(self.targets[0]) })
-                    else
-                        try std.fmt.bufPrint(&text, "Removed effect {s} from {d} targets", .{ name, count }));
-                } else context.reply(if (count == 1)
-                    try std.fmt.bufPrint(&text, "Removed every effect from {s}", .{self.nameOf(self.targets[0])})
+                if (reached.changed == 0) return context.reply("Target has no effects to remove");
+                context.reply(if (reached.targets == 1)
+                    try std.fmt.bufPrint(&text, "Removed every effect from {s}", .{named})
                 else
-                    try std.fmt.bufPrint(&text, "Removed every effect from {d} targets", .{count}));
+                    try std.fmt.bufPrint(&text, "Removed every effect from {d} targets", .{reached.targets}));
             },
         }
+    }
+
+    fn applyTo(self: *EffectCommands, slot: usize, change: Change) !bool {
+        return switch (change) {
+            .give => |instance| self.deps.status_effects.add(slot, instance),
+            .remove => |which| self.deps.status_effects.remove(slot, which),
+            .clear => self.deps.status_effects.clear(slot),
+        };
+    }
+
+    /// A target given as a uuid in its dashed form.
+    fn uuidOf(target: []const u8) !?u128 {
+        if (target.len != 36) return null;
+        var digits: [32]u8 = undefined;
+        var offset: usize = 0;
+        for (target, 0..) |byte, index| {
+            if (index == 8 or index == 13 or index == 18 or index == 23) {
+                if (byte != '-') return error.InvalidArgument;
+            } else {
+                digits[offset] = byte;
+                offset += 1;
+            }
+        }
+        return std.fmt.parseInt(u128, &digits, 16) catch error.InvalidArgument;
     }
 
     fn nameOf(self: *EffectCommands, slot: usize) []const u8 {
@@ -122,25 +182,12 @@ pub const EffectCommands = struct {
         return player.name[0..player.name_len];
     }
 
-    /// The players a target names: @s, @p, @r, @a, a name or a uuid.
+    /// The players a target names: @s, @p, @r, @a or @e, a name or a uuid.
     fn select(self: *EffectCommands, context: commands.Context, target: []const u8) !usize {
         const sender = self.deps.players.find(context.sender) orelse return error.InvalidArgument;
         const selector = target.len == 2 and target[0] == '@';
-        if (std.mem.startsWith(u8, target, "@") and (!selector or std.mem.indexOfScalar(u8, "aspr", target[1]) == null)) return error.InvalidArgument;
-        var uuid: ?u128 = null;
-        if (target.len == 36) {
-            var digits: [32]u8 = undefined;
-            var offset: usize = 0;
-            for (target, 0..) |byte, index| {
-                if (index == 8 or index == 13 or index == 18 or index == 23) {
-                    if (byte != '-') return error.InvalidArgument;
-                } else {
-                    digits[offset] = byte;
-                    offset += 1;
-                }
-            }
-            uuid = std.fmt.parseInt(u128, &digits, 16) catch return error.InvalidArgument;
-        }
+        if (std.mem.startsWith(u8, target, "@") and (!selector or std.mem.indexOfScalar(u8, "aeprs", target[1]) == null)) return error.InvalidArgument;
+        const uuid = try uuidOf(target);
         var count: usize = 0;
         var nearest: f64 = std.math.inf(f64);
         var candidates: u64 = 0;
@@ -179,7 +226,7 @@ pub const EffectCommands = struct {
     }
 
     fn suggestPlayers(self: *EffectCommands, context: commands.CompletionContext, output: *commands.Suggestions) void {
-        for ([_][]const u8{ "@a", "@p", "@r", "@s" }) |selector| if (std.mem.startsWith(u8, selector, context.prefix)) {
+        for ([_][]const u8{ "@a", "@e", "@p", "@r", "@s" }) |selector| if (std.mem.startsWith(u8, selector, context.prefix)) {
             output.add(.{ .text = selector }) catch return;
         };
         for (self.deps.players.activeSlots()) |index| {

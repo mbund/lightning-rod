@@ -12,15 +12,21 @@ const mob_equipment = @import("mob_equipment.zig");
 const mob_state = @import("mob.zig");
 const species_data = @import("species.zig");
 const Mobs = @import("mobs.zig").Mobs;
+const mob_effects = @import("mob_effects.zig");
 
 const Mob = mob_state.Mob;
 const Target = mob_state.Target;
 const EquipmentSlot = mob_state.EquipmentSlot;
 
 /// AttributeInstance.getValue: the species' base and what the items it holds and wears add, each
-/// in the slot it counts in, within the attribute's bounds.
-pub fn attribute(mobs: *Mobs, mob: Mob, which: species_data.Attribute, name: []const u8, maximum: f64) f64 {
-    var add: f64 = 0;
+/// in the slot it counts in, and its effects, within the attribute's bounds.
+pub fn attribute(mobs: *const Mobs, mob: Mob, which: species_data.Attribute, name: []const u8, maximum: f64) f64 {
+    return attributeAdding(mobs, mob, which, name, maximum, 0);
+}
+
+/// An attribute with one more modifier that adds, as powder snow's frost adds to speed.
+pub fn attributeAdding(mobs: *const Mobs, mob: Mob, which: species_data.Attribute, name: []const u8, maximum: f64, added: f64) f64 {
+    var add: f64 = added;
     var base_scale: f64 = 0;
     var total_scale: f64 = 1;
     for (std.enums.values(EquipmentSlot)) |slot| {
@@ -36,6 +42,7 @@ pub fn attribute(mobs: *Mobs, mob: Mob, which: species_data.Attribute, name: []c
             }
         }
     }
+    mob_effects.modifiers(mobs, mob, name, &add, &base_scale, &total_scale);
     const base = mobs.traits(mob.entity.species).attribute(which);
     return std.math.clamp((base + add) * (1 + base_scale) * total_scale, 0, maximum);
 }

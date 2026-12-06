@@ -12,6 +12,8 @@ const mob_combat = @import("mob_combat.zig");
 const armor = @import("vanilla_survival").armor;
 const Flags = @import("vanilla_survival").damage_types.Flags;
 const mob_state = @import("mob.zig");
+const mob_effects = @import("mob_effects.zig");
+const effect_ids = @import("vanilla_survival").effects.ids;
 const Mobs = @import("mobs.zig").Mobs;
 
 const Mob = mob_state.Mob;
@@ -22,6 +24,7 @@ pub fn hurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, amount: f32) !bool 
     if (mob.entity.removed) return false;
     if (flags.fire and mobs.traits(mob.entity.species).fire_immune) return false;
     if (!mob.alive()) return false;
+    if (flags.fire and mob_effects.has(mobs, mob, effect_ids.fire_resistance)) return false;
     // What a hurt changes the idle and resting paths do not follow: the mob takes its full tick.
     mobs.rouseMob(mob);
     mob.idle.no_action_time = 0;
@@ -69,13 +72,14 @@ pub fn hurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, amount: f32) !bool 
 }
 
 /// Animal.actuallyHurt ends love, then LivingEntity.actuallyHurt takes health after the armor
-/// and protection it wears. Mobs here have no effects or absorption.
+/// and protection it wears, resistance, and what absorption takes first.
 fn actuallyHurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, flags: Flags, amount: f32) !void {
     var value = amount;
     const traits = mobs.traits(mob.entity.species);
     // Armor and its enchantments come from what it wears, or its kind's own: a mob without either
     // takes the hit whole.
-    if (mob.gear.held() != 0 or traits.attribute(.armor) != 0 or traits.attribute(.armor_toughness) != 0) {
+    const armored = mob.gear.held() != 0 or traits.attribute(.armor) != 0 or traits.attribute(.armor_toughness) != 0;
+    if (armored) {
         // LivingEntity.getDamageAfterArmorAbsorb. A mob's armor does not wear, as Player's does.
         if (!flags.bypasses_armor) {
             const worn = armor.armorValue(mob_combat.attribute(mobs, mob, .armor, "minecraft:armor", 30));
@@ -86,17 +90,27 @@ fn actuallyHurt(mobs: *Mobs, mob: Mob, damage: mob_state.Damage, flags: Flags, a
             };
             value = armor.afterAbsorb(value, share);
         }
-        // LivingEntity.getDamageAfterMagicAbsorb, with no effects: the protection of what it wears.
-        if (!flags.bypasses_effects) {
-            if (value <= 0) {
-                value = 0;
-            } else if (!flags.bypasses_enchantments) {
-                const protection = try mobs.damageProtection(mob, damage.type);
-                if (protection > 0) value = armor.afterProtection(value, protection);
-            }
+    }
+    // LivingEntity.getDamageAfterMagicAbsorb: resistance, then the protection of what it wears.
+    if (!flags.bypasses_effects) {
+        if (mob_effects.amplifier(mobs, mob, effect_ids.resistance)) |level| if (!flags.bypasses_resistance) {
+            const share: f32 = @floatFromInt(25 - (@as(i32, level) + 1) * 5);
+            value = @max(value * share / 25.0, 0);
+        };
+        if (value <= 0) {
+            value = 0;
+        } else if (!flags.bypasses_enchantments and armored) {
+            const protection = try mobs.damageProtection(mob, damage.type);
+            if (protection > 0) value = armor.afterProtection(value, protection);
         }
     }
     mob.endLove();
+    // Absorption takes what it can first.
+    if (mob.part(.effects)) |part| {
+        const left = @max(value - part.absorption, 0);
+        part.absorption -= value - left;
+        value = left;
+    }
     if (value != 0) mob.living.health -= value;
 }
 

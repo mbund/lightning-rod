@@ -18,6 +18,8 @@ const hostile = @import("hostile.zig");
 const mob_equipment = @import("mob_equipment.zig");
 const effects = @import("block_effects.zig");
 const mob_state = @import("mob.zig");
+const mob_effects = @import("mob_effects.zig");
+const effect_ids = @import("vanilla_survival").effects.ids;
 const Mobs = @import("mobs.zig").Mobs;
 
 const Mob = mob_state.Mob;
@@ -58,7 +60,7 @@ fn restsInPlace(mob: Mob) bool {
 /// Rests after a tick that left the mob standing still on the ground, moving only as gravity
 /// pulls it into the floor, with nothing in or under it acting on it and no mob touching it.
 fn settle(mob: Mob, findings: Findings) void {
-    mob.motion.resting = !mob.entity.removed and mob.alive() and !findings.in_wall and !findings.blocks_acted and findings.touched == 0 and
+    mob.motion.resting = !mob.entity.removed and mob.alive() and mob.part(.effects) == null and !findings.in_wall and !findings.blocks_acted and findings.touched == 0 and
         mob.motion.on_ground and !mob.motion.horizontal_collision and std.meta.eql(mob.motion.position, mob.motion.old_position) and
         mob.motion.velocity[0] == 0 and mob.motion.velocity[2] == 0 and mob.motion.fall_distance == 0 and
         !mob.entity.touching_water and mob.entity.lava_height == 0 and !mob.entity.eye_in_water and
@@ -162,6 +164,7 @@ fn baseTick(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     if (!mob.alive()) mobs.tickDeath(mob);
     if (mob.living.last_hurt_by_player_time > 0) mob.living.last_hurt_by_player_time -= 1;
     targets.forget(mobs, mob);
+    try mob_effects.tick(mobs, mob);
     mob.idle.old_head_yaw = mob.idle.head_yaw;
     mob.idle.old_body_yaw = mob.idle.body_yaw;
     mob.motion.old_yaw = mob.motion.yaw;
@@ -261,6 +264,8 @@ fn aiStep(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     } else {
         mob.living.no_jump_delay = 0;
     }
+    // Slow falling and levitation keep a fall from counting.
+    if (mob_effects.has(mobs, mob, effect_ids.slow_falling) or mob_effects.has(mobs, mob, effect_ids.levitation)) mob.motion.fall_distance = 0;
     const input: [3]f32 = .{ mob.living.strafe, mob.living.vertical_input, mob.living.forward };
     if (!mob.control.no_ai) {
         // At rest with no input, travel pulls the mob into the floor and back as last tick.

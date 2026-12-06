@@ -16,6 +16,9 @@ const Movement = @import("mob.zig").Movement;
 const DamageType = @import("mob.zig").DamageType;
 const Mobs = @import("mobs.zig").Mobs;
 const Sound = @import("mobs.zig").Sound;
+const mob_effects = @import("mob_effects.zig");
+const mob_combat = @import("mob_combat.zig");
+const effect_ids = @import("vanilla_survival").effects.ids;
 
 const Box = body.Box;
 /// Debug builds still do what a skip would spare and check it found nothing.
@@ -143,8 +146,7 @@ pub fn onPosition(mobs: *Mobs, mob: Mob, depth: f32) ![3]i32 {
 fn checkFallDamage(mobs: *Mobs, mob: Mob, moved_y: f64, on_ground: bool, state: u16, position: [3]i32) !void {
     if (!mob.entity.touching_water) try updateWaterState(mobs, mob);
     if (on_ground and mob.motion.fall_distance > 0) {
-        const traits = mobs.traits(mob.entity.species);
-        const power = @max(0, mth.floor(mob.motion.fall_distance + 1.0e-6 - traits.attribute(.safe_fall_distance)));
+        const power = @max(0, mth.floor(mob.motion.fall_distance + 1.0e-6 - safeFallDistance(mobs, mob)));
         if (power > 0 and !game_data.physics.get(state).air) {
             var x = mob.motion.position[0];
             var z = mob.motion.position[2];
@@ -216,7 +218,7 @@ fn pointsUp(state: u16) bool {
 /// LivingEntity.causeFallDamage.
 fn causeFallDamage(mobs: *Mobs, mob: Mob, distance: f64, multiplier: f32, damage_type: DamageType) !void {
     const traits = mobs.traits(mob.entity.species);
-    const power = distance + 1.0e-6 - traits.attribute(.safe_fall_distance);
+    const power = distance + 1.0e-6 - safeFallDistance(mobs, mob);
     const damage = mth.floor(power * multiplier * traits.attribute(.fall_damage_multiplier));
     if (damage <= 0) return;
     mobs.playSound(mob, if (damage > 4) .generic_big_fall else .generic_small_fall, 1, 1);
@@ -381,8 +383,16 @@ pub fn travel(mobs: *Mobs, mob: Mob, input: [3]f32) !void {
     }
 }
 
+/// The safe_fall_distance attribute, which jump boost raises.
+fn safeFallDistance(mobs: *const Mobs, mob: Mob) f64 {
+    return mob_combat.attribute(mobs, mob, .safe_fall_distance, "minecraft:safe_fall_distance", 1024);
+}
+
+/// LivingEntity.getEffectiveGravity: slow falling caps it while the mob goes down.
 fn gravity(mobs: *Mobs, mob: Mob) f64 {
-    return mobs.traits(mob.entity.species).attribute(.gravity);
+    const base = mobs.traits(mob.entity.species).attribute(.gravity);
+    if (mob.motion.velocity[1] <= 0 and mob_effects.has(mobs, mob, effect_ids.slow_falling)) return @min(base, 0.01);
+    return base;
 }
 
 /// LivingEntity.travelInAir.
@@ -393,8 +403,11 @@ fn travelInAir(mobs: *Mobs, mob: Mob, input: [3]f32) !void {
     const drag = friction * 0.91;
     const velocity = try relativeFriction(mobs, mob, input, friction);
     var vertical = velocity[1];
-    // The chunk under a ticking mob is always loaded on the server.
-    vertical -= gravity(mobs, mob);
+    // Levitation lifts the mob toward its speed, else gravity pulls: the chunk under a ticking
+    // mob is always loaded on the server.
+    if (mob_effects.amplifier(mobs, mob, effect_ids.levitation)) |strength| {
+        vertical += (0.05 * @as(f64, @floatFromInt(@as(i32, strength) + 1)) - velocity[1]) * 0.2;
+    } else vertical -= gravity(mobs, mob);
     mob.motion.velocity = .{ velocity[0] * drag, vertical * @as(f64, @as(f32, 0.98)), velocity[2] * drag };
 }
 
@@ -502,7 +515,7 @@ pub fn isFree(mobs: *Mobs, mob: Mob, offset: [3]f64) !bool {
 /// LivingEntity.jumpFromGround, for mobs that never sprint.
 pub fn jumpFromGround(mobs: *Mobs, mob: Mob) !void {
     const traits = mobs.traits(mob.entity.species);
-    const power: f32 = @as(f32, @floatCast(traits.attribute(.jump_strength))) * try blockJumpFactor(mobs, mob);
+    const power: f32 = @as(f32, @floatCast(traits.attribute(.jump_strength))) * try blockJumpFactor(mobs, mob) + mob_effects.jumpBoostPower(mobs, mob);
     if (power <= 1.0e-5) return;
     mob.motion.velocity[1] = @max(@as(f64, power), mob.motion.velocity[1]);
     mob.entity.has_impulse = true;

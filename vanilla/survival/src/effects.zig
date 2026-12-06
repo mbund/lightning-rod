@@ -37,6 +37,7 @@ pub const ids = struct {
     pub const levitation = id("minecraft:levitation");
     pub const slow_falling = id("minecraft:slow_falling");
     pub const conduit_power = id("minecraft:conduit_power");
+    pub const jump_boost = id("minecraft:jump_boost");
 
     fn id(comptime name: []const u8) u8 {
         @setEvalBranchQuota(100_000);

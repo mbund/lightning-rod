@@ -41,6 +41,8 @@ const goals = @import("goals.zig");
 const senses = @import("senses.zig");
 const climate = @import("climate.zig");
 const mob_combat = @import("mob_combat.zig");
+const mob_effects = @import("mob_effects.zig");
+const survival_effects = @import("vanilla_survival").effects;
 const custom_data = @import("vanilla_content").custom_data;
 const inventories = @import("inventories");
 const Lighting = @import("terrain").lighting.Lighting;
@@ -168,6 +170,8 @@ pub const Mobs = struct {
         block_edits: *BlockEdits,
         /// What hurts players, as cramming does.
         damage: *PlayerDamage,
+        /// The /effect command, which reaches mobs too where the server has it.
+        effect_commands: ?*@import("vanilla_survival").effect_commands.EffectCommands = null,
     };
 
     deps: Dependencies,
@@ -187,6 +191,16 @@ pub const Mobs = struct {
     tallest: f64,
     /// Mobs' rare parts, behind their rows' links.
     extras: mob_extras.Store,
+    /// Mobs' effects, each chain behind its mob's effects part.
+    effect_store: survival_effects.Store,
+    /// What the last change to any mob's effects showed it as, never 0 once one did.
+    effect_looks: u32 = 0,
+    /// Room for one mob's effects row.
+    effect_row: *[mob_effects.max_row_bytes]u8,
+    /// By species, the entity type tags its effects read: inverted_healing_and_harm and
+    /// ignores_poison_and_regen.
+    inverted: [max_species]bool = @splat(false),
+    ignores_poison: [max_species]bool = @splat(false),
     /// Mobs in memory, by their directory slots.
     active: entities.pool.IndexSet,
     /// Every mob's slot in the order replication sends them, as `collectOrder` last found.
@@ -319,6 +333,8 @@ pub const Mobs = struct {
             .tallest = 0,
             .active = try .init(allocator, pool),
             .extras = try .init(allocator, pool),
+            .effect_store = try .init(allocator, pool),
+            .effect_row = try allocator.create([mob_effects.max_row_bytes]u8),
             .ordered = try .init(allocator, pool),
             .blocks = deps.levels.blocks,
             .windows = try allocator.alloc(KeptWindow, config.windows),
@@ -357,6 +373,7 @@ pub const Mobs = struct {
         try deps.entities.addTicker(.init(Mobs, self, .{}, entities.Entities.run_max));
         self.column_reads = try allocator.create(entities.durable.Prefetch(encoded_size));
         try deps.entities.addColumnHolder(.init(Mobs, self, loadColumns, unloadColumns));
+        if (deps.effect_commands) |effect_commands| try effect_commands.useOthers(mob_effects.commandTargets(self));
         try deps.collisions.register(.of(&.{Players.entityKind()}), .{ .context = self, .pushable = playerPushable, .pickable = playerPickable, .living = playerPickable, .position = playerPosition });
         return self;
     }
@@ -587,6 +604,7 @@ pub const Mobs = struct {
             try self.forgetRecord(index, entity);
             try self.forgetGear(mob);
         }
+        if (mob.part(.effects)) |part| self.effect_store.clear(&part.head);
         self.active.remove(index);
         self.extras.free(self.rows.ref(index).field("extras"));
         self.rows.remove(index);
@@ -1355,7 +1373,37 @@ pub const Mobs = struct {
     fn readTags(self: *Mobs) !void {
         const tags = &self.deps.items.deps.definitions.tags;
         for (self.allSpecies(), 0..) |known, index| self.food_tags[index] = tags.find(known.definition.food_tag);
+        try self.readEffectTags();
         try self.readClimates();
+    }
+
+    /// The entity type tags effects read, by species: EntityTypeTags.INVERTED_HEALING_AND_HARM and
+    /// IGNORES_POISON_AND_REGEN.
+    fn readEffectTags(self: *Mobs) !void {
+        self.inverted = @splat(false);
+        self.ignores_poison = @splat(false);
+        const registry = self.deps.client.client.get("minecraft:entity_type") orelse return;
+        const inverted = registry.tags.find("minecraft:inverted_healing_and_harm");
+        const ignores = registry.tags.find("minecraft:ignores_poison_and_regen");
+        for (self.allSpecies(), 0..) |known, index| {
+            if (inverted) |tag| self.inverted[index] = registry.tags.contains(tag, known.entity_type);
+            if (ignores) |tag| self.ignores_poison[index] = registry.tags.contains(tag, known.entity_type);
+        }
+    }
+
+    pub fn invertedHealAndHarm(self: *const Mobs, species: Species) bool {
+        return self.inverted[@backingInt(species)];
+    }
+
+    pub fn ignoresPoisonAndRegen(self: *const Mobs, species: Species) bool {
+        return self.ignores_poison[@backingInt(species)];
+    }
+
+    /// A new look for a mob whose effects changed what they show.
+    pub fn nextEffectLook(self: *Mobs) u32 {
+        self.effect_looks +%= 1;
+        if (self.effect_looks == 0) self.effect_looks = 1;
+        return self.effect_looks;
     }
 
     pub fn damageFlags(self: *const Mobs, damage_type: mob_state.DamageType) damage_types.Flags {
@@ -2184,7 +2232,7 @@ pub const Mobs = struct {
         writer.writeInt(i32, if (mob.rare.ageing) |ageing| ageing.forced_age else 0, .little) catch unreachable;
         writer.writeInt(i32, breeding.in_love, .little) catch unreachable;
         writer.writeInt(u128, breeding.love_cause orelse 0, .little) catch unreachable;
-        writer.writeByte(@as(u8, @intFromBool(breeding.love_cause != null)) | @as(u8, @intFromBool(mob.control.persistence_required)) << 1 | @as(u8, @intFromBool(mob.control.left_handed)) << 2 | @as(u8, @intFromBool(mob.control.no_ai)) << 3) catch unreachable;
+        writer.writeByte(@as(u8, @intFromBool(breeding.love_cause != null)) | @as(u8, @intFromBool(mob.control.persistence_required)) << 1 | @as(u8, @intFromBool(mob.control.left_handed)) << 2 | @as(u8, @intFromBool(mob.control.no_ai)) << 3 | @as(u8, @intFromBool(mob.rare.effects != null)) << 4) catch unreachable;
         writer.writeInt(u64, @bitCast(mob.living.follow_range_bonus), .little) catch unreachable;
         writer.writeByte(mob.kin.bytes[0]) catch unreachable;
         writer.writeInt(u64, mob.idle.random.state(), .little) catch unreachable;
@@ -2276,6 +2324,8 @@ pub const Mobs = struct {
                 },
                 .rare = .{
                     .ageing = if (forced_age != 0) .{ .forced_age = forced_age } else null,
+                    // Read from their own row once found.
+                    .effects = if (flags & 16 != 0) .{ .head = survival_effects.none, .look = 0 } else null,
                     .breeding = if (in_love != 0 or flags & 1 != 0) .{ .in_love = in_love, .love_cause = if (flags & 1 != 0) love_cause else null } else null,
                 },
                 .kin = kin,
@@ -2290,6 +2340,7 @@ pub const Mobs = struct {
         const saved = try decode(entity, bytes);
         var state = saved.state;
         state.entity.species = self.speciesOfType(saved.entity_type) orelse return error.UnknownSpecies;
+        if (state.rare.effects != null) state.rare.effects = try self.loadEffects(state.entity.uuid);
         // What it holds, by kind, from the stacks the inventories keep for it.
         for (&state.gear.kinds, 0..) |*kind, at| {
             if (kind.* == 0) continue;
@@ -2314,7 +2365,7 @@ pub const Mobs = struct {
 
     /// Where a mob's record lies in the store, once it has been saved, and what it said there
     /// but for its random state.
-    const Stored = struct { column: entities.Column = .{ .world = 0, .x = 0, .z = 0 }, kept: bool = false, said: u64 = 0 };
+    const Stored = struct { column: entities.Column = .{ .world = 0, .x = 0, .z = 0 }, kept: bool = false, said: u64 = 0, effects_kept: bool = false };
 
     /// Where a record's random state lies. A mob rolls it nearly every tick, so a change of it
     /// alone writes nothing: vanilla keeps none, and after a restart the mob goes on from the one
@@ -2361,7 +2412,7 @@ pub const Mobs = struct {
         if (self.deps.worlds.get(restored.motion.world) == null) return error.CorruptMob;
         _ = try self.insert(restored);
         const record: *const [encoded_size]u8 = value[0..encoded_size];
-        self.trackingOf(self.slotOf(entity).?).stored = .{ .column = column, .kept = true, .said = said(record) };
+        self.trackingOf(self.slotOf(entity).?).stored = .{ .column = column, .kept = true, .said = said(record), .effects_kept = restored.rare.effects != null };
     }
 
     /// A column left memory: its mobs are saved under it and go, told to their viewers as gone
@@ -2395,6 +2446,7 @@ pub const Mobs = struct {
 
     /// A mob's record put under the column it stands in, the one it left behind removed.
     fn save(self: *Mobs, batch: *entities.durable.Batch(encoded_size), index: u32, state: *const MobState) !void {
+        try self.saveEffects(index, state);
         const here = entities.space.columnOf(state.motion.world, state.motion.position);
         const stored = &self.trackingOf(index).stored;
         const record = encode(state, self.traits(state.entity.species).entity_type);
@@ -2406,9 +2458,47 @@ pub const Mobs = struct {
         stored.* = .{ .column = here, .kept = true, .said = now };
     }
 
+    /// A mob's effects are kept apart from its record, by its uuid, as long as it has any: they
+    /// count down every tick, so they are written at every save.
+    const effects_prefix = 4;
+
+    fn effectsKey(uuid: u128) [17]u8 {
+        var key: [17]u8 = undefined;
+        key[0] = effects_prefix;
+        std.mem.writeInt(u128, key[1..17], uuid, .big);
+        return key;
+    }
+
+    fn saveEffects(self: *Mobs, index: u32, state: *const MobState) !void {
+        const stored = &self.trackingOf(index).stored;
+        const part = state.rare.effects orelse {
+            if (stored.effects_kept) try self.forgetEffects(index);
+            return;
+        };
+        const key = effectsKey(state.entity.uuid);
+        try self.table.putBatch(&.{.{ .key = &key, .value = mob_effects.encodeRow(self, part, self.effect_row) }});
+        stored.effects_kept = true;
+    }
+
+    fn forgetEffects(self: *Mobs, index: u32) !void {
+        const stored = &self.trackingOf(index).stored;
+        const key = effectsKey(self.rows.ref(index).field("entity").uuid);
+        try self.table.putBatch(&.{.{ .key = &key, .value = null }});
+        stored.effects_kept = false;
+    }
+
+    /// The effects a mob's record says it has, read back into the store.
+    fn loadEffects(self: *Mobs, uuid: u128) !mob_state.Effects {
+        const key = effectsKey(uuid);
+        var length: [1]?usize = undefined;
+        try self.table.getBatch(&.{.{ .key = &key, .destination = self.effect_row }}, &length);
+        return mob_effects.decodeRow(self, self.effect_row[0..(length[0] orelse return error.CorruptMob)]);
+    }
+
     /// A removed mob's record goes from the store, if it has one.
     fn forgetRecord(self: *Mobs, index: u32, entity: u64) !void {
         const stored = &self.trackingOf(index).stored;
+        if (stored.effects_kept) try self.forgetEffects(index);
         if (!stored.kept) return;
         var batch: entities.durable.Batch(encoded_size) = .{ .table = self.table };
         try batch.delete(entities.durable.key(record_prefix, stored.column, entity));
@@ -2456,7 +2546,7 @@ test "mob records round trip" {
         .living = .{
             .health = 7.5,
         },
-        .rare = .{ .breeding = .{ .in_love = 30, .love_cause = 99 } },
+        .rare = .{ .breeding = .{ .in_love = 30, .love_cause = 99 }, .effects = .{ .head = survival_effects.none, .look = 1 } },
         .kin = .{ .bytes = .{ 2, 0x13, 0, 7 } },
     };
     _ = random.nextInt();
@@ -2473,6 +2563,11 @@ test "mob records round trip" {
     try std.testing.expectEqual(original.living.health, decoded.living.health);
     try std.testing.expectEqual(original.rare.breeding.?.love_cause, decoded.rare.breeding.?.love_cause);
     try std.testing.expectEqual(original.idle.random.state(), decoded.idle.random.state());
+    // Effects are only marked in the record: their own row holds them.
+    try std.testing.expect(decoded.rare.effects != null);
+    var plain = original;
+    plain.rare.effects = null;
+    try std.testing.expect((try Mobs.decode(5, &Mobs.encode(&plain, sheep_type))).state.rare.effects == null);
 }
 
 test "mobs draw UUIDs of their own across restarts" {

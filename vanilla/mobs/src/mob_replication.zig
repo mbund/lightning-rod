@@ -13,6 +13,8 @@ const mobs_module = @import("mobs.zig");
 const Mobs = mobs_module.Mobs;
 const species_data = @import("species.zig");
 const mob_equipment = @import("mob_equipment.zig");
+const mob_effects = @import("mob_effects.zig");
+const EffectLook = @import("players").player_state.EffectLook;
 const item_packets = @import("vanilla_items").item_packets;
 const wire = @import("wire_1_21_5");
 
@@ -23,13 +25,18 @@ const Mob = mob_state.Mob;
 /// the entries its species declares, each kept as it differs from the entry's default, so a fresh
 /// entity's zero is the species' default too.
 const MobData = struct {
-    burning: bool = false,
+    /// Entity's flags: on fire, invisible and glowing.
+    flags: u8 = 0,
     air: i32 = 300,
     dying: bool = false,
     ticks_frozen: i32 = 0,
     /// LivingEntity's flags: using an item, and with the off hand.
     living_flags: u8 = 0,
     health: f32 = 1,
+    /// What its effects last showed it as, the swirl and its ambience written from them.
+    look: u32 = 0,
+    /// LivingEntity.DATA_EFFECT_AMBIENCE_ID.
+    ambient: bool = false,
     /// Mob's flags: no AI, left handed, aggressive.
     mob_flags: u8 = 0,
     baby: bool = false,
@@ -38,11 +45,14 @@ const MobData = struct {
     second: u8 = 0,
 
     fn of(mobs: *const Mobs, mob: Mob) MobData {
+        const effects = mob.part(.effects);
         var own: [2]u8 = .{ 0, 0 };
         const entries = mobs.traits(mob.entity.species).definition.data;
         for (entries, own[0..entries.len]) |entry, *value| value.* = mob.kin.bytes[entry.kin] ^ entry.default;
         return .{
-            .burning = mob.entity.fire_ticks > 0,
+            .flags = @as(u8, @intFromBool(mob.entity.fire_ticks > 0)) | (if (effects) |part| @as(u8, @intFromBool(part.invisible)) << 5 | @as(u8, @intFromBool(part.glowing)) << 6 else 0),
+            .look = if (effects) |part| part.look else 0,
+            .ambient = if (effects) |part| part.ambient else false,
             .air = mob.living.air_supply,
             .dying = !mob.alive(),
             .ticks_frozen = mob.entity.ticks_frozen,
@@ -107,6 +117,7 @@ pub const MobReplication = struct {
                 .body = body,
                 .identity = identity,
                 .equipment = equipment,
+                .data_bytes = dataBytes,
                 // A client eases a mob toward what it is sent, and its AI is the server's alone.
                 .client = .{ .unpredictable = .{ .update_interval = traits.update_interval, .track_deltas = traits.track_deltas } },
             });
@@ -218,12 +229,18 @@ const Reading = union(enum) {
 /// The entity data packet's entries for a mob. 26.1 put age_locked before the species' own data,
 /// which moved it from index 17 to 18.
 fn writeData(self: *MobReplication, entries: *entity_sync.Entries, data: MobData, changes: Sync.DataChanges) !void {
-    if (changes.contains(.burning)) try entries.putByte(0, if (data.burning) 1 else 0);
+    if (changes.contains(.flags)) try entries.putByte(0, @bitCast(data.flags));
     if (changes.contains(.air)) try entries.putInt(1, data.air);
     if (changes.contains(.dying)) try entries.putPose(6, if (data.dying) 7 else 0);
     if (changes.contains(.ticks_frozen)) try entries.putInt(7, data.ticks_frozen);
     if (changes.contains(.living_flags)) try entries.putByte(8, @bitCast(data.living_flags));
     if (changes.contains(.health)) try entries.putFloat(9, data.health);
+    if (changes.contains(.look)) {
+        // LivingEntity's effect particles, as its effects show now.
+        const shown = mob_effects.look(self.deps.mobs, try self.deps.mobs.inSlot(entries.slot));
+        try entries.putParticles(&shown);
+    }
+    if (changes.contains(.ambient)) try entries.putBoolean(11, data.ambient);
     if (changes.contains(.mob_flags)) try entries.putByte(15, @bitCast(data.mob_flags));
     if (changes.contains(.baby)) try entries.putBoolean(16, data.baby);
     // Whose entries they are, by the entity's own species.
@@ -240,6 +257,12 @@ fn writeData(self: *MobReplication, entries: *entity_sync.Entries, data: MobData
             .cow_variant => try entries.putCowVariant(key, value),
         }
     }
+}
+
+/// Room for a mob's data: more for one with effects, whose swirl may be long.
+fn dataBytes(self: *MobReplication, slot: u32) usize {
+    const extras = self.deps.mobs.rows.ref(slot).field("extras").*;
+    return if (extras == @import("extras.zig").none) 256 else 256 + EffectLook.max_particle_bytes * @typeInfo(@FieldType(EffectLook, "particles")).array.len + 8;
 }
 
 fn identity(self: *MobReplication, _: u32) Sync.Identity {

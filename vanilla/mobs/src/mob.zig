@@ -358,9 +358,22 @@ pub const Ageing = struct { forced_age: i32 = 0, forced_age_timer: i32 = 0 };
 /// LivingEntity.lastDamageSource and lastDamageStamp, until forgotten.
 pub const Hurt = struct { damage: Damage, stamp: i64 };
 
+/// LivingEntity.activeEffects: the head of the mob's chain in the mobs' effect store, and
+/// LivingEntity.absorptionAmount, which only absorption gives. `look` rises with every change to
+/// what they show, which its data sends, and the flags are what they show of it.
+pub const Effects = struct {
+    head: u32,
+    look: u32,
+    invisible: bool = false,
+    glowing: bool = false,
+    /// Whether every particle it shows is ambient, as LivingEntity.DATA_EFFECT_AMBIENCE_ID says.
+    ambient: bool = false,
+    absorption: f32 = 0,
+};
+
 /// A mob's rare parts: state that matters to few mobs at a time, kept apart from the groups every
 /// mob has, each only while it is there.
-pub const Part = enum { focus, follow, breeding, ageing, hurt };
+pub const Part = enum { focus, follow, breeding, ageing, hurt, effects };
 
 pub fn PartType(comptime part: Part) type {
     return switch (part) {
@@ -369,6 +382,7 @@ pub fn PartType(comptime part: Part) type {
         .breeding => Breeding,
         .ageing => Ageing,
         .hurt => Hurt,
+        .effects => Effects,
     };
 }
 
@@ -379,6 +393,7 @@ pub const Rare = struct {
     breeding: ?Breeding = null,
     ageing: ?Ageing = null,
     hurt: ?Hurt = null,
+    effects: ?Effects = null,
 };
 
 /// Where a mob's rare parts are: behind its row's link in the mobs' extras, or in a copy.

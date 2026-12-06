@@ -11,6 +11,7 @@ const navigation = @import("navigation.zig");
 const pathfinding = @import("pathfinding.zig");
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
+const mob_combat = @import("mob_combat.zig");
 
 const Mob = mob_state.Mob;
 
@@ -55,7 +56,7 @@ fn rotlerp(angle: f32, target: f32, limit: f32) f32 {
 }
 
 pub fn movementSpeed(mobs: *const Mobs, mob: Mob) f64 {
-    return @max(0, mobs.traits(mob.entity.species).attribute(.movement_speed) + mob.living.frost_speed);
+    return mob_combat.attributeAdding(mobs, mob, .movement_speed, "minecraft:movement_speed", 1024, mob.living.frost_speed);
 }
 
 /// MoveControl.tick.
