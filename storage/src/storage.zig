@@ -274,17 +274,7 @@ pub const Scope = struct {
 };
 
 pub const Resources = struct {
-    const CacheKey = struct {
-        token: u64,
-        id: u64,
-
-        fn of(self: CacheKey) u128 {
-            return @as(u128, self.token) << 64 | self.id;
-        }
-    };
-    const IndexPages = system.Pages(64 * 1024);
-    /// Cached pages by store and page, as many as the cache has slots.
-    const CacheIndex = system.Sorted(IndexPages, u128, usize);
+    const CacheKey = struct { token: u64, id: u64 };
     pub const Configuration = struct { cache_pages: usize = 64, readers: usize = 2, io_mode: backend.Mode = .uring };
     const Reader = struct {
         filesystem: backend.Io,
@@ -313,9 +303,7 @@ pub const Resources = struct {
     buffers: *Store.Buffers,
     maintenance: *Store.MaintenanceBuffers,
     cache: []Store.CachedPage,
-    /// The index's pages, made once with room for every slot.
-    cache_pool: *IndexPages.Pool,
-    cache_index: CacheIndex,
+    cache_index: std.AutoArrayHashMapUnmanaged(CacheKey, usize) = .empty,
     oldest: ?usize = null,
     newest: ?usize = null,
     readers: []Reader,
@@ -341,12 +329,9 @@ pub const Resources = struct {
         errdefer allocator.destroy(maintenance);
         const cache = try allocator.alloc(Store.CachedPage, config.cache_pages);
         errdefer allocator.free(cache);
-        const cache_pool = try allocator.create(IndexPages.Pool);
-        errdefer allocator.destroy(cache_pool);
-        cache_pool.* = try .init(allocator, CacheIndex.pagesFor(config.cache_pages) * IndexPages.page_bytes);
-        errdefer cache_pool.deinit(allocator);
-        var cache_index: CacheIndex = try .init(allocator, cache_pool);
+        var cache_index: std.AutoArrayHashMapUnmanaged(CacheKey, usize) = .empty;
         errdefer cache_index.deinit(allocator);
+        try cache_index.ensureTotalCapacity(allocator, std.math.cast(u32, config.cache_pages) orelse return error.InvalidArgument);
         const frames = try allocator.alignedAlloc(format.Frame, .@"64", config.cache_pages + batch_size);
         errdefer allocator.free(frames);
         for (cache, frames[0..cache.len], 0..) |*entry, *frame, index| entry.* = .{
@@ -370,7 +355,7 @@ pub const Resources = struct {
             reader.used = false;
             initialized += 1;
         }
-        self.* = .{ .allocator = allocator, .io = io, .buffers = buffers, .maintenance = maintenance, .cache = cache, .cache_pool = cache_pool, .cache_index = cache_index, .oldest = 0, .newest = cache.len - 1, .frames = frames, .readers = readers, .io_mode = config.io_mode };
+        self.* = .{ .allocator = allocator, .io = io, .buffers = buffers, .maintenance = maintenance, .cache = cache, .cache_index = cache_index, .oldest = 0, .newest = cache.len - 1, .frames = frames, .readers = readers, .io_mode = config.io_mode };
         return self;
     }
 
@@ -387,8 +372,6 @@ pub const Resources = struct {
         allocator.free(self.readers);
         allocator.free(self.frames);
         self.cache_index.deinit(allocator);
-        self.cache_pool.deinit(allocator);
-        allocator.destroy(self.cache_pool);
         allocator.free(self.cache);
         allocator.destroy(self.maintenance);
         allocator.destroy(self.buffers);
@@ -396,7 +379,12 @@ pub const Resources = struct {
     }
 
     pub fn memoryBytes(self: *const Resources) usize {
-        const index_bytes = @sizeOf(IndexPages.Pool) + self.cache_pool.memory.len + self.cache_pool.free.len * @sizeOf(u32) + self.cache_index.tableBytes();
+        const Entries = @TypeOf(self.cache_index.entries);
+        var index_bytes = Entries.capacityInBytes(self.cache_index.entries.capacity);
+        if (self.cache_index.index_header) |header| {
+            const word_bytes: usize = if (header.bit_index <= 8) 1 else if (header.bit_index <= 16) 2 else 4;
+            index_bytes += @sizeOf(@TypeOf(header.*)) + (@as(usize, 1) << @intCast(header.bit_index)) * 2 * word_bytes;
+        }
         return self.readers.len * @sizeOf(Reader) + @sizeOf(Resources) + @sizeOf(Store.Buffers) + @sizeOf(Store.MaintenanceBuffers) + self.cache.len * @sizeOf(Store.CachedPage) + self.frames.len * @sizeOf(format.Frame) + index_bytes;
     }
 
@@ -434,16 +422,14 @@ pub const Resources = struct {
         if (reading) self.removeAvailable(index) else self.makeAvailable(index);
     }
 
-    /// The slot a store's page is cached in, if it is.
-    fn slotOf(self: *Resources, token: u64, id: u64) ?usize {
-        return if (self.cache_index.get((CacheKey{ .token = token, .id = id }).of())) |slot| slot.* else null;
-    }
-
     fn invalidate(self: *Resources, index: usize) void {
         const entry = &self.cache[index];
         const key: CacheKey = .{ .token = entry.token, .id = entry.id };
-        if (self.cache_index.get(key.of())) |mapped| {
-            if (mapped.* == index) assert(self.cache_index.remove(key.of()) != null);
+        if (self.cache_index.get(key)) |mapped| {
+            if (mapped == index) {
+                const removed = self.cache_index.swapRemove(key);
+                assert(removed);
+            }
         }
     }
 
@@ -1479,7 +1465,7 @@ pub const Store = struct {
     }
 
     fn cached(self: *Store, id: u64) ?usize {
-        const index = self.resources.slotOf(self.cache_token, id) orelse return null;
+        const index = self.resources.cache_index.get(.{ .token = self.cache_token, .id = id }) orelse return null;
         const entry = &self.cache[index];
         assert(entry.loaded and entry.id == id and entry.token == self.cache_token);
         assert(format.get(u64, entry.block(), 8) == id);
@@ -1489,7 +1475,7 @@ pub const Store = struct {
     }
 
     fn cacheSlot(self: *Store, id: u64) ?usize {
-        const existing = self.resources.slotOf(self.cache_token, id);
+        const existing = self.resources.cache_index.get(.{ .token = self.cache_token, .id = id });
         const index = if (existing != null and self.cache[existing.?].available) existing.? else self.resources.oldest orelse return null;
         const entry = &self.cache[index];
         assert(entry.available and entry.pins.load(.monotonic) == 0 and !entry.reading);
@@ -1509,11 +1495,10 @@ pub const Store = struct {
         assert(entry.pins.load(.monotonic) == 0 and entry.token == self.cache_token);
         assert(format.get(u64, entry.block(), 8) == entry.id);
         entry.loaded = true;
-        // Pages for as many as the cache has slots were set aside, which is all there can be.
-        const result = self.resources.cache_index.getOrAdd((Resources.CacheKey{ .token = entry.token, .id = entry.id }).of()) catch unreachable;
+        const result = self.resources.cache_index.getOrPutAssumeCapacity(.{ .token = entry.token, .id = entry.id });
         // Concurrent reads may publish the same version into distinct leased frames.
-        if (result.existing) assert(result.value.* != slot);
-        result.value.* = slot;
+        if (result.found_existing) assert(result.value_ptr.* != slot);
+        result.value_ptr.* = slot;
         self.resources.makeAvailable(slot);
     }
 
@@ -1564,7 +1549,7 @@ pub const Store = struct {
         for (reads, slots[0..reads.len]) |read, *slot| {
             const id = @backingInt(read.id);
             if (id == 0 or id >= self.metadata.pages or read.offset > page_size or read.destination.len > page_size - read.offset) return error.InvalidArgument;
-            slot.* = self.resources.slotOf(self.cache_token, id) orelse return false;
+            slot.* = self.resources.cache_index.get(.{ .token = self.cache_token, .id = id }) orelse return false;
             assert(self.cache[slot.*].loaded and self.cache[slot.*].id == id and self.cache[slot.*].token == self.cache_token);
             if (format.get(u32, self.cache[slot.*].block(), 4) != @backingInt(space)) return error.Corrupt;
         }
@@ -1919,7 +1904,7 @@ pub const Store = struct {
             location.uncommitted = offset;
             location.replacement_dirty = true;
             location.owner = owners[index];
-            if (self.resources.slotOf(self.cache_token, id)) |slot| {
+            if (self.resources.cache_index.get(.{ .token = self.cache_token, .id = id })) |slot| {
                 if (self.cache[slot].pins.load(.monotonic) != 0) self.resources.invalidate(slot);
             }
             if (self.cacheSlot(id)) |cached_slot| {
@@ -1957,7 +1942,7 @@ pub const Store = struct {
         try self.waitWrite(numbers[0..count], requests[0..count]);
         for (numbers[0..count], 0..) |id, frame| {
             _ = self.locations.remove(id);
-            if (self.resources.slotOf(self.cache_token, id)) |slot| self.resources.invalidate(slot);
+            if (self.resources.cache_index.get(.{ .token = self.cache_token, .id = id })) |slot| self.resources.invalidate(slot);
             if (self.cacheSlot(id)) |slot| {
                 std.mem.swap(*format.Frame, &self.cache[slot].frame, &self.buffers.frames[frame]);
                 self.publishCache(slot);
@@ -2032,7 +2017,7 @@ pub const Store = struct {
                 location.current = 0;
                 location.replacement_dirty = true;
                 location.owner = @backingInt(space);
-                if (self.resources.slotOf(self.cache_token, number)) |slot| self.resources.invalidate(slot);
+                if (self.resources.cache_index.get(.{ .token = self.cache_token, .id = number })) |slot| self.resources.invalidate(slot);
                 if (!self.disposable and !location.dirty) {
                     self.dirty[self.dirty_count] = number;
                     self.dirty_count += 1;
