@@ -1,6 +1,31 @@
 const std = @import("std");
 const sessions = @import("sessions");
 const minecraft = @import("minecraft_model");
+const game_data = @import("game_data");
+
+/// What a player's status effects show of it as entity data: LivingEntity's swirl of effect
+/// particles and whether they all are ambient, and Player's absorption. Whoever changes it
+/// raises `revision`, and none of it is sent while that is zero.
+pub const EffectLook = struct {
+    pub const Particle = struct {
+        /// The particle type, entity_effect for most effects.
+        kind: @import("minecraft_packets").Particle,
+        /// ARGB, which only minecraft:entity_effect carries.
+        color: u32,
+    };
+    particles: [game_data.physics.effect_count]Particle = undefined,
+    count: u8 = 0,
+    ambient: bool = false,
+    absorption: f32 = 0,
+    revision: u32 = 0,
+
+    /// The most one particle of the swirl takes on the wire: its type and its color.
+    pub const max_particle_bytes = 3 + 4;
+
+    pub fn slice(self: *const EffectLook) []const Particle {
+        return self.particles[0..self.count];
+    }
+};
 
 /// Version, position, rotation, entity flags, ground and world.
 pub const encoded_size = 39;
@@ -42,6 +67,7 @@ pub const Player = struct {
     flags: minecraft.EntityFlags = .{},
     /// Whether the player raises an item, and which hand holds it.
     living_flags: minecraft.LivingFlags = .{},
+    effect_look: EffectLook = .{},
     /// What the client's last move packet moved the player, zero after a client tick without
     /// one: ServerPlayer.getKnownMovement.
     known_movement: [3]f64 = @splat(0),

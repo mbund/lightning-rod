@@ -13,6 +13,9 @@ const minecraft = @import("minecraft_model");
 const packets = @import("minecraft_packets");
 const wire_1_21_5 = @import("wire_1_21_5");
 const wire_1_21_9 = @import("wire_1_21_9");
+const wire_26_1 = @import("wire_26_1");
+const wire_26_2 = @import("wire_26_2");
+const EffectLook = @import("players").player_state.EffectLook;
 
 const Tracking = @import("tracking.zig").Tracking;
 const entity_sync = @import("entity_sync.zig");
@@ -149,8 +152,12 @@ pub const Replication = struct {
     connections_changed: bool = false,
 
     /// The entity data a player's flags packet carries: its entity flags, the pose they imply,
-    /// its living entity flags, and the skin layers its client shows.
-    const Appearance = struct { flags: minecraft.EntityFlags = .{}, living: minecraft.LivingFlags = .{}, skin_parts: u8 = 0 };
+    /// its living entity flags, the skin layers its client shows, and the revision of what its
+    /// status effects show, which the player's record holds.
+    const Appearance = struct { flags: minecraft.EntityFlags = .{}, living: minecraft.LivingFlags = .{}, skin_parts: u8 = 0, look: u32 = 0 };
+    /// The most a flags packet takes: the four entries, then a particle per effect, the ambience
+    /// and the absorption.
+    const flags_bytes = 32 + 8 + EffectLook.max_particle_bytes * @typeInfo(@FieldType(EffectLook, "particles")).array.len + 4 + 8;
     const Motion = packed struct(u8) { moved: bool = false, turned: bool = false, _: u6 = 0 };
     const Subject = struct {
         generation: u32 = 0,
@@ -393,7 +400,7 @@ pub const Replication = struct {
                 .position = .{ fixed(player.position.x), fixed(player.position.y), fixed(player.position.z) },
                 .yaw = angle(player.rotation.yaw),
                 .pitch = angle(player.rotation.pitch),
-                .flags = .{ .flags = player.flags, .living = player.living_flags, .skin_parts = player.skin_parts },
+                .flags = .{ .flags = player.flags, .living = player.living_flags, .skin_parts = player.skin_parts, .look = player.effect_look.revision },
                 .on_ground = player.on_ground,
                 .entity_visibility = self.deps.visibility.player_entity.revision(index),
                 .tab_visibility = self.deps.visibility.tab_list.revision(index),
@@ -574,14 +581,14 @@ pub const Replication = struct {
                         .chat => players.deps.packets.fanout(writeChatInfo, targets[0..count], .{ subject.uuid, players.chatSession(index) }, 2048, deliveries[0..count]),
                         .spawn => if (carried) |vehicle| players.deps.packets.fanoutGroup(.{ .{ writeSpawnLegacy, writeSpawnPacked }, writeFlags, writeHeadRotation, entity_sync.writePassengers }, targets[0..count], .{
                             .{Spawn{ .entity_id = entity_id, .uuid = subject.uuid, .position = subject.position, .pitch = pitch, .yaw = yaw, .head_yaw = yaw }},
-                            .{ entity_id, self.subjects[index].flags },
+                            .{ entity_id, self.subjects[index].flags, &players.records[index].effect_look },
                             .{ entity_id, yaw },
                             .{ vehicle.id, vehicle.passengers },
-                        }, &.{ 2048, 32, 16, 64 }, deliveries[0..count]) else players.deps.packets.fanoutGroup(.{ .{ writeSpawnLegacy, writeSpawnPacked }, writeFlags, writeHeadRotation }, targets[0..count], .{
+                        }, &.{ 2048, flags_bytes, 16, 64 }, deliveries[0..count]) else players.deps.packets.fanoutGroup(.{ .{ writeSpawnLegacy, writeSpawnPacked }, writeFlags, writeHeadRotation }, targets[0..count], .{
                             .{Spawn{ .entity_id = entity_id, .uuid = subject.uuid, .position = subject.position, .pitch = pitch, .yaw = yaw, .head_yaw = yaw }},
-                            .{ entity_id, self.subjects[index].flags },
+                            .{ entity_id, self.subjects[index].flags, &players.records[index].effect_look },
                             .{ entity_id, yaw },
-                        }, &.{ 2048, 32, 16 }, deliveries[0..count]),
+                        }, &.{ 2048, flags_bytes, 16 }, deliveries[0..count]),
                     };
                     result catch |err| {
                         std.log.warn("event=player_replication_failed reason={t}", .{err});
@@ -786,7 +793,7 @@ pub const Replication = struct {
                             .look => players.deps.packets.fanout(writeLook, recipients[0..count], .{ entity_id, yaw, pitch, subject.on_ground }, 32, deliveries[0..count]),
                         },
                         .head => players.deps.packets.fanout(writeHeadRotation, recipients[0..count], .{ entity_id, yaw }, 16, deliveries[0..count]),
-                        .flags => players.deps.packets.fanout(writeFlags, recipients[0..count], .{ entity_id, self.subjects[index].flags }, 32, deliveries[0..count]),
+                        .flags => players.deps.packets.fanout(writeFlags, recipients[0..count], .{ entity_id, self.subjects[index].flags, &players.records[index].effect_look }, flags_bytes, deliveries[0..count]),
                     };
                     result catch |err| std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
                     const delivered = self.temp(.delivered);
@@ -855,7 +862,7 @@ pub const Replication = struct {
                                 .look => players.deps.packets.broadcast(&self.broadcast, writeLook, excluded, required, .{ entity_id, yaw, pitch, subject.on_ground }, 32),
                             },
                             .head => players.deps.packets.broadcast(&self.broadcast, writeHeadRotation, excluded, required, .{ entity_id, yaw }, 16),
-                            .flags => players.deps.packets.broadcast(&self.broadcast, writeFlags, excluded, required, .{ entity_id, self.subjects[index].flags }, 32),
+                            .flags => players.deps.packets.broadcast(&self.broadcast, writeFlags, excluded, required, .{ entity_id, self.subjects[index].flags, &players.records[index].effect_look }, flags_bytes),
                         } catch |err| std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
                         receipts[index][@backingInt(phase)] = receipt;
                         required = receipt;
@@ -912,6 +919,13 @@ pub const Replication = struct {
             .head => destination.head = value.head,
             .flags => destination.flags = value.flags,
         }
+    }
+
+    /// Tells a player's own client what its status effects show of it, which its observers hear
+    /// with its flags. False when the client could not take it.
+    pub fn sendOwnLook(self: *Replication, slot: usize) bool {
+        const player = &self.deps.players.records[slot];
+        return self.deps.players.sendPacket(writeOwnLook, player.protocol, player.handle.?, .{ @as(i32, @intCast(slot + 1)), &player.effect_look });
     }
 
     /// What an observer's client was told of a subject.
@@ -1159,24 +1173,95 @@ pub const Replication = struct {
         return (try (try packet.entityId(entity_id)).headYaw(yaw)).finish();
     }
 
-    fn writeFlags(packet: wire_1_21_5.play.toClient.packet_entity_metadata.Writer, entity_id: i32, appearance: Appearance) ![]u8 {
+    fn writeFlags(packet: wire_1_21_5.play.toClient.packet_entity_metadata.Writer, mapping: packets.Registry, entity_id: i32, appearance: Appearance, look: *const EffectLook) ![]u8 {
         const entity = try packet.entityId(entity_id);
         var metadata = try entity.metadata();
         // 1.21.9 put Avatar between living entities and players, whose main hand and skin
-        // layers come first, which moved the skin layers from 17 to 16.
-        const skin_key: u8 = if (packet.layoutProtocol() >= 773) 16 else 17;
-        return (try metadata.advance(try packets.nested(.{writeFlagMetadata}).write(try metadata.begin(), .{ .appearance = appearance, .skin_key = skin_key }))).finish();
+        // layers come first, which moved the skin layers from 17 to 16 and the absorption from
+        // 15 to 17.
+        const avatar = packet.layoutProtocol() >= 773;
+        var swirl: [@typeInfo(@FieldType(EffectLook, "particles")).array.len]Swirl = undefined;
+        for (look.slice(), swirl[0..look.count]) |particle, *entry| entry.* = .{ .id = try mapping.particleId(particle.kind), .color = if (particle.kind == .entity_effect) particle.color else null };
+        return (try metadata.advance(try packets.nested(.{writeFlagMetadata}).write(try metadata.begin(), .{
+            .appearance = appearance,
+            .skin_key = if (avatar) 16 else 17,
+            .absorption_key = if (avatar) 17 else 15,
+            .look = look,
+            .swirl = swirl[0..look.count],
+        }))).finish();
     }
 
-    const FlagMetadata = struct { appearance: Appearance, skin_key: u8 };
+    fn writeOwnLook(packet: wire_1_21_5.play.toClient.packet_entity_metadata.Writer, mapping: packets.Registry, entity_id: i32, look: *const EffectLook) ![]u8 {
+        const entity = try packet.entityId(entity_id);
+        var metadata = try entity.metadata();
+        var swirl: [@typeInfo(@FieldType(EffectLook, "particles")).array.len]Swirl = undefined;
+        for (look.slice(), swirl[0..look.count]) |particle, *entry| entry.* = .{ .id = try mapping.particleId(particle.kind), .color = if (particle.kind == .entity_effect) particle.color else null };
+        return (try metadata.advance(try packets.nested(.{writeLookMetadata}).write(try metadata.begin(), .{
+            .appearance = .{},
+            .skin_key = 0,
+            .absorption_key = if (packet.layoutProtocol() >= 773) 17 else 15,
+            .look = look,
+            .swirl = swirl[0..look.count],
+        }))).finish();
+    }
 
+    fn writeLookMetadata(packet: wire_1_21_5.entityMetadata.Writer, value: FlagMetadata) !wire_1_21_5.entityMetadata.Writer.Done {
+        var entries = try packet.value(3);
+        try entries.advance(try packets.nested(.{writeSwirlEntry}).write((try entries.next()).?, value.swirl));
+        try entries.advance(try packets.nested(.{writeAmbienceEntry}).write((try entries.next()).?, value.look.ambient));
+        try entries.advance(try packets.nested(.{writeAbsorptionEntry}).write((try entries.next()).?, value));
+        return entries.finish();
+    }
+
+    const Swirl = struct { id: i32, color: ?u32 };
+    const FlagMetadata = struct { appearance: Appearance, skin_key: u8, absorption_key: u8, look: *const EffectLook, swirl: []const Swirl };
+
+    /// The flags, pose, living flags and skin layers, then, once the player's effects showed
+    /// anything, LivingEntity's effect particles and ambience and Player's absorption.
     fn writeFlagMetadata(packet: wire_1_21_5.entityMetadata.Writer, value: FlagMetadata) !wire_1_21_5.entityMetadata.Writer.Done {
-        var entries = try packet.value(4);
+        const effects = value.look.revision != 0;
+        var entries = try packet.value(if (effects) 7 else 4);
         try entries.advance(try packets.nested(.{writeFlagEntry}).write((try entries.next()).?, value.appearance.flags));
         try entries.advance(try packets.nested(.{writePoseEntry}).write((try entries.next()).?, value.appearance.flags));
         try entries.advance(try packets.nested(.{writeLivingEntry}).write((try entries.next()).?, value.appearance.living));
         try entries.advance(try packets.nested(.{writeSkinEntry}).write((try entries.next()).?, value));
+        if (effects) {
+            try entries.advance(try packets.nested(.{writeSwirlEntry}).write((try entries.next()).?, value.swirl));
+            try entries.advance(try packets.nested(.{writeAmbienceEntry}).write((try entries.next()).?, value.look.ambient));
+            try entries.advance(try packets.nested(.{writeAbsorptionEntry}).write((try entries.next()).?, value));
+        }
         return entries.finish();
+    }
+
+    const SwirlEntry = wire_1_21_5.entityMetadataEntry.cases.value.particles.Writer;
+    const AmbienceEntry = wire_1_21_5.entityMetadataEntry.cases.value.boolean.Writer;
+    const AbsorptionEntry = wire_1_21_5.entityMetadataEntry.cases.value.float.Writer;
+
+    /// LivingEntity.DATA_EFFECT_PARTICLES, 10 in every release.
+    fn writeSwirlEntry(packet: SwirlEntry, swirl: []const Swirl) !SwirlEntry.Done {
+        var list = try (try (try packet.key(10)).type()).value(swirl.len);
+        for (swirl) |particle| try list.advance(try packets.nested(.{ SwirlParticle(wire_1_21_5).write, SwirlParticle(wire_1_21_9).write, SwirlParticle(wire_26_1).write, SwirlParticle(wire_26_2).write }).write((try list.next()).?, particle));
+        return list.finish();
+    }
+
+    /// LivingEntity.DATA_EFFECT_AMBIENCE_ID, 11 in every release.
+    fn writeAmbienceEntry(packet: AmbienceEntry, ambient: bool) !AmbienceEntry.Done {
+        return (try (try packet.key(11)).type()).value(ambient);
+    }
+
+    fn writeAbsorptionEntry(packet: AbsorptionEntry, value: FlagMetadata) !AbsorptionEntry.Done {
+        return (try (try packet.key(value.absorption_key)).type()).value(value.look.absorption);
+    }
+
+    /// One particle of the swirl: the colored entity_effect, or another with no data.
+    fn SwirlParticle(comptime wire: type) type {
+        return struct {
+            fn write(packet: wire.Particle.Writer, particle: Swirl) !wire.Particle.Writer.Done {
+                var data = try (try packet.type(particle.id)).data();
+                const begun = try data.begin();
+                return data.advance(if (particle.color) |color| try begun.case_entity_effect(@bitCast(color)) else try begun.case_default());
+            }
+        };
     }
 
     fn writeSkinEntry(packet: FlagEntry, value: FlagMetadata) !FlagEntry.Done {
