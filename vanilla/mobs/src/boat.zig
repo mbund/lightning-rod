@@ -9,7 +9,7 @@ const bodies = @import("vanilla_bodies");
 
 const mth = bodies.mth;
 const body = bodies.body;
-const clip = bodies.clip;
+const entity_move = bodies.entity_move;
 const fluids = bodies.fluids;
 const block_effects = bodies.block_effects;
 const JavaRandom = bodies.java_random.JavaRandom;
@@ -373,45 +373,31 @@ fn contextOf(around: Around, state: *const entities.State, boat: *const Boat) bo
     return .{ .bottom = state.position[1], .fall_distance = boat.fall_distance, .slot = around.slot, .vehicle = true };
 }
 
-/// Entity.move for a boat moving itself, as one that never steps up: the movement it keeps for
-/// the block effects, if it moved.
-fn move(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat, requested_in: [3]f64) !?block_effects.Movement {
-    var kept: ?block_effects.Movement = null;
-    var requested = requested_in;
-    if (lengthSquared(boat.stuck) > 1.0e-7) {
-        requested = .{ requested[0] * boat.stuck[0], requested[1] * boat.stuck[1], requested[2] * boat.stuck[2] };
-        boat.stuck = .{ 0, 0, 0 };
-        state.velocity = .{ 0, 0, 0 };
-    }
-    const start = boxAt(state.position);
-    const moved = try body.collide(level, start, requested, contextOf(around, state, boat), boat.on_ground, 0);
-    const moved_squared = lengthSquared(moved);
-    if (moved_squared > 1.0e-7 or lengthSquared(requested) - moved_squared < 1.0e-7) {
-        const destination: [3]f64 = .{ state.position[0] + moved[0], state.position[1] + moved[1], state.position[2] + moved[2] };
-        if (boat.fall_distance != 0 and moved_squared >= 1.0) {
-            if (try clip.clip(level, state.position, destination, .fall_damage_resetting, .water, contextOf(around, state, boat)) != null) boat.fall_distance = 0;
-        }
-        kept = .{ .from = state.position, .to = destination, .axis_independent = true };
-        state.position = destination;
-    }
-    const blocked_x = !mth.equal(requested[0], moved[0]);
-    const blocked_z = !mth.equal(requested[2], moved[2]);
-    // A boat on the server is its own authority, so the vertical flags always update.
-    const vertical = requested[1] != moved[1];
-    boat.on_ground = vertical and requested[1] < 0;
-    try checkSupportingBlock(level, state, boat, moved);
-    const on_position = try onPosition(level, state.position, boat, 0.2);
-    const on_state = try level.state(on_position[0], on_position[1], on_position[2]);
-    try checkFallDamage(level, state, boat, moved[1]);
-    if (boat.removed) return kept;
-    if (blocked_x) state.velocity[0] = 0;
-    if (blocked_z) state.velocity[2] = 0;
-    if (vertical) afterFallOn(level, state, on_state);
-    // Boats emit only game events from their movement, which this server has none of.
-    const factor = try blockSpeedFactor(level, state.position, boat);
-    state.velocity[0] *= factor;
-    state.velocity[2] *= factor;
-    return kept;
+/// A boat as Entity.move takes it, never stepping up.
+fn mover(around: Around, state: *entities.State, boat: *Boat) entity_move.Mover {
+    return .{
+        .position = &state.position,
+        .velocity = &state.velocity,
+        .stuck = &boat.stuck,
+        .on_ground = &boat.on_ground,
+        .on_ground_no_blocks = &boat.on_ground_no_blocks,
+        .supporting = &boat.supporting,
+        .fall_distance = &boat.fall_distance,
+        .width = box_width,
+        .height = box_height,
+        .context = contextOf(around, state, boat),
+    };
+}
+
+/// Entity.move for a boat moving itself: the movement it keeps for the block effects, if it
+/// moved. Boats emit only game events from their movement, which this server has none of.
+fn move(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat, requested: [3]f64) !?block_effects.Movement {
+    const moving = mover(around, state, boat);
+    const moved = try entity_move.begin(level, moving, requested);
+    try checkFallDamage(level, state, boat, moved.moved[1]);
+    if (boat.removed) return moved.kept;
+    try entity_move.finish(level, moving, moved);
+    return moved.kept;
 }
 
 /// Entity.move for a boat its rider's client moved, MoverType.PLAYER as handleMoveVehicle moves
@@ -422,44 +408,13 @@ pub fn moveBy(level: *const body.Level, around: Around, state: *entities.State, 
 
 /// Entity.setOnGroundWithMovement then doCheckFallDamage, each finding its support again, as
 /// handleMoveVehicle takes what the rider's client said of the boat.
-pub fn landBy(level: *const body.Level, state: *const entities.State, boat: *Boat, moved: [3]f64, on_ground: bool) !void {
+pub fn landBy(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat, moved: [3]f64, on_ground: bool) !void {
     boat.on_ground = on_ground;
-    try checkSupportingBlock(level, state, boat, moved);
+    const moving = mover(around, state, boat);
+    try entity_move.checkSupportingBlock(level, moving, moved);
     if (boat.removed) return;
-    try checkSupportingBlock(level, state, boat, moved);
+    try entity_move.checkSupportingBlock(level, moving, moved);
     try checkFallDamage(level, state, boat, moved[1]);
-}
-
-/// Entity.checkSupportingBlock, after a move that may have landed.
-fn checkSupportingBlock(level: *const body.Level, state: *const entities.State, boat: *Boat, moved: [3]f64) !void {
-    if (!boat.on_ground) {
-        boat.on_ground_no_blocks = false;
-        boat.supporting = null;
-        return;
-    }
-    const current = boxAt(state.position);
-    const below: Box = .{ .min = .{ current.min[0], current.min[1] - 1.0e-6, current.min[2] }, .max = .{ current.max[0], current.min[1], current.max[2] } };
-    const context: body.Context = .{ .bottom = state.position[1], .fall_distance = boat.fall_distance };
-    var found = try body.findSupportingBlock(level, below, context, state.position);
-    if (found != null or boat.on_ground_no_blocks) {
-        boat.supporting = found;
-    } else {
-        found = try body.findSupportingBlock(level, below.move(.{ -moved[0], 0, -moved[2] }), context, state.position);
-        boat.supporting = found;
-    }
-    boat.on_ground_no_blocks = found == null;
-}
-
-/// Entity.getOnPos: the block the boat stands on, looked for this far below its bottom.
-pub fn onPosition(level: *const body.Level, position: [3]f64, boat: *const Boat, depth: f32) ![3]i32 {
-    if (boat.supporting) |supporting| {
-        if (!(depth > 1.0e-5)) return supporting;
-        const entry = level.blocks.get(try level.state(supporting[0], supporting[1], supporting[2]));
-        const keeps = (depth <= 0.5 and entry.flags.fence) or entry.flags.wall or entry.flags.fence_gate;
-        if (keeps) return supporting;
-        return .{ supporting[0], mth.floor(position[1] - depth), supporting[2] };
-    }
-    return .{ mth.floor(position[0]), mth.floor(position[1] - depth), mth.floor(position[2]) };
 }
 
 /// AbstractBoat.checkFallDamage: it keeps how fast it fell, and how far it fell out of water.
@@ -471,34 +426,6 @@ fn checkFallDamage(level: *const body.Level, state: *const entities.State, boat:
     }
     const at = blockPosition(state.position);
     if ((try level.fluid(at[0], at[1] - 1, at[2])).fluid != .water and moved_y < 0) boat.fall_distance -= @as(f64, @as(f32, @floatCast(moved_y)));
-}
-
-/// Block.updateEntityMovementAfterFallOn, after a move that stopped vertically: slime and beds
-/// bounce what falls on them, less what is not living.
-fn afterFallOn(level: *const body.Level, state: *entities.State, block: u16) void {
-    const entry = level.blocks.get(block);
-    if (entry.kind == .slime_block) {
-        if (state.velocity[1] < 0) state.velocity[1] = -state.velocity[1] * 0.8;
-        return;
-    }
-    if (entry.flags.bed) {
-        if (state.velocity[1] < 0) state.velocity[1] = -state.velocity[1] * @as(f64, @as(f32, 0.66)) * 0.8;
-        return;
-    }
-    // Vec3.multiply(1, 0, 1), which keeps the sign of what it zeroes.
-    state.velocity[1] *= 0;
-}
-
-/// Entity.getBlockSpeedFactor: the block it is in, or the one under it, but in water.
-fn blockSpeedFactor(level: *const body.Level, position: [3]f64, boat: *const Boat) !f32 {
-    const at = blockPosition(position);
-    const state = try level.state(at[0], at[1], at[2]);
-    const factor = game_data.physics.get(state).speed;
-    const kind = level.blocks.get(state).kind;
-    if (kind == .water or kind == .bubble_column) return factor;
-    if (factor != 1.0) return factor;
-    const under = try onPosition(level, position, boat, 0.500001);
-    return game_data.physics.get(try level.state(under[0], under[1], under[2])).speed;
 }
 
 /// Entity.applyEffectsFromBlocks over the movements recorded, or from where the tick began when none.
@@ -551,10 +478,6 @@ pub fn blockPosition(position: [3]f64) [3]i32 {
     return .{ mth.floor(position[0]), mth.floor(position[1]), mth.floor(position[2]) };
 }
 
-fn lengthSquared(vector: [3]f64) f64 {
-    return vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
-}
-
 /// The boat as the shared block effects' host sees it: not living, and not immune to fire.
 const EffectsContext = struct { level: *const body.Level, around: Around, held: *Boat, position: [3]f64 };
 const EffectsHost = block_effects.Host(*const EffectsContext);
@@ -605,7 +528,7 @@ const EffectsAnswers = struct {
         return false;
     }
     fn onPosition(context: *const EffectsContext, depth: f32) anyerror![3]i32 {
-        return onPositionOf(context.level, context.position, context.held, depth);
+        return body.onPos(context.level, context.held.supporting, context.position, depth);
     }
     /// What kind of damage it is counts for nothing to a boat.
     fn hurt(context: *const EffectsContext, _: block_effects.Damage, amount: f32) anyerror!bool {
@@ -632,4 +555,3 @@ const EffectsAnswers = struct {
 };
 
 const aboveBubbleColumnOf = aboveBubbleColumn;
-const onPositionOf = onPosition;

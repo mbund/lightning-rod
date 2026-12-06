@@ -213,8 +213,6 @@ pub const Mobs = struct {
     /// Told of every species as it registers, and of those before when they start listening.
     species_listeners: [4]SpeciesListener = undefined,
     species_listener_count: usize = 0,
-    /// The level's random, which a few block reactions draw from.
-    level_random: JavaRandom,
     /// Seeds for new mobs' randoms, as RandomSupport.generateUniqueSeed gives each entity its own.
     seeds: std.Random.DefaultPrng,
     /// Seeds of sound packets, which vanilla draws from a separate random that nothing else reads.
@@ -338,7 +336,6 @@ pub const Mobs = struct {
             .ordered = try .init(allocator, pool),
             .blocks = deps.levels.blocks,
             .windows = try allocator.alloc(KeptWindow, config.windows),
-            .level_random = .init(@bitCast(config.seed)),
             .seeds = .init(config.seed ^ 0x73656564),
             .sound_seeds = .init(config.seed ^ 0x736f756e64),
             .loot_random = .init(config.seed ^ 0x6c6f6f74),
@@ -470,7 +467,7 @@ pub const Mobs = struct {
     }
 
     pub fn levelRandom(self: *Mobs) *JavaRandom {
-        return &self.level_random;
+        return &self.deps.levels.random;
     }
 
     /// The mobGriefing game rule, which this server keeps at vanilla's default.
@@ -524,8 +521,8 @@ pub const Mobs = struct {
             const hooks = traits_entry.definition.hooks;
             if (hooks.finalize) |finalize| try finalize(hooks.context, self, &created);
             // Mob.finalizeSpawn: a random bonus to the follow range, then the left hand chance.
-            created.living.follow_range_bonus = self.level_random.triangle(0.0, 0.11485000000000001);
-            created.control.left_handed = self.level_random.nextFloat() < 0.05;
+            created.living.follow_range_bonus = self.deps.levels.random.triangle(0.0, 0.11485000000000001);
+            created.control.left_handed = self.deps.levels.random.nextFloat() < 0.05;
         } else {
             // LivingEntity's constructor turns the head by Math.random in radians, read as degrees,
             // and snapTo leaves it while the body faces the given yaw.
@@ -1857,8 +1854,8 @@ pub const Mobs = struct {
     /// Entity.spawnAtLocation: an item where the mob stands, thrown up a little, its spread drawn
     /// from the level's random as ItemEntity is made.
     fn dropRequest(self: *Mobs, mob: Mob, stack: inventories.Stack) ItemEntities.Spawn {
-        const dx = self.level_random.nextDouble() * 0.2 - 0.1;
-        const dz = self.level_random.nextDouble() * 0.2 - 0.1;
+        const dx = self.deps.levels.random.nextDouble() * 0.2 - 0.1;
+        const dz = self.deps.levels.random.nextDouble() * 0.2 - 0.1;
         return .{ .world = mob.motion.world, .position = mob.motion.position, .velocity = .{ dx, 0.2, dz }, .stack = stack };
     }
 
@@ -2155,7 +2152,7 @@ pub const Mobs = struct {
 
     /// TurtleEggBlock.decreaseEggs: the crack sound, then one egg fewer, or none left.
     pub fn crackTurtleEgg(self: *Mobs, world: u32, position: [3]i32, state: u16) !void {
-        const pitch = 0.9 + self.level_random.nextFloat() * 0.2;
+        const pitch = 0.9 + self.deps.levels.random.nextFloat() * 0.2;
         self.blockSound(world, centerOf(position), .turtle_egg_break, 0.7, pitch);
         const name = game_data.registry.blockStateName(state).?;
         const eggs = propertyValue(name, "eggs") orelse return;
@@ -2186,11 +2183,11 @@ pub const Mobs = struct {
             var spawned: [loot.maximum_drops]entities.Id = undefined;
             for (drops, requests[0..drops.len]) |drop, *request| {
                 // Block.popResource: half an item's height under a point near the block's centre.
-                const x = @as(f64, @floatFromInt(position[0])) + 0.5 + (self.level_random.nextDouble() * 0.5 - 0.25);
-                const y = @as(f64, @floatFromInt(position[1])) + 0.5 + (self.level_random.nextDouble() * 0.5 - 0.25) - @as(f64, @as(f32, 0.25)) / 2.0;
-                const z = @as(f64, @floatFromInt(position[2])) + 0.5 + (self.level_random.nextDouble() * 0.5 - 0.25);
-                const dx = self.level_random.nextDouble() * 0.2 - 0.1;
-                const dz = self.level_random.nextDouble() * 0.2 - 0.1;
+                const x = @as(f64, @floatFromInt(position[0])) + 0.5 + (self.deps.levels.random.nextDouble() * 0.5 - 0.25);
+                const y = @as(f64, @floatFromInt(position[1])) + 0.5 + (self.deps.levels.random.nextDouble() * 0.5 - 0.25) - @as(f64, @as(f32, 0.25)) / 2.0;
+                const z = @as(f64, @floatFromInt(position[2])) + 0.5 + (self.deps.levels.random.nextDouble() * 0.5 - 0.25);
+                const dx = self.deps.levels.random.nextDouble() * 0.2 - 0.1;
+                const dz = self.deps.levels.random.nextDouble() * 0.2 - 0.1;
                 request.* = .{ .world = world, .position = .{ x, y, z }, .velocity = .{ dx, 0.2, dz }, .stack = .{ .item = try item_data.define(self.deps.inventories, drop.kind, drop.components), .count = @intCast(drop.count) } };
             }
             try self.deps.dropped.createMany(requests[0..drops.len], spawned[0..drops.len]);

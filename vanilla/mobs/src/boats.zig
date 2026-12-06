@@ -1119,7 +1119,7 @@ pub const Boats = struct {
         // ServerPlayer.handlePlayerKnownMovement: what its vehicle moved, it moved.
         player.known_movement = moved;
         player.moved = true;
-        try boat_module.landBy(&level, state, &stored.boat, moved, on_ground);
+        try boat_module.landBy(&level, self.around(state.world, slot), state, &stored.boat, moved, on_ground);
         stored.steer.last_good = state.position;
     }
 

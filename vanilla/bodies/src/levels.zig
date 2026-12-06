@@ -14,10 +14,15 @@ const body = @import("body.zig");
 const mob_blocks = @import("mob_blocks.zig");
 const EntityCollisions = @import("entity_collisions.zig").EntityCollisions;
 const Players = @import("players").players.Players;
+const JavaRandom = @import("java_random.zig").JavaRandom;
 
 pub const Levels = struct {
     pub const id = "minecraft:body_levels";
-    pub const Configuration = struct {};
+    pub const Configuration = struct {
+        /// Level.random, which vanilla seeds anew every start: what is drawn of it matters, in its
+        /// order and kind, not the values.
+        seed: u64 = 0x6d6f6273,
+    };
     pub const Dependencies = struct {
         chunks: *chunks.Chunks,
         world_blocks: *WorldBlocks,
@@ -33,8 +38,11 @@ pub const Levels = struct {
     /// Room to gather colliders in, which every move fills and leaves.
     colliders: *body.Colliders,
     air: u16,
+    /// Level.random: one for the server, which every kind and block draws from as vanilla's level
+    /// does, mobs, explosions and containers alike.
+    random: JavaRandom,
 
-    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Levels {
+    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Levels {
         const self = try allocator.create(Levels);
         const colliders = try allocator.create(body.Colliders);
         // The tick's pool: what a move meets takes pages while it is gathered, however much.
@@ -44,6 +52,7 @@ pub const Levels = struct {
             .blocks = try mob_blocks.MobBlocks.init(allocator, deps.block_definitions),
             .colliders = colliders,
             .air = @intCast(game_data.registry.blockStateId("minecraft:air").?),
+            .random = .init(@bitCast(config.seed)),
         };
         deps.world_blocks.mark(self.blocks.marks);
         return self;

@@ -8,7 +8,7 @@ const std = @import("std");
 const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
-const clip = @import("vanilla_bodies").clip;
+const entity_move = @import("vanilla_bodies").entity_move;
 const mob_blocks = @import("vanilla_bodies").mob_blocks;
 const fluids = @import("vanilla_bodies").fluids;
 const Mob = @import("mob.zig").Mob;
@@ -76,64 +76,36 @@ fn addMovement(mobs: *Mobs, mob: Mob, movement: Movement) void {
     mob.motion.movement_count += 1;
 }
 
-/// Entity.move for a mob moving itself.
-pub fn move(mobs: *Mobs, mob: Mob, requested_in: [3]f64) !void {
-    var requested = requested_in;
-    if (lengthSquared(mob.motion.stuck) > 1.0e-7) {
-        requested = .{ requested[0] * mob.motion.stuck[0], requested[1] * mob.motion.stuck[1], requested[2] * mob.motion.stuck[2] };
-        mob.motion.stuck = .{ 0, 0, 0 };
-        mob.motion.velocity = .{ 0, 0, 0 };
-    }
+/// Entity.move for a mob moving itself: Entity's move, with LivingEntity's fall check, steps and
+/// block speed.
+pub fn move(mobs: *Mobs, mob: Mob, requested: [3]f64) !void {
     const level = mobs.level(mob.motion.world);
-    const traits = mobs.traits(mob.entity.species);
-    const start = box(mobs, mob);
-    const moved = try body.collide(&level, start, requested, moverContext(mobs, mob), mob.motion.on_ground, @floatCast(traits.attribute(.step_height)));
-    const moved_squared = lengthSquared(moved);
-    if (moved_squared > 1.0e-7 or lengthSquared(requested) - moved_squared < 1.0e-7) {
-        if (mob.motion.fall_distance != 0 and moved_squared >= 1.0) {
-            const destination: [3]f64 = .{ mob.motion.position[0] + moved[0], mob.motion.position[1] + moved[1], mob.motion.position[2] + moved[2] };
-            // Entity.move: a fall through water or a block that ends one ends it.
-            if (try clip.clip(&level, mob.motion.position, destination, .fall_damage_resetting, .water, context(mob)) != null) mob.motion.fall_distance = 0;
-        }
-        const from = mob.motion.position;
-        const to: [3]f64 = .{ from[0] + moved[0], from[1] + moved[1], from[2] + moved[2] };
-        addMovement(mobs, mob, .{ .from = from, .to = to, .axis_independent = true });
-        mob.motion.position = to;
-    }
-    const blocked_x = !mth.equal(requested[0], moved[0]);
-    const blocked_z = !mth.equal(requested[2], moved[2]);
-    mob.motion.horizontal_collision = blocked_x or blocked_z;
-    // Mobs on the server are their own authority, so the vertical flags always update.
-    mob.motion.vertical_collision = requested[1] != moved[1];
-    mob.motion.vertical_collision_below = mob.motion.vertical_collision and requested[1] < 0;
-    mob.motion.on_ground = mob.motion.vertical_collision_below;
-    try checkSupportingBlock(mobs, mob, moved);
-    const on_position = try onPosition(mobs, mob, 0.2);
-    const on_state = try level.state(on_position[0], on_position[1], on_position[2]);
-    try checkFallDamage(mobs, mob, moved[1], mob.motion.on_ground, on_state, on_position);
+    const moving: entity_move.Mover = .{
+        .position = &mob.motion.position,
+        .velocity = &mob.motion.velocity,
+        .stuck = &mob.motion.stuck,
+        .on_ground = &mob.motion.on_ground,
+        .on_ground_no_blocks = &mob.motion.on_ground_no_blocks,
+        .supporting = &mob.motion.supporting,
+        .fall_distance = &mob.motion.fall_distance,
+        .width = width(mobs, mob),
+        .height = height(mobs, mob),
+        .context = moverContext(mobs, mob),
+        .step_height = @floatCast(mobs.traits(mob.entity.species).attribute(.step_height)),
+    };
+    const moved = try entity_move.begin(&level, moving, requested);
+    if (moved.kept) |kept| addMovement(mobs, mob, kept);
+    mob.motion.horizontal_collision = moved.blockedX() or moved.blockedZ();
+    mob.motion.vertical_collision = moved.vertical();
+    mob.motion.vertical_collision_below = mob.motion.on_ground;
+    try checkFallDamage(mobs, mob, moved.moved[1], mob.motion.on_ground, moved.on_state, moved.on);
     if (mob.entity.removed) return;
-    if (mob.motion.horizontal_collision) {
-        if (blocked_x) mob.motion.velocity[0] = 0;
-        if (blocked_z) mob.motion.velocity[2] = 0;
-    }
-    if (requested[1] != moved[1]) afterFallOn(mobs, mob, on_state);
-    try movementEmission(mobs, mob, moved, on_position, on_state);
+    entity_move.stopBlocked(moving, moved);
+    if (moved.vertical()) entity_move.afterFallOn(&level, &mob.motion.velocity, moved.on_state, true);
+    try movementEmission(mobs, mob, moved.moved, moved.on, moved.on_state);
     const factor = try blockSpeedFactor(mobs, mob);
     mob.motion.velocity[0] *= factor;
     mob.motion.velocity[2] *= factor;
-}
-
-/// Entity.checkSupportingBlock, after a move that may have landed.
-fn checkSupportingBlock(mobs: *Mobs, mob: Mob, moved: [3]f64) !void {
-    if (!mob.motion.on_ground) {
-        mob.motion.on_ground_no_blocks = false;
-        mob.motion.supporting = null;
-        return;
-    }
-    const level = mobs.level(mob.motion.world);
-    const found = try body.supportingAfterMove(&level, box(mobs, mob), context(mob), mob.motion.position, moved, mob.motion.on_ground_no_blocks);
-    mob.motion.supporting = found;
-    mob.motion.on_ground_no_blocks = found == null;
 }
 
 /// Entity.getOnPos: the block the mob stands on, looked for this far below its feet.
@@ -234,17 +206,6 @@ fn playBlockFallSound(mobs: *Mobs, mob: Mob) !void {
     mobs.blockFallSound(mob, state);
 }
 
-/// Block.updateEntityMovementAfterFallOn, after a move that stopped vertically.
-fn afterFallOn(mobs: *Mobs, mob: Mob, state: u16) void {
-    const entry = mobs.blocks.get(state);
-    if (entry.kind == .slime_block or entry.flags.bed) {
-        // SlimeBlock and BedBlock bounce what falls on them, beds less.
-        if (mob.motion.velocity[1] < 0) mob.motion.velocity[1] = -mob.motion.velocity[1] * (if (entry.kind == .slime_block) @as(f64, 1.0) else @as(f64, @as(f32, 0.66)));
-        return;
-    }
-    mob.motion.velocity[1] = 0;
-}
-
 /// Entity.applyMovementEmissionAndPlaySound: step sounds every block walked.
 fn movementEmission(mobs: *Mobs, mob: Mob, moved: [3]f64, on_legacy: [3]i32, on_legacy_state: u16) !void {
     const level = mobs.level(mob.motion.world);
@@ -289,14 +250,7 @@ fn playSwimSound(mobs: *Mobs, mob: Mob) void {
 /// LivingEntity.getBlockSpeedFactor, with no movement efficiency, then Entity's.
 fn blockSpeedFactor(mobs: *Mobs, mob: Mob) !f32 {
     const level = mobs.level(mob.motion.world);
-    const at = mob.blockPosition();
-    const state = try level.state(at[0], at[1], at[2]);
-    const factor = game_data.physics.get(state).speed;
-    const kind = level.blocks.get(state).kind;
-    const own = if (kind == .water or kind == .bubble_column) factor else if (factor == 1.0) below: {
-        const under = try onPosition(mobs, mob, 0.500001);
-        break :below game_data.physics.get(try level.state(under[0], under[1], under[2])).speed;
-    } else factor;
+    const own = try entity_move.blockSpeedFactor(&level, mob.motion.position, mob.motion.supporting);
     const efficiency: f32 = @floatCast(mobs.traits(mob.entity.species).attribute(.movement_efficiency));
     return mth.lerp(efficiency, own, 1.0);
 }

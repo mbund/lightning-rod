@@ -29,9 +29,8 @@ const mob_combat = @import("mob_combat.zig");
 
 const Explosions = explosions_module.Explosions;
 const body = bodies.body;
-const mth = bodies.mth;
+const entity_move = bodies.entity_move;
 const fluids = bodies.fluids;
-const clip = bodies.clip;
 const block_effects = bodies.block_effects;
 const JavaRandom = bodies.java_random.JavaRandom;
 const Box = body.Box;
@@ -291,7 +290,7 @@ pub const Tnt = struct {
     /// new PrimedTnt(level, x, y, z, owner) and Level.addFreshEntity: thrown a little to one side
     /// and up, by a draw of the level's random.
     pub fn spawn(self: *Tnt, request: Spawn) !entities.Id {
-        const random = self.deps.explosions.levelRandom();
+        const random = self.deps.mobs.levelRandom();
         const angle = random.nextDouble() * @as(f64, @as(f32, std.math.pi * 2.0));
         const velocity: [3]f64 = .{ -@sin(angle) * 0.02, @as(f32, 0.2), -@cos(angle) * 0.02 };
         return self.add(request, velocity);
@@ -300,7 +299,7 @@ pub const Tnt = struct {
     /// TntBlock.wasExploded's PrimedTnt: the constructor's draw, then a short fuse of the level's
     /// random.
     fn spawnShort(self: *Tnt, request: Spawn) !entities.Id {
-        const random = self.deps.explosions.levelRandom();
+        const random = self.deps.mobs.levelRandom();
         const angle = random.nextDouble() * @as(f64, @as(f32, std.math.pi * 2.0));
         const velocity: [3]f64 = .{ -@sin(angle) * 0.02, @as(f32, 0.2), -@cos(angle) * 0.02 };
         var short = request;
@@ -506,61 +505,30 @@ pub const Tnt = struct {
         self.retired_count += 1;
     }
 
-    fn moverContext(slot: u32, state: *const entities.State, primed: *const Primed) body.Context {
-        return .{ .bottom = state.position[1], .fall_distance = primed.fall_distance, .slot = slot };
+    /// Primed TNT as Entity.move takes it, never stepping up.
+    fn mover(slot: u32, state: *entities.State, primed: *Primed) entity_move.Mover {
+        return .{
+            .position = &state.position,
+            .velocity = &state.velocity,
+            .stuck = &primed.stuck,
+            .on_ground = &primed.on_ground,
+            .on_ground_no_blocks = &primed.on_ground_no_blocks,
+            .supporting = &primed.supporting,
+            .fall_distance = &primed.fall_distance,
+            .width = box_size,
+            .height = box_size,
+            .context = .{ .bottom = state.position[1], .fall_distance = primed.fall_distance, .slot = slot },
+        };
     }
 
-    /// Entity.move(MoverType.SELF) for TNT, which never steps up and emits nothing: the movement
-    /// it keeps for the block effects, if it moved.
+    /// Entity.move(MoverType.SELF) for TNT, which emits nothing: the movement it keeps for the
+    /// block effects, if it moved.
     fn move(self: *Tnt, level: *const body.Level, slot: u32, state: *entities.State, primed: *Primed) !?block_effects.Movement {
-        var kept: ?block_effects.Movement = null;
-        var requested = state.velocity;
-        if (lengthSquared(primed.stuck) > 1.0e-7) {
-            requested = .{ requested[0] * primed.stuck[0], requested[1] * primed.stuck[1], requested[2] * primed.stuck[2] };
-            primed.stuck = .{ 0, 0, 0 };
-            state.velocity = .{ 0, 0, 0 };
-        }
-        const moved = try body.collide(level, boxAt(state.position), requested, moverContext(slot, state, primed), primed.on_ground, 0);
-        const moved_squared = lengthSquared(moved);
-        if (moved_squared > 1.0e-7 or lengthSquared(requested) - moved_squared < 1.0e-7) {
-            const destination: [3]f64 = .{ state.position[0] + moved[0], state.position[1] + moved[1], state.position[2] + moved[2] };
-            if (primed.fall_distance != 0 and moved_squared >= 1.0) {
-                if (try clip.clip(level, state.position, destination, .fall_damage_resetting, .water, moverContext(slot, state, primed)) != null) primed.fall_distance = 0;
-            }
-            kept = .{ .from = state.position, .to = destination, .axis_independent = true };
-            state.position = destination;
-        }
-        const blocked_x = !mth.equal(requested[0], moved[0]);
-        const blocked_z = !mth.equal(requested[2], moved[2]);
-        const vertical = requested[1] != moved[1];
-        primed.on_ground = vertical and requested[1] < 0;
-        try self.checkSupportingBlock(level, state, primed, moved);
-        const on_position = try onPosition(level, state.position, primed, 0.2);
-        const on_state = try level.state(on_position[0], on_position[1], on_position[2]);
-        self.checkFallDamage(level, primed, moved[1], on_state);
-        if (blocked_x) state.velocity[0] = 0;
-        if (blocked_z) state.velocity[2] = 0;
-        if (vertical) afterFallOn(level, state, on_state);
-        const factor = try blockSpeedFactor(level, state.position, primed);
-        state.velocity[0] *= factor;
-        state.velocity[2] *= factor;
-        return kept;
-    }
-
-    /// Entity.checkSupportingBlock.
-    fn checkSupportingBlock(_: *Tnt, level: *const body.Level, state: *const entities.State, primed: *Primed, moved: [3]f64) !void {
-        if (!primed.on_ground) {
-            primed.on_ground_no_blocks = false;
-            primed.supporting = null;
-            return;
-        }
-        const current = boxAt(state.position);
-        const below: Box = .{ .min = .{ current.min[0], current.min[1] - 1.0e-6, current.min[2] }, .max = .{ current.max[0], current.min[1], current.max[2] } };
-        const at: body.Context = .{ .bottom = state.position[1], .fall_distance = primed.fall_distance };
-        var found = try body.findSupportingBlock(level, below, at, state.position);
-        if (found == null and !primed.on_ground_no_blocks) found = try body.findSupportingBlock(level, below.move(.{ -moved[0], 0, -moved[2] }), at, state.position);
-        primed.supporting = found;
-        primed.on_ground_no_blocks = found == null;
+        const moving = mover(slot, state, primed);
+        const moved = try entity_move.begin(level, moving, state.velocity);
+        self.checkFallDamage(level, primed, moved.moved[1], moved.on_state);
+        try entity_move.finish(level, moving, moved);
+        return moved.kept;
     }
 
     /// Entity.checkFallDamage: it falls further out of water, and lands. Of the blocks it may land
@@ -630,7 +598,7 @@ pub const Tnt = struct {
             return true;
         }
         fn onPosition(at: *const EffectsContext, depth: f32) anyerror![3]i32 {
-            return Tnt.onPosition(at.level, at.position, at.primed, depth);
+            return body.onPos(at.level, at.primed.supporting, at.position, depth);
         }
         /// PrimedTnt.hurtServer: nothing hurts it.
         fn hurt(_: *const EffectsContext, _: block_effects.Damage, _: f32) anyerror!bool {
@@ -653,29 +621,6 @@ pub const Tnt = struct {
         }
     };
 
-    /// Entity.getOnPos: the block it stands on, looked for this far below its bottom.
-    fn onPosition(level: *const body.Level, position: [3]f64, primed: *const Primed, depth: f32) ![3]i32 {
-        if (primed.supporting) |supporting| {
-            if (!(depth > 1.0e-5)) return supporting;
-            const entry = level.blocks.get(try level.state(supporting[0], supporting[1], supporting[2]));
-            const keeps = (depth <= 0.5 and entry.flags.fence) or entry.flags.wall or entry.flags.fence_gate;
-            if (keeps) return supporting;
-            return .{ supporting[0], mth.floor(position[1] - depth), supporting[2] };
-        }
-        return .{ mth.floor(position[0]), mth.floor(position[1] - depth), mth.floor(position[2]) };
-    }
-
-    /// Entity.getBlockSpeedFactor: the block it is in, or the one under it, but in water.
-    fn blockSpeedFactor(level: *const body.Level, position: [3]f64, primed: *const Primed) !f32 {
-        const at: [3]i32 = .{ mth.floor(position[0]), mth.floor(position[1]), mth.floor(position[2]) };
-        const state = try level.state(at[0], at[1], at[2]);
-        const factor = game_data.physics.get(state).speed;
-        const kind = level.blocks.get(state).kind;
-        if (kind == .water or kind == .bubble_column) return factor;
-        if (factor != 1.0) return factor;
-        const under = try onPosition(level, position, primed, 0.500001);
-        return game_data.physics.get(try level.state(under[0], under[1], under[2])).speed;
-    }
 
     // What explosions do to TNT, mobs and boats.
 
@@ -843,24 +788,6 @@ pub const Tnt = struct {
         try batch.flush();
     }
 };
-
-/// Block.updateEntityMovementAfterFallOn for what is not living: slime and beds bounce it less.
-fn afterFallOn(level: *const body.Level, state: *entities.State, block: u16) void {
-    const entry = level.blocks.get(block);
-    if (entry.kind == .slime_block) {
-        if (state.velocity[1] < 0) state.velocity[1] = -state.velocity[1] * 0.8;
-        return;
-    }
-    if (entry.flags.bed) {
-        if (state.velocity[1] < 0) state.velocity[1] = -state.velocity[1] * @as(f64, @as(f32, 0.66)) * 0.8;
-        return;
-    }
-    state.velocity[1] *= 0;
-}
-
-fn lengthSquared(value: [3]f64) f64 {
-    return value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
-}
 
 test "saved TNT reads back as written" {
     const saved: Saved = .{ .fuse = 37, .owner = 0x1234, .power = 4, .fall_distance = 1.5, .fire_ticks = -1, .ticks_frozen = 3, .on_ground = true };

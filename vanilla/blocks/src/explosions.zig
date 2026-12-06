@@ -112,7 +112,7 @@ pub const Exploded = struct {
 
 pub const Explosions = struct {
     pub const id = "minecraft:explosions";
-    pub const Configuration = struct { seed: u64 = 0x6578706c6f6465 };
+    pub const Configuration = struct {};
     pub const Dependencies = struct {
         players: *Players,
         player_states: *PlayerStates,
@@ -162,9 +162,6 @@ pub const Explosions = struct {
     const Reached = struct { kind: u32, slot: u32 };
 
     deps: Dependencies,
-    /// The level's random, which vanilla seeds anew every start: the draws an explosion makes of it
-    /// are made in their order, of their kinds.
-    random: JavaRandom,
     rays: [ray_count][3]f64,
     /// By state, what passing it costs a ray: (resistance + 0.3) * 0.3, the larger of the block's and
     /// its fluid's resistance, nothing for air with no fluid.
@@ -204,12 +201,11 @@ pub const Explosions = struct {
     /// Explosions set off since start.
     explosions: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Explosions {
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Explosions {
         const self = try allocator.create(Explosions);
         const states = registry.block_state_names.len;
         self.* = .{
             .deps = deps,
-            .random = JavaRandom.init(@bitCast(config.seed)),
             .rays = undefined,
             .costs = try allocator.alloc(f32, states),
             .air = try allocator.alloc(bool, states),
@@ -293,11 +289,6 @@ pub const Explosions = struct {
         }
     }
 
-    /// The level's random, which an explosion's blocks draw from as they go off.
-    pub fn levelRandom(self: *Explosions) *JavaRandom {
-        return &self.random;
-    }
-
     /// Before entities tick: exposures kept from the tick before are let go, as columns may have
     /// come or gone since.
     pub fn tick(self: *Explosions) !void {
@@ -349,7 +340,7 @@ pub const Explosions = struct {
         self.section_key = null;
         var count: usize = 0;
         for (self.rays) |step| {
-            var strength: f32 = request.radius * (0.7 + self.random.nextFloat() * 0.6);
+            var strength: f32 = request.radius * (0.7 + self.deps.levels.random.nextFloat() * 0.6);
             var x = request.center[0];
             var y = request.center[1];
             var z = request.center[2];
@@ -526,7 +517,7 @@ pub const Explosions = struct {
         // Util.shuffle.
         var left = positions.len;
         while (left > 1) : (left -= 1) {
-            const other: usize = @intCast(self.random.nextIntBounded(@intCast(left)));
+            const other: usize = @intCast(self.deps.levels.random.nextIntBounded(@intCast(left)));
             std.mem.swap(chunks.Position, &positions[left - 1], &positions[other]);
         }
         var collected: usize = 0;
@@ -619,7 +610,7 @@ pub const Explosions = struct {
         while (at < collected.len) {
             const batch = collected[at..@min(collected.len, at + spawns.len)];
             for (batch, spawns[0..batch.len]) |held, *spawn| {
-                const random = &self.random;
+                const random = &self.deps.levels.random;
                 const half_item: f64 = @as(f32, 0.25) / 2.0;
                 const x = @as(f64, @floatFromInt(held.position.x)) + 0.5 + (-0.25 + random.nextDouble() * 0.5);
                 const y = @as(f64, @floatFromInt(held.position.y)) + 0.5 + (-0.25 + random.nextDouble() * 0.5) - half_item;
@@ -633,7 +624,7 @@ pub const Explosions = struct {
     }
 
     fn stdRandom(self: *Explosions) std.Random {
-        return std.Random.init(&self.random, struct {
+        return std.Random.init(&self.deps.levels.random, struct {
             fn fill(random: *JavaRandom, bytes: []u8) void {
                 for (bytes) |*byte| byte.* = @truncate(@as(u32, @bitCast(random.next(8))));
             }
