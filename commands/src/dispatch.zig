@@ -1,4 +1,3 @@
-const BatchIndex = @import("lightning_rod").system.BatchIndex;
 const std = @import("std");
 const wire_1_21_6 = @import("wire_1_21_6");
 const wire_1_21_5 = @import("wire_1_21_5");
@@ -55,7 +54,8 @@ pub const CommandDispatch = struct {
     visible: []bool,
     listeners: []Listener,
     listener_count: usize = 0,
-    groups: BatchIndex([]const u8, usize, std.hash_map.StringContext),
+    /// Players to be sent the tree this tick.
+    waiting: []usize,
     heads: []usize,
     tails: []usize,
     next: []?usize,
@@ -71,7 +71,7 @@ pub const CommandDispatch = struct {
         @memset(states, .{});
         const visible = try allocator.alloc(bool, try std.math.mul(usize, states.len, deps.commands.nodes.len));
         @memset(visible, false);
-        self.* = .{ .groups = try .init(allocator, states.len), .heads = try allocator.alloc(usize, states.len), .tails = try allocator.alloc(usize, states.len), .next = try allocator.alloc(?usize, states.len), .targets = try allocator.alloc(sessions.Service.Target, states.len), .delivered = try allocator.alloc(sessions.Service.Delivery, states.len), .deps = deps, .states = states, .visible = visible, .listeners = try allocator.alloc(Listener, config.command_observers) };
+        self.* = .{ .waiting = try allocator.alloc(usize, states.len), .heads = try allocator.alloc(usize, states.len), .tails = try allocator.alloc(usize, states.len), .next = try allocator.alloc(?usize, states.len), .targets = try allocator.alloc(sessions.Service.Target, states.len), .delivered = try allocator.alloc(sessions.Service.Delivery, states.len), .deps = deps, .states = states, .visible = visible, .listeners = try allocator.alloc(Listener, config.command_observers) };
         try deps.input.on(.chat_command, self, onCommand);
         try deps.input.on(.chat_command_signed, self, .{ onSignedCommand_1_21_5, onSignedCommand_1_21_11, onSignedCommand_26_1 });
         try deps.input.on(.tab_complete, self, onCompletion);
@@ -83,7 +83,8 @@ pub const CommandDispatch = struct {
         const tree = self.deps.commands;
         tree.sealed = true;
 
-        self.groups.clear();
+        const waiting = self.waiting;
+        var waiting_count: usize = 0;
         const heads = self.heads;
         const tails = self.tails;
         const next = self.next;
@@ -109,19 +110,35 @@ pub const CommandDispatch = struct {
                 state.permissions_revision = tree.permissions_revision;
             }
             if (!state.sent) {
-                const index = player_index;
-                const group = self.groups.getOrPut(std.mem.sliceAsBytes(previous));
-                next[index] = null;
-                if (group.found_existing) {
-                    const head = group.value_ptr.*;
-                    next[tails[head]] = index;
-                    tails[head] = index;
-                } else {
-                    group.value_ptr.* = index;
-                    heads[group_count] = index;
-                    tails[index] = index;
-                    group_count += 1;
-                }
+                waiting[waiting_count] = player_index;
+                waiting_count += 1;
+            }
+        }
+        // Those who see the same commands are sent one tree: sorted by what they see, in the order
+        // they came within it.
+        const Order = struct {
+            visible: []const bool,
+            stride: usize,
+            count: usize,
+            fn of(order: @This(), index: usize) []const u8 {
+                return std.mem.sliceAsBytes(order.visible[index * order.stride ..][0..order.count]);
+            }
+            fn before(order: @This(), a: usize, b: usize) bool {
+                return std.mem.order(u8, order.of(a), order.of(b)) == .lt;
+            }
+        };
+        const order: Order = .{ .visible = self.visible, .stride = tree.nodes.len, .count = tree.count };
+        std.sort.block(usize, waiting[0..waiting_count], order, Order.before);
+        for (waiting[0..waiting_count], 0..) |index, at| {
+            next[index] = null;
+            if (at > 0 and std.mem.eql(u8, order.of(waiting[at - 1]), order.of(index))) {
+                const head = heads[group_count - 1];
+                next[tails[head]] = index;
+                tails[head] = index;
+            } else {
+                heads[group_count] = index;
+                tails[index] = index;
+                group_count += 1;
             }
         }
         const targets = self.targets;
