@@ -40,6 +40,7 @@ pub const Generation = struct {
         token: usize = 0,
     };
     const List = struct { head: ?usize = null, tail: ?usize = null };
+    const Owner = struct { player: usize, list: List };
 
     /// Keep the destination pinned until completion, including canceled requests.
     pub const Request = struct { section: chunks.Section, destination: []u8, token: usize };
@@ -61,8 +62,9 @@ pub const Generation = struct {
     queued_count: usize = 0,
     waiting: ?usize = null,
     finished: List = .{},
-    index: std.AutoHashMapUnmanaged(chunks.Section, usize) = .empty,
-    owners: std.AutoHashMapUnmanaged(usize, List) = .empty,
+    /// Each player with work queued, and its list: no more than the slots.
+    owners: []Owner,
+    owner_count: usize = 0,
     sequence: u64 = 0,
     last_player: usize = std.math.maxInt(usize),
     work_limits: work.Limits = default_work,
@@ -89,21 +91,18 @@ pub const Generation = struct {
         errdefer allocator.destroy(self);
         const slots = try allocator.alloc(Slot, capacity);
         errdefer allocator.free(slots);
+        // Free until taken: a section is found among the slots taken.
+        @memset(slots, .{});
         const free_slots = try allocator.alloc(usize, capacity);
         errdefer allocator.free(free_slots);
-        var index: std.AutoHashMapUnmanaged(chunks.Section, usize) = .empty;
-        try index.ensureTotalCapacity(allocator, @intCast(capacity));
-        errdefer index.deinit(allocator);
-        var owners: std.AutoHashMapUnmanaged(usize, List) = .empty;
-        try owners.ensureTotalCapacity(allocator, @intCast(capacity));
-        errdefer owners.deinit(allocator);
+        const owners = try allocator.alloc(Owner, capacity);
+        errdefer allocator.free(owners);
         self.* = .{
             .owners = owners,
             .io = io,
             .slots = slots,
             .free = free_slots,
             .free_count = capacity,
-            .index = index,
             .notify = notify,
             .generated = try registry.counter(.{ .name = "generation.sections", .description = "Completed terrain generation requests" }),
             .queued = try registry.gauge(.{ .name = "generation.pending", .description = "Owned generation requests and results" }),
@@ -132,7 +131,7 @@ pub const Generation = struct {
     pub fn promote(self: *Generation, sections: []const chunks.Section) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (sections) |section| if (self.index.get(section)) |index| {
+        for (sections) |section| if (self.slotOf(section)) |index| {
             var priority = self.slots[index].priority;
             priority.urgency = .required;
             self.prioritize(index, priority);
@@ -150,7 +149,7 @@ pub const Generation = struct {
         defer self.mutex.unlock(self.io);
         var canceled = false;
         for (updates) |change| {
-            const owned = self.owners.get(change.player) orelse continue;
+            const owned = (self.ownerOf(change.player) orelse continue).list;
             var current = owned.head;
             while (current) |index| {
                 const slot = &self.slots[index];
@@ -181,12 +180,25 @@ pub const Generation = struct {
         self.queued.set(self.slots.len - self.free_count);
     }
 
+    /// The slot of a section asked for: the few slots there are, each looked at.
+    pub fn slotOf(self: *const Generation, section: chunks.Section) ?usize {
+        for (self.slots, 0..) |slot, index| if (slot.state != .free and std.meta.eql(slot.section, section)) return index;
+        return null;
+    }
+
+    fn ownerOf(self: *Generation, player: usize) ?*Owner {
+        for (self.owners[0..self.owner_count]) |*owner| if (owner.player == player) return owner;
+        return null;
+    }
+
     fn linkOwner(self: *Generation, index: usize) void {
         const slot = &self.slots[index];
         assert(slot.state != .free and slot.owner_previous == null and slot.owner_next == null);
-        const owned = self.owners.getOrPutAssumeCapacity(slot.priority.player);
-        if (!owned.found_existing) owned.value_ptr.* = .{};
-        const list = owned.value_ptr;
+        const list = if (self.ownerOf(slot.priority.player)) |owner| &owner.list else added: {
+            self.owners[self.owner_count] = .{ .player = slot.priority.player, .list = .{} };
+            self.owner_count += 1;
+            break :added &self.owners[self.owner_count - 1].list;
+        };
         slot.owner_previous = list.tail;
         if (list.tail) |tail| self.slots[tail].owner_next = index else list.head = index;
         list.tail = index;
@@ -194,7 +206,8 @@ pub const Generation = struct {
 
     fn unlinkOwner(self: *Generation, index: usize) void {
         const slot = &self.slots[index];
-        const list = self.owners.getPtr(slot.priority.player).?;
+        const owner = self.ownerOf(slot.priority.player).?;
+        const list = &owner.list;
         if (slot.owner_previous) |previous| self.slots[previous].owner_next = slot.owner_next else {
             assert(list.head == index);
             list.head = slot.owner_next;
@@ -207,8 +220,8 @@ pub const Generation = struct {
         slot.owner_next = null;
         if (list.head == null) {
             assert(list.tail == null);
-            const removed = self.owners.remove(slot.priority.player);
-            assert(removed);
+            owner.* = self.owners[self.owner_count - 1];
+            self.owner_count -= 1;
         }
     }
 
@@ -219,7 +232,7 @@ pub const Generation = struct {
         for (requests) |request| {
             const section = request.section;
             assert(request.destination.len == section_bytes);
-            if (self.index.get(section)) |index| {
+            if (self.slotOf(section)) |index| {
                 const slot = &self.slots[index];
                 assert(slot.destination.ptr == request.destination.ptr and slot.token == request.token);
                 if (slot.obsolete or @backingInt(priority.urgency) < @backingInt(slot.priority.urgency) or (priority.urgency == slot.priority.urgency and priority.distance < slot.priority.distance)) self.prioritize(index, priority);
@@ -236,7 +249,6 @@ pub const Generation = struct {
             self.enqueue(index);
             self.queued_count += 1;
             self.sequence += 1;
-            self.index.putAssumeCapacity(section, index);
             submitted += 1;
         }
         self.queued.set(self.slots.len - self.free_count);
@@ -267,7 +279,7 @@ pub const Generation = struct {
     pub fn take(self: *Generation, section: chunks.Section) ?Completion {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const index = self.index.get(section) orelse return null;
+        const index = self.slotOf(section) orelse return null;
         if (self.slots[index].state != .ready) return null;
         return self.claim(index);
     }
@@ -492,8 +504,6 @@ pub const Generation = struct {
 
     fn releaseLocked(self: *Generation, index: usize) void {
         assert(self.slots[index].state != .free and self.slots[index].state != .running);
-        const removed = self.index.remove(self.slots[index].section);
-        assert(removed);
         if (self.slots[index].state == .ready) {
             self.remove(&self.finished, index);
             _ = self.ready_count.fetchSub(1, .release);
@@ -533,7 +543,7 @@ pub const Generation = struct {
         var workers: usize = 0;
         for (self.work_events) |event| workers += @intFromBool(event != null);
         const share = std.math.divCeil(usize, self.queued_count, @max(workers, 1)) catch unreachable;
-        const allowance = self.work_limits.maximum(self.owners.count()) catch unreachable;
+        const allowance = self.work_limits.maximum(self.owner_count) catch unreachable;
         const limit = @min(maximum, share, allowance.operations, allowance.bytes / section_bytes);
         if (limit == 0) return 0;
         var requests: [batch_max]chunks.Source.Request = undefined;
@@ -1053,18 +1063,18 @@ test "generation view batches follow request ownership through promotion and rel
     const request: Generation.Request = .{ .section = testSection(3), .destination = &destination, .token = 7 };
     try std.testing.expectEqual(@as(usize, 1), queue.submit(&.{request}, .{ .player = 0, .distance = 10 }));
     try std.testing.expectEqual(@as(usize, 1), queue.submit(&.{request}, .{ .player = 1, .distance = 3 }));
-    try std.testing.expect(!queue.owners.contains(0));
-    try std.testing.expectEqual(@as(usize, 1), queue.owners.count());
+    try std.testing.expect(queue.ownerOf(0) == null);
+    try std.testing.expectEqual(@as(usize, 1), queue.owner_count);
     var changes: [256]Generation.Update = undefined;
     for (&changes, 0..) |*change, player| change.* = .{ .player = player, .interest = if (player == 1) .{ .world = 0, .x = 3, .z = 0, .radius = 32 } else null };
     queue.updateMany(&changes);
-    const index = queue.index.get(request.section).?;
+    const index = queue.slotOf(request.section).?;
     try std.testing.expectEqual(.queued, queue.slots[index].state);
     try std.testing.expectEqual(@as(u32, 0), queue.slots[index].priority.distance);
     queue.updateMany(&.{.{ .player = 1, .interest = null }});
     const completed = queue.next().?;
     try std.testing.expectError(error.Obsolete, completed.result);
     queue.release(completed);
-    try std.testing.expectEqual(@as(usize, 0), queue.owners.count());
+    try std.testing.expectEqual(@as(usize, 0), queue.owner_count);
     try std.testing.expectEqual(queue.slots.len, queue.free_count);
 }

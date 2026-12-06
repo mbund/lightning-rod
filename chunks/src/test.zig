@@ -68,7 +68,7 @@ fn demandBesidePrefetchProbe(output: *std.Io.Writer) !void {
         }
         // Demand never takes what another client prepared.
         var preserved: usize = 0;
-        for (sections[0..prefetched]) |section| preserved += @intFromBool(terrain.generation.index.contains(section));
+        for (sections[0..prefetched]) |section| preserved += @intFromBool(terrain.generation.slotOf(section) != null);
         try std.testing.expectEqual(prefetched, preserved);
         try output.print("{d:10} | {d:8} | {d:17} | {d}\n", .{ prefetched, needed.len, prefetched - preserved, source.generated });
         terrain.generation.update(1, null);
