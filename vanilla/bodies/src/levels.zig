@@ -14,7 +14,7 @@ const body = @import("body.zig");
 const mob_blocks = @import("mob_blocks.zig");
 const EntityCollisions = @import("entity_collisions.zig").EntityCollisions;
 const Players = @import("players").players.Players;
-const JavaRandom = @import("java_random.zig").JavaRandom;
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 
 pub const Levels = struct {
     pub const id = "minecraft:body_levels";

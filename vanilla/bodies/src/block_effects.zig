@@ -10,7 +10,7 @@ const game_data = @import("game_data");
 const mth = @import("mth.zig");
 const body = @import("body.zig");
 const mob_blocks = @import("mob_blocks.zig");
-const JavaRandom = @import("java_random.zig").JavaRandom;
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 
 const Box = body.Box;
 const assert = std.debug.assert;

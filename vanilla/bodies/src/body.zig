@@ -11,7 +11,7 @@ const WorldBlocks = @import("world_blocks").WorldBlocks;
 const mth = @import("mth.zig");
 const mob_blocks = @import("mob_blocks.zig");
 const shape_classes = @import("shape_classes.zig");
-const JavaRandom = @import("java_random.zig").JavaRandom;
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 const Bounds = @import("vanilla_content").border.Bounds;
 
 const MobBlocks = mob_blocks.MobBlocks;
