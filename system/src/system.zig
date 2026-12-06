@@ -10,6 +10,7 @@ pub const Mailbox = @import("mailbox.zig").Mailbox;
 pub const Pages = @import("pages.zig").Pages;
 pub const Sorted = @import("sorted.zig").Sorted;
 pub const Lookup = @import("lookup.zig").Lookup;
+pub const HashIndex = @import("hash_index.zig").HashIndex;
 const cursor_list = @import("cursor_list.zig");
 pub const CursorList = cursor_list.CursorList;
 pub const Cursor = cursor_list.Cursor;
@@ -24,6 +25,7 @@ test {
     _ = @import("pages.zig");
     _ = @import("sorted.zig");
     _ = @import("lookup.zig");
+    _ = @import("hash_index.zig");
     _ = @import("cursor_list.zig");
     _ = @import("buddy_allocator.zig");
     _ = @import("deterministic_io.zig");
