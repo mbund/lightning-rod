@@ -34,24 +34,14 @@ pub const EquipmentAttributes = struct {
     const Sum = struct { add: f64 = 0, base: f64 = 0, total: f64 = 1 };
     const Modifier = struct { amount: f64, operation: effects.Operation };
     const ItemModifier = struct { attribute: u32, slots: effects.Slots, id: []const u8, modifier: Modifier };
-    const KeyContext = struct {
-        pub fn hash(_: @This(), key: Key) u64 {
-            var hasher = std.hash.Wyhash.init(key.attribute);
-            hasher.update(&.{key.slot});
-            hasher.update(key.id);
-            return hasher.final();
-        }
-        pub fn eql(_: @This(), a: Key, b: Key) bool {
-            return a.attribute == b.attribute and a.slot == b.slot and std.mem.eql(u8, a.id, b.id);
-        }
-    };
+    /// A modifier where it applies, which a later one of the same key replaces.
+    const Applied = struct { key: Key, modifier: Modifier };
     const Property = struct { id: u32, value: f64 };
     deps: Dependencies,
     allocator: std.mem.Allocator,
     registry: *const Registries.Registry,
     ranges: []Range,
     states: []State,
-    owners: std.AutoArrayHashMapUnmanaged(u128, usize) = .empty,
     desired: []f64,
     sent: []f64,
     sums: []Sum,
@@ -62,7 +52,9 @@ pub const EquipmentAttributes = struct {
     item_offsets: []u32,
     /// The most default modifiers one item has.
     item_modifiers_max: usize,
-    modifiers: std.HashMapUnmanaged(Key, Modifier, KeyContext, 80) = .empty,
+    /// The modifiers of one player's equipment while they are summed: a few dozen at most.
+    modifiers: []Applied = &.{},
+    modifier_count: usize = 0,
     actors: lightning_rod.system.IndexSet,
     observer: *inventories.Inventories.Observer,
 
@@ -93,7 +85,6 @@ pub const EquipmentAttributes = struct {
             self.item_modifiers_max = @max(self.item_modifiers_max, count);
         }
         self.item_modifiers = try allocator.alloc(ItemModifier, item_modifier_count);
-        try self.owners.ensureTotalCapacity(allocator, self.states.len);
         @memset(self.states, .{});
         @memset(self.sent, std.math.nan(f64));
         for (registry.entries, self.ranges) |entry, *range| {
@@ -116,10 +107,13 @@ pub const EquipmentAttributes = struct {
     fn refresh(self: *EquipmentAttributes) !void {
         self.registry = self.deps.client.client.get("minecraft:attribute").?;
         std.debug.assert(self.registry.entries.len == self.ranges.len);
-        self.modifiers.clearRetainingCapacity();
+        self.modifier_count = 0;
         // Six equipped slots, each with its item's own modifiers and its enchantments'.
         const capacity = try std.math.mul(usize, 6, try std.math.add(usize, self.item_modifiers_max, self.deps.enchantments.effects.attribute_count));
-        try self.modifiers.ensureTotalCapacity(self.allocator, std.math.cast(u32, capacity) orelse return error.TooManyAttributeModifiers);
+        if (capacity > self.modifiers.len) {
+            self.allocator.free(self.modifiers);
+            self.modifiers = try self.allocator.alloc(Applied, capacity);
+        }
         for (self.deps.enchantments.effects.values) |definition| for (definition.attributes) |attribute| {
             if (self.registry.id(attribute.attribute) == null) return error.UnknownAttribute;
         };
@@ -169,6 +163,24 @@ pub const EquipmentAttributes = struct {
         };
     }
 
+    /// The player slot a uuid has state in, if any: asked only as a player's state is begun.
+    fn ownerIndex(self: *const EquipmentAttributes, uuid: u128) ?usize {
+        for (self.states, 0..) |state, index| if (state.owner == uuid) return index;
+        return null;
+    }
+
+    /// One more modifier: a later one of the same attribute, slot and id replaces the earlier.
+    fn apply(self: *EquipmentAttributes, key: Key, modifier: Modifier) void {
+        for (self.modifiers[0..self.modifier_count]) |*held| {
+            if (held.key.attribute == key.attribute and held.key.slot == key.slot and std.mem.eql(u8, held.key.id, key.id)) {
+                held.modifier = modifier;
+                return;
+            }
+        }
+        self.modifiers[self.modifier_count] = .{ .key = key, .modifier = modifier };
+        self.modifier_count += 1;
+    }
+
     fn ensure(self: *EquipmentAttributes, index: usize) !void {
         const player = &self.deps.players.records[index];
         const handle = player.handle orelse return error.PlayerNotConnected;
@@ -178,12 +190,11 @@ pub const EquipmentAttributes = struct {
         const selected = self.deps.player_states.of(player).selected_slot;
         if (state.owner != player.uuid or state.generation != handle.generation or state.life != player.life) {
             if (state.owner != null) self.retire(index);
-            if (self.owners.get(player.uuid)) |previous| {
+            if (self.ownerIndex(player.uuid)) |previous| {
                 std.debug.assert(previous != index);
                 self.retire(previous);
             }
             state.* = .{ .owner = player.uuid, .generation = handle.generation, .life = player.life, .selected = selected, .slots = .{ 36 + @as(u16, selected), 45, 5, 6, 7, 8 } };
-            self.owners.putAssumeCapacityNoClobber(player.uuid, index);
             self.observer.watch(player.uuid, &state.slots, .{ .dirty = &state.invalid });
             self.actors.insert(index);
             @memset(sent, std.math.nan(f64));
@@ -209,13 +220,13 @@ pub const EquipmentAttributes = struct {
         var pinned: [6]Items.Prepared = undefined;
         try self.deps.items.acquireMany(stacks[0..count], pinned[0..count]);
         defer for (pinned[0..count]) |item| item.release();
-        self.modifiers.clearRetainingCapacity();
+        self.modifier_count = 0;
         for (pinned[0..count], equipped[0..count]) |item, slot| {
             // The item's own modifiers for the slot it is in, as ItemStack.forEachModifier gives them.
             assert(item.view.kind < game_data.physics.item_count);
             for (self.item_modifiers[self.item_offsets[item.view.kind]..self.item_offsets[item.view.kind + 1]]) |own| {
                 if (!own.slots.contains(slot)) continue;
-                self.modifiers.putAssumeCapacity(.{ .attribute = own.attribute, .slot = slot, .id = own.id }, own.modifier);
+                self.apply(.{ .attribute = own.attribute, .slot = slot, .id = own.id }, own.modifier);
             }
             var entries = try Enchantments.Iterator.init(item.view.value(.enchantments) orelse continue);
             while (try entries.next()) |entry| {
@@ -226,18 +237,17 @@ pub const EquipmentAttributes = struct {
                     const attribute = self.registry.id(modifier.attribute).?;
                     const amount = modifier.amount.evaluate(entry.level);
                     if (!std.math.isFinite(amount)) return error.InvalidEnchantmentEffect;
-                    self.modifiers.putAssumeCapacity(.{ .attribute = attribute, .slot = slot, .id = modifier.id }, .{ .amount = amount, .operation = modifier.operation });
+                    self.apply(.{ .attribute = attribute, .slot = slot, .id = modifier.id }, .{ .amount = amount, .operation = modifier.operation });
                 }
             }
         }
         @memset(self.sums, .{});
-        var modifiers = self.modifiers.iterator();
-        while (modifiers.next()) |entry| {
-            const sum = &self.sums[entry.key_ptr.attribute];
-            switch (entry.value_ptr.operation) {
-                .add_value => sum.add += entry.value_ptr.amount,
-                .add_multiplied_base => sum.base += entry.value_ptr.amount,
-                .add_multiplied_total => sum.total *= 1 + entry.value_ptr.amount,
+        for (self.modifiers[0..self.modifier_count]) |entry| {
+            const sum = &self.sums[entry.key.attribute];
+            switch (entry.modifier.operation) {
+                .add_value => sum.add += entry.modifier.amount,
+                .add_multiplied_base => sum.base += entry.modifier.amount,
+                .add_multiplied_total => sum.total *= 1 + entry.modifier.amount,
             }
         }
         for (self.ranges, self.sums, desired) |range, sum, *actual| {
@@ -293,8 +303,7 @@ pub const EquipmentAttributes = struct {
     fn retire(self: *EquipmentAttributes, index: usize) void {
         const state = &self.states[index];
         const owner = state.owner.?;
-        const removed = self.owners.fetchSwapRemove(owner).?;
-        std.debug.assert(removed.value == index and self.actors.contains(index));
+        std.debug.assert(self.actors.contains(index));
         self.observer.unwatch(owner);
         self.actors.remove(index);
         state.* = .{};

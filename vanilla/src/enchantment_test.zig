@@ -413,16 +413,16 @@ test "equipment watches follow player identities when connection slots are reass
             _ = try attributes.value(index, "minecraft:mining_efficiency");
         }
         for (fixture.players.records, 0..) |player, index| {
-            try std.testing.expectEqual(index, attributes.owners.get(player.uuid).?);
-            try std.testing.expectEqual(&attributes.states[index].invalid, attributes.observer.owners.get(player.uuid).?.target.dirty);
+            try std.testing.expectEqual(@as(?u128, player.uuid), attributes.states[index].owner);
+            try std.testing.expectEqual(&attributes.states[index].invalid, attributes.observer.find(player.uuid).?.target.dirty);
         }
-        try std.testing.expectEqual(@as(usize, 2), attributes.owners.count());
+        try std.testing.expectEqual(@as(usize, 2), attributes.observer.count);
     }
     for (fixture.players.records) |*player| player.handle = null;
     try fixture.players.rebuildIndexes();
     try attributes.tick();
-    try std.testing.expectEqual(@as(usize, 0), attributes.owners.count());
-    try std.testing.expectEqual(@as(usize, 0), attributes.observer.owners.count());
+    for (attributes.states) |state| try std.testing.expectEqual(@as(?u128, null), state.owner);
+    try std.testing.expectEqual(@as(usize, 0), attributes.observer.count);
 }
 
 test "an item's own attribute modifiers apply in the slots its component names" {

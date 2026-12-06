@@ -179,25 +179,45 @@ pub const Inventories = struct {
 
     pub const Observer = struct {
         pub const Target = struct { dirty: *u64, changed: ?storage.system.IndexSet.Signal = null };
-        const Entry = struct { slots: []const u16, target: Target };
+        const Entry = struct { owner: u128, slots: []const u16, target: Target };
         next: ?*Observer = null,
         revision: u64 = 0,
-        owners: std.AutoHashMapUnmanaged(u128, Entry) = .empty,
+        /// Those watched, sorted by owner, in room for as many as it was made for.
+        owners: []Entry = &.{},
+        count: usize = 0,
+
+        fn place(self: *const Observer, owner: u128) usize {
+            return std.sort.lowerBound(Entry, self.owners[0..self.count], owner, struct {
+                fn order(key: u128, entry: Entry) std.math.Order {
+                    return std.math.order(key, entry.owner);
+                }
+            }.order);
+        }
+
+        pub fn find(self: *const Observer, owner: u128) ?*Entry {
+            const at = self.place(owner);
+            return if (at < self.count and self.owners[at].owner == owner) &self.owners[at] else null;
+        }
 
         /// Slots and target storage stay borrowed until unwatch or removal. Mark a bit when changing its slot number.
         pub fn watch(self: *Observer, owner: u128, slots: []const u16, target: Target) void {
-            assert(slots.len > 0 and slots.len <= 64 and !self.owners.contains(owner));
+            assert(slots.len > 0 and slots.len <= 64 and self.find(owner) == null and self.count < self.owners.len);
             for (slots, 0..) |slot, index| for (slots[0..index]) |previous| assert(slot != previous);
             self.revision += 1;
-            self.owners.putAssumeCapacityNoClobber(owner, .{ .slots = slots, .target = target });
+            const at = self.place(owner);
+            std.mem.copyBackwards(Entry, self.owners[at + 1 .. self.count + 1], self.owners[at..self.count]);
+            self.owners[at] = .{ .owner = owner, .slots = slots, .target = target };
+            self.count += 1;
             target.dirty.* |= @as(u64, std.math.maxInt(u64)) >> @intCast(64 - slots.len);
             if (target.changed) |signal| signal.notify();
         }
 
         pub fn unwatch(self: *Observer, owner: u128) void {
             self.revision += 1;
-            const removed = self.owners.remove(owner);
-            assert(removed);
+            const at = self.place(owner);
+            assert(at < self.count and self.owners[at].owner == owner);
+            std.mem.copyForwards(Entry, self.owners[at .. self.count - 1], self.owners[at + 1 .. self.count]);
+            self.count -= 1;
         }
     };
 
@@ -205,7 +225,7 @@ pub const Inventories = struct {
         const observer = try allocator.create(Observer);
         errdefer allocator.destroy(observer);
         observer.* = .{ .next = self.observers };
-        try observer.owners.ensureTotalCapacity(allocator, @intCast(capacity));
+        observer.owners = try allocator.alloc(Observer.Entry, capacity);
         self.observers = observer;
         return observer;
     }
@@ -214,7 +234,7 @@ pub const Inventories = struct {
         var entry = &self.observers;
         while (entry.* != observer) entry = &entry.*.?.next;
         entry.* = observer.next;
-        observer.owners.deinit(allocator);
+        allocator.free(observer.owners);
         allocator.destroy(observer);
     }
 
@@ -223,7 +243,7 @@ pub const Inventories = struct {
         while (listener) |current| : (listener = current.next) current.function(current.context, slot);
         var next = self.observers;
         while (next) |observer| : (next = observer.next) {
-            if (observer.owners.get(slot.owner)) |entry| {
+            if (observer.find(slot.owner)) |entry| {
                 for (entry.slots, 0..) |number, index| {
                     if (slot.index == number) {
                         entry.target.dirty.* |= @as(u64, 1) << @intCast(index);
