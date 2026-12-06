@@ -136,8 +136,9 @@ if [ "$mode" = all ] || [ "$mode" = digests ]; then
 fi
 
 # What clients receive, hashed player by player. Without arrows: their volleys fill output, and
-# what backpressure lets through depends on how fast it drains.
-wire_scene=(--players=8 --mode=moving --cows=256 --orbs=256 --drops=256 --stream --digest --ticks=400 --samples=1)
+# what backpressure lets through depends on how fast it drains. Without streaming: when terrain
+# reaches each client varies run to run.
+wire_scene=(--players=8 --mode=moving --cows=256 --orbs=256 --drops=256 --digest --ticks=400 --samples=1)
 wires() {
     bench "$1" "${wire_scene[@]}" 2>&1 | grep '^digest' | grep -o 'tick=[0-9]* .*wire=[0-9a-f]*' | awk '{print $1, $NF}'
 }
