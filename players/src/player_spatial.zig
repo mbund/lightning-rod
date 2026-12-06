@@ -1,4 +1,3 @@
-const BatchIndex = @import("lightning_rod").system.BatchIndex;
 const std = @import("std");
 const IndexSet = @import("lightning_rod").system.IndexSet;
 
@@ -231,61 +230,67 @@ pub fn Grid(comptime cell_width: i32) type {
     };
 }
 
+/// Slots by their centers: those of one center together, the centers in the order they first came,
+/// each center's slots in the order they came.
 pub const Groups = struct {
-    const Group = struct { head: usize };
-    entries: BatchIndex(Index.Position, Group, std.hash_map.AutoContext(Index.Position)),
-    links: []?usize,
+    const Member = struct { center: Index.Position, slot: usize, rank: u32, first: u32 = 0 };
+    members_held: []Member,
     indices: []usize,
     members: usize = 0,
+    distinct: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) !Groups {
-        var entries = try BatchIndex(Index.Position, Group, std.hash_map.AutoContext(Index.Position)).init(allocator, capacity);
-        errdefer entries.deinit(allocator);
-        const links = try allocator.alloc(?usize, capacity);
-        errdefer allocator.free(links);
-        const indices = try allocator.alloc(usize, capacity);
-        return .{ .entries = entries, .links = links, .indices = indices };
+        const members = try allocator.alloc(Member, capacity);
+        errdefer allocator.free(members);
+        return .{ .members_held = members, .indices = try allocator.alloc(usize, capacity) };
     }
 
     pub fn deinit(self: *Groups, allocator: std.mem.Allocator) void {
-        self.entries.deinit(allocator);
-        allocator.free(self.links);
+        allocator.free(self.members_held);
         allocator.free(self.indices);
         self.* = undefined;
     }
 
     pub fn clear(self: *Groups) void {
-        self.entries.clear();
         self.members = 0;
+        self.distinct = 0;
     }
 
     /// Add each slot once. Equal centers become adjacent in ordered().
     pub fn add(self: *Groups, index: usize, center: Index.Position) void {
-        assert(index < self.links.len and self.members < self.indices.len);
-        const entry = self.entries.getOrPut(center);
-        self.links[index] = if (entry.found_existing) entry.value_ptr.head else null;
-        entry.value_ptr.* = .{ .head = index };
+        assert(index < self.indices.len and self.members < self.indices.len);
+        self.members_held[self.members] = .{ .center = center, .slot = index, .rank = @intCast(self.members) };
         self.members += 1;
     }
 
+    /// The centers, as `ordered` last found them.
     pub fn count(self: *const Groups) usize {
-        return self.entries.count();
+        return self.distinct;
     }
 
     /// The order borrows this group until its next mutation.
     pub fn ordered(self: *Groups) []const usize {
-        var length: usize = 0;
-        for (self.entries.values()) |group| {
-            var next: ?usize = group.head;
-            while (next) |index| {
-                assert(length < self.members);
-                self.indices[length] = index;
-                length += 1;
-                next = self.links[index];
+        const held = self.members_held[0..self.members];
+        // Each center's slots together in the order they came, then the centers by their first.
+        std.sort.block(Member, held, {}, struct {
+            fn before(_: void, a: Member, b: Member) bool {
+                if (a.center.world != b.center.world) return a.center.world < b.center.world;
+                if (a.center.x != b.center.x) return a.center.x < b.center.x;
+                return a.center.z < b.center.z;
             }
+        }.before);
+        self.distinct = 0;
+        for (held, 0..) |*member, at| {
+            if (at == 0 or !std.meta.eql(held[at - 1].center, member.center)) self.distinct += 1;
+            member.first = if (at != 0 and std.meta.eql(held[at - 1].center, member.center)) held[at - 1].first else member.rank;
         }
-        assert(length == self.members);
-        return self.indices[0..length];
+        std.sort.block(Member, held, {}, struct {
+            fn before(_: void, a: Member, b: Member) bool {
+                return a.first < b.first;
+            }
+        }.before);
+        for (held, self.indices[0..held.len]) |member, *index| index.* = member.slot;
+        return self.indices[0..held.len];
     }
 };
 
