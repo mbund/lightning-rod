@@ -31,7 +31,6 @@ pub const Experience = struct {
     pub const id = "minecraft:experience";
     pub const Configuration = struct {
         seed: u64 = 0x657870657269656e,
-        keep_inventory: bool = false,
     };
     pub const Dependencies = struct {
         enchantments: *EnchantmentRegistry,
@@ -707,7 +706,7 @@ pub const Experience = struct {
             if (state.experience_delay > 0) state.experience_delay -= 1;
             if (state.health <= 0) {
                 if (self.deaths[player_index].life != player.life or !std.meta.eql(self.deaths[player_index].handle, player.handle)) {
-                    if (!self.config.keep_inventory and state.gamemode != .spectator) {
+                    if (!self.deps.player_states.config.keep_inventory and state.gamemode != .spectator) {
                         try self.award(player.world, .{ player.position.x, player.position.y, player.position.z }, state.experience.deathReward());
                         state.experience = .{};
                     }

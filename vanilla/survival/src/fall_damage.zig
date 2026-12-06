@@ -36,11 +36,11 @@ pub const FallDamage = struct {
         const falls = try allocator.alloc(Fall, deps.players.records.len);
         @memset(falls, .{});
         self.* = .{ .deps = deps, .falls = falls };
-        try deps.players.observeMovement(self, onMovement);
+        try deps.players.observeMovement(FallDamage, self, onMovement);
         return self;
     }
 
-    fn onMovement(self: *FallDamage, handle: sessions.Handle, movement: minecraft.Movement) !void {
+    fn onMovement(self: *FallDamage, handle: sessions.Handle, movement: minecraft.Movement, _: Players.Before) !void {
         const player = &self.deps.players.records[handle.index];
         const fall = self.fallOf(handle.index);
         const y = if (movement.position) |position| position.y else fall.y;
@@ -54,7 +54,7 @@ pub const FallDamage = struct {
         if (movement.on_ground) {
             const safe_distance = try self.deps.attributes.value(handle.index, "minecraft:safe_fall_distance");
             const fall_damage = @max(0, @ceil((fall.distance - safe_distance) * try self.deps.attributes.value(handle.index, "minecraft:fall_damage_multiplier")));
-            if (fall_damage > 0) try self.damage(handle.index, @floatCast(fall_damage));
+            if (fall_damage > 0) _ = try self.deps.damage.hurt(handle.index, .{ .type = .fall, .fall_distance = @floatCast(fall.distance) }, @floatCast(fall_damage));
             fall.distance = 0;
         }
     }

@@ -95,10 +95,10 @@ test "experience pickup consumes one merged count every two ticks and ignores sp
     try std.testing.expectEqual(@as(i32, 100), reward);
     player.life += 1;
     state.experience = .{ .level = 1, .total = 7 };
-    experience.config.keep_inventory = true;
+    experience.deps.player_states.config.keep_inventory = true;
     try experience.deps.entities.tickAll();
     try std.testing.expectEqual(@as(i32, 7), state.experience.total);
-    experience.config.keep_inventory = false;
+    experience.deps.player_states.config.keep_inventory = false;
     player.handle.?.generation += 1;
     player.life = 1;
     state.experience = .{ .level = 30, .total = 1500 };

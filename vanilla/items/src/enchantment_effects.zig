@@ -454,12 +454,15 @@ pub const Effects = struct {
         return count;
     }
 
-    pub fn prevents(self: *const Effects, item: item_data.View, slot: u3, action: enum { armor_change, equipment_drop }) !bool {
+    /// Whether an enchantment on the item, active in `slot`, prevents the action. A null slot asks
+    /// of any slot, as EnchantmentHelper.has does.
+    pub fn prevents(self: *const Effects, item: item_data.View, slot: ?u3, action: enum { armor_change, equipment_drop }) !bool {
         var entries = try Enchantments.Iterator.init(item.value(.enchantments) orelse return false);
         while (try entries.next()) |entry| {
             const index = self.registry.id(entry.name) orelse continue;
             const definition = self.values[index];
-            if (entry.level == 0 or !definition.slots.contains(slot)) continue;
+            if (entry.level == 0) continue;
+            if (slot) |active| if (!definition.slots.contains(active)) continue;
             if (switch (action) {
                 .armor_change => definition.prevent_armor_change,
                 .equipment_drop => definition.prevent_equipment_drop,

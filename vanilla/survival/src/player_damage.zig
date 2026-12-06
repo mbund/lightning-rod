@@ -29,6 +29,7 @@ const ItemUsing = item_using.ItemUsing;
 const ItemCooldowns = @import("vanilla_items").item_cooldowns.ItemCooldowns;
 const mth = @import("vanilla_bodies").mth;
 const damage_types = @import("damage_types.zig");
+const component = @import("chat").component;
 
 const DamageType = damage_types.DamageType;
 const DamageTypes = damage_types.DamageTypes;
@@ -89,6 +90,10 @@ pub const PlayerDamage = struct {
         /// A mob caused it, living but no player: every damage type here then scales with the
         /// difficulty, as when_caused_by_living_non_player says.
         by_mob: bool = false,
+        /// The entity type of the living mob that caused it, which a death message names.
+        cause_type: ?u32 = null,
+        /// How far the player had fallen as it was hurt: what tells a fall's death message.
+        fall_distance: f32 = 0,
     };
 
     /// LivingEntity's hurt state, by player slot, for the life it belongs to.
@@ -111,6 +116,32 @@ pub const PlayerDamage = struct {
         sounds: [4]Sound = undefined,
         sound_count: u3 = 0,
         died: bool = false,
+        /// CombatTracker's last entry: what hurt the player last, for its death message.
+        last: ?Record = null,
+        /// LivingEntity.lastHurtByPlayer and lastHurtByMob, the kill credit, each remembered for
+        /// 100 ticks after its last hit.
+        credit_player: ?usize = null,
+        credit_player_ticks: i32 = 0,
+        credit_mob: ?u32 = null,
+        credit_mob_ticks: i32 = 0,
+    };
+
+    /// One hurt, as a death message reads it.
+    pub const Record = struct { type: DamageType, attacker: ?usize, cause_type: ?u32, fall_distance: f32 };
+
+    /// What hears each death, as ServerPlayer.die goes on after the sound: one owner.
+    pub const DeathHook = struct {
+        context: *anyopaque,
+        call: *const fn (*anyopaque, usize) anyerror!void,
+
+        pub fn init(comptime Context: type, context: *Context, comptime call: fn (*Context, usize) anyerror!void) DeathHook {
+            const Adapter = struct {
+                fn invoke(raw: *anyopaque, slot: usize) anyerror!void {
+                    return call(@ptrCast(@alignCast(raw)), slot);
+                }
+            };
+            return .{ .context = context, .call = Adapter.invoke };
+        }
     };
 
     deps: Dependencies,
@@ -122,6 +153,7 @@ pub const PlayerDamage = struct {
     entity: entity_effects.EntityEffects,
     player_type: u32,
     elytra: u32,
+    death_hook: ?DeathHook = null,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*PlayerDamage {
         if (configuration.scratch_bytes == 0) return error.InvalidConfiguration;
@@ -182,9 +214,18 @@ pub const PlayerDamage = struct {
             living.invulnerable_time = 20;
             try self.actuallyHurt(slot, source, flags, value);
         }
+        // LivingEntity.hurtServer: whoever hit is credited with a kill for 100 ticks.
+        if (source.attacker) |attacker| if (attacker != slot) {
+            living.credit_player = attacker;
+            living.credit_player_ticks = 100;
+        };
+        if (source.cause_type) |cause| {
+            living.credit_mob = cause;
+            living.credit_mob_ticks = 100;
+        }
         if (full) try self.react(slot, source, flags, blocked, value);
         if (state.health <= 0) {
-            self.die(slot);
+            try self.die(slot);
         } else if (full and value > 0) {
             self.queueSound(slot, hurtSound(source.type), 1, self.voicePitch());
         }
@@ -284,7 +325,11 @@ pub const PlayerDamage = struct {
         }
         value = try self.afterProtection(slot, source, flags, value);
         if (value <= 0) return;
-        const state = self.deps.player_states.of(&self.deps.players.records[slot]);
+        const player = &self.deps.players.records[slot];
+        // Player.actuallyHurt: the hunger the damage type costs, then the combat entry, then the health.
+        self.deps.player_states.exhaust(player, self.deps.damage_types.entryOf(source.type).exhaustion);
+        self.livingOf(slot).last = .{ .type = source.type, .attacker = source.attacker, .cause_type = source.cause_type, .fall_distance = source.fall_distance };
+        const state = self.deps.player_states.of(player);
         state.health = @max(0, state.health - value);
     }
 
@@ -440,7 +485,7 @@ pub const PlayerDamage = struct {
 
     /// LivingEntity.die for a player: the death sound and event. The client shows its death
     /// screen as its health reaches zero.
-    fn die(self: *PlayerDamage, slot: usize) void {
+    fn die(self: *PlayerDamage, slot: usize) !void {
         const player = &self.deps.players.records[slot];
         const living = self.livingOf(slot);
         self.queueSound(slot, "minecraft:entity.player.death", 1, self.voicePitch());
@@ -450,6 +495,50 @@ pub const PlayerDamage = struct {
             player.flags.burning = false;
             player.revision += 1;
         }
+        if (self.death_hook) |hook| try hook.call(hook.context, slot);
+    }
+
+    /// Startup only: who hears each death.
+    pub fn onDeath(self: *PlayerDamage, hook: DeathHook) !void {
+        if (self.death_hook != null) return error.DuplicateDeathHook;
+        self.death_hook = hook;
+    }
+
+    /// CombatTracker.getDeathMessage of the player in a slot, as a text component's network NBT:
+    /// the last hurt's message, naming who caused it or, failing that, who hit the player last.
+    /// A fall from higher than 5 blocks is told as one. Climbable and water falls, and falls
+    /// another caused, are told as plain falls.
+    pub fn deathMessage(self: *PlayerDamage, slot: usize, buffer: []u8) ![]const u8 {
+        const player = &self.deps.players.records[slot];
+        const victim: component.Argument = .{ .text = player.name[0..player.name_len] };
+        const living = self.livingOf(slot);
+        const last = living.last orelse return component.translatableWith(buffer, "death.attack.generic", &.{victim});
+        const entry = self.deps.damage_types.entryOf(last.type);
+        if (entry.death_message == .fall_variants and last.fall_distance > 5)
+            return component.translatableWith(buffer, "death.fell.accident.generic", &.{victim});
+        var key: [96]u8 = undefined;
+        var names: [2][96]u8 = undefined;
+        const base = try std.fmt.bufPrint(&key, "death.attack.{s}", .{entry.messageId()});
+        // DamageSource.getLocalizedDeathMessage: the entity that caused it, else the kill credit.
+        if (self.nameOf(last.attacker, last.cause_type, &names[0])) |cause| return component.translatableWith(buffer, base, &.{ victim, cause });
+        const credit = self.nameOf(living.credit_player, null, &names[1]) orelse self.nameOf(null, living.credit_mob, &names[1]);
+        if (credit) |name| {
+            const credited = try std.fmt.bufPrint(&key, "death.attack.{s}.player", .{entry.messageId()});
+            return component.translatableWith(buffer, credited, &.{ victim, name });
+        }
+        return component.translatableWith(buffer, base, &.{victim});
+    }
+
+    /// The display name of a player still here, or of a mob's entity type.
+    fn nameOf(self: *PlayerDamage, player: ?usize, entity_type: ?u32, buffer: *[96]u8) ?component.Argument {
+        if (player) |index| {
+            const record = &self.deps.players.records[index];
+            if (record.inWorld()) return .{ .text = record.name[0..record.name_len] };
+        }
+        const kind = entity_type orelse return null;
+        const name = game_data.registry.entityName(@intCast(kind)) orelse return null;
+        const path = if (std.mem.startsWith(u8, name, "minecraft:")) name["minecraft:".len..] else return null;
+        return .{ .translate = std.fmt.bufPrint(buffer, "entity.minecraft.{s}", .{path}) catch return null };
     }
 
     /// Entity.igniteForSeconds through LivingEntity.igniteForTicks.
@@ -477,12 +566,12 @@ pub const PlayerDamage = struct {
             if (player.handle == null or player.stage != .ready) continue;
             const living = self.livingOf(slot);
             if (living.invulnerable_time > 0) living.invulnerable_time -= 1;
+            // LivingEntity.baseTick forgets who hit after 100 ticks.
+            if (living.credit_player_ticks > 0) living.credit_player_ticks -= 1 else living.credit_player = null;
+            if (living.credit_mob_ticks > 0) living.credit_mob_ticks -= 1 else living.credit_mob = null;
             if (living.fire_ticks > 0) try self.burn(slot);
             try self.borderDamage(slot);
             self.flush(slot, living);
-            // The health bar follows whatever changed the health.
-            const state = self.deps.player_states.of(player);
-            if (player.inWorld() and state.health != state.health_sent and self.deps.player_states.sendHealth(player, state.health)) state.health_sent = state.health;
         }
     }
 
@@ -498,7 +587,12 @@ pub const PlayerDamage = struct {
         if (living.tilt) |yaw| self.entity.toPlayer(slot, .{ .hurt_animation = .{ .id = network_id, .yaw = yaw } });
         for (living.sounds[0..living.sound_count]) |queued| self.effects.sound(player.world, player.position, queued.name, .players, queued.volume, queued.pitch, queued.seed, null);
         if (living.died) self.entity.send(viewers, null, .{ .status = .{ .id = network_id, .status = 3 } });
-        living.* = .{ .generation = living.generation, .life = living.life, .invulnerable_time = living.invulnerable_time, .last_hurt = living.last_hurt, .fire_ticks = living.fire_ticks };
+        living.event_count = 0;
+        living.marked = false;
+        living.motion = @splat(0);
+        living.tilt = null;
+        living.sound_count = 0;
+        living.died = false;
     }
 
     /// Entity.baseTick's fire: a point of damage each second, out in water or rain.

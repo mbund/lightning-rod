@@ -51,6 +51,10 @@ final class ItemSnapshot {
         var items = new ArrayList<net.minecraft.world.item.Item>();
         for (var item : BuiltInRegistries.ITEM) items.add(item);
         for (var item : items) {
+            var consumable = item.components().get(DataComponents.CONSUMABLE);
+            if (consumable != null) name(names, consumable.sound().value().location().toString());
+            var cooldown = item.components().get(DataComponents.USE_COOLDOWN);
+            if (cooldown != null) name(names, cooldown.cooldownGroup().map(Object::toString).orElse(""));
             var modifiers = item.components().get(DataComponents.ATTRIBUTE_MODIFIERS);
             if (modifiers == null) continue;
             for (var entry : modifiers.modifiers()) {
@@ -91,6 +95,40 @@ final class ItemSnapshot {
                 output.writeFloat(weapon.disableBlockingForSeconds());
             }
             writeBlocking(output, names, item.components().get(DataComponents.BLOCKS_ATTACKS));
+            writeConsumable(output, names, item);
+        }
+    }
+
+    /**
+     * What eating or drinking an item does by default: its consumable, food, use_remainder and
+     * use_cooldown components, a flag byte saying which follow. Consume effects are only counted,
+     * as the server has no status effects yet.
+     */
+    private static void writeConsumable(DataOutputStream output, List<String> names, net.minecraft.world.item.Item item) throws Exception {
+        var consumable = item.components().get(DataComponents.CONSUMABLE);
+        var food = item.components().get(DataComponents.FOOD);
+        var remainder = item.components().get(DataComponents.USE_REMAINDER);
+        var cooldown = item.components().get(DataComponents.USE_COOLDOWN);
+        output.writeByte((consumable != null ? 1 : 0) | (food != null ? 2 : 0) | (remainder != null ? 4 : 0) | (cooldown != null ? 8 : 0));
+        if (consumable != null) {
+            output.writeFloat(consumable.consumeSeconds());
+            var animation = consumable.animation().getSerializedName();
+            output.writeByte(animation.equals("eat") ? 0 : animation.equals("drink") ? 1 : 2);
+            output.writeShort(names.indexOf(consumable.sound().value().location().toString()));
+            output.writeByte(consumable.hasConsumeParticles() ? 1 : 0);
+            if (consumable.onConsumeEffects().size() > 255) throw new IllegalStateException("Too many consume effects");
+            output.writeByte(consumable.onConsumeEffects().size());
+        }
+        if (food != null) {
+            if (food.nutrition() < 0 || food.nutrition() > 255) throw new IllegalStateException("Nutrition out of range");
+            output.writeByte(food.nutrition());
+            output.writeFloat(food.saturation());
+            output.writeByte(food.canAlwaysEat() ? 1 : 0);
+        }
+        if (remainder != null) output.writeInt(BuiltInRegistries.ITEM.getId(PhysicsApi.remainderItem(remainder)));
+        if (cooldown != null) {
+            output.writeFloat(cooldown.seconds());
+            output.writeShort(names.indexOf(cooldown.cooldownGroup().map(Object::toString).orElse("")));
         }
     }
 

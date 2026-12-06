@@ -71,6 +71,9 @@ pub const FallDamage = @import("vanilla_survival").fall_damage.FallDamage;
 pub const ItemCooldowns = @import("vanilla_items").item_cooldowns.ItemCooldowns;
 pub const ItemUsing = @import("vanilla_items").item_using.ItemUsing;
 pub const PlayerDamage = @import("vanilla_survival").player_damage.PlayerDamage;
+pub const Hunger = @import("vanilla_survival").hunger.Hunger;
+pub const Eating = @import("vanilla_survival").eating.Eating;
+pub const PlayerDeath = @import("vanilla_survival").player_death.PlayerDeath;
 pub const DamageTypes = @import("vanilla_survival").damage_types.DamageTypes;
 pub const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 pub const definitions = @import("vanilla_definitions").defaults.definitions;
@@ -262,6 +265,11 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(DamageTypes, .{}),
     lightning_rod.plugin.configured(PlayerDamage, .{}),
     lightning_rod.plugin.configured(FallDamage, .{}),
+    lightning_rod.plugin.configured(PlayerDeath, .{}),
+    lightning_rod.plugin.configured(Eating, .{}),
+    // After damage, deaths and the item in use, as aiStep and FoodData.tick close ServerPlayer.doTick
+    // before its health packet.
+    lightning_rod.plugin.configured(Hunger, .{}),
     lightning_rod.plugin.configured(BlockSynchronization, BlockSynchronization.Configuration{}),
     // What players' packets changed goes out in their tick, as vanilla's step 8 sends it.
     lightning_rod.plugin.configured(BlockChanges, .{}),

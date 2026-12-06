@@ -12,4 +12,10 @@ final class PhysicsApi {
     static String bypassedTag(net.minecraft.world.item.component.BlocksAttacks blocks) {
         return blocks.bypassedBy().flatMap(set -> set.unwrapKey()).map(tag -> tag.location().toString()).orElse("");
     }
+    // Since 26.1 a template, which for vanilla items is one plain item.
+    static net.minecraft.world.item.Item remainderItem(net.minecraft.world.item.component.UseRemainder remainder) {
+        var template = remainder.convertInto();
+        if (template.count() != 1 || !template.components().isEmpty()) throw new IllegalStateException("Unsupported use remainder");
+        return template.item().value();
+    }
 }

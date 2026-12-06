@@ -8,6 +8,9 @@ pub const experience_replication = @import("experience_replication.zig");
 pub const damage_types = @import("damage_types.zig");
 pub const fall_damage = @import("fall_damage.zig");
 pub const player_damage = @import("player_damage.zig");
+pub const hunger = @import("hunger.zig");
+pub const eating = @import("eating.zig");
+pub const player_death = @import("player_death.zig");
 
 test {
     std.testing.refAllDecls(@This());

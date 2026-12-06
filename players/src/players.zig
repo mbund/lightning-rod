@@ -39,6 +39,8 @@ pub const Players = struct {
         /// is put back, as vanilla. A player may turn its own off (Player.movement_checks). Test
         /// clients that place themselves where they please turn it off.
         quick_moves_put_back: bool = true,
+        /// The doImmediateRespawn game rule: clients respawn as they die, without the death screen.
+        immediate_respawn: bool = false,
     };
 
     pub const Stage = player_state.Stage;
@@ -116,7 +118,9 @@ pub const Players = struct {
     /// When each came into its world: vanilla's level keeps its players in that order.
     joined_at: []u64 = &.{},
     join_count: u64 = 0,
-    movement_observer: ?MovementObserver = null,
+    /// Who hears accepted moves, in the order they asked: fall damage and hunger in vanilla.
+    movement_observers: [movement_observers_max]MovementObserver = undefined,
+    movement_observer_count: usize = 0,
     move_check: ?MoveCheck = null,
     teleport_gate: ?TeleportGate = null,
     /// What opens the inventory of the vehicle a player rides, as a chest boat's chest.
@@ -129,10 +133,15 @@ pub const Players = struct {
     /// one from Mojang, so only theirs are taken.
     chat_sessions: []?ChatSession = &.{},
 
+    const movement_observers_max = 8;
+
+    /// Where a player stood, and whether on the ground, before a move was taken.
+    pub const Before = struct { position: minecraft.Position, on_ground: bool };
+
     const MovementObserver = struct {
         context: *anyopaque,
         vtable: *const VTable,
-        const VTable = struct { call: *const fn (*anyopaque, sessions.Handle, minecraft.Movement) anyerror!void };
+        const VTable = struct { call: *const fn (*anyopaque, sessions.Handle, minecraft.Movement, Before) anyerror!void };
     };
     pub const TeleportGate = struct {
         context: *anyopaque,
@@ -527,16 +536,22 @@ pub const Players = struct {
         self.move_check = check;
     }
 
-    pub fn observeMovement(self: *Players, context: anytype, comptime handler: anytype) !void {
-        if (self.movement_observer != null) return error.DuplicateMovementObserver;
+    /// Startup only: the handler hears each accepted move after the record took it, with where
+    /// the player stood before.
+    pub fn observeMovement(self: *Players, comptime Context: type, context: *Context, comptime handler: fn (*Context, sessions.Handle, minecraft.Movement, Before) anyerror!void) !void {
+        if (self.movement_observer_count == movement_observers_max) return error.MovementObserverCapacity;
         const Adapter = struct {
             const vtable: MovementObserver.VTable = .{ .call = @This().invoke };
-            fn invoke(raw: *anyopaque, handle: sessions.Handle, movement: minecraft.Movement) anyerror!void {
-                const typed: @TypeOf(context) = @ptrCast(@alignCast(raw));
-                try handler(typed, handle, movement);
+            fn invoke(raw: *anyopaque, handle: sessions.Handle, movement: minecraft.Movement, before: Before) anyerror!void {
+                try handler(@ptrCast(@alignCast(raw)), handle, movement, before);
             }
         };
-        self.movement_observer = .{ .context = context, .vtable = &Adapter.vtable };
+        self.movement_observers[self.movement_observer_count] = .{ .context = context, .vtable = &Adapter.vtable };
+        self.movement_observer_count += 1;
+    }
+
+    fn movedFrom(self: *Players, handle: sessions.Handle, movement: minecraft.Movement, before: Before) !void {
+        for (self.movement_observers[0..self.movement_observer_count]) |observer| try observer.vtable.call(observer.context, handle, movement, before);
     }
 
     /// The gate opens after destination terrain is queued on the ordered connection.
@@ -719,7 +734,7 @@ pub const Players = struct {
             accepted.position = null;
             if (accepted.rotation) |rotation| player.rotation = rotation;
             player.revision += 1;
-            if (self.movement_observer) |observer| try observer.vtable.call(observer.context, handle, accepted);
+            try self.movedFrom(handle, accepted, .{ .position = player.position, .on_ground = player.on_ground });
             return;
         }
         if (accepted.position != null and player.first_good != null and self.config.quick_moves_put_back and player.movement_checks) {
@@ -743,6 +758,7 @@ pub const Players = struct {
                 return;
             };
         }
+        const before: Before = .{ .position = player.position, .on_ground = player.on_ground };
         // ServerPlayer.lastKnownClientMovement: what this packet moved, nothing for one that
         // only turns.
         player.known_movement = if (accepted.position) |position| .{ position.x - player.position.x, position.y - player.position.y, position.z - player.position.z } else @splat(0);
@@ -754,7 +770,7 @@ pub const Players = struct {
         if (accepted.rotation) |rotation| player.rotation = rotation;
         player.on_ground = movement.on_ground;
         player.revision += 1;
-        if (self.movement_observer) |observer| try observer.vtable.call(observer.context, handle, accepted);
+        try self.movedFrom(handle, accepted, before);
     }
 
     /// The client changed its settings in play. Only the skin layers it shows matter to others.
@@ -927,7 +943,7 @@ pub const Players = struct {
                 const selected = self.deps.packets.definition(player.protocol) catch unreachable;
 
                 if (player.stage == .respawn) {
-                    const respawn_packet = .{ selected, world.dimension.name, world.name, @as(i8, @backingInt(self.gameMode(index))), @as(u8, if (player.keep_respawn_data) 3 else 0) };
+                    const respawn_packet = .{ selected, world.dimension.name, world.name, @as(i8, @backingInt(self.gameMode(index))), @as(u8, if (player.keep_respawn_data) 3 else 0), self.deathPlace(player) };
                     if (!self.sendPacket(writeRespawn, player.protocol, handle, respawn_packet)) break;
                     player.stage = .teleport;
                     continue;
@@ -945,6 +961,8 @@ pub const Players = struct {
                     .hashed_seed = hashed_seed,
                     .gamemode = @backingInt(self.gameMode(index)),
                     .sea_level = 63,
+                    .respawn_screen = !self.config.immediate_respawn,
+                    .death = self.deathPlace(player),
                 }, self.securesChat(handle) })) break;
                 player.stage = .brand;
             }
@@ -1090,19 +1108,19 @@ pub const Players = struct {
         const view = try maximum.viewDistance(login.view_distance);
         const simulation = try view.simulationDistance(login.simulation_distance);
         const debug = try simulation.reducedDebugInfo(false);
-        const respawn_screen = try debug.enableRespawnScreen(true);
+        const respawn_screen = try debug.enableRespawnScreen(login.respawn_screen);
         const crafting = try respawn_screen.doLimitedCrafting(false);
         var world_state = try crafting.worldState();
-        const spawn = try minecraft_packets.nested(.{writeSpawnInfo}).write(try world_state.begin(), .{ .dimension = dimension, .name = login.world_name, .seed = login.hashed_seed, .mode = login.gamemode, .sea_level = login.sea_level });
+        const spawn = try minecraft_packets.nested(.{writeSpawnInfo}).write(try world_state.begin(), .{ .dimension = dimension, .name = login.world_name, .seed = login.hashed_seed, .mode = login.gamemode, .sea_level = login.sea_level, .death = login.death });
         const world_done = try world_state.advance(spawn);
         const chat_policy = if (comptime online_mode) try world_done.onlineMode(secure) else world_done;
         return (try chat_policy.enforcesSecureChat(secure)).finish();
     }
 
-    fn writeRespawn(packet: wire_1_21_5.play.toClient.packet_respawn.Writer, selected: *const sessions.Protocol, dimension_name: []const u8, world_name: []const u8, mode: i8, keep_data: u8) ![]u8 {
+    fn writeRespawn(packet: wire_1_21_5.play.toClient.packet_respawn.Writer, selected: *const sessions.Protocol, dimension_name: []const u8, world_name: []const u8, mode: i8, keep_data: u8, death: ?minecraft.GlobalPosition) ![]u8 {
         const dimension = try selected.registryId("minecraft:dimension_type", dimension_name);
         var world_state = try packet.worldState();
-        const spawn = try minecraft_packets.nested(.{writeSpawnInfo}).write(try world_state.begin(), .{ .dimension = dimension, .name = world_name, .mode = mode });
+        const spawn = try minecraft_packets.nested(.{writeSpawnInfo}).write(try world_state.begin(), .{ .dimension = dimension, .name = world_name, .mode = mode, .death = death });
         return (try (try world_state.advance(spawn)).copyMetadata(keep_data)).finish();
     }
 
@@ -1133,7 +1151,19 @@ pub const Players = struct {
         return present.advance(try key.advance(try keyed.keySignature(session.keySignature())));
     }
 
-    const SpawnInfo = struct { dimension: i32, name: []const u8, mode: i8, seed: i64 = 0, sea_level: i32 = 63 };
+    const SpawnInfo = struct { dimension: i32, name: []const u8, mode: i8, seed: i64 = 0, sea_level: i32 = 63, death: ?minecraft.GlobalPosition = null };
+
+    /// Where the player last died, as CommonPlayerSpawnInfo.lastDeathLocation tells its client.
+    fn deathPlace(self: *const Players, player: *const Player) ?minecraft.GlobalPosition {
+        const death = player.last_death orelse return null;
+        const world = self.deps.worlds.get(death.world) orelse return null;
+        return .{ .world = world.name, .at = death.position };
+    }
+
+    fn writeDeathPlace(packet: anytype, death: minecraft.GlobalPosition) !@TypeOf(packet).Done {
+        const named = try packet.dimensionName(death.world);
+        return named.location(.{ .x = death.at[0], .y = @intCast(death.at[1]), .z = death.at[2] });
+    }
 
     fn writeSpawnInfo(packet: wire_1_21_5.play.toClient.SpawnInfo.Writer, args: SpawnInfo) !wire_1_21_5.play.toClient.SpawnInfo.Writer.Done {
         const identified = try packet.dimension(args.dimension);
@@ -1144,8 +1174,12 @@ pub const Players = struct {
         const debug = try previous.isDebug(false);
         const flat = try debug.isFlat(false);
         var death = try flat.death();
-        const none = try death.advance(try (try death.begin()).none());
-        const cooldown = try none.portalCooldown(0);
+        const told = if (args.death) |where| told: {
+            var present = try (try death.begin()).some();
+            const placed = try writeDeathPlace(try present.begin(), where);
+            break :told try death.advance(try present.advance(placed));
+        } else try death.advance(try (try death.begin()).none());
+        const cooldown = try told.portalCooldown(0);
         return cooldown.seaLevel(args.sea_level);
     }
 
@@ -1358,13 +1392,13 @@ test "rotation validation precedes movement and normalizes movement teleports an
         calls: usize = 0,
         last: minecraft.Movement = undefined,
 
-        fn moved(self: *@This(), _: sessions.Handle, movement: minecraft.Movement) !void {
+        fn moved(self: *@This(), _: sessions.Handle, movement: minecraft.Movement, _: Players.Before) !void {
             self.calls += 1;
             self.last = movement;
         }
     };
     var observer: Observer = .{};
-    try players.observeMovement(&observer, Observer.moved);
+    try players.observeMovement(Observer, &observer, Observer.moved);
     const before = records[0];
     for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |invalid| {
         for ([_]minecraft.Rotation{ .{ .yaw = invalid, .pitch = 0 }, .{ .yaw = 0, .pitch = invalid } }) |rotation| {

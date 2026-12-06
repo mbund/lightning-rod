@@ -440,6 +440,8 @@ pub const Mining = struct {
                                 });
                             }
 
+                            // Block.playerDestroy: a break with the right tool costs hunger.
+                            if (evaluation.harvest) self.deps.player_states.exhaust(&player, 0.005);
                             var requests: [loot_tables.maximum_drops]ItemEntities.Spawn = undefined;
                             var spawned: [loot_tables.maximum_drops]entities.Id = undefined;
                             const random = self.random.random();

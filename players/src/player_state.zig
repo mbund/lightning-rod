@@ -16,6 +16,9 @@ pub const Stage = enum {
     respawn,
 };
 
+/// A block in a world where a player died.
+pub const Death = struct { world: u32, position: [3]i32 };
+
 /// What the engine keeps for each connected player. Game rules keep their own state per
 /// slot beside it.
 pub const Player = struct {
@@ -83,6 +86,9 @@ pub const Player = struct {
     /// to 64, and 0.01 for what is not a number.
     batches_received: u32 = 0,
     chunks_per_tick: f32 = 9,
+    /// Where the player last died: ServerPlayer.lastDeathLocation, which the recovery compass
+    /// points to. Kept for the connection, not saved.
+    last_death: ?Death = null,
     saved: [encoded_size]u8 = @splat(0),
 
     pub fn encode(player: *const Player) [encoded_size]u8 {

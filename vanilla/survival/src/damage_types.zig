@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
+const custom_data = @import("vanilla_content").custom_data;
 
 const assert = std.debug.assert;
 
@@ -31,6 +32,26 @@ pub const DamageType = enum(u8) {
     trident,
     mace_smash,
     outside_border,
+    starve,
+};
+
+/// DeathMessageType: how a death by the type is told.
+pub const DeathMessage = enum { default, fall_variants, intentional_game_design };
+
+/// What the registry entry of a damage type says of deaths and hunger.
+pub const Entry = struct {
+    /// DamageType.exhaustion: what a hurt of it costs in hunger.
+    exhaustion: f32 = 0,
+    /// DamageType.msgId, after "death.attack.".
+    message: [message_max]u8 = undefined,
+    message_len: u8 = 0,
+    death_message: DeathMessage = .default,
+
+    pub const message_max = 48;
+
+    pub fn messageId(self: *const Entry) []const u8 {
+        return self.message[0..self.message_len];
+    }
 };
 
 /// What the registry's tags say of a damage type.
@@ -62,12 +83,13 @@ pub const DamageTypes = struct {
 
     deps: Dependencies,
     flags: [count]Flags,
+    entries: [count]Entry,
     /// Ids in the registry players were sent, as damage packets name types.
     ids: [count]i32,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*DamageTypes {
         const self = try allocator.create(DamageTypes);
-        self.* = .{ .deps = deps, .flags = @splat(.{}), .ids = @splat(0) };
+        self.* = .{ .deps = deps, .flags = @splat(.{}), .entries = @splat(.{}), .ids = @splat(0) };
         try self.read();
         try deps.client.registry.onChange(self, read);
         return self;
@@ -75,6 +97,10 @@ pub const DamageTypes = struct {
 
     pub fn flagsOf(self: *const DamageTypes, damage_type: DamageType) Flags {
         return self.flags[@backingInt(damage_type)];
+    }
+
+    pub fn entryOf(self: *const DamageTypes, damage_type: DamageType) *const Entry {
+        return &self.entries[@backingInt(damage_type)];
     }
 
     pub fn idOf(self: *const DamageTypes, damage_type: DamageType) i32 {
@@ -89,6 +115,7 @@ pub const DamageTypes = struct {
 
     fn read(self: *DamageTypes) !void {
         self.flags = @splat(.{});
+        self.entries = @splat(.{});
         self.ids = @splat(0);
         const registry = self.deps.client.client.get("minecraft:damage_type") orelse return;
         const Tag = struct { name: []const u8, flag: []const u8 };
@@ -111,6 +138,7 @@ pub const DamageTypes = struct {
         inline for (@typeInfo(DamageType).@"enum".field_names, 0..) |field, index| {
             if (registry.id("minecraft:" ++ field)) |type_id| {
                 self.ids[index] = @intCast(type_id);
+                self.entries[index] = try readEntry(registry.entries[type_id].nbt);
                 inline for (tags) |tag| {
                     if (registry.tags.find(tag.name)) |found| {
                         if (registry.tags.contains(found, type_id)) @field(self.flags[index], tag.flag) = true;
@@ -122,3 +150,30 @@ pub const DamageTypes = struct {
         assert(registry.id("minecraft:player_attack") != null);
     }
 };
+
+/// A damage_type entry's exhaustion, message_id and death_message_type.
+fn readEntry(nbt: []const u8) !Entry {
+    const compound = try custom_data.Compound.init(nbt);
+    var entry: Entry = .{};
+    const exhaustion = try compound.get("exhaustion") orelse return error.InvalidDamageType;
+    // A number of whatever tag the registry's JSON became.
+    entry.exhaustion = switch (exhaustion.tag) {
+        1 => if (exhaustion.payload.len == 1) @floatFromInt(@as(i8, @bitCast(exhaustion.payload[0]))) else return error.InvalidDamageType,
+        2 => if (exhaustion.payload.len == 2) @floatFromInt(std.mem.readInt(i16, exhaustion.payload[0..2], .big)) else return error.InvalidDamageType,
+        3 => if (exhaustion.payload.len == 4) @floatFromInt(std.mem.readInt(i32, exhaustion.payload[0..4], .big)) else return error.InvalidDamageType,
+        5 => if (exhaustion.payload.len == 4) @bitCast(std.mem.readInt(u32, exhaustion.payload[0..4], .big)) else return error.InvalidDamageType,
+        6 => if (exhaustion.payload.len == 8) @floatCast(@as(f64, @bitCast(std.mem.readInt(u64, exhaustion.payload[0..8], .big)))) else return error.InvalidDamageType,
+        else => return error.InvalidDamageType,
+    };
+    if (!std.math.isFinite(entry.exhaustion) or entry.exhaustion < 0) return error.InvalidDamageType;
+    var buffer: [Entry.message_max * 3]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const message = try compound.getString("message_id", fixed.allocator()) orelse return error.InvalidDamageType;
+    if (message.len > Entry.message_max) return error.InvalidDamageType;
+    @memcpy(entry.message[0..message.len], message);
+    entry.message_len = @intCast(message.len);
+    if (try compound.getString("death_message_type", fixed.allocator())) |kind| {
+        entry.death_message = std.meta.stringToEnum(DeathMessage, kind) orelse return error.InvalidDamageType;
+    }
+    return entry;
+}

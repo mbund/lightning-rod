@@ -4,6 +4,7 @@ const wire_1_21_5 = @import("wire_1_21_5");
 const sessions = @import("sessions");
 const packets = @import("minecraft_packets");
 const Players = @import("players").players.Players;
+const component = @import("component.zig");
 
 pub const Chat = struct {
     pub const id = "minecraft:chat";
@@ -71,15 +72,21 @@ pub const Chat = struct {
     }
 
     pub fn broadcastTo(self: *Chat, audience: lightning_rod.system.bit_sets.Selection, text: []const u8) bool {
-        if (audience == .players and !audience.players.any()) return true;
         std.debug.assert(text.len <= 1096);
+        var bytes: [1099]u8 = undefined;
+        return self.broadcastComponentTo(audience, component.plain(&bytes, text) catch unreachable);
+    }
+
+    /// Queues one shared message of any text component, given as its network NBT. Returns false
+    /// when the bounded queue is full.
+    pub fn broadcastComponentTo(self: *Chat, audience: lightning_rod.system.bit_sets.Selection, nbt: []const u8) bool {
+        if (audience == .players and !audience.players.any()) return true;
+        std.debug.assert(nbt.len <= @typeInfo(@FieldType(Message, "bytes")).array.len);
         if (self.write - self.read == self.messages.len) return false;
 
         const message = &self.messages[self.write % self.messages.len];
-        message.bytes[0] = 8;
-        std.mem.writeInt(u16, message.bytes[1..3], @intCast(text.len), .big);
-        @memcpy(message.bytes[3..][0..text.len], text);
-        message.length = text.len + 3;
+        @memcpy(message.bytes[0..nbt.len], nbt);
+        message.length = nbt.len;
         message.count = 0;
 
         const records = self.deps.players.records;

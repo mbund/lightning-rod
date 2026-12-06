@@ -151,6 +151,37 @@ pub fn translatable(buffer: []u8, key: []const u8, color: ?[]const u8) error{Com
     return writer.buffered();
 }
 
+/// What fills a translatable component's placeholder: plain text, as a player's name, or vanilla's
+/// text for a key, as an entity type's name.
+pub const Argument = union(enum) { text: []const u8, translate: []const u8 };
+
+/// A translatable component with its arguments: vanilla's text for `key`, filled in.
+pub fn translatableWith(buffer: []u8, key: []const u8, arguments: []const Argument) error{ComponentTooLarge}![]const u8 {
+    var writer = std.Io.Writer.fixed(buffer);
+    writeTranslatable(&writer, key, arguments) catch return error.ComponentTooLarge;
+    return writer.buffered();
+}
+
+fn writeTranslatable(writer: *std.Io.Writer, key: []const u8, arguments: []const Argument) !void {
+    try writer.writeByte(10);
+    try string(writer, "translate", key);
+    if (arguments.len > 0) {
+        // A list of compounds, each its tags and an end.
+        try writer.writeByte(9);
+        try name_(writer, "with");
+        try writer.writeByte(10);
+        try writer.writeInt(i32, @intCast(arguments.len), .big);
+        for (arguments) |argument| {
+            switch (argument) {
+                .text => |value| try string(writer, "text", value),
+                .translate => |value| try string(writer, "translate", value),
+            }
+            try writer.writeByte(0);
+        }
+    }
+    try writer.writeByte(0);
+}
+
 fn name_(writer: *std.Io.Writer, value: []const u8) !void {
     try writer.writeInt(u16, @intCast(value.len), .big);
     try writer.writeAll(value);

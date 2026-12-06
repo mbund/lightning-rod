@@ -81,6 +81,9 @@ pub const InventoryClick = struct {
     mode: i32,
 };
 
+/// A block in a named world: GlobalPos.
+pub const GlobalPosition = struct { world: []const u8, at: [3]i32 };
+
 pub const Login = struct {
     entity_id: i32,
     world_names: []const []const u8,
@@ -92,4 +95,8 @@ pub const Login = struct {
     hashed_seed: i64,
     gamemode: i8,
     sea_level: i32,
+    /// Whether the client shows its death screen, or respawns at once (the doImmediateRespawn rule).
+    respawn_screen: bool = true,
+    /// Where the player last died, by its world's name.
+    death: ?GlobalPosition = null,
 };

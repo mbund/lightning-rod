@@ -31,6 +31,27 @@ pub const Use = struct {
     duration: i32,
 };
 
+/// What uses an item up as it is held: eating and drinking. `tick` hears each tick of a use with the
+/// ticks it had left before it (ItemStack.onUseTick), and `finish` a use whose time ran out
+/// (LivingEntity.completeUsingItem).
+pub const Consumer = struct {
+    context: *anyopaque,
+    tick: *const fn (*anyopaque, usize, Use, i32) anyerror!void,
+    finish: *const fn (*anyopaque, usize, Use) anyerror!void,
+
+    pub fn init(comptime Context: type, context: *Context, comptime tick: fn (*Context, usize, Use, i32) anyerror!void, comptime finish: fn (*Context, usize, Use) anyerror!void) Consumer {
+        const Adapter = struct {
+            fn onTick(raw: *anyopaque, slot: usize, use: Use, remaining: i32) anyerror!void {
+                return tick(@ptrCast(@alignCast(raw)), slot, use, remaining);
+            }
+            fn onFinish(raw: *anyopaque, slot: usize, use: Use) anyerror!void {
+                return finish(@ptrCast(@alignCast(raw)), slot, use);
+            }
+        };
+        return .{ .context = context, .tick = Adapter.onTick, .finish = Adapter.onFinish };
+    }
+};
+
 /// What hears a use let go before it ends: bows and crossbows fire.
 pub const Release = struct {
     context: *anyopaque,
@@ -57,6 +78,7 @@ pub const ItemUsing = struct {
     uses: []?Use,
     releases: [releases_max]Release = undefined,
     release_count: usize = 0,
+    consumer: ?Consumer = null,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*ItemUsing {
         const self = try allocator.create(ItemUsing);
@@ -75,6 +97,12 @@ pub const ItemUsing = struct {
         if (self.release_count == releases_max) return error.ReleaseCapacity;
         self.releases[self.release_count] = release;
         self.release_count += 1;
+    }
+
+    /// Startup only: one consumer.
+    pub fn onConsume(self: *ItemUsing, consumer: Consumer) !void {
+        if (self.consumer != null) return error.DuplicateConsumer;
+        self.consumer = consumer;
     }
 
     /// The use of the player in a slot, if it is using something in this life.
@@ -151,8 +179,13 @@ pub const ItemUsing = struct {
                 self.stop(slot);
                 continue;
             }
+            const held = self.uses[slot].?;
+            if (self.consumer) |consumer| try consumer.tick(consumer.context, slot, held, held.duration - held.ticks);
             self.uses[slot].?.ticks += 1;
-            if (self.uses[slot].?.ticks >= use.duration) self.stop(slot);
+            if (self.uses[slot].?.ticks < held.duration) continue;
+            // A use that ran its time is complete, unless it waits to be let go, as a bow's does.
+            if (self.consumer) |consumer| try consumer.finish(consumer.context, slot, self.uses[slot].?);
+            self.stop(slot);
         }
     }
 };

@@ -13,6 +13,8 @@ const minecraft_packets = @import("minecraft_packets");
 const lightning_rod = @import("lightning_rod");
 const default_worlds = @import("vanilla_world").default_worlds;
 const experience = @import("experience_state.zig");
+const food_data = @import("food_data.zig");
+const FoodData = food_data.FoodData;
 const Input = @import("players").input.Input;
 const Spawn = @import("vanilla_world").spawn.Spawn;
 const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
@@ -25,6 +27,12 @@ pub const PlayerStates = struct {
     pub const Configuration = struct {
         /// The game mode of players with nothing saved.
         gamemode: minecraft.GameMode = .creative,
+        /// The keepInventory game rule: the dead keep their items and experience.
+        keep_inventory: bool = false,
+        /// The naturalRegeneration game rule: a fed player heals.
+        natural_regeneration: bool = true,
+        /// The showDeathMessages game rule: deaths are told in chat and on the death screen.
+        show_death_messages: bool = true,
     };
 
     pub const Dependencies = struct {
@@ -38,6 +46,9 @@ pub const PlayerStates = struct {
         world_border: *WorldBorder,
         spawn: ?*Spawn = null,
     };
+
+    /// LivingEntity.getMaxHealth of a player: nothing here changes its attribute.
+    pub const max_health: f32 = 20;
 
     /// Version, health, game mode, selected slot and whether the player flies.
     pub const encoded_size = 8;
@@ -56,11 +67,17 @@ pub const PlayerStates = struct {
         selected_slot: u4 = 0,
         experience: experience.State = .{},
         experience_delay: u8 = 0,
+        food: FoodData = .{},
+        /// What the client was last told of the food: ServerPlayer.lastSentFood and
+        /// lastFoodSaturationZero. The health it was told is `health_sent`.
+        food_sent: i32 = -99999999,
+        saturation_zero_sent: bool = true,
         /// The engine's counts when the client was last told this state.
         arrivals: u32 = 0,
         sending: Sending = .done,
         saved: [encoded_size]u8 = @splat(0),
         saved_experience: [experience.State.encoded_size]u8 = @splat(0),
+        saved_food: [FoodData.encoded_size]u8 = @splat(0),
 
         pub fn encode(state: *const State) [encoded_size]u8 {
             assert(state.selected_slot <= 8);
@@ -109,8 +126,18 @@ pub const PlayerStates = struct {
     records: []State,
 
     pub fn experienceKey(uuid: u128) [17]u8 {
+        return prefixedKey(1, uuid);
+    }
+
+    /// Hunger is kept in a row of its own, beside the player's and its experience: one that
+    /// changes while the others stand still, and that worlds saved before it lack.
+    pub fn foodKey(uuid: u128) [17]u8 {
+        return prefixedKey(2, uuid);
+    }
+
+    fn prefixedKey(prefix: u8, uuid: u128) [17]u8 {
         var key: [17]u8 = undefined;
-        key[0] = 1;
+        key[0] = prefix;
         std.mem.writeInt(u128, key[1..17], uuid, .little);
         return key;
     }
@@ -152,38 +179,81 @@ pub const PlayerStates = struct {
         return .{ .position = selected.position, .rotation = selected.rotation };
     }
 
+    /// The rows a player is kept in: its state, its experience and its hunger.
+    const rows_per_player = 3;
+    const row_size = @max(encoded_size, experience.State.encoded_size, FoodData.encoded_size);
+
+    fn rowKey(row: usize, uuid: u128) [17]u8 {
+        return switch (row) {
+            0 => prefixedKey(0, uuid),
+            1 => experienceKey(uuid),
+            2 => foodKey(uuid),
+            else => unreachable,
+        };
+    }
+
+    /// The row's key without its prefix, for the state saved before rows had one.
+    fn rowKeyBytes(row: usize, key: *const [17]u8) []const u8 {
+        return if (row == 0) key[1..17] else key;
+    }
+
+    /// A row's bytes now, and what was last written of it.
+    fn rowBytes(state: *State, row: usize, buffer: *[row_size]u8) struct { []const u8, []u8 } {
+        switch (row) {
+            0 => {
+                const bytes = state.encode();
+                @memcpy(buffer[0..bytes.len], &bytes);
+                return .{ buffer[0..bytes.len], &state.saved };
+            },
+            1 => {
+                const bytes = state.experience.encode();
+                @memcpy(buffer[0..bytes.len], &bytes);
+                return .{ buffer[0..bytes.len], &state.saved_experience };
+            },
+            2 => {
+                const bytes = state.food.encode();
+                @memcpy(buffer[0..bytes.len], &bytes);
+                return .{ buffer[0..bytes.len], &state.saved_food };
+            },
+            else => unreachable,
+        }
+    }
+
     fn onPresence(self: *PlayerStates, events: []const sessions.Event) !void {
         const table = persistent_records.Table.init(self.deps.storage, self.deps.record_workspaces.resources);
-        var keys: [64][17]u8 = undefined;
-        var values: [64][@max(encoded_size, experience.State.encoded_size)]u8 = undefined;
-        var reads: [64]persistent_records.Get = undefined;
-        var writes: [64]persistent_records.Write = undefined;
-        var lengths: [64]?usize = undefined;
+        var keys: [63][17]u8 = undefined;
+        var values: [63][row_size]u8 = undefined;
+        var reads: [63]persistent_records.Get = undefined;
+        var writes: [63]persistent_records.Write = undefined;
+        var lengths: [63]?usize = undefined;
         var begin: usize = 0;
         while (begin < events.len) {
             const kind = std.meta.activeTag(events[begin]);
             var end = begin;
-            while (end < events.len and end - begin < keys.len / 2 and std.meta.activeTag(events[end]) == kind) end += 1;
+            while (end < events.len and end - begin < keys.len / rows_per_player and std.meta.activeTag(events[end]) == kind) end += 1;
             const batch = events[begin..end];
             begin = end;
             switch (kind) {
                 .joined => {
-                    for (batch, 0..) |event, index| {
-                        std.mem.writeInt(u128, keys[index * 2][0..16], event.joined.uuid, .little);
-                        keys[index * 2 + 1] = experienceKey(event.joined.uuid);
-                        reads[index * 2] = .{ .key = keys[index * 2][0..16], .destination = &values[index * 2] };
-                        reads[index * 2 + 1] = .{ .key = &keys[index * 2 + 1], .destination = &values[index * 2 + 1] };
-                    }
-                    try table.getBatch(reads[0 .. batch.len * 2], lengths[0 .. batch.len * 2]);
+                    for (batch, 0..) |event, index| for (0..rows_per_player) |row| {
+                        const at = index * rows_per_player + row;
+                        keys[at] = rowKey(row, event.joined.uuid);
+                        reads[at] = .{ .key = rowKeyBytes(row, &keys[at]), .destination = &values[at] };
+                    };
+                    try table.getBatch(reads[0 .. batch.len * rows_per_player], lengths[0 .. batch.len * rows_per_player]);
                     for (batch, 0..) |event, index| {
                         const state = &self.records[event.joined.handle.index];
                         state.* = .{ .uuid = event.joined.uuid, .gamemode = self.config.gamemode };
-                        if (lengths[index * 2]) |length| try state.decode(values[index * 2][0..length]);
+                        const at = index * rows_per_player;
+                        if (lengths[at]) |length| try state.decode(values[at][0..length]);
                         self.deps.players.records[event.joined.handle.index].occluded = state.gamemode != .spectator;
-                        if (lengths[index * 2 + 1]) |length| {
-                            state.experience = try experience.State.decode(values[index * 2 + 1][0..length]);
-                            @memcpy(&state.saved_experience, values[index * 2 + 1][0..length]);
+                        if (lengths[at + 1]) |length| {
+                            state.experience = try experience.State.decode(values[at + 1][0..length]);
+                            @memcpy(&state.saved_experience, values[at + 1][0..length]);
                         }
+                        // A player saved before hunger was kept starts full.
+                        if (lengths[at + 2]) |length| state.food = try FoodData.decode(values[at + 2][0..length]);
+                        state.saved_food = state.food.encode();
                     }
                 },
                 .left => {
@@ -191,18 +261,11 @@ pub const PlayerStates = struct {
                     for (batch) |event| {
                         const state = &self.records[event.left.index];
                         assert(state.uuid != 0);
-                        const body = state.encode();
-                        if (!std.mem.eql(u8, &body, &state.saved)) {
-                            @memcpy(values[count][0..body.len], &body);
-                            std.mem.writeInt(u128, keys[count][0..16], state.uuid, .little);
-                            writes[count] = .{ .key = keys[count][0..16], .value = values[count][0..body.len] };
-                            count += 1;
-                        }
-                        const points = state.experience.encode();
-                        if (!std.mem.eql(u8, &points, &state.saved_experience)) {
-                            @memcpy(values[count][0..points.len], &points);
-                            keys[count] = experienceKey(state.uuid);
-                            writes[count] = .{ .key = &keys[count], .value = values[count][0..points.len] };
+                        for (0..rows_per_player) |row| {
+                            const now, const saved = rowBytes(state, row, &values[count]);
+                            if (std.mem.eql(u8, now, saved)) continue;
+                            keys[count] = rowKey(row, state.uuid);
+                            writes[count] = .{ .key = rowKeyBytes(row, &keys[count]), .value = now };
                             count += 1;
                         }
                         state.* = .{};
@@ -216,28 +279,23 @@ pub const PlayerStates = struct {
 
     pub fn checkpoint(self: *PlayerStates, space: lightning_rod.storage.Space) !void {
         const table = persistent_records.Table.init(space, self.deps.record_workspaces.resources);
-        var keys: [256][17]u8 = undefined;
-        var writes: [256]persistent_records.Write = undefined;
+        var keys: [255][17]u8 = undefined;
+        var values: [255][row_size]u8 = undefined;
+        var writes: [255]persistent_records.Write = undefined;
         var count: usize = 0;
         errdefer space.fail();
         for (self.deps.players.activeSlots()) |index| {
             const state = &self.records[index];
-            if (writes.len - count < 2) {
+            if (writes.len - count < rows_per_player) {
                 try table.putBatch(writes[0..count]);
                 count = 0;
             }
-            const bytes = state.encode();
-            if (!std.mem.eql(u8, &bytes, &state.saved)) {
-                state.saved = bytes;
-                std.mem.writeInt(u128, keys[count][0..16], state.uuid, .little);
-                writes[count] = .{ .key = keys[count][0..16], .value = &state.saved };
-                count += 1;
-            }
-            const points = state.experience.encode();
-            if (!std.mem.eql(u8, &points, &state.saved_experience)) {
-                state.saved_experience = points;
-                keys[count] = experienceKey(state.uuid);
-                writes[count] = .{ .key = &keys[count], .value = &state.saved_experience };
+            for (0..rows_per_player) |row| {
+                const now, const saved = rowBytes(state, row, &values[count]);
+                if (std.mem.eql(u8, now, saved)) continue;
+                @memcpy(saved, now);
+                keys[count] = rowKey(row, state.uuid);
+                writes[count] = .{ .key = rowKeyBytes(row, &keys[count]), .value = now };
                 count += 1;
             }
         }
@@ -264,8 +322,7 @@ pub const PlayerStates = struct {
                         state.sending = .health;
                     },
                     .health => {
-                        if (!self.sendHealth(player, state.health)) break;
-                        state.health_sent = state.health;
+                        if (!self.sendStatus(player)) break;
                         state.sending = .selection;
                     },
                     .selection => {
@@ -323,8 +380,41 @@ pub const PlayerStates = struct {
         return self.deps.players.sendPacket(writeSpawn, player.protocol, player.handle.?, .{ world.name, at, angle });
     }
 
-    pub fn sendHealth(self: *PlayerStates, player: *const Player, health: f32) bool {
-        return self.deps.players.sendPacket(writeHealth, player.protocol, player.handle.?, .{health});
+    /// ClientboundSetHealthPacket: the health, food and saturation, and what the client was told.
+    pub fn sendStatus(self: *PlayerStates, player: *const Player) bool {
+        const state = self.of(player);
+        if (!self.deps.players.sendPacket(writeHealth, player.protocol, player.handle.?, .{ state.health, state.food.level, state.food.saturation })) return false;
+        state.health_sent = state.health;
+        state.food_sent = state.food.level;
+        state.saturation_zero_sent = state.food.saturation == 0;
+        return true;
+    }
+
+    /// ServerPlayer.doTick's check: the client hears again when its health or food changed, or
+    /// its saturation reached or left zero. Other changes of saturation wait.
+    pub fn statusChanged(self: *PlayerStates, player: *const Player) bool {
+        const state = self.of(player);
+        return state.health != state.health_sent or state.food.level != state.food_sent or (state.food.saturation == 0) != state.saturation_zero_sent;
+    }
+
+    /// Player.causeFoodExhaustion: nothing for creative players and spectators, whose abilities
+    /// make them invulnerable.
+    pub fn exhaust(self: *PlayerStates, player: *const Player, amount: f32) void {
+        const state = self.of(player);
+        if (state.gamemode == .creative or state.gamemode == .spectator) return;
+        state.food.addExhaustion(amount);
+    }
+
+    /// Player.canEat.
+    pub fn canEat(self: *PlayerStates, player: *const Player, always: bool) bool {
+        const state = self.of(player);
+        return state.gamemode == .creative or state.gamemode == .spectator or always or state.food.needsFood();
+    }
+
+    /// LivingEntity.heal: only the living heal, and no further than full.
+    pub fn heal(self: *PlayerStates, player: *const Player, amount: f32) void {
+        const state = self.of(player);
+        if (state.health > 0) state.health = std.math.clamp(state.health + amount, 0, max_health);
     }
 
     fn onClientCommand(self: *PlayerStates, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_client_command.Reader) !void {
@@ -335,8 +425,12 @@ pub const PlayerStates = struct {
         // Only the dead respawn.
         if (action != 0 or state.health != 0 or player.stage != .ready) return;
         try self.deps.players.respawn(player);
-        state.health = 20;
-        state.health_sent = 20;
+        // ServerPlayer.restoreFrom after a death: full health and a fresh FoodData, and the client
+        // told both again (lastSentHealth and lastSentFood of -1).
+        state.health = max_health;
+        state.food = .{};
+        state.health_sent = -1;
+        state.food_sent = -1;
     }
 
     fn onHeldSlot(self: *PlayerStates, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_held_item_slot.Reader) !void {
@@ -377,10 +471,10 @@ pub const PlayerStates = struct {
         return (try packet.slot(slot)).finish();
     }
 
-    fn writeHealth(packet: wire_1_21_5.play.toClient.packet_update_health.Writer, health: f32) ![]u8 {
+    fn writeHealth(packet: wire_1_21_5.play.toClient.packet_update_health.Writer, health: f32, food: i32, saturation: f32) ![]u8 {
         const value = try packet.health(health);
-        const food = try value.food(20);
-        return (try food.foodSaturation(5)).finish();
+        const fed = try value.food(food);
+        return (try fed.foodSaturation(saturation)).finish();
     }
 
     fn writeAbilities(packet: wire_1_21_5.play.toClient.packet_abilities.Writer, flags: u8) ![]u8 {
@@ -450,6 +544,8 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     states[0].selected_slot = 4;
     states[0].experience.points(50);
     const points = states[0].experience;
+    states[0].food = .{ .level = 7, .saturation = 1.5, .exhaustion = 2.25, .timer = 30 };
+    const food = states[0].food;
     try std.testing.expect(player_states.setGameMode(&rows[0], .creative));
     states[0].flying = true;
     try std.testing.expect(player_states.setGameMode(&rows[1], .spectator));
@@ -460,6 +556,9 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     try std.testing.expectEqual(@as(f32, 7), states[0].health);
     try std.testing.expectEqual(@as(u4, 4), states[0].selected_slot);
     try std.testing.expectEqualDeep(points, states[0].experience);
+    try std.testing.expectEqualDeep(food, states[0].food);
+    // One saved before hunger was kept starts full.
+    try std.testing.expectEqualDeep(FoodData{}, states[1].food);
     // A creative player flying when it left flies when it comes back.
     try std.testing.expect(states[0].flying);
     try std.testing.expectEqual(minecraft.GameMode.spectator, states[1].gamemode);
@@ -468,11 +567,13 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     // A restart keeps what the last checkpoint wrote, as nobody left, as a reload does.
     states[0].health = 3;
     states[0].flying = false;
+    states[0].food.level = 2;
     try player_states.checkpoint(space);
     rows = @splat(.{});
     states = @splat(.{});
     try players.onLifecycle(&joins);
     try std.testing.expectEqual(@as(f32, 3), states[0].health);
+    try std.testing.expectEqual(@as(i32, 2), states[0].food.level);
     try std.testing.expect(!states[0].flying);
 
     var key: [16]u8 = undefined;

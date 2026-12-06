@@ -2559,7 +2559,7 @@ pub const Projectiles = struct {
                 const direct = self.networkId(projectile) + 1;
                 if (projectile.owner_mob != 0) {
                     const cause = if (shooter) |by| (self.deps.entities.networkOf(by.entity.id) orelse return error.Corrupt) + 1 else direct;
-                    return self.deps.damage.hurt(other, .{ .type = damage_type, .cause_id = cause, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0, .by_mob = shooter != null }, amount);
+                    return self.deps.damage.hurt(other, .{ .type = damage_type, .cause_id = cause, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0, .by_mob = shooter != null, .cause_type = if (shooter) |by| self.deps.mobs.traits(by.entity.species).entity_type else null }, amount);
                 }
                 const cause = entity_effects.playerId(owner) + 1;
                 return self.deps.damage.hurt(other, .{ .type = damage_type, .attacker = owner, .cause_id = cause, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0 }, amount);

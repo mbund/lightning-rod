@@ -104,6 +104,46 @@ pub const ItemModifier = struct {
 
 pub const Weapon = struct { damage_per_attack: u16, disable_blocking_seconds: f32 };
 
+/// What eating or drinking an item does by default, from its consumable, food, use_remainder and
+/// use_cooldown components.
+pub const Consumable = struct {
+    pub const Animation = enum(u8) { eat, drink, other };
+    pub const Food = struct { nutrition: u8, saturation: f32, can_always_eat: bool };
+    pub const Cooldown = struct { seconds: f32, group: []const u8 };
+    consume_seconds: f32,
+    animation: Animation,
+    sound: []const u8,
+    particles: bool,
+    /// How many on_consume_effects it has, which the server does not apply yet.
+    effects: u8,
+    food: ?Food,
+    /// The item it leaves behind, as a bowl is left of stew.
+    remainder: ?u32,
+    cooldown: ?Cooldown,
+
+    /// Consumable.consumeTicks.
+    pub fn ticks(self: Consumable) i32 {
+        return @intFromFloat(self.consume_seconds * 20.0);
+    }
+};
+
+/// Which of an item.s consumable entry follow its flag byte.
+const consumable_flags = struct {
+    const consumable: u8 = 1;
+    const food: u8 = 2;
+    const remainder: u8 = 4;
+    const cooldown: u8 = 8;
+};
+
+fn consumableSize(flags: u8) usize {
+    var size: usize = 1;
+    if (flags & consumable_flags.consumable != 0) size += 4 + 1 + 2 + 1 + 1;
+    if (flags & consumable_flags.food != 0) size += 1 + 4 + 1;
+    if (flags & consumable_flags.remainder != 0) size += 4;
+    if (flags & consumable_flags.cooldown != 0) size += 4 + 2;
+    return size;
+}
+
 /// A blocks_attacks component: an item that blocks while raised, as shields do.
 pub const BlocksAttacks = struct {
     pub const Reduction = struct { horizontal_angle: f32, typed: bool, base: f32, factor: f32 };
@@ -196,18 +236,21 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
         at += 4;
         var offsets: [count]u32 = undefined;
         var blocking: [count]u32 = undefined;
-        for (&offsets, &blocking) |*offset_value, *blocking_value| {
+        var consumables: [count]u32 = undefined;
+        for (&offsets, &blocking, &consumables) |*offset_value, *blocking_value, *consumable_value| {
             offset_value.* = at;
             at += 1 + @as(usize, bytes[at]) * modifier_bytes;
             at += if (bytes[at] == 0) 1 else 1 + 2 + 4;
             blocking_value.* = at;
             at += if (bytes[at] == 0) 1 else 1 + 4 + 4 + 1 + @as(usize, bytes[at + 9]) * BlocksAttacks.reduction_bytes + blocking_tail_bytes;
+            consumable_value.* = at;
+            at += consumableSize(bytes[at]);
         }
-        break :modifiers .{ .names = names, .offsets = offsets, .blocking = blocking, .end = at };
+        break :modifiers .{ .names = names, .offsets = offsets, .blocking = blocking, .consumables = consumables, .end = at };
     };
     std.debug.assert(modifiers.offsets.len == items.count);
     std.debug.assert(bytes.len == modifiers.end);
-    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS10"));
+    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS11"));
     std.debug.assert(std.mem.readInt(u32, bytes[8..12], .big) == expected_states);
     std.debug.assert(std.mem.readInt(u32, bytes[experience_offset..][0..4], .big) == expected_blocks);
     std.debug.assert(std.mem.readInt(u32, bytes[mob_states_offset..][0..4], .big) == expected_states);
@@ -314,6 +357,39 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
                 .block_sound = modifiers.names[std.mem.readInt(u16, bytes[tail + 14 ..][0..2], .big)],
                 .disabled_sound = modifiers.names[std.mem.readInt(u16, bytes[tail + 16 ..][0..2], .big)],
             };
+        }
+
+        /// An item's default consumable component, with the food, remainder and cooldown that come
+        /// with it. Null for what is not eaten or drunk.
+        pub fn itemConsumable(item: u32) ?Consumable {
+            std.debug.assert(item < items.count);
+            var at: usize = modifiers.consumables[item];
+            const flags = bytes[at];
+            at += 1;
+            if (flags & consumable_flags.consumable == 0) return null;
+            var result: Consumable = .{
+                .consume_seconds = @bitCast(std.mem.readInt(u32, bytes[at..][0..4], .big)),
+                .animation = std.enums.fromInt(Consumable.Animation, bytes[at + 4]) orelse unreachable,
+                .sound = modifiers.names[std.mem.readInt(u16, bytes[at + 5 ..][0..2], .big)],
+                .particles = bytes[at + 7] != 0,
+                .effects = bytes[at + 8],
+                .food = null,
+                .remainder = null,
+                .cooldown = null,
+            };
+            at += 9;
+            if (flags & consumable_flags.food != 0) {
+                result.food = .{ .nutrition = bytes[at], .saturation = @bitCast(std.mem.readInt(u32, bytes[at + 1 ..][0..4], .big)), .can_always_eat = bytes[at + 5] != 0 };
+                at += 6;
+            }
+            if (flags & consumable_flags.remainder != 0) {
+                result.remainder = std.mem.readInt(u32, bytes[at..][0..4], .big);
+                at += 4;
+            }
+            if (flags & consumable_flags.cooldown != 0) {
+                result.cooldown = .{ .seconds = @bitCast(std.mem.readInt(u32, bytes[at..][0..4], .big)), .group = modifiers.names[std.mem.readInt(u16, bytes[at + 4 ..][0..2], .big)] };
+            }
+            return result;
         }
 
         /// The damage type tag an item resists by default, as its damage_resistant component

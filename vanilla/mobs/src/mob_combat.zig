@@ -88,6 +88,7 @@ pub fn attack(mobs: *Mobs, mob: Mob, target: Target) !void {
             .weapon = view,
             .melee = true,
             .by_mob = true,
+            .cause_type = mobs.traits(mob.entity.species).entity_type,
         }, damage),
         .mob => |id| try mobs.hurt((try mobs.byId(id)) orelse return, .{ .type = .mob_attack, .mob_attacker = mob.entity.id, .source = mob.motion.position }, damage),
     };

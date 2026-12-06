@@ -217,6 +217,8 @@ pub const Melee = struct {
                 .speed = 0.2,
             });
         }
+        // Player.causeFoodExhaustion: a hit that landed costs hunger.
+        self.deps.player_states.exhaust(player, 0.1);
         // ItemStack.hurtEnemy and postHurtEnemy are for the living alone.
         if (target == .boat) return null;
         return if (weapon) |view| view.kind else null;

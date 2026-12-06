@@ -54,6 +54,7 @@ pub fn build(b: *std.Build) void {
         .{ .source = "mobs_test", .step = "test-mobs", .description = "Verify mob path types and loot against vanilla" },
         .{ .source = "boats_test", .step = "test-boats", .description = "Verify boats against vanilla" },
         .{ .source = "player_moves_test", .step = "test-player-moves", .description = "Verify moves into blocks are put back" },
+        .{ .source = "survival_test", .step = "test-survival", .description = "Verify hunger, eating and death against vanilla" },
     }) |root| {
         const test_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{root.source})), .target = target, .optimize = optimize });
         for (module.import_table.keys(), module.import_table.values()) |name, dependency|
