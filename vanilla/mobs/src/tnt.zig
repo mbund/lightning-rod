@@ -235,6 +235,8 @@ pub const Tnt = struct {
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Tnt, self, loadColumns, unloadColumns));
         try self.primed.register();
+        // PrimedTnt.isPickable: what projectiles hit and bounce off, and where no boat is placed.
+        try deps.mobs.deps.collisions.register(kinds, .{ .context = self, .pickable = pickableBox });
         try deps.explosions.register(kinds, .{ .context = self, .look = lookPrimed, .hit = hitPrimed });
         try deps.explosions.register(deps.mobs.kinds, .{ .context = self, .look = lookMob, .hit = hitMob });
         try deps.explosions.register(deps.boats.kinds, .{ .context = self, .look = lookBoat, .hit = hitBoat });
@@ -623,6 +625,12 @@ pub const Tnt = struct {
 
 
     // What explosions do to TNT, mobs and boats.
+
+    fn pickableBox(raw: *anyopaque, slot: u32) anyerror!?Box {
+        const self: *Tnt = @ptrCast(@alignCast(raw));
+        if (self.primed.ptr(slot).removed) return null;
+        return boxAt(self.deps.entities.body(slot).?.position);
+    }
 
     fn lookPrimed(raw: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
         const self: *Tnt = @ptrCast(@alignCast(raw));

@@ -383,6 +383,8 @@ pub const Projectiles = struct {
     woken: u64 = 0,
     /// Projectiles explosions have pushed, all told.
     pushed: u64 = 0,
+    /// Hits on primed TNT, which they bounce off.
+    tnt_hits: u64 = 0,
     /// Stuck projectiles by the cell they are in, hashed: a cell whose count is zero holds none,
     /// so pickups and edits look only where something is stuck. A count at its most stays there.
     cells: []u16,
@@ -437,6 +439,7 @@ pub const Projectiles = struct {
     scratch: std.heap.FixedBufferAllocator,
     entity_types: [3]u32,
     player_type: u32,
+    tnt_type: u32,
     /// States an arrow counts as in water in.
     watery: std.DynamicBitSetUnmanaged,
     /// Per block state, bit `affecting`: whether a projectile in or through it can be changed by
@@ -508,6 +511,7 @@ pub const Projectiles = struct {
             .scratch = .init(try allocator.alloc(u8, 16 * 1024)),
             .entity_types = .{ try entityType("minecraft:arrow"), try entityType("minecraft:spectral_arrow"), try entityType("minecraft:trident") },
             .player_type = try entityType("minecraft:player"),
+            .tnt_type = try entityType("minecraft:tnt"),
             .watery = try wetStates(allocator),
             .affecting_states = try affectingStates(allocator),
             .space = try chunks.occupancy.Table.init(allocator, configuration.space_sections),
@@ -1463,7 +1467,16 @@ pub const Projectiles = struct {
         const movers = space.moversSince();
         if (movers.overflowed) {
             for (0..mobs.active.count) |active_at| self.rouseMob(@intCast(mobs.active.at(active_at)));
-            if (mobs.boats) |boats| for (boats.ids()) |entity| self.rouseMob(self.deps.entities.directory.slotOf(entity).?);
+            var others = self.bodies().without(mobs.kinds);
+            if (mobs.boats) |boats| {
+                for (boats.ids()) |entity| self.rouseMob(self.deps.entities.directory.slotOf(entity).?);
+                others = others.without(boats.kinds);
+            }
+            // The other pickable kinds, primed TNT, from the columns that hold them.
+            if (space.countOf(others) > 0) for (0..space.columnCount()) |at| {
+                var walk = space.entriesAt(space.live.at(at).*, others);
+                while (walk.next()) |entry| self.rouseMob(entry.slot);
+            };
         } else for (0..movers.slots.len) |at| {
             const slot = movers.slots.at(at).*;
             if (self.bodies().has(self.deps.entities.directory.entry(slot).kind)) self.rouseMob(slot);
@@ -2478,12 +2491,13 @@ pub const Projectiles = struct {
         return !(projectile.kind == .trident and projectile.loyalty > 0 and (projectile.dealt_damage or projectile.returning));
     }
 
-    const Target = union(enum) { mob: u32, player: usize, boat: u32 };
+    /// What a projectile meets: a mob, a player, a boat, or primed TNT, whose hurtServer takes
+    /// nothing so the projectile bounces off.
+    const Target = union(enum) { mob: u32, player: usize, boat: u32, tnt: u32 };
 
-    /// What a projectile may hit beside players: mobs, and boats where they are kept.
+    /// What a projectile may hit beside players: every pickable kind, Entity.isPickable.
     fn bodies(self: *const Projectiles) entities.Kinds {
-        const mobs = self.deps.mobs;
-        return if (mobs.boats) |boats| mobs.kinds.with(boats.kinds) else mobs.kinds;
+        return self.deps.mobs.deps.collisions.pickable.without(.of(&.{Players.entityKind()}));
     }
     const Found = struct { target: Target, at: [3]f64 };
 
@@ -2532,7 +2546,7 @@ pub const Projectiles = struct {
         return switch (target) {
             .player => |other| projectile.owner_mob == 0 and other == projectile.owner,
             .mob => |slot| projectile.owner_mob != 0 and (try self.deps.mobs.inSlot(slot)).entity.id == projectile.owner_mob,
-            .boat => false,
+            .boat, .tnt => false,
         };
     }
     /// What a pickable entity in a slot is to a projectile.
@@ -2540,6 +2554,8 @@ pub const Projectiles = struct {
         const mobs = self.deps.mobs;
         if (entry.shape.kind == Players.entityKind()) return .{ .player = Players.playerOfEntity(self.deps.entities.directory.entry(entry.slot).id) };
         if (mobs.boats) |boats| if (boats.kinds.has(entry.shape.kind)) return .{ .boat = entry.slot };
+        if (entry.shape.kind == self.tnt_type) return .{ .tnt = entry.slot };
+        assert(mobs.kinds.has(entry.shape.kind));
         return .{ .mob = entry.slot };
     }
 
@@ -2547,7 +2563,7 @@ pub const Projectiles = struct {
     fn meetable(self: *Projectiles, projectile: *const Projectile, target: Target) !bool {
         return switch (target) {
             .mob => |slot| (try self.deps.mobs.inSlot(slot)).alive(),
-            .boat => true,
+            .boat, .tnt => true,
             .player => |other| self.playing(projectile, other),
         };
     }
@@ -2557,7 +2573,7 @@ pub const Projectiles = struct {
         return switch (target) {
             // Projectile.canHitEntity: not the mob that shot it, before it left.
             .mob => |slot| !(try self.isOwner(projectile, target) and !projectile.left_owner) and !self.pierced(projectile, (try self.deps.mobs.inSlot(slot)).entity.id),
-            .boat => |slot| !self.pierced(projectile, self.deps.entities.directory.entry(slot).id),
+            .boat, .tnt => |slot| !self.pierced(projectile, self.deps.entities.directory.entry(slot).id),
             .player => |other| self.mayHit(projectile, other),
         };
     }
@@ -2590,7 +2606,7 @@ pub const Projectiles = struct {
         const key: u64 = switch (target) {
             .mob => |index| (try self.deps.mobs.inSlot(index)).entity.id,
             .player => |other| @as(u64, @intCast(other + 1)) << 48,
-            .boat => |index| self.deps.entities.directory.entry(index).id,
+            .boat, .tnt => |index| self.deps.entities.directory.entry(index).id,
         };
         if (projectile.pierce > 0) {
             if (projectile.pierced_count >= projectile.pierce + 1) {
@@ -2602,6 +2618,7 @@ pub const Projectiles = struct {
         }
         const amount = try self.damageAmount(projectile, target);
         const landed = try self.hurt(projectile, target, amount);
+        if (target == .tnt) self.tnt_hits += 1;
         if (projectile.kind == .trident) {
             projectile.dealt_damage = true;
             self.reverse(projectile);
@@ -2630,7 +2647,7 @@ pub const Projectiles = struct {
         const target_type = switch (target) {
             .mob => |index| self.deps.mobs.traits((try self.deps.mobs.inSlot(index)).entity.species).entity_type,
             .player => self.player_type,
-            .boat => |index| self.deps.entities.directory.entry(index).kind,
+            .boat, .tnt => |index| self.deps.entities.directory.entry(index).kind,
         };
         const enchanted = try self.withWeapon(projectile, struct {
             fn call(attack: *const attack_effects.Attack, weapon: ?item_data.View, kind: u32, amount: f32) !f32 {
@@ -2681,6 +2698,8 @@ pub const Projectiles = struct {
                 const creative = thrower.handle != null and self.deps.player_states.of(thrower).gamemode == .creative;
                 return boats.hurt(index, amount, .{ .player = .{ .slot = owner, .creative = creative } });
             },
+            // PrimedTnt.hurtServer: nothing, and the fire it would have caught is put back.
+            .tnt => return false,
         }
     }
 
@@ -2690,7 +2709,7 @@ pub const Projectiles = struct {
             .mob => |index| self.deps.mobs.traits((try self.deps.mobs.inSlot(index)).entity.species).entity_type,
             .player => self.player_type,
             // AbstractArrow.doKnockback is for the living alone.
-            .boat => return,
+            .boat, .tnt => return,
         };
         const strength = try self.withWeapon(projectile, struct {
             fn call(attack: *const attack_effects.Attack, weapon: ?item_data.View, target_type: u32, amount: f32) !f32 {
@@ -2710,7 +2729,7 @@ pub const Projectiles = struct {
             },
             .player => |other| try self.deps.damage.knockback(other, @as(f64, strength) * 0.6, -flat[0], -flat[2]),
             // Returned before the strength was asked.
-            .boat => unreachable,
+            .boat, .tnt => unreachable,
         }
     }
 
