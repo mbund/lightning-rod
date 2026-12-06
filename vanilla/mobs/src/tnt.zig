@@ -298,6 +298,12 @@ pub const Tnt = struct {
         return self.add(request, velocity);
     }
 
+    /// EntityType.create's PrimedTnt, as /summon makes one: still, drawing nothing, with the fuse
+    /// its data starts with unless given.
+    pub fn summon(self: *Tnt, request: Spawn) !entities.Id {
+        return self.add(request, @splat(0));
+    }
+
     /// TntBlock.wasExploded's PrimedTnt: the constructor's draw, then a short fuse of the level's
     /// random.
     fn spawnShort(self: *Tnt, request: Spawn) !entities.Id {
