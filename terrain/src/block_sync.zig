@@ -407,23 +407,31 @@ pub const BlockSynchronization = struct {
                 observer.near = remapNear(&observer.near, eye);
                 observer.near_eye = eye;
             }
-            for (&observer.near, 0..) |*slot, cell| {
-                const section = nearSection(eye, cell);
-                if (!sectionTracked(section)) continue;
-                const column: Streaming.Position = .{ .x = section.x, .z = section.z };
-                if (!streaming.visibleView(index, view, section.world, section.x, section.z)) continue;
-                if (!streaming.visibilityReady(index, column) or !streaming.sectionVisible(index, section)) continue;
-                const delivery = streaming.columnDelivery(index, column);
-                if (slot.valid and slot.delivery == delivery) {
-                    assert(std.meta.eql(slot.section, section));
-                    continue;
-                }
-                slot.* = .{ .section = section, .delivery = delivery, .valid = true };
-                var cells: [64]u64 = undefined;
-                switch (try self.hullCells(index, section, &cells)) {
-                    .none => {},
-                    .cells => self.requestCells(index, section, &cells),
-                    .all => self.requestFull(index, sectionBit(self.side, section)),
+            const dimension = (self.deps.worlds.get(view.world) orelse continue).dimension;
+            // By column, each found once for its three sections: a section delivered as it was
+            // last looked at is passed over before anything else is asked of it.
+            for (0..9) |column_cell| {
+                const column: Streaming.Position = .{ .x = eye.x + @as(i32, @intCast(column_cell % 3)) - 1, .z = eye.z + @as(i32, @intCast(column_cell / 3)) - 1 };
+                const near = streaming.nearColumn(index, view, column) orelse continue;
+                for (0..3) |layer| {
+                    const cell = column_cell / 3 * 9 + layer * 3 + column_cell % 3;
+                    const slot = &observer.near[cell];
+                    const section = nearSection(eye, cell);
+                    if (!sectionTracked(section)) continue;
+                    if (slot.valid and slot.delivery == near.delivery) {
+                        assert(std.meta.eql(slot.section, section));
+                        continue;
+                    }
+                    const offset = section.y - dimension.minimumSection();
+                    if (offset < 0 or offset >= dimension.sectionCount()) continue;
+                    if (!near.ready or near.occluded & (@as(u32, 1) << @intCast(offset)) != 0) continue;
+                    slot.* = .{ .section = section, .delivery = near.delivery, .valid = true };
+                    var cells: [64]u64 = undefined;
+                    switch (try self.hullCells(index, section, &cells)) {
+                        .none => {},
+                        .cells => self.requestCells(index, section, &cells),
+                        .all => self.requestFull(index, sectionBit(self.side, section)),
+                    }
                 }
             }
         }

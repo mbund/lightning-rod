@@ -3034,6 +3034,17 @@ pub const Streaming = struct {
             stream.setup != .opening and chunk_horizon.contains(self.streamRadius(index), stream.center, .{ .x = x, .z = z }) and self.hasSent(index, .{ .x = x, .z = z });
     }
 
+    /// What block sync asks of a column near a player, the column found once: null where
+    /// `visibleView` is false.
+    pub const NearColumn = struct { delivery: u32, ready: bool, occluded: u32 };
+
+    pub fn nearColumn(self: *const Streaming, index: usize, view: View, at: Position) ?NearColumn {
+        if (!self.visibleView(index, view, view.world, at.x, at.z)) return null;
+        const slot = self.columnIndex(index, at);
+        const occluded = self.occluded[slot];
+        return .{ .delivery = self.column_deliveries[slot], .ready = self.stale[slot] & ~occluded == 0, .occluded = occluded };
+    }
+
     fn sentIndex(self: *const Streaming, index: usize, at: Position) chunk_horizon.Index.Bit {
         return self.grid.bit(index, at);
     }
