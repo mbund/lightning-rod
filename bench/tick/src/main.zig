@@ -195,6 +195,8 @@ const Options = struct {
     cannon_arrows: usize = 0,
     /// The cannon's arrows fall onto the stack from above instead, and bounce off its primed TNT.
     cannon_rain: bool = false,
+    /// Each measured tick's wall time, a line each.
+    tick_times: bool = false,
 };
 
 const EditLayout = enum { cluster, spread };
@@ -820,6 +822,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             const before_tick = tick_time;
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
             max_tick = @max(max_tick, tick_time - before_tick);
+            if (options.tick_times) try writer.print("tick_time tick={d} us={d:.1}\n", .{ tick, @as(f64, @floatFromInt(tick_time - before_tick)) / 1000 });
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
             };
@@ -1110,6 +1113,8 @@ pub fn main(init: std.process.Init) !void {
             options.cannon_arrows = try std.fmt.parseInt(usize, argument[16..], 10);
         } else if (std.mem.eql(u8, argument, "--cannon-rain")) {
             options.cannon_rain = true;
+        } else if (std.mem.eql(u8, argument, "--tick-times")) {
+            options.tick_times = true;
         } else if (std.mem.eql(u8, argument, "--no-instrumentation")) {
             options.instrumentation = false;
         } else return error.InvalidArgument;
