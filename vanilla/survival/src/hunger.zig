@@ -90,12 +90,12 @@ pub const Hunger = struct {
         // ServerPlayer.tickRegeneration: peaceful heals and fills.
         if (difficulty == .peaceful and natural) {
             if (tracked.ticks % 20 == 0) {
-                if (state.health < PlayerStates.max_health) self.deps.player_states.heal(player, 1.0);
+                if (state.health < state.max_health) self.deps.player_states.heal(player, 1.0);
                 if (state.food.saturation < 20.0) state.food.saturation += 1.0;
             }
             if (tracked.ticks % 10 == 0 and state.food.needsFood()) state.food.level += 1;
         }
-        const outcome = state.food.tick(state.health, PlayerStates.max_health, switch (difficulty) {
+        const outcome = state.food.tick(state.health, state.max_health, switch (difficulty) {
             .peaceful => .peaceful,
             .easy => .easy,
             .normal => .normal,

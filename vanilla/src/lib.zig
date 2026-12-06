@@ -74,6 +74,8 @@ pub const PlayerDamage = @import("vanilla_survival").player_damage.PlayerDamage;
 pub const Hunger = @import("vanilla_survival").hunger.Hunger;
 pub const Eating = @import("vanilla_survival").eating.Eating;
 pub const PlayerDeath = @import("vanilla_survival").player_death.PlayerDeath;
+pub const StatusEffects = @import("vanilla_survival").status_effects.StatusEffects;
+pub const EffectCommands = @import("vanilla_survival").effect_commands.EffectCommands;
 pub const DamageTypes = @import("vanilla_survival").damage_types.DamageTypes;
 pub const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 pub const definitions = @import("vanilla_definitions").defaults.definitions;
@@ -266,6 +268,9 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(PlayerDamage, .{}),
     lightning_rod.plugin.configured(FallDamage, .{}),
     lightning_rod.plugin.configured(PlayerDeath, .{}),
+    // LivingEntity.tickEffects in baseTick, before the item in use and hunger.
+    lightning_rod.plugin.configured(StatusEffects, .{}),
+    lightning_rod.plugin.configured(EffectCommands, .{}),
     lightning_rod.plugin.configured(Eating, .{}),
     // After damage, deaths and the item in use, as aiStep and FoodData.tick close ServerPlayer.doTick
     // before its health packet.

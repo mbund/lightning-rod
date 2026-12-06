@@ -34,6 +34,8 @@ const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInve
 const BlockLoot = @import("block_loot.zig").BlockLoot;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Experience = @import("vanilla_survival").experience.Experience;
+const StatusEffects = @import("vanilla_survival").status_effects.StatusEffects;
+const effect_ids = @import("vanilla_survival").effects.ids;
 const Streaming = @import("terrain").streaming.Streaming;
 
 const Chunks = chunks.Chunks;
@@ -75,6 +77,7 @@ pub const Mining = struct {
         blocks: *block_changes.BlockChanges,
         actions: *block_actions.BlockActions,
         player_ticks: *player_ticks.PlayerTicks,
+        status_effects: *StatusEffects,
     };
 
     const State = struct {
@@ -236,6 +239,21 @@ pub const Mining = struct {
         }, (try state.tool.resolve(self.deps.items, tool)).kind, &self.loot_scratch);
         const player_index = player.handle.?.index;
         if (result.speed > 1) result.speed += @floatCast(try self.deps.attributes.value(player_index, "minecraft:mining_efficiency"));
+        // MobEffectUtil.hasDigSpeed: haste or conduit power, the stronger, quicken digging, and
+        // mining fatigue slows it.
+        const effects = self.deps.status_effects;
+        const haste = effects.amplifier(player_index, effect_ids.haste);
+        const conduit = effects.amplifier(player_index, effect_ids.conduit_power);
+        if (haste != null or conduit != null) {
+            const level = @max(if (haste) |value| @as(i32, value) else 0, if (conduit) |value| @as(i32, value) else 0);
+            result.speed *= 1.0 + @as(f32, @floatFromInt(level + 1)) * 0.2;
+        }
+        if (effects.amplifier(player_index, effect_ids.mining_fatigue)) |level| result.speed *= switch (level) {
+            0 => 0.3,
+            1 => 0.09,
+            2 => 0.0027,
+            else => 8.1e-4,
+        };
         result.speed *= @floatCast(try self.deps.attributes.value(player_index, "minecraft:block_break_speed"));
         const eye_y = player.position.y + if (player.flags.sneaking) @as(f64, 1.27) else @as(f64, 1.62);
         const eye: chunks.Position = .{ .x = @intFromFloat(@floor(player.position.x)), .y = @intFromFloat(@floor(eye_y)), .z = @intFromFloat(@floor(player.position.z)) };

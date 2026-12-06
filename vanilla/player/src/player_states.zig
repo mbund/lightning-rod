@@ -47,8 +47,10 @@ pub const PlayerStates = struct {
         spawn: ?*Spawn = null,
     };
 
-    /// LivingEntity.getMaxHealth of a player: nothing here changes its attribute.
-    pub const max_health: f32 = 20;
+    /// The max_health attribute of a player with nothing that changes it.
+    pub const base_max_health: f32 = 20;
+    /// The max_health attribute's ceiling, the most health a saved player may have.
+    const max_health_ceiling: f32 = 1024;
 
     /// Version, health, game mode, selected slot and whether the player flies.
     pub const encoded_size = 8;
@@ -61,6 +63,10 @@ pub const PlayerStates = struct {
         gamemode: minecraft.GameMode = .creative,
         health: f32 = 20,
         health_sent: f32 = 20,
+        /// LivingEntity.getMaxHealth, as status effects change its attribute.
+        max_health: f32 = base_max_health,
+        /// LivingEntity.getAbsorptionAmount, the golden hearts status effects give.
+        absorption: f32 = 0,
         gamemode_sent: ?minecraft.GameMode = null,
         abilities_sent: ?u8 = null,
         flying: bool = false,
@@ -96,7 +102,7 @@ pub const PlayerStates = struct {
             var reader = std.Io.Reader.fixed(bytes);
             if (try reader.takeByte() != encoded_version or bytes.len != encoded_size) return error.CorruptPlayer;
             const health: f32 = @bitCast(try reader.takeInt(u32, .little));
-            if (!std.math.isFinite(health) or health < 0 or health > 20) return error.CorruptPlayer;
+            if (!std.math.isFinite(health) or health < 0 or health > max_health_ceiling) return error.CorruptPlayer;
             const gamemode = std.enums.fromInt(minecraft.GameMode, try reader.takeByte()) orelse return error.CorruptPlayer;
             const selected_slot = try reader.takeByte();
             if (selected_slot > 8) return error.CorruptPlayer;
@@ -411,10 +417,22 @@ pub const PlayerStates = struct {
         return state.gamemode == .creative or state.gamemode == .spectator or always or state.food.needsFood();
     }
 
+    /// LivingEntity.setAbsorptionAmount, no less than none: what the player's entity data shows
+    /// changes with it. The caller keeps it within max_absorption.
+    pub fn setAbsorption(self: *PlayerStates, player: *Player, amount: f32) void {
+        const state = self.of(player);
+        const value = @max(amount, 0);
+        if (state.absorption == value) return;
+        state.absorption = value;
+        player.effect_look.absorption = value;
+        player.effect_look.revision +%= 1;
+        if (player.effect_look.revision == 0) player.effect_look.revision = 1;
+    }
+
     /// LivingEntity.heal: only the living heal, and no further than full.
     pub fn heal(self: *PlayerStates, player: *const Player, amount: f32) void {
         const state = self.of(player);
-        if (state.health > 0) state.health = std.math.clamp(state.health + amount, 0, max_health);
+        if (state.health > 0) state.health = std.math.clamp(state.health + amount, 0, state.max_health);
     }
 
     fn onClientCommand(self: *PlayerStates, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_client_command.Reader) !void {
@@ -427,7 +445,9 @@ pub const PlayerStates = struct {
         try self.deps.players.respawn(player);
         // ServerPlayer.restoreFrom after a death: full health and a fresh FoodData, and the client
         // told both again (lastSentHealth and lastSentFood of -1).
-        state.health = max_health;
+        state.health = base_max_health;
+        state.max_health = base_max_health;
+        state.absorption = 0;
         state.food = .{};
         state.health_sent = -1;
         state.food_sent = -1;

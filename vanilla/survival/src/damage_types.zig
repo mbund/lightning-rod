@@ -33,6 +33,9 @@ pub const DamageType = enum(u8) {
     mace_smash,
     outside_border,
     starve,
+    magic,
+    indirect_magic,
+    wither,
 };
 
 /// DeathMessageType: how a death by the type is told.

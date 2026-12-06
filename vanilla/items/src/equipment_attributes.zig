@@ -53,6 +53,11 @@ pub const EquipmentAttributes = struct {
     /// The most default modifiers one item has.
     item_modifiers_max: usize,
     /// The modifiers of one player's equipment while they are summed: a few dozen at most.
+    /// Each player's status effects as their modifiers need them: the amplifier plus one, by
+    /// effect, zero for none. Kept apart from `states`, as their owner keeps them.
+    effect_levels: []u16,
+    /// How many modifiers all effects have together.
+    effect_modifier_count: usize,
     modifiers: []Applied = &.{},
     modifier_count: usize = 0,
     actors: lightning_rod.system.IndexSet,
@@ -77,6 +82,12 @@ pub const EquipmentAttributes = struct {
             .item_modifiers = undefined,
             .item_offsets = try allocator.alloc(u32, game_data.physics.item_count + 1),
             .item_modifiers_max = 0,
+            .effect_levels = try allocator.alloc(u16, try std.math.mul(usize, game_data.physics.effect_count, deps.players.records.len)),
+            .effect_modifier_count = effect_modifier_count: {
+                var total: usize = 0;
+                for (0..game_data.physics.effect_count) |effect| total += game_data.physics.effect(@intCast(effect)).modifierCount();
+                break :effect_modifier_count total;
+            },
         };
         var item_modifier_count: usize = 0;
         for (0..game_data.physics.item_count) |kind| {
@@ -86,6 +97,7 @@ pub const EquipmentAttributes = struct {
         }
         self.item_modifiers = try allocator.alloc(ItemModifier, item_modifier_count);
         @memset(self.states, .{});
+        @memset(self.effect_levels, 0);
         @memset(self.sent, std.math.nan(f64));
         for (registry.entries, self.ranges) |entry, *range| {
             const data = try custom_data.Compound.init(entry.nbt);
@@ -108,8 +120,9 @@ pub const EquipmentAttributes = struct {
         self.registry = self.deps.client.client.get("minecraft:attribute").?;
         std.debug.assert(self.registry.entries.len == self.ranges.len);
         self.modifier_count = 0;
-        // Six equipped slots, each with its item's own modifiers and its enchantments'.
-        const capacity = try std.math.mul(usize, 6, try std.math.add(usize, self.item_modifiers_max, self.deps.enchantments.effects.attribute_count));
+        // Six equipped slots, each with its item's own modifiers and its enchantments', and every
+        // effect's.
+        const capacity = try std.math.add(usize, try std.math.mul(usize, 6, try std.math.add(usize, self.item_modifiers_max, self.deps.enchantments.effects.attribute_count)), self.effect_modifier_count);
         if (capacity > self.modifiers.len) {
             self.allocator.free(self.modifiers);
             self.modifiers = try self.allocator.alloc(Applied, capacity);
@@ -117,6 +130,10 @@ pub const EquipmentAttributes = struct {
         for (self.deps.enchantments.effects.values) |definition| for (definition.attributes) |attribute| {
             if (self.registry.id(attribute.attribute) == null) return error.UnknownAttribute;
         };
+        for (0..game_data.physics.effect_count) |effect| {
+            const definition = game_data.physics.effect(@intCast(effect));
+            for (0..definition.modifierCount()) |index| if (self.registry.id(definition.modifier(index).attribute) == null) return error.UnknownAttribute;
+        }
         try self.resolveItemModifiers();
         for (self.states) |*state| state.invalid = 63;
     }
@@ -241,6 +258,20 @@ pub const EquipmentAttributes = struct {
                 }
             }
         }
+        // MobEffect.addAttributeModifiers of each effect the player has, amplifier plus one times
+        // its modifiers.
+        for (self.effect_levels[index * game_data.physics.effect_count ..][0..game_data.physics.effect_count], 0..) |level, effect| {
+            if (level == 0) continue;
+            const definition = game_data.physics.effect(@intCast(effect));
+            for (0..definition.modifierCount()) |at| {
+                const modifier = definition.modifier(at);
+                self.apply(.{ .attribute = self.registry.id(modifier.attribute).?, .slot = effect_slot, .id = modifier.id }, .{ .amount = modifier.amount * @as(f64, @floatFromInt(level)), .operation = switch (modifier.operation) {
+                    .add_value => .add_value,
+                    .add_multiplied_base => .add_multiplied_base,
+                    .add_multiplied_total => .add_multiplied_total,
+                } });
+            }
+        }
         @memset(self.sums, .{});
         for (self.modifiers[0..self.modifier_count]) |entry| {
             const sum = &self.sums[entry.key.attribute];
@@ -256,6 +287,26 @@ pub const EquipmentAttributes = struct {
         }
         state.invalid = 0;
         state.pending = true;
+    }
+
+    /// The slot effect modifiers are kept under, which no equipment takes.
+    const effect_slot: u3 = 7;
+
+    /// LivingEntity.onEffectAdded, onEffectUpdated and onEffectsRemoved for the attributes: the
+    /// modifiers of an effect at an amplifier, or none.
+    pub fn setEffect(self: *EquipmentAttributes, player_index: usize, effect: u8, amplifier: ?u8) void {
+        assert(effect < game_data.physics.effect_count);
+        const level = &self.effect_levels[player_index * game_data.physics.effect_count + effect];
+        const next: u16 = if (amplifier) |given| @as(u16, given) + 1 else 0;
+        if (level.* == next) return;
+        level.* = next;
+        if (game_data.physics.effect(effect).modifierCount() > 0) self.states[player_index].invalid |= 64;
+    }
+
+    /// A player's effects all gone from its attributes, as a new player has none.
+    pub fn clearEffects(self: *EquipmentAttributes, player_index: usize) void {
+        @memset(self.effect_levels[player_index * game_data.physics.effect_count ..][0..game_data.physics.effect_count], 0);
+        self.states[player_index].invalid |= 64;
     }
 
     pub fn value(self: *EquipmentAttributes, player_index: usize, name: []const u8) !f64 {

@@ -129,6 +129,27 @@ pub const PlayerDamage = struct {
     /// One hurt, as a death message reads it.
     pub const Record = struct { type: DamageType, attacker: ?usize, cause_type: ?u32, fall_distance: f32 };
 
+    /// What a player's status effects say of its damage: one owner, the status effects.
+    pub const EffectsHook = struct {
+        context: *anyopaque,
+        /// Whether fire resistance keeps fire off the player.
+        fire_resistant: *const fn (*anyopaque, usize) bool,
+        /// The amplifier of the player's resistance, if it has any.
+        resistance: *const fn (*anyopaque, usize) ?u8,
+
+        pub fn init(comptime Context: type, context: *Context, comptime fire_resistant: fn (*Context, usize) bool, comptime resistance: fn (*Context, usize) ?u8) EffectsHook {
+            const Adapter = struct {
+                fn fire(raw: *anyopaque, slot: usize) bool {
+                    return fire_resistant(@ptrCast(@alignCast(raw)), slot);
+                }
+                fn resist(raw: *anyopaque, slot: usize) ?u8 {
+                    return resistance(@ptrCast(@alignCast(raw)), slot);
+                }
+            };
+            return .{ .context = context, .fire_resistant = Adapter.fire, .resistance = Adapter.resist };
+        }
+    };
+
     /// What hears each death, as ServerPlayer.die goes on after the sound: one owner.
     pub const DeathHook = struct {
         context: *anyopaque,
@@ -154,6 +175,7 @@ pub const PlayerDamage = struct {
     player_type: u32,
     elytra: u32,
     death_hook: ?DeathHook = null,
+    status_effects: ?EffectsHook = null,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*PlayerDamage {
         if (configuration.scratch_bytes == 0) return error.InvalidConfiguration;
@@ -199,6 +221,8 @@ pub const PlayerDamage = struct {
             .hard => value = value * 3.0 / 2.0,
         };
         if (value == 0) return false;
+        // LivingEntity.hurtServer: fire resistance keeps fire off.
+        if (flags.fire) if (self.status_effects) |hook| if (hook.fire_resistant(hook.context, slot)) return false;
         const blocked = try self.block(slot, source, flags, value);
         value -= blocked;
         if (std.math.isNan(value) or std.math.isInf(value)) value = std.math.floatMax(f32);
@@ -326,11 +350,15 @@ pub const PlayerDamage = struct {
         value = try self.afterProtection(slot, source, flags, value);
         if (value <= 0) return;
         const player = &self.deps.players.records[slot];
-        // Player.actuallyHurt: the hunger the damage type costs, then the combat entry, then the health.
+        const state = self.deps.player_states.of(player);
+        // Player.actuallyHurt: absorption takes what it can, and only what is left costs hunger,
+        // is entered in combat and comes off the health.
+        const left = @max(value - state.absorption, 0);
+        self.deps.player_states.setAbsorption(player, state.absorption - (value - left));
+        if (left == 0) return;
         self.deps.player_states.exhaust(player, self.deps.damage_types.entryOf(source.type).exhaustion);
         self.livingOf(slot).last = .{ .type = source.type, .attacker = source.attacker, .cause_type = source.cause_type, .fall_distance = source.fall_distance };
-        const state = self.deps.player_states.of(player);
-        state.health = @max(0, state.health - value);
+        state.health = @max(0, state.health - left);
     }
 
     /// CombatRules.getDamageAfterAbsorb, with the attacking weapon's armor effectiveness.
@@ -344,10 +372,15 @@ pub const PlayerDamage = struct {
         return armor.afterAbsorb(amount, effectiveness);
     }
 
-    /// LivingEntity.getDamageAfterMagicAbsorb without effects: the damage_protection of what the
+    /// LivingEntity.getDamageAfterMagicAbsorb: resistance, then the damage_protection of what the
     /// player wears.
-    fn afterProtection(self: *PlayerDamage, slot: usize, source: Source, flags: Flags, amount: f32) !f32 {
-        if (flags.bypasses_effects) return amount;
+    fn afterProtection(self: *PlayerDamage, slot: usize, source: Source, flags: Flags, amount_in: f32) !f32 {
+        if (flags.bypasses_effects) return amount_in;
+        var amount = amount_in;
+        if (!flags.bypasses_resistance) if (self.status_effects) |hook| if (hook.resistance(hook.context, slot)) |amplifier| {
+            const kept = 25 - (@as(i32, amplifier) + 1) * 5;
+            amount = @max(amount * @as(f32, @floatFromInt(kept)) / 25.0, 0);
+        };
         if (amount <= 0) return 0;
         if (flags.bypasses_enchantments) return amount;
         const player = &self.deps.players.records[slot];
@@ -499,6 +532,12 @@ pub const PlayerDamage = struct {
     }
 
     /// Startup only: who hears each death.
+    /// Status effects take their part in damage.
+    pub fn useEffects(self: *PlayerDamage, hook: EffectsHook) !void {
+        if (self.status_effects != null) return error.DuplicateEffectsHook;
+        self.status_effects = hook;
+    }
+
     pub fn onDeath(self: *PlayerDamage, hook: DeathHook) !void {
         if (self.death_hook != null) return error.DuplicateDeathHook;
         self.death_hook = hook;
