@@ -405,7 +405,10 @@ pub const Boats = struct {
         const stored = self.boats.ptr(slot);
         if (stored.boat.removed) return;
         // AbstractChestBoat.remove drops the chest's contents before the boat goes.
-        if (stored.model.chest) try self.dropContents(slot);
+        if (stored.model.chest) {
+            const state = self.deps.entities.body(slot).?;
+            try self.deps.containers.dropContents(state.world, state.position, Containers.EntityContainer.ownerOf(state.uuid), Containers.chest_slots);
+        }
         stored.boat.removed = true;
         self.retired[self.retired_count] = self.deps.entities.directory.entry(slot).id;
         self.retired_count += 1;
@@ -706,45 +709,6 @@ pub const Boats = struct {
         const player = &self.deps.players.records[player_slot];
         if (player.world != state.world) return false;
         return canInteractWithEntity(self.deps.attributes, player, player_slot, boat_module.boxAt(state.position), 4.0);
-    }
-
-    /// Containers.dropContents for a chest boat removed for good, as AbstractChestBoat.remove: each
-    /// stack in pieces of 10 to 30 from a point in the block the boat is in, flung a little.
-    fn dropContents(self: *Boats, slot: u32) !void {
-        const state = self.deps.entities.body(slot).?.*;
-        const owner = Containers.EntityContainer.ownerOf(state.uuid);
-        var slots: [27]inventories.Slot = undefined;
-        var contents: [27]inventories.Contents = undefined;
-        for (&slots, 0..) |*destination, at| destination.* = .{ .owner = owner, .index = @intCast(at) };
-        try self.deps.inventories.getMany(&slots, &contents);
-        const random = self.deps.mobs.levelRandom();
-        // EntityType.ITEM's width.
-        const width: f64 = @as(f32, 0.25);
-        const room = 1.0 - width;
-        const middle = width / 2.0;
-        for (slots, contents) |destination, value| {
-            var stack = value.stack orelse continue;
-            // Containers.dropItemStack.
-            const x = @floor(state.position[0]) + random.nextDouble() * room + middle;
-            const y = @floor(state.position[1]) + random.nextDouble() * room;
-            const z = @floor(state.position[2]) + random.nextDouble() * room + middle;
-            // A stack holds at most 99, as DataComponents.MAX_STACK_SIZE allows: 10 pieces at most.
-            var spawns: [10]ItemEntities.Spawn = undefined;
-            var made: [10]entities.Id = undefined;
-            var pieces: usize = 0;
-            while (stack.count > 0) : (pieces += 1) {
-                const piece: @TypeOf(stack.count) = @intCast(@min(stack.count, random.nextIntBounded(21) + 10));
-                stack.count -= piece;
-                // ItemEntity's own push, overwritten.
-                _ = random.nextDouble();
-                _ = random.nextDouble();
-                const velocity: [3]f64 = .{ random.triangle(0, 0.11485000171139836), random.triangle(0.2, 0.11485000171139836), random.triangle(0, 0.11485000171139836) };
-                spawns[pieces] = .{ .world = state.world, .position = .{ x, y, z }, .velocity = velocity, .stack = .{ .item = stack.item, .count = piece } };
-            }
-            try self.deps.dropped.createMany(spawns[0..pieces], made[0..pieces]);
-            const committed = try self.deps.inventories.editMany(&.{.{ .slot = destination, .revision = value.revision, .stack = null }});
-            assert(committed);
-        }
     }
 
     /// ServerPlayer.startRiding: Entity.startRiding's rules, then the rider is placed, told where

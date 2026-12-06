@@ -716,6 +716,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024 }, .{ .domains = domains, .record_workspaces = resources, .storage = try store.openSpace("ticks") }),
         .actions = try BlockActions.init(allocator, .{}),
         .dropped = fixture.dropped,
+        .levels = physics.deps.levels,
         .sessions = fixture.service,
         .packets = sender,
         .storage = try store.openSpace("containers"),
@@ -944,7 +945,8 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         const state = (try blocks.deps.world_blocks.read(1, first.world, .{first.position}))[0];
         try std.testing.expectEqual(second.position, blocks.states.partner(state, first.position).?);
         try std.testing.expect(try fixture.ownership.set(Containers.slot(first.world, first.position, 0), 0, bread));
-        try std.testing.expectEqual(BlockActions.Result.applied, try blocks.deps.actions.apply(.{ .action = .remove, .player = &fixture.players.records[0], .position = first.position, .state = state }));
+        var replay = blocks.deps.levels.random;
+        try mine(blocks, &fixture.players.records[0], first.position, state, 0);
         try std.testing.expect((try fixture.ownership.get(Containers.slot(first.world, first.position, 0))).stack == null);
         try std.testing.expectEqual(@as(u64, 0), (try fixture.ownership.get(Containers.slot(first.world, first.position, 1))).revision);
         try std.testing.expectEqual(@as(u16, 0), (try blocks.deps.world_blocks.read(1, first.world, .{first.position}))[0]);
@@ -955,14 +957,25 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         const body = (try fixture.bodies.getById(drop.id)).?;
         const value = try fixture.ownership.get(ItemEntities.slot(body));
         try std.testing.expectEqual(bread, value.stack.?);
+        // Containers.dropItemStack from the level's random: where in the block, a piece of 10 to
+        // 30, the new item's own push, then its throw, and every empty slot draws where too.
+        const where: [3]f64 = .{ 2 + replay.nextDouble() * 0.75 + 0.125, 1 + replay.nextDouble() * 0.75, 0 + replay.nextDouble() * 0.75 + 0.125 };
+        try std.testing.expect(bread.count <= replay.nextIntBounded(21) + 10);
+        for (0..2) |_| _ = replay.nextDouble();
+        const thrown: [3]f64 = .{ replay.triangle(0, 0.11485000171139836), replay.triangle(0.2, 0.11485000171139836), replay.triangle(0, 0.11485000171139836) };
+        for (1..Containers.chest_slots) |_| for (0..3) |_| {
+            _ = replay.nextDouble();
+        };
+        try std.testing.expectEqual(replay, blocks.deps.levels.random);
+        try std.testing.expectEqual(where, body.position);
+        try std.testing.expectEqual(thrown, body.velocity);
         const last: ContainerKey = .{ .world = first.world, .position = .{ .x = 5, .y = 1, .z = 0 } };
         const placed = try blocks.deps.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = last.position, .state = blocks.states.chests[0][0][0] });
         try std.testing.expectEqual(BlockActions.Result.applied, placed);
         try std.testing.expect(try fixture.ownership.set(Containers.slot(last.world, last.position, 0), 0, bread));
         // However many drops follow, nothing is refused: the chest's bread drops with them.
         const before = fixture.dropped.count();
-        const removed = try blocks.deps.actions.apply(.{ .action = .remove, .player = &fixture.players.records[0], .position = last.position, .state = blocks.states.chests[0][0][0], .following_drops = 4096 });
-        try std.testing.expectEqual(BlockActions.Result.applied, removed);
+        try mine(blocks, &fixture.players.records[0], last.position, blocks.states.chests[0][0][0], 4096);
         try std.testing.expect((try fixture.ownership.get(Containers.slot(last.world, last.position, 0))).stack == null);
         try std.testing.expectEqual(before + 1, fixture.dropped.count());
     }
@@ -1064,7 +1077,7 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
     const previous = try fixture.ownership.get(destination);
     try std.testing.expect(try fixture.ownership.set(destination, previous.revision, bread));
     const before = fixture.dropped.count();
-    try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .remove, .player = &fixture.players.records[0], .position = key.position, .state = chest, .following_drops = 1 }));
+    try mine(containers, &fixture.players.records[0], key.position, chest, 1);
     try std.testing.expect(!containers.opened.contains(0));
     try std.testing.expectEqual(before + 1, fixture.dropped.count());
     // With no room left in the inventory, closing drops what the cursor holds: nothing waits.
@@ -1073,6 +1086,13 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
     try std.testing.expect(!fixture.menu.states[0].close);
     try std.testing.expect((try fixture.ownership.get(coal_slot)).stack == null);
     try std.testing.expectEqual(dropped_before + 1, fixture.dropped.count());
+}
+
+/// A container mined as Mining breaks a block: its action passes, then the block goes, and what
+/// it held drops as it does.
+fn mine(containers: *Containers, player: *const @import("players").players.Players.Player, position: chunks.Position, state: u16, following_drops: usize) !void {
+    try std.testing.expectEqual(BlockActions.Result.pass, try containers.deps.actions.apply(.{ .action = .remove, .player = player, .position = position, .state = state, .following_drops = following_drops }));
+    try containers.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = 0 }}, .{});
 }
 
 fn checkpointMenus(fixture: InventoryFixture, containers: *Containers, store: *storage.Store) ![5]u64 {
@@ -1204,7 +1224,7 @@ test "interrupted container saves recover a complete ownership snapshot" {
             try containers.closeWindow(fixture.players.records[0].handle.?, containers.views[0].window);
             try fixture.menu.closeMenu(0);
             try fixture.menu.closeMenu(1);
-            try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .remove, .player = &fixture.players.records[0], .position = chest_key.position, .state = chest }));
+            try mine(containers, &fixture.players.records[0], chest_key.position, chest, 0);
             for (0..127) |_| try furnace.tick(containers);
             const ends = try checkpointMenus(fixture, containers, &store);
             @memcpy(cuts[1..6], &ends);

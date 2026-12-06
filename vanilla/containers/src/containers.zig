@@ -6,6 +6,7 @@ const recipe_placement = @import("vanilla_crafting").recipe_placement;
 const std = @import("std");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Event = @import("world_blocks").block_events.Event;
+const reactions = @import("world_blocks").reactions;
 const ticks = @import("ticks").ticks;
 const lightning_rod = @import("lightning_rod");
 const storage = @import("storage");
@@ -28,6 +29,7 @@ const blocks = @import("vanilla_content").container_blocks;
 const furnace = @import("furnace.zig");
 const metrics = @import("metrics");
 const Experience = @import("vanilla_survival").experience.Experience;
+const Levels = @import("vanilla_bodies").levels.Levels;
 
 const assert = std.debug.assert;
 
@@ -75,6 +77,9 @@ const chest_block = game_data.registry.block_state_to_block[game_data.registry.b
 pub const Containers = struct {
     pub const id = "minecraft:containers";
     pub const minimum_inventory_cache_slots = menu_click.maximum_slots;
+    /// Slots a chest holds, the most a container holds.
+    pub const chest_slots = 27;
+    const furnace_slots = 3;
     pub const Configuration = struct {
         /// Memory lit furnaces live in, an owner's budget (about 600 a page of 64 KB): past it a
         /// furnace being lit waits, its menu refusing the move, until another goes out.
@@ -97,6 +102,7 @@ pub const Containers = struct {
         ticks: *ticks.Ticks,
         actions: *BlockActions,
         dropped: *ItemEntities,
+        levels: *Levels,
         sessions: *sessions.Service,
         packets: *packets.Packets,
         storage: storage.Space,
@@ -251,6 +257,12 @@ pub const Containers = struct {
             const block = game_data.registry.blocks[game_data.registry.block_state_to_block[state]];
             try deps.actions.register(BlockActions.Handler.init(self, @intCast(block.min_state), @intCast(block.max_state), applyBlock));
         }
+        var chests: [self.states.chest_info.len]u16 = undefined;
+        for (&chests, 0..) |*state, at| state.* = self.states.chest_minimum + @as(u16, @intCast(at));
+        var furnaces: [self.states.furnace_info.len]u16 = undefined;
+        for (&furnaces, 0..) |*state, at| state.* = self.states.furnace_minimum + @as(u16, @intCast(at));
+        for ([_][]const u16{ &chests, &furnaces, &.{self.states.crafting} }) |states| try deps.world_blocks.on(.block_entity_removed, states, .init(Containers, self, blockEntityRemoved));
+        try deps.world_blocks.on(.shape, &chests, .init(Containers, self, chestShape));
         return self;
     }
 
@@ -407,6 +419,13 @@ pub const Containers = struct {
         assert(plan.epoch == self.reward_epoch and plan.amounts.ptr == self.reward_amounts.ptr);
         assert(self.deps.experience.canAwardMany(plan.amounts));
         errdefer self.deps.storage.fail();
+        try self.forgetRewards(key);
+        self.deps.experience.random.source = plan.random;
+        for (plan.amounts) |amount| if (amount > 0) try self.deps.experience.award(key.world, position, amount);
+    }
+
+    /// The recipes a furnace used, forgotten.
+    fn forgetRewards(self: *Containers, key: Key) !void {
         const prefix = key.encode();
         var after: [48]u8 = undefined;
         @memcpy(after[0..16], &prefix);
@@ -426,8 +445,112 @@ pub const Containers = struct {
             }
             if (!batch.more) break;
         }
-        self.deps.experience.random.source = plan.random;
-        for (plan.amounts) |amount| if (amount > 0) try self.deps.experience.award(key.world, position, amount);
+    }
+
+    /// Containers.dropContents: the first `count` slots of `owner` dropped as Containers
+    /// .dropItemStack drops each from the level's random, near the block `at` is in, then
+    /// emptied. An empty slot draws where it would drop too.
+    pub fn dropContents(self: *Containers, world: u32, at: [3]f64, owner: u128, count: usize) !void {
+        assert(count <= chest_slots);
+        var contents: [chest_slots]inventories.Contents = undefined;
+        try self.empty(owner, contents[0..count]);
+        const random = &self.deps.levels.random;
+        // EntityType.ITEM's width.
+        const width: f64 = @as(f32, 0.25);
+        var spawns: [64]ItemEntities.Spawn = undefined;
+        var made: [64]u64 = undefined;
+        var pieces: usize = 0;
+        for (contents[0..count]) |value| {
+            const x = @floor(at[0]) + random.nextDouble() * (1.0 - width) + width / 2.0;
+            const y = @floor(at[1]) + random.nextDouble() * (1.0 - width);
+            const z = @floor(at[2]) + random.nextDouble() * (1.0 - width) + width / 2.0;
+            var stack = value.stack orelse continue;
+            while (stack.count > 0) {
+                const piece: u16 = @intCast(@min(stack.count, random.nextIntBounded(21) + 10));
+                stack.count -= piece;
+                // ItemEntity's own push, which the throw below replaces.
+                _ = random.nextDouble();
+                _ = random.nextDouble();
+                const velocity: [3]f64 = .{ random.triangle(0, 0.11485000171139836), random.triangle(0.2, 0.11485000171139836), random.triangle(0, 0.11485000171139836) };
+                spawns[pieces] = .{ .world = world, .position = .{ x, y, z }, .velocity = velocity, .stack = .{ .item = stack.item, .count = piece } };
+                pieces += 1;
+                if (pieces == spawns.len) {
+                    try self.deps.dropped.createMany(&spawns, &made);
+                    pieces = 0;
+                }
+            }
+        }
+        if (pieces != 0) try self.deps.dropped.createMany(spawns[0..pieces], made[0..pieces]);
+    }
+
+    /// The first `contents.len` slots of `owner`, read into `contents`, then emptied.
+    fn empty(self: *Containers, owner: u128, contents: []inventories.Contents) !void {
+        assert(contents.len <= chest_slots);
+        var slots: [chest_slots]inventories.Slot = undefined;
+        var edits: [chest_slots]inventories.Edit = undefined;
+        for (slots[0..contents.len], 0..) |*slot_at, index| slot_at.* = .{ .owner = owner, .index = @intCast(index) };
+        try self.deps.inventories.getMany(slots[0..contents.len], contents);
+        var emptied: usize = 0;
+        for (slots[0..contents.len], contents) |slot_at, value| if (value.stack != null) {
+            edits[emptied] = .{ .slot = slot_at, .revision = value.revision, .stack = null };
+            emptied += 1;
+        };
+        if (emptied == 0) return;
+        const committed = try self.deps.inventories.editMany(edits[0..emptied]);
+        assert(committed);
+    }
+
+    /// A container block's block entity goes, whatever took its place: BlockEntity
+    /// .preRemoveSideEffects drops a chest's or a furnace's contents, then a furnace's experience
+    /// at its centre, unless the set skips block entities, and removeBlockEntity forgets the rest.
+    /// Menus at it close, as their stillValid finds it gone, the crafting table's too.
+    fn blockEntityRemoved(self: *Containers, reaction: reactions.Reaction) !void {
+        const kind = self.states.kind(reaction.state).?;
+        const key: Key = .{ .world = reaction.world, .position = reaction.position };
+        try self.closeAt(key);
+        if (kind == .crafting) return;
+        const count: usize = if (kind == .chest) chest_slots else furnace_slots;
+        const corner: [3]f64 = .{ @floatFromInt(key.position.x), @floatFromInt(key.position.y), @floatFromInt(key.position.z) };
+        if (reaction.flags.skip_block_entity) {
+            var contents: [chest_slots]inventories.Contents = undefined;
+            try self.empty(key.owner(), contents[0..count]);
+            if (kind == .furnace) try self.forgetRewards(key);
+        } else {
+            try self.dropContents(key.world, corner, key.owner(), count);
+            if (kind == .furnace) try self.claim(key, .{ corner[0] + 0.5, corner[1] + 0.5, corner[2] + 0.5 }, try self.reward(key));
+        }
+        if (kind == .furnace) try self.deactivate(key);
+    }
+
+    /// ChestBlock.updateShape: a single chest joins a neighbour that joined it, and one whose
+    /// partner is no longer a chest is single again.
+    fn chestShape(self: *Containers, reaction: reactions.Reaction) !void {
+        const state = reaction.state;
+        const neighbour = reaction.other;
+        const horizontal = reaction.direction != .up and reaction.direction != .down;
+        var changed = state;
+        if (self.states.kind(neighbour) == .chest and horizontal) {
+            const side = self.states.chestType(neighbour);
+            if (self.states.chestType(state) == .single and side != .single and self.states.facing(state) == self.states.facing(neighbour) and self.connectedDirection(neighbour) == reaction.direction.opposite()) {
+                changed = self.states.chest(state, if (side == .left) .right else .left);
+            }
+        } else if (self.connectedDirection(state) == reaction.direction) changed = self.states.chest(state, .single);
+        if (changed == state) return;
+        var flags = reaction.flags;
+        flags.suppress_drops = false;
+        try self.deps.world_blocks.setLimited(reaction.world, &.{.{ .position = reaction.position, .state = changed }}, flags, reaction.limit);
+    }
+
+    /// ChestBlock.getConnectedDirection: clockwise of its facing for the left half, else
+    /// counter-clockwise, a single chest's too.
+    fn connectedDirection(self: *const Containers, state: u16) reactions.Direction {
+        const clockwise = self.states.chestType(state) == .left;
+        return switch (self.states.facing(state)) {
+            .north => if (clockwise) .east else .west,
+            .east => if (clockwise) .south else .north,
+            .south => if (clockwise) .west else .east,
+            .west => if (clockwise) .north else .south,
+        };
     }
 
     /// The watch of an owner, if one is used: the few there are, each looked at.
@@ -468,17 +591,16 @@ pub const Containers = struct {
                 if (kind == .crafting) return .pass;
                 const face = blocks.placedFacing(request.player.rotation.yaw);
                 var state = if (kind == .chest) self.states.chests[@backingInt(face)][0][0] else self.states.furnaces[@backingInt(face)][0];
-                var neighbor_position: ?chunks.Position = null;
-                var neighbor_state: u16 = 0;
                 if (kind == .chest and !request.player.flags.sneaking) {
+                    // ChestBlock.getStateForPlacement: a single chest facing the same way clockwise
+                    // makes this the left half, else one counter-clockwise the right. The partner
+                    // takes its side in ChestBlock.updateShape as the set tells it.
                     const right = blocks.rightOf(face);
-                    for ([_]i32{ -1, 1 }) |sign| {
+                    for ([_]i32{ 1, -1 }) |sign| {
                         const neighbor: chunks.Position = .{ .x = key.position.x + sign * right[0], .y = key.position.y, .z = key.position.z + sign * right[1] };
                         const other = (try self.deps.world_blocks.read(1, key.world, .{neighbor}))[0];
                         if (self.states.kind(other) != .chest or self.states.chestType(other) != .single or self.states.facing(other) != face) continue;
                         state = self.states.chest(state, if (sign == 1) .left else .right);
-                        neighbor_position = neighbor;
-                        neighbor_state = self.states.chest(other, if (sign == 1) .right else .left);
                         break;
                     }
                 }
@@ -496,11 +618,7 @@ pub const Containers = struct {
                             player.position.z + 0.3 > z + @as(f64, @floatFromInt(box.min_z)) / 64 and player.position.z - 0.3 < z + @as(f64, @floatFromInt(box.max_z)) / 64) return .denied;
                     }
                 }
-                if (neighbor_position) |position| {
-                    // The partner takes its side in the shape update of the chest placed.
-                    try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
-                    try self.deps.world_blocks.set(key.world, &.{.{ .position = position, .state = neighbor_state }}, .{ .neighbours = false });
-                } else try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
+                try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
                 return .applied;
             },
             .use => {
@@ -512,44 +630,8 @@ pub const Containers = struct {
                 try self.open(request.player.handle.?.index, key, request.state);
                 return .applied;
             },
-            .remove => {
-                if (kind == .crafting) {
-                    try self.closeAt(key);
-                    return .pass;
-                }
-                const count: usize = if (kind == .chest) 27 else 3;
-                var slots: [27]inventories.Slot = undefined;
-                var contents: [27]inventories.Contents = undefined;
-                var edits: [27]inventories.Edit = undefined;
-                var spawns: [27]ItemEntities.Spawn = undefined;
-                var ids: [27]u64 = undefined;
-                var drops: usize = 0;
-                for (slots[0..count], 0..) |*destination, at| destination.* = .{ .owner = key.owner(), .index = @intCast(at) };
-                try self.deps.inventories.getMany(slots[0..count], contents[0..count]);
-                for (slots[0..count], contents[0..count]) |destination, value| if (value.stack) |stack| {
-                    edits[drops] = .{ .slot = destination, .revision = value.revision, .stack = null };
-                    spawns[drops] = .{ .world = key.world, .position = .{ @as(f64, @floatFromInt(key.position.x)) + 0.5, @as(f64, @floatFromInt(key.position.y)) + 0.5, @as(f64, @floatFromInt(key.position.z)) + 0.5 }, .velocity = .{ 0, 0.2, 0 }, .stack = stack };
-                    drops += 1;
-                };
-                const reward_plan: ?Reward = if (kind == .furnace) try self.reward(key) else null;
-                if (reward_plan) |plan| if (!self.deps.experience.canAwardMany(plan.amounts)) return .denied;
-                errdefer self.deps.storage.fail();
-                try self.closeAt(key);
-                if (drops != 0) {
-                    try self.deps.dropped.createMany(spawns[0..drops], ids[0..drops]);
-                    const committed = try self.deps.inventories.editMany(edits[0..drops]);
-                    assert(committed);
-                }
-                if (kind != .chest) try self.deactivate(key);
-                const partner = if (kind == .chest) self.states.partner(request.state, key.position) else null;
-                const other = if (partner) |position| (try self.deps.world_blocks.read(1, key.world, .{position}))[0] else 0;
-                try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = 0 }}, .{});
-                if (partner) |position| if (self.states.kind(other) == .chest) {
-                    try self.deps.world_blocks.set(key.world, &.{.{ .position = position, .state = self.states.chest(other, .single) }}, .{ .neighbours = false });
-                };
-                if (reward_plan) |plan| try self.claim(key, .{ @as(f64, @floatFromInt(key.position.x)) + 0.5, @as(f64, @floatFromInt(key.position.y)) + 0.5, @as(f64, @floatFromInt(key.position.z)) + 0.5 }, plan);
-                return .applied;
-            },
+            // What it held drops as the block goes, in the reaction its removal tells.
+            .remove => return .pass,
         }
     }
 

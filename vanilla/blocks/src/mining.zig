@@ -444,6 +444,9 @@ pub const Mining = struct {
                             state.stage = -1;
                             continue;
                         }
+                        // Level.removeBlock, before the tool wears and the block drops, as
+                        // ServerPlayerGameMode.destroyBlock runs it: what it held drops first.
+                        if (removed == .pass or evaluation.replacement != 0) try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = evaluation.replacement }}, .{});
                         self.random.source = experience_random;
                         var worn = held.stack;
 
@@ -475,8 +478,6 @@ pub const Mining = struct {
                             };
                             try self.deps.dropped.createMany(requests[0..drops.len], spawned[0..drops.len]);
                         }
-
-                        if (removed == .pass or evaluation.replacement != 0) try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = evaluation.replacement }}, .{});
                         if (experience > 0) try self.deps.experience.award(player.world, .{ @as(f64, @floatFromInt(position.x)) + 0.5, @as(f64, @floatFromInt(position.y)) + 0.5, @as(f64, @floatFromInt(position.z)) + 0.5 }, experience);
 
                         if (!std.meta.eql(worn, held.stack)) {
