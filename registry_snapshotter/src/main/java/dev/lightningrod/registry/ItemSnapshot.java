@@ -53,6 +53,8 @@ final class ItemSnapshot {
         for (var item : items) {
             var consumable = item.components().get(DataComponents.CONSUMABLE);
             if (consumable != null) name(names, consumable.sound().value().location().toString());
+            if (consumable != null) for (var effect : consumable.onConsumeEffects())
+                if (effect instanceof net.minecraft.world.item.consume_effects.PlaySoundConsumeEffect sound) name(names, sound.sound().value().location().toString());
             var cooldown = item.components().get(DataComponents.USE_COOLDOWN);
             if (cooldown != null) name(names, cooldown.cooldownGroup().map(Object::toString).orElse(""));
             var modifiers = item.components().get(DataComponents.ATTRIBUTE_MODIFIERS);
@@ -67,6 +69,15 @@ final class ItemSnapshot {
             name(names, PhysicsApi.bypassedTag(blocks));
             name(names, blocks.blockSound().map(sound -> sound.value().location().toString()).orElse(""));
             name(names, blocks.disableSound().map(sound -> sound.value().location().toString()).orElse(""));
+        }
+        for (var effect : BuiltInRegistries.MOB_EFFECT) {
+            var holder = BuiltInRegistries.MOB_EFFECT.wrapAsHolder(effect);
+            name(names, BuiltInRegistries.MOB_EFFECT.getKey(effect).toString());
+            name(names, particleOf(holder));
+            effect.createModifiers(0, (attribute, modifier) -> {
+                name(names, attribute.getRegisteredName());
+                name(names, modifier.id().toString());
+            });
         }
         output.writeInt(names.size());
         for (var value : names) {
@@ -97,6 +108,9 @@ final class ItemSnapshot {
             writeBlocking(output, names, item.components().get(DataComponents.BLOCKS_ATTACKS));
             writeConsumable(output, names, item);
         }
+        writeListeners(output, items);
+        writeEffects(output, names);
+        writePotions(output);
     }
 
     /**
@@ -118,6 +132,7 @@ final class ItemSnapshot {
             output.writeByte(consumable.hasConsumeParticles() ? 1 : 0);
             if (consumable.onConsumeEffects().size() > 255) throw new IllegalStateException("Too many consume effects");
             output.writeByte(consumable.onConsumeEffects().size());
+            for (var effect : consumable.onConsumeEffects()) writeConsumeEffect(output, names, effect);
         }
         if (food != null) {
             if (food.nutrition() < 0 || food.nutrition() > 255) throw new IllegalStateException("Nutrition out of range");
@@ -130,6 +145,112 @@ final class ItemSnapshot {
             output.writeFloat(cooldown.seconds());
             output.writeShort(names.indexOf(cooldown.cooldownGroup().map(Object::toString).orElse("")));
         }
+    }
+
+    /**
+     * One consume effect: a type byte, then its fields. Applying effects names them with a chance,
+     * removing names the effects taken away, a random teleport its reach, a sound its name.
+     */
+    private static void writeConsumeEffect(DataOutputStream output, List<String> names, net.minecraft.world.item.consume_effects.ConsumeEffect effect) throws Exception {
+        if (effect instanceof net.minecraft.world.item.consume_effects.ApplyStatusEffectsConsumeEffect apply) {
+            output.writeByte(0);
+            output.writeFloat(apply.probability());
+            writeInstances(output, apply.effects());
+        } else if (effect instanceof net.minecraft.world.item.consume_effects.RemoveStatusEffectsConsumeEffect remove) {
+            output.writeByte(1);
+            var removed = new ArrayList<net.minecraft.world.effect.MobEffect>();
+            for (var holder : remove.effects()) removed.add(holder.value());
+            if (removed.size() > 255) throw new IllegalStateException("Too many removed effects");
+            output.writeByte(removed.size());
+            for (var value : removed) output.writeByte(effectId(value));
+        } else if (effect instanceof net.minecraft.world.item.consume_effects.ClearAllStatusEffectsConsumeEffect) {
+            output.writeByte(2);
+        } else if (effect instanceof net.minecraft.world.item.consume_effects.TeleportRandomlyConsumeEffect teleport) {
+            output.writeByte(3);
+            output.writeFloat(teleport.diameter());
+        } else if (effect instanceof net.minecraft.world.item.consume_effects.PlaySoundConsumeEffect sound) {
+            output.writeByte(4);
+            output.writeShort(names.indexOf(sound.sound().value().location().toString()));
+        } else {
+            throw new IllegalStateException("Unsupported consume effect " + effect.getClass().getName());
+        }
+    }
+
+    /** Effect instances: the effect, amplifier, duration and ambient, visible and icon flags. */
+    private static void writeInstances(DataOutputStream output, List<net.minecraft.world.effect.MobEffectInstance> instances) throws Exception {
+        if (instances.size() > 255) throw new IllegalStateException("Too many effect instances");
+        output.writeByte(instances.size());
+        for (var instance : instances) {
+            if (instance.getAmplifier() < 0 || instance.getAmplifier() > 255) throw new IllegalStateException("Amplifier out of range");
+            output.writeByte(effectId(instance.getEffect().value()));
+            output.writeByte(instance.getAmplifier());
+            output.writeInt(instance.getDuration());
+            output.writeByte((instance.isAmbient() ? 1 : 0) | (instance.isVisible() ? 2 : 0) | (instance.showIcon() ? 4 : 0));
+        }
+    }
+
+    private static int effectId(net.minecraft.world.effect.MobEffect effect) {
+        int id = BuiltInRegistries.MOB_EFFECT.getId(effect);
+        if (id < 0 || id > 255) throw new IllegalStateException("Effect id out of range");
+        return id;
+    }
+
+    private static String particleOf(net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect> effect) {
+        var particle = effect.value().createParticleOptions(new net.minecraft.world.effect.MobEffectInstance(effect));
+        return BuiltInRegistries.PARTICLE_TYPE.getKey(particle.getType()).toString();
+    }
+
+    /**
+     * What else an item does as it is consumed, by its default components: a flag byte saying
+     * whether it holds potion contents (with its default potion, or -1), suspicious stew effects
+     * (with the effects) and an ominous bottle amplifier (with the amplifier).
+     */
+    private static void writeListeners(DataOutputStream output, List<net.minecraft.world.item.Item> items) throws Exception {
+        for (var item : items) {
+            var potion = item.components().get(DataComponents.POTION_CONTENTS);
+            var stew = item.components().get(DataComponents.SUSPICIOUS_STEW_EFFECTS);
+            var ominous = item.components().get(DataComponents.OMINOUS_BOTTLE_AMPLIFIER);
+            output.writeByte((potion != null ? 1 : 0) | (stew != null ? 2 : 0) | (ominous != null ? 4 : 0));
+            if (potion != null) output.writeShort(potion.potion().map(holder -> BuiltInRegistries.POTION.getId(holder.value())).orElse(-1));
+            if (stew != null) {
+                var instances = new ArrayList<net.minecraft.world.effect.MobEffectInstance>();
+                for (var entry : stew.effects()) instances.add(entry.createEffectInstance());
+                writeInstances(output, instances);
+            }
+            if (ominous != null) output.writeByte(ominous.value());
+        }
+    }
+
+    /**
+     * Every effect by its registry id: its name, category, color, whether it is instantaneous,
+     * its particle, and its attribute modifiers at amplifier 0, which scale by amplifier plus one.
+     */
+    private static void writeEffects(DataOutputStream output, List<String> names) throws Exception {
+        output.writeInt(BuiltInRegistries.MOB_EFFECT.size());
+        for (var effect : BuiltInRegistries.MOB_EFFECT) {
+            var holder = BuiltInRegistries.MOB_EFFECT.wrapAsHolder(effect);
+            output.writeShort(names.indexOf(BuiltInRegistries.MOB_EFFECT.getKey(effect).toString()));
+            output.writeByte(effect.getCategory().ordinal());
+            output.writeInt(effect.getColor());
+            output.writeByte(PhysicsApi.instantaneous(effect) ? 1 : 0);
+            output.writeShort(names.indexOf(particleOf(holder)));
+            var modifiers = new ArrayList<Object[]>();
+            effect.createModifiers(0, (attribute, modifier) -> modifiers.add(new Object[] { attribute.getRegisteredName(), modifier }));
+            output.writeByte(modifiers.size());
+            for (var entry : modifiers) {
+                var modifier = (net.minecraft.world.entity.ai.attributes.AttributeModifier) entry[1];
+                output.writeShort(names.indexOf((String) entry[0]));
+                output.writeShort(names.indexOf(modifier.id().toString()));
+                output.writeByte(modifier.operation().id());
+                output.writeDouble(modifier.amount());
+            }
+        }
+    }
+
+    /** Every potion by its registry id: the effects drinking it gives. */
+    private static void writePotions(DataOutputStream output) throws Exception {
+        output.writeInt(BuiltInRegistries.POTION.size());
+        for (var potion : BuiltInRegistries.POTION) writeInstances(output, potion.getEffects());
     }
 
     /**

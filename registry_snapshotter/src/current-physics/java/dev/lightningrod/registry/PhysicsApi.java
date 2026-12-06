@@ -12,6 +12,15 @@ final class PhysicsApi {
     static String bypassedTag(net.minecraft.world.item.component.BlocksAttacks blocks) {
         return blocks.bypassedBy().flatMap(set -> set.unwrapKey()).map(tag -> tag.location().toString()).orElse("");
     }
+    // Renamed in 26.2, so found by either name.
+    static boolean instantaneous(net.minecraft.world.effect.MobEffect effect) {
+        for (String name : new String[] { "isInstantaneous", "isInstantenous" }) {
+            try { return (boolean) net.minecraft.world.effect.MobEffect.class.getMethod(name).invoke(effect); }
+            catch (NoSuchMethodException missing) { continue; }
+            catch (ReflectiveOperationException failed) { throw new IllegalStateException(failed); }
+        }
+        throw new IllegalStateException("No instantaneous flag on MobEffect");
+    }
     // Since 26.1 a template, which for vanilla items is one plain item.
     static net.minecraft.world.item.Item remainderItem(net.minecraft.world.item.component.UseRemainder remainder) {
         var template = remainder.convertInto();

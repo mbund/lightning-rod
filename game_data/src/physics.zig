@@ -114,8 +114,7 @@ pub const Consumable = struct {
     animation: Animation,
     sound: []const u8,
     particles: bool,
-    /// How many on_consume_effects it has, which the server does not apply yet.
-    effects: u8,
+    effects: ConsumeEffects,
     food: ?Food,
     /// The item it leaves behind, as a bowl is left of stew.
     remainder: ?u32,
@@ -135,14 +134,162 @@ const consumable_flags = struct {
     const cooldown: u8 = 8;
 };
 
-fn consumableSize(flags: u8) usize {
+fn consumableSize(bytes: []const u8, start: usize) usize {
+    const flags = bytes[start];
     var size: usize = 1;
-    if (flags & consumable_flags.consumable != 0) size += 4 + 1 + 2 + 1 + 1;
+    if (flags & consumable_flags.consumable != 0) {
+        size += 4 + 1 + 2 + 1 + 1;
+        for (0..bytes[start + size - 1]) |_| size += consumeEffectSize(bytes, start + size);
+    }
     if (flags & consumable_flags.food != 0) size += 1 + 4 + 1;
     if (flags & consumable_flags.remainder != 0) size += 4;
     if (flags & consumable_flags.cooldown != 0) size += 4 + 2;
     return size;
 }
+
+/// An effect as an item or potion gives it: which, how strong, for how long (-1 forever), and
+/// whether it is ambient, shows particles and shows its icon.
+pub const EffectInstance = struct {
+    effect: u8,
+    amplifier: u8,
+    duration: i32,
+    ambient: bool,
+    visible: bool,
+    show_icon: bool,
+};
+
+/// Effect instances as the snapshot lists them, read in place.
+pub const EffectInstances = struct {
+    bytes: []const u8,
+
+    pub const entry_bytes = 1 + 1 + 4 + 1;
+
+    pub fn count(self: EffectInstances) usize {
+        return self.bytes.len / entry_bytes;
+    }
+
+    pub fn get(self: EffectInstances, index: usize) EffectInstance {
+        const entry = self.bytes[index * entry_bytes ..][0..entry_bytes];
+        return .{
+            .effect = entry[0],
+            .amplifier = entry[1],
+            .duration = std.mem.readInt(i32, entry[2..6], .big),
+            .ambient = entry[6] & 1 != 0,
+            .visible = entry[6] & 2 != 0,
+            .show_icon = entry[6] & 4 != 0,
+        };
+    }
+
+    /// Instances listed after a count byte at `at`, and the offset past them.
+    fn listed(bytes: []const u8, start: usize) struct { EffectInstances, usize } {
+        const length = @as(usize, bytes[start]) * entry_bytes;
+        return .{ .{ .bytes = bytes[start + 1 ..][0..length] }, start + 1 + length };
+    }
+};
+
+/// One of a consumable's on_consume_effects.
+pub const ConsumeEffect = union(enum) {
+    /// ApplyStatusEffectsConsumeEffect: the effects, all or none by the chance.
+    apply: struct { probability: f32, effects: EffectInstances },
+    /// RemoveStatusEffectsConsumeEffect: the effects taken away, by id.
+    remove: []const u8,
+    clear_all,
+    /// TeleportRandomlyConsumeEffect: the reach, as a diameter.
+    teleport: f32,
+    sound: []const u8,
+};
+
+/// A consumable's on_consume_effects, read in place in order.
+pub const ConsumeEffects = struct {
+    bytes: []const u8,
+    count: u8,
+    names: []const []const u8,
+
+    pub const Iterator = struct {
+        effects: ConsumeEffects,
+        at: usize = 0,
+        left: u8,
+
+        pub fn next(self: *Iterator) ?ConsumeEffect {
+            if (self.left == 0) return null;
+            self.left -= 1;
+            const bytes = self.effects.bytes;
+            const kind = bytes[self.at];
+            const size = consumeEffectSize(bytes, self.at);
+            defer self.at += size;
+            const body = bytes[self.at + 1 ..];
+            return switch (kind) {
+                0 => .{ .apply = .{ .probability = @bitCast(std.mem.readInt(u32, body[0..4], .big)), .effects = EffectInstances.listed(bytes, self.at + 5)[0] } },
+                1 => .{ .remove = body[1..][0..body[0]] },
+                2 => .clear_all,
+                3 => .{ .teleport = @bitCast(std.mem.readInt(u32, body[0..4], .big)) },
+                4 => .{ .sound = self.effects.names[std.mem.readInt(u16, body[0..2], .big)] },
+                else => unreachable,
+            };
+        }
+    };
+
+    pub fn iterator(self: ConsumeEffects) Iterator {
+        return .{ .effects = self, .left = self.count };
+    }
+};
+
+fn consumeEffectSize(bytes: []const u8, at: usize) usize {
+    return switch (bytes[at]) {
+        0 => 1 + 4 + 1 + @as(usize, bytes[at + 5]) * EffectInstances.entry_bytes,
+        1 => 1 + 1 + @as(usize, bytes[at + 1]),
+        2 => 1,
+        3 => 1 + 4,
+        4 => 1 + 2,
+        else => unreachable,
+    };
+}
+
+/// What else an item does as it is consumed, by the components it has by default: potion
+/// contents, with the potion they hold if any, suspicious stew effects, an ominous bottle's
+/// amplifier.
+pub const ConsumeListeners = struct {
+    potion_contents: bool,
+    potion: ?u16,
+    stew: ?EffectInstances,
+    ominous: ?u8,
+};
+
+pub const EffectCategory = enum(u8) { beneficial, harmful, neutral };
+
+/// An attribute modifier an effect applies, at amplifier 0: amplifier n gives n + 1 times it.
+pub const EffectModifier = struct { attribute: []const u8, id: []const u8, operation: ItemModifier.Operation, amount: f64 };
+
+/// A mob effect, by its registry id.
+pub const Effect = struct {
+    name: []const u8,
+    category: EffectCategory,
+    /// RGB.
+    color: u32,
+    instantaneous: bool,
+    /// The particle type its swirl shows, minecraft:entity_effect for most, which takes its color.
+    particle: []const u8,
+    /// Its modifiers, `effect_modifier_bytes` each, read with `modifier`.
+    modifiers: []const u8,
+    names: []const []const u8,
+
+    pub fn modifierCount(self: Effect) usize {
+        return self.modifiers.len / effect_modifier_bytes;
+    }
+
+    pub fn modifier(self: Effect, index: usize) EffectModifier {
+        const entry = self.modifiers[index * effect_modifier_bytes ..][0..effect_modifier_bytes];
+        return .{
+            .attribute = self.names[std.mem.readInt(u16, entry[0..2], .big)],
+            .id = self.names[std.mem.readInt(u16, entry[2..4], .big)],
+            .operation = @enumFromInt(entry[4]),
+            .amount = @bitCast(std.mem.readInt(u64, entry[5..13], .big)),
+        };
+    }
+};
+
+const effect_modifier_bytes = 2 + 2 + 1 + 8;
+const effect_header_bytes = 2 + 1 + 4 + 1 + 2 + 1;
 
 /// A blocks_attacks component: an item that blocks while raised, as shields do.
 pub const BlocksAttacks = struct {
@@ -244,18 +391,42 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
             blocking_value.* = at;
             at += if (bytes[at] == 0) 1 else 1 + 4 + 4 + 1 + @as(usize, bytes[at + 9]) * BlocksAttacks.reduction_bytes + blocking_tail_bytes;
             consumable_value.* = at;
-            at += consumableSize(bytes[at]);
+            at += consumableSize(bytes, at);
         }
-        break :modifiers .{ .names = names, .offsets = offsets, .blocking = blocking, .consumables = consumables, .end = at };
+        var listeners: [count]u32 = undefined;
+        for (&listeners) |*listener| {
+            listener.* = at;
+            const flags = bytes[at];
+            at += 1;
+            if (flags & 1 != 0) at += 2;
+            if (flags & 2 != 0) at += 1 + @as(usize, bytes[at]) * EffectInstances.entry_bytes;
+            if (flags & 4 != 0) at += 1;
+        }
+        const effect_count = std.mem.readInt(u32, bytes[at..][0..4], .big);
+        at += 4;
+        var effects: [effect_count]u32 = undefined;
+        for (&effects) |*effect| {
+            effect.* = at;
+            at += effect_header_bytes + @as(usize, bytes[at + effect_header_bytes - 1]) * effect_modifier_bytes;
+        }
+        const potion_count = std.mem.readInt(u32, bytes[at..][0..4], .big);
+        at += 4;
+        var potions: [potion_count]u32 = undefined;
+        for (&potions) |*potion| {
+            potion.* = at;
+            at += 1 + @as(usize, bytes[at]) * EffectInstances.entry_bytes;
+        }
+        break :modifiers .{ .names = names, .offsets = offsets, .blocking = blocking, .consumables = consumables, .listeners = listeners, .effects = effects, .potions = potions, .end = at };
     };
     std.debug.assert(modifiers.offsets.len == items.count);
     std.debug.assert(bytes.len == modifiers.end);
-    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS11"));
+    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS12"));
     std.debug.assert(std.mem.readInt(u32, bytes[8..12], .big) == expected_states);
     std.debug.assert(std.mem.readInt(u32, bytes[experience_offset..][0..4], .big) == expected_blocks);
     std.debug.assert(std.mem.readInt(u32, bytes[mob_states_offset..][0..4], .big) == expected_states);
     return struct {
         pub const entity_types = entity_type_count;
+        const name_table = modifiers.names;
 
         /// Mth.SIN, sine in 65536 steps of a turn, as the JVM rounds it.
         pub fn sine(index: u16) f32 {
@@ -372,12 +543,13 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
                 .animation = std.enums.fromInt(Consumable.Animation, bytes[at + 4]) orelse unreachable,
                 .sound = modifiers.names[std.mem.readInt(u16, bytes[at + 5 ..][0..2], .big)],
                 .particles = bytes[at + 7] != 0,
-                .effects = bytes[at + 8],
+                .effects = .{ .bytes = bytes[at + 9 ..], .count = bytes[at + 8], .names = &name_table },
                 .food = null,
                 .remainder = null,
                 .cooldown = null,
             };
             at += 9;
+            for (0..result.effects.count) |_| at += consumeEffectSize(bytes, at);
             if (flags & consumable_flags.food != 0) {
                 result.food = .{ .nutrition = bytes[at], .saturation = @bitCast(std.mem.readInt(u32, bytes[at + 1 ..][0..4], .big)), .can_always_eat = bytes[at + 5] != 0 };
                 at += 6;
@@ -390,6 +562,57 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
                 result.cooldown = .{ .seconds = @bitCast(std.mem.readInt(u32, bytes[at..][0..4], .big)), .group = modifiers.names[std.mem.readInt(u16, bytes[at + 4 ..][0..2], .big)] };
             }
             return result;
+        }
+
+        /// The consume listeners an item has by default besides food: potion contents,
+        /// suspicious stew effects, an ominous bottle amplifier.
+        pub fn itemConsumeListeners(item: u32) ConsumeListeners {
+            std.debug.assert(item < items.count);
+            var at: usize = modifiers.listeners[item];
+            const flags = bytes[at];
+            at += 1;
+            var result: ConsumeListeners = .{ .potion_contents = flags & 1 != 0, .potion = null, .stew = null, .ominous = null };
+            if (flags & 1 != 0) {
+                const potion = std.mem.readInt(i16, bytes[at..][0..2], .big);
+                if (potion >= 0) result.potion = @intCast(potion);
+                at += 2;
+            }
+            if (flags & 2 != 0) {
+                result.stew, at = EffectInstances.listed(bytes, at);
+            }
+            if (flags & 4 != 0) result.ominous = bytes[at];
+            return result;
+        }
+
+        pub const effect_count = modifiers.effects.len;
+
+        /// A mob effect by its registry id.
+        pub fn effect(id: u8) Effect {
+            std.debug.assert(id < effect_count);
+            const at = modifiers.effects[id];
+            return .{
+                .name = modifiers.names[std.mem.readInt(u16, bytes[at..][0..2], .big)],
+                .category = @enumFromInt(bytes[at + 2]),
+                .color = std.mem.readInt(u32, bytes[at + 3 ..][0..4], .big),
+                .instantaneous = bytes[at + 7] != 0,
+                .particle = modifiers.names[std.mem.readInt(u16, bytes[at + 8 ..][0..2], .big)],
+                .modifiers = bytes[at + effect_header_bytes ..][0 .. @as(usize, bytes[at + effect_header_bytes - 1]) * effect_modifier_bytes],
+                .names = &name_table,
+            };
+        }
+
+        /// A mob effect's registry id by its name.
+        pub fn effectId(name: []const u8) ?u8 {
+            for (0..effect_count) |id| if (std.mem.eql(u8, effect(@intCast(id)).name, name)) return @intCast(id);
+            return null;
+        }
+
+        pub const potion_count = modifiers.potions.len;
+
+        /// The effects a potion gives, by the potion's registry id.
+        pub fn potionEffects(id: u16) EffectInstances {
+            std.debug.assert(id < potion_count);
+            return EffectInstances.listed(bytes, modifiers.potions[id])[0];
         }
 
         /// The damage type tag an item resists by default, as its damage_resistant component
