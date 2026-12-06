@@ -150,18 +150,8 @@ pub const Tracking = struct {
     const PlayerBounds = struct { world: u32, low: [2]f64, high: [2]f64 };
     const bounds_max = 8;
     const any_world = std.math.maxInt(u32);
-    const SeenKey = struct { world: u32, x: i32, z: i32, footprint: Footprint };
-    /// A multiply and a fold: keys are small integers, asked of many times a tick.
-    const SeenContext = struct {
-        pub fn hash(_: SeenContext, key: SeenKey) u64 {
-            var mixed: u64 = @as(u64, key.world) *% 0x9e3779b97f4a7c15;
-            for ([_]i32{ key.x, key.z, key.footprint.low[0], key.footprint.low[1], key.footprint.low[2], key.footprint.high[0], key.footprint.high[1], key.footprint.high[2] }) |part| mixed = (mixed ^ @as(u32, @bitCast(part))) *% 0xc2b2ae3d27d4eb4f;
-            return mixed ^ (mixed >> 29);
-        }
-        pub fn eql(_: SeenContext, a: SeenKey, b: SeenKey) bool {
-            return std.meta.eql(a, b);
-        }
-    };
+    /// Footprints by their key, to their rows.
+    const SeenFootprints = lightning_rod.system.Sorted(entities_module.pool.Pages, u128, u32);
     /// Footprints one tick shares; past them each entity asks alone.
     const shared_footprints = 4096;
 
@@ -280,7 +270,7 @@ pub const Tracking = struct {
     /// Slots of entities with ranges of their own, asked of every player each pass.
     own_ranged: Array(u32),
     /// This tick's footprints whose sight was asked: for each, the players asked and those who see.
-    seen_footprints: std.HashMapUnmanaged(SeenKey, u32, SeenContext, 80),
+    seen_footprints: SeenFootprints,
     seen_rows: []u64,
     seen_count: usize = 0,
     /// The players, as tracking hears them each tick.
@@ -374,8 +364,6 @@ pub const Tracking = struct {
         // A power of two, so a slot's rows never straddle a page.
         const words = try std.math.ceilPowerOfTwo(usize, @max(1, std.math.divCeil(usize, count, 64) catch unreachable));
         const pool = &deps.entities.pool;
-        var seen_footprints: std.HashMapUnmanaged(SeenKey, u32, SeenContext, 80) = .empty;
-        try seen_footprints.ensureTotalCapacity(allocator, shared_footprints);
         self.* = .{
             .deps = deps,
             .config = config,
@@ -394,7 +382,7 @@ pub const Tracking = struct {
             .unsettled = try .init(allocator, pool),
             .gone = try .init(allocator, pool),
             .own_ranged = try .init(allocator, pool),
-            .seen_footprints = seen_footprints,
+            .seen_footprints = try .init(allocator, pool),
             .seen_rows = try allocator.alloc(u64, shared_footprints * 2 * words),
             .xs = try allocator.alloc(f64, count),
             .zs = try allocator.alloc(f64, count),
@@ -690,6 +678,25 @@ pub const Tracking = struct {
         return widened;
     }
 
+    /// A footprint in its column as one number: the world, the column, how far the footprint's
+    /// sides lie from it, and its height. Null for one too far from its column or too high to
+    /// fit, as no entity is: that one asks alone.
+    fn seenKey(world: u32, x: i32, z: i32, footprint: Footprint) ?u128 {
+        if (world > std.math.maxInt(u16) or x < -(1 << 23) or x >= 1 << 23 or z < -(1 << 23) or z >= 1 << 23) return null;
+        var key: u128 = @as(u128, world) << 112 | @as(u128, @as(u24, @bitCast(@as(i24, @intCast(x))))) << 88 | @as(u128, @as(u24, @bitCast(@as(i24, @intCast(z))))) << 64;
+        var shift: u7 = 48;
+        for ([_]i32{ footprint.low[0] - x, footprint.high[0] - x, footprint.low[2] - z, footprint.high[2] - z }) |offset| {
+            if (offset < -8 or offset > 7) return null;
+            key |= @as(u128, @as(u4, @bitCast(@as(i4, @intCast(offset))))) << shift;
+            shift += 4;
+        }
+        for ([_]i32{ footprint.low[1], footprint.high[1] }, [_]u7{ 12, 0 }) |height, at| {
+            if (height < -2048 or height > 2047) return null;
+            key |= @as(u128, @as(u12, @bitCast(@as(i12, @intCast(height))))) << at;
+        }
+        return key;
+    }
+
     fn footprintOf(given: Entry) Footprint {
         const entry = answered(given);
         const half: f64 = entry.shape.half_width;
@@ -759,12 +766,12 @@ pub const Tracking = struct {
         const column = entities_module.space.columnOf(world, entry.position);
         return row: {
             const footprint = footprintOf(entry);
-            const key: SeenKey = .{ .world = world, .x = column.x, .z = column.z, .footprint = footprint };
-            if (self.seen_footprints.get(key)) |at| break :row self.seen_rows[at * 2 * self.words ..][0 .. 2 * self.words];
-            if (self.seen_footprints.count() == shared_footprints) break :row null;
+            const key = seenKey(world, column.x, column.z, footprint) orelse break :row null;
+            if (self.seen_footprints.get(key)) |at| break :row self.seen_rows[at.* * 2 * self.words ..][0 .. 2 * self.words];
+            if (self.seen_count == shared_footprints) break :row null;
             const at = self.seen_count;
             self.seen_count += 1;
-            self.seen_footprints.putAssumeCapacity(key, @intCast(at));
+            if (!(self.seen_footprints.add(key, @intCast(at)) catch break :row null)) unreachable;
             const fresh = self.seen_rows[at * 2 * self.words ..][0 .. 2 * self.words];
             @memset(fresh, 0);
             break :row fresh;
@@ -1980,7 +1987,7 @@ pub const Tracking = struct {
         self.tick_count += 1;
         self.stats.passes += 1;
         try self.carryOver();
-        if (self.seen_footprints.count() > 0) self.seen_footprints.clearRetainingCapacity();
+        if (self.seen_footprints.len > 0) self.seen_footprints.clear();
         self.seen_count = 0;
         const space = &self.deps.entities.places.space;
         if (heard) {
