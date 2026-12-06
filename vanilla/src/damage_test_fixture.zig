@@ -18,6 +18,15 @@ const Difficulty = @import("vanilla_difficulty").Difficulty;
 const ItemCooldowns = @import("vanilla_items").item_cooldowns.ItemCooldowns;
 const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 const ItemActions = @import("vanilla_items").item_actions.ItemActions;
+const StatusEffects = @import("vanilla_survival").status_effects.StatusEffects;
+const FallDamage = @import("vanilla_survival").fall_damage.FallDamage;
+const Levels = @import("vanilla_bodies").levels.Levels;
+const Replication = @import("replication").replication.Replication;
+const Visibility = @import("replication").visibility.Visibility;
+const Tracking = @import("replication").tracking.Tracking;
+const chunks = @import("chunks");
+const vanilla_content = @import("vanilla_definitions").defaults;
+const test_levels = @import("test_levels.zig");
 
 /// PlayerDamage over the fixture, sending nothing: tests read what a hit leaves.
 pub fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage {
@@ -39,7 +48,7 @@ pub fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage
         .durability = try Durability.init(allocator, .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments }),
         .client = fixture.definitions.client,
         .damage_types = try DamageTypes.init(allocator, .{ .client = fixture.definitions.client }),
-        .replication = undefined,
+        .replication = try Replication.init(allocator, .{}, .{ .players = fixture.players, .visibility = try Visibility.init(allocator, .{}, .{ .players = fixture.players }), .tracking = try Tracking.forTests(allocator, fixture.players) }),
         .using = try ItemUsing.init(allocator, .{ .players = fixture.players, .player_states = fixture.player_states, .inventories = fixture.ownership, .items = fixture.items, .actions = try ItemActions.init(allocator, .{}, .{ .player_states = fixture.player_states, .items = fixture.items }), .cooldowns = cooldowns, .player_ticks = turns }),
         .cooldowns = cooldowns,
         .difficulty = try Difficulty.allocate(allocator, .{}, .{ .players = fixture.players, .storage = undefined }),
@@ -95,3 +104,40 @@ pub const Test = struct {
     }
 };
 
+
+/// What eating and effects need beside PlayerDamage: status effects, falls, levels over the
+/// fixture's world with no column loaded, so the air goes all the way down, and replication.
+pub const Survival = struct {
+    status_effects: *StatusEffects,
+    falls: *FallDamage,
+    levels: *Levels,
+    replication: *Replication,
+};
+
+pub fn survival(context: *Test, allocator: std.mem.Allocator, damage: *PlayerDamage) !Survival {
+    const fixture = context.fixture;
+    const players = fixture.players;
+    const workspaces = players.deps.record_workspaces;
+    const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 64, .cache_groups = 2 }, .{
+        .metrics = context.metrics,
+        .storage = try context.store.openSpace(chunks.Chunks.id),
+        .record_workspaces = workspaces,
+    });
+    const dimensions = players.deps.worlds;
+    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = try test_levels.worldBlocks(allocator, terrain, dimensions), .worlds = dimensions, .block_definitions = try vanilla_content.blocks(allocator) });
+    const replication = damage.deps.replication;
+    const falls = try FallDamage.init(allocator, .{ .players = players, .player_states = fixture.player_states, .attributes = damage.deps.attributes, .damage = damage });
+    const status_effects = try StatusEffects.init(allocator, .{}, .{
+        .players = players,
+        .player_states = fixture.player_states,
+        .player_ticks = damage.deps.player_ticks,
+        .entities = fixture.bodies,
+        .attributes = damage.deps.attributes,
+        .damage = damage,
+        .falls = falls,
+        .replication = replication,
+        .storage = try context.store.openSpace(StatusEffects.id),
+        .record_workspaces = workspaces,
+    });
+    return .{ .status_effects = status_effects, .falls = falls, .levels = levels, .replication = replication };
+}

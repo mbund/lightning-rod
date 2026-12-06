@@ -496,22 +496,7 @@ pub fn isFree(mobs: *Mobs, mob: Mob, offset: [3]f64) !bool {
     const level = mobs.level(mob.motion.world);
     const moved = box(mobs, mob).move(offset);
     if (!try body.noCollision(&level, moved, moverContext(mobs, mob))) return false;
-    return !try containsLiquid(&level, moved);
-}
-
-/// Level.containsAnyLiquid.
-pub fn containsLiquid(level: *const body.Level, target: Box) !bool {
-    var x = mth.floor(target.min[0]);
-    while (x < mth.ceil(target.max[0])) : (x += 1) {
-        var y = mth.floor(target.min[1]);
-        while (y < mth.ceil(target.max[1])) : (y += 1) {
-            var z = mth.floor(target.min[2]);
-            while (z < mth.ceil(target.max[2])) : (z += 1) {
-                if ((try level.fluid(x, y, z)).fluid != .none) return true;
-            }
-        }
-    }
-    return false;
+    return !try body.containsAnyLiquid(&level, moved);
 }
 
 /// LivingEntity.jumpFromGround, for mobs that never sprint.

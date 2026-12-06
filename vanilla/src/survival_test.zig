@@ -10,6 +10,9 @@ const Eating = @import("vanilla_survival").eating.Eating;
 const PlayerDeath = @import("vanilla_survival").player_death.PlayerDeath;
 const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 const Visibility = @import("replication").visibility.Visibility;
+const effects = @import("vanilla_survival").effects;
+const item_data = @import("vanilla_items").item_data;
+const encoding = @import("protocol_support");
 
 /// Takes the connection turn of player 0, every handler kept in order.
 fn connectionTurn(turns: *PlayerTicks) !void {
@@ -75,6 +78,7 @@ test "eating takes the food's time, then feeds, spends the stack and gives back 
     const damage = try damage_fixture.playerDamage(&context, arena.allocator());
     const fixture = context.fixture;
     fixture.players.records[0].protocol = protocols.implementations[0].protocol_number;
+    const extra = try damage_fixture.survival(&context, arena.allocator(), damage);
     const eating = try Eating.init(arena.allocator(), .{}, .{
         .players = fixture.players,
         .player_states = fixture.player_states,
@@ -84,6 +88,10 @@ test "eating takes the food's time, then feeds, spends the stack and gives back 
         .actions = damage.deps.using.deps.actions,
         .using = damage.deps.using,
         .cooldowns = damage.deps.cooldowns,
+        .status_effects = extra.status_effects,
+        .levels = extra.levels,
+        .falls = extra.falls,
+        .replication = extra.replication,
     });
     const actions = eating.deps.actions;
     const player = &fixture.players.records[0];
@@ -135,6 +143,95 @@ test "eating takes the food's time, then feeds, spends the stack and gives back 
     for (0..32) |_| try connectionTurn(damage.deps.player_ticks);
     const chorus: u32 = @intCast(game_data.registry.itemId("minecraft:chorus_fruit").?);
     try std.testing.expect(eating.deps.cooldowns.active(0, chorus));
+}
+
+test "what is eaten and drunk gives and takes effects, and poison never kills" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var context = try Test.init(arena.allocator());
+    defer context.deinit();
+    const damage = try damage_fixture.playerDamage(&context, arena.allocator());
+    const fixture = context.fixture;
+    fixture.players.records[0].protocol = protocols.implementations[0].protocol_number;
+    const extra = try damage_fixture.survival(&context, arena.allocator(), damage);
+    const eating = try Eating.init(arena.allocator(), .{}, .{
+        .players = fixture.players,
+        .player_states = fixture.player_states,
+        .inventories = fixture.ownership,
+        .items = fixture.items,
+        .menus = fixture.menu,
+        .actions = damage.deps.using.deps.actions,
+        .using = damage.deps.using,
+        .cooldowns = damage.deps.cooldowns,
+        .status_effects = extra.status_effects,
+        .levels = extra.levels,
+        .falls = extra.falls,
+        .replication = extra.replication,
+    });
+    const actions = eating.deps.actions;
+    const status = extra.status_effects;
+    const player = &fixture.players.records[0];
+    const state = &fixture.player_states.records[0];
+    state.gamemode = .survival;
+    state.food = .{ .level = 20, .saturation = 5 };
+
+    // A golden apple: regeneration II for 5 seconds and absorption I, which gives 4 at once.
+    try context.equip(36, try plain(&context, "minecraft:golden_apple", 1));
+    try std.testing.expectEqual(.applied, try actions.apply(player, 0, null));
+    for (0..32) |_| try connectionTurn(damage.deps.player_ticks);
+    try std.testing.expectEqual(@as(?u8, 1), status.amplifier(0, effects.ids.regeneration));
+    try std.testing.expectEqual(@as(?u8, 0), status.amplifier(0, effects.ids.absorption));
+    try std.testing.expectEqual(@as(f32, 4), state.absorption);
+    // Absorption takes a hit before health does.
+    state.health = 20;
+    try std.testing.expect(try damage.hurt(0, .{ .type = .generic }, 3));
+    try std.testing.expectEqual(@as(f32, 1), state.absorption);
+    try std.testing.expectEqual(@as(f32, 20), state.health);
+
+    // Milk clears every effect, absorption's with it.
+    try context.equip(36, try plain(&context, "minecraft:milk_bucket", 1));
+    try std.testing.expectEqual(.applied, try actions.apply(player, 0, null));
+    for (0..32) |_| try connectionTurn(damage.deps.player_ticks);
+    try std.testing.expect(!status.has(0, effects.ids.regeneration));
+    try std.testing.expect(!status.has(0, effects.ids.absorption));
+    try std.testing.expectEqual(@as(f32, 0), state.absorption);
+
+    // Poison hurts down to half a heart and no further.
+    state.health = 3;
+    damage.living[0].invulnerable_time = 0;
+    try std.testing.expect(try status.add(0, .{ .effect = effects.ids.poison, .duration = 400 }));
+    for (0..200) |_| try connectionTurn(damage.deps.player_ticks);
+    try std.testing.expectEqual(@as(f32, 1), state.health);
+    try std.testing.expect(status.has(0, effects.ids.poison));
+
+    // Honey takes poison away.
+    try context.equip(36, try plain(&context, "minecraft:honey_bottle", 1));
+    try std.testing.expectEqual(.applied, try actions.apply(player, 0, null));
+    for (0..40) |_| try connectionTurn(damage.deps.player_ticks);
+    try std.testing.expect(!status.has(0, effects.ids.poison));
+
+    // A potion of healing heals 4 at once, adding nothing.
+    const healing = (try game_data.snapshot.id(game_data.registry_snapshot, "minecraft:potion", "minecraft:healing")).?;
+    var contents: [8]u8 = undefined;
+    contents[0] = 1;
+    var written = try encoding.write_varint(contents[1..], @intCast(healing));
+    // No custom effects.
+    written = try encoding.write_varint(written, 0);
+    const potion: inventories.Stack = .{ .item = try item_data.define(fixture.ownership, @intCast(game_data.registry.itemId("minecraft:potion").?), &.{.{ .key = item_data.key(.potion_contents), .value = contents[0 .. contents.len - written.len] }}), .count = 1 };
+    state.health = 10;
+    try context.equip(36, potion);
+    try std.testing.expectEqual(.applied, try actions.apply(player, 0, null));
+    for (0..32) |_| try connectionTurn(damage.deps.player_ticks);
+    try std.testing.expectEqual(@as(f32, 14), state.health);
+    try std.testing.expect(!status.has(0, effects.ids.instant_health));
+    try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:glass_bottle").?)), try fixture.items.kind((try stackIn(&context, 36)).?));
+
+    // Chorus fruit over the void finds nowhere to land and leaves the player where they were.
+    const before = player.position;
+    try context.equip(36, try plain(&context, "minecraft:chorus_fruit", 1));
+    try std.testing.expectEqual(.applied, try actions.apply(player, 0, null));
+    for (0..32) |_| try connectionTurn(damage.deps.player_ticks);
+    try std.testing.expectEqual(before, player.position);
 }
 
 test "death throws the inventory around the body and destroys what is cursed to vanish" {

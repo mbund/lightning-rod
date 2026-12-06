@@ -1133,6 +1133,21 @@ pub fn canDismountTo(level: *const Level, query: Box, context: Context) !bool {
     return bounds.containsBox(query.min[0], query.min[2], query.max[0], query.max[2]);
 }
 
+/// Level.containsAnyLiquid: any fluid in a cell the box touches.
+pub fn containsAnyLiquid(level: *const Level, target: Box) !bool {
+    var x = mth.floor(target.min[0]);
+    while (x < mth.ceil(target.max[0])) : (x += 1) {
+        var y = mth.floor(target.min[1]);
+        while (y < mth.ceil(target.max[1])) : (y += 1) {
+            var z = mth.floor(target.min[2]);
+            while (z < mth.ceil(target.max[2])) : (z += 1) {
+                if ((try level.fluid(x, y, z)).fluid != .none) return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// CollisionGetter.noCollision: no block shape, entity the body collides with, or, for a body, the
 /// world border's outside within the box.
 pub fn noCollision(level: *const Level, query: Box, context: Context) !bool {
