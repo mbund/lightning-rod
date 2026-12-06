@@ -32,6 +32,8 @@ pub const Context = struct {
     enchantment_tags: ?EnchantmentTags = null,
     /// What entity_properties may ask of the entity the table drops for, as its kind answers.
     entity_facts: ?EntityFacts = null,
+    /// LootContextParams.EXPLOSION_RADIUS: the radius of the explosion the drops come from, if one.
+    explosion_radius: ?f32 = null,
     random: std.Random,
     scratch: *std.heap.FixedBufferAllocator,
 };
@@ -349,7 +351,8 @@ pub const Condition = union(enum) {
             },
             .entity_properties => |wanted| wanted.matches(context.entity_facts),
             .killed_by_player => context.killed_by_player,
-            .explosion => true,
+            // ExplosionCondition: one in the radius survives.
+            .explosion => if (context.explosion_radius) |radius| context.random.float(f32) <= 1.0 / radius else true,
         };
     }
 };
@@ -419,7 +422,13 @@ pub const Function = struct {
                 drop.count +|= @intFromFloat(@floor(amount + 0.5));
                 if (increase.limit > 0) drop.count = @min(drop.count, increase.limit);
             },
-            .explosion => {},
+            // ApplyExplosionDecay: each item of the drop survives one time in the radius.
+            .explosion => if (context.explosion_radius) |radius| {
+                const kept = 1.0 / radius;
+                var left: i32 = 0;
+                for (0..@intCast(@max(drop.count, 0))) |_| left += @intFromBool(context.random.float(f32) <= kept);
+                drop.count = left;
+            },
         }
     }
 };
