@@ -159,6 +159,8 @@ pub const Window = struct {
     /// The stamps of the up to eight sections it spans, 0 for one past the world's height or not in
     /// memory: while each is unchanged, so is it. Not filled from any when read block by block.
     stamps: [8]u64 = undefined,
+    /// Where each of those with a stamp lies, so a check of it finds no column again.
+    places: [8]@import("world_blocks").world_blocks.Place = undefined,
     stamped: bool = false,
     /// By row, (dy * width + dz), a bit by dx for each cell whose state may have a collision shape,
     /// as MobBlocks.mayCollide has it: what a scan for shapes reads, and air it passes by.
@@ -176,9 +178,14 @@ pub const Window = struct {
     pub fn unchanged(self: *const Window, loaded: *const WorldBlocks) bool {
         if (!self.stamped) return false;
         const base: [3]i32 = .{ @divFloor(self.origin[0], 16), @divFloor(self.origin[1], 16), @divFloor(self.origin[2], 16) };
-        for (self.stamps, 0..) |stamp, which| {
+        for (self.stamps, self.places, 0..) |stamp, place, which| {
             const key = self.spanned(base, which) orelse continue;
-            if (stampOf(loaded, self.world, key) != stamp) return false;
+            if (stamp == 0) {
+                if (stampOf(loaded, self.world, key) != 0) return false;
+                continue;
+            }
+            // Stamps are never given twice, and a column gone takes its stamps with it.
+            if (!loaded.thereRow(place.row) or loaded.sections.stampOf(place.row, place.section) != stamp) return false;
         }
         return true;
     }
@@ -218,11 +225,14 @@ pub const Window = struct {
         const base: [3]i32 = .{ @divFloor(self.origin[0], 16), @divFloor(self.origin[1], 16), @divFloor(self.origin[2], 16) };
         var cells: [8]?chunks.section_tables.Cells = @splat(null);
         self.marks = 0;
-        for (&cells, &self.stamps, 0..) |*section, *stamp, which| {
+        for (&cells, &self.stamps, &self.places, 0..) |*section, *stamp, *found, which| {
             const key = self.spanned(base, which) orelse continue;
-            stamp.* = stampOf(loaded, level.world, key);
-            if (stamp.* == 0) continue;
-            const place = loaded.place(level.world, key[0], key[1], key[2]).?;
+            const place = loaded.place(level.world, key[0], key[1], key[2]) orelse {
+                stamp.* = 0;
+                continue;
+            };
+            stamp.* = loaded.sections.stampOf(place.row, place.section);
+            found.* = place;
             section.* = loaded.view(place).blocks;
             self.marks |= loaded.sections.marksOf(place.row, place.section);
         }

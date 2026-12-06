@@ -279,6 +279,7 @@ pub const Sections = struct {
             self.drop(self.refs[at]);
             self.refs[at] = .unloaded;
             self.marked[at] = 0;
+            self.stamps[at] = 0;
         }
     }
 
