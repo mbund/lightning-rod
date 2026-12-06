@@ -337,9 +337,10 @@ pub const WorldBlocks = struct {
         self.depth += 1;
         defer self.depth -= 1;
         try self.put(world, position, old, state);
-        // LevelChunk.setBlockState.
-        if (!self.sameBlock(old, state) and (flags.neighbours or flags.moved)) {
-            try self.handlers.tell(.removed, .{ .world = world, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
+        // LevelChunk.setBlockState: the block entity's side effects, then affectNeighborsAfterRemoval.
+        if (!self.sameBlock(old, state)) {
+            try self.handlers.tell(.block_entity_removed, .{ .world = world, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
+            if (flags.neighbours or flags.moved) try self.handlers.tell(.removed, .{ .world = world, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
         }
         if (!self.sameBlock((try self.read(1, world, .{position}))[0], state)) return;
         if (!flags.skip_placed) try self.handlers.tell(.placed, .{ .world = world, .position = position, .state = state, .other = old, .flags = flags, .limit = limit });

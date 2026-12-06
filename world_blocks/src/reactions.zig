@@ -66,7 +66,7 @@ pub const Direction = enum(u8) {
 pub const neighbour_order = [_]Direction{ .west, .east, .down, .up, .north, .south };
 pub const shape_order = [_]Direction{ .west, .east, .north, .south, .down, .up };
 
-pub const Kind = enum(u2) {
+pub const Kind = enum(u3) {
     /// It was placed. `other` is the state that was there.
     placed,
     /// Another block took its place, which is `other`. Asked of what was there.
@@ -75,6 +75,10 @@ pub const Kind = enum(u2) {
     neighbour,
     /// The neighbour towards `direction` is now of the state `other`.
     shape,
+    /// Another block took its place, which is `other`, so its block entity goes: LevelChunk
+    /// removeBlockEntity, and before it BlockEntity.preRemoveSideEffects unless the set skips
+    /// block entities. Asked of what was there, before `removed`.
+    block_entity_removed,
 };
 
 /// What a block is told.
@@ -110,7 +114,7 @@ pub const Handlers = struct {
     const List = struct { handlers: [per_state]Handler = undefined, count: u8 = 0 };
 
     /// By kind and state, the list, which is empty at 0.
-    lists_of: [4][]u8,
+    lists_of: [std.enums.values(Kind).len][]u8,
     lists: std.ArrayList(List),
 
     pub fn init(allocator: std.mem.Allocator, states: usize) !Handlers {

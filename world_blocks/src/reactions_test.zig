@@ -9,6 +9,7 @@ const testing = std.testing;
 const Position = chunks.Position;
 const Direction = reactions.Direction;
 const Flags = reactions.Flags;
+const kinds = std.enums.values(Kind).len;
 const Reaction = reactions.Reaction;
 const Kind = reactions.Kind;
 
@@ -91,6 +92,7 @@ const Level = struct {
         const old = self.get(position);
         if (old == state) return null;
         try self.states.put(self.allocator, position, state);
+        if (old / 2 != state / 2) try self.handle(.block_entity_removed, .{ .world = 0, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
         if (old / 2 != state / 2 and (flags.neighbours or flags.moved)) try self.handle(.removed, .{ .world = 0, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
         if (self.get(position) / 2 != state / 2) return null;
         if (!flags.skip_placed) try self.handle(.placed, .{ .world = 0, .position = position, .state = state, .other = old, .flags = flags, .limit = limit });
@@ -185,7 +187,7 @@ const Told = struct {
     blocks: *WorldBlocks,
     seed: u64 = 0,
     calls: std.ArrayList(Call) = .empty,
-    registered: [2][4]Registered = undefined,
+    registered: [2][kinds]Registered = undefined,
 
     const Registered = struct {
         owner: *Told,
@@ -213,7 +215,7 @@ const Told = struct {
     };
 
     fn register(self: *Told) !void {
-        for (0..2) |number| for (0..4) |kind| {
+        for (0..2) |number| for (0..kinds) |kind| {
             const registered = &self.registered[number][kind];
             registered.* = .{ .owner = self, .number = @intCast(number), .kind = @fromBackingInt(@intCast(kind)) };
             for (0..told) |state| {
