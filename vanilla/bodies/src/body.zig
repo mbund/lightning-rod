@@ -165,16 +165,55 @@ pub const Grid = struct {
         for (at) |axis| assert(axis >= 0 and axis < span);
         const index: u6 = @intCast((at[1] * span + at[2]) * span + at[0]);
         if (self.shaped >> index & 1 == 0) return true;
-        if (self.built >> index & 1 == 0) {
-            self.asked[index] += 1;
-            if (self.asked[index] < chunks.section_tables.cells / 16) return false;
-            self.build(index, blocks);
-        }
+        if (!self.made(index, blocks, 1)) return false;
         const local = chunks.localIndex(.{ .x = cell[0], .y = cell[1], .z = cell[2] });
         return self.cells[index][local / 64] >> @intCast(local % 64) & 1 == 0;
     }
 
-    fn build(self: *Grid, index: u6, blocks: *const MobBlocks) void {
+    /// Whether nothing among the cells from first to last, which it holds, has a collision shape:
+    /// by its sections' marks, then by their cells a row along x at a time. Each row counts toward
+    /// making a section's cells as a cell asked of does.
+    pub fn boxClear(self: *Grid, first: [3]i32, last: [3]i32, blocks: *const MobBlocks) bool {
+        var section_y = first[1] >> 4;
+        while (section_y <= last[1] >> 4) : (section_y += 1) {
+            var section_z = first[2] >> 4;
+            while (section_z <= last[2] >> 4) : (section_z += 1) {
+                var section_x = first[0] >> 4;
+                while (section_x <= last[0] >> 4) : (section_x += 1) {
+                    const at: [3]i32 = .{ section_x - self.base[0], section_y - self.base[1], section_z - self.base[2] };
+                    for (at) |axis| assert(axis >= 0 and axis < span);
+                    const index: u6 = @intCast((at[1] * span + at[2]) * span + at[0]);
+                    if (self.shaped >> index & 1 == 0) continue;
+                    // The cells within this section, by their place in it.
+                    const origin: [3]i32 = .{ section_x * 16, section_y * 16, section_z * 16 };
+                    var low: [3]u4 = undefined;
+                    var high: [3]u4 = undefined;
+                    for (0..3) |axis| {
+                        low[axis] = @intCast(@max(first[axis], origin[axis]) - origin[axis]);
+                        high[axis] = @intCast(@min(last[axis], origin[axis] + 15) - origin[axis]);
+                    }
+                    const rows = (@as(u16, high[1] - low[1]) + 1) * (@as(u16, high[2] - low[2]) + 1);
+                    if (!self.made(index, blocks, rows)) return false;
+                    const columns: u16 = @truncate((@as(u32, 0xffff) >> @intCast(15 - @as(u5, high[0] - low[0]))) << low[0]);
+                    const bits = &self.cells[index];
+                    for (@as(usize, low[1])..@as(usize, high[1]) + 1) |y| {
+                        for (@as(usize, low[2])..@as(usize, high[2]) + 1) |z| {
+                            const row = y * 16 + z;
+                            if (@as(u16, @truncate(bits[row / 4] >> @intCast(row % 4 * 16))) & columns != 0) return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Whether a marked section's cells are made, making them once it was asked of as often as
+    /// making them reads rows, counting `asks` more now.
+    fn made(self: *Grid, index: u6, blocks: *const MobBlocks, asks: u16) bool {
+        if (self.built >> index & 1 != 0) return true;
+        self.asked[index] +|= asks;
+        if (self.asked[index] < chunks.section_tables.cells / 16) return false;
         const section = self.sections[index].?;
         const bits = &self.cells[index];
         @memset(bits, 0);
@@ -184,6 +223,7 @@ pub const Grid = struct {
             }
         }
         self.built |= @as(u64, 1) << index;
+        return true;
     }
 };
 

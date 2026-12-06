@@ -53,54 +53,89 @@ pub const Hit = struct { location: [3]f64, cell: [3]i32, face: Face, inside: boo
 /// entity `context` names, or null for ClipContext's miss.
 pub fn clip(level: *const body.Level, from: [3]f64, to: [3]f64, block: Block, fluids: Fluids, context: body.Context) !?Hit {
     if (std.mem.eql(u64, @ptrCast(&from), @ptrCast(&to))) return null;
-    // BlockGetter.traverseBlocks: from a start pulled 1e-7 back toward the end, to an end pulled
-    // 1e-7 back toward the start.
-    const start: [3]f64 = .{ lerp(-1.0e-7, from[0], to[0]), lerp(-1.0e-7, from[1], to[1]), lerp(-1.0e-7, from[2], to[2]) };
-    const end: [3]f64 = .{ lerp(-1.0e-7, to[0], from[0]), lerp(-1.0e-7, to[1], from[1]), lerp(-1.0e-7, to[2], from[2]) };
-    var cell: [3]i32 = .{ mth.floor(start[0]), mth.floor(start[1]), mth.floor(start[2]) };
+    var walk: Walk = .init(from, to);
     // Against colliders alone, cells in sections that hold nothing with a shape are passed
     // unread, and a path through none of those is clear: every cell it crosses, and one more each
     // way for an end on a boundary.
     const grid: ?*body.Grid = if (block == .collider and fluids == .none and level.grid != null) grid: {
-        const last: [3]i32 = .{ mth.floor(end[0]), mth.floor(end[1]), mth.floor(end[2]) };
-        const low: [3]i32 = .{ @min(cell[0], last[0]) - 1, @min(cell[1], last[1]) - 1, @min(cell[2], last[2]) - 1 };
-        const high: [3]i32 = .{ @max(cell[0], last[0]) + 1, @max(cell[1], last[1]) + 1, @max(cell[2], last[2]) + 1 };
+        const first = walk.cell;
+        const last: [3]i32 = .{ mth.floor(walk.end[0]), mth.floor(walk.end[1]), mth.floor(walk.end[2]) };
+        const low: [3]i32 = .{ @min(first[0], last[0]) - 1, @min(first[1], last[1]) - 1, @min(first[2], last[2]) - 1 };
+        const high: [3]i32 = .{ @max(first[0], last[0]) + 1, @max(first[1], last[1]) + 1, @max(first[2], last[2]) + 1 };
         const holding = level.gridHolding(low, high) orelse break :grid null;
         if (holding.shapeless(low, high)) return null;
         break :grid holding;
     } else null;
+    // In debug builds, each cell is checked to lie where `axisCells` says the walk goes.
+    const bounds: [3][2]i32 = if (verify_cells) .{ axisCells(from[0], to[0]), axisCells(from[1], to[1]), axisCells(from[2], to[2]) } else undefined;
     var found: Hit = undefined;
-    if (!(grid != null and grid.?.clear(cell, level.blocks)) and try visit(level, from, to, cell, block, fluids, context, &found)) return found;
-    var step: [3]i32 = undefined;
-    var next: [3]f64 = undefined;
-    var increment: [3]f64 = undefined;
-    for (0..3) |axis| {
-        const span = end[axis] - start[axis];
-        step[axis] = if (span > 0) 1 else if (span < 0) -1 else 0;
-        increment[axis] = if (step[axis] == 0) std.math.floatMax(f64) else @as(f64, @floatFromInt(step[axis])) / span;
-        const fraction = start[axis] - @floor(start[axis]);
-        next[axis] = increment[axis] * (if (step[axis] > 0) 1.0 - fraction else fraction);
+    var cell = walk.cell;
+    while (true) {
+        if (verify_cells) for (cell, bounds) |at, range| assert(at >= range[0] and at <= range[1]);
+        const passed = if (grid) |held| held.clear(cell, level.blocks) else false;
+        if (!passed and try visit(level, from, to, cell, block, fluids, context, &found)) return found;
+        cell = walk.next() orelse return null;
     }
-    while (next[0] <= 1.0 or next[1] <= 1.0 or next[2] <= 1.0) {
-        if (next[0] < next[1]) {
-            if (next[0] < next[2]) {
-                cell[0] += step[0];
-                next[0] += increment[0];
-            } else {
-                cell[2] += step[2];
-                next[2] += increment[2];
-            }
-        } else if (next[1] < next[2]) {
-            cell[1] += step[1];
-            next[1] += increment[1];
-        } else {
-            cell[2] += step[2];
-            next[2] += increment[2];
-        }
-        if (grid) |held| if (held.clear(cell, level.blocks)) continue;
-        if (try visit(level, from, to, cell, block, fluids, context, &found)) return found;
+}
+
+const verify_cells = @import("builtin").mode == .debug;
+
+/// BlockGetter.traverseBlocks' walk: from a start pulled 1e-7 back from the end to an end pulled
+/// 1e-7 back from the start, the cells in the order it crosses them.
+const Walk = struct {
+    end: [3]f64,
+    cell: [3]i32,
+    axes: [3]Axis,
+
+    fn init(from: [3]f64, to: [3]f64) Walk {
+        const start: [3]f64 = .{ lerp(-1.0e-7, from[0], to[0]), lerp(-1.0e-7, from[1], to[1]), lerp(-1.0e-7, from[2], to[2]) };
+        const end: [3]f64 = .{ lerp(-1.0e-7, to[0], from[0]), lerp(-1.0e-7, to[1], from[1]), lerp(-1.0e-7, to[2], from[2]) };
+        return .{
+            .end = end,
+            .cell = .{ mth.floor(start[0]), mth.floor(start[1]), mth.floor(start[2]) },
+            .axes = .{ .of(start[0], end[0]), .of(start[1], end[1]), .of(start[2], end[2]) },
+        };
     }
-    return null;
+
+    /// The cell after the last, none past the end.
+    fn next(self: *Walk) ?[3]i32 {
+        const axes = &self.axes;
+        if (!(axes[0].next <= 1.0 or axes[1].next <= 1.0 or axes[2].next <= 1.0)) return null;
+        const axis: usize = if (axes[0].next < axes[1].next)
+            (if (axes[0].next < axes[2].next) 0 else 2)
+        else if (axes[1].next < axes[2].next) 1 else 2;
+        self.cell[axis] += axes[axis].step;
+        axes[axis].next += axes[axis].increment;
+        return self.cell;
+    }
+};
+
+/// One axis of traverseBlocks' walk: which way it steps, how much of the path a cell takes, and
+/// how far along it the next step is due.
+const Axis = struct {
+    step: i32,
+    increment: f64,
+    next: f64,
+
+    fn of(start: f64, end: f64) Axis {
+        const span = end - start;
+        const step: i32 = if (span > 0) 1 else if (span < 0) -1 else 0;
+        const increment = if (step == 0) std.math.floatMax(f64) else @as(f64, @floatFromInt(step)) / span;
+        const fraction = start - @floor(start);
+        return .{ .step = step, .increment = increment, .next = increment * (if (step > 0) 1.0 - fraction else fraction) };
+    }
+};
+
+/// Along one axis, the lowest and highest cells a clip from `from` to `to` passes. The walk steps
+/// each axis on its own, every time that axis is next due within the path, whatever the others
+/// do, so counting those steps here with the same arithmetic gives the cells exactly.
+pub fn axisCells(from: f64, to: f64) [2]i32 {
+    const start = lerp(-1.0e-7, from, to);
+    const first = mth.floor(start);
+    var axis: Axis = .of(start, lerp(-1.0e-7, to, from));
+    var last = first;
+    while (axis.next <= 1.0) : (axis.next += axis.increment) last += axis.step;
+    return .{ @min(first, last), @max(first, last) };
 }
 
 /// BlockGetter.clip's visitor for a cell: the nearer of the block's shape and its fluid's, into
@@ -281,4 +316,38 @@ fn distanceSquared(a: [3]f64, b: [3]f64) f64 {
 /// Mth.lerp: from start toward end by delta.
 fn lerp(delta: f64, start: f64, end: f64) f64 {
     return start + delta * (end - start);
+}
+
+test "the cells a walk crosses lie where axisCells says, to its ends" {
+    var prng: std.Random.DefaultPrng = .init(0x636c6970);
+    const random = prng.random();
+    for (0..200_000) |round| {
+        var from: [3]f64 = undefined;
+        var to: [3]f64 = undefined;
+        for (&from, &to) |*a, *b| {
+            // Some on cell boundaries and some along one plane, where the pulls back matter.
+            a.* = switch (round % 4) {
+                0 => @floatFromInt(random.intRangeAtMost(i32, -20, 20)),
+                else => (random.float(f64) - 0.5) * 40,
+            };
+            b.* = switch (round % 5) {
+                0 => a.*,
+                1 => @floatFromInt(random.intRangeAtMost(i32, -20, 20)),
+                else => (random.float(f64) - 0.5) * 40,
+            };
+        }
+        if (std.mem.eql(f64, &from, &to)) continue;
+        var walk: Walk = .init(from, to);
+        var low = walk.cell;
+        var high = walk.cell;
+        while (walk.next()) |cell| for (0..3) |axis| {
+            low[axis] = @min(low[axis], cell[axis]);
+            high[axis] = @max(high[axis], cell[axis]);
+        };
+        for (0..3) |axis| {
+            const range = axisCells(from[axis], to[axis]);
+            try std.testing.expectEqual(low[axis], range[0]);
+            try std.testing.expectEqual(high[axis], range[1]);
+        }
+    }
 }
