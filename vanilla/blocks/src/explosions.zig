@@ -15,6 +15,7 @@ const inventories = @import("inventories");
 const Players = @import("players").players.Players;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const Place = @import("world_blocks").world_blocks.Place;
 const bodies = @import("vanilla_bodies");
 const loot = @import("vanilla_items").loot;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
@@ -153,8 +154,21 @@ pub const Explosions = struct {
     /// One of the 1352 rays from the surface of a 16 cube, as the step it takes each time.
     const ray_count = 16 * 16 * 16 - 14 * 14 * 14;
 
-    /// An entity's exposure to a centre, kept while no block changes.
-    const Seen = struct { epoch: u32 = 0, world: u32 = 0, center: [3]f64 = @splat(0), box: Box = .{ .min = @splat(0), .max = @splat(0) }, seen: f32 = 0 };
+    /// An entity's exposure to a centre, and the sections its paths read by their stamps then,
+    /// none where a section was not in memory. Stamps are never given twice, so the same stamps
+    /// now mean the same blocks, however many ticks later.
+    const Seen = struct {
+        used: bool = false,
+        world: u32 = 0,
+        center: [3]f64 = @splat(0),
+        box: Box = .{ .min = @splat(0), .max = @splat(0) },
+        seen: f32 = 0,
+        /// The first section the paths read, and how many along each axis: two at most.
+        base: [3]i32 = @splat(0),
+        spans: [3]u2 = @splat(0),
+        stamps: [8]u64 = @splat(0),
+        places: [8]Place = undefined,
+    };
     const seen_slots = 1024;
 
     const Reached = struct { kind: u32, slot: u32 };
@@ -175,10 +189,6 @@ pub const Explosions = struct {
     /// The stacks the blocks dropped, each gathered with those it merges with, and the block it pops from.
     collected: []BlockLoot.Pop,
     seen: []Seen,
-    /// The changes the world's blocks had when the kept exposures were found.
-    seen_changes: u64 = 0,
-    /// Which exposures are kept: those found since the tick began and no block changed.
-    seen_epoch: u32 = 1,
     /// What hurtEntities found, as Level.getEntities lists them before any is hit.
     found: []Reached,
     /// The sections an explosion's exposure clips read.
@@ -295,19 +305,6 @@ pub const Explosions = struct {
             self.exploded[state] = exploded;
             self.keeps_drops[state] = !drops;
         }
-    }
-
-    /// Before entities tick: exposures kept from the tick before are let go, as columns may have
-    /// come or gone since.
-    pub fn tick(self: *Explosions) !void {
-        self.forgetSeen();
-    }
-
-    fn forgetSeen(self: *Explosions) void {
-        self.seen_epoch +%= 1;
-        if (self.seen_epoch != 0) return;
-        @memset(self.seen, .{});
-        self.seen_epoch = 1;
     }
 
     /// ServerLevel.explode: ServerExplosion.explode, then its packets.
@@ -471,50 +468,162 @@ pub const Explosions = struct {
         return @floatCast((exposed * exposed + exposed) / 2.0 * 7.0 * @as(f64, reach_f) + 1.0);
     }
 
-    /// ServerExplosion.getSeenPercent of an entity's box, kept while no block changes.
+    /// ServerExplosion.getSeenPercent of an entity's box, kept while the sections its paths read
+    /// are as they were.
     fn exposure(self: *Explosions, level: *const body.Level, center: [3]f64, box: Box, slot: u32) !f32 {
-        const changes = self.deps.world_blocks.changes.end;
-        if (changes != self.seen_changes) {
-            self.forgetSeen();
-            self.seen_changes = changes;
-        }
+        const sampling = Sampling.of(box) orelse return 0;
         var hasher = std.hash.Wyhash.init(level.world);
         hasher.update(std.mem.asBytes(&center));
         hasher.update(std.mem.asBytes(&box.min));
         hasher.update(std.mem.asBytes(&box.max));
         const kept = &self.seen[hasher.final() % seen_slots];
-        if (kept.epoch == self.seen_epoch and kept.world == level.world and std.mem.eql(f64, &kept.center, &center) and std.mem.eql(f64, &kept.box.min, &box.min) and std.mem.eql(f64, &kept.box.max, &box.max)) return kept.seen;
-        const seen = try seenPercent(level, center, box, slot);
-        kept.* = .{ .epoch = self.seen_epoch, .world = level.world, .center = center, .box = box, .seen = seen };
+        if (kept.used and kept.world == level.world and std.mem.eql(f64, &kept.center, &center) and std.mem.eql(f64, &kept.box.min, &box.min) and std.mem.eql(f64, &kept.box.max, &box.max) and self.unchanged(kept)) return kept.seen;
+        const cells = sampling.reads(center) orelse return sampling.seen(level, center, null, slot);
+        const seen = try sampling.seen(level, center, cells, slot);
+        self.keep(kept, level.world, center, box, cells, seen);
         return seen;
     }
 
-    /// Explosion.getSeenPercent: of points over the box, how many see the centre unblocked by any
-    /// block's collision shape.
-    pub fn seenPercent(level: *const body.Level, center: [3]f64, box: Box, slot: u32) !f32 {
-        const step_x = 1.0 / ((box.max[0] - box.min[0]) * 2.0 + 1.0);
-        const step_y = 1.0 / ((box.max[1] - box.min[1]) * 2.0 + 1.0);
-        const step_z = 1.0 / ((box.max[2] - box.min[2]) * 2.0 + 1.0);
-        const shift_x = (1.0 - @floor(1.0 / step_x) * step_x) / 2.0;
-        const shift_z = (1.0 - @floor(1.0 / step_z) * step_z) / 2.0;
-        if (step_x < 0 or step_y < 0 or step_z < 0) return 0;
-        const context: body.Context = .{ .bottom = box.min[1], .slot = slot };
-        var clear: i32 = 0;
-        var total: i32 = 0;
-        var a: f64 = 0;
-        while (a <= 1.0) : (a += step_x) {
-            var b: f64 = 0;
-            while (b <= 1.0) : (b += step_y) {
-                var d: f64 = 0;
-                while (d <= 1.0) : (d += step_z) {
-                    const from: [3]f64 = .{ lerp(a, box.min[0], box.max[0]) + shift_x, lerp(b, box.min[1], box.max[1]), lerp(d, box.min[2], box.max[2]) + shift_z };
-                    if (try clip.clip(level, from, center, .collider, .none, context) == null) clear += 1;
-                    total += 1;
+    /// Whether every section a kept exposure's paths read has the stamp it had.
+    fn unchanged(self: *const Explosions, kept: *const Seen) bool {
+        const blocks = self.deps.world_blocks;
+        var which: usize = 0;
+        for (0..kept.spans[1]) |y| for (0..kept.spans[2]) |z| for (0..kept.spans[0]) |x| {
+            defer which += 1;
+            const stamp = kept.stamps[which];
+            if (stamp == 0) {
+                const key: [3]i32 = .{ kept.base[0] + @as(i32, @intCast(x)), kept.base[1] + @as(i32, @intCast(y)), kept.base[2] + @as(i32, @intCast(z)) };
+                const place = blocks.place(kept.world, key[0], key[1], key[2]) orelse continue;
+                if (blocks.sections.stampOf(place.row, place.section) != 0) return false;
+                continue;
+            }
+            // A column gone takes its stamps with it.
+            const place = kept.places[which];
+            if (!blocks.thereRow(place.row) or blocks.sections.stampOf(place.row, place.section) != stamp) return false;
+        };
+        return true;
+    }
+
+    /// Keeps an exposure with the stamps of the sections its paths read, where they span two
+    /// sections at most along each axis and none may hold scaffolding or powder snow, whose
+    /// shapes are the entity's, which the key leaves out.
+    fn keep(self: *const Explosions, kept: *Seen, world: u32, center: [3]f64, box: Box, cells: [2][3]i32, seen: f32) void {
+        kept.used = false;
+        const blocks = self.deps.world_blocks;
+        var entry: Seen = .{ .used = true, .world = world, .center = center, .box = box, .seen = seen };
+        for (0..3) |axis| {
+            entry.base[axis] = cells[0][axis] >> 4;
+            const spanned = (cells[1][axis] >> 4) - entry.base[axis] + 1;
+            if (spanned > 2) return;
+            entry.spans[axis] = @intCast(spanned);
+        }
+        var which: usize = 0;
+        for (0..entry.spans[1]) |y| for (0..entry.spans[2]) |z| for (0..entry.spans[0]) |x| {
+            defer which += 1;
+            const key: [3]i32 = .{ entry.base[0] + @as(i32, @intCast(x)), entry.base[1] + @as(i32, @intCast(y)), entry.base[2] + @as(i32, @intCast(z)) };
+            const place = blocks.place(world, key[0], key[1], key[2]) orelse {
+                entry.stamps[which] = 0;
+                continue;
+            };
+            if (blocks.sections.marksOf(place.row, place.section) & bodies.mob_blocks.mark_contextual != 0) return;
+            entry.stamps[which] = blocks.sections.stampOf(place.row, place.section);
+            entry.places[which] = place;
+        };
+        kept.* = entry;
+    }
+
+    /// Explosion.getSeenPercent's points over an entity's box: a lattice from 0 to 1 a step apart
+    /// along each axis, x and z shifted to centre it.
+    const Sampling = struct {
+        box: Box,
+        step: [3]f64,
+        shift_x: f64,
+        shift_z: f64,
+
+        /// None for a box no points are taken over, which vanilla sees none of.
+        fn of(box: Box) ?Sampling {
+            const step: [3]f64 = .{
+                1.0 / ((box.max[0] - box.min[0]) * 2.0 + 1.0),
+                1.0 / ((box.max[1] - box.min[1]) * 2.0 + 1.0),
+                1.0 / ((box.max[2] - box.min[2]) * 2.0 + 1.0),
+            };
+            if (step[0] < 0 or step[1] < 0 or step[2] < 0) return null;
+            return .{
+                .box = box,
+                .step = step,
+                .shift_x = (1.0 - @floor(1.0 / step[0]) * step[0]) / 2.0,
+                .shift_z = (1.0 - @floor(1.0 / step[2]) * step[2]) / 2.0,
+            };
+        }
+
+        /// A point's coordinate along an axis, at `delta` of the way across the box.
+        fn point(self: Sampling, axis: usize, delta: f64) f64 {
+            const shift: f64 = switch (axis) {
+                0 => self.shift_x,
+                2 => self.shift_z,
+                else => 0,
+            };
+            return lerp(delta, self.box.min[axis], self.box.max[axis]) + shift;
+        }
+
+        /// The lowest and highest cells along each axis that any path from a point to the centre
+        /// passes, none where an axis has no points.
+        fn reads(self: Sampling, center: [3]f64) ?[2][3]i32 {
+            var low: [3]i32 = @splat(std.math.maxInt(i32));
+            var high: [3]i32 = @splat(std.math.minInt(i32));
+            for (0..3) |axis| {
+                var delta: f64 = 0;
+                while (delta <= 1.0) : (delta += self.step[axis]) {
+                    const range = clip.axisCells(self.point(axis, delta), center[axis]);
+                    low[axis] = @min(low[axis], range[0]);
+                    high[axis] = @max(high[axis], range[1]);
+                }
+                if (low[axis] > high[axis]) return null;
+            }
+            return .{ low, high };
+        }
+
+        /// Of the points, how many see the centre unblocked by any block's collision shape. The
+        /// points at one height go together where the grid shows every cell their paths pass to
+        /// be clear, counted clear without a clip: the count is all vanilla keeps.
+        fn seen(self: Sampling, level: *const body.Level, center: [3]f64, cells: ?[2][3]i32, slot: u32) !f32 {
+            const context: body.Context = .{ .bottom = self.box.min[1], .slot = slot };
+            const grid = if (cells) |all| level.gridHolding(all[0], all[1]) else null;
+            var across: i32 = 0;
+            if (grid != null) {
+                var a: f64 = 0;
+                while (a <= 1.0) : (a += self.step[0]) {
+                    var d: f64 = 0;
+                    while (d <= 1.0) : (d += self.step[2]) across += 1;
                 }
             }
+            var clear: i32 = 0;
+            var total: i32 = 0;
+            var b: f64 = 0;
+            while (b <= 1.0) : (b += self.step[1]) {
+                const y = self.point(1, b);
+                if (grid) |held| {
+                    const rows = clip.axisCells(y, center[1]);
+                    const all = cells.?;
+                    if (held.boxClear(.{ all[0][0], rows[0], all[0][2] }, .{ all[1][0], rows[1], all[1][2] }, level.blocks)) {
+                        clear += across;
+                        total += across;
+                        continue;
+                    }
+                }
+                var a: f64 = 0;
+                while (a <= 1.0) : (a += self.step[0]) {
+                    var d: f64 = 0;
+                    while (d <= 1.0) : (d += self.step[2]) {
+                        const from: [3]f64 = .{ self.point(0, a), y, self.point(2, d) };
+                        if (try clip.clip(level, from, center, .collider, .none, context) == null) clear += 1;
+                        total += 1;
+                    }
+                }
+            }
+            return @as(f32, @floatFromInt(clear)) / @as(f32, @floatFromInt(total));
         }
-        return @as(f32, @floatFromInt(clear)) / @as(f32, @floatFromInt(total));
-    }
+    };
 
     fn lerp(delta: f64, start: f64, end: f64) f64 {
         return start + delta * (end - start);
@@ -703,5 +812,4 @@ test "the damage is vanilla's at the centre and the edge" {
 test "an explosion's whole path compiles" {
     _ = &Explosions.init;
     _ = &Explosions.explode;
-    _ = &Explosions.tick;
 }
