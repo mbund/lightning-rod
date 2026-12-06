@@ -173,7 +173,24 @@ const Options = struct {
     digest: bool = false,
     /// Storage through io_uring, as servers run, rather than buffered reads.
     uring: bool = false,
+    /// Block edits each measured tick through the world's blocks, as gameplay makes them: stone one
+    /// tick, air the next, so every edit changes something.
+    block_edits: usize = 0,
+    /// Where they are: in one section's worth of a cluster, or one or two to a column spread over the
+    /// chunks around the players.
+    edit_layout: EditLayout = .cluster,
+    /// Edits each call takes, all in one call at zero.
+    edit_batch: usize = 0,
+    /// Primed TNT set off on the ground each TNT interval, apart enough not to reach each other.
+    tnt: usize = 0,
+    tnt_interval: usize = 20,
+    /// The side of a cube of TNT blocks, its middle one primed as each sample starts: a chain.
+    tnt_cube: usize = 0,
+    /// Primed TNT stacked in one spot of water each TNT interval, as a cannon fires.
+    tnt_stack: usize = 0,
 };
+
+const EditLayout = enum { cluster, spread };
 
 /// A volley of arrows from a cannon above the players, fanned out and falling within the
 /// chunks around them.
@@ -213,6 +230,74 @@ fn flood(chunks: *Chunks, world: u32, count: usize, round: usize, state: u16) !v
         section.* = .{ .section = .{ .world = world, .x = @as(i32, @intCast(at % 2)) - 1, .y = 4, .z = @as(i32, @intCast(at / 2)) - 1 }, .edits = list[0..each] };
     }
     try chunks.setSections(&sections);
+}
+
+/// A measured tick's block edits through the world's blocks, as gameplay makes them, `batch` to a
+/// call: stone on even ticks, air on odd, so each changes what is there.
+fn blockEdits(simulation: *Simulation, world: u32, options: Options, tick: usize, edits: []vanilla.BlockEdit) !void {
+    const state: u16 = if (tick % 2 == 0) game_data.registry.block_stone_default_state else game_data.registry.block_air_default_state;
+    for (edits[0..options.block_edits], 0..) |*edit, index| edit.* = .{ .position = editPosition(options.edit_layout, index), .state = state };
+    const blocks = simulation.get(vanilla.WorldBlocks);
+    const batch = if (options.edit_batch == 0) options.block_edits else options.edit_batch;
+    var at: usize = 0;
+    while (at < options.block_edits) : (at += batch) try blocks.set(world, edits[at..@min(options.block_edits, at + batch)], .{});
+}
+
+/// Where edit `index` goes: a cluster fills a 16 by 16 floor a layer at a time above the ground,
+/// a spread takes the columns of the 17 by 17 chunks round the players in turn, a stride apart.
+fn editPosition(layout: EditLayout, index: usize) @import("chunks").Position {
+    const i: i32 = @intCast(index);
+    return switch (layout) {
+        .cluster => .{ .x = @mod(i, 16), .y = 70 + @divFloor(i, 256), .z = @mod(@divFloor(i, 16), 16) },
+        .spread => spread: {
+            const chunk = @mod(i, 289);
+            const cell = @mod(@divFloor(i, 289) * 37 + 5, 256);
+            break :spread .{ .x = (@mod(chunk, 17) - 8) * 16 + @mod(cell, 16), .y = 70 + @mod(@divFloor(i, 289 * 256), 32), .z = (@divFloor(chunk, 17) - 8) * 16 + @divFloor(cell, 16) };
+        },
+    };
+}
+
+/// Spots on the ground TNT goes off at, twelve blocks apart over the chunks round the players:
+/// round after round takes the next.
+fn tntSpot(index: usize) [3]f64 {
+    const side = 14;
+    const spot: i32 = @intCast(index % (side * side));
+    return .{ @as(f64, @floatFromInt((@mod(spot, side) - side / 2) * 12)) + 0.5, 65, @as(f64, @floatFromInt((@divFloor(spot, side) - side / 2) * 12)) + 0.5 };
+}
+
+/// A cube of TNT blocks of `side` standing on the ground, its middle one primed: each sample's
+/// own, apart from the last.
+fn tntCube(simulation: *Simulation, world: u32, side: usize, sample: usize) !void {
+    const tnt: u16 = @intCast(game_data.registry.blockStateId("minecraft:tnt[unstable=false]").?);
+    const width: i32 = @intCast(side);
+    const base: [3]i32 = .{ 24 + @as(i32, @intCast(sample)) * (width + 16), 65, 24 };
+    const blocks = simulation.get(vanilla.WorldBlocks);
+    var y: i32 = 0;
+    while (y < width) : (y += 1) {
+        var z: i32 = 0;
+        while (z < width) : (z += 1) {
+            var row: [64]vanilla.BlockEdit = undefined;
+            var x: i32 = 0;
+            while (x < width) : (x += 1) row[@intCast(x)] = .{ .position = .{ .x = base[0] + x, .y = base[1] + y, .z = base[2] + z }, .state = tnt };
+            try blocks.set(world, row[0..side], .{});
+        }
+    }
+    const middle: @import("chunks").Position = .{ .x = base[0] + @divFloor(width, 2), .y = base[1] + @divFloor(width, 2), .z = base[2] + @divFloor(width, 2) };
+    try blocks.set(world, &.{.{ .position = middle, .state = game_data.registry.block_air_default_state }}, .{});
+    _ = try simulation.get(vanilla.Tnt).spawn(.{ .world = world, .position = .{ @as(f64, @floatFromInt(middle.x)) + 0.5, @floatFromInt(middle.y), @as(f64, @floatFromInt(middle.z)) + 0.5 }, .fuse = 1 });
+}
+
+/// The pool a cannon's TNT goes off in: water three by three in the ground, two deep.
+const stack_spot: [3]i32 = .{ -32, 63, -32 };
+
+fn buildPool(simulation: *Simulation, world: u32) !void {
+    const water: u16 = @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?);
+    var edits: [18]vanilla.BlockEdit = undefined;
+    for (&edits, 0..) |*edit, index| {
+        const i: i32 = @intCast(index);
+        edit.* = .{ .position = .{ .x = stack_spot[0] + @mod(i, 3) - 1, .y = stack_spot[1] + @divFloor(i, 9), .z = stack_spot[2] + @mod(@divFloor(i, 3), 3) - 1 }, .state = water };
+    }
+    try simulation.get(vanilla.WorldBlocks).set(world, &edits, .{});
 }
 
 /// What covers a block under the ground items, a kind each block in turn: none, blocks an item
@@ -362,6 +447,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             lightning_rod.plugin.configured(vanilla.ItemReplication, .{ .trace_sends = options.digest, .vanilla_sync = options.vanilla_item_sync }),
             lightning_rod.plugin.configured(vanilla.ExperienceReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.BoatReplication, .{ .trace_sends = options.digest }),
+            lightning_rod.plugin.configured(vanilla.TntReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(Inventories, .{ .cache_items = 10 }),
             lightning_rod.plugin.configured(sessions.World, .{ .endpoint = service }),
             lightning_rod.plugin.configured(vanilla.RecipeBook, .{ .packet_bytes = service.config.page_bytes }),
@@ -607,6 +693,14 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         }
     }
     var volleys: usize = 0;
+    const edit_buffer = try allocator.alloc(vanilla.BlockEdit, options.block_edits);
+    defer allocator.free(edit_buffer);
+    var tnt_rounds: usize = 0;
+    var max_tick: u64 = 0;
+    if (options.tnt_stack > 0) {
+        try buildPool(simulation, spawn_world);
+        for (0..40) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+    }
     const fence: u16 = @intCast(game_data.registry.blockStateId("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]").?);
     const air: u16 = @intCast(game_data.registry.blockStateId("minecraft:air").?);
     var edits: usize = 0;
@@ -641,6 +735,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     defer measuring = false;
     var process_cpus: u64 = 0;
     for (0..options.samples) |sample| {
+        if (options.tnt_cube > 0) try tntCube(simulation, spawn_world, options.tnt_cube, sample);
         const cpu = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
         const process_cpu = std.Io.Clock.now(.cpu_process, io).nanoseconds;
         const wall = std.Io.Clock.now(.awake, io).nanoseconds;
@@ -671,6 +766,16 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 try volley(simulation, spawn_world, options.arrows, volleys);
                 volleys += 1;
             }
+            if (options.block_edits > 0) try blockEdits(simulation, spawn_world, options, tick, edit_buffer);
+            if ((options.tnt > 0 or options.tnt_stack > 0) and tick % options.tnt_interval == 0) {
+                const tnt = simulation.get(vanilla.Tnt);
+                for (0..options.tnt) |index| _ = try tnt.spawn(.{ .world = spawn_world, .position = tntSpot(tnt_rounds * options.tnt + index), .fuse = 1 });
+                for (0..options.tnt_stack) |index| {
+                    if (index % 64 == 63) try simulation.get(vanilla.Entities).settle();
+                    _ = try tnt.spawn(.{ .world = spawn_world, .position = .{ @as(f64, @floatFromInt(stack_spot[0])) + 0.5, @floatFromInt(stack_spot[1]), @as(f64, @floatFromInt(stack_spot[2])) + 0.5 }, .fuse = 1 });
+                }
+                tnt_rounds += 1;
+            }
             if (options.item_checkpoints > 0 and tick % options.item_checkpoints == 0) {
                 const dropped = simulation.get(vanilla.ItemEntities);
                 try dropped.checkpoint(dropped.deps.storage);
@@ -680,11 +785,13 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 if (options.restart_gap == 0) try simulation.get(vanilla.Projectiles).restart() else try simulation.get(vanilla.Projectiles).forgetAll();
                 try simulation.get(vanilla.ItemEntities).restart();
             }
+            const before_tick = tick_time;
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+            max_tick = @max(max_tick, tick_time - before_tick);
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
             };
-            if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} packets={d} recipients={d} sleeping={d} items_asleep={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.ProjectileReplication).traced(), try simulation.get(vanilla.ItemEntities).digest(), simulation.get(vanilla.MobReplication).traced(), simulation.get(vanilla.ItemReplication).traced(), simulation.get(vanilla.ExperienceReplication).traced(), try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.BoatReplication).traced(), packets, recipients, simulation.get(vanilla.Projectiles).sleepingCount(), simulation.get(vanilla.ItemEntities).asleepCount(), try firstInhabited(simulation), wireDigest() });
+            if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} tnt={x} tnt_sent={x} packets={d} recipients={d} sleeping={d} items_asleep={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.ProjectileReplication).traced(), try simulation.get(vanilla.ItemEntities).digest(), simulation.get(vanilla.MobReplication).traced(), simulation.get(vanilla.ItemReplication).traced(), simulation.get(vanilla.ExperienceReplication).traced(), try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.BoatReplication).traced(), try simulation.get(vanilla.Tnt).digest(), simulation.get(vanilla.TntReplication).traced(), packets, recipients, simulation.get(vanilla.Projectiles).sleepingCount(), simulation.get(vanilla.ItemEntities).asleepCount(), try firstInhabited(simulation), wireDigest() });
         }
         cpus[sample] = @intCast(std.Io.Clock.now(.cpu_thread, io).nanoseconds - cpu);
         process_cpus += @intCast(std.Io.Clock.now(.cpu_process, io).nanoseconds - process_cpu);
@@ -698,7 +805,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     // Cows walk into sections they have not read yet, so only a world without them is steady.
     // Items streaming through caches smaller than they are read on purpose, as are columns streamed.
     // Items kept awake read their stacks every tick.
-    if (!options.stream and !options.no_item_sleep and options.loop == 0 and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
+    if (!options.stream and !options.no_item_sleep and options.loop == 0 and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and options.block_edits + options.tnt + options.tnt_cube + options.tnt_stack == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
     const snapshots = simulation.metrics.snapshot(stages);
     std.mem.sort(u64, cpus, {}, std.sort.asc(u64));
     std.mem.sort(u64, walls, {}, std.sort.asc(u64));
@@ -706,6 +813,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     const tick_ns = tick_time / ticks;
     try writer.print("{s: <10} {d: >7} {d: >7} {d: >11.2} {d: >11.2} {d: >11.2} {d: >10.2} {d: >12.2}\n", .{ @tagName(mode), count, maximum, @as(f64, @floatFromInt(cpus[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(walls[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(tick_ns)) / 1000, @as(f64, @floatFromInt(packets)) / @as(f64, @floatFromInt(ticks)), @as(f64, @floatFromInt(recipients)) / @as(f64, @floatFromInt(ticks)) });
     try writer.print("  process_cpu={d:.2}us/tick (every thread)\n", .{@as(f64, @floatFromInt(process_cpus)) / @as(f64, @floatFromInt(ticks)) / 1000});
+    try writer.print("  max_tick={d:.2}us\n", .{@as(f64, @floatFromInt(max_tick)) / 1000});
+    if (options.tnt + options.tnt_cube + options.tnt_stack > 0) try writer.print("  tnt primed={d} explosions={d}\n", .{ simulation.get(vanilla.Tnt).count(), simulation.get(vanilla.Explosions).explosions });
     try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
     if (packet_counts) |counts| for (counts, packet_bytes, 0..) |sent, bytes, packet| if (sent > 0) try writer.print("  packet 0x{x:0>2}: {d} {d} bytes\n", .{ packet, sent, bytes });
     var resting: usize = 0;
@@ -949,6 +1058,20 @@ pub fn main(init: std.process.Init) !void {
             options.uring = true;
         } else if (std.mem.eql(u8, argument, "--paced")) {
             options.paced = true;
+        } else if (std.mem.startsWith(u8, argument, "--block-edits=")) {
+            options.block_edits = try std.fmt.parseInt(usize, argument[14..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--edit-layout=")) {
+            options.edit_layout = std.meta.stringToEnum(EditLayout, argument[14..]) orelse return error.InvalidArgument;
+        } else if (std.mem.startsWith(u8, argument, "--edit-batch=")) {
+            options.edit_batch = try std.fmt.parseInt(usize, argument[13..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--tnt=")) {
+            options.tnt = try std.fmt.parseInt(usize, argument[6..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--tnt-interval=")) {
+            options.tnt_interval = try std.fmt.parseInt(usize, argument[15..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--tnt-cube=")) {
+            options.tnt_cube = try std.fmt.parseInt(usize, argument[11..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--tnt-stack=")) {
+            options.tnt_stack = try std.fmt.parseInt(usize, argument[12..], 10);
         } else if (std.mem.eql(u8, argument, "--no-instrumentation")) {
             options.instrumentation = false;
         } else return error.InvalidArgument;
