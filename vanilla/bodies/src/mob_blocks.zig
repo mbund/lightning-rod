@@ -145,6 +145,8 @@ pub const mark_fluid: u8 = 2;
 pub const mark_inside: u8 = 4;
 /// Scaffolding or powder snow, whose collision shapes depend on the entity's bottom and fall.
 pub const mark_contextual: u8 = 8;
+/// A state that may have a collision shape, `MobBlocks.mayCollide`: what clips against colliders stop at.
+pub const mark_shaped: u8 = 16;
 
 pub const MobBlocks = struct {
     states: []State,
@@ -189,6 +191,7 @@ pub const MobBlocks = struct {
         for (self.states, 0..) |entry, state| {
             if (entry.collision == shape_classes.empty and entry.kind != .scaffolding and entry.kind != .powder_snow) continue;
             self.shaped[state / 64] |= @as(u64, 1) << @intCast(state % 64);
+            self.marks[state] |= mark_shaped;
         }
         try self.readTags();
         try block_definitions.registry.onChange(self, readTags);

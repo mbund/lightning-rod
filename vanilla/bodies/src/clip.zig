@@ -58,8 +58,19 @@ pub fn clip(level: *const body.Level, from: [3]f64, to: [3]f64, block: Block, fl
     const start: [3]f64 = .{ lerp(-1.0e-7, from[0], to[0]), lerp(-1.0e-7, from[1], to[1]), lerp(-1.0e-7, from[2], to[2]) };
     const end: [3]f64 = .{ lerp(-1.0e-7, to[0], from[0]), lerp(-1.0e-7, to[1], from[1]), lerp(-1.0e-7, to[2], from[2]) };
     var cell: [3]i32 = .{ mth.floor(start[0]), mth.floor(start[1]), mth.floor(start[2]) };
+    // Against colliders alone, cells in sections that hold nothing with a shape are passed
+    // unread, and a path through none of those is clear: every cell it crosses, and one more each
+    // way for an end on a boundary.
+    const grid: ?*body.Grid = if (block == .collider and fluids == .none and level.grid != null) grid: {
+        const last: [3]i32 = .{ mth.floor(end[0]), mth.floor(end[1]), mth.floor(end[2]) };
+        const low: [3]i32 = .{ @min(cell[0], last[0]) - 1, @min(cell[1], last[1]) - 1, @min(cell[2], last[2]) - 1 };
+        const high: [3]i32 = .{ @max(cell[0], last[0]) + 1, @max(cell[1], last[1]) + 1, @max(cell[2], last[2]) + 1 };
+        const holding = level.gridHolding(low, high) orelse break :grid null;
+        if (holding.shapeless(low, high)) return null;
+        break :grid holding;
+    } else null;
     var found: Hit = undefined;
-    if (try visit(level, from, to, cell, block, fluids, context, &found)) return found;
+    if (!(grid != null and grid.?.clear(cell, level.blocks)) and try visit(level, from, to, cell, block, fluids, context, &found)) return found;
     var step: [3]i32 = undefined;
     var next: [3]f64 = undefined;
     var increment: [3]f64 = undefined;
@@ -86,6 +97,7 @@ pub fn clip(level: *const body.Level, from: [3]f64, to: [3]f64, block: Block, fl
             cell[2] += step[2];
             next[2] += increment[2];
         }
+        if (grid) |held| if (held.clear(cell, level.blocks)) continue;
         if (try visit(level, from, to, cell, block, fluids, context, &found)) return found;
     }
     return null;
