@@ -128,6 +128,7 @@ pub const BlockSynchronization = struct {
         const Acknowledgment = struct { state: State, sequence: i32 };
         entries: []Delta,
         masks: [][64]u64,
+        index: std.AutoHashMapUnmanaged(chunks.Section, usize),
         count: usize = 0,
         /// The ticks streaming had seen as the tick's sends read what players hold: those it knew of
         /// were sent what was told.
@@ -144,15 +145,18 @@ pub const BlockSynchronization = struct {
             assert(capacity > 0 and players > 0 and words > 0);
             const entries = try allocator.alloc(Delta, capacity);
             const masks = try allocator.alloc([64]u64, capacity);
+            var index: std.AutoHashMapUnmanaged(chunks.Section, usize) = .{};
+            try index.ensureTotalCapacity(allocator, @intCast(capacity));
             const full_states = try allocator.alloc(State, players);
             @memset(full_states, .{});
             const full_bits = try allocator.alloc(u64, players * words);
             @memset(full_bits, 0);
             const dirty_words = try std.DynamicBitSetUnmanaged.initEmpty(allocator, full_bits.len);
-            return .{ .full_players = try bit_sets.Matrix.init(allocator, 1, players), .acknowledging = try lightning_rod.system.IndexSet.init(allocator, players), .entries = entries, .masks = masks, .full_states = full_states, .acknowledgments = try allocator.alloc(Acknowledgment, players), .full_bits = full_bits, .dirty_words = dirty_words, .words = words };
+            return .{ .full_players = try bit_sets.Matrix.init(allocator, 1, players), .acknowledging = try lightning_rod.system.IndexSet.init(allocator, players), .entries = entries, .masks = masks, .index = index, .full_states = full_states, .acknowledgments = try allocator.alloc(Acknowledgment, players), .full_bits = full_bits, .dirty_words = dirty_words, .words = words };
         }
 
         fn clear(self: *Changes) void {
+            if (self.count != 0) self.index.clearRetainingCapacity();
             self.count = 0;
             self.ticks = std.math.maxInt(u64);
             self.acknowledging.clear();
@@ -164,12 +168,8 @@ pub const BlockSynchronization = struct {
         }
 
         fn append(self: *Changes, section: chunks.Section, mask: *const [64]u64, told: bool) bool {
-            assert(self.count <= self.entries.len);
-            // The few queued are each looked at, as cheap as hashing.
-            const found = for (self.entries[0..self.count], 0..) |entry, at| {
-                if (std.meta.eql(entry.section, section)) break at;
-            } else null;
-            if (found) |at| {
+            assert(self.count == self.index.count() and self.count <= self.entries.len);
+            if (self.index.get(section)) |at| {
                 for (&self.masks[at], mask) |*target, source| target.* |= source;
                 self.entries[at].told = self.entries[at].told and told;
                 return true;
@@ -178,7 +178,9 @@ pub const BlockSynchronization = struct {
             const at = self.count;
             self.entries[at] = .{ .section = section, .live = true, .told = told };
             self.masks[at] = mask.*;
+            self.index.putAssumeCapacity(section, at);
             self.count += 1;
+            assert(self.index.count() == self.count);
             return true;
         }
 
@@ -264,6 +266,7 @@ pub const BlockSynchronization = struct {
     words: usize,
     side: i32,
     deltas: []CachedDelta,
+    delta_index: std.AutoHashMapUnmanaged(chunks.Section, usize),
     free_delta: ?usize = null,
     masks: [][64]u64,
     recipients: []sessions.Handle,
@@ -305,6 +308,8 @@ pub const BlockSynchronization = struct {
         const changes = try allocator.alloc(u64, pending.len);
         const deltas = try allocator.alloc(CachedDelta, config.delta_sections);
         for (deltas, 0..) |*delta, index| delta.* = .{ .next_free = if (index + 1 < deltas.len) index + 1 else null };
+        var delta_index: std.AutoHashMapUnmanaged(chunks.Section, usize) = .empty;
+        try delta_index.ensureTotalCapacity(allocator, std.math.cast(u32, deltas.len) orelse return error.InvalidConfiguration);
         const published = try allocator.create(Published);
         published.* = .{
             .changes = try Changes.init(allocator, config.queued_sections, observers.len, words),
@@ -340,6 +345,7 @@ pub const BlockSynchronization = struct {
             .words = words,
             .side = side,
             .deltas = deltas,
+            .delta_index = delta_index,
             .free_delta = 0,
             .masks = try allocator.alloc([64]u64, deltas.len),
             .recipients = try allocator.alloc(sessions.Handle, observers.len * 8),
@@ -541,21 +547,17 @@ pub const BlockSynchronization = struct {
         self.recordMask(section, mask);
     }
 
-    /// The slot of a section's delta, among the few kept: each is looked at, as cheap as hashing.
-    fn cachedDelta(self: *const BlockSynchronization, section: chunks.Section) ?usize {
-        for (self.deltas, 0..) |delta, slot| if (delta.live and std.meta.eql(delta.section, section)) return slot;
-        return null;
-    }
-
     /// Adds cells to the delta of a section, taking a slot for it if it has none.
     fn recordMask(self: *BlockSynchronization, section: chunks.Section, mask: *const [64]u64) void {
-        const found = self.cachedDelta(section);
+        const found = self.delta_index.get(section);
         if (found) |cached| assert(self.deltas[cached].live and std.meta.eql(self.deltas[cached].section, section));
         const slot = found orelse self.free_delta orelse self.next_delta;
 
         if (found == null) {
             if (self.deltas[slot].live) {
                 const previous = self.deltas[slot].section;
+                const removed = self.delta_index.fetchRemove(previous).?;
+                assert(removed.value == slot);
                 const previous_bit = sectionBit(self.side, previous);
                 const previous_flag = @as(u64, 1) << @intCast(previous_bit % 64);
 
@@ -578,6 +580,8 @@ pub const BlockSynchronization = struct {
             }
             self.next_delta = (slot + 1) % self.deltas.len;
             self.deltas[slot] = .{ .section = section, .live = true };
+            assert(!self.delta_index.contains(section));
+            self.delta_index.putAssumeCapacityNoClobber(section, slot);
             self.masks[slot] = @splat(0);
         }
 
@@ -777,7 +781,7 @@ pub const BlockSynchronization = struct {
                 continue;
             }
 
-            const slot = self.cachedDelta(section);
+            const slot = self.delta_index.get(section);
             if (slot) |cached| assert(self.deltas[cached].live and std.meta.eql(self.deltas[cached].section, section));
 
             const full = slot == null or observer.full_bits[at / 64] & flag != 0;
@@ -934,6 +938,7 @@ pub const BlockSynchronization = struct {
 
             if (slot) |cached| {
                 assert(self.deltas[cached].live and std.meta.eql(self.deltas[cached].section, section));
+                assert(self.delta_index.get(section) == cached);
                 const retirement = for (retirements[0..retiring]) |*entry| {
                     if (entry.slot == cached) break entry;
                 } else create: {
@@ -964,10 +969,12 @@ pub const BlockSynchronization = struct {
             }
             if (!retained) {
                 const cached = retirement.slot;
-                assert(self.deltas[cached].live and std.meta.eql(self.deltas[cached].section, retirement.section));
+                const removed = self.delta_index.fetchRemove(retirement.section).?;
+                assert(removed.value == cached and self.deltas[cached].live);
                 self.deltas[cached].live = false;
                 self.deltas[cached].next_free = self.free_delta;
                 self.free_delta = cached;
+                assert(!self.delta_index.contains(retirement.section));
             }
         }
 
@@ -1188,8 +1195,7 @@ test "block change overflow retains only affected section bits and merges genera
     try std.testing.expect(first.append(b, &mask, false));
     mask[0] = 2;
     try std.testing.expect(first.append(a, &mask, false));
-    try std.testing.expect(std.meta.eql(a, first.entries[0].section) and first.count == 2);
-    try std.testing.expectEqual(@as(u64, 3), first.masks[0][0]);
+    try std.testing.expectEqual(@as(u64, 3), first.masks[first.index.get(a).?][0]);
     try std.testing.expect(!first.append(c, &mask, false));
     first.mark(0, .{ .generation = 1, .life = 2, .world = 1 }, 65);
     first.mark(1, .{ .generation = 1, .life = 2, .world = 1 }, 130);
@@ -1200,7 +1206,7 @@ test "block change overflow retains only affected section bits and merges genera
     second.merge(&first);
     try std.testing.expectEqual(@as(u64, 66), second.full_bits[1]);
     first.clear();
-    try std.testing.expectEqual(@as(usize, 0), first.count);
+    try std.testing.expectEqual(@as(usize, 0), first.index.count());
     try std.testing.expectEqual(@as(usize, 0), first.dirty_words.count());
     first.mark(0, .{ .generation = 2, .life = 3, .world = 7 }, 7);
     second.merge(&first);
