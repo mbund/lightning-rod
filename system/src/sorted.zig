@@ -41,10 +41,25 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
         spare_leaves: usize = 0,
 
         pub fn init(allocator: std.mem.Allocator, pool: *P.Pool) !Self {
-            var self: Self = .{ .leaves = try .init(allocator, pool), .inners = try .init(allocator, pool), .root = undefined, .last = undefined };
+            var leaves: P.Array(Leaf) = try .init(allocator, pool);
+            errdefer leaves.deinit(allocator);
+            var inners: P.Array(Inner) = try .init(allocator, pool);
+            errdefer inners.deinit(allocator);
+            var self: Self = .{ .leaves = leaves, .inners = inners, .root = undefined, .last = undefined };
             self.root = try self.newLeaf();
             self.last = self.root;
             return self;
+        }
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.leaves.deinit(allocator);
+            self.inners.deinit(allocator);
+            self.* = undefined;
+        }
+
+        /// The bytes it takes beside the pages of its pool.
+        pub fn tableBytes(self: *const Self) usize {
+            return self.leaves.tableBytes() + self.inners.tableBytes();
         }
 
         /// Empty again, its pages given back but the first leaf's, as for a set drained whole.

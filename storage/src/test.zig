@@ -424,7 +424,7 @@ test "ranged reads validate the entire page before copying into caller buffers" 
         try std.testing.expectEqual(@as(u8, 255), output[16]);
     }
     try space.readPages(&.{.{ .id = ids[0], .destination = &.{}, .offset = storage.page_size }});
-    store.resources.cache_index.clearRetainingCapacity();
+    store.resources.cache_index.clear();
     const location = store.locations.get(@backingInt(ids[0])).?;
     try store.wal.writePositionalAll(io, &.{page[2000] ^ 255}, location.current + 32 + 32 + 2000);
     try std.testing.expectError(error.Corrupt, space.readPages(&.{.{ .id = ids[0], .destination = output[1..16] }}));
@@ -1807,7 +1807,7 @@ test "page ownership checks submit a batch and free groups survive partial alloc
         if (state == .idle) break;
         if (store.maintenance_io.active) try store.maintenance_io.wait(null);
     }
-    store.resources.cache_index.clearRetainingCapacity();
+    store.resources.cache_index.clear();
     const before = store.read_batches.value();
     for (&writes) |*write| write.source = "updated";
     try space.writePages(&writes);
@@ -1926,7 +1926,7 @@ test "cache misses and read completions each notify a blocked maintenance owner"
     defer disk.deinit();
     defer disk.detach();
     store.bindIo(disk.interface());
-    store.resources.cache_index.clearRetainingCapacity();
+    store.resources.cache_index.clear();
     const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
     try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(raw));
     const wake: std.Io.File = .{ .handle = @intCast(raw), .flags = .{ .nonblocking = true } };
@@ -2000,7 +2000,7 @@ test "streaming payload reads preserve hot pages and observe current WAL images"
             try std.testing.expectEqual(version, resources.cache[0].generation);
             try std.testing.expectEqual(@backingInt(ids[0]), resources.cache[0].id);
             try std.testing.expect(resources.cache[0].loaded);
-            try std.testing.expectEqual(@as(usize, 1), resources.cache_index.count());
+            try std.testing.expectEqual(@as(usize, 1), resources.cache_index.len);
         }
 
         var duplicates: [3][1]u8 = undefined;
@@ -2090,12 +2090,12 @@ test "cache indexing preserves database identity and pinned versions under seale
                 next = entry.next;
             }
             try std.testing.expectEqual(previous_slot, resources.newest);
-            var indexed = resources.cache_index.iterator();
+            var indexed = resources.cache_index.range(0, std.math.maxInt(u128));
             while (indexed.next()) |mapping| {
-                const entry = resources.cache[mapping.value_ptr.*];
+                const entry = resources.cache[mapping.value.*];
                 try std.testing.expect(entry.loaded);
-                try std.testing.expectEqual(mapping.key_ptr.token, entry.token);
-                try std.testing.expectEqual(mapping.key_ptr.id, entry.id);
+                try std.testing.expectEqual(@as(u64, @truncate(mapping.key >> 64)), entry.token);
+                try std.testing.expectEqual(@as(u64, @truncate(mapping.key)), entry.id);
             }
             for (resources.cache, 0..) |entry, slot| {
                 try std.testing.expectEqual(entry.available, seen[slot]);
@@ -2134,7 +2134,7 @@ test "concurrent cache publication preserves both leases and indexes the current
     const first: storage.Page = @splat(17);
     try space.writePages(&.{.{ .id = ids[0], .source = &first }});
     try store.waitDurable(try store.commit(1));
-    resources.cache_index.clearRetainingCapacity();
+    resources.cache_index.clear();
     var disk = try fault.Disk.init(std.testing.allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), false);
     defer disk.deinit();
     store.bindIo(disk.interface());
@@ -2163,7 +2163,7 @@ test "concurrent cache publication preserves both leases and indexes the current
     try std.testing.expect(foreground[0].index != reader.leases[0].index);
     try std.testing.expectEqualSlices(u8, &first, foreground[0].bytes());
     try std.testing.expectEqualSlices(u8, &first, reader.leases[0].bytes());
-    try std.testing.expectEqual(@as(usize, 1), resources.cache_index.count());
+    try std.testing.expectEqual(@as(usize, 1), resources.cache_index.len);
     const second: storage.Page = @splat(29);
     try space.writePages(&.{.{ .id = ids[0], .source = &second }});
     var actual: storage.Page = undefined;
@@ -2314,7 +2314,7 @@ test "a damaged disposable cache is emptied in place until damage keeps recurrin
         try std.testing.expectEqual(@as(?storage.PageId, null), try other.getRoot());
         try std.testing.expectEqual(@as(u64, 1), cache.store.metadata.pages);
         try std.testing.expectEqual(@as(usize, 0), cache.store.locations.count());
-        try std.testing.expectEqual(@as(usize, 0), cache.store.resources.cache_index.count());
+        try std.testing.expectEqual(@as(usize, 0), cache.store.resources.cache_index.len);
         try std.testing.expectEqual(@as(u64, 4096), (try cache.store.database.stat(io)).size);
         try std.testing.expectEqual(commit, owner.lastCommit());
         {

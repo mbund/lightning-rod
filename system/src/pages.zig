@@ -29,8 +29,10 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             pub fn init(allocator: std.mem.Allocator, size: usize) !Pool {
                 const count = size / page_bytes;
                 if (count == 0 or count >= std.math.maxInt(u32)) return error.InvalidConfiguration;
+                const memory = try allocator.alignedAlloc(u8, .fromByteUnits(page_bytes), count * page_bytes);
+                errdefer allocator.free(memory);
                 const self: Pool = .{
-                    .memory = try allocator.alignedAlloc(u8, .fromByteUnits(page_bytes), count * page_bytes),
+                    .memory = memory,
                     .free = try allocator.alloc(u32, count),
                     .free_count = count,
                 };
@@ -86,6 +88,8 @@ pub fn Pages(comptime bytes_in_page: usize) type {
 
                 pool: *Pool,
                 pages: []u32,
+                /// The table `pages` lies in, for whoever frees it.
+                table: []u32,
                 page_count: usize = 0,
                 len: usize = 0,
 
@@ -97,7 +101,19 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                     const color = pool.tables % table_colors;
                     pool.tables += 1;
                     const table = try allocator.alloc(u32, pool.pageCount() + (table_colors - 1) * line_words);
-                    return .{ .pool = pool, .pages = table[color * line_words ..][0..pool.pageCount()] };
+                    return .{ .pool = pool, .pages = table[color * line_words ..][0..pool.pageCount()], .table = table };
+                }
+
+                /// Its pages back to the pool, and its table to the allocator.
+                pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+                    self.clear();
+                    allocator.free(self.table);
+                    self.* = undefined;
+                }
+
+                /// The bytes its table takes beside the pages.
+                pub fn tableBytes(self: *const Self) usize {
+                    return self.table.len * @sizeOf(u32);
                 }
 
                 pub fn at(self: *const Self, index: usize) *T {

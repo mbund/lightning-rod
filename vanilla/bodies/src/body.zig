@@ -503,7 +503,7 @@ pub const Boxes = Pages.Array(Box);
 /// Heights a step may go to, as many as the edges give, in pages of the tick's pool.
 pub const Heights = Pages.Array(f32);
 /// None, for a question whose answer no entity changes.
-pub const no_boxes: Boxes = .{ .pool = undefined, .pages = undefined };
+pub const no_boxes: Boxes = .{ .pool = undefined, .pages = undefined, .table = undefined };
 
 /// Level.getEntityCollisions, answered by whoever keeps the entities: the boxes of those the mover
 /// collides with that meet `query`, in the level's order, into `found`.
