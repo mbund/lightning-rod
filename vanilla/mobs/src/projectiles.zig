@@ -38,6 +38,7 @@ const PlayerDamage = @import("vanilla_survival").player_damage.PlayerDamage;
 const clip = @import("vanilla_bodies").clip;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const world_effects = @import("vanilla_blocks").world_effects;
+const explosions_module = @import("vanilla_blocks").explosions;
 const entity_effects = @import("vanilla_world").entity_effects;
 const body = @import("vanilla_bodies").body;
 const mth = @import("vanilla_bodies").mth;
@@ -311,6 +312,7 @@ pub const Projectiles = struct {
         metrics: *metrics.Registry,
         storage: storage.Space,
         domains: *Domains,
+        explosions: *explosions_module.Explosions,
     };
     /// ServerEntity's update interval for arrows.
     pub const update_interval = 20;
@@ -379,6 +381,8 @@ pub const Projectiles = struct {
     count: u64 = 0,
     ticking: u64 = 0,
     woken: u64 = 0,
+    /// Projectiles explosions have pushed, all told.
+    pushed: u64 = 0,
     /// Stuck projectiles by the cell they are in, hashed: a cell whose count is zero holds none,
     /// so pickups and edits look only where something is stuck. A count at its most stays there.
     cells: []u16,
@@ -525,6 +529,9 @@ pub const Projectiles = struct {
         try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumns, unloadColumns));
         try self.records.register(&self.entity_types);
         try deps.mobs.deps.world_blocks.follow(.init(Projectiles, self, blocksChanged));
+        // Explosions push those flying, sleepers woken first where they are.
+        try deps.explosions.registerSettle(.{ .context = self, .run = settleNear });
+        try deps.explosions.register(self.kinds, .{ .context = self, .look = lookExploded, .hit = hitExploded });
         // Mobs shoot through the projectiles once they start.
         deps.mobs.projectiles = self;
         return self;
@@ -1609,6 +1616,107 @@ pub const Projectiles = struct {
             projectile.marked = false;
         }
         try self.settle();
+    }
+
+    /// Before an explosion lists those it reaches: sleepers that may be in its box wake where they
+    /// are now, so it finds them there and pushes them as vanilla's pushes the flying. Those woken
+    /// to take their turns this tick but not yet come to them wake as well, as their places are
+    /// still where they fell asleep.
+    fn settleNear(raw: *anyopaque, world: u32, box: body.Box) anyerror!void {
+        const self: *Projectiles = @ptrCast(@alignCast(raw));
+        if (!self.active or self.sleeping == 0) return;
+        assert(self.held_count == 0);
+        var slots: [batch_max]u32 = undefined;
+        var count: usize = 0;
+        for (self.waking[0..self.waking_count]) |slot| {
+            if (!self.recordAt(slot).asleep) continue;
+            slots[count] = slot;
+            count += 1;
+            if (count == slots.len) {
+                try self.wakeNow(slots[0..count]);
+                count = 0;
+            }
+        }
+        if (count != 0) try self.wakeNow(slots[0..count]);
+        const Gather = struct {
+            space: *const entities.Space,
+            slots: *[batch_max]u32,
+            count: *usize,
+            pub fn visit(found: @This(), index: u32) bool {
+                if (found.count.* == found.slots.len) return false;
+                found.slots[found.count.*] = found.space.boxAt(index).slot;
+                found.count.* += 1;
+                return true;
+            }
+        };
+        const space = &self.deps.entities.places.space;
+        // Each pass wakes those it found, which leaves them unboxed: the next finds the rest.
+        while (true) {
+            count = 0;
+            const complete = space.eachBox(world, .{ .low = box.min, .high = box.max }, 0, self.kinds, Gather{ .space = space, .slots = &slots, .count = &count }, true);
+            if (count != 0) try self.wakeNow(slots[0..count]);
+            if (complete) return;
+        }
+    }
+
+    /// Sleepers woken in the middle of the tick, as they are then: one whose turn has passed as
+    /// its tick left it, to take its next turn next tick, the rest as the last tick left them, to
+    /// take their turns this tick still.
+    fn wakeNow(self: *Projectiles, slots: []const u32) !void {
+        var ids: [batch_max]u64 = undefined;
+        for (slots, ids[0..slots.len]) |slot, *entity| entity.* = self.deps.entities.directory.entry(slot).id;
+        try self.holdSlots(ids[0..slots.len], slots);
+        for (self.held[0..self.held_count]) |*held| {
+            const projectile = held.projectile;
+            assert(projectile.asleep and projectile.marked);
+            wakeAs(projectile, if (self.tick_order.hadTurn(held.slot)) self.now else self.now - 1);
+            projectile.marked = false;
+        }
+        try self.settle();
+    }
+
+    /// A sleeper as it is after tick `through`, which its sleep reaches: back where it fell asleep,
+    /// then drifted a tick at a time.
+    fn wakeAs(projectile: *Projectile, through: u64) void {
+        assert(projectile.asleep and through >= projectile.slept_at);
+        assert(through <= if (projectile.synced) projectile.wake_at else projectile.wake_at - 1);
+        projectile.asleep = false;
+        projectile.synced = false;
+        projectile.restart();
+        var at = projectile.slept_at + 1;
+        while (at <= through) : (at += 1) drift(projectile);
+    }
+
+    /// The record of a projectile in a slot, as memory keeps it.
+    fn recordAt(self: *Projectiles, slot: u32) *Projectile {
+        const kept = self.records.table.ref(slot).field("record");
+        return @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
+    }
+
+    /// A projectile as an explosion finds it, awake as `settleNear` left it. One in the ground is
+    /// passed by: AbstractArrow.push moves none, and the motion its hurt sends is none.
+    fn lookExploded(raw: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
+        const self: *Projectiles = @ptrCast(@alignCast(raw));
+        const projectile = self.recordAt(slot);
+        assert(!projectile.asleep);
+        if (projectile.removed or projectile.in_ground) return null;
+        // EntityType's eye height for arrows, spectral arrows and tridents.
+        return .{ .position = projectile.position, .box = self.boxOf(projectile), .eye_y = projectile.position[1] + @as(f64, @as(f32, 0.13)) };
+    }
+
+    /// Projectile.hurtServer, which marks it hurt for its motion to be sent, then
+    /// AbstractArrow.push.
+    fn hitExploded(raw: *anyopaque, slot: u32, hit: explosions_module.Hit) anyerror!?[3]f64 {
+        const self: *Projectiles = @ptrCast(@alignCast(raw));
+        assert(self.held_count == 0);
+        try self.holdSlots(&.{self.deps.entities.directory.entry(slot).id}, &.{slot});
+        const held = &self.held[0];
+        for (&held.projectile.velocity, hit.direction) |*axis, direction| axis.* += direction * hit.strength;
+        held.projectile.impulse = true;
+        self.pushed += 1;
+        self.noteChanges(held);
+        try self.settle();
+        return null;
     }
 
     /// Where a sleeper is after each tick, as `drift` would take it.

@@ -208,6 +208,16 @@ pub const Order = struct {
         try self.wakeSlot(self.slotOf(entity) orelse return);
     }
 
+    /// Whether the member in a slot has had its turn in the pass under way: placed at or before the
+    /// place before the run that is ticking. One placed after it takes its turn this pass still,
+    /// late if the run passed its place.
+    pub fn hadTurn(self: *const Order, slot: u32) bool {
+        const pass = self.pass.?;
+        const sequence = self.directory.entry(slot).sequence;
+        assert(sequence != 0);
+        return sequence <= pass.floor;
+    }
+
     pub fn wakeSlot(self: *Order, slot: u32) !void {
         const entry = self.directory.entry(slot);
         if (entry.sequence == 0 or entry.awake or entry.paused) return;
