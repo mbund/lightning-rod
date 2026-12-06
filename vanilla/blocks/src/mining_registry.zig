@@ -35,7 +35,7 @@ pub const MiningRegistry = struct {
         try self.registry.refresh();
     }
     pub fn compile(self: *MiningRegistry, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
-        const states: std.StringHashMapUnmanaged(u32) = if (definitions.blocks.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
+        const states: ids.Names = if (definitions.blocks.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
         const resolver = try inputs.Resolver.init(scratch, &self.deps.items.tags);
         const properties = try allocator.alloc(Properties, game_data.registry.blocks.len);
         @memset(properties, .{});

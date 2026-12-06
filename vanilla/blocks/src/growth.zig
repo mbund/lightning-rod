@@ -47,8 +47,6 @@ const Tables = struct {
     sugar_cane: u16,
     /// The first and last frosted ice states.
     frosted_ice: [2]u16,
-    /// Blocks by name, for tags, whose members name blocks by their place in another registry.
-    blocks: std.StringHashMapUnmanaged(u16),
 };
 
 var tables: Tables = undefined;
@@ -112,12 +110,6 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
         leaf_base[state] = ids[0];
         leaf_stride[state] = ids[1] - ids[0];
     }
-    var blocks: std.StringHashMapUnmanaged(u16) = .empty;
-    try blocks.ensureTotalCapacity(allocator, @intCast(registry.blocks.len));
-    for (registry.blocks, 0..) |info, index| {
-        const name = registry.block_state_names[@intCast(info.default_state)];
-        blocks.putAssumeCapacity(name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len], @intCast(index));
-    }
     tables = .{
         .kinds = kinds,
         .distance = distance,
@@ -130,7 +122,6 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
         .snow_layer = try stateId("minecraft:snow[layers=1]"),
         .water = try stateId("minecraft:water[level=0]"),
         .sugar_cane = @intCast(registry.blocks[registry.block_state_to_block[try stateId("minecraft:sugar_cane[age=0]")]].default_state),
-        .blocks = blocks,
         .frosted_ice = frosted: {
             const info = registry.blocks[registry.block_state_to_block[try stateId("minecraft:frosted_ice[age=0]")]];
             break :frosted .{ @intCast(info.min_state), @intCast(info.max_state) };
@@ -214,7 +205,7 @@ pub const Growth = struct {
             const found = tags.find(tag.name) orelse continue;
             for (tags.members(found)) |member| {
                 if (member >= block_registry.entries.len) continue;
-                const index = tables.blocks.get(block_registry.entries[member].name) orelse continue;
+                const index = state_names.block(block_registry.entries[member].name) orelse continue;
                 tag.output[index] = true;
             }
         }

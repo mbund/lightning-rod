@@ -138,9 +138,6 @@ const Tables = struct {
     basalt: u16,
     soul_soil: u16,
     blue_ice: u16,
-    /// Blocks by name, for the sign tag, whose members name blocks by their place in another
-    /// registry.
-    blocks: std.StringHashMapUnmanaged(u16),
 };
 
 var tables: Tables = undefined;
@@ -261,11 +258,6 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
         water_state.* = try stateId(try std.fmt.bufPrint(&buffer, "minecraft:water[level={d}]", .{level}));
         lava_state.* = try stateId(try std.fmt.bufPrint(&buffer, "minecraft:lava[level={d}]", .{level}));
     }
-    var blocks: std.StringHashMapUnmanaged(u16) = .empty;
-    try blocks.ensureTotalCapacity(allocator, @intCast(registry.blocks.len));
-    for (registry.blocks, 0..) |info, index| {
-        blocks.putAssumeCapacity(blockName(registry.block_state_names[@intCast(info.default_state)]), @intCast(index));
-    }
     tables = .{
         .fluid = fluid,
         .liquid = liquid,
@@ -288,7 +280,6 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
         .basalt = try stateId("minecraft:basalt[axis=y]"),
         .soul_soil = try stateId("minecraft:soul_soil"),
         .blue_ice = try stateId("minecraft:blue_ice"),
-        .blocks = blocks,
     };
     tables_ready.store(true, .release);
 }
@@ -506,7 +497,7 @@ pub const Fluids = struct {
         const found = tags.find("minecraft:signs") orelse return;
         for (tags.members(found)) |member| {
             if (member >= block_registry.entries.len) continue;
-            const index = tables.blocks.get(block_registry.entries[member].name) orelse continue;
+            const index = state_names.block(block_registry.entries[member].name) orelse continue;
             self.signs[index] = true;
         }
     }

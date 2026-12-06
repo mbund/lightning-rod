@@ -17,9 +17,12 @@ pub fn identifier(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
     return result;
 }
 
-pub fn index(allocator: std.mem.Allocator, names: []const []const u8) !std.StringHashMapUnmanaged(u32) {
-    var result: std.StringHashMapUnmanaged(u32) = .empty;
-    try result.ensureTotalCapacity(allocator, @intCast(names.len));
-    for (names, 0..) |name, value| result.putAssumeCapacityNoClobber(name, @intCast(value));
+/// Names to their place among `names`, found by a search through them sorted.
+pub fn index(allocator: std.mem.Allocator, names: []const []const u8) !Names {
+    var result: Names = try .init(allocator, names.len);
+    for (names, 0..) |name, value| result.put(name, @intCast(value));
+    try result.seal();
     return result;
 }
+
+pub const Names = @import("lightning_rod").system.Lookup([]const u8);

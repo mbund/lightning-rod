@@ -16,6 +16,9 @@ pub fn Lookup(comptime Key: type) type {
         count: usize = 0,
         sealed: bool = false,
 
+        /// None, and found at once: nothing is in it.
+        pub const empty: Self = .{ .sealed = true };
+
         /// Room for `capacity` keys, put in before it is sealed.
         pub fn init(allocator: std.mem.Allocator, capacity: usize) !Self {
             return .{ .entries = try allocator.alloc(Entry, capacity) };

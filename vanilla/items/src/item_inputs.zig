@@ -8,7 +8,7 @@ pub const Input = union(enum) { item: []const u8, tag: []const u8, alternatives:
 pub const Resolver = struct {
     allocator: std.mem.Allocator,
     tags: *const Tags,
-    names: std.StringHashMapUnmanaged(u32),
+    names: ids.Names,
     pub fn init(allocator: std.mem.Allocator, tags: *const Tags) !Resolver {
         return .{ .allocator = allocator, .tags = tags, .names = try ids.index(allocator, game_data.registry.item_names) };
     }

@@ -57,7 +57,7 @@ pub const Blocks = struct {
             if (snapshot.len != properties.len) return error.InvalidBlockPhysics;
             @memcpy(properties, snapshot);
         }
-        const names: std.StringHashMapUnmanaged(u32) = if (definitions.states.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
+        const names: ids.Names = if (definitions.states.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
         for (definitions.states) |entry| {
             const state: usize = @intCast(names.get(entry.name) orelse return error.UnknownBlockState);
             if (entry.physics) |physics| properties[state] = physics;

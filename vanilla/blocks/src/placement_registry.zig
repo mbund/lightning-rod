@@ -22,8 +22,8 @@ pub const PlacementRegistry = struct {
         try self.registry.add(.{ .items = entries });
     }
     pub fn compile(_: *PlacementRegistry, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
-        const names: std.StringHashMapUnmanaged(u32) = if (definitions.items.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
-        const items: std.StringHashMapUnmanaged(u32) = if (definitions.items.len > 0) try ids.index(scratch, game_data.registry.item_names) else .empty;
+        const names: ids.Names = if (definitions.items.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
+        const items: ids.Names = if (definitions.items.len > 0) try ids.index(scratch, game_data.registry.item_names) else .empty;
         const states = try allocator.alloc(u16, game_data.registry.items.len);
         @memset(states, 0);
         const callbacks = try allocator.alloc(?*const placement_behavior.Binding, states.len);
