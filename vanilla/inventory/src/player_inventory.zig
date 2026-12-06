@@ -112,7 +112,9 @@ pub const PlayerInventory = struct {
     recipes: *const recipes.CraftingTable,
     scratch: std.heap.FixedBufferAllocator,
     crafting_completions: []crafting.Completion,
-    crafting_groups: std.AutoHashMapUnmanaged(crafting.Group, u8) = .empty,
+    /// The groups of one craft so far, numbered as each first came: no more than its crafts.
+    crafting_groups: [crafting.maximum_crafts]crafting.Group = undefined,
+    crafting_group_count: u8 = 0,
     crafting_count: usize = 0,
     crafting_epoch: u64 = 0,
     crafting_committed: bool = false,
@@ -138,7 +140,6 @@ pub const PlayerInventory = struct {
             .scratch = .init(try allocator.alloc(u8, configuration.scratch_bytes)),
             .crafting_completions = try allocator.alloc(crafting.Completion, crafting.maximum_crafts),
         };
-        try self.crafting_groups.ensureTotalCapacity(allocator, crafting.maximum_crafts);
         try self.definitionsChanged();
         try deps.crafting.registry.onChange(self, definitionsChanged);
         try deps.furnaces.registry.onChange(self, definitionsChanged);
@@ -184,7 +185,7 @@ pub const PlayerInventory = struct {
         self.crafting_epoch +%= 1;
         self.crafting_committed = false;
         self.crafting_validated = false;
-        self.crafting_groups.clearRetainingCapacity();
+        self.crafting_group_count = 0;
     }
 
     pub fn endCraft(self: *PlayerInventory) void {
@@ -207,9 +208,15 @@ pub const PlayerInventory = struct {
             std.debug.assert(self.crafting_count < self.crafting_completions.len);
             self.crafting_completions[self.crafting_count] = value;
             const key: crafting.Group = .{ .owner = value.binding.owner, .vtable = value.binding.vtable };
-            const group = self.crafting_groups.getOrPutAssumeCapacity(key);
-            if (!group.found_existing) group.value_ptr.* = @intCast(self.crafting_groups.count() - 1);
-            self.crafting_completions[self.crafting_count].group = group.value_ptr.*;
+            const held = self.crafting_groups[0..self.crafting_group_count];
+            const group: u8 = for (held, 0..) |other, at| {
+                if (std.meta.eql(other, key)) break @intCast(at);
+            } else added: {
+                self.crafting_groups[self.crafting_group_count] = key;
+                self.crafting_group_count += 1;
+                break :added self.crafting_group_count - 1;
+            };
+            self.crafting_completions[self.crafting_count].group = group;
             self.crafting_completions[self.crafting_count].ordinal = @intCast(self.crafting_count);
             self.crafting_count += 1;
         }

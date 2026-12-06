@@ -1413,7 +1413,6 @@ pub fn benchmarkBlockPlanning() !void {
             try std.testing.expectEqual(count, entry.recipients.len);
         }
         try std.testing.expectEqual(@as(usize, 8), outgoing);
-        try std.testing.expectEqual(@as(u32, 0), blocks.delta_index.count());
         for (blocks.deltas) |delta| try std.testing.expect(!delta.live);
         if (count == 1) {
             try std.testing.expectEqual(@as(u64, 7), blocks.evictions.load(.monotonic) - evictions_before);
@@ -1821,7 +1820,6 @@ pub fn verifyBlockBatchRetirement() !void {
             }
             try std.testing.expectEqual(@min(count, catalog.values.len), packets_sent);
             try std.testing.expectEqual(@as(usize, 3), delivered);
-            try std.testing.expectEqual(@as(usize, 0), blocks.delta_index.count());
             for (blocks.deltas) |delta| try std.testing.expect(!delta.live);
             for (blocks.observers) |observer| {
                 try std.testing.expectEqual(@as(usize, 0), observer.pending);

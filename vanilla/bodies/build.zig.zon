@@ -7,6 +7,7 @@
         .chunks = .{ .path = "../../chunks" },
         .entities = .{ .path = "../../entities" },
         .game_data = .{ .path = "../../game_data" },
+        .lightning_rod = .{ .path = "../.." },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },
         .players = .{ .path = "../../players" },
         .protocols = .{ .path = "../../protocols", .lazy = true },

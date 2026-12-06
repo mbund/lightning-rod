@@ -74,39 +74,42 @@ pub const Volume = struct {
 /// Blocks as they stood before edits that came later, laid over the latest state. A path an
 /// edit recomputes sees the world as of that edit, as vanilla finds it in the middle of a batch.
 pub const Overlay = struct {
-    states: std.AutoHashMapUnmanaged(Key, u16) = .empty,
+    /// By world, x, z and y, each flipped to sort as unsigned, as many as were edited, in pages of
+    /// the tick's pool.
+    states: lightning_rod_system.Sorted(Pages, u128, u16),
 
-    pub const Key = struct { world: u32, x: i32, y: i32, z: i32 };
+    pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool) !Overlay {
+        return .{ .states = try .init(allocator, pool) };
+    }
 
-    pub fn init(allocator: std.mem.Allocator, capacity: u32) !Overlay {
-        var overlay: Overlay = .{};
-        try overlay.states.ensureTotalCapacity(allocator, capacity);
-        return overlay;
+    fn key(world: u32, x: i32, y: i32, z: i32) u128 {
+        const flip = 0x8000_0000;
+        return @as(u128, world) << 96 | @as(u128, @as(u32, @bitCast(x)) ^ flip) << 64 | @as(u128, @as(u32, @bitCast(z)) ^ flip) << 32 | (@as(u32, @bitCast(y)) ^ flip);
     }
 
     pub fn get(self: *const Overlay, world: u32, x: i32, y: i32, z: i32) ?u16 {
-        return self.states.get(.{ .world = world, .x = x, .y = y, .z = z });
+        return if (@constCast(&self.states).get(key(world, x, y, z))) |state| state.* else null;
     }
 
     /// The world right after edit `at`: each block edited later holds the state the first of
     /// those edits replaced.
-    pub fn layAfter(self: *Overlay, edits: []const Edit, at: usize) void {
-        assert(at < edits.len and edits.len <= self.states.capacity());
-        self.states.clearRetainingCapacity();
+    pub fn layAfter(self: *Overlay, edits: []const Edit, at: usize) !void {
+        assert(at < edits.len);
+        self.states.clear();
         // From the last edit back, so the earliest one after `at` at each block wins.
         var later = edits.len;
         while (later > at + 1) {
             later -= 1;
             const edit = edits[later];
-            self.states.putAssumeCapacity(.{ .world = edit.world, .x = edit.position[0], .y = edit.position[1], .z = edit.position[2] }, edit.previous);
+            (try self.states.getOrAdd(key(edit.world, edit.position[0], edit.position[1], edit.position[2]))).value.* = edit.previous;
         }
     }
 
     /// An edit made after every one laid, taken in their order: the world before it shows
     /// where no earlier edit after `at` did.
-    pub fn layLater(self: *Overlay, world: u32, position: [3]i32, previous: u16) void {
-        const entry = self.states.getOrPutAssumeCapacity(.{ .world = world, .x = position[0], .y = position[1], .z = position[2] });
-        if (!entry.found_existing) entry.value_ptr.* = previous;
+    pub fn layLater(self: *Overlay, world: u32, position: [3]i32, previous: u16) !void {
+        const entry = try self.states.getOrAdd(key(world, position[0], position[1], position[2]));
+        if (!entry.existing) entry.value.* = previous;
     }
 };
 
@@ -122,23 +125,26 @@ pub const Edit = struct {
 };
 
 test "an overlay shows the world right after each edit of a batch" {
-    var overlay = try Overlay.init(std.testing.allocator, 8);
-    defer overlay.states.deinit(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const pool = try arena.allocator().create(Pages.Pool);
+    pool.* = try .init(arena.allocator(), 4 * Pages.page_bytes);
+    var overlay = try Overlay.init(arena.allocator(), pool);
     // A door's two halves open, then the lower one closes again, all in one batch.
     const edits = [_]Edit{
         .{ .world = 0, .position = .{ 4, 64, 4 }, .previous = 10, .collision = true, .game_time = 7 },
         .{ .world = 0, .position = .{ 4, 65, 4 }, .previous = 20, .collision = true, .game_time = 7 },
         .{ .world = 0, .position = .{ 4, 64, 4 }, .previous = 11, .collision = true, .game_time = 7 },
     };
-    overlay.layAfter(&edits, 0);
+    try overlay.layAfter(&edits, 0);
     try std.testing.expectEqual(@as(?u16, 11), overlay.get(0, 4, 64, 4));
     try std.testing.expectEqual(@as(?u16, 20), overlay.get(0, 4, 65, 4));
     try std.testing.expectEqual(@as(?u16, null), overlay.get(1, 4, 64, 4));
-    overlay.layAfter(&edits, 1);
+    try overlay.layAfter(&edits, 1);
     try std.testing.expectEqual(@as(?u16, 11), overlay.get(0, 4, 64, 4));
     try std.testing.expectEqual(@as(?u16, null), overlay.get(0, 4, 65, 4));
-    overlay.layAfter(&edits, 2);
-    try std.testing.expectEqual(@as(u32, 0), overlay.states.count());
+    try overlay.layAfter(&edits, 2);
+    try std.testing.expectEqual(@as(usize, 0), overlay.states.len);
 }
 
 /// The blocks around one mob, read once as its tick begins, which its body then reads many times
@@ -491,6 +497,7 @@ pub const Context = struct {
 pub const no_slot = std.math.maxInt(u32);
 
 const Pages = chunks.section_tables.Pages;
+const lightning_rod_system = @import("lightning_rod").system;
 /// Boxes of entities a move meets, as many as there are, in pages of the tick's pool.
 pub const Boxes = Pages.Array(Box);
 /// Heights a step may go to, as many as the edges give, in pages of the tick's pool.

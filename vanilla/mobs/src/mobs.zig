@@ -344,7 +344,7 @@ pub const Mobs = struct {
             .climate = .init(),
             .attack_scratch = .init(try allocator.alloc(u8, 16 * 1024)),
             .attack_random = .init(config.seed ^ 0x61747461636b),
-            .overlay = try .init(allocator, config.edits + chunks.edit_previous_max),
+            .overlay = try .init(allocator, &deps.world_blocks.pool),
         };
         @memset(self.windows, .{});
         for (&self.holders) |*held| held.* = try allocator.alloc(herd_state.Audience.Player, deps.players.records.len);
@@ -1242,7 +1242,7 @@ pub const Mobs = struct {
             if (!edit.collision) continue;
             if (mob.motion.world != edit.world or !navigation.shouldRecomputePath(self, mob, edit.position)) continue;
             if (laid_after.* != at) {
-                self.layOver(at);
+                try self.layOver(at);
                 laid_after.* = at;
             }
             self.edit_recomputes += 1;
@@ -1250,29 +1250,27 @@ pub const Mobs = struct {
         }
     }
 
-    fn layOver(self: *Mobs, at: usize) void {
-        self.overlay.layAfter(self.edits[0..self.edit_count], at);
+    fn layOver(self: *Mobs, at: usize) !void {
+        try self.overlay.layAfter(self.edits[0..self.edit_count], at);
         // Answered early, the edits after the held ones show already: they are undone too.
         if (self.later) |later| {
-            layLaterSection(&self.overlay, later.section, later.edits, later.previous);
+            try layLaterSection(&self.overlay, later.section, later.edits, later.previous);
             var untold = self.deps.world_blocks.untold();
             while (true) {
                 const changes = self.deps.world_blocks.changes.next(&untold);
                 if (changes.len == 0) break;
-                // More than it holds were set past the blocks at once, as no block or player does.
-                if (self.overlay.states.count() + changes.len > self.overlay.states.capacity()) break;
-                for (changes) |change| self.overlay.layLater(change.world, .{ change.x, change.y, change.z }, change.old);
+                for (changes) |change| try self.overlay.layLater(change.world, .{ change.x, change.y, change.z }, change.old);
             }
         }
-        self.overlay_view = if (self.overlay.states.count() == 0) null else &self.overlay;
+        self.overlay_view = if (self.overlay.states.len == 0) null else &self.overlay;
     }
 
     const Later = struct { section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16 };
 
-    fn layLaterSection(overlay: *body.Overlay, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
+    fn layLaterSection(overlay: *body.Overlay, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) !void {
         for (edits, previous) |edit, old| {
             const index: i32 = edit.index;
-            overlay.layLater(section.world, .{ section.x * 16 + (index & 15), section.y * 16 + (index >> 8), section.z * 16 + ((index >> 4) & 15) }, old);
+            try overlay.layLater(section.world, .{ section.x * 16 + (index & 15), section.y * 16 + (index >> 8), section.z * 16 + ((index >> 4) & 15) }, old);
         }
     }
 

@@ -19,13 +19,21 @@ const Durability = @import("vanilla_items").item_properties.Durability;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Effects = @import("vanilla_world").world_effects.Effects;
 const state_names = @import("state_names.zig");
+const Lookup = @import("lightning_rod").system.Lookup;
 
 const assert = std.debug.assert;
 const registry = game_data.registry;
 
 const Tool = enum(u8) { axe, shovel, hoe, shears };
 const Kind = enum(u8) { strip, scrape, wax_off, flatten, douse, till, till_rooted, trim };
-const Key = struct { tool: Tool, state: u16 };
+const Key = struct {
+    tool: Tool,
+    state: u16,
+
+    fn bytes(self: Key) [3]u8 {
+        return .{ @intFromEnum(self.tool), @truncate(self.state >> 8), @truncate(self.state) };
+    }
+};
 const Change = struct { kind: Kind, target: u16, door: bool = false };
 
 /// Logs and wood that strip: each becomes its stripped form.
@@ -80,7 +88,9 @@ pub const ToolActions = struct {
     effects: Effects,
     random: std.Random.DefaultPrng,
     scratch: std.heap.FixedBufferAllocator,
-    changes: std.AutoHashMapUnmanaged(Key, Change),
+    /// What each tool does to each state it changes, built once: the changes, and where each is.
+    changes: Lookup([3]u8),
+    change_values: []Change,
     /// Carved pumpkins by the face that was carved: north, south, west, east.
     carved: [4]u16,
     pumpkin: u16,
@@ -96,7 +106,8 @@ pub const ToolActions = struct {
             .effects = try .init(allocator, deps.players),
             .random = .init(configuration.seed),
             .scratch = .init(try allocator.alloc(u8, 1024)),
-            .changes = .empty,
+            .changes = try .init(allocator, changes_max),
+            .change_values = try allocator.alloc(Change, changes_max),
             .carved = .{ try state("minecraft:carved_pumpkin[facing=north]"), try state("minecraft:carved_pumpkin[facing=south]"), try state("minecraft:carved_pumpkin[facing=west]"), try state("minecraft:carved_pumpkin[facing=east]") },
             .pumpkin = try state("minecraft:pumpkin"),
             .air = .{ try state("minecraft:air"), try state("minecraft:cave_air"), try state("minecraft:void_air") },
@@ -104,7 +115,6 @@ pub const ToolActions = struct {
             .hanging_roots = try item("minecraft:hanging_roots"),
             .pumpkin_seeds = try item("minecraft:pumpkin_seeds"),
         };
-        try self.changes.ensureTotalCapacity(allocator, changes_max);
         try self.build();
         try deps.actions.on(item_actions.Binding.bind(ToolActions, self, use));
         return self;
@@ -146,6 +156,7 @@ pub const ToolActions = struct {
             if (std.mem.eql(u8, block, "rooted_dirt")) self.put(.hoe, from, .{ .kind = .till_rooted, .target = dirt });
             for (growing_heads) |source| if (std.mem.eql(u8, block, source)) try self.grown(from, name);
         }
+        try self.changes.seal();
     }
 
     /// A change to another block keeping every property, as withPropertiesOf and the axis copy do.
@@ -174,8 +185,13 @@ pub const ToolActions = struct {
     }
 
     fn put(self: *ToolActions, tool: Tool, from: u16, change: Change) void {
-        assert(self.changes.count() < changes_max);
-        self.changes.putAssumeCapacity(.{ .tool = tool, .state = from }, change);
+        assert(self.changes.count < changes_max);
+        self.change_values[self.changes.count] = change;
+        self.changes.put((Key{ .tool = tool, .state = from }).bytes(), @intCast(self.changes.count));
+    }
+
+    fn changeOf(self: *const ToolActions, key: Key) ?Change {
+        return self.change_values[self.changes.get(key.bytes()) orelse return null];
     }
 
     /// Item.useOn for the tools, after the block's own use passed.
@@ -188,7 +204,7 @@ pub const ToolActions = struct {
         const current = (try self.deps.world_blocks.read(1, player.world, .{position}))[0];
         if (tool == .shears and current == self.pumpkin) return self.carve(context, position, @intCast(hit.face));
         if (tool == .axe and context.hand == .main and !player.flags.sneaking and try self.offhandBlocks(slot)) return .pass;
-        const change = self.changes.get(.{ .tool = tool, .state = current }) orelse return .pass;
+        const change = self.changeOf(.{ .tool = tool, .state = current }) orelse return .pass;
         // The shovel does nothing from below, nor the hoe but on rooted dirt.
         if ((tool == .shovel or tool == .hoe) and hit.face == 0 and change.kind != .till_rooted) return .pass;
         if ((change.kind == .flatten or change.kind == .till) and !try self.airAbove(player.world, position)) return .pass;
@@ -252,7 +268,7 @@ pub const ToolActions = struct {
         for ([_]i32{ 1, -1 }) |dy| {
             const other: chunks.Position = .{ .x = position.x, .y = position.y + dy, .z = position.z };
             const neighbor = (try self.deps.world_blocks.read(1, world, .{other}))[0];
-            const change = self.changes.get(.{ .tool = .axe, .state = neighbor }) orelse continue;
+            const change = self.changeOf(.{ .tool = .axe, .state = neighbor }) orelse continue;
             if (change.door and change.kind == kind) try self.deps.world_blocks.set(world, &.{.{ .position = other, .state = change.target }}, .{});
         }
     }
@@ -339,9 +355,10 @@ fn split(name: []const u8) struct { []const u8, []const u8 } {
 
 test "tools turn vanilla's states into what vanilla turns them into" {
     var tools: ToolActions = undefined;
-    tools.changes = .empty;
+    tools.changes = try .init(std.testing.allocator, ToolActions.changes_max);
     defer tools.changes.deinit(std.testing.allocator);
-    try tools.changes.ensureTotalCapacity(std.testing.allocator, ToolActions.changes_max);
+    tools.change_values = try std.testing.allocator.alloc(Change, ToolActions.changes_max);
+    defer std.testing.allocator.free(tools.change_values);
     try tools.build();
     const Case = struct { tool: Tool, from: []const u8, kind: Kind, to: []const u8 };
     const cases = [_]Case{
@@ -359,7 +376,7 @@ test "tools turn vanilla's states into what vanilla turns them into" {
         .{ .tool = .shears, .from = "minecraft:kelp[age=3]", .kind = .trim, .to = "minecraft:kelp[age=25]" },
     };
     for (cases) |case| {
-        const change = tools.changes.get(.{ .tool = case.tool, .state = state_names.id(case.from).? }) orelse return error.MissingChange;
+        const change = tools.changeOf(.{ .tool = case.tool, .state = state_names.id(case.from).? }) orelse return error.MissingChange;
         try std.testing.expectEqual(case.kind, change.kind);
         try std.testing.expectEqualStrings(case.to, registry.block_state_names[change.target]);
     }
@@ -369,5 +386,5 @@ test "tools turn vanilla's states into what vanilla turns them into" {
         .{ .tool = .axe, .state = state_names.id("minecraft:copper_block").? },
         .{ .tool = .shovel, .state = state_names.id("minecraft:campfire[facing=east,lit=false,signal_fire=true,waterlogged=false]").? },
         .{ .tool = .shears, .state = state_names.id("minecraft:kelp[age=25]").? },
-    }) |key| try std.testing.expect(tools.changes.get(key) == null);
+    }) |key| try std.testing.expect(tools.changeOf(key) == null);
 }
