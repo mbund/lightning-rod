@@ -58,7 +58,8 @@ pub fn clip(level: *const body.Level, from: [3]f64, to: [3]f64, block: Block, fl
     const start: [3]f64 = .{ lerp(-1.0e-7, from[0], to[0]), lerp(-1.0e-7, from[1], to[1]), lerp(-1.0e-7, from[2], to[2]) };
     const end: [3]f64 = .{ lerp(-1.0e-7, to[0], from[0]), lerp(-1.0e-7, to[1], from[1]), lerp(-1.0e-7, to[2], from[2]) };
     var cell: [3]i32 = .{ mth.floor(start[0]), mth.floor(start[1]), mth.floor(start[2]) };
-    if (try visit(level, from, to, cell, block, fluids, context)) |hit| return hit;
+    var found: Hit = undefined;
+    if (try visit(level, from, to, cell, block, fluids, context, &found)) return found;
     var step: [3]i32 = undefined;
     var next: [3]f64 = undefined;
     var increment: [3]f64 = undefined;
@@ -85,21 +86,28 @@ pub fn clip(level: *const body.Level, from: [3]f64, to: [3]f64, block: Block, fl
             cell[2] += step[2];
             next[2] += increment[2];
         }
-        if (try visit(level, from, to, cell, block, fluids, context)) |hit| return hit;
+        if (try visit(level, from, to, cell, block, fluids, context, &found)) return found;
     }
     return null;
 }
 
-/// BlockGetter.clip's visitor for a cell: the nearer of the block's shape and its fluid's.
-fn visit(level: *const body.Level, from: [3]f64, to: [3]f64, cell: [3]i32, block: Block, fluids: Fluids, context: body.Context) !?Hit {
+/// BlockGetter.clip's visitor for a cell: the nearer of the block's shape and its fluid's, into
+/// `found`, and whether there is one. Most cells meet neither, so no optional is copied out for
+/// them, which costs a stalled store forward on every cell.
+fn visit(level: *const body.Level, from: [3]f64, to: [3]f64, cell: [3]i32, block: Block, fluids: Fluids, context: body.Context, found: *Hit) !bool {
     const state = try level.state(cell[0], cell[1], cell[2]);
-    var boxes: [box_capacity]body.Box = undefined;
-    const shape = switch (block) {
-        .outline => outlineOf(state, cell, &boxes),
-        .collider => colliderOf(level, state, cell, context, &boxes),
-        .fall_damage_resetting => if (level.blocks.get(state).flags.fall_damage_resetting) whole[0..] else &.{},
-    };
-    const hit = shapeClip(from, to, cell, shape);
+    const hit = try shapeHit(level, from, to, cell, state, block, context);
+    if (fluids == .none) {
+        found.* = hit orelse return false;
+        return true;
+    }
+    const nearest = nearer(from, to, cell, state, fluids, hit) orelse return false;
+    found.* = nearest;
+    return true;
+}
+
+/// The nearer of a cell's shape hit and its fluid's, as the visitor picks.
+fn nearer(from: [3]f64, to: [3]f64, cell: [3]i32, state: u16, fluids: Fluids, hit: ?Hit) ?Hit {
     const physics = game_data.physics.get(state);
     const picks = switch (fluids) {
         .none => false,
@@ -118,14 +126,33 @@ fn visit(level: *const body.Level, from: [3]f64, to: [3]f64, cell: [3]i32, block
     return if (block_distance <= fluid_distance) hit else fluid;
 }
 
+/// Where the segment meets the cell's shape of `block`. Most cells a clip crosses have none, so
+/// those are passed before any room for boxes is made, which release builds would fill.
+fn shapeHit(level: *const body.Level, from: [3]f64, to: [3]f64, cell: [3]i32, state: u16, block: Block, context: body.Context) !?Hit {
+    switch (block) {
+        .outline => {
+            if (game_data.physics.outline(state, cell[0], cell[2]).count == 0) return null;
+            var boxes: [box_capacity]body.Box = undefined;
+            return shapeClip(from, to, cell, outlineOf(state, cell, &boxes));
+        },
+        .collider => {
+            if (!level.blocks.mayCollide(state)) return null;
+            const found = body.collisionBoxes(level, state, cell[0], cell[1], cell[2], context);
+            if (found.count == 0) return null;
+            var boxes: [box_capacity]body.Box = undefined;
+            return shapeClip(from, to, cell, colliderFrom(found, cell, &boxes));
+        },
+        .fall_damage_resetting => return if (level.blocks.get(state).flags.fall_damage_resetting) shapeClip(from, to, cell, whole[0..]) else null,
+    }
+}
+
 /// The most boxes a block's shape has.
 const box_capacity = 32;
 
 const whole = [1]body.Box{.{ .min = .{ 0, 0, 0 }, .max = .{ 1, 1, 1 } }};
 
 /// A state's collision shape for the entity, as boxes within its cell.
-fn colliderOf(level: *const body.Level, state: u16, cell: [3]i32, context: body.Context, output: *[box_capacity]body.Box) []const body.Box {
-    const boxes = body.collisionBoxes(level, state, cell[0], cell[1], cell[2], context);
+fn colliderFrom(boxes: game_data.physics.Boxes, cell: [3]i32, output: *[box_capacity]body.Box) []const body.Box {
     assert(boxes.count <= output.len);
     const shape: body.Shape = .{ .boxes = boxes, .x = cell[0], .y = cell[1], .z = cell[2] };
     const origin: [3]f64 = .{ @floatFromInt(cell[0]), @floatFromInt(cell[1]), @floatFromInt(cell[2]) };

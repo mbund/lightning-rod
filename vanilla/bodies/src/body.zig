@@ -71,6 +71,51 @@ pub const Volume = struct {
     }
 };
 
+/// The sections around a place, each found once, for many reads near it while no block changes,
+/// as an explosion's exposure clips make: a read past them goes to the world.
+pub const Grid = struct {
+    /// Sections along each axis: an explosion's reach of 17 blocks either side and an entity's
+    /// width more spans four at most.
+    pub const span = 4;
+    world: u32 = 0,
+    /// The first section's coordinates.
+    base: [3]i32 = .{ 0, 0, 0 },
+    /// By (y * span + z) * span + x, the section's blocks, none where it is not in memory.
+    sections: [span * span * span]?chunks.section_tables.View = @splat(null),
+    /// The store they were found in, and its stamp then, which any set since has raised.
+    owner: *const chunks.Sections = undefined,
+    stamp: u64 = 0,
+    filled: bool = false,
+
+    /// The sections holding the cells from first to last, found now: whether they fit.
+    pub fn fill(self: *Grid, loaded: *const WorldBlocks, world: u32, first: [3]i32, last: [3]i32) bool {
+        self.filled = false;
+        const low: [3]i32 = .{ first[0] >> 4, first[1] >> 4, first[2] >> 4 };
+        for (low, last) |section, cell| if ((cell >> 4) - section >= span) return false;
+        self.world = world;
+        self.base = low;
+        self.owner = &loaded.sections;
+        self.stamp = loaded.sections.stamp;
+        for (&self.sections, 0..) |*section, index| {
+            const at: [3]i32 = .{ low[0] + @as(i32, @intCast(index % span)), low[1] + @as(i32, @intCast(index / (span * span))), low[2] + @as(i32, @intCast(index / span % span)) };
+            section.* = if (loaded.place(world, at[0], at[1], at[2])) |place| loaded.view(place) else null;
+        }
+        self.filled = true;
+        return true;
+    }
+
+    /// A block it holds, air where its section is not in memory; null past it, or once any block
+    /// was set since it was filled, as a hurt entity's death may set one.
+    pub fn get(self: *const Grid, world: u32, x: i32, y: i32, z: i32, air: u16) ?u16 {
+        if (!self.filled or world != self.world) return null;
+        const at: [3]i32 = .{ (x >> 4) - self.base[0], (y >> 4) - self.base[1], (z >> 4) - self.base[2] };
+        for (at) |axis| if (axis < 0 or axis >= span) return null;
+        if (self.owner.stamp != self.stamp) return null;
+        const section = self.sections[@intCast((at[1] * span + at[2]) * span + at[0])] orelse return air;
+        return section.get(chunks.localIndex(.{ .x = x, .y = y, .z = z }));
+    }
+};
+
 /// Blocks as they stood before edits that came later, laid over the latest state. A path an
 /// edit recomputes sees the world as of that edit, as vanilla finds it in the middle of a batch.
 pub const Overlay = struct {
@@ -356,6 +401,7 @@ pub const Level = struct {
     volume: ?*const Volume = null,
     overlay: ?*const Overlay = null,
     window: ?*const Window = null,
+    grid: ?*const Grid = null,
     /// Room to gather colliders in, which moving bodies need and too large to fill on the stack.
     colliders: ?*Colliders = null,
     blocks: *const MobBlocks,
@@ -376,6 +422,7 @@ pub const Level = struct {
         if (y < self.minimum_y or y >= self.minimum_y + self.height) return self.air;
         if (self.overlay) |overlay| if (overlay.get(self.world, x, y, z)) |earlier| return earlier;
         if (self.window) |window| if (window.get(self.world, x, y, z)) |near| return near;
+        if (self.grid) |grid| if (grid.get(self.world, x, y, z, self.air)) |near| return near;
         if (self.volume) |volume| return volume.get(x, y, z, self.air);
         return self.loaded.?.get(self.world, .{ .x = x, .y = y, .z = z }) orelse self.air;
     }
