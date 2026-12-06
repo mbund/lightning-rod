@@ -4,11 +4,13 @@ const game_data = @import("game_data");
 const encoding = @import("protocol_support");
 const components = @import("item_components.zig");
 const Items = @import("items.zig").Items;
-const Packets = @import("minecraft_packets").Packets;
+const packets = @import("minecraft_packets");
+const Packets = packets.Packets;
 const custom_data = @import("vanilla_content").custom_data;
 
 const Custom = wire.SlotComponent.cases.data.custom_data.Payload;
 const Stew = wire.SlotComponent.cases.data.suspicious_stew_effects.Payload;
+const Potion = wire.SlotComponent.cases.data.potion_contents.Payload;
 const BlockState = wire.SlotComponent.cases.data.block_state.Payload;
 
 pub const ItemContent = struct {
@@ -25,6 +27,7 @@ pub const ItemContent = struct {
         self.* = .{ .deps = deps, .normalization = .init(try allocator.alloc(u8, bytes)) };
         try deps.items.components.on(.custom_data, self, .{ .read = readCustom, .write = writeCustom });
         try deps.items.components.on(.suspicious_stew_effects, self, .{ .read = readStew, .write = writeStew });
+        try deps.items.components.on(.potion_contents, self, .{ .read = readPotion, .write = writePotion });
         try deps.items.components.on(.block_state, self, .{ .read = readBlockState, .write = writeBlockState });
         return self;
     }
@@ -121,5 +124,165 @@ pub const ItemContent = struct {
         }
         if (bytes.len != 0) return error.Corrupt;
         return effects.finish();
+    }
+
+    /// The deepest chain of hidden effects a potion's effect may carry: one per amplifier.
+    const max_hidden = 256;
+    const max_potion_effects = 256;
+
+    /// PotionContents as kept: a flag byte (1 potion, 2 color, 4 name), the potion by canonical
+    /// id, the color, the custom effects each as its canonical id and its details down the hidden
+    /// chain, then the name.
+    fn readPotion(packet: Potion.Reader, _: *ItemContent, context: components.ReadContext) !Potion.Reader.Done {
+        const flags = &context.output.*[0];
+        flags.* = 0;
+        context.output.* = context.output.*[1..];
+        var potion_field = try packet.potionId();
+        var potion = try potion_field.begin();
+        const after_potion = switch (try potion.value()) {
+            .none => |done| try potion_field.advance(done),
+            .some => |found| some: {
+                var child = found;
+                const potion_id, const read = try (try child.begin()).value();
+                const name = try context.selected.registryName("minecraft:potion", potion_id);
+                const canonical = try game_data.snapshot.id(game_data.registry_snapshot, "minecraft:potion", name) orelse return error.UnsupportedComponent;
+                context.output.* = try encoding.write_varint(context.output.*, @intCast(canonical));
+                flags.* |= 1;
+                break :some try potion_field.advance(try child.advance(read));
+            },
+        };
+        var color_field = try after_potion.customColor();
+        var color = try color_field.begin();
+        const after_color = switch (try color.value()) {
+            .none => |done| try color_field.advance(done),
+            .some => |found| some: {
+                var child = found;
+                const value, const read = try (try child.begin()).value();
+                if (context.output.len < 4) return error.NoSpaceLeft;
+                std.mem.writeInt(i32, context.output.*[0..4], value, .little);
+                context.output.* = context.output.*[4..];
+                flags.* |= 2;
+                break :some try color_field.advance(try child.advance(read));
+            },
+        };
+        var effects = try after_color.customEffects();
+        if (effects.remaining > max_potion_effects) return error.InvalidComponent;
+        context.output.* = try encoding.write_varint(context.output.*, @intCast(effects.remaining));
+        while (try effects.next()) |entry| {
+            const effect_id, const next = try entry.id();
+            const name = try context.selected.registryName("minecraft:mob_effect", effect_id);
+            const canonical = try game_data.snapshot.id(game_data.registry_snapshot, "minecraft:mob_effect", name) orelse return error.UnsupportedComponent;
+            context.output.* = try encoding.write_varint(context.output.*, @intCast(canonical));
+            var details = try next.details();
+            try effects.advance(try details.advance(try readDetails(try details.begin(), context, 0)));
+        }
+        const after_effects = try effects.finish();
+        var name_field = try after_effects.customName();
+        var name = try name_field.begin();
+        return switch (try name.value()) {
+            .none => |done| try name_field.advance(done),
+            .some => |found| some: {
+                var child = found;
+                const text, const read = try (try child.begin()).value();
+                context.output.* = try encoding.write_pstring(context.output.*, text, i32);
+                flags.* |= 4;
+                break :some try name_field.advance(try child.advance(read));
+            },
+        };
+    }
+
+    /// A MobEffectInstance.Details: amplifier, duration and a flag byte (1 ambient, 2 particles,
+    /// 4 icon, 8 hides another), then what it hides.
+    fn readDetails(details: wire.ItemEffectDetail.Reader, context: components.ReadContext, depth: usize) anyerror!wire.ItemEffectDetail.Reader.Done {
+        if (depth >= max_hidden) return error.InvalidComponent;
+        const level, const after_amplifier = try details.amplifier();
+        const duration, const after_duration = try after_amplifier.duration();
+        const ambient, const after_ambient = try after_duration.ambient();
+        const particles, const after_particles = try after_ambient.showParticles();
+        const icon, const after_icon = try after_particles.showIcon();
+        if (level < 0 or level > 255 or duration < -1) return error.InvalidComponent;
+        context.output.* = try encoding.write_varint(context.output.*, level);
+        context.output.* = try encoding.write_varint(context.output.*, duration);
+        if (context.output.len < 1) return error.NoSpaceLeft;
+        const flags = &context.output.*[0];
+        flags.* = @as(u8, @intFromBool(ambient)) | @as(u8, @intFromBool(particles)) << 1 | @as(u8, @intFromBool(icon)) << 2;
+        context.output.* = context.output.*[1..];
+        var hidden_field = try after_icon.hiddenEffect();
+        var hidden = try hidden_field.begin();
+        return switch (try hidden.value()) {
+            .none => |done| try hidden_field.advance(done),
+            .some => |found| some: {
+                flags.* |= 8;
+                var child = found;
+                const inner = try readDetails(try child.begin(), context, depth + 1);
+                break :some try hidden_field.advance(try child.advance(inner));
+            },
+        };
+    }
+
+    fn writePotion(packet: Potion.Writer, self: *ItemContent, context: components.WriteContext) !Potion.Writer.Done {
+        var bytes = context.value orelse return error.Corrupt;
+        if (bytes.len < 1) return error.Corrupt;
+        const flags = bytes[0];
+        bytes = bytes[1..];
+        const selected = try self.deps.packets.definition(context.protocol);
+        var potion_field = try packet.potionId();
+        const after_potion = if (flags & 1 != 0) present: {
+            const canonical, const rest = try encoding.read_varint(bytes);
+            bytes = rest;
+            const name = try game_data.snapshot.name(game_data.registry_snapshot, "minecraft:potion", std.math.cast(u32, canonical) orelse return error.Corrupt) orelse return error.Corrupt;
+            break :present try potion_field.advance(try (try potion_field.begin()).some(try selected.registryId("minecraft:potion", name)));
+        } else try potion_field.advance(try (try potion_field.begin()).none());
+        var color_field = try after_potion.customColor();
+        const after_color = if (flags & 2 != 0) present: {
+            if (bytes.len < 4) return error.Corrupt;
+            const value = std.mem.readInt(i32, bytes[0..4], .little);
+            bytes = bytes[4..];
+            break :present try color_field.advance(try (try color_field.begin()).some(value));
+        } else try color_field.advance(try (try color_field.begin()).none());
+        const count, bytes = try encoding.read_varint(bytes);
+        if (count < 0 or count > max_potion_effects) return error.Corrupt;
+        var effects = try after_color.customEffects(@intCast(count));
+        for (0..@intCast(count)) |_| {
+            const canonical, const rest = try encoding.read_varint(bytes);
+            bytes = rest;
+            const name = try game_data.snapshot.name(game_data.registry_snapshot, "minecraft:mob_effect", std.math.cast(u32, canonical) orelse return error.Corrupt) orelse return error.Corrupt;
+            const entry = (try effects.next()).?;
+            try effects.advance(try packets.nested(.{writePotionEffect}).write(entry, .{ .id = try selected.registryId("minecraft:mob_effect", name), .bytes = &bytes }));
+        }
+        const after_effects = try effects.finish();
+        var name_field = try after_effects.customName();
+        if (flags & 4 != 0) {
+            const text, const rest = try encoding.read_buffer_counted(bytes, i32);
+            bytes = rest;
+            if (bytes.len != 0) return error.Corrupt;
+            return name_field.advance(try (try name_field.begin()).some(text));
+        }
+        if (bytes.len != 0) return error.Corrupt;
+        return name_field.advance(try (try name_field.begin()).none());
+    }
+
+    const KeptEffect = struct { id: i32, bytes: *[]const u8 };
+
+    fn writePotionEffect(packet: wire.ItemPotionEffect.Writer, kept: KeptEffect) !wire.ItemPotionEffect.Writer.Done {
+        var details = try (try packet.id(kept.id)).details();
+        return details.advance(try packets.nested(.{writeDetails}).write(try details.begin(), .{ .bytes = kept.bytes, .depth = 0 }));
+    }
+
+    const KeptDetails = struct { bytes: *[]const u8, depth: usize };
+
+    fn writeDetails(packet: wire.ItemEffectDetail.Writer, kept: KeptDetails) anyerror!wire.ItemEffectDetail.Writer.Done {
+        if (kept.depth >= max_hidden) return error.Corrupt;
+        const level, const after_level = try encoding.read_varint(kept.bytes.*);
+        const duration, const after_duration = try encoding.read_varint(after_level);
+        if (after_duration.len < 1) return error.Corrupt;
+        const flags = after_duration[0];
+        kept.bytes.* = after_duration[1..];
+        const shown = try (try (try (try (try packet.amplifier(level)).duration(duration)).ambient(flags & 1 != 0)).showParticles(flags & 2 != 0)).showIcon(flags & 4 != 0);
+        var hidden_field = try shown.hiddenEffect();
+        var hidden = try hidden_field.begin();
+        if (flags & 8 == 0) return hidden_field.advance(try hidden.none());
+        var inner = try hidden.some();
+        return hidden_field.advance(try inner.advance(try packets.nested(.{writeDetails}).write(try inner.begin(), .{ .bytes = kept.bytes, .depth = kept.depth + 1 })));
     }
 };
