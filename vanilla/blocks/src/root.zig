@@ -17,7 +17,7 @@ pub const placement = @import("placement.zig");
 pub const placement_behavior = @import("placement_behavior.zig");
 pub const placement_registry = @import("placement_registry.zig");
 pub const replaceable = @import("replaceable.zig");
-pub const state_names = @import("state_names.zig");
+pub const state_names = @import("vanilla_content").state_names;
 pub const world_effects = @import("vanilla_world").world_effects;
 
 test {

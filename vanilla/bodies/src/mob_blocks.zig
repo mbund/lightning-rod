@@ -7,6 +7,7 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const Blocks = @import("vanilla_content").blocks.Blocks;
+const state_names = @import("vanilla_content").state_names;
 const shape_classes = @import("shape_classes.zig");
 
 const registry = game_data.registry;
@@ -149,7 +150,6 @@ pub const MobBlocks = struct {
     states: []State,
     block_definitions: *Blocks,
     /// Blocks by name, for tags, whose members name blocks by their place in another registry.
-    names: std.StringHashMapUnmanaged(u16) = .empty,
     /// By block, the tags read through a property, filled while tags are read.
     /// The collision class of a whole block, as stone has.
     full_cube: u16 = 0,
@@ -172,8 +172,6 @@ pub const MobBlocks = struct {
             .shaped = try allocator.alloc(u64, (registry.block_state_names.len + 63) / 64),
             .campfires = try allocator.alloc(bool, registry.blocks.len),
         };
-        try self.names.ensureTotalCapacity(allocator, @intCast(registry.blocks.len));
-        for (registry.blocks, 0..) |info, block| self.names.putAssumeCapacity(blockName(registry.blockStateName(info.default_state).?), @intCast(block));
         self.readFixed();
         const collisions = try allocator.alloc(u16, self.states.len);
         defer allocator.free(collisions);
@@ -216,7 +214,7 @@ pub const MobBlocks = struct {
         const found = tags.find(name) orelse return;
         for (tags.members(found)) |member| {
             if (member >= block_registry.entries.len) continue;
-            const block = self.names.get(block_registry.entries[member].name) orelse continue;
+            const block = state_names.block(block_registry.entries[member].name) orelse continue;
             const info = registry.blocks[block];
             @memset(states[@intCast(info.min_state) .. @as(usize, @intCast(info.max_state)) + 1], true);
         }
@@ -278,7 +276,7 @@ pub const MobBlocks = struct {
                 const tag = @field(Tag, field);
                 if (tags.find("minecraft:" ++ field)) |found| for (tags.members(found)) |member| {
                     if (member >= block_registry.entries.len) continue;
-                    const block = self.names.get(block_registry.entries[member].name) orelse continue;
+                    const block = state_names.block(block_registry.entries[member].name) orelse continue;
                     switch (tag) {
                         .trapdoors => trapdoors[block] = true,
                         .campfires => campfires[block] = true,

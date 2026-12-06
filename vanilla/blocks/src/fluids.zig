@@ -26,7 +26,7 @@ const Effects = @import("vanilla_world").world_effects.Effects;
 const assert = std.debug.assert;
 const registry = game_data.registry;
 const physics = game_data.physics;
-const state_names = @import("state_names.zig");
+const state_names = @import("vanilla_content").state_names;
 
 pub const Kind = enum(u2) { empty, water, lava };
 

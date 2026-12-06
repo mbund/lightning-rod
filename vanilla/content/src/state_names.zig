@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
-const Names = @import("vanilla_content").content_ids.Names;
+const Names = @import("content_ids.zig").Names;
 
 var states: Names = .empty;
 var blocks: Names = .empty;

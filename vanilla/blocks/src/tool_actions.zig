@@ -18,7 +18,7 @@ const ItemActions = item_actions.ItemActions;
 const Durability = @import("vanilla_items").item_properties.Durability;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Effects = @import("vanilla_world").world_effects.Effects;
-const state_names = @import("state_names.zig");
+const state_names = @import("vanilla_content").state_names;
 const Lookup = @import("lightning_rod").system.Lookup;
 
 const assert = std.debug.assert;

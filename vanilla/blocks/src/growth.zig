@@ -25,7 +25,7 @@ const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities
 
 const assert = std.debug.assert;
 const registry = game_data.registry;
-const state_names = @import("state_names.zig");
+const state_names = @import("vanilla_content").state_names;
 
 const Kind = enum(u8) { other, grass, leaves, sugar_cane };
 
