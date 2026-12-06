@@ -2299,17 +2299,25 @@ pub const Streaming = struct {
     /// What a client in a test or a bench does with a packet it takes: acknowledges each batch
     /// of chunks it closes, as fast as it comes.
     pub fn clientsTook(self: *Streaming, taken: sessions.Service.Taken) void {
+        // The packet id that closes a batch, a varint and all the two share, written once for each
+        // protocol met: every packet goes past this, to every recipient.
+        var buffer: [16]u8 = undefined;
+        var protocol: ?i32 = null;
+        var closing_id: []const u8 = &.{};
         var pieces = sessions.Pieces.ofBytes(taken.bytes, taken.meta.pieces);
         while (pieces.next()) |bytes| {
             var recipients = taken.recipients.iterator();
             while (recipients.next()) |handle| {
                 const player = &self.deps.players.records[handle.index];
-                var buffer: [16]u8 = undefined;
-                const closing = self.deps.packets.writePacket(writeBatchFinished, player.protocol, &buffer, .{0}) catch continue;
-                // The packet id, a varint, is all the two share.
-                var last: usize = 0;
-                while (closing[last] & 0x80 != 0) last += 1;
-                if (bytes.len > last and std.mem.eql(u8, bytes[0 .. last + 1], closing[0 .. last + 1])) player.batches_received +%= 1;
+                if (protocol != player.protocol) {
+                    const closing = self.deps.packets.writePacket(writeBatchFinished, player.protocol, &buffer, .{0}) catch continue;
+                    var last: usize = 0;
+                    while (closing[last] & 0x80 != 0) last += 1;
+                    closing_id = closing[0 .. last + 1];
+                    protocol = player.protocol;
+                }
+                // The first byte rules out nearly every packet without a call.
+                if (bytes.len >= closing_id.len and bytes[0] == closing_id[0] and std.mem.eql(u8, bytes[0..closing_id.len], closing_id)) player.batches_received +%= 1;
             }
         }
     }
