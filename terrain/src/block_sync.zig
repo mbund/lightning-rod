@@ -56,6 +56,10 @@ pub const BlockSynchronization = struct {
         /// states were requested with the column delivery they correct.
         near_eye: chunks.Section = .{ .world = 0, .x = 0, .y = 0, .z = 0 },
         near: [27]Near = @splat(.{}),
+        /// Streaming's near revision for the player when its near sections were last gone through,
+        /// while that pass settled them: until the eye or the revision moves, it would change nothing.
+        near_revision: u64 = 0,
+        near_settled: bool = false,
 
         const Near = struct { section: chunks.Section = .{ .world = 0, .x = 0, .y = 0, .z = 0 }, delivery: u32 = 0, valid: bool = false };
 
@@ -406,8 +410,27 @@ pub const BlockSynchronization = struct {
             if (!std.meta.eql(observer.near_eye, eye)) {
                 observer.near = remapNear(&observer.near, eye);
                 observer.near_eye = eye;
+                observer.near_settled = false;
             }
-            const dimension = (self.deps.worlds.get(view.world) orelse continue).dimension;
+            const revision = streaming.nearRevision(index);
+            if (observer.near_settled and observer.near_revision == revision) {
+                // What a pass reads moves only with the revision: one now must find nothing to do.
+                if (@import("builtin").mode == .debug) assert(!try self.nearSections(index, view, observer, eye, false));
+                continue;
+            }
+            _ = try self.nearSections(index, view, observer, eye, true);
+            observer.near_revision = revision;
+            observer.near_settled = true;
+        }
+    }
+
+    /// Goes through a player's near sections, requesting the true states of those a delivery
+    /// left filler in. Whether any was due; checking only, nothing is asked or kept.
+    fn nearSections(self: *BlockSynchronization, index: usize, view: Streaming.View, observer: *Observer, eye: chunks.Section, comptime apply: bool) !bool {
+        const streaming = self.deps.streaming;
+        var due = false;
+        {
+            const dimension = (self.deps.worlds.get(view.world) orelse return false).dimension;
             // By column, each found once for its three sections: a section delivered as it was
             // last looked at is passed over before anything else is asked of it.
             for (0..9) |column_cell| {
@@ -425,6 +448,8 @@ pub const BlockSynchronization = struct {
                     const offset = section.y - dimension.minimumSection();
                     if (offset < 0 or offset >= dimension.sectionCount()) continue;
                     if (!near.ready or near.occluded & (@as(u32, 1) << @intCast(offset)) != 0) continue;
+                    due = true;
+                    if (!apply) continue;
                     slot.* = .{ .section = section, .delivery = near.delivery, .valid = true };
                     var cells: [64]u64 = undefined;
                     switch (try self.hullCells(index, section, &cells)) {
@@ -435,6 +460,7 @@ pub const BlockSynchronization = struct {
                 }
             }
         }
+        return due;
     }
 
     /// The cells of `section` delivered terrain holds filler in, judged like the bake from the
@@ -1259,6 +1285,8 @@ test "block publication waits for visibility from the same completed tick" {
     var service: sessions.Service = undefined;
     service.epoch = .init(2);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.epoch = 0;
     var published: BlockSynchronization.Published = .{
         .changes = try BlockSynchronization.Changes.init(allocator, 1, 1, 1),

@@ -693,6 +693,10 @@ pub const Streaming = struct {
     provisional: []bool,
     /// Completed chunk packets per column slot. Hull corrections follow each delivery.
     column_deliveries: []u32,
+    /// By player, a count that rises whenever anything block sync reads of its near columns may
+    /// have changed: what was sent, delivered, stale or occluded, and where its stream is. Never
+    /// reset, so a count seen once is never seen again for other state.
+    near_revisions: []u64,
     /// The ticks seen as each column was last delivered, which tells whether the tick's view of
     /// what players hold had it: see `deliveredBy`.
     delivered_at: []u64,
@@ -897,6 +901,8 @@ pub const Streaming = struct {
         @memset(provisional, false);
         const column_deliveries = try allocator.alloc(u32, occluded.len);
         @memset(column_deliveries, 0);
+        const near_revisions = try allocator.alloc(u64, streams.len);
+        @memset(near_revisions, 0);
         const delivered_at = try allocator.alloc(u64, occluded.len);
         @memset(delivered_at, 0);
         const biome_disclosed = try allocator.alloc(u32, occluded.len);
@@ -942,6 +948,7 @@ pub const Streaming = struct {
             .disclosed = disclosed,
             .provisional = provisional,
             .column_deliveries = column_deliveries,
+            .near_revisions = near_revisions,
             .delivered_at = delivered_at,
             .painted = try allocator.dupe(u32, stale),
             .biome_disclosed = biome_disclosed,
@@ -1506,6 +1513,7 @@ pub const Streaming = struct {
             if (geometry_overflow) {
                 @memset(self.stale, std.math.maxInt(u32));
                 @memset(self.occluded, std.math.maxInt(u32));
+                for (self.near_revisions) |*revision| revision.* +%= 1;
                 self.dirty_words.setRangeValue(.{ .start = 0, .end = self.sent.len }, true);
                 for (self.background_players.values()) |index| {
                     self.occupied_players.insert(index);
@@ -1658,6 +1666,7 @@ pub const Streaming = struct {
                     @memset(self.refresh_bits[index * self.grid.words ..][0..self.grid.words], 0);
                     @memset(self.sent[index * self.grid.words ..][0..self.grid.words], 0);
                     @memset(self.biome_disclosed[index * columns ..][0..columns], 0);
+                    self.touch(index);
                     self.light_receipts.reset(index * columns, columns);
                     self.refreshReady(index);
                     self.dirty_words.setRangeValue(.{ .start = index * self.grid.words, .end = (index + 1) * self.grid.words }, true);
@@ -1675,6 +1684,7 @@ pub const Streaming = struct {
                     // Columns stay loaded until they leave the client storage, not the delivery radius.
                     stream.departing = .resized(stream.center, self.deliveryFor(stream.view_distance), center, self.deliveryFor(view_distance));
                     stream.setup = .unloading;
+                    self.touch(index);
                 }
 
                 if (stream.setup == .unloading) {
@@ -1692,6 +1702,7 @@ pub const Streaming = struct {
                         self.moveCenter(index, stream.target, stream.target_view_distance);
                         self.updateAudience(index);
                         stream.setup = .center;
+                        self.touch(index);
                     } else {
                         progressed = try self.unloadBatch(index) or progressed;
                         continue;
@@ -1712,6 +1723,7 @@ pub const Streaming = struct {
                     };
                     stream.setup = .streaming;
                     self.publication_players.insert(index);
+                    self.touch(index);
                     progressed = true;
                     setup_progress = true;
                     continue;
@@ -2201,6 +2213,7 @@ pub const Streaming = struct {
                 self.stale[slot] = 0;
                 self.disclosed[slot] = item.disclosure & ((@as(u32, 1) << @intCast(self.streams[handle.index].section_count)) - 1);
                 self.column_deliveries[slot] +%= 1;
+                self.touch(handle.index);
                 self.delivered_at[slot] = self.ticks_seen;
                 self.clearRefresh(handle.index, item.at);
                 self.markSent(handle.index, item.at, true);
@@ -2798,6 +2811,7 @@ pub const Streaming = struct {
             if (self.views[index].handle == null) {
                 self.streams[index] = .{};
                 @memset(self.sent[index * self.grid.words ..][0..self.grid.words], 0);
+                self.touch(index);
                 self.dirty_words.setRangeValue(.{ .start = index * self.grid.words, .end = (index + 1) * self.grid.words }, true);
                 self.background_players.remove(index);
                 self.occupied_players.remove(index);
@@ -3115,6 +3129,7 @@ pub const Streaming = struct {
         if (self.occluded[slot] == value) return;
         self.occluded[slot] = value;
         self.dirty_words.set(self.sentIndex(index, at).word);
+        self.touch(index);
     }
 
     fn restoreSections(self: *Streaming, index: usize, at: Position, visible: u32) void {
@@ -3126,6 +3141,7 @@ pub const Streaming = struct {
         if (restored == 0) return;
         self.occluded[slot] &= ~restored;
         self.dirty_words.set(self.sentIndex(index, at).word);
+        self.touch(index);
         assert(self.occluded[slot] & known == 0);
     }
 
@@ -3716,6 +3732,7 @@ pub const Streaming = struct {
         @memcpy(bits, self.pending_scratch);
         stream.center = center;
         stream.view_distance = view_distance;
+        self.touch(index);
         stream.cursor = 0;
         var arrivals = chunk_horizon.Difference.resized(center, radius, previous, previous_radius);
         while (arrivals.next()) |at| self.scheduleColumn(index, at);
@@ -3800,6 +3817,7 @@ pub const Streaming = struct {
         const offset = section.y - stream.minimum_section;
         assert(offset >= 0 and offset < stream.section_count);
         self.stale[self.columnIndex(index, at)] |= @as(u32, 1) << @intCast(offset);
+        self.touch(index);
     }
 
     pub fn sectionVisible(self: *const Streaming, index: usize, section: chunks.Section) bool {
@@ -3807,6 +3825,15 @@ pub const Streaming = struct {
         const offset = section.y - dimension.dimension.minimumSection();
         if (offset < 0 or offset >= dimension.dimension.sectionCount()) return false;
         return self.occludedMask(index, .{ .x = section.x, .z = section.z }) & (@as(u32, 1) << @intCast(offset)) == 0;
+    }
+
+    fn touch(self: *Streaming, index: usize) void {
+        self.near_revisions[index] +%= 1;
+    }
+
+    /// What block sync compares to know nothing it reads of a player's near columns changed.
+    pub fn nearRevision(self: *const Streaming, index: usize) u64 {
+        return self.near_revisions[index];
     }
 
     fn markSent(self: *Streaming, index: usize, at: Position, value: bool) void {
@@ -3827,6 +3854,7 @@ pub const Streaming = struct {
         }
         self.sent[slot.word] = (self.sent[slot.word] & ~slot.mask) | (slot.mask * @intFromBool(value));
         self.dirty_words.set(slot.word);
+        self.touch(index);
     }
 
     fn writeUnload(packet: wire_1_21_5.play.toClient.packet_unload_chunk.Writer, at: Position) ![]u8 {
@@ -3881,6 +3909,8 @@ test "visibility metadata batches respect background capacity and release leases
         const catalog = try worlds.Worlds.allocate(allocator, .{ .maximum = 1 });
         const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 24 } });
         var streaming: Streaming = undefined;
+        var near_revisions: [64]u64 = @splat(0);
+        streaming.near_revisions = &near_revisions;
         streaming.cpu = .{};
         streaming.deps.chunks = terrain;
         streaming.chunk_client = try terrain.client(.{ .name = "streaming", .sections = capacity });
@@ -3981,6 +4011,8 @@ test "stored topology supplies adjacent mixed sections without decoding block gr
     for (summaries) |summary| try std.testing.expectEqual(@as(u32, 1), summary.prefixed);
     terrain.cache.backend.store.bases.invalidate(&keys[0]);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.cpu = .{};
     streaming.deps.chunks = terrain;
     streaming.chunk_client = try terrain.client(.{ .name = "streaming", .sections = 24 });
@@ -4139,6 +4171,8 @@ test "light receipts advance only for admitted recipients and reset on column un
     var masks: [4][18]u32 = @splat(@splat(0));
     var provisional: [18]bool = @splat(false);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.deps.players = &subjects;
     streaming.config = .{};
     streaming.light_receipts = .{ .entries = &receipts, .rules = @splat(1) };
@@ -4189,6 +4223,8 @@ test "debug snapshots copy actual disclosure and reject reused connection identi
     var refresh = [_]u64{0};
     var slots = [_]streaming_debug.Slot{.{ .handle = handle, .world = 3, .life = 2, .requested = true }};
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{ .occlusion = false };
     streaming.deps = .{ .metrics = undefined, .players = &subjects, .chunks = undefined, .sessions = undefined, .packets = undefined, .worlds = undefined, .lighting = undefined, .blocks = undefined };
     streaming.views = &views;
@@ -4229,6 +4265,8 @@ test "debug snapshots copy actual disclosure and reject reused connection identi
 test "cover biomes come from disclosed world data and never from hidden biome arrays" {
     var sources: [1]Streaming.Source = @splat(.{});
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.sources = &sources;
     const secret: [64]u16 = @splat(37);
@@ -4257,6 +4295,8 @@ test "biome padding checks only adjacent disclosed columns and excludes stale or
     var stale: [columns * 2]u32 = @splat(0);
     var sent: [2]u64 = @splat(0);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.deps.players = &subjects;
     streaming.streams = &streams;
@@ -4288,6 +4328,8 @@ test "biome padding checks only adjacent disclosed columns and excludes stale or
 test "opaque observers receive their collision sections without exposing distant sections" {
     var views = [_]Streaming.View{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 772, .life = 1, .ready = true, .center = .{ .x = 1, .z = 1 }, .eye_min = .{ 20, -8, 20 }, .eye_max = -7 }};
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.views = &views;
     const column: section_visibility_world.Column = .{ .world = 0, .x = 1, .z = 1, .minimum = -4 };
     try std.testing.expectEqual(@as(u32, 1 << 3), streaming.collisionMask(0, column, 24));
@@ -4314,6 +4356,8 @@ test "frontier debug toggles rebuild stopping metadata and restore painted secti
     var occluded = [_]u32{0};
     var refresh = [_]u64{0};
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.deps.players = &subjects;
     streaming.views = &views;
@@ -4406,6 +4450,8 @@ test "occupied terrain bypasses occlusion readiness and follows vertical movemen
     var occluded: [9]u32 = @splat(std.math.maxInt(u32));
     var stale: [9]u32 = @splat(0);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.deps.players = &subjects;
     streaming.views = &views;
@@ -4444,6 +4490,8 @@ test "occupied terrain bypasses occlusion readiness and follows vertical movemen
 test "teleports wait for the matching destination terrain without waiting for confirmation" {
     var streams = [_]Streaming.Snapshot{.{ .generation = 7, .life = 3 }};
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.visibility.streams = &streams;
     var player: players.Players.Player = .{
         .handle = .{ .index = 0, .generation = 7 },
@@ -4489,6 +4537,8 @@ test "releases whose chunk and light packets come out alike share a family" {
     defer arena.deinit();
     var selected = try packets.protocols.Default.init(arena.allocator());
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.delivery_catalog = try chunk_encoding.Workspace.initDeliveryCatalog(arena.allocator(), &selected.values);
     streaming.families = @splat(null);
     // 1.21.6 and 1.21.8 number blocks alike, as do 1.21.9 and 1.21.11; 26.1 adds fluid counts
@@ -4526,6 +4576,8 @@ test "chunk audiences respect source readiness retained state and initial center
     var sent = refresh;
     var recipients: [Streaming.batch_max * 2]sessions.Handle = undefined;
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.deps = .{ .metrics = undefined, .players = &subjects, .chunks = undefined, .sessions = undefined, .packets = undefined, .worlds = undefined, .lighting = undefined, .blocks = undefined };
     streaming.streams = &streams;
@@ -4651,6 +4703,8 @@ test "independent sources share only matching column disclosure and retained sta
     var disclosed: [18]u32 = @splat(0);
     var biomes: [18]u32 = @splat(0);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.deps.players = &subjects;
     streaming.grid = .init(streaming.deliveryRadius() * 2 + 1);
@@ -4708,6 +4762,8 @@ test "visibility restores unchanged delivered sections without authorizing stale
     disclosed[0] = 7;
     stale[0] = 2;
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.deps = .{ .metrics = undefined, .players = &subjects, .chunks = undefined, .sessions = undefined, .packets = undefined, .worlds = undefined, .lighting = undefined, .blocks = undefined };
     streaming.sent = &sent;
@@ -4759,6 +4815,8 @@ test "leaving spectator schedules source preparation after fully disclosed terra
     var refresh = [_]u64{0};
     var sent = [_]u64{(1 << count) - 1};
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.geometry = try .init(arena.allocator(), .{ .columns = 25, .views = 1, .radius = 2 });
     streaming.deps = .{ .metrics = undefined, .players = &subjects, .chunks = undefined, .sessions = undefined, .packets = undefined, .worlds = undefined, .lighting = undefined, .blocks = undefined };
@@ -4822,6 +4880,8 @@ test "completed visibility refreshes resolve known columns in one batch and reta
     var hidden: [9]u32 = @splat(15);
     var stale: [9]u32 = @splat(0);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.deps.players = &subjects;
     streaming.config = .{};
     streaming.streams = &streams;
@@ -4897,6 +4957,8 @@ test "completed leading columns bypass a pending center whose collision terrain 
     var hidden: [columns]u32 = @splat(0);
     var stale: [columns]u32 = @splat(0);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.deps.players = &subjects;
     streaming.config = .{};
     streaming.streams = &streams;
@@ -4958,6 +5020,8 @@ test "circular arrivals remain pending until accepted while visibility is unavai
     var refresh: [words]u64 = @splat(0);
     var sent: [words]u64 = @splat(std.math.maxInt(u64));
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.deps.players = &subjects;
     streaming.config = .{ .prefetch = prefetch, .occlusion = true };
     streaming.streams = &streams;
@@ -5013,6 +5077,8 @@ test "observer collision disclosure changes even when world visibility masks agr
     var stale: [25]u32 = @splat(0);
     var occluded: [25]u32 = @splat(std.math.maxInt(u32));
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.deps.players = &subjects;
     streaming.config = .{};
     streaming.streams = &streams;
@@ -5050,6 +5116,8 @@ test "unchanged visibility preserves pending delivery without rescanning the hor
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     var streams = [_]Streaming.Stream{.{ .setup = .streaming, .cursor = 7, .visibility_revision = 3 }};
     var pending = [_]u64{1 << 7};
     streaming.streams = &streams;
@@ -5071,6 +5139,8 @@ test "pending column ranks prioritize nearby work and survive source revalidatio
     var refresh = [_]u64{0};
     var sent = [_]u64{(1 << count) - 1};
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.deps.players = &subjects;
     streaming.config = .{ .occlusion = false };
     streaming.streams = &streams;
@@ -5194,6 +5264,8 @@ test "region refresh keeps completed section visibility and block delivery until
         .dirty_streams = try .init(allocator, 1),
     };
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.deps = .{ .metrics = undefined, .players = &subjects, .chunks = undefined, .sessions = undefined, .packets = undefined, .worlds = undefined, .lighting = undefined, .blocks = undefined };
     streaming.native_io = std.testing.io;
@@ -5253,6 +5325,8 @@ test "movement inside a source section reuses visibility and crossing its bounda
     var refresh = [_]u64{0};
     var sent = [_]u64{(1 << 25) - 1};
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{};
     streaming.geometry = try .init(arena.allocator(), .{ .columns = 25, .views = 1, .radius = 2 });
     setVisibilitySnapshot(&streaming.geometry, 0, &origin, 4, 1, 2, 1);
@@ -5300,6 +5374,8 @@ test "moving the delivery center remaps pending ranks and schedules only circula
     var scratch: [words]u64 = undefined;
     var sent: [words]u64 = @splat(0);
     var streaming: Streaming = undefined;
+    var near_revisions: [64]u64 = @splat(0);
+    streaming.near_revisions = &near_revisions;
     streaming.config = .{ .occlusion = false };
     streaming.deps.players = &subjects;
     streaming.streams = &streams;
