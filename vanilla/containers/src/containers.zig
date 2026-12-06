@@ -166,8 +166,8 @@ pub const Containers = struct {
     rewards: records.Cache,
     reward_amounts: []i32,
     reward_ids: [][32]u8,
-    /// The rewards by id: indices into `reward_ids`, sorted by the id each names.
-    reward_order: []u32 = &.{},
+    /// The rewards by the id each name hashes to.
+    reward_index: lightning_rod.system.Lookup([32]u8) = .{},
     reward_epoch: u64 = 0,
     furnace_pool: Pages.Pool,
     active: Pages.Array(Resident),
@@ -196,22 +196,17 @@ pub const Containers = struct {
         const allocator = memory.allocator();
         const amounts = try allocator.alloc(i32, self.deps.furnaces.table.cooking_names.len + 1);
         const ids = try allocator.alloc([32]u8, self.deps.furnaces.table.cooking_names.len);
-        const order = try allocator.alloc(u32, ids.len);
-        for (self.deps.furnaces.table.cooking_names, ids, order, 0..) |name, *identity, *at, index| {
+        var index = try lightning_rod.system.Lookup([32]u8).init(allocator, ids.len);
+        for (self.deps.furnaces.table.cooking_names, ids, 0..) |name, *identity, at| {
             std.crypto.hash.Blake3.hash(name, identity, .{});
-            at.* = @intCast(index);
+            index.put(identity.*, @intCast(at));
         }
-        std.sort.pdq(u32, order, ids, struct {
-            fn before(names: [][32]u8, a: u32, b: u32) bool {
-                return std.mem.order(u8, &names[a], &names[b]) == .lt;
-            }
-        }.before);
-        if (order.len > 1) for (order[1..], order[0 .. order.len - 1]) |at, previous| assert(!std.mem.eql(u8, &ids[at], &ids[previous]));
+        try index.seal();
         self.content_memory.deinit();
         self.content_memory = memory;
         self.reward_amounts = amounts;
         self.reward_ids = ids;
-        self.reward_order = order;
+        self.reward_index = index;
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Containers {
@@ -389,7 +384,7 @@ pub const Containers = struct {
             for (entries[0..batch.count]) |entry| {
                 if (entry.key_len != 48 or entry.value_len != 16) return error.CorruptFurnace;
                 if (!std.mem.eql(u8, entry.key[0..16], &prefix)) break :scan;
-                const selected = self.rewardOf(entry.key[16..48]);
+                const selected: ?usize = if (self.reward_index.get(entry.key[16..48].*)) |at| at else null;
                 const index = selected orelse self.reward_ids.len;
                 const total_count = std.mem.readInt(u32, entry.value[0..4], .little);
                 const count = std.mem.readInt(u32, entry.value[4..8], .little);
@@ -439,19 +434,6 @@ pub const Containers = struct {
     pub fn watchOf(self: *const Containers, owner: u128) ?usize {
         for (self.watches, 0..) |entry, index| if (entry.users != 0 and entry.owner == owner) return index;
         return null;
-    }
-
-    /// A cooking reward by the id its name hashes to.
-    fn rewardOf(self: *const Containers, identity: *const [32]u8) ?usize {
-        const Sought = struct { ids: []const [32]u8, identity: *const [32]u8 };
-        const sought: Sought = .{ .ids = self.reward_ids, .identity = identity };
-        const at = std.sort.lowerBound(u32, self.reward_order, sought, struct {
-            fn order(key: Sought, index: u32) std.math.Order {
-                return std.mem.order(u8, key.identity, &key.ids[index]);
-            }
-        }.order);
-        if (at == self.reward_order.len or !std.mem.eql(u8, identity, &self.reward_ids[self.reward_order[at]])) return null;
-        return self.reward_order[at];
     }
 
     fn watch(self: *Containers, owner: u128, player: bool, count: usize) usize {

@@ -81,11 +81,11 @@ pub const RecipeBook = struct {
     displays: []const book_packets.Display,
     available: [protocols.implementations.len][]bool,
     availability_ready: bool = false,
-    names: std.StringHashMapUnmanaged(u32) = .empty,
+    names: lightning_rod.system.Lookup([]const u8) = .{},
     identities: [][32]u8,
-    identity_index: std.AutoHashMapUnmanaged([32]u8, usize) = .empty,
-    criterion_index: std.AutoHashMapUnmanaged([32]u8, usize) = .empty,
-    rule_index: std.AutoHashMapUnmanaged([32]u8, usize) = .empty,
+    identity_index: lightning_rod.system.Lookup([32]u8) = .{},
+    criterion_index: lightning_rod.system.Lookup([32]u8) = .{},
+    rule_index: lightning_rod.system.Lookup([32]u8) = .{},
 
     pub const allocate = init;
 
@@ -132,10 +132,6 @@ pub const RecipeBook = struct {
         if (self.config.state_bytes < maximum_state) return error.InvalidRecipeBookCapacity;
         var next = self.*;
         next.availability_ready = false;
-        next.names = .empty;
-        next.identity_index = .empty;
-        next.criterion_index = .empty;
-        next.rule_index = .empty;
         next.flags = try allocator.alloc(u8, try std.math.mul(usize, self.states.len, recipes.len));
         next.progress = try allocator.alloc(bool, try std.math.mul(usize, self.states.len, rules.criteria.len));
         next.awarded = try allocator.alloc(bool, try std.math.mul(usize, self.states.len, rules.rules.len));
@@ -145,25 +141,22 @@ pub const RecipeBook = struct {
         @memset(next.flags, 0);
         @memset(next.progress, false);
         @memset(next.awarded, false);
-        try next.names.ensureTotalCapacity(allocator, @intCast(recipes.len));
-        try next.identity_index.ensureTotalCapacity(allocator, @intCast(recipes.len));
-        try next.criterion_index.ensureTotalCapacity(allocator, @intCast(rules.criteria.len));
-        try next.rule_index.ensureTotalCapacity(allocator, @intCast(rules.rules.len));
+        next.names = try .init(allocator, recipes.len);
+        next.identity_index = try .init(allocator, recipes.len);
+        next.criterion_index = try .init(allocator, rules.criteria.len);
+        next.rule_index = try .init(allocator, rules.rules.len);
         for (recipes, next.identities, next.displays, 0..) |recipe, *identity, display, index| {
             if (display.base_bytes + 16 > self.config.packet_bytes) return error.RecipeDisplayTooLarge;
-            next.names.putAssumeCapacityNoClobber(recipe.name, @intCast(index));
+            next.names.put(recipe.name, @intCast(index));
             std.crypto.hash.Blake3.hash(recipe.name, identity, .{});
-            assert(!next.identity_index.contains(identity.*));
-            next.identity_index.putAssumeCapacityNoClobber(identity.*, index);
+            next.identity_index.put(identity.*, @intCast(index));
         }
-        for (rules.criteria, 0..) |criterion, index| {
-            assert(!next.criterion_index.contains(criterion.identity));
-            next.criterion_index.putAssumeCapacityNoClobber(criterion.identity, index);
-        }
-        for (rules.rules, 0..) |rule, index| {
-            assert(!next.rule_index.contains(rule.identity));
-            next.rule_index.putAssumeCapacityNoClobber(rule.identity, index);
-        }
+        for (rules.criteria, 0..) |criterion, index| next.criterion_index.put(criterion.identity, @intCast(index));
+        for (rules.rules, 0..) |rule, index| next.rule_index.put(rule.identity, @intCast(index));
+        try next.names.seal();
+        try next.identity_index.seal();
+        try next.criterion_index.seal();
+        try next.rule_index.seal();
         for (&next.available) |*values| values.* = try allocator.alloc(bool, recipes.len);
         next.content_memory = memory;
         self.content_memory.deinit();
