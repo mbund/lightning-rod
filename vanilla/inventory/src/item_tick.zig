@@ -99,6 +99,44 @@ pub const ItemTick = struct {
         return .init(ItemTick, self, ItemEntities.kinds, 1);
     }
 
+    /// ServerExplosion.hurtEntities for the item in a slot: ItemEntity.hurtServer, which may
+    /// destroy it, then Entity.push, which its clients are sent as an impulse.
+    pub fn explode(self: *ItemTick, at: u32, damage: hazards_module.Damage, amount: f32, push: [3]f64) !void {
+        const dropped = self.deps.dropped;
+        const entity = dropped.deps.entities.directory.entry(at).id;
+        const view = try dropped.readAt(at);
+        var metadata = view.metadata;
+        if (!metadata.alive) return;
+        const body = view.body;
+        var subject: hazards_module.Subject = .{
+            .world = body.world,
+            .position = body.position,
+            .old_position = body.position,
+            .velocity = body.velocity,
+            .on_ground = metadata.on_ground,
+            .fire_ticks = metadata.fire_ticks,
+            .ticks_frozen = metadata.ticks_frozen,
+            .health = metadata.health,
+            .slot = ItemEntities.slot(body),
+        };
+        _ = try self.hazards.hurt(&subject, damage, amount);
+        metadata.health = subject.health;
+        if (subject.removed) {
+            const held = try self.deps.inventories.get(ItemEntities.slot(body));
+            const removed = try self.deps.inventories.set(ItemEntities.slot(body), held.revision, null);
+            assert(removed);
+            try dropped.retire(entity, body, &metadata);
+            return;
+        }
+        var pushed = body;
+        for (&pushed.velocity, push) |*axis, added| axis.* += added;
+        // Hurt, it sends its velocity again, and pushed it has an impulse that does too.
+        metadata.revision += 1;
+        if (dropped.track_sync) dropped.needs_sync.insert(at);
+        try dropped.putAt(entity, at, metadata);
+        try dropped.moveAt(entity, at, body, pushed);
+    }
+
     /// Sleepers an edit could change wake on the next tick to look again: the block they rest on
     /// may be gone, and they fall on their own tick of four.
     fn blocksChanged(self: *ItemTick, batch: Batch) !void {

@@ -25,7 +25,7 @@ const JavaRandom = bodies.java_random.JavaRandom;
 const assert = std.debug.assert;
 
 /// The damage that reaches items, by what vanilla names it.
-pub const Damage = enum { cactus, in_fire, campfire, sweet_berry_bush, lava, hot_floor, on_fire };
+pub const Damage = enum { cactus, in_fire, campfire, sweet_berry_bush, lava, hot_floor, on_fire, explosion, player_explosion };
 
 /// A dropped item through its tick: its body and what of its metadata hazards change.
 pub const Subject = struct {
