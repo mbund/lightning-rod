@@ -296,7 +296,7 @@ pub const Replication = struct {
     }
 
     const Work = enum { updates, interested, audience };
-    const Scratch = enum { changed, movement_changed, head_changed, flags_changed, connected, spatial_changed, ready_observers, selected, nearby, difference, listed, lifecycle_remove_entity, lifecycle_remove_player, lifecycle_add_player, lifecycle_mode, lifecycle_chat, lifecycle_spawn, spawned, eligible, retry, previous, members, force, candidates, outstanding, group, delivered, failed, displaced, filtered, entity_audience, terrain_changed, unspawned };
+    const Scratch = enum { changed, movement_changed, head_changed, flags_changed, connected, spatial_changed, ready_observers, selected, nearby, difference, listed, lifecycle_remove_entity, lifecycle_remove_player, lifecycle_add_player, lifecycle_mode, lifecycle_chat, lifecycle_spawn, spawned, eligible, retry, previous, members, force, candidates, outstanding, holding, group, delivered, failed, displaced, filtered, entity_audience, terrain_changed, unspawned };
 
     fn workMask(self: *const Replication, index: usize, comptime kind: Work) bit_sets.Set {
         assert(index < self.subjects.len);
@@ -721,6 +721,10 @@ pub const Replication = struct {
                 candidates.intersect(eligible.view(), if (changed_phase.view().contains(index)) watching else force.view());
                 const outstanding = self.temp(.outstanding);
                 outstanding.clear();
+                // Those who hold this phase as it is now, though off the shared baseline: they join it
+                // as if sent it, so a subject they all hold goes back to the shared path.
+                const holding = self.temp(.holding);
+                holding.clear();
                 var selecting = candidates.view().iterator();
                 while (selecting.next()) |other| {
                     const observer = players.records[other];
@@ -733,7 +737,10 @@ pub const Replication = struct {
                         .head => seen.value.head == null or seen.value.head.? != yaw,
                         .flags => seen.value.flags == null or !std.meta.eql(seen.value.flags.?, self.subjects[index].flags),
                     };
-                    if (!needed) continue;
+                    if (!needed) {
+                        holding.insert(other);
+                        continue;
+                    }
                     outstanding.insert(other);
                     const absolute = phase == .movement and (!known or !relative(position, seen.value.position));
                     const group: Group = .{
@@ -746,6 +753,7 @@ pub const Replication = struct {
                     targets[target_count] = .{ .group = group, .handle = observer.handle.? };
                     target_count += 1;
                 }
+                self.advance(index, phase, holding.view());
                 // lint: stable sort, ties keep the observers' order and a group may hold every player.
                 if (!uniform) std.mem.sort(Target, targets[0..target_count], {}, Target.less);
                 var start: usize = 0;
