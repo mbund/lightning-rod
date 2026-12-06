@@ -188,6 +188,11 @@ const Options = struct {
     tnt_cube: usize = 0,
     /// Primed TNT stacked in one spot of water each TNT interval, as a cannon fires.
     tnt_stack: usize = 0,
+    /// The fuse the stacked TNT is lit with.
+    tnt_fuse: i16 = 1,
+    /// Arrows thrown up over the stack each TNT interval, for its blast to push as an arrow
+    /// cannon's does.
+    cannon_arrows: usize = 0,
 };
 
 const EditLayout = enum { cluster, spread };
@@ -208,6 +213,26 @@ fn volley(simulation: *Simulation, world: u32, count: usize, round: usize) !void
             .world = world,
             .position = .{ 8.5, 72, 8.5 },
             .velocity = projectiles.aim(direction, 1.2, 1.0),
+            .owner = .{ .player = 0 },
+            .stack = .{ .item = arrow, .count = 1 },
+            .pickup = .disallowed,
+        });
+    }
+}
+
+/// Arrows thrown up over a cannon's pool in a ring, to come down on it while its stack is lit.
+fn cannonVolley(simulation: *Simulation, world: u32, count: usize, round: usize) !void {
+    const projectiles = simulation.get(vanilla.Projectiles);
+    const arrow = try simulation.get(vanilla.Items).define("minecraft:arrow");
+    for (0..count) |index| {
+        if (index % 64 == 63) try simulation.get(vanilla.Entities).settle();
+        const turn = @as(f64, @floatFromInt(index + round * 7)) * 2.399963;
+        const out = 0.1 + @as(f64, @floatFromInt(index % 5)) * 0.05;
+        try projectiles.launch(.{
+            .kind = .arrow,
+            .world = world,
+            .position = .{ @as(f64, @floatFromInt(stack_spot[0])) + 0.5, @as(f64, @floatFromInt(stack_spot[1])) + 2.5, @as(f64, @floatFromInt(stack_spot[2])) + 0.5 },
+            .velocity = .{ @cos(turn) * out, 0.7, @sin(turn) * out },
             .owner = .{ .player = 0 },
             .stack = .{ .item = arrow, .count = 1 },
             .pickup = .disallowed,
@@ -770,10 +795,15 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             if ((options.tnt > 0 or options.tnt_stack > 0) and tick % options.tnt_interval == 0) {
                 const tnt = simulation.get(vanilla.Tnt);
                 for (0..options.tnt) |index| _ = try tnt.spawn(.{ .world = spawn_world, .position = tntSpot(tnt_rounds * options.tnt + index), .fuse = 1 });
+                // Every other round the arrows come after the stack in the tick order: its blast
+                // meets them before their turns, the rest after.
+                const arrows_first = tnt_rounds % 2 == 0;
+                if (options.cannon_arrows > 0 and arrows_first) try cannonVolley(simulation, spawn_world, options.cannon_arrows, tnt_rounds);
                 for (0..options.tnt_stack) |index| {
                     if (index % 64 == 63) try simulation.get(vanilla.Entities).settle();
-                    _ = try tnt.spawn(.{ .world = spawn_world, .position = .{ @as(f64, @floatFromInt(stack_spot[0])) + 0.5, @floatFromInt(stack_spot[1]), @as(f64, @floatFromInt(stack_spot[2])) + 0.5 }, .fuse = 1 });
+                    _ = try tnt.spawn(.{ .world = spawn_world, .position = .{ @as(f64, @floatFromInt(stack_spot[0])) + 0.5, @floatFromInt(stack_spot[1]), @as(f64, @floatFromInt(stack_spot[2])) + 0.5 }, .fuse = options.tnt_fuse });
                 }
+                if (options.cannon_arrows > 0 and !arrows_first) try cannonVolley(simulation, spawn_world, options.cannon_arrows, tnt_rounds);
                 tnt_rounds += 1;
             }
             if (options.item_checkpoints > 0 and tick % options.item_checkpoints == 0) {
@@ -814,7 +844,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     try writer.print("{s: <10} {d: >7} {d: >7} {d: >11.2} {d: >11.2} {d: >11.2} {d: >10.2} {d: >12.2}\n", .{ @tagName(mode), count, maximum, @as(f64, @floatFromInt(cpus[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(walls[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(tick_ns)) / 1000, @as(f64, @floatFromInt(packets)) / @as(f64, @floatFromInt(ticks)), @as(f64, @floatFromInt(recipients)) / @as(f64, @floatFromInt(ticks)) });
     try writer.print("  process_cpu={d:.2}us/tick (every thread)\n", .{@as(f64, @floatFromInt(process_cpus)) / @as(f64, @floatFromInt(ticks)) / 1000});
     try writer.print("  max_tick={d:.2}us\n", .{@as(f64, @floatFromInt(max_tick)) / 1000});
-    if (options.tnt + options.tnt_cube + options.tnt_stack > 0) try writer.print("  tnt primed={d} explosions={d}\n", .{ simulation.get(vanilla.Tnt).count(), simulation.get(vanilla.Explosions).explosions });
+    if (options.tnt + options.tnt_cube + options.tnt_stack > 0) try writer.print("  tnt primed={d} explosions={d} arrows_pushed={d}\n", .{ simulation.get(vanilla.Tnt).count(), simulation.get(vanilla.Explosions).explosions, simulation.get(vanilla.Projectiles).pushed });
     try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
     if (packet_counts) |counts| for (counts, packet_bytes, 0..) |sent, bytes, packet| if (sent > 0) try writer.print("  packet 0x{x:0>2}: {d} {d} bytes\n", .{ packet, sent, bytes });
     var resting: usize = 0;
@@ -1072,6 +1102,10 @@ pub fn main(init: std.process.Init) !void {
             options.tnt_cube = try std.fmt.parseInt(usize, argument[11..], 10);
         } else if (std.mem.startsWith(u8, argument, "--tnt-stack=")) {
             options.tnt_stack = try std.fmt.parseInt(usize, argument[12..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--tnt-fuse=")) {
+            options.tnt_fuse = try std.fmt.parseInt(i16, argument[11..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--cannon-arrows=")) {
+            options.cannon_arrows = try std.fmt.parseInt(usize, argument[16..], 10);
         } else if (std.mem.eql(u8, argument, "--no-instrumentation")) {
             options.instrumentation = false;
         } else return error.InvalidArgument;
