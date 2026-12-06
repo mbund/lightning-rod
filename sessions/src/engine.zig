@@ -214,7 +214,6 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         stop_deadline: i96 = 0,
         instruments: Instrumentation,
         admitted: usize = 0,
-        identities: std.AutoArrayHashMapUnmanaged(u128, usize),
         reloading: bool = false,
         poll: protocol_api.Poll = .{},
         readiness: Readiness,
@@ -253,9 +252,6 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             errdefer allocator.destroy(self);
             const connections = try allocator.alloc(Connection, config.connections);
             errdefer allocator.free(connections);
-            var identities: std.AutoArrayHashMapUnmanaged(u128, usize) = .{};
-            try identities.ensureTotalCapacity(allocator, config.max_players orelse config.connections);
-            errdefer identities.deinit(allocator);
             var readiness = try Readiness.init(allocator, config.connections);
             errdefer readiness.deinit(allocator);
             var transport_waiting = try system.IndexSet.init(allocator, config.connections);
@@ -310,7 +306,6 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                 .networking = networking,
                 .config = config,
                 .connections = connections,
-                .identities = identities,
                 .readiness = readiness,
                 .input = input,
                 .transport_waiting = transport_waiting,
@@ -336,11 +331,10 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             assert(self.drained());
             for (self.waiting) |queue| assert(queue.count == 0 and queue.head == absent and queue.tail == absent);
             assert(self.transport_waiting.count == 0);
-            assert(self.admitted == 0 and self.identities.count() == 0);
+            assert(self.admitted == 0);
 
             self.transport_waiting.deinit(self.allocator);
             self.unsealed.deinit(self.allocator);
-            self.identities.deinit(self.allocator);
             Endpoint.deinitWorkspaces(&self.workspaces);
             self.allocator.free(self.scratch);
             self.allocator.free(self.decoded_storage);
@@ -363,15 +357,19 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             self.allocator.destroy(self);
         }
 
+        /// The connection admitted as a player, if one is: asked as players log in, each looked at.
+        pub fn admittedAs(self: *const Self, uuid: u128) ?usize {
+            for (self.connections, 0..) |connection, index| if (connection.admitted and connection.state.uuid == uuid) return index;
+            return null;
+        }
+
         pub fn admit(self: *Self, index: usize) void {
             const connection = &self.connections[index];
             assert(connection.handle != null and !connection.admitted);
-            assert(!self.identities.contains(connection.state.uuid));
+            assert(self.admittedAs(connection.state.uuid) == null);
             assert(self.admitted < (self.config.max_players orelse self.connections.len));
-            self.identities.putAssumeCapacityNoClobber(connection.state.uuid, index);
             connection.admitted = true;
             self.admitted += 1;
-            assert(self.identities.count() == self.admitted);
         }
 
         pub fn beginShutdown(self: *Self, io: std.Io) void {
@@ -410,9 +408,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                 self.active_count += 1;
             } else {
                 if (connection.admitted) {
-                    assert(self.identities.get(connection.state.uuid).? == index and self.admitted > 0);
-                    const removed = self.identities.swapRemove(connection.state.uuid);
-                    assert(removed);
+                    assert(self.admittedAs(connection.state.uuid).? == index and self.admitted > 0);
                     self.admitted -= 1;
                     connection.admitted = false;
                 }
@@ -441,7 +437,6 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                 self.readiness.update(index, null);
                 self.removeWait(index);
             }
-            assert(self.identities.count() == self.admitted);
             assert((self.active_count == 0) == (self.active_head == null));
             assert((self.active_head == null) == (self.active_tail == null));
             assert((connection.handle != null) == connection.active);
@@ -676,7 +671,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             connection.lifecycle = try Endpoint.restore(protocol_number, format orelse return error.InvalidResume, codec orelse return error.InvalidResume);
             connection.state.phase = .parked;
             connection.state.uuid = uuid orelse return error.InvalidResume;
-            if (self.identities.contains(connection.state.uuid)) return error.InvalidResume;
+            if (self.admittedAs(connection.state.uuid) != null) return error.InvalidResume;
             if (connection.state.name_len == 0) return error.InvalidResume;
             if (!connection.closing) _ = try self.advance(io, &connection, .restore);
 
@@ -1525,7 +1520,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                         assert(!connection.admitted);
                         const maximum = self.config.max_players orelse self.config.connections;
                         assert(self.admitted <= maximum);
-                        const duplicate = self.identities.contains(connection.state.uuid);
+                        const duplicate = self.admittedAs(connection.state.uuid) != null;
                         var rejection: ?[]const u8 = if (duplicate) "Player is already connected" else if (self.admitted == maximum) "Server is full" else null;
                         if (rejection == null) {
                             const profile: Profile = .{

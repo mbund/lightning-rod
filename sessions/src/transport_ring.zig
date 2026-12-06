@@ -82,7 +82,6 @@ pub const Ring = struct {
     pending_tail: ?usize = null,
     allocator: std.mem.Allocator,
     connections: []Conn,
-    descriptors: std.AutoArrayHashMapUnmanaged(i32, void),
     operations: []Op,
     receive_rings: []ReceiveRing,
     events: []network.Event,
@@ -100,9 +99,6 @@ pub const Ring = struct {
         }
         const connections = try allocator.alloc(Conn, config.connections);
         errdefer allocator.free(connections);
-        var descriptors: std.AutoArrayHashMapUnmanaged(i32, void) = .{};
-        try descriptors.ensureTotalCapacity(allocator, config.connections);
-        errdefer descriptors.deinit(allocator);
         for (connections, 0..) |*connection, index| connection.* = .{ .next_free = if (index + 1 < connections.len) index + 1 else null };
         const operations = try allocator.alloc(Op, config.connections * 2);
         errdefer allocator.free(operations);
@@ -135,7 +131,6 @@ pub const Ring = struct {
         var self: Self = .{
             .allocator = allocator,
             .connections = connections,
-            .descriptors = descriptors,
             .operations = operations,
             .receive_rings = receive_rings,
             .free_operations = operations.len,
@@ -160,7 +155,6 @@ pub const Ring = struct {
         for (self.connections) |c|
             fdClose(c.fd);
 
-        self.descriptors.deinit(self.allocator);
         self.allocator.free(self.connections);
 
         self.* = undefined;
@@ -223,16 +217,21 @@ pub const Ring = struct {
         return connection.fd;
     }
 
+    /// Whether a connection holds the descriptor: asked only as one is adopted, each looked at.
+    pub fn holds(self: *const Self, fd: i32) bool {
+        for (self.connections) |connection| if (connection.fd == fd) return true;
+        return false;
+    }
+
     pub fn adopt(self: *Self, fd: i32) !network.Handle {
         if (fd < 0 or fd == self.listener) return error.InvalidDescriptor;
-        if (self.descriptors.contains(fd)) return error.InvalidDescriptor;
+        if (self.holds(fd)) return error.InvalidDescriptor;
         const index = self.freeConn() orelse return error.Full;
         const generation = try std.math.add(u32, self.connections[index].generation, 1);
         const flags = linux.fcntl(fd, linux.F.SETFD, @as(usize, linux.FD_CLOEXEC));
         if (linux.errno(flags) != .SUCCESS) return error.InvalidDescriptor;
         self.free_connection = self.connections[index].next_free;
         self.connections[index] = .{ .state = .open, .fd = fd, .generation = generation };
-        self.descriptors.putAssumeCapacityNoClobber(fd, {});
         return .{ .index = @intCast(index), .generation = generation };
     }
 
@@ -617,8 +616,6 @@ pub const Ring = struct {
         const c = &self.connections[index];
         if (c.state != .closing or c.recv != null or c.send != null) return;
         self.push(.{ .closed = .{ .handle = .{ .index = @intCast(index), .generation = c.generation }, .reason = c.reason.? } });
-        const removed = self.descriptors.swapRemove(c.fd);
-        assert(removed);
         fdClose(c.fd);
         c.fd = -1;
         c.state = .closed;
@@ -634,8 +631,6 @@ pub const Ring = struct {
         if (g == 0) g = 1;
         self.free_connection = self.connections[i].next_free;
         self.connections[i] = .{ .state = .open, .fd = fd, .generation = g };
-        assert(!self.descriptors.contains(fd));
-        self.descriptors.putAssumeCapacityNoClobber(fd, {});
         self.push(.{ .accepted = .{ .index = @intCast(i), .generation = g } });
     }
 

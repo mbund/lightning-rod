@@ -1174,14 +1174,14 @@ test "admission identities reject duplicates and return capacity on slot release
     owner.progress(std.testing.io);
     try std.testing.expectEqual(.rejected, owner.connections[1].state.phase);
     try std.testing.expectEqual(@as(usize, 1), owner.admitted);
-    try std.testing.expectEqual(@as(usize, 0), owner.identities.get(123).?);
+    try std.testing.expectEqual(@as(usize, 0), owner.admittedAs(123).?);
     owner.setHandle(0, null);
-    try std.testing.expectEqual(@as(usize, 0), owner.identities.count());
+    try std.testing.expectEqual(@as(?usize, null), owner.admittedAs(123));
     owner.connections[1].state.phase = .admitting;
     owner.readiness.signal(1).notify();
     owner.progress(std.testing.io);
     try std.testing.expectEqual(.attaching, owner.connections[1].state.phase);
-    try std.testing.expectEqual(@as(usize, 1), owner.identities.get(123).?);
+    try std.testing.expectEqual(@as(usize, 1), owner.admittedAs(123).?);
     try std.testing.expectEqual(@as(usize, 1), owner.admitted);
 }
 
@@ -1205,8 +1205,8 @@ test "resume rejects duplicate identities and preserves ownership of preceding r
     var reader: std.Io.Reader = .fixed(first[0 .. first.len - frozen_end.len] ++ second);
     try std.testing.expectError(error.InvalidResume, owner.readResume(std.testing.io, &reader, null));
     try std.testing.expectEqual(@as(usize, 1), owner.admitted);
-    try std.testing.expectEqual(@as(usize, 1), owner.identities.count());
-    try std.testing.expectEqual(@as(usize, 0), owner.identities.get(owner.connections[0].state.uuid).?);
+
+    try std.testing.expectEqual(@as(usize, 0), owner.admittedAs(owner.connections[0].state.uuid).?);
 }
 
 /// Puts a whole play frame in a connection's resident input, as if it had arrived and been

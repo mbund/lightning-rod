@@ -83,7 +83,7 @@ pub const Transport = struct {
         if (fd < 0) return error.InvalidDescriptor;
         for (self.rings) |*instance| {
             if (fd == instance.listenerDescriptor()) return error.InvalidDescriptor;
-            if (instance.descriptors.contains(fd)) return error.InvalidDescriptor;
+            if (instance.holds(fd)) return error.InvalidDescriptor;
         }
         for (self.rings, 0..) |*instance, index| {
             if (instance.free_connection == null) continue;
