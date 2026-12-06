@@ -5,6 +5,29 @@ const Shift = std.math.Log2Int(usize);
 const vector_words = std.simd.suggestVectorLength(usize) orelse 1;
 const vector_minimum_words = 32;
 
+// Hashed a block at a time, so blocks of nothing cost nothing.
+pub const hash_block_words = 32;
+
+pub fn hashBlock(start: usize, words: []const usize) u64 {
+    var first: usize = 0;
+    var end = words.len;
+    while (first < end and words[first] == 0) first += 1;
+    while (end > first and words[end - 1] == 0) end -= 1;
+    if (first == end) return 0;
+    return std.hash.Wyhash.hash(start + first, std.mem.sliceAsBytes(words[first..end]));
+}
+
+fn hashDense(words: []const usize) u64 {
+    var value: u64 = 0;
+    var start: usize = 0;
+    while (start < words.len) {
+        const count = @min(hash_block_words, words.len - start);
+        value ^= hashBlock(start, words[start..][0..count]);
+        start += count;
+    }
+    return value;
+}
+
 pub const Selection = union(enum) {
     all,
     players: Set,
@@ -24,6 +47,19 @@ pub const Set = struct {
     pub fn wordAt(self: Set, index: usize) usize {
         return self.words[index];
     }
+
+    pub fn hash(self: Set) u64 {
+        return hashDense(self.words);
+    }
+
+    pub const HashContext = struct {
+        pub fn hash(_: @This(), set: Set) u64 {
+            return set.hash();
+        }
+        pub fn eql(_: @This(), a: Set, b: Set) bool {
+            return a.eql(b);
+        }
+    };
 
     pub fn contains(self: Set, index: usize) bool {
         assert(index < self.capacity);
