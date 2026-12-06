@@ -166,7 +166,8 @@ pub const Containers = struct {
     rewards: records.Cache,
     reward_amounts: []i32,
     reward_ids: [][32]u8,
-    reward_lookup: std.AutoHashMapUnmanaged([32]u8, usize) = .empty,
+    /// The rewards by id: indices into `reward_ids`, sorted by the id each names.
+    reward_order: []u32 = &.{},
     reward_epoch: u64 = 0,
     furnace_pool: Pages.Pool,
     active: Pages.Array(Resident),
@@ -178,7 +179,6 @@ pub const Containers = struct {
     opened: lightning_rod.system.IndexSet,
     watches: []Watch,
     chest_tick: ticks.Kind = undefined,
-    watch_index: std.AutoArrayHashMapUnmanaged(u128, usize) = .empty,
     observer: *inventories.Inventories.Observer,
 
     fn fuelProperties(self: *Containers, key: Key, stacks: [3]?inventories.Stack) !fuel.Properties {
@@ -196,18 +196,22 @@ pub const Containers = struct {
         const allocator = memory.allocator();
         const amounts = try allocator.alloc(i32, self.deps.furnaces.table.cooking_names.len + 1);
         const ids = try allocator.alloc([32]u8, self.deps.furnaces.table.cooking_names.len);
-        var lookup: @TypeOf(self.reward_lookup) = .empty;
-        try lookup.ensureTotalCapacity(allocator, @intCast(ids.len));
-        for (self.deps.furnaces.table.cooking_names, ids, 0..) |name, *identity, index| {
+        const order = try allocator.alloc(u32, ids.len);
+        for (self.deps.furnaces.table.cooking_names, ids, order, 0..) |name, *identity, *at, index| {
             std.crypto.hash.Blake3.hash(name, identity, .{});
-            assert(!lookup.contains(identity.*));
-            lookup.putAssumeCapacityNoClobber(identity.*, index);
+            at.* = @intCast(index);
         }
+        std.sort.pdq(u32, order, ids, struct {
+            fn before(names: [][32]u8, a: u32, b: u32) bool {
+                return std.mem.order(u8, &names[a], &names[b]) == .lt;
+            }
+        }.before);
+        if (order.len > 1) for (order[1..], order[0 .. order.len - 1]) |at, previous| assert(!std.mem.eql(u8, &ids[at], &ids[previous]));
         self.content_memory.deinit();
         self.content_memory = memory;
         self.reward_amounts = amounts;
         self.reward_ids = ids;
-        self.reward_lookup = lookup;
+        self.reward_order = order;
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Containers {
@@ -243,7 +247,6 @@ pub const Containers = struct {
         try deps.furnaces.registry.onChange(self, definitionsChanged);
         @memset(self.views, .{});
         @memset(self.watches, .{});
-        try self.watch_index.ensureTotalCapacity(allocator, @intCast(self.watches.len));
         self.furnace_pool = try .init(allocator, config.furnace_memory);
         self.active = try .init(allocator, &self.furnace_pool);
         self.active_index = try .init(allocator, &self.furnace_pool);
@@ -386,7 +389,7 @@ pub const Containers = struct {
             for (entries[0..batch.count]) |entry| {
                 if (entry.key_len != 48 or entry.value_len != 16) return error.CorruptFurnace;
                 if (!std.mem.eql(u8, entry.key[0..16], &prefix)) break :scan;
-                const selected = self.reward_lookup.get(entry.key[16..48].*);
+                const selected = self.rewardOf(entry.key[16..48]);
                 const index = selected orelse self.reward_ids.len;
                 const total_count = std.mem.readInt(u32, entry.value[0..4], .little);
                 const count = std.mem.readInt(u32, entry.value[4..8], .little);
@@ -432,8 +435,27 @@ pub const Containers = struct {
         for (plan.amounts) |amount| if (amount > 0) try self.deps.experience.award(key.world, position, amount);
     }
 
+    /// The watch of an owner, if one is used: the few there are, each looked at.
+    pub fn watchOf(self: *const Containers, owner: u128) ?usize {
+        for (self.watches, 0..) |entry, index| if (entry.users != 0 and entry.owner == owner) return index;
+        return null;
+    }
+
+    /// A cooking reward by the id its name hashes to.
+    fn rewardOf(self: *const Containers, identity: *const [32]u8) ?usize {
+        const Sought = struct { ids: []const [32]u8, identity: *const [32]u8 };
+        const sought: Sought = .{ .ids = self.reward_ids, .identity = identity };
+        const at = std.sort.lowerBound(u32, self.reward_order, sought, struct {
+            fn order(key: Sought, index: u32) std.math.Order {
+                return std.mem.order(u8, key.identity, &key.ids[index]);
+            }
+        }.order);
+        if (at == self.reward_order.len or !std.mem.eql(u8, identity, &self.reward_ids[self.reward_order[at]])) return null;
+        return self.reward_order[at];
+    }
+
     fn watch(self: *Containers, owner: u128, player: bool, count: usize) usize {
-        if (self.watch_index.get(owner)) |index| {
+        if (self.watchOf(owner)) |index| {
             self.watches[index].users += 1;
             return index;
         }
@@ -443,7 +465,6 @@ pub const Containers = struct {
             const length: usize = if (player) 47 else count;
             for (entry.slots[0..length], 0..) |*destination, at| destination.* = if (!player) @intCast(at) else if (at < 36) @intCast(at + 9) else if (at == 36) 45 else if (at == 37) std.math.maxInt(u16) else @intCast(PlayerInventory.table_grid_first + at - 38);
             self.observer.watch(owner, entry.slots[0..length], .{ .dirty = &entry.dirty });
-            self.watch_index.putAssumeCapacityNoClobber(owner, index);
             return index;
         }
         unreachable;
@@ -455,8 +476,6 @@ pub const Containers = struct {
         entry.users -= 1;
         if (entry.users != 0) return;
         self.observer.unwatch(entry.owner);
-        const removed = self.watch_index.swapRemove(entry.owner);
-        assert(removed);
     }
 
     fn applyBlock(self: *Containers, request: BlockActions.Request) !BlockActions.Result {
@@ -819,7 +838,9 @@ pub const Containers = struct {
             try self.synchronize(index);
             offset += 1;
         }
-        for (self.watch_index.values()) |watched| self.watches[watched].dirty = 0;
+        for (self.watches) |*watched| if (watched.users != 0) {
+            watched.dirty = 0;
+        };
     }
 
     /// ContainerOpenersCounter: a chest's lid follows how many look into it, each half's its own.
@@ -829,7 +850,7 @@ pub const Containers = struct {
     }
 
     fn moveLid(self: *Containers, key: Key) !void {
-        const count: usize = if (self.watch_index.get(key.owner())) |watched| self.watches[watched].users else 0;
+        const count: usize = if (self.watchOf(key.owner())) |watched| self.watches[watched].users else 0;
         try self.deps.world_blocks.addEvents(&.{.{ .world = key.world, .position = key.position, .block = chest_block, .a = 1, .b = @intCast(@min(count, 127)) }});
         if (count > 0) try self.deps.ticks.schedule(.{ .world = key.world, .position = .{ .x = key.position.x, .y = key.position.y, .z = key.position.z }, .kind = self.chest_tick }, 5);
     }

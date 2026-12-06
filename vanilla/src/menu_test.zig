@@ -1006,8 +1006,10 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
     const bob = fixture.players.records[1].handle.?;
     const alice_window = containers.views[0].window;
     const bob_window = containers.views[1].window;
-    try std.testing.expectEqual(@as(usize, 3), containers.watch_index.count());
-    const shared = containers.watch_index.get(key.owner()).?;
+    var watched: usize = 0;
+    for (containers.watches) |entry| watched += @intFromBool(entry.users != 0);
+    try std.testing.expectEqual(@as(usize, 3), watched);
+    const shared = containers.watchOf(key.owner()).?;
     try std.testing.expectEqual(@as(usize, 2), containers.watches[shared].users);
     const coal_slot: inventories.Slot = .{ .owner = 1, .index = std.math.maxInt(u16) };
     const bread_slot: inventories.Slot = .{ .owner = 2, .index = std.math.maxInt(u16) };
@@ -1039,14 +1041,14 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
     try fixture.menu.closeMenu(1);
     try std.testing.expect((try fixture.ownership.get(bread_slot)).stack == null);
     try std.testing.expectEqual(bread, (try fixture.ownership.get(.{ .owner = 2, .index = 36 })).stack.?);
-    try std.testing.expectEqual(@as(usize, 0), containers.watch_index.count());
+    for (containers.watches) |entry| try std.testing.expectEqual(@as(usize, 0), entry.users);
 
     try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .use, .player = &fixture.players.records[1], .position = key.position, .state = chest }));
     fixture.players.records[1].handle = null;
     try containers.tick();
     try std.testing.expect(!containers.opened.contains(1));
     try std.testing.expect(!fixture.menu.states[1].external);
-    try std.testing.expectEqual(@as(usize, 0), containers.watch_index.count());
+    for (containers.watches) |entry| try std.testing.expectEqual(@as(usize, 0), entry.users);
 
     try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .use, .player = &fixture.players.records[0], .position = key.position, .state = chest }));
     var edits: [37]inventories.Edit = undefined;
