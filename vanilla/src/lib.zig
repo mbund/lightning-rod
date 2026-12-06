@@ -21,6 +21,7 @@ pub const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 const ConnectionTicks = @import("players").player_ticks.ConnectionTicks;
 pub const Domains = @import("domains").domains.Domains;
 pub const WorldBlocks = @import("world_blocks").WorldBlocks;
+pub const BlockEdit = @import("world_blocks").Edit;
 const game_data = @import("game_data");
 const Ticks = @import("ticks").ticks.Ticks;
 pub const RandomTicks = @import("random_ticks").random_ticks.RandomTicks;
@@ -149,6 +150,9 @@ pub const MobInteraction = @import("vanilla_mobs").mob_interaction.MobInteractio
 pub const Boats = @import("vanilla_mobs").boats.Boats;
 pub const BoatItems = @import("vanilla_mobs").boat_items.BoatItems;
 pub const BoatReplication = @import("vanilla_mobs").boat_replication.BoatReplication;
+pub const Explosions = @import("vanilla_blocks").explosions.Explosions;
+pub const Tnt = @import("vanilla_mobs").tnt.Tnt;
+pub const TntReplication = @import("vanilla_mobs").tnt_replication.TntReplication;
 pub const Placement = @import("vanilla_blocks").placement.Placement;
 pub const BlockWrites = @import("world_blocks").BlockWrites;
 pub const BlockEvents = @import("vanilla_blocks").block_events.BlockEvents;
@@ -288,12 +292,14 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(ToolActions, .{}),
     lightning_rod.plugin.configured(RandomTicks, RandomTicks.Configuration{}),
     lightning_rod.plugin.configured(BlockEvents, .{}),
+    lightning_rod.plugin.configured(Explosions, .{}),
     lightning_rod.plugin.configured(Mobs, Mobs.Configuration{}),
     lightning_rod.plugin.configured(Cow, .{}),
     lightning_rod.plugin.configured(Sheep, .{}),
     lightning_rod.plugin.configured(Skeleton, .{}),
     lightning_rod.plugin.configured(Boats, .{}),
     lightning_rod.plugin.configured(BoatItems, .{}),
+    lightning_rod.plugin.configured(Tnt, .{}),
     lightning_rod.plugin.configured(SpawnEggs, SpawnEggs.Configuration{}),
     lightning_rod.plugin.configured(Melee, .{}),
     lightning_rod.plugin.configured(Projectiles, .{}),
@@ -309,6 +315,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(ExperienceReplication, .{}),
     lightning_rod.plugin.configured(MobReplication, MobReplication.Configuration{}),
     lightning_rod.plugin.configured(BoatReplication, .{}),
+    lightning_rod.plugin.configured(TntReplication, .{}),
     lightning_rod.plugin.configured(Equipment, Equipment.Configuration{}),
     lightning_rod.plugin.configured(ItemReplication, ItemReplication.Configuration{}),
     // Last, so what the tick changed is in the store as it ends.

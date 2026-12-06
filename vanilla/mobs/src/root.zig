@@ -38,6 +38,8 @@ pub const hostile = @import("hostile.zig");
 pub const mob_equipment = @import("mob_equipment.zig");
 pub const mob_combat = @import("mob_combat.zig");
 pub const climate = @import("climate.zig");
+pub const tnt = @import("tnt.zig");
+pub const tnt_replication = @import("tnt_replication.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -64,4 +66,10 @@ comptime {
     _ = &boat_items.BoatItems.init;
     _ = &boat_replication.BoatReplication.init;
     _ = &boat_replication.BoatReplication.tick;
+    _ = &tnt.Tnt.init;
+    _ = &tnt.Tnt.tickRun;
+    _ = &tnt.Tnt.checkpoint;
+    _ = &tnt.Tnt.digest;
+    _ = &tnt_replication.TntReplication.init;
+    _ = &tnt_replication.TntReplication.tick;
 }
