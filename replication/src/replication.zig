@@ -1,4 +1,3 @@
-const BatchIndex = @import("lightning_rod").system.BatchIndex;
 const Lifecycle = @import("lifecycle.zig").Lifecycle;
 const bit_sets = @import("lightning_rod").system.bit_sets;
 const IndexSet = @import("lightning_rod").system.IndexSet;
@@ -58,7 +57,6 @@ pub const Replication = struct {
         on_ground: bool = false,
     };
 
-    const AudienceGroups = BatchIndex(bit_sets.Set, usize, bit_sets.Set.HashContext);
     const SubjectList = struct {
         head: usize = std.math.maxInt(usize),
         tail: usize = std.math.maxInt(usize),
@@ -137,7 +135,10 @@ pub const Replication = struct {
     common: []Common,
     scratch: bit_sets.Matrix,
     broadcast: sessions.Service.Broadcast,
-    audience_groups: AudienceGroups,
+    /// The subjects whose updates go to one audience this tick, and that audience: sorted by it once
+    /// all are known, those of one audience form a group.
+    grouping: []u32,
+    grouping_members: bit_sets.Matrix,
     group_epoch: u64 = 0,
     last_group_count: usize = 0,
     broadcast_groups: []BroadcastGroup,
@@ -252,7 +253,6 @@ pub const Replication = struct {
         const common = try allocator.alloc(Common, deps.players.records.len);
         @memset(common, .{});
         const broadcast = try sessions.Service.Broadcast.init(allocator, deps.players.deps.sessions, 3 * deps.players.records.len * deps.players.deps.sessions.config.protocols.len);
-        const audience_groups = try AudienceGroups.init(allocator, deps.players.records.len);
         const broadcast_groups = try allocator.alloc(BroadcastGroup, deps.players.records.len);
         const observer_sets = try bit_sets.Matrix.init(allocator, try std.math.mul(usize, 2, observers.len), deps.players.records.len);
         for (observers, 0..) |*observer, index| observer.* = .{ .spawned = observer_sets.row(index * 2), .pending = observer_sets.row(index * 2 + 1) };
@@ -273,7 +273,8 @@ pub const Replication = struct {
             .deliveries = try allocator.alloc(sessions.Service.Delivery, deps.players.records.len),
             .movement_targets = try allocator.alloc(Target, deps.players.records.len),
             .receipts = try allocator.alloc([3]?sessions.Service.Broadcast.Receipt, deps.players.records.len),
-            .audience_groups = audience_groups,
+            .grouping = try allocator.alloc(u32, deps.players.records.len),
+            .grouping_members = try bit_sets.Matrix.init(allocator, deps.players.records.len, deps.players.records.len),
             .broadcast_groups = broadcast_groups,
             .common = common,
             .broadcast = broadcast,
@@ -661,10 +662,9 @@ pub const Replication = struct {
             }
         }
 
-        self.audience_groups.clear();
         for (self.broadcast_groups[0..self.last_group_count]) |group| group.members.clear();
         self.group_epoch += 1;
-        var group_count: usize = 0;
+        var grouped: usize = 0;
         for (self.actors.values()) |index| {
             const subject = players.records[index];
             if (!self.dirty_work.contains(index * 3 + @backingInt(Work.updates))) continue;
@@ -692,18 +692,9 @@ pub const Replication = struct {
                 const members = self.temp(.members);
                 members.copy(eligible.view());
                 if (ready_observers.view().contains(index)) members.insert(index);
-                if (self.audience_groups.get(members.view())) |group| {
-                    self.broadcast_groups[group].subjects.insert(index);
-                    continue;
-                }
-                const owned = &self.broadcast_groups[group_count];
-                owned.members.copy(members.view());
-                const group = self.audience_groups.getOrPut(owned.members.view());
-                assert(!group.found_existing);
-                group.value_ptr.* = group_count;
-                owned.subjects.clear();
-                owned.subjects.insert(index);
-                group_count += 1;
+                self.grouping_members.row(index).copy(members.view());
+                self.grouping[grouped] = @intCast(index);
+                grouped += 1;
                 continue;
             }
             inline for (std.enums.values(Phase)) |phase| {
@@ -797,6 +788,16 @@ pub const Replication = struct {
                 retry.unite(retry.view(), outstanding.view());
             }
             self.queueUpdates(index, retry.view());
+        }
+        // Those of one audience together, in the order they came within it.
+        std.sort.block(u32, self.grouping[0..grouped], &self.grouping_members, audienceBefore);
+        var group_count: usize = 0;
+        var next: usize = 0;
+        while (next < grouped) : (group_count += 1) {
+            const owned = &self.broadcast_groups[group_count];
+            owned.members.copy(self.grouping_members.row(self.grouping[next]).view());
+            owned.subjects.clear();
+            while (next < grouped and self.grouping_members.row(self.grouping[next]).view().eql(owned.members.view())) : (next += 1) owned.subjects.insert(self.grouping[next]);
         }
         self.last_group_count = group_count;
         for (self.broadcast_groups[0..group_count]) |group| {
@@ -1449,4 +1450,12 @@ test "a teleport within the world spawns nobody again, for the one teleported or
     }
     try std.testing.expectEqual(@as(usize, 0), gone[0][0] + gone[0][1] + gone[0][2]);
     try std.testing.expect(gone[1][0] >= 1 and gone[1][1] == 1 and gone[1][2] == 1);
+}
+
+/// One audience before another, word by word.
+fn audienceBefore(members: *const bit_sets.Matrix, a: u32, b: u32) bool {
+    const left = members.row(a).view().words;
+    const right = members.row(b).view().words;
+    for (left, right) |x, y| if (x != y) return x < y;
+    return false;
 }
