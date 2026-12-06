@@ -17,7 +17,7 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
         const room = 64;
         const half = room / 2;
         /// A tree this deep holds more keys than a pool could: every node but the root has at
-        /// least a quarter of its room, or no neighbour it could join with.
+        /// least a quarter of its room.
         const depth_max = 12;
         const none = std.math.maxInt(u32);
 
@@ -254,8 +254,10 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
             return value;
         }
 
-        /// A leaf left with little joins a neighbour of the same parent while both fit, and so do
-        /// the nodes above it in turn.
+        /// A node left with less than a quarter of its room joins a neighbour of the same parent when
+        /// both fit in three quarters, or else takes from it until both hold more than a quarter. So
+        /// every node but the root keeps a quarter of its room, and the nodes a tree holds follow
+        /// from its keys. A parent a join leaves short is dealt with the same way in turn.
         fn join(self: *Self, key: Key) void {
             if (self.depth == 0) return;
             const way = self.path(key);
@@ -266,7 +268,28 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
             const right_index = parent.children[left_child + 1];
             const left = self.leaves.at(left_index);
             const right = self.leaves.at(right_index);
-            if (left.count + right.count > room * 3 / 4) return;
+            if (left.count + right.count > room * 3 / 4) {
+                // Too many to join: the fuller gives the other half of the difference.
+                if (left.count < right.count) {
+                    const moved = (right.count - left.count) / 2;
+                    @memcpy(left.keys[left.count..][0..moved], right.keys[0..moved]);
+                    @memcpy(left.values[left.count..][0..moved], right.values[0..moved]);
+                    left.count += moved;
+                    std.mem.copyForwards(Key, right.keys[0 .. right.count - moved], right.keys[moved..right.count]);
+                    std.mem.copyForwards(Value, right.values[0 .. right.count - moved], right.values[moved..right.count]);
+                    right.count -= moved;
+                } else {
+                    const moved = (left.count - right.count) / 2;
+                    std.mem.copyBackwards(Key, right.keys[moved .. right.count + moved], right.keys[0..right.count]);
+                    std.mem.copyBackwards(Value, right.values[moved .. right.count + moved], right.values[0..right.count]);
+                    @memcpy(right.keys[0..moved], left.keys[left.count - moved .. left.count]);
+                    @memcpy(right.values[0..moved], left.values[left.count - moved .. left.count]);
+                    left.count -= moved;
+                    right.count += moved;
+                }
+                parent.keys[left_child + 1] = right.keys[0];
+                return;
+            }
             @memcpy(left.keys[left.count..][0..right.count], right.keys[0..right.count]);
             @memcpy(left.values[left.count..][0..right.count], right.values[0..right.count]);
             left.count += right.count;
@@ -286,9 +309,29 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
                 const kept = self.inners.at(above.children[child]);
                 const second_index = above.children[child + 1];
                 const second = self.inners.at(second_index);
-                if (kept.count + second.count > room * 3 / 4) break;
                 // The second's first key is never compared where it is, but is where it goes.
                 second.keys[0] = above.keys[child + 1];
+                if (kept.count + second.count > room * 3 / 4) {
+                    if (kept.count < second.count) {
+                        const moved = (second.count - kept.count) / 2;
+                        @memcpy(kept.keys[kept.count..][0..moved], second.keys[0..moved]);
+                        @memcpy(kept.children[kept.count..][0..moved], second.children[0..moved]);
+                        kept.count += moved;
+                        std.mem.copyForwards(Key, second.keys[0 .. second.count - moved], second.keys[moved..second.count]);
+                        std.mem.copyForwards(u32, second.children[0 .. second.count - moved], second.children[moved..second.count]);
+                        second.count -= moved;
+                    } else {
+                        const moved = (kept.count - second.count) / 2;
+                        std.mem.copyBackwards(Key, second.keys[moved .. second.count + moved], second.keys[0..second.count]);
+                        std.mem.copyBackwards(u32, second.children[moved .. second.count + moved], second.children[0..second.count]);
+                        @memcpy(second.keys[0..moved], kept.keys[kept.count - moved .. kept.count]);
+                        @memcpy(second.children[0..moved], kept.children[kept.count - moved .. kept.count]);
+                        kept.count -= moved;
+                        second.count += moved;
+                    }
+                    above.keys[child + 1] = second.keys[0];
+                    break;
+                }
                 @memcpy(kept.keys[kept.count..][0..second.count], second.keys[0..second.count]);
                 @memcpy(kept.children[kept.count..][0..second.count], second.children[0..second.count]);
                 kept.count += second.count;
@@ -301,6 +344,25 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
                 self.freeInner(old);
                 self.depth -= 1;
             }
+        }
+
+        /// The most pages a tree that never holds more than `entries` keys at once takes from its
+        /// pool: every node but the root keeps a quarter of its room, and nodes let go are taken
+        /// again before new ones.
+        pub fn pagesFor(entries: usize) usize {
+            const quarter = room / 4;
+            // A quarter of a leaf each, and the root, and the one a split takes before it fills.
+            const leaves = entries / quarter + 2;
+            var inners: usize = 0;
+            var below = leaves;
+            for (0..depth_max) |_| {
+                if (below <= 1) break;
+                below = below / quarter + 2;
+                inners += below;
+            }
+            const leaf_page = @TypeOf(@as(Self, undefined).leaves).per_page;
+            const inner_page = @TypeOf(@as(Self, undefined).inners).per_page;
+            return (leaves + leaf_page - 1) / leaf_page + (inners + inner_page - 1) / inner_page;
         }
 
         /// The left of two neighbouring children, one of them `child`.
@@ -386,6 +448,7 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
             while (leaf_index != none) {
                 const leaf = self.leaves.at(leaf_index);
                 if (leaf.previous != before or leaf.count > room) return error.Broken;
+                if (self.depth > 0 and leaf.count < room / 4) return error.Broken;
                 for (leaf.keys[0..leaf.count]) |key| {
                     if (previous) |smaller| if (smaller >= key) return error.Broken;
                     previous = key;
@@ -396,6 +459,14 @@ pub fn Sorted(comptime P: type, comptime Key: type, comptime Value: type) type {
                 leaf_index = leaf.next;
             }
             if (count != self.len) return error.Broken;
+            try self.checkInner(self.root, self.depth);
+        }
+
+        fn checkInner(self: *Self, node: u32, height: u32) !void {
+            if (height == 0) return;
+            const inner = self.inners.at(node);
+            if (inner.count > room or inner.count < 2 or (node != self.root and inner.count < room / 4)) return error.Broken;
+            for (inner.children[0..inner.count]) |child| try self.checkInner(child, height - 1);
         }
     };
 }
@@ -506,5 +577,44 @@ test "a cleared sorted set gives its pages back and fills again as a new one" {
         try testing.expectEqual(empty, pool.freeCount());
         try testing.expectEqual(null, sorted.first(0));
         try sorted.check();
+    }
+}
+
+test "a tree never holding more than some keys fits the pages derived for them, however they churn" {
+    const P = pages.Pages(8 * 1024);
+    const Tree = Sorted(P, u64, u32);
+    for ([_]usize{ 1, 15, 64, 1000, 20_000 }) |most| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var pool = try P.Pool.init(arena.allocator(), Tree.pagesFor(most) * P.page_bytes);
+        var tree = try Tree.init(arena.allocator(), &pool);
+        var prng: std.Random.DefaultPrng = .init(most);
+        const random = prng.random();
+        for (0..6) |round| {
+            // Filled in order, or at random, to the most.
+            var next: u64 = 0;
+            while (tree.len < most) : (next += 1) _ = try tree.add(if (round % 2 == 0) next * 3 else random.int(u64), 0);
+            try tree.check();
+            // Emptied so that what is left is spread thin: every other key, then runs of them.
+            var walk = tree.range(0, std.math.maxInt(u64));
+            var keys: std.ArrayList(u64) = .empty;
+            defer keys.deinit(testing.allocator);
+            while (walk.next()) |entry| try keys.append(testing.allocator, entry.key);
+            for (keys.items, 0..) |key, at| if (at % 2 == round % 2) {
+                _ = tree.remove(key);
+            };
+            try tree.check();
+            for (keys.items, 0..) |key, at| if (at % 64 < 60) {
+                _ = tree.remove(key);
+            };
+            try tree.check();
+            // And churned at random about where it is.
+            for (0..4 * most) |_| {
+                if (tree.len < most and random.boolean()) {
+                    _ = try tree.add(random.int(u64), 0);
+                } else if (tree.first(random.int(u64))) |entry| _ = tree.remove(entry.key);
+            }
+            try tree.check();
+        }
     }
 }
