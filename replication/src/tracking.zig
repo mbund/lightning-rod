@@ -141,8 +141,9 @@ pub const Tracking = struct {
         index: [tile_columns]u32 = @splat(none),
         made: [tile_columns]u64 = @splat(0),
     };
-    /// Tiles by key, to their index.
-    const TileIndex = lightning_rod.system.Sorted(entities_module.pool.Pages, u128, u32);
+    const TileBucket = struct { key: u128 = 0, at: u32 = none };
+    /// Buckets at the start, a power of two: twice as many each time they would be over half full.
+    const tile_buckets_first = 64;
 
     /// An edge column of a player for one range, while the tile is the same.
     const EdgeRef = struct { tile: u32, generation: u32, column: u8, group: u8 };
@@ -314,16 +315,15 @@ pub const Tracking = struct {
     /// Each player's edge columns holding tracked entities, found when it was anchored and as
     /// columns filled since.
     edges: BlockLists(EdgeRef),
-    /// Tiles by their index, found by key, and their masks: for every column of a tile, for each
-    /// range, the yes row then the edge row of players. As many as entities stand in, in the
-    /// entities' pages.
+    /// Tiles by their index, found by hash, and their masks: for every column of a tile, for each
+    /// range, the yes row then the edge row of players.
     tiles: Records(Tile),
-    tile_index: TileIndex,
+    tile_buckets: Array(TileBucket),
     tile_masks: Array(u64),
     tile_stride: usize = 0,
     tile_generation: u32 = 0,
     /// Tiles held when those holding nothing are dropped next: twice as many as were left the
-    /// last time, so dropping costs a constant a tile made.
+    /// last time.
     tiles_drop_at: usize = 1,
     /// The tile last found, and its key.
     last_tile: u32 = none,
@@ -417,7 +417,7 @@ pub const Tracking = struct {
             .anchored = try allocator.alloc(bool, count),
             .edges = try .init(allocator, pool, count),
             .tiles = try .init(allocator, pool),
-            .tile_index = try .init(allocator, pool),
+            .tile_buckets = try .init(allocator, pool),
             .tile_masks = try .init(allocator, pool),
             .box_stamps = try .init(allocator, pool),
             .player_slots = try allocator.alloc(u32, count),
@@ -445,6 +445,7 @@ pub const Tracking = struct {
         @memset(self.subject_moved, false);
         @memset(self.subject_fresh, false);
         @memset(self.zeros, 0);
+        try self.tile_buckets.ensureFilled(tile_buckets_first, .{});
         deps.entities.places.space.logging = true;
         return self;
     }
@@ -932,15 +933,32 @@ pub const Tracking = struct {
         return @as(u128, world) << 64 | @as(u128, ux) << 32 | uz;
     }
 
+    fn tileHash(key: u128) u64 {
+        const low: u64 = @truncate(key);
+        const high: u64 = @truncate(key >> 64);
+        const mixed = low *% 0x9e3779b97f4a7c15 ^ high *% 0xc2b2ae3d27d4eb4f;
+        return mixed ^ (mixed >> 29);
+    }
+
+    fn tileBucketOf(self: *const Tracking, key: u128) usize {
+        const mask = self.tile_buckets.len - 1;
+        var at: usize = @as(usize, @truncate(tileHash(key))) & mask;
+        while (true) : (at = (at + 1) & mask) {
+            const bucket = self.tile_buckets.at(at);
+            if (bucket.at == none or bucket.key == key) return at;
+        }
+    }
+
     fn findTile(self: *const Tracking, world: u32, x: i32, z: i32) ?u32 {
         const key = tileKey(world, x, z);
         // Most asked again at once, as the columns of a box or a player's walk share tiles.
         if (self.last_tile != none and self.last_tile_key == key) return self.last_tile;
+        const bucket = self.tile_buckets.at(self.tileBucketOf(key));
+        if (bucket.at == none) return null;
         const held = @constCast(self);
-        const found = (held.tile_index.get(key) orelse return null).*;
-        held.last_tile = found;
+        held.last_tile = bucket.at;
         held.last_tile_key = key;
-        return found;
+        return bucket.at;
     }
 
     /// The tile of a column, made with every player's answers if it had none.
@@ -950,27 +968,17 @@ pub const Tracking = struct {
         if (self.findTile(world, x, z)) |found| return found;
         // Whole pairs of rows, each a power of two, so no pair straddles a page.
         if (self.tile_stride == 0) self.tile_stride = tile_columns * self.group_count * 2 * self.words;
+        // Those holding nothing go before the tiles double, so dropping costs a constant a tile made.
         if (self.tiles.count >= self.tiles_drop_at) {
             try self.dropEmptyTiles();
             self.tiles_drop_at = 2 * @max(self.tiles.count, 1);
         }
-        return self.makeTile(world, x, z) catch |err| switch (err) {
-            // The pages others hold nothing in go first, and it is tried again.
-            error.MemoryExhausted => {
-                try self.dropEmptyTiles();
-                return self.makeTile(world, x, z);
-            },
-        };
-    }
-
-    fn makeTile(self: *Tracking, world: u32, x: i32, z: i32) !u32 {
+        // Half full at most, so a probe ends soon: twice the room when it would be more.
+        if ((self.tiles.count + 1) * 2 > self.tile_buckets.len) try self.growTileBuckets();
         self.tile_generation +%= 1;
         if (self.tile_generation == 0) self.tile_generation = 1;
         const index = try self.tiles.add(.{ .world = world, .x = x, .z = z, .generation = self.tile_generation });
-        errdefer {
-            self.tiles.remove(index);
-            self.tiles.at(index).generation = 0;
-        }
+        errdefer self.tiles.remove(index);
         try self.tile_masks.ensure((@as(usize, index) + 1) * self.tile_stride);
         // A tile may span pages: what is in each page at a time.
         const end = (@as(usize, index) + 1) * self.tile_stride;
@@ -980,7 +988,7 @@ pub const Tracking = struct {
             @memset(self.tile_masks.run(start, stop).?, 0);
             start = stop;
         }
-        assert(try self.tile_index.add(tileKey(world, x, z), index));
+        self.tile_buckets.at(self.tileBucketOf(tileKey(world, x, z))).* = .{ .key = tileKey(world, x, z), .at = index };
         self.stats.tiles_made += 1;
         for (0..self.deps.players.records.len) |player| {
             if (!self.anchored[player] or self.anchor_world[player] != world) continue;
@@ -1087,12 +1095,43 @@ pub const Tracking = struct {
                 if (self.spaceIndex(tile, column) == null) held.occupied &= ~(@as(u64, 1) << @intCast(column));
             }
             if (held.occupied != 0) continue;
-            const key = tileKey(held.world, held.x, held.z);
-            if (self.last_tile_key == key) self.last_tile = none;
-            assert(self.tile_index.remove(key) != null);
+            self.unhashTile(tileKey(held.world, held.x, held.z));
             self.tiles.remove(tile);
             self.tiles.at(tile).generation = 0;
         }
+    }
+
+    /// Twice the buckets, each tile held put in again.
+    fn growTileBuckets(self: *Tracking) !void {
+        const room = 2 * self.tile_buckets.len;
+        self.tile_buckets.clear();
+        try self.tile_buckets.ensureFilled(room, .{});
+        self.last_tile = none;
+        for (0..self.tiles.values.len) |index| {
+            const tile: u32 = @intCast(index);
+            const held = self.tiles.at(tile);
+            if (held.generation == 0) continue;
+            const key = tileKey(held.world, held.x, held.z);
+            self.tile_buckets.at(self.tileBucketOf(key)).* = .{ .key = key, .at = tile };
+        }
+    }
+
+    fn unhashTile(self: *Tracking, key: u128) void {
+        if (self.last_tile_key == key) self.last_tile = none;
+        const mask = self.tile_buckets.len - 1;
+        var hole = self.tileBucketOf(key);
+        var at = hole;
+        while (true) {
+            at = (at + 1) & mask;
+            const bucket = self.tile_buckets.at(at);
+            if (bucket.at == none) break;
+            const home = @as(usize, @truncate(tileHash(bucket.key))) & mask;
+            const stays = if (hole <= at) (home > hole and home <= at) else (home > hole or home <= at);
+            if (stays) continue;
+            self.tile_buckets.at(hole).* = bucket.*;
+            hole = at;
+        }
+        self.tile_buckets.at(hole).* = .{};
     }
 
     // Answers for one player.
