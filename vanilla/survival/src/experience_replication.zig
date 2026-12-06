@@ -114,9 +114,11 @@ pub const ExperienceReplication = struct {
             try self.sync.update(slot, .{
                 .id = entry.id,
                 .data = .{ .burning = stored.orb.fire > 0, .value = stored.orb.value },
+                .impulse = experience.impulsed.contains(slot),
                 .changed = self.deps.tracking.changed(slot) != null,
             });
         }
+        experience.impulsed.clear();
         try self.sync.finish();
         try self.sendSounds();
     }

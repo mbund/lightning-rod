@@ -182,6 +182,8 @@ pub const Experience = struct {
     /// Orbs whose replicated state changed since replication last looked: their motion's
     /// revision, or whether they burn. Replication visits these, not every orb.
     replicated: lightning_rod.system.IndexSet,
+    /// Orbs pushed since replication last looked, Entity.hasImpulse: their motion is sent at once.
+    impulsed: lightning_rod.system.IndexSet,
     retired_count: usize = 0,
     nearby: []entities.space.Entry,
     /// What blocks do to orbs.
@@ -207,6 +209,7 @@ pub const Experience = struct {
             .nearby = try allocator.alloc(entities.space.Entry, 1024),
             .retired = try allocator.alloc(entities.Id, bound),
             .replicated = try .init(allocator, deps.entities.directory.capacity()),
+            .impulsed = try .init(allocator, deps.entities.directory.capacity()),
             .hazards = try .init(allocator, deps.players, deps.block_edits),
         };
         @memset(self.deaths, .{});
@@ -449,6 +452,27 @@ pub const Experience = struct {
         self.hold(&.{entity}, &held, false) catch return false;
         defer self.settle(&held[0]) catch self.deps.storage.fail();
         return self.hurt(&held[0], amount);
+    }
+
+    /// ServerExplosion.hurtEntities for the orb in a slot: ExperienceOrb.hurtServer, then
+    /// Entity.push, whose impulse sends its motion.
+    pub fn explode(self: *Experience, slot: u32, amount: f32, push: [3]f64) !void {
+        assert(std.math.isFinite(amount) and amount >= 0);
+        var held: [1]Held = undefined;
+        try self.hold(&.{self.deps.entities.directory.entry(slot).id}, &held, false);
+        defer self.settle(&held[0]) catch self.deps.storage.fail();
+        if (!try self.hurt(&held[0], amount)) return;
+        if (!held[0].orb.alive) return;
+        if (held[0].body) |*moved| {
+            for (&moved.velocity, push) |*axis, added| axis.* += added;
+        }
+        self.impulsed.insert(slot);
+        self.replicated.insert(slot);
+    }
+
+    /// Whether the orb in a slot is in the world, as an explosion finds it.
+    pub fn present(self: *const Experience, slot: u32) bool {
+        return self.orbs.ptr(slot).orb.alive;
     }
 
     fn hurt(self: *Experience, held: *Held, amount: f32) !bool {

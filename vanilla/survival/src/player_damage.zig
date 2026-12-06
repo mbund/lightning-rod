@@ -516,6 +516,14 @@ pub const PlayerDamage = struct {
         living.marked = true;
     }
 
+    /// Entity.push for a player whose client hears of the push by other means, as an explosion's
+    /// packet carries it: motion added, sent only with a hit that marks it.
+    pub fn impulse(self: *PlayerDamage, slot: usize, velocity: [3]f64) !void {
+        for (velocity) |axis| if (!std.math.isFinite(axis)) return error.InvalidPush;
+        const living = self.livingOf(slot);
+        for (&living.motion, velocity) |*axis, added| axis.* += added;
+    }
+
     /// LivingEntity.die for a player: the death sound and event. The client shows its death
     /// screen as its health reaches zero.
     fn die(self: *PlayerDamage, slot: usize) !void {

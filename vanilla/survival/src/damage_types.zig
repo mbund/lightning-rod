@@ -35,6 +35,8 @@ pub const DamageType = enum(u8) {
     starve,
     magic,
     indirect_magic,
+    explosion,
+    player_explosion,
     wither,
 };
 
