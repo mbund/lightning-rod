@@ -1,0 +1,1 @@
+.{ .client = "TntFixture", .scenarios = .{.{ .name = "tnt", .peers = .{"alice"} }} }
