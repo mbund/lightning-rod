@@ -8,6 +8,7 @@ const item_data = @import("item_data.zig");
 const Items = @import("items.zig").Items;
 const Enchantments = @import("enchantments.zig").Enchantments;
 const assert = std.debug.assert;
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 
 pub const maximum_drops = 64;
 pub const Drop = struct { kind: u32, count: u16, components: []const item_data.Component = &.{} };
@@ -34,7 +35,8 @@ pub const Context = struct {
     entity_facts: ?EntityFacts = null,
     /// LootContextParams.EXPLOSION_RADIUS: the radius of the explosion the drops come from, if one.
     explosion_radius: ?f32 = null,
-    random: std.Random,
+    /// LootContext.getRandom: the level's, as vanilla draws loot from it.
+    random: *JavaRandom,
     scratch: *std.heap.FixedBufferAllocator,
 };
 
@@ -252,25 +254,34 @@ pub const Number = union(enum) {
     uniform: struct { minimum: f32, maximum: f32 },
     binomial: struct { trials: u16, probability: f32 },
 
-    fn sample(self: Number, random: std.Random) f32 {
+    fn sample(self: Number, random: *JavaRandom) f32 {
         return switch (self) {
             .constant => |value| value,
-            .uniform => |range| range.minimum + random.float(f32) * (range.maximum - range.minimum),
+            // Mth.nextFloat: no draw for an empty range.
+            .uniform => |range| if (range.minimum >= range.maximum) range.minimum else random.nextFloat() * (range.maximum - range.minimum) + range.minimum,
             .binomial => |distribution| blk: {
                 var count: u16 = 0;
-                for (0..distribution.trials) |_| count += @intFromBool(random.float(f32) < distribution.probability);
+                for (0..distribution.trials) |_| count += @intFromBool(random.nextFloat() < distribution.probability);
                 break :blk @floatFromInt(count);
             },
         };
     }
 
-    fn integer(self: Number, random: std.Random) i32 {
+    /// NumberProvider.getInt: Math.round of the float, but UniformGenerator's Mth.nextInt between
+    /// its bounds rounded, with no draw for an empty range.
+    fn integer(self: Number, random: *JavaRandom) i32 {
         if (self == .uniform) {
-            const low: i32 = @intFromFloat(@floor(self.uniform.minimum));
-            const high: i32 = @intFromFloat(@floor(self.uniform.maximum));
-            return low + @as(i32, @intCast(random.uintLessThan(u32, @intCast(@as(i64, high) - low + 1))));
+            const low = round(self.uniform.minimum);
+            const high = round(self.uniform.maximum);
+            if (low >= high) return low;
+            return random.nextIntBounded(high - low + 1) + low;
         }
-        return @intFromFloat(@floor(self.sample(random)));
+        return round(self.sample(random));
+    }
+
+    /// Math.round(float), half up.
+    fn round(value: f32) i32 {
+        return @intFromFloat(@floor(@as(f64, value) + 0.5));
     }
 
     pub fn maximum(self: Number) f32 {
@@ -318,10 +329,10 @@ pub const Condition = union(enum) {
                 } else return error.LootContextMissing;
                 break :blk std.mem.indexOfScalar(u16, predicate.state.states, state) != null;
             },
-            .chance => |chance| context.random.float(f32) < chance,
+            .chance => |chance| context.random.nextFloat() < chance,
             .table_bonus => |bonus| blk: {
                 const enchantment_level = if (context.tool) |view| try Enchantments.level(view, bonus.enchantment) else 0;
-                break :blk context.random.float(f32) < bonus.chances[@min(enchantment_level, bonus.chances.len - 1)];
+                break :blk context.random.nextFloat() < bonus.chances[@min(enchantment_level, bonus.chances.len - 1)];
             },
             .tool => |predicate| blk: {
                 const view = context.tool orelse break :blk false;
@@ -352,7 +363,7 @@ pub const Condition = union(enum) {
             .entity_properties => |wanted| wanted.matches(context.entity_facts),
             .killed_by_player => context.killed_by_player,
             // ExplosionCondition: one in the radius survives.
-            .explosion => if (context.explosion_radius) |radius| context.random.float(f32) <= 1.0 / radius else true,
+            .explosion => if (context.explosion_radius) |radius| context.random.nextFloat() <= 1.0 / radius else true,
         };
     }
 };
@@ -389,12 +400,12 @@ pub const Function = struct {
                 const enchantment_level = if (context.tool) |view| try Enchantments.level(view, bonus.name) else 0;
                 switch (bonus.formula) {
                     .ore => if (enchantment_level != 0) {
-                        const extra = @as(i32, @intCast(context.random.uintLessThan(u32, enchantment_level + 2))) - 1;
+                        const extra = context.random.nextIntBounded(@intCast(enchantment_level + 2)) - 1;
                         drop.count *|= @max(0, extra) + 1;
                     },
-                    .uniform => drop.count +|= @intCast(context.random.uintLessThan(u32, enchantment_level * bonus.multiplier + 1)),
+                    .uniform => drop.count +|= context.random.nextIntBounded(@intCast(enchantment_level * bonus.multiplier + 1)),
                     .binomial => for (0..enchantment_level + bonus.extra) |_| {
-                        drop.count +|= @intFromBool(context.random.float(f32) < bonus.probability);
+                        drop.count +|= @intFromBool(context.random.nextFloat() < bonus.probability);
                     },
                 }
             },
@@ -426,7 +437,7 @@ pub const Function = struct {
             .explosion => if (context.explosion_radius) |radius| {
                 const kept = 1.0 / radius;
                 var left: i32 = 0;
-                for (0..@intCast(@max(drop.count, 0))) |_| left += @intFromBool(context.random.float(f32) <= kept);
+                for (0..@intCast(@max(drop.count, 0))) |_| left += @intFromBool(context.random.nextFloat() <= kept);
                 drop.count = left;
             },
         }
@@ -529,7 +540,8 @@ pub const Table = struct {
                 for (selected.items) |candidate| weight += candidate.entry.weight;
                 if (weight == 0) continue;
                 const candidate = if (selected.items.len == 1) selected.items[0] else choice: {
-                    var choice = context.random.uintLessThan(u64, weight);
+                    assert(weight <= std.math.maxInt(i32));
+                    var choice: u64 = @intCast(context.random.nextIntBounded(@intCast(weight)));
                     for (selected.items) |entry| {
                         if (choice < entry.entry.weight) break :choice entry;
                         choice -= entry.entry.weight;
@@ -785,28 +797,28 @@ test "loot rolls independently expand conditional entries" {
     const items = try ItemRegistry.init(arena.allocator(), .{});
     const entry: Entry = .{ .conditions = &.{.{ .chance = 0.5 }}, .functions = &.{}, .kind = .{ .item = @intCast(game_data.registry.itemId("minecraft:diamond").?) } };
     const table: Table = .{ .pools = &.{.{ .conditions = &.{}, .functions = &.{}, .entries = &.{entry}, .rolls = .{ .constant = 16 } }}, .functions = &.{}, .offsets = &.{} };
-    var random: std.Random.DefaultPrng = .init(42);
-    var reference: std.Random.DefaultPrng = .init(42);
+    var random: JavaRandom = .init(42);
+    var reference: JavaRandom = .init(42);
     var expected: usize = 0;
-    for (0..16) |_| expected += @intFromBool(reference.random().float(f32) < 0.5);
+    for (0..16) |_| expected += @intFromBool(reference.nextFloat() < 0.5);
     try std.testing.expect(expected > 0 and expected < 16);
     var buffer: [8192]u8 = undefined;
     var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
     var output: [16]Drop = undefined;
-    const context: Context = .{ .items = items, .state = 0, .random = random.random(), .scratch = &scratch };
+    const context: Context = .{ .items = items, .state = 0, .random = &random, .scratch = &scratch };
     try std.testing.expectEqual(expected, (try table.evaluate(&context, &output)).len);
-    try std.testing.expectEqual(reference.next(), random.next());
+    try std.testing.expectEqual(reference.state(), random.state());
 }
 
 test "loot component copying applies include and exclude selections" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const items = try ItemRegistry.init(arena.allocator(), .{});
-    var random: std.Random.DefaultPrng = .init(0);
+    var random: JavaRandom = .init(0);
     var buffer: [128]u8 = undefined;
     var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
     const components = [_]item_data.Component{ .{ .key = 1, .value = "a" }, .{ .key = 2, .value = "b" }, .{ .key = 3, .value = "c" } };
-    const context: Context = .{ .items = items, .state = 0, .block_components = &components, .random = random.random(), .scratch = &scratch };
+    const context: Context = .{ .items = items, .state = 0, .block_components = &components, .random = &random, .scratch = &scratch };
     var draft: Stack = .{ .kind = 0 };
     try (Function{ .operation = .{ .copy_components = .{ .include = null, .exclude = &.{2} } } }).apply(&context, &draft);
     try std.testing.expectEqual(@as(usize, 2), draft.length);

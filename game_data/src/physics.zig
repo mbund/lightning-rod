@@ -38,14 +38,6 @@ pub const Experience = struct {
         std.debug.assert(self.rolls == 0 or self.bound > 0);
         return @as(i32, self.minimum) + @as(i32, self.rolls) * (@as(i32, self.bound) - 1);
     }
-
-    pub fn sample(self: Experience, random: std.Random) i32 {
-        std.debug.assert(self.rolls == 0 or self.bound > 0);
-        var value: i32 = self.minimum;
-        for (0..self.rolls) |_| value += @intCast(random.uintLessThan(u32, self.bound));
-        std.debug.assert(value >= self.minimum and value <= self.maximum());
-        return value;
-    }
 };
 
 /// What mobs read about a block state that its tags cannot tell.

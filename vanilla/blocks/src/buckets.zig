@@ -208,9 +208,9 @@ pub const Buckets = struct {
             return true;
         }
         if (gives_way and !fluids.isLiquid(state)) {
-            // World.breakBlock with drops.
-            try self.deps.fluids.dropLoot(world, position, state);
+            // Level.destroyBlock with drops: the break event, then Block.dropResources.
             self.effects.worldEvent(world, position, 2001, @intCast(state));
+            try self.deps.fluids.deps.loot.dropResources(&.{.{ .world = world, .position = position, .state = state }});
             try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = 0 }}, .{});
         }
         const source = fluids.sourceOf(kind);

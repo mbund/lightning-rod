@@ -8,8 +8,6 @@ const WorldBlocks = @import("world_blocks").WorldBlocks;
 const reactions = @import("world_blocks").reactions;
 const chunks = @import("chunks");
 const game_data = @import("game_data");
-const entities = @import("entities");
-const inventories = @import("inventories");
 const ticks = @import("ticks").ticks;
 const random_ticks = @import("random_ticks").random_ticks;
 const Lighting = @import("terrain").lighting.Lighting;
@@ -17,11 +15,8 @@ const LightSample = @import("terrain").lighting.Sample;
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const Time = @import("vanilla_world").time.Time;
 const Weather = @import("vanilla_world").weather.Weather;
-const Items = @import("vanilla_items").items.Items;
-const loot_tables = @import("vanilla_items").loot;
-const item_data = @import("vanilla_items").item_data;
 const BlockLoot = @import("block_loot.zig").BlockLoot;
-const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
+const Levels = @import("vanilla_bodies").levels.Levels;
 
 const assert = std.debug.assert;
 const registry = game_data.registry;
@@ -132,7 +127,7 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
 
 pub const Growth = struct {
     pub const id = "minecraft:growth";
-    pub const Configuration = struct { loot_scratch_bytes: usize = 16 * 1024, seed: u64 = 0x67726f777468 };
+    pub const Configuration = struct {};
     pub const Dependencies = struct {
         world_blocks: *WorldBlocks,
         ticks: *ticks.Ticks,
@@ -142,9 +137,7 @@ pub const Growth = struct {
         time: *Time,
         weather: *Weather,
         loot: *BlockLoot,
-        items: *Items,
-        inventories: *inventories.Inventories,
-        dropped: *ItemEntities,
+        levels: *Levels,
     };
 
     deps: Dependencies,
@@ -154,10 +147,8 @@ pub const Growth = struct {
     logs: []bool,
     sugar_cane_ground: []bool,
     snow: []bool,
-    loot_scratch: std.heap.FixedBufferAllocator,
-    random: std.Random.DefaultPrng,
 
-    pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Growth {
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Growth {
         ensureTables();
         const self = try allocator.create(Growth);
         self.* = .{
@@ -167,8 +158,6 @@ pub const Growth = struct {
             .logs = try allocator.alloc(bool, registry.blocks.len),
             .sugar_cane_ground = try allocator.alloc(bool, registry.blocks.len),
             .snow = try allocator.alloc(bool, registry.blocks.len),
-            .loot_scratch = .init(try allocator.alloc(u8, configuration.loot_scratch_bytes)),
-            .random = .init(configuration.seed),
         };
         try self.readTags();
         try deps.block_definitions.registry.onChange(self, readTags);
@@ -346,9 +335,9 @@ pub const Growth = struct {
         const light = sample[0] orelse return;
         const brightness = @max(light.block, light.sky -| self.skyDarken());
         if (brightness < 9) return;
-        const random = self.random.random();
+        const random = &self.deps.levels.random;
         for (0..4) |_| {
-            const target = offset(position, random.intRangeAtMost(i32, -1, 1), random.intRangeAtMost(i32, -3, 1), random.intRangeAtMost(i32, -1, 1));
+            const target = offset(position, random.nextIntBounded(3) - 1, random.nextIntBounded(5) - 3, random.nextIntBounded(3) - 1);
             if (!self.inside(world, target)) continue;
             if (try self.get(world, target) != tables.dirt) continue;
             if (!try self.canPropagate(world, tables.grass[0], target)) continue;
@@ -386,7 +375,7 @@ pub const Growth = struct {
     }
 
     fn leavesRandomTick(self: *Growth, hit: random_ticks.Hit) !void {
-        try self.dropLoot(hit.world, hit.position, hit.state);
+        try self.deps.loot.dropResources(&.{.{ .world = hit.world, .position = hit.position, .state = hit.state }});
         // A waterlogged leaf leaves its water behind.
         try self.set(hit.world, hit.position, if (tables.waterlogged[hit.state]) tables.water else 0);
     }
@@ -410,7 +399,7 @@ pub const Growth = struct {
         const position: chunks.Position = .{ .x = event.position.x, .y = event.position.y, .z = event.position.z };
         const state = try self.get(event.world, position);
         if (tables.kinds[state] != .sugar_cane or try self.canSurvive(event.world, position)) return;
-        try self.dropLoot(event.world, position, state);
+        try self.deps.loot.dropResources(&.{.{ .world = event.world, .position = position, .state = state }});
         try self.set(event.world, position, 0);
     }
 
@@ -466,43 +455,4 @@ pub const Growth = struct {
         try self.deps.ticks.schedule(.{ .world = world, .position = .{ .x = position.x, .y = position.y, .z = position.z }, .kind = kind }, 1);
     }
 
-    // Drops, as Block.dropResources with no tool.
-
-    fn dropLoot(self: *Growth, world: u32, position: chunks.Position, state: u16) !void {
-        const table = self.deps.loot.table(state) orelse return;
-        self.loot_scratch.reset();
-        var neighbors: [16]loot_tables.Neighbor = undefined;
-        for (table.offsets, neighbors[0..table.offsets.len]) |at, *neighbor| {
-            const cell = offset(position, at.x, at.y, at.z);
-            neighbor.* = .{ .offset = at, .state = if (self.inside(world, cell)) try self.get(world, cell) else 0 };
-        }
-        const random = self.random.random();
-        var buffer: [loot_tables.maximum_drops]loot_tables.Drop = undefined;
-        const context: loot_tables.Context = .{
-            .items = self.deps.items.deps.definitions,
-            .state = state,
-            .location = .{ .world = world, .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) },
-            .neighbors = neighbors[0..table.offsets.len],
-            .random = random,
-            .scratch = &self.loot_scratch,
-        };
-        const drops = table.evaluate(&context, &buffer) catch |err| switch (err) {
-            error.OutOfMemory, error.LootCapacity => return,
-            else => return err,
-        };
-        if (drops.len == 0) return;
-        var requests: [loot_tables.maximum_drops]ItemEntities.Spawn = undefined;
-        var spawned: [loot_tables.maximum_drops]entities.Id = undefined;
-        for (drops, requests[0..drops.len]) |drop, *request| request.* = .{
-            .world = world,
-            .position = .{
-                @as(f64, @floatFromInt(position.x)) + 0.25 + random.float(f64) * 0.5,
-                @as(f64, @floatFromInt(position.y)) + 0.25 + random.float(f64) * 0.5 - 0.125,
-                @as(f64, @floatFromInt(position.z)) + 0.25 + random.float(f64) * 0.5,
-            },
-            .velocity = .{ random.float(f64) * 0.2 - 0.1, 0.2, random.float(f64) * 0.2 - 0.1 },
-            .stack = .{ .item = try item_data.define(self.deps.inventories, drop.kind, drop.components), .count = drop.count },
-        };
-        try self.deps.dropped.createMany(requests[0..drops.len], spawned[0..drops.len]);
-    }
 };

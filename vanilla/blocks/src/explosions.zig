@@ -17,8 +17,6 @@ const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const bodies = @import("vanilla_bodies");
 const loot = @import("vanilla_items").loot;
-const item_data = @import("vanilla_items").item_data;
-const Items = @import("vanilla_items").items.Items;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const ItemTick = @import("vanilla_inventory").item_tick.ItemTick;
@@ -28,7 +26,6 @@ const DamageType = @import("vanilla_survival").damage_types.DamageType;
 const world_effects = @import("vanilla_world").world_effects;
 const entity_effects = @import("vanilla_world").entity_effects;
 const BlockLoot = @import("block_loot.zig").BlockLoot;
-const MiningRegistry = @import("mining_registry.zig").MiningRegistry;
 const fluids = @import("fluids.zig");
 const state_names = @import("vanilla_content").state_names;
 
@@ -36,7 +33,6 @@ const body = bodies.body;
 const clip = bodies.clip;
 const mth = bodies.mth;
 const Levels = bodies.levels.Levels;
-const JavaRandom = bodies.java_random.JavaRandom;
 const Box = body.Box;
 const registry = game_data.registry;
 const assert = std.debug.assert;
@@ -127,9 +123,6 @@ pub const Explosions = struct {
         world_blocks: *WorldBlocks,
         levels: *Levels,
         loot: *BlockLoot,
-        mining: *MiningRegistry,
-        items: *Items,
-        inventories: *inventories.Inventories,
         dropped: *ItemEntities,
         item_tick: *ItemTick,
         experience: *Experience,
@@ -164,8 +157,6 @@ pub const Explosions = struct {
     const Seen = struct { epoch: u32 = 0, world: u32 = 0, center: [3]f64 = @splat(0), box: Box = .{ .min = @splat(0), .max = @splat(0) }, seen: f32 = 0 };
     const seen_slots = 1024;
 
-    /// A stack the blocks dropped, gathered with those it merges with, and the block it pops from.
-    const Collected = struct { position: chunks.Position, stack: inventories.Stack };
     const Reached = struct { kind: u32, slot: u32 };
 
     deps: Dependencies,
@@ -181,7 +172,8 @@ pub const Explosions = struct {
     generation: u32 = 0,
     /// The blocks the rays reached, air among them, as ServerExplosion's list holds them.
     positions: []chunks.Position,
-    collected: []Collected,
+    /// The stacks the blocks dropped, each gathered with those it merges with, and the block it pops from.
+    collected: []BlockLoot.Pop,
     seen: []Seen,
     /// The changes the world's blocks had when the kept exposures were found.
     seen_changes: u64 = 0,
@@ -223,7 +215,7 @@ pub const Explosions = struct {
             .positions = try allocator.alloc(chunks.Position, cube_cells),
             // Each block drops one stack or two as a rule: twice the blocks is the most kept
             // apart before the explosion is refused.
-            .collected = try allocator.alloc(Collected, cube_cells * 2),
+            .collected = try allocator.alloc(BlockLoot.Pop, cube_cells * 2),
             .seen = try allocator.alloc(Seen, seen_slots),
             .found = try allocator.alloc(Reached, deps.entities.directory.capacity()),
             .exploded = try allocator.alloc(?Exploded, states),
@@ -552,41 +544,25 @@ pub const Explosions = struct {
             if (self.exploded[state]) |exploded| try exploded.run(exploded.context, request.world, position, state, request.owner);
         }
         try blocks.release();
-        try self.pop(request.world, self.collected[0..collected]);
+        try self.deps.loot.pop(request.world, self.collected[0..collected]);
     }
 
     /// BlockState.spawnAfterBreak, then its loot, gathered: what a block an explosion breaks
     /// drops. Returns how many stacks are gathered now.
     fn drop(self: *Explosions, request: Request, position: chunks.Position, state: u16, by_player: bool, gathered: usize) !usize {
         // DropExperienceBlock.spawnAfterBreak: experience only for an explosion a player is behind.
-        if (by_player) {
-            const experience = self.deps.mining.get(state).experience;
-            if (experience.rolls > 0 or experience.minimum > 0) {
-                const amount = experience.sample(self.stdRandom());
-                if (amount > 0) try self.deps.experience.award(request.world, .{ @as(f64, @floatFromInt(position.x)) + 0.5, @as(f64, @floatFromInt(position.y)) + 0.5, @as(f64, @floatFromInt(position.z)) + 0.5 }, amount);
-            }
-        }
-        const table = self.deps.loot.table(state) orelse return gathered;
-        var scratch_bytes: [16 * 1024]u8 = undefined;
-        var scratch: std.heap.FixedBufferAllocator = .init(&scratch_bytes);
-        var neighbors: [16]loot.Neighbor = undefined;
-        try self.lootNeighbors(request.world, position, table.offsets, neighbors[0..table.offsets.len]);
-        const context: loot.Context = .{
-            .items = self.deps.items.deps.definitions,
+        if (by_player) try self.deps.loot.award(request.world, position, self.deps.loot.experience(state));
+        var stacks: [loot.maximum_drops]inventories.Stack = undefined;
+        const found = try self.deps.loot.drops(.{
+            .world = request.world,
+            .position = position,
             .state = state,
-            .location = .{ .world = request.world, .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) },
-            .neighbors = neighbors[0..table.offsets.len],
             .entity = request.direct != null,
             .explosion_radius = if (request.interaction == .destroy_with_decay) request.radius else null,
-            .random = self.stdRandom(),
-            .scratch = &scratch,
-        };
-        var buffer: [loot.maximum_drops]loot.Drop = undefined;
-        const drops = try table.evaluate(&context, &buffer);
+        }, &stacks);
         var count = gathered;
-        for (drops) |found| {
-            if (found.count <= 0) continue;
-            var stack: inventories.Stack = .{ .item = try item_data.define(self.deps.inventories, found.kind, found.components), .count = found.count };
+        for (found) |dropped| {
+            var stack = dropped;
             // ServerExplosion.addOrAppendStack: into each gathered stack it merges with, sixteen at
             // most a stack, then a stack of its own for what is left.
             for (self.collected[0..count]) |*held| {
@@ -605,48 +581,6 @@ pub const Explosions = struct {
         return count;
     }
 
-    fn lootNeighbors(self: *Explosions, world: u32, position: chunks.Position, offsets: []const loot.Offset, output: []loot.Neighbor) !void {
-        assert(offsets.len == output.len and offsets.len <= 16);
-        for (offsets, output) |offset, *neighbor| {
-            neighbor.* = .{ .offset = offset, .state = 0 };
-            const at: chunks.Position = .{
-                .x = std.math.add(i32, position.x, offset.x) catch continue,
-                .y = std.math.add(i32, position.y, offset.y) catch continue,
-                .z = std.math.add(i32, position.z, offset.z) catch continue,
-            };
-            neighbor.state = (try self.deps.world_blocks.read(1, world, .{at}))[0];
-        }
-    }
-
-    /// Block.popResource for each gathered stack, in the order gathered: from a point within half a
-    /// block of the block's centre, thrown as a new item is.
-    fn pop(self: *Explosions, world: u32, collected: []const Collected) !void {
-        var spawns: [64]ItemEntities.Spawn = undefined;
-        var made: [64]entities.Id = undefined;
-        var at: usize = 0;
-        while (at < collected.len) {
-            const batch = collected[at..@min(collected.len, at + spawns.len)];
-            for (batch, spawns[0..batch.len]) |held, *spawn| {
-                const random = &self.deps.levels.random;
-                const half_item: f64 = @as(f32, 0.25) / 2.0;
-                const x = @as(f64, @floatFromInt(held.position.x)) + 0.5 + (-0.25 + random.nextDouble() * 0.5);
-                const y = @as(f64, @floatFromInt(held.position.y)) + 0.5 + (-0.25 + random.nextDouble() * 0.5) - half_item;
-                const z = @as(f64, @floatFromInt(held.position.z)) + 0.5 + (-0.25 + random.nextDouble() * 0.5);
-                // The new ItemEntity's own random throws it.
-                spawn.* = .{ .world = world, .position = .{ x, y, z }, .velocity = .{ random.nextDouble() * 0.2 - 0.1, 0.2, random.nextDouble() * 0.2 - 0.1 }, .stack = held.stack };
-            }
-            try self.deps.dropped.createMany(spawns[0..batch.len], made[0..batch.len]);
-            at += batch.len;
-        }
-    }
-
-    fn stdRandom(self: *Explosions) std.Random {
-        return std.Random.init(&self.deps.levels.random, struct {
-            fn fill(random: *JavaRandom, bytes: []u8) void {
-                for (bytes) |*byte| byte.* = @truncate(@as(u32, @bitCast(random.next(8))));
-            }
-        }.fill);
-    }
 
     // The kinds an explosion reaches that this keeps: players, dropped items and experience orbs.
 

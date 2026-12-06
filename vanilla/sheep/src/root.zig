@@ -177,7 +177,7 @@ fn shear(mobs: *Mobs, mob: Mob, tool: item_data.View) !void {
             .location = .{ .world = mob.motion.world, .x = at[0], .y = at[1], .z = at[2] },
             .tool = tool,
             .entity_facts = facts(mob),
-            .random = mobs.loot_random.random(),
+            .random = mobs.levelRandom(),
             .scratch = &mobs.loot_scratch,
         };
         const drops = table.evaluate(&context, &buffer) catch |err| switch (err) {

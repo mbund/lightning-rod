@@ -1,5 +1,6 @@
 const vanilla_content = @import("vanilla_definitions").defaults;
 const std = @import("std");
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 const game_data = @import("game_data");
 const loot = @import("vanilla_items").loot;
 const Enchantments = @import("vanilla_items").enchantments.Enchantments;
@@ -64,7 +65,7 @@ test "vanilla block loot uses state conditions silk touch and random count funct
         .{ .block = "minecraft:nether_gold_ore", .output = "minecraft:gold_nugget", .minimum = 2, .maximum = 6 },
         .{ .block = "minecraft:sculk", .output = "minecraft:sculk", .silk = true },
     }) |case| {
-        var random: std.Random.DefaultPrng = .init(7);
+        var random: JavaRandom = .init(7);
         var enchantment_bytes: [128]u8 = undefined;
         var enchantments: [1]Enchantments.Entry = .{.{ .name = if (case.silk) "minecraft:silk_touch" else "minecraft:fortune", .level = if (case.silk) 1 else case.fortune }};
         const enchantment_data = try Enchantments.encode(&enchantments, &enchantment_bytes);
@@ -83,7 +84,7 @@ test "vanilla block loot uses state conditions silk touch and random count funct
             var buffer: [16384]u8 = undefined;
             var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
             var output: [loot.maximum_drops]loot.Drop = undefined;
-            const drops = try table.evaluate(&.{ .items = content.items, .state = state_id, .tool = view, .random = random.random(), .scratch = &scratch }, &output);
+            const drops = try table.evaluate(&.{ .items = content.items, .state = state_id, .tool = view, .random = &random, .scratch = &scratch }, &output);
             try std.testing.expectEqual(@as(usize, 1), drops.len);
             try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId(case.output).?)), drops[0].kind);
             try std.testing.expect(drops[0].count >= case.minimum and drops[0].count <= case.maximum);
@@ -136,12 +137,12 @@ test "native Zig loot handlers compose and own their parameters" {
         };
         _ = try provider.register(content, allocator, .{ .loot_tables = &.{.{ .name = "test:reward", .table = table }} }, null);
     }
-    var random: std.Random.DefaultPrng = .init(7);
+    var random: JavaRandom = .init(7);
     var bytes: [8192]u8 = undefined;
     var scratch: std.heap.FixedBufferAllocator = .init(&bytes);
     var output: [3]loot.Drop = undefined;
     const table = content.loot.tables.get("test:reward").?;
-    var context: loot.Context = .{ .items = content.items, .player = 7, .random = random.random(), .scratch = &scratch };
+    var context: loot.Context = .{ .items = content.items, .player = 7, .random = &random, .scratch = &scratch };
     const drops = try table.evaluate(&context, &output);
     try std.testing.expectEqual(@as(usize, 3), drops.len);
     try std.testing.expectEqual(@as(u16, 34), drops[2].count);

@@ -250,12 +250,13 @@ const defaults = lightning_rod.plugin.compose(.{
     // What bodies do to the blocks they meet.
     lightning_rod.plugin.configured(BlockEdits, .{}),
     lightning_rod.plugin.configured(ItemEntities, ItemEntities.Configuration{}),
-    lightning_rod.plugin.configured(BlockLoot, BlockLoot.Configuration{}),
     lightning_rod.plugin.configured(ItemPhysics, ItemPhysics.Configuration{}),
     lightning_rod.plugin.configured(ItemMerging, ItemMerging.Configuration{}),
     lightning_rod.plugin.configured(BlockActions, BlockActions.Configuration{}),
     lightning_rod.plugin.configured(PlayerInventory, PlayerInventory.Configuration{}),
     lightning_rod.plugin.configured(Experience, .{}),
+    // What blocks drop as they break, every way they break.
+    lightning_rod.plugin.configured(BlockLoot, BlockLoot.Configuration{}),
     lightning_rod.plugin.configured(Containers, Containers.Configuration{}),
     lightning_rod.plugin.configured(InventoryMenus, InventoryMenus.Configuration{}),
     lightning_rod.plugin.configured(RecipeBook, .{}),

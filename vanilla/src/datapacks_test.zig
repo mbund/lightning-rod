@@ -1,6 +1,7 @@
 const provider = @import("vanilla_definitions").definition_provider;
 const vanilla_content = @import("vanilla_definitions").defaults;
 const std = @import("std");
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 const Datapacks = @import("vanilla_definitions").datapacks.Datapacks;
 const crafting = @import("vanilla_crafting").crafting;
 const recipes = @import("vanilla_crafting").recipes;
@@ -57,11 +58,11 @@ test "optional datapack plugin registers files through native APIs and preserves
     // Re-decoding the same files must not move their priority after native registrations.
     try packs.add(.{});
     try std.testing.expect(!content.items.tags.contains(content.items.tags.find("test:ingredients").?, paper));
-    var random: std.Random.DefaultPrng = .init(7);
+    var random: JavaRandom = .init(7);
     var bytes: [8192]u8 = undefined;
     var scratch: std.heap.FixedBufferAllocator = .init(&bytes);
     var drops: [2]loot.Drop = undefined;
-    const output = try content.loot.tables.get("test:reward").?.evaluate(&.{ .items = content.items, .player = 7, .random = random.random(), .scratch = &scratch }, &drops);
+    const output = try content.loot.tables.get("test:reward").?.evaluate(&.{ .items = content.items, .player = 7, .random = &random, .scratch = &scratch }, &drops);
     try std.testing.expectEqual(@as(usize, 2), output.len);
     try std.testing.expectEqual(@as(u16, 64), output[1].count);
     var selected = try protocols.Default.init(allocator);

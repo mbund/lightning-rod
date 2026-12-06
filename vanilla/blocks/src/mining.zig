@@ -1,7 +1,6 @@
 const EnchantmentRegistry = @import("vanilla_items").enchantment_registry.EnchantmentRegistry;
 const MiningRegistry = @import("mining_registry.zig").MiningRegistry;
 const loot_tables = @import("vanilla_items").loot;
-const item_data = @import("vanilla_items").item_data;
 const bit_sets = @import("lightning_rod").system.bit_sets;
 const SpatialIndex = @import("players").player_spatial.Index;
 const SpatialGroups = @import("players").player_spatial.Groups;
@@ -15,14 +14,12 @@ const wire_1_21_5 = @import("wire_1_21_5");
 const packets = @import("minecraft_packets");
 const block_changes = @import("terrain").block_changes;
 const block_actions = @import("block_actions.zig");
-const entities = @import("entities");
 const chunks = @import("chunks");
 const minecraft = @import("minecraft_model");
 const inventories = @import("inventories");
 const sessions = @import("sessions");
 const worlds = @import("worlds");
 const storage = @import("storage");
-const Random = @import("vanilla_content").random.Random;
 const Players = @import("players").players.Players;
 const player_ticks = @import("players").player_ticks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
@@ -32,8 +29,7 @@ const Items = @import("vanilla_items").items.Items;
 const Durability = @import("vanilla_items").item_properties.Durability;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const BlockLoot = @import("block_loot.zig").BlockLoot;
-const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
-const Experience = @import("vanilla_survival").experience.Experience;
+const Levels = @import("vanilla_bodies").levels.Levels;
 const StatusEffects = @import("vanilla_survival").status_effects.StatusEffects;
 const effect_ids = @import("vanilla_survival").effects.ids;
 const Streaming = @import("terrain").streaming.Streaming;
@@ -49,7 +45,7 @@ pub const Mining = struct {
     pub const Registry = MiningRegistry;
     pub const id = "minecraft:mining";
 
-    pub const Configuration = struct { seed: u64 = 0, loot_scratch_bytes: usize = 64 * 1024 };
+    pub const Configuration = struct { loot_scratch_bytes: usize = 64 * 1024 };
 
     pub const Dependencies = struct {
         enchantments: *EnchantmentRegistry,
@@ -72,8 +68,7 @@ pub const Mining = struct {
         world_blocks: *WorldBlocks,
         menus: *PlayerInventory,
         loot: *BlockLoot,
-        dropped: *ItemEntities,
-        experience: *Experience,
+        levels: *Levels,
         blocks: *block_changes.BlockChanges,
         actions: *block_actions.BlockActions,
         player_ticks: *player_ticks.PlayerTicks,
@@ -123,7 +118,6 @@ pub const Mining = struct {
     observer_checks: metrics.Counter,
     pair_checks: metrics.Counter,
     audience_checks: metrics.Counter,
-    random: Random,
     loot_scratch: std.heap.FixedBufferAllocator,
     selections: bit_sets.Matrix,
     scratch: bit_sets.Matrix,
@@ -131,9 +125,7 @@ pub const Mining = struct {
     deliveries: []sessions.Service.Delivery,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Mining {
-        const self = try allocate(allocator, configuration, deps);
-        self.random = try .init(configuration.seed, deps.storage);
-        return self;
+        return allocate(allocator, configuration, deps);
     }
 
     pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Mining {
@@ -166,7 +158,6 @@ pub const Mining = struct {
             .observer_checks = try deps.metrics.counter(.{ .name = "mining.replication.observers", .description = "Player snapshots examined for mining audience changes" }),
             .pair_checks = try deps.metrics.counter(.{ .name = "mining.replication.pairs", .description = "Pending mining recipient states examined" }),
             .audience_checks = try deps.metrics.counter(.{ .name = "mining.replication.audience", .description = "Spatial candidates examined for mining audience changes" }),
-            .random = .{ .source = .init(configuration.seed) },
             .loot_scratch = .init(try allocator.alloc(u8, configuration.loot_scratch_bytes)),
         };
         try deps.players.observeDig(self, onDig);
@@ -174,23 +165,6 @@ pub const Mining = struct {
         try deps.player_ticks.on(.entity, .init(Mining, self, turn));
         try deps.player_ticks.on(.after_entities, .init(Mining, self, afterEntities));
         return self;
-    }
-
-    fn lootNeighbors(self: *Mining, world: u32, position: chunks.Position, offsets: []const loot_tables.Offset, output: []loot_tables.Neighbor) !void {
-        assert(offsets.len == output.len and offsets.len <= 16);
-        for (offsets, output) |offset, *neighbor| {
-            neighbor.* = .{ .offset = offset, .state = 0 };
-            const at: chunks.Position = .{
-                .x = std.math.add(i32, position.x, offset.x) catch continue,
-                .y = std.math.add(i32, position.y, offset.y) catch continue,
-                .z = std.math.add(i32, position.z, offset.z) catch continue,
-            };
-            neighbor.state = (try self.deps.world_blocks.read(1, world, .{at}))[0];
-        }
-    }
-
-    pub fn checkpoint(self: *Mining, space: storage.Space) !void {
-        try self.random.checkpoint(space);
     }
 
     fn disclosed(self: *const Mining, source: usize, recipient: usize) bool {
@@ -383,54 +357,11 @@ pub const Mining = struct {
                     complete = complete or (state.finishing and progress >= 1);
                     stage = if (state.active) @intFromFloat(@min(9, @floor(progress * 10))) else -1;
                     if (complete) {
+                        // ServerPlayerGameMode.destroyBlock: Level.removeBlock, so what the block
+                        // held drops first, then the tool wears, then Block.playerDestroy with the
+                        // tool as it was: hunger, the loot thrown, then the experience.
                         self.loot_scratch.reset();
-                        var experience_random = self.random.source;
-                        var experience = if (!creative) evaluation.experience.sample(experience_random.random()) else 0;
-                        var drop_buffer: [loot_tables.maximum_drops]loot_tables.Drop = undefined;
-                        var drops: []const loot_tables.Drop = &.{};
-                        var admitted = true;
-                        if (!creative) {
-                            const tool = if (held.stack) |stack| try self.deps.items.acquire(stack) else null;
-                            defer if (tool) |prepared| prepared.release();
-                            if (state.tool.enchanted and evaluation.experience.enchantments) {
-                                experience = @max(0, try self.deps.enchantments.effects.modify(.{
-                                    .item = tool.?.view,
-                                    .slot = 0,
-                                    .amount = @floatFromInt(experience),
-                                    .channel = .block_experience,
-                                    .random = experience_random.random(),
-                                    .player = player.uuid,
-                                    .actor = &player,
-                                    .location = .{ .world = player.world, .position = .{ .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) } },
-                                    .scratch = &self.loot_scratch,
-                                }));
-                            }
-                            if (evaluation.harvest and evaluation.diggable) if (self.deps.loot.table(block)) |table| {
-                                var neighbors: [16]loot_tables.Neighbor = undefined;
-                                try self.lootNeighbors(player.world, position, table.offsets, neighbors[0..table.offsets.len]);
-                                const context: loot_tables.Context = .{ .items = self.deps.items.deps.definitions, .state = block, .player = player.uuid, .location = .{ .world = player.world, .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) }, .tool = if (tool) |prepared| prepared.view else null, .neighbors = neighbors[0..table.offsets.len], .random = experience_random.random(), .scratch = &self.loot_scratch };
-                                drops = table.evaluate(&context, &drop_buffer) catch |err| switch (err) {
-                                    error.OutOfMemory, error.LootCapacity => exhausted: {
-                                        admitted = false;
-                                        break :exhausted &.{};
-                                    },
-                                    else => return err,
-                                };
-                            };
-                        }
-                        if (!admitted or !self.deps.experience.canAward(experience)) {
-                            try self.deps.blocks.correct(player.world, position);
-                            state.active = false;
-                            state.finishing = false;
-                            state.complete = false;
-                            state.stage = -1;
-                            continue;
-                        }
-                        const following_drops = drops.len;
-                        var drop_stacks: [loot_tables.maximum_drops]inventories.Stack = undefined;
-                        for (drops, drop_stacks[0..drops.len]) |drop, *stack| stack.* = .{ .item = try item_data.define(self.deps.inventories, drop.kind, drop.components), .count = drop.count };
                         const removed = try self.deps.actions.apply(.{
-                            .following_drops = following_drops,
                             .action = .remove,
                             .player = &player,
                             .position = position,
@@ -444,41 +375,47 @@ pub const Mining = struct {
                             state.stage = -1;
                             continue;
                         }
-                        // Level.removeBlock, before the tool wears and the block drops, as
-                        // ServerPlayerGameMode.destroyBlock runs it: what it held drops first.
                         if (removed == .pass or evaluation.replacement != 0) try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = evaluation.replacement }}, .{});
-                        self.random.source = experience_random;
                         var worn = held.stack;
 
                         if (!creative) {
-                            if (held.stack) |tool| {
-                                if (evaluation.hardness != 0 and evaluation.tool_damage > 0) worn = try self.deps.durability.wear(tool, .{
+                            const tool = if (held.stack) |stack| try self.deps.items.acquire(stack) else null;
+                            defer if (tool) |prepared| prepared.release();
+                            // ItemStack.mineBlock.
+                            if (held.stack) |stack| {
+                                if (evaluation.hardness != 0 and evaluation.tool_damage > 0) worn = try self.deps.durability.wear(stack, .{
                                     .amount = @intCast(evaluation.tool_damage),
                                     .slot = 0,
                                     .actor = &player,
-                                    .random = self.random.random(),
+                                    .random = self.deps.levels.stdRandom(),
                                     .scratch = &self.loot_scratch,
                                 });
                             }
-
-                            // Block.playerDestroy: a break with the right tool costs hunger.
-                            if (evaluation.harvest) self.deps.player_states.exhaust(&player, 0.005);
-                            var requests: [loot_tables.maximum_drops]ItemEntities.Spawn = undefined;
-                            var spawned: [loot_tables.maximum_drops]entities.Id = undefined;
-                            const random = self.random.random();
-                            for (drop_stacks[0..drops.len], requests[0..drops.len]) |stack, *request| request.* = .{
-                                .world = player.world,
-                                .position = .{
-                                    @as(f64, @floatFromInt(position.x)) + 0.25 + random.float(f64) * 0.5,
-                                    @as(f64, @floatFromInt(position.y)) + 0.25 + random.float(f64) * 0.5 - 0.125,
-                                    @as(f64, @floatFromInt(position.z)) + 0.25 + random.float(f64) * 0.5,
-                                },
-                                .velocity = .{ random.float(f64) * 0.2 - 0.1, 0.2, random.float(f64) * 0.2 - 0.1 },
-                                .stack = stack,
-                            };
-                            try self.deps.dropped.createMany(requests[0..drops.len], spawned[0..drops.len]);
+                            if (evaluation.harvest and evaluation.diggable) {
+                                self.deps.player_states.exhaust(&player, 0.005);
+                                var stacks: [loot_tables.maximum_drops]inventories.Stack = undefined;
+                                var pops: [loot_tables.maximum_drops]BlockLoot.Pop = undefined;
+                                const found = try self.deps.loot.drops(.{ .world = player.world, .position = position, .state = block, .tool = if (tool) |prepared| prepared.view else null, .player = player.uuid }, &stacks);
+                                for (found, pops[0..found.len]) |stack, *thrown| thrown.* = .{ .position = position, .stack = stack };
+                                try self.deps.loot.pop(player.world, pops[0..found.len]);
+                                // BlockState.spawnAfterBreak: EnchantmentHelper.processBlockExperience.
+                                var experience = self.deps.loot.experience(block);
+                                if (state.tool.enchanted and evaluation.experience.enchantments) {
+                                    experience = @max(0, try self.deps.enchantments.effects.modify(.{
+                                        .item = tool.?.view,
+                                        .slot = 0,
+                                        .amount = @floatFromInt(experience),
+                                        .channel = .block_experience,
+                                        .random = self.deps.levels.stdRandom(),
+                                        .player = player.uuid,
+                                        .actor = &player,
+                                        .location = .{ .world = player.world, .position = .{ .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) } },
+                                        .scratch = &self.loot_scratch,
+                                    }));
+                                }
+                                try self.deps.loot.award(player.world, position, experience);
+                            }
                         }
-                        if (experience > 0) try self.deps.experience.award(player.world, .{ @as(f64, @floatFromInt(position.x)) + 0.5, @as(f64, @floatFromInt(position.y)) + 0.5, @as(f64, @floatFromInt(position.z)) + 0.5 }, experience);
 
                         if (!std.meta.eql(worn, held.stack)) {
                             const committed = try self.deps.inventories.set(slot, held.revision, worn);

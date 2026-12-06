@@ -9,17 +9,12 @@ const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Reaction = @import("world_blocks").reactions.Reaction;
 const game_data = @import("game_data");
-const entities = @import("entities");
-const inventories = @import("inventories");
 const ticks = @import("ticks").ticks;
 const Worlds = @import("worlds").Worlds;
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const Dimensions = @import("vanilla_content").dimensions.Dimensions;
-const Items = @import("vanilla_items").items.Items;
-const loot_tables = @import("vanilla_items").loot;
-const item_data = @import("vanilla_items").item_data;
 const BlockLoot = @import("block_loot.zig").BlockLoot;
-const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
+const Levels = @import("vanilla_bodies").levels.Levels;
 const Players = @import("players").players.Players;
 const Effects = @import("vanilla_world").world_effects.Effects;
 
@@ -418,8 +413,6 @@ pub const Fluids = struct {
         /// The waterSourceConversion and lavaSourceConversion game rules.
         water_source_conversion: bool = true,
         lava_source_conversion: bool = false,
-        loot_scratch_bytes: usize = 16 * 1024,
-        seed: u64 = 0x666c756964,
     };
     pub const Dependencies = struct {
         world_blocks: *WorldBlocks,
@@ -428,9 +421,7 @@ pub const Fluids = struct {
         dimensions: *Dimensions,
         block_definitions: *Blocks,
         loot: *BlockLoot,
-        items: *Items,
-        inventories: *inventories.Inventories,
-        dropped: *ItemEntities,
+        levels: *Levels,
         players: *Players,
     };
 
@@ -440,8 +431,6 @@ pub const Fluids = struct {
     kinds: [4]ticks.Kind,
     /// By block, membership of the sign tag.
     signs: []bool,
-    loot_scratch: std.heap.FixedBufferAllocator,
-    random: std.Random.DefaultPrng,
     effects: Effects,
     /// The kind of fluid whose tick is running, while one is.
     flowing_kind: Kind = .empty,
@@ -456,8 +445,6 @@ pub const Fluids = struct {
             .config = configuration,
             .kinds = undefined,
             .signs = try allocator.alloc(bool, registry.blocks.len),
-            .loot_scratch = .init(try allocator.alloc(u8, configuration.loot_scratch_bytes)),
-            .random = .init(configuration.seed),
             .effects = try .init(allocator, deps.players),
         };
         try self.readTags();
@@ -593,7 +580,7 @@ pub const Fluids = struct {
         const above = self.fluidAboveMatches(world, position, new.kind) catch false;
         const new_height: f32 = if (above) 1 else @as(f32, @floatFromInt(new.amount)) / 9;
         const old_height: f32 = if (above) 1 else @as(f32, @floatFromInt(old.amount)) / 9;
-        if (new_height > old_height and self.random.random().uintLessThan(u32, 4) != 0) return rate * 4;
+        if (new_height > old_height and self.deps.levels.random.nextIntBounded(4) != 0) return rate * 4;
         return rate;
     }
 
@@ -742,7 +729,7 @@ pub const Fluids = struct {
             .no => {
                 // WaterFluid.beforeBreakingBlock drops what the block drops, LavaFluid's hisses.
                 if (!tables.air[state]) {
-                    if (fluid.kind == .water) try self.dropLoot(world, position, state) else try self.extinguished(world, position);
+                    if (fluid.kind == .water) try self.deps.loot.dropResources(&.{.{ .world = world, .position = position, .state = state }}) else try self.extinguished(world, position);
                 }
                 try self.set(world, position, blockOf(fluid));
             },
@@ -783,44 +770,6 @@ pub const Fluids = struct {
         self.effects.worldEvent(world, position, 1501, 0);
     }
 
-    /// What a block drops when it breaks without a tool, Block.dropStacks.
-    pub fn dropLoot(self: *Fluids, world: u32, position: chunks.Position, state: u16) !void {
-        const table = self.deps.loot.table(state) orelse return;
-        self.loot_scratch.reset();
-        var neighbors: [16]loot_tables.Neighbor = undefined;
-        for (table.offsets, neighbors[0..table.offsets.len]) |at, *neighbor| {
-            const cell: chunks.Position = .{ .x = position.x + at.x, .y = position.y + at.y, .z = position.z + at.z };
-            neighbor.* = .{ .offset = at, .state = try self.get(world, cell) };
-        }
-        const random = self.random.random();
-        var buffer: [loot_tables.maximum_drops]loot_tables.Drop = undefined;
-        const context: loot_tables.Context = .{
-            .items = self.deps.items.deps.definitions,
-            .state = state,
-            .location = .{ .world = world, .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) },
-            .neighbors = neighbors[0..table.offsets.len],
-            .random = random,
-            .scratch = &self.loot_scratch,
-        };
-        const drops = table.evaluate(&context, &buffer) catch |err| switch (err) {
-            error.OutOfMemory, error.LootCapacity => return,
-            else => return err,
-        };
-        if (drops.len == 0) return;
-        var requests: [loot_tables.maximum_drops]ItemEntities.Spawn = undefined;
-        var spawned: [loot_tables.maximum_drops]entities.Id = undefined;
-        for (drops, requests[0..drops.len]) |drop, *request| request.* = .{
-            .world = world,
-            .position = .{
-                @as(f64, @floatFromInt(position.x)) + 0.25 + random.float(f64) * 0.5,
-                @as(f64, @floatFromInt(position.y)) + 0.25 + random.float(f64) * 0.5 - 0.125,
-                @as(f64, @floatFromInt(position.z)) + 0.25 + random.float(f64) * 0.5,
-            },
-            .velocity = .{ random.float(f64) * 0.2 - 0.1, 0.2, random.float(f64) * 0.2 - 0.1 },
-            .stack = .{ .item = try item_data.define(self.deps.inventories, drop.kind, drop.components), .count = drop.count },
-        };
-        try self.deps.dropped.createMany(requests[0..drops.len], spawned[0..drops.len]);
-    }
 };
 
 fn offset(position: chunks.Position, direction: Direction) chunks.Position {

@@ -20,6 +20,7 @@ const game_data = @import("game_data");
 const packets = @import("minecraft_packets");
 const minecraft = @import("minecraft_model");
 const Experience = @import("vanilla_survival").experience.Experience;
+const StatusEffects = @import("vanilla_survival").status_effects.StatusEffects;
 const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
 const Enchantments = @import("vanilla_items").enchantments.Enchantments;
 const item_data = @import("vanilla_items").item_data;
@@ -37,6 +38,8 @@ const Input = @import("players").input.Input;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const Blocks = @import("terrain").block_sync.BlockSynchronization;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
+const Levels = @import("vanilla_bodies").levels.Levels;
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 const Protocol = protocols.implementations[0].Protocol;
 const selected_protocols = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
@@ -121,7 +124,12 @@ const Fixture = struct {
         // Turns are taken by hand here: the handlers are only kept.
         const turns = try allocator.create(PlayerTicks);
         turns.* = .{ .deps = .{ .players = players }, .joined = &.{}, .taken = &.{} };
-        const mining = try Mining.allocate(allocator, .{}, .{ .enchantments = gameplay_definitions.enchantments, .block_definitions = gameplay_definitions.blocks, .attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = players, .player_states = player_states, .items = items, .enchantments = gameplay_definitions.enchantments, .client = gameplay_definitions.client }), .definitions = gameplay_definitions.mining, .visibility = try Visibility.init(allocator, .{}, .{ .players = players }), .metrics = registry, .storage = try store.openSpace("mining"), .players = players, .player_states = player_states, .world_border = world_border, .input = input, .inventories = ownership, .items = items, .durability = try Durability.init(allocator, .{ .items = items, .inventories = ownership, .enchantments = gameplay_definitions.enchantments }), .worlds = dimensions, .chunks = terrain, .world_blocks = physics.deps.levels.deps.world_blocks, .menus = menus, .loot = try BlockLoot.init(allocator, .{ .loot = gameplay_definitions.loot }), .experience = experience, .dropped = dropped, .blocks = blocks, .actions = try BlockActions.init(allocator, .{}), .player_ticks = turns });
+        // Only what digging asks of effects, which a player here has none of.
+        const status_effects = try allocator.create(StatusEffects);
+        status_effects.store = try .init(allocator, &bodies.pool);
+        status_effects.heads = try allocator.alloc(u32, players.records.len);
+        @memset(status_effects.heads, @import("vanilla_survival").effects.none);
+        const mining = try Mining.allocate(allocator, .{}, .{ .status_effects = status_effects, .enchantments = gameplay_definitions.enchantments, .block_definitions = gameplay_definitions.blocks, .attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = players, .player_states = player_states, .items = items, .enchantments = gameplay_definitions.enchantments, .client = gameplay_definitions.client }), .definitions = gameplay_definitions.mining, .visibility = try Visibility.init(allocator, .{}, .{ .players = players }), .metrics = registry, .storage = try store.openSpace("mining"), .players = players, .player_states = player_states, .world_border = world_border, .input = input, .inventories = ownership, .items = items, .durability = try Durability.init(allocator, .{ .items = items, .inventories = ownership, .enchantments = gameplay_definitions.enchantments }), .worlds = dimensions, .chunks = terrain, .world_blocks = physics.deps.levels.deps.world_blocks, .menus = menus, .loot = try BlockLoot.init(allocator, .{}, .{ .loot = gameplay_definitions.loot, .mining = gameplay_definitions.mining, .levels = physics.deps.levels, .world_blocks = physics.deps.levels.deps.world_blocks, .inventories = ownership, .items = items, .dropped = dropped, .experience = experience }), .levels = physics.deps.levels, .blocks = blocks, .actions = try BlockActions.init(allocator, .{}), .player_ticks = turns });
         const tool: inventories.Stack = .{ .item = try items.define("minecraft:diamond_pickaxe"), .count = 1 };
         for (players.records) |player| try std.testing.expect(try ownership.set(.{ .owner = player.uuid, .index = 36 }, 0, tool));
         try terrain.setBlock(world, .{ .x = position.x, .y = position.y, .z = position.z }, game_data.registry.block_obsidian_default_state);
@@ -423,7 +431,7 @@ pub fn verifyReadWindow() !void {
         try std.testing.expectEqual(@as(i8, -1), state.stage);
     }
     try std.testing.expectEqual(@as(usize, 0), action.terrain.cache.pinned_entries);
-    const dropped = fixture.mining.deps.dropped;
+    const dropped = fixture.mining.deps.loot.deps.dropped;
     try std.testing.expectEqual(@as(usize, 0), dropped.count());
 
     const player = &fixture.mining.deps.players.records[0];
@@ -539,18 +547,26 @@ pub fn verifyExperience() !void {
         const reward = game_data.physics.experience(game_data.registry.block_state_to_block[state]);
         try std.testing.expectEqual(case.minimum, reward.minimum);
         try std.testing.expectEqual(case.maximum, reward.maximum());
-        var actual = std.Random.Xoshiro256.init(19);
-        var expected = actual;
+        // Only the level's random and the mining definitions are read in sampling.
+        var levels: Levels = undefined;
+        levels.random = .init(19);
+        var loot: BlockLoot = undefined;
+        loot.deps.mining = definitions.mining;
+        loot.deps.levels = &levels;
+        var expected: JavaRandom = .init(19);
         for (0..1024) |_| {
-            const amount = reward.sample(actual.random());
+            const amount = loot.experience(state);
+            // SpawnerBlock's 15 and two draws of 15, DropExperienceBlock's UniformInt, or its
+            // ConstantInt with no draw.
             const reference = if (std.mem.eql(u8, case.block, "minecraft:spawner"))
-                15 + @as(i32, @intCast(expected.random().uintLessThan(u32, 15))) + @as(i32, @intCast(expected.random().uintLessThan(u32, 15)))
+                15 + expected.nextIntBounded(15) + expected.nextIntBounded(15)
             else if (case.minimum == case.maximum)
                 case.minimum
             else
-                case.minimum + @as(i32, @intCast(expected.random().uintLessThan(u32, @intCast(case.maximum - case.minimum + 1))));
+                expected.nextIntBounded(case.maximum - case.minimum + 1) + case.minimum;
             try std.testing.expectEqual(reference, amount);
         }
+        try std.testing.expectEqual(expected.state(), levels.random.state());
     }
     for ([_]i32{ game_data.registry.block_sculk_default_state, game_data.registry.block_sculk_catalyst_default_state, game_data.registry.block_sculk_sensor_default_state, game_data.registry.block_calibrated_sculk_sensor_default_state, game_data.registry.block_sculk_shrieker_default_state }, [_]i32{ 1, 5, 5, 5, 5 }) |state, expected| {
         const reward = game_data.physics.experience(game_data.registry.block_state_to_block[@intCast(state)]);
@@ -561,7 +577,6 @@ pub fn verifyExperience() !void {
         try std.testing.expect(ordinary.harvest);
         try std.testing.expectEqual(expected, ordinary.experience.maximum());
     }
-    var normal_experience: i32 = 0;
     const Break = struct { tool: ?[]const u8 = "minecraft:diamond_pickaxe", enchantment: ?[]const u8 = null, block: []const u8 = "minecraft:diamond_ore", mode: minecraft.GameMode = .survival, minimum: i32 = 0, maximum: i32 = 0, crowded: bool = false, denied: bool = false, break_tool: bool = false };
     for ([_]Break{
         .{ .minimum = 3, .maximum = 7 },
@@ -623,7 +638,7 @@ pub fn verifyExperience() !void {
         const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
         const held = try fixture.mining.deps.inventories.get(slot);
         try std.testing.expect(try fixture.mining.deps.inventories.set(slot, held.revision, tool));
-        const xp = fixture.mining.deps.experience;
+        const xp = fixture.mining.deps.loot.deps.experience;
         if (case.crowded) {
             for (0..64) |index| try xp.award(world, .{ @as(f64, @floatFromInt(index)) * 2 + 32, 65, 0 }, 1);
         }
@@ -634,7 +649,7 @@ pub fn verifyExperience() !void {
         };
         var rejection: Reject = .{};
         if (case.denied) try fixture.mining.deps.actions.register(BlockActions.Handler.init(&rejection, state, state, Reject.apply));
-        const random_before = fixture.mining.random.encode();
+        const random_before = fixture.mining.deps.levels.random.state();
         bounded.fail_index = bounded.alloc_index;
         try fixture.dig(0, 0, position);
         if (fixture.mining.states[0].active) fixture.mining.states[0].complete = true;
@@ -647,17 +662,24 @@ pub fn verifyExperience() !void {
             if (!case.crowded) try std.testing.expectEqual(@as([3]f64, .{ 8.5, 65.5, 8.5 }), found.body.?.position);
         }
         try std.testing.expect(total >= case.minimum and total <= case.maximum);
-        if (ordinal == 0) normal_experience = total;
-        if (ordinal == 1) try std.testing.expectEqual(normal_experience, total);
+        if (ordinal <= 1) {
+            // Vanilla's draws in its order: fortune's ApplyBonusCount.OreDrops, the diamond's
+            // popResource, then the ore's UniformInt of 3 to 7.
+            var replay: JavaRandom = .restore(random_before);
+            if (ordinal == 1) _ = replay.nextIntBounded(3);
+            for (0..5) |_| _ = replay.nextDouble();
+            try std.testing.expectEqual(replay.nextIntBounded(5) + 3, total);
+            try std.testing.expectEqual(replay.state(), fixture.mining.deps.levels.random.state());
+        }
         const refused = case.denied or case.mode == .spectator or case.mode == .adventure;
         try std.testing.expectEqual(if (refused) state else @as(u16, 0), (try fixture.mining.deps.world_blocks.read(1, world, .{target}))[0]);
         if (refused) {
             try std.testing.expectEqual(tool, (try fixture.mining.deps.inventories.get(slot)).stack);
-            try std.testing.expectEqualSlices(u8, &random_before, &fixture.mining.random.encode());
+            try std.testing.expectEqual(random_before, fixture.mining.deps.levels.random.state());
         }
         if (case.break_tool) try std.testing.expect((try fixture.mining.deps.inventories.get(slot)).stack == null);
         const loot = fixture.mining.deps.definitions.evaluate(state, fixture.mining.states[0].tool.kind);
-        const dropped = fixture.mining.deps.dropped;
+        const dropped = fixture.mining.deps.loot.deps.dropped;
         const should_drop = !refused and case.mode != .creative and loot.harvest and !std.mem.eql(u8, case.block, "minecraft:spawner");
         try std.testing.expectEqual(@as(usize, @intFromBool(should_drop)), dropped.count());
         var drops = dropped.rows();
@@ -666,7 +688,7 @@ pub fn verifyExperience() !void {
             const stack = (try fixture.mining.deps.inventories.get(ItemEntities.slot(body))).stack.?;
             try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId(if (case.enchantment != null and std.mem.eql(u8, case.enchantment.?, "minecraft:silk_touch")) "minecraft:diamond_ore" else "minecraft:diamond").?)), try fixture.mining.deps.items.kind(stack));
         };
-        const completed_random = fixture.mining.random.encode();
+        const completed_random = fixture.mining.deps.levels.random.state();
         try fixture.dig(0, 2, position);
         _ = try fixture.tick();
         var repeated: i32 = 0;
@@ -675,6 +697,6 @@ pub fn verifyExperience() !void {
             repeated += found.orb.value * found.orb.count;
         }
         try std.testing.expectEqual(total, repeated);
-        try std.testing.expectEqualSlices(u8, &completed_random, &fixture.mining.random.encode());
+        try std.testing.expectEqual(completed_random, fixture.mining.deps.levels.random.state());
     }
 }

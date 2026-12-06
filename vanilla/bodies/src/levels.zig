@@ -58,6 +58,16 @@ pub const Levels = struct {
         return self;
     }
 
+    /// Level.random for what draws through std.Random still, the enchantment effects: eight of
+    /// its bits a byte, so the draws come from the level but not in vanilla's kinds.
+    pub fn stdRandom(self: *Levels) std.Random {
+        return std.Random.init(&self.random, struct {
+            fn fill(random: *JavaRandom, bytes: []u8) void {
+                for (bytes) |*byte| byte.* = @truncate(@as(u32, @bitCast(random.next(8))));
+            }
+        }.fill);
+    }
+
     /// The world as a body in it reads it.
     pub fn level(self: *Levels, world: u32) body.Level {
         const definition = self.deps.worlds.get(world).?;

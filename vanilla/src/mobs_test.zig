@@ -1,4 +1,5 @@
 const std = @import("std");
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 const game_data = @import("game_data");
 const defaults = @import("vanilla_definitions").defaults;
 const loot = @import("vanilla_items").loot;
@@ -37,7 +38,7 @@ test "cows drop beef and leather, cooked when they burn" {
         }
     };
     var scratch = std.heap.FixedBufferAllocator.init(try arena.allocator().alloc(u8, 16 * 1024));
-    var prng = std.Random.DefaultPrng.init(1);
+    var prng: JavaRandom = .init(1);
     for ([_]bool{ false, true }) |burning| {
         var beef_seen: [4]bool = @splat(false);
         var leather_seen: [3]bool = @splat(false);
@@ -48,7 +49,7 @@ test "cows drop beef and leather, cooked when they burn" {
                 .items = deps.items,
                 .on_fire = burning,
                 .smelter = .{ .context = deps.furnaces, .smelt = Furnace.smelt },
-                .random = prng.random(),
+                .random = &prng,
                 .scratch = &scratch,
             }, &buffer);
             for (drops) |drop| {
@@ -251,7 +252,7 @@ test "sheep drop wool of their colour unless shorn, and shearing gives one to th
     const mutton: u32 = @intCast(game_data.registry.itemId("minecraft:mutton").?);
     const white_wool: u32 = @intCast(game_data.registry.itemId("minecraft:white_wool").?);
     var scratch = std.heap.FixedBufferAllocator.init(try arena.allocator().alloc(u8, 16 * 1024));
-    var prng = std.Random.DefaultPrng.init(3);
+    var prng: JavaRandom = .init(3);
     const Kin = @import("vanilla_mobs").mob.Kin;
     const white: Kin = .{ .bytes = .{ @backingInt(sheep.Color.white), 0, 0, 0 } };
     const red_shorn: Kin = .{ .bytes = .{ @backingInt(sheep.Color.red) | sheep.Wool.sheared_bit, 0, 0, 0 } };
@@ -259,24 +260,24 @@ test "sheep drop wool of their colour unless shorn, and shearing gives one to th
         var buffer: [loot.maximum_drops]loot.Drop = undefined;
         scratch.reset();
         var wool: u32 = 0;
-        for (try death.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&white), .random = prng.random(), .scratch = &scratch }, &buffer)) |drop| {
+        for (try death.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&white), .random = &prng, .scratch = &scratch }, &buffer)) |drop| {
             if (drop.kind == white_wool) wool += drop.count else if (drop.kind != mutton) return error.UnexpectedDrop;
         }
         try std.testing.expectEqual(@as(u32, 1), wool);
         scratch.reset();
-        for (try death.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&red_shorn), .random = prng.random(), .scratch = &scratch }, &buffer)) |drop| {
+        for (try death.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&red_shorn), .random = &prng, .scratch = &scratch }, &buffer)) |drop| {
             if (drop.kind != mutton) return error.ShornSheepDroppedWool;
         }
         scratch.reset();
         var shorn: u32 = 0;
-        for (try shearing.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&white), .random = prng.random(), .scratch = &scratch }, &buffer)) |drop| {
+        for (try shearing.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&white), .random = &prng, .scratch = &scratch }, &buffer)) |drop| {
             if (drop.kind != white_wool) return error.UnexpectedShearing;
             shorn += drop.count;
         }
         try std.testing.expect(shorn >= 1 and shorn <= 3);
         // A sheep shorn already gives nothing more.
         scratch.reset();
-        try std.testing.expectEqual(@as(usize, 0), (try shearing.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&red_shorn), .random = prng.random(), .scratch = &scratch }, &buffer)).len);
+        try std.testing.expectEqual(@as(usize, 0), (try shearing.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&red_shorn), .random = &prng, .scratch = &scratch }, &buffer)).len);
     }
 }
 
@@ -286,7 +287,6 @@ test "lambs take what their parents' dyes craft, else either colour by the level
     const deps = try defaults.prepare(arena.allocator());
     const sheep = @import("vanilla_sheep");
     const Color = sheep.Color;
-    const JavaRandom = @import("vanilla_mobs").java_random.JavaRandom;
     // The two-dye shapeless recipes of 1.21.8, either way round.
     const crafted = [_]struct { Color, Color, Color }{
         .{ .blue, .red, .purple },        .{ .red, .white, .pink },        .{ .red, .yellow, .orange },

@@ -10,6 +10,7 @@ const RegistryIdentity = @import("vanilla_content").registry_identity.RegistryId
 const loot_tables = @import("vanilla_items").loot;
 const item_data = @import("vanilla_items").item_data;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 
 pub fn benchmark() !void {
     const io = std.testing.io;
@@ -33,7 +34,8 @@ pub fn benchmark() !void {
     const identity = try RegistryIdentity.init(allocator, .{ .storage = try store.openSpace("registry") });
     const gameplay_definitions = try vanilla_content.prepare(allocator);
     const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = identity });
-    const loot = try BlockLoot.init(allocator, .{ .loot = gameplay_definitions.loot });
+    // Only the tables are read here.
+    const loot = try BlockLoot.init(allocator, .{ .scratch_bytes = 0 }, .{ .loot = gameplay_definitions.loot, .mining = gameplay_definitions.mining, .levels = undefined, .world_blocks = undefined, .inventories = ownership, .items = items, .dropped = undefined, .experience = undefined });
     const Case = struct { block: []const u8, tool: []const u8, drop: []const u8, speed: f32 };
     const cases = [_]Case{
         .{ .block = "minecraft:stone", .tool = "minecraft:diamond_pickaxe", .drop = "minecraft:cobblestone", .speed = 8 },
@@ -90,9 +92,9 @@ pub fn benchmark() !void {
         const state: u16 = @intCast(game_data.registry.blockStateId(case.block).?);
         var scratch_buffer: [16384]u8 = undefined;
         var scratch: std.heap.FixedBufferAllocator = .init(&scratch_buffer);
-        var random: std.Random.DefaultPrng = .init(0);
+        var random: JavaRandom = .init(0);
         var drop_buffer: [64]loot_tables.Drop = undefined;
-        const drops = try loot.table(state).?.evaluate(&.{ .items = gameplay_definitions.items, .state = state, .random = random.random(), .scratch = &scratch }, &drop_buffer);
+        const drops = try loot.table(state).?.evaluate(&.{ .items = gameplay_definitions.items, .state = state, .random = &random, .scratch = &scratch }, &drop_buffer);
         try std.testing.expectEqual(@as(usize, 1), drops.len);
         const definitions = ownership.items.metrics.acquired.value();
         const references = ownership.references.metrics.acquired.value();

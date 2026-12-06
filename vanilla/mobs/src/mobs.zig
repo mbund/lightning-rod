@@ -20,6 +20,7 @@ const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const Domains = @import("domains").domains.Domains;
 const world_effects = @import("vanilla_blocks").world_effects;
+const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 const body = @import("vanilla_bodies").body;
 const EntityCollisions = @import("vanilla_bodies").entity_collisions.EntityCollisions;
 const Levels = @import("vanilla_bodies").levels.Levels;
@@ -162,6 +163,7 @@ pub const Mobs = struct {
         experience: *Experience,
         damage_types: *DamageTypes,
         loot: *Loot,
+        block_loot: *BlockLoot,
         dropped: *ItemEntities,
         furnaces: *Furnaces,
         enchantment_registry: *EnchantmentRegistry,
@@ -310,7 +312,6 @@ pub const Mobs = struct {
     /// The dirt trampled farmland turns to.
     dirt_state: u16,
     /// Loot tables draw from their own random, as each vanilla table has its own sequence.
-    loot_random: std.Random.DefaultPrng,
     loot_scratch: std.heap.FixedBufferAllocator,
     /// By damage type: what its tags say, and its id in the registry.
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Mobs {
@@ -338,7 +339,6 @@ pub const Mobs = struct {
             .windows = try allocator.alloc(KeptWindow, config.windows),
             .seeds = .init(config.seed ^ 0x73656564),
             .sound_seeds = .init(config.seed ^ 0x736f756e64),
-            .loot_random = .init(config.seed ^ 0x6c6f6f74),
             .loot_scratch = .init(try allocator.alloc(u8, 16 * 1024)),
             .effects = try .init(allocator, deps.players),
             .player_pushable = try allocator.alloc(?body.Box, deps.players.records.len),
@@ -1884,7 +1884,7 @@ pub const Mobs = struct {
             .smelter = .{ .context = self, .smelt = smelt },
             .enchantment_tags = .{ .context = self, .contains = enchantmentInTag },
             .entity_facts = self.factsOf(mob),
-            .random = self.loot_random.random(),
+            .random = &self.deps.levels.random,
             .scratch = &self.loot_scratch,
         };
         const drops = table.evaluate(&context, &buffer) catch |err| switch (err) {
@@ -2171,27 +2171,7 @@ pub const Mobs = struct {
         const physics = game_data.physics.get(state);
         if (physics.air) return;
         self.effects.worldEvent(world, .{ .x = position[0], .y = position[1], .z = position[2] }, 2001, state);
-        if (self.deps.loot.tables.blocks[game_data.registry.block_state_to_block[state]]) |table| {
-            self.loot_scratch.reset();
-            const context: loot.Context = .{ .items = self.deps.items.deps.definitions, .state = state, .location = .{ .world = world, .x = @floatFromInt(position[0]), .y = @floatFromInt(position[1]), .z = @floatFromInt(position[2]) }, .random = self.loot_random.random(), .scratch = &self.loot_scratch };
-            var buffer: [loot.maximum_drops]loot.Drop = undefined;
-            const drops = table.evaluate(&context, &buffer) catch |err| switch (err) {
-                error.OutOfMemory, error.LootCapacity => &.{},
-                else => return err,
-            };
-            var requests: [loot.maximum_drops]ItemEntities.Spawn = undefined;
-            var spawned: [loot.maximum_drops]entities.Id = undefined;
-            for (drops, requests[0..drops.len]) |drop, *request| {
-                // Block.popResource: half an item's height under a point near the block's centre.
-                const x = @as(f64, @floatFromInt(position[0])) + 0.5 + (self.deps.levels.random.nextDouble() * 0.5 - 0.25);
-                const y = @as(f64, @floatFromInt(position[1])) + 0.5 + (self.deps.levels.random.nextDouble() * 0.5 - 0.25) - @as(f64, @as(f32, 0.25)) / 2.0;
-                const z = @as(f64, @floatFromInt(position[2])) + 0.5 + (self.deps.levels.random.nextDouble() * 0.5 - 0.25);
-                const dx = self.deps.levels.random.nextDouble() * 0.2 - 0.1;
-                const dz = self.deps.levels.random.nextDouble() * 0.2 - 0.1;
-                request.* = .{ .world = world, .position = .{ x, y, z }, .velocity = .{ dx, 0.2, dz }, .stack = .{ .item = try item_data.define(self.deps.inventories, drop.kind, drop.components), .count = @intCast(drop.count) } };
-            }
-            try self.deps.dropped.createMany(requests[0..drops.len], spawned[0..drops.len]);
-        }
+        try self.deps.block_loot.dropResources(&.{.{ .world = world, .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = state }});
         // FluidState.createLegacyBlock: a waterlogged block leaves its water.
         const left: u16 = if (physics.fluid == .water and physics.amount == 8 and !physics.falling) @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?) else self.air_state;
         try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = left }}, .{});
