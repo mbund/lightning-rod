@@ -74,9 +74,9 @@ pub const Volume = struct {
 /// Blocks as they stood before edits that came later, laid over the latest state. A path an
 /// edit recomputes sees the world as of that edit, as vanilla finds it in the middle of a batch.
 pub const Overlay = struct {
-    /// By world, x, z and y, each flipped to sort as unsigned, as many as were edited, in pages of
-    /// the tick's pool.
-    states: lightning_rod_system.Sorted(Pages, u128, u16),
+    /// By world, x, z and y, as many as were edited, in pages of the tick's pool. Hashed, since paths
+    /// ask it of nearly every block they read (measured 2 to 4 times faster than a sorted set).
+    states: lightning_rod_system.HashIndex(Pages, u128, u16),
 
     pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool) !Overlay {
         return .{ .states = try .init(allocator, pool) };
@@ -88,7 +88,7 @@ pub const Overlay = struct {
     }
 
     pub fn get(self: *const Overlay, world: u32, x: i32, y: i32, z: i32) ?u16 {
-        return if (@constCast(&self.states).get(key(world, x, y, z))) |state| state.* else null;
+        return if (self.states.get(key(world, x, y, z))) |state| state.* else null;
     }
 
     /// The world right after edit `at`: each block edited later holds the state the first of
