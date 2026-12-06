@@ -7,6 +7,7 @@ pub const block_loot = @import("block_loot.zig");
 pub const buckets = @import("buckets.zig");
 pub const tool_actions = @import("tool_actions.zig");
 pub const doors = @import("doors.zig");
+pub const explosions = @import("explosions.zig");
 pub const fluids = @import("fluids.zig");
 pub const growth = @import("growth.zig");
 pub const item_use = @import("item_use.zig");
