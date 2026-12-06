@@ -17,6 +17,7 @@ const support = @import("protocol_support");
 const wire = @import("wire_1_21_5");
 const packed_wire = @import("wire_1_21_9");
 const Players = @import("players").players.Players;
+const EffectLook = @import("players").player_state.EffectLook;
 const Tracking = @import("tracking.zig").Tracking;
 const delivery_module = @import("delivery.zig");
 const models_module = @import("models.zig");
@@ -231,6 +232,13 @@ pub const Entries = struct {
         try self.list.advance(try packets.nested(.{write}).write((try self.list.next()).?, StackEntry{ .key = key, .stack = stack, .registry = self.registry, .recipient = self.recipient }));
     }
 
+    /// LivingEntity's effect particles, at 10.
+    pub fn putParticles(self: *Entries, look: *const EffectLook) !void {
+        var room: [max_swirl]Swirl = undefined;
+        const swirl = try swirlOf(self.registry, look, &room);
+        try self.list.advance(try packets.nested(.{writeSwirlEntry}).write((try self.list.next()).?, swirl));
+    }
+
     const StackEntry = struct { key: u8, stack: StackWriter, registry: packets.Registry, recipient: ?u128 };
 
     fn put(self: *Entries, comptime serializer: []const u8, comptime Value: type, key: u8, value: Value) !void {
@@ -243,6 +251,39 @@ pub const Entries = struct {
         try self.list.advance(try packets.nested(.{write}).write((try self.list.next()).?, Entry(Value){ .key = key, .value = value }));
     }
 };
+
+/// One particle of LivingEntity's swirl as sent: its type's id where the client is, and the color
+/// minecraft:entity_effect carries.
+pub const Swirl = struct { id: i32, color: ?u32 };
+
+/// The most particles a swirl has: one per effect.
+pub const max_swirl = @typeInfo(@FieldType(EffectLook, "particles")).array.len;
+
+/// The swirl a look shows, as the client's registry names its particles.
+pub fn swirlOf(mapping: packets.Registry, look: *const EffectLook, room: *[max_swirl]Swirl) ![]const Swirl {
+    for (look.slice(), room[0..look.count]) |particle, *entry| entry.* = .{ .id = try mapping.particleId(particle.kind), .color = if (particle.kind == .entity_effect) particle.color else null };
+    return room[0..look.count];
+}
+
+pub const SwirlEntry = wire.entityMetadataEntry.cases.value.particles.Writer;
+
+/// LivingEntity.DATA_EFFECT_PARTICLES, 10 in every release.
+pub fn writeSwirlEntry(packet: SwirlEntry, swirl: []const Swirl) !SwirlEntry.Done {
+    var list = try (try (try packet.key(10)).type()).value(swirl.len);
+    for (swirl) |particle| try list.advance(try packets.nested(.{ SwirlParticle(wire).write, SwirlParticle(packed_wire).write, SwirlParticle(@import("wire_26_1")).write, SwirlParticle(@import("wire_26_2")).write }).write((try list.next()).?, particle));
+    return list.finish();
+}
+
+/// One particle of the swirl: the colored entity_effect, or another with no data.
+fn SwirlParticle(comptime layout: type) type {
+    return struct {
+        fn write(packet: layout.Particle.Writer, particle: Swirl) !layout.Particle.Writer.Done {
+            var data = try (try packet.type(particle.id)).data();
+            const begun = try data.begin();
+            return data.advance(if (particle.color) |color| try begun.case_entity_effect(@bitCast(color)) else try begun.case_default());
+        }
+    };
+}
 
 fn Entry(comptime Value: type) type {
     return struct { key: u8, value: Value };

@@ -1180,40 +1180,40 @@ pub const Replication = struct {
         // layers come first, which moved the skin layers from 17 to 16 and the absorption from
         // 15 to 17.
         const avatar = packet.layoutProtocol() >= 773;
-        var swirl: [@typeInfo(@FieldType(EffectLook, "particles")).array.len]Swirl = undefined;
-        for (look.slice(), swirl[0..look.count]) |particle, *entry| entry.* = .{ .id = try mapping.particleId(particle.kind), .color = if (particle.kind == .entity_effect) particle.color else null };
+        var room: [entity_sync.max_swirl]Swirl = undefined;
+        const swirl = try entity_sync.swirlOf(mapping, look, &room);
         return (try metadata.advance(try packets.nested(.{writeFlagMetadata}).write(try metadata.begin(), .{
             .appearance = appearance,
             .skin_key = if (avatar) 16 else 17,
             .absorption_key = if (avatar) 17 else 15,
             .look = look,
-            .swirl = swirl[0..look.count],
+            .swirl = swirl,
         }))).finish();
     }
 
     fn writeOwnLook(packet: wire_1_21_5.play.toClient.packet_entity_metadata.Writer, mapping: packets.Registry, entity_id: i32, look: *const EffectLook) ![]u8 {
         const entity = try packet.entityId(entity_id);
         var metadata = try entity.metadata();
-        var swirl: [@typeInfo(@FieldType(EffectLook, "particles")).array.len]Swirl = undefined;
-        for (look.slice(), swirl[0..look.count]) |particle, *entry| entry.* = .{ .id = try mapping.particleId(particle.kind), .color = if (particle.kind == .entity_effect) particle.color else null };
+        var room: [entity_sync.max_swirl]Swirl = undefined;
+        const swirl = try entity_sync.swirlOf(mapping, look, &room);
         return (try metadata.advance(try packets.nested(.{writeLookMetadata}).write(try metadata.begin(), .{
             .appearance = .{},
             .skin_key = 0,
             .absorption_key = if (packet.layoutProtocol() >= 773) 17 else 15,
             .look = look,
-            .swirl = swirl[0..look.count],
+            .swirl = swirl,
         }))).finish();
     }
 
     fn writeLookMetadata(packet: wire_1_21_5.entityMetadata.Writer, value: FlagMetadata) !wire_1_21_5.entityMetadata.Writer.Done {
         var entries = try packet.value(3);
-        try entries.advance(try packets.nested(.{writeSwirlEntry}).write((try entries.next()).?, value.swirl));
+        try entries.advance(try packets.nested(.{entity_sync.writeSwirlEntry}).write((try entries.next()).?, value.swirl));
         try entries.advance(try packets.nested(.{writeAmbienceEntry}).write((try entries.next()).?, value.look.ambient));
         try entries.advance(try packets.nested(.{writeAbsorptionEntry}).write((try entries.next()).?, value));
         return entries.finish();
     }
 
-    const Swirl = struct { id: i32, color: ?u32 };
+    const Swirl = entity_sync.Swirl;
     const FlagMetadata = struct { appearance: Appearance, skin_key: u8, absorption_key: u8, look: *const EffectLook, swirl: []const Swirl };
 
     /// The flags, pose, living flags and skin layers, then, once the player's effects showed
@@ -1226,23 +1226,15 @@ pub const Replication = struct {
         try entries.advance(try packets.nested(.{writeLivingEntry}).write((try entries.next()).?, value.appearance.living));
         try entries.advance(try packets.nested(.{writeSkinEntry}).write((try entries.next()).?, value));
         if (effects) {
-            try entries.advance(try packets.nested(.{writeSwirlEntry}).write((try entries.next()).?, value.swirl));
+            try entries.advance(try packets.nested(.{entity_sync.writeSwirlEntry}).write((try entries.next()).?, value.swirl));
             try entries.advance(try packets.nested(.{writeAmbienceEntry}).write((try entries.next()).?, value.look.ambient));
             try entries.advance(try packets.nested(.{writeAbsorptionEntry}).write((try entries.next()).?, value));
         }
         return entries.finish();
     }
 
-    const SwirlEntry = wire_1_21_5.entityMetadataEntry.cases.value.particles.Writer;
     const AmbienceEntry = wire_1_21_5.entityMetadataEntry.cases.value.boolean.Writer;
     const AbsorptionEntry = wire_1_21_5.entityMetadataEntry.cases.value.float.Writer;
-
-    /// LivingEntity.DATA_EFFECT_PARTICLES, 10 in every release.
-    fn writeSwirlEntry(packet: SwirlEntry, swirl: []const Swirl) !SwirlEntry.Done {
-        var list = try (try (try packet.key(10)).type()).value(swirl.len);
-        for (swirl) |particle| try list.advance(try packets.nested(.{ SwirlParticle(wire_1_21_5).write, SwirlParticle(wire_1_21_9).write, SwirlParticle(wire_26_1).write, SwirlParticle(wire_26_2).write }).write((try list.next()).?, particle));
-        return list.finish();
-    }
 
     /// LivingEntity.DATA_EFFECT_AMBIENCE_ID, 11 in every release.
     fn writeAmbienceEntry(packet: AmbienceEntry, ambient: bool) !AmbienceEntry.Done {
@@ -1251,17 +1243,6 @@ pub const Replication = struct {
 
     fn writeAbsorptionEntry(packet: AbsorptionEntry, value: FlagMetadata) !AbsorptionEntry.Done {
         return (try (try packet.key(value.absorption_key)).type()).value(value.look.absorption);
-    }
-
-    /// One particle of the swirl: the colored entity_effect, or another with no data.
-    fn SwirlParticle(comptime wire: type) type {
-        return struct {
-            fn write(packet: wire.Particle.Writer, particle: Swirl) !wire.Particle.Writer.Done {
-                var data = try (try packet.type(particle.id)).data();
-                const begun = try data.begin();
-                return data.advance(if (particle.color) |color| try begun.case_entity_effect(@bitCast(color)) else try begun.case_default());
-            }
-        };
     }
 
     fn writeSkinEntry(packet: FlagEntry, value: FlagMetadata) !FlagEntry.Done {
