@@ -39,27 +39,30 @@ pub const Rules = struct {
     known: []const u32,
 
     pub fn prepare(allocator: std.mem.Allocator, temporary: std.mem.Allocator, definitions: []const Definition, entries: []const recipes.BookEntry, tags: *const Tags) !Rules {
-        var names: std.StringHashMapUnmanaged(u32) = .empty;
-        for (entries, 0..) |entry, index| try names.put(temporary, entry.name, @intCast(index));
-        var selected: std.StringHashMapUnmanaged(*const Definition) = .empty;
-        for (definitions) |*definition| {
+        var names: ids.Names = try .init(temporary, entries.len);
+        for (entries, 0..) |entry, index| names.put(entry.name, @intCast(index));
+        names.sealLastWins();
+        // Of advancements of one name, the last stands.
+        var selected: ids.Names = try .init(temporary, definitions.len);
+        for (definitions, 0..) |*definition, index| {
             if (!ids.validName(definition.name)) return error.InvalidRecipeAdvancement;
-            try selected.put(temporary, definition.name, definition);
+            selected.put(definition.name, @intCast(index));
         }
+        selected.sealLastWins();
         var criteria: std.ArrayList(Criterion) = .empty;
         var rules: std.ArrayList(Rule) = .empty;
-        for (definitions) |*definition| {
-            if (selected.get(definition.name).? != definition) continue;
+        for (definitions, 0..) |*definition, at| {
+            if (selected.get(definition.name).? != at) continue;
             var rewards: std.ArrayList(u32) = .empty;
             // An advancement can remain after its rewarded recipes are removed.
             for (definition.recipes) |name| if (names.get(name)) |index| try rewards.append(temporary, index);
             if (rewards.items.len == 0) continue;
             if (definition.criteria.len == 0 or definition.requirements.len == 0) return error.InvalidRecipeAdvancement;
-            var criterion_names: std.StringHashMapUnmanaged(void) = .empty;
             const base: u32 = @intCast(criteria.items.len);
-            for (definition.criteria) |source| {
-                if (source.name.len == 0 or source.name.len > 1024 or criterion_names.contains(source.name)) return error.InvalidRecipeAdvancement;
-                try criterion_names.put(temporary, source.name, {});
+            for (definition.criteria, 0..) |source, place| {
+                if (source.name.len == 0 or source.name.len > 1024) return error.InvalidRecipeAdvancement;
+                // An advancement's few criteria, each named once.
+                for (definition.criteria[0..place]) |earlier| if (std.mem.eql(u8, earlier.name, source.name)) return error.InvalidRecipeAdvancement;
                 var criterion: Criterion = .{ .identity = undefined, .trigger = .impossible };
                 var identity = std.crypto.hash.Blake3.init(.{});
                 identity.update(definition.name);

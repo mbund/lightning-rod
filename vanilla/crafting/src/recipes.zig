@@ -223,7 +223,7 @@ pub const Preparation = struct {
     allocator: std.mem.Allocator,
     temporary: std.mem.Allocator,
     tags: *const Tags,
-    items: std.StringHashMapUnmanaged(u32) = .empty,
+    items: ids.Names = .empty,
     cooking: []?Recipe,
     variants: []std.ArrayList(Recipe),
     has_variants: bool = false,
@@ -258,8 +258,7 @@ pub const Preparation = struct {
         @memset(self.cooking, null);
         @memset(self.variants, .empty);
         @memset(self.fuels, .{});
-        try self.items.ensureTotalCapacity(temporary, @intCast(item_names.len));
-        for (item_names, 0..) |name, index| self.items.putAssumeCapacityNoClobber(name, @intCast(index));
+        self.items = try ids.index(temporary, item_names);
         for (rules.fuel_conversions, self.fuel_conversions) |rule, *compiled| compiled.* = .{ .input = try self.item(rule.input), .fuel = try self.item(rule.fuel), .result = if (rule.result) |name| try self.item(name) else null };
         for (rules.fuels) |*rule| {
             if (rule.ticks) |ticks| {
@@ -488,25 +487,15 @@ pub const Preparation = struct {
 };
 
 pub fn prepare(allocator: std.mem.Allocator, temporary: std.mem.Allocator, tags: *const Tags, item_names: []const []const u8, rules: Rules, definitions: []const Entry) !Prepared {
-    var selected: std.StringHashMapUnmanaged(Definition) = .empty;
-    for (definitions) |entry| {
+    // Of recipes of one name, the last stands, and they are compiled in the order of their names.
+    var selected: ids.Names = try .init(temporary, definitions.len);
+    for (definitions, 0..) |entry, index| {
         if (!ids.validName(entry.name)) return error.InvalidResourceName;
-        try selected.put(temporary, entry.name, entry.definition);
+        selected.put(entry.name, @intCast(index));
     }
-    const names = try temporary.alloc([]const u8, selected.count());
-    var iterator = selected.keyIterator();
-    var count: usize = 0;
-    while (iterator.next()) |name| {
-        names[count] = name.*;
-        count += 1;
-    }
-    std.mem.sortUnstable([]const u8, names, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
+    selected.sealLastWins();
     var preparation = try Preparation.init(allocator, temporary, tags, item_names, rules);
-    for (names) |name| try preparation.compile(name, selected.get(name).?);
+    for (selected.entries[0..selected.count]) |kept| try preparation.compile(kept.key, definitions[kept.index].definition);
     return preparation.finish();
 }
 

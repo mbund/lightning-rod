@@ -51,6 +51,27 @@ pub fn Lookup(comptime Key: type) type {
             self.sealed = true;
         }
 
+        /// Sorted, and found from now on: of keys put more than once, the last put stands, as a
+        /// later definition of a name replaces an earlier one.
+        pub fn sealLastWins(self: *Self) void {
+            assert(!self.sealed);
+            const held = self.entries[0..self.count];
+            // Stable, so those of one key stay in the order they were put.
+            std.sort.block(Entry, held, {}, struct {
+                fn before(_: void, a: Entry, b: Entry) bool {
+                    return order(bytes(&a.key), bytes(&b.key)) == .lt;
+                }
+            }.before);
+            var kept: usize = 0;
+            for (held, 0..) |entry, at| {
+                if (at + 1 < held.len and order(bytes(&entry.key), bytes(&held[at + 1].key)) == .eq) continue;
+                held[kept] = entry;
+                kept += 1;
+            }
+            self.count = kept;
+            self.sealed = true;
+        }
+
         pub fn get(self: *const Self, key: Key) ?u32 {
             assert(self.sealed);
             const held = self.entries[0..self.count];
@@ -110,4 +131,15 @@ test "a lookup finds every key it was given, and nothing else" {
     twice.put("same", 0);
     twice.put("same", 1);
     try testing.expectError(error.DuplicateKey, twice.seal());
+}
+
+test "of a key put twice, the last stands when that is asked for" {
+    var names = try Lookup([]const u8).init(testing.allocator, 5);
+    defer names.deinit(testing.allocator);
+    for ([_][]const u8{ "b", "a", "b", "c", "b" }, 0..) |name, index| names.put(name, @intCast(index));
+    names.sealLastWins();
+    try testing.expectEqual(@as(?u32, 4), names.get("b"));
+    try testing.expectEqual(@as(?u32, 1), names.get("a"));
+    try testing.expectEqual(@as(?u32, 3), names.get("c"));
+    try testing.expectEqual(@as(usize, 3), names.count);
 }

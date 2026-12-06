@@ -162,7 +162,7 @@ fn augment(edges: []const u64, supplies: []const Supply, amount: u16, input: usi
 }
 
 test "recipe placement assignment handles overlapping ingredients and distinct item identities" {
-    const supplies = [_]Supply{ .{ .stack = .{ .item = @splat(1), .count = 1 }, .kind = 0, .count = 1, .limit = 64 }, .{ .stack = .{ .item = @splat(2), .count = 2 }, .kind = 1, .count = 2, .limit = 64 } };
+    const supplies = [_]Supply{ .{ .stack = .{ .item = .{ .definition = 1, .damage = .none }, .count = 1 }, .kind = 0, .count = 1, .limit = 64 }, .{ .stack = .{ .item = .{ .definition = 2, .damage = .none }, .count = 2 }, .kind = 1, .count = 2, .limit = 64 } };
     var assignment: [9]usize = undefined;
     try std.testing.expect(assign(&.{ 3, 1 }, &supplies, 1, &assignment));
     try std.testing.expectEqual(@as(usize, 1), assignment[0]);
