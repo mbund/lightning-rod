@@ -2,7 +2,7 @@ const std = @import("std");
 
 /// The particles the server sends, each found by name in a release's particle registry.
 /// From entity_effect on, the swirls of status effects, entity_effect colored by the effect.
-pub const Particle = enum { sweep_attack, damage_indicator, crit, enchanted_hit, happy_villager, soul_fire_flame, wax_on, wax_off, entity_effect, infested, item_slime, item_cobweb, small_gust, trial_omen, raid_omen };
+pub const Particle = enum { sweep_attack, explosion, explosion_emitter, poof, smoke, damage_indicator, crit, enchanted_hit, happy_villager, soul_fire_flame, wax_on, wax_off, entity_effect, infested, item_slime, item_cobweb, small_gust, trial_omen, raid_omen };
 
 pub const Registry = struct {
     /// Wire ids by Particle, absent ones negative. A mapping built by hand has none.
