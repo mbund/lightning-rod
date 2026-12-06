@@ -209,7 +209,15 @@ pub const Streaming = struct {
         }
     };
 
-    const LightColumn = struct { world: u32, at: Position };
+    const LightColumn = struct {
+        world: u32,
+        at: Position,
+
+        /// World, then x and z, each flipped to sort as unsigned.
+        fn key(self: LightColumn) u96 {
+            return @as(u96, self.world) << 64 | @as(u96, @as(u32, @bitCast(self.at.x)) ^ 0x8000_0000) << 32 | (@as(u32, @bitCast(self.at.z)) ^ 0x8000_0000);
+        }
+    };
 
     /// Light sections a patch changed in one column, with the light they now hold.
     const LightDelta = struct {
@@ -239,7 +247,9 @@ pub const Streaming = struct {
         /// holds one when the deltas before it have been sent gets its light from a solve.
         /// Without this a player who arrives while an older delta still waits would be
         /// sent that delta and never the change after it.
-        lost: std.AutoHashMapUnmanaged(LightColumn, void) = .empty,
+        lost: []LightColumn,
+        /// Of `lost`, those held, sorted by key.
+        lost_count: usize = 0,
         /// More columns were lost than can be listed. Every holder of any column is owed a solve.
         lost_all: bool = false,
 
@@ -250,25 +260,34 @@ pub const Streaming = struct {
             self.* = .{
                 .deltas = try allocator.alloc(LightDelta, 64 + 8 * slots),
                 .bytes = try allocator.alloc([memory_light.section_bytes]u8, 2 * 2 * memory_light.sections_max + 8 * slots),
+                .lost = try allocator.alloc(LightColumn, 1024 + 64 * slots),
             };
             assert(self.bytes.len <= std.math.maxInt(u16));
-            try self.lost.ensureTotalCapacity(allocator, @intCast(1024 + 64 * slots));
             return self;
         }
 
         fn memory(self: *const LightMail) usize {
-            return @sizeOf(LightMail) + self.deltas.len * @sizeOf(LightDelta) + self.bytes.len * memory_light.section_bytes + self.lost.capacity() * (@sizeOf(LightColumn) + 1);
+            return @sizeOf(LightMail) + self.deltas.len * @sizeOf(LightDelta) + self.bytes.len * memory_light.section_bytes + self.lost.len * @sizeOf(LightColumn);
         }
 
         /// Notes a column whose changed light the mail does not carry.
         fn lose(self: *LightMail, world: u32, at: Position) void {
             const column: LightColumn = .{ .world = world, .at = at };
-            if (self.lost_all or self.lost.contains(column)) return;
-            if (self.lost.count() == self.lost.capacity()) {
+            if (self.lost_all) return;
+            const held = self.lost[0..self.lost_count];
+            const place = std.sort.lowerBound(LightColumn, held, column.key(), struct {
+                fn order(key: u96, other: LightColumn) std.math.Order {
+                    return std.math.order(key, other.key());
+                }
+            }.order);
+            if (place < held.len and std.meta.eql(held[place], column)) return;
+            if (self.lost_count == self.lost.len) {
                 self.lost_all = true;
                 return;
             }
-            self.lost.putAssumeCapacityNoClobber(column, {});
+            std.mem.copyBackwards(LightColumn, self.lost[place + 1 .. self.lost_count + 1], self.lost[place..self.lost_count]);
+            self.lost[place] = column;
+            self.lost_count += 1;
         }
 
         /// Copies the changed sections of one column in. False without room.
@@ -316,14 +335,14 @@ pub const Streaming = struct {
         }
 
         fn empty(self: *const LightMail) bool {
-            return self.next == self.count and self.lost.count() == 0 and !self.lost_all;
+            return self.next == self.count and self.lost_count == 0 and !self.lost_all;
         }
 
         fn clear(self: *LightMail) void {
             self.count = 0;
             self.next = 0;
             self.used = 0;
-            self.lost.clearRetainingCapacity();
+            self.lost_count = 0;
             self.lost_all = false;
         }
     };
@@ -2619,8 +2638,7 @@ pub const Streaming = struct {
                 marked = true;
             }
         } else {
-            var lost = mail.lost.keyIterator();
-            while (lost.next()) |column| {
+            for (mail.lost[0..mail.lost_count]) |column| {
                 var holders = self.visibleObservers(self.views, column.world, column.at.x, column.at.z);
                 while (holders.next()) |index| {
                     // Which sections changed is not known: any of them may have.
@@ -2634,7 +2652,7 @@ pub const Streaming = struct {
                 }
             }
         }
-        mail.lost.clearRetainingCapacity();
+        mail.lost_count = 0;
         mail.lost_all = false;
         return marked;
     }
