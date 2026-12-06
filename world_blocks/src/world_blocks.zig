@@ -146,6 +146,8 @@ pub const WorldBlocks = struct {
     event_handlers: []?block_events.Handler,
     /// Sets within handlers of sets.
     depth: usize = 0,
+    /// Runs of sets whose followers are told once the run is done.
+    held: usize = 0,
 
     const no_biomes = std.math.maxInt(u32);
     const followers_max = 8;
@@ -306,7 +308,20 @@ pub const WorldBlocks = struct {
     pub fn setLimited(self: *WorldBlocks, world: u32, edits: []const Edit, flags: reactions.Flags, limit: u16) !void {
         errdefer self.updates.clear();
         for (edits) |edit| try self.setOne(world, edit, flags, limit);
-        if (self.depth == 0) try self.catchUp();
+        if (self.depth == 0 and self.held == 0) try self.catchUp();
+    }
+
+    /// Begins a run of sets, each still with all that comes of it before the next, whose followers
+    /// are told together as `release` ends it: for a caller that sets block after block and reads
+    /// nothing followers keep between them, as an explosion does.
+    pub fn hold(self: *WorldBlocks) void {
+        self.held += 1;
+    }
+
+    pub fn release(self: *WorldBlocks) !void {
+        assert(self.held > 0);
+        self.held -= 1;
+        if (self.held == 0 and self.depth == 0) try self.catchUp();
     }
 
     /// A handler within a handler of a set, this often, is no block vanilla has.
