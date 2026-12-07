@@ -14,9 +14,11 @@ const verify_skips = @import("builtin").mode == .debug;
 /// Whether a box touched the fluid, and how deep it is in it from the box's bottom.
 pub const Depth = struct { touching: bool, height: f64 };
 
-/// Entity.updateFluidHeightAndDoFluidPushing for a body whose box is `box`: how deep the fluid
-/// is in it, and the push of the fluid's current added to `velocity` at `strength`.
+/// EntityFluidInteraction.update for one fluid and a body whose box is `box`, then
+/// Tracker.applyCurrentTo for a body that is not a player: how deep the fluid is in it, and the
+/// push of the fluid's current added to `velocity` at `strength`.
 pub fn heightAndPush(level: *const body.Level, box: body.Box, velocity: *[3]f64, fluid: Fluid, strength: f64) !Depth {
+    // Entity.getFluidInteractionBox.
     const current = box.inflate(-0.001, -0.001, -0.001);
     const first: [3]i32 = .{ mth.floor(current.min[0]), mth.floor(current.min[1]), mth.floor(current.min[2]) };
     const last: [3]i32 = .{ mth.ceil(current.max[0]), mth.ceil(current.max[1]), mth.ceil(current.max[2]) };
@@ -26,7 +28,6 @@ pub fn heightAndPush(level: *const body.Level, box: body.Box, velocity: *[3]f64,
     var deepest: f64 = 0;
     var touching = false;
     var push: [3]f64 = .{ 0, 0, 0 };
-    var pushes: u32 = 0;
     var x = first[0];
     while (x < last[0]) : (x += 1) {
         var y = first[1];
@@ -35,24 +36,23 @@ pub fn heightAndPush(level: *const body.Level, box: body.Box, velocity: *[3]f64,
             while (z < last[2]) : (z += 1) {
                 const physics = try level.fluid(x, y, z);
                 if (physics.fluid != fluid) continue;
-                const height = try top(level, x, y, z, physics);
+                // The cell's y and its height, added as doubles, reach into the shrunk box, and
+                // the depth is from the body's own bottom.
+                const height = @as(f64, @floatFromInt(y)) + try ownHeight(level, x, y, z, physics);
                 if (height < current.min[1]) continue;
                 touching = true;
-                deepest = @max(height - current.min[1], deepest);
+                deepest = @max(height - box.min[1], deepest);
                 // Every body these are asked for is pushed by fluids.
                 var flowing = try flow(level, x, y, z, physics);
                 if (deepest < 0.4) flowing = .{ flowing[0] * deepest, flowing[1] * deepest, flowing[2] * deepest };
                 push = .{ push[0] + flowing[0], push[1] + flowing[1], push[2] + flowing[2] };
-                pushes += 1;
             }
         }
     }
-    if (dry) assert(!touching and pushes == 0);
-    if (@sqrt(lengthSquared(push)) > 0) {
-        if (pushes > 0) {
-            const scale = 1.0 / @as(f64, @floatFromInt(pushes));
-            push = .{ push[0] * scale, push[1] * scale, push[2] * scale };
-        }
+    if (dry) assert(!touching and lengthSquared(push) == 0);
+    // A current that adds up to less than this, the float 1e-5 squared, pushes nothing. What is
+    // not a player takes it a unit long whatever the cells it summed.
+    if (lengthSquared(push) >= @as(f32, 1.0e-5)) {
         push = mth.normalize(push);
         push = .{ push[0] * strength, push[1] * strength, push[2] * strength };
         if (@abs(velocity[0]) < 0.003 and @abs(velocity[2]) < 0.003 and @sqrt(lengthSquared(push)) < 0.0045000000000000005) {
@@ -64,12 +64,16 @@ pub fn heightAndPush(level: *const body.Level, box: body.Box, velocity: *[3]f64,
     return .{ .touching = touching, .height = deepest };
 }
 
-/// The top of a fluid block: its y and FluidState.getHeight, a full block under the same fluid
-/// and its own height otherwise, added as floats as vanilla does.
-pub fn top(level: *const body.Level, x: i32, y: i32, z: i32, physics: game_data.physics_data.State) !f64 {
+/// FluidState.getHeight: a full block under the same fluid, its own height otherwise.
+fn ownHeight(level: *const body.Level, x: i32, y: i32, z: i32, physics: game_data.physics_data.State) !f32 {
     const above = try level.fluid(x, y + 1, z);
-    const own: f32 = if (above.fluid == physics.fluid) 1.0 else physics.height();
-    return @as(f32, @floatFromInt(y)) + own;
+    return if (above.fluid == physics.fluid) 1.0 else physics.height();
+}
+
+/// The top of a fluid block: its y and FluidState.getHeight, added as floats as the methods that
+/// ask for it outside EntityFluidInteraction do.
+pub fn top(level: *const body.Level, x: i32, y: i32, z: i32, physics: game_data.physics_data.State) !f64 {
+    return @as(f32, @floatFromInt(y)) + try ownHeight(level, x, y, z, physics);
 }
 
 /// FlowingFluid.getFlow.
