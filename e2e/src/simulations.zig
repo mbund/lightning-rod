@@ -187,7 +187,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
             world.deinit(allocator);
         };
         try world.initialize(island, .{ .memory = &memory, .metrics = &world.metrics });
-        exporters[index] = try .init(allocator, init.io, &world.metrics, metrics_export, index, &.{ "server.tick", "server.work" });
+        exporters[index] = try .init(allocator, init.io, &world.metrics, metrics_export, index, &.{ "server.tick", "server.work", "server.tick.cpu", "server.work.cpu" });
         errdefer if (initialized <= index) exporters[index].deinit(allocator, init.io, &world.metrics) catch {};
         generation[index] = try Generation.init(allocator, init.io, world.get(Chunks).generation, if (execution.single_threaded) 0 else 1);
         terrain[index] = .{ .chunks = world.get(Chunks), .streaming = world.get(Streaming), .blocks = world.get(BlockSynchronization), .io = init.io };

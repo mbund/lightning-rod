@@ -68,6 +68,8 @@ pub fn Simulation(comptime Selections: type) type {
         plugin_metrics: [count]runtime.Instruments = undefined,
         server_tick: metrics.Timer = .{},
         server_work: metrics.Timer = .{},
+        server_tick_cpu: metrics.Timer = .{},
+        server_work_cpu: metrics.Timer = .{},
         tick_duration: metrics.Timer = .{},
         checkpoint_duration: metrics.Timer = .{},
         checkpoint_cpu: metrics.Timer = .{},
@@ -129,6 +131,8 @@ pub fn Simulation(comptime Selections: type) type {
             try self.permanent.trackPlugins(&self.plugin_bytes);
             self.server_tick = try self.metrics.timer(.{ .name = "server.tick", .description = "Complete tick including session input and output publication" });
             self.server_work = try self.metrics.timer(.{ .name = "server.work", .description = "Between-tick storage progress and output publication" });
+            self.server_tick_cpu = try self.metrics.timer(.{ .name = "server.tick.cpu", .description = "Gameplay tick on the owning thread", .clock = .thread_cpu });
+            self.server_work_cpu = try self.metrics.timer(.{ .name = "server.work.cpu", .description = "Between-tick storage progress on the owning thread", .clock = .thread_cpu });
             self.tick_duration = try self.metrics.timer(.{ .name = "simulation.tick", .description = "Gameplay tick and storage submission" });
             self.checkpoint_duration = try self.metrics.timer(.{ .name = "simulation.checkpoint", .description = "Stage plugin state for submission" });
             self.checkpoint_cpu = try self.metrics.timer(.{ .name = "simulation.checkpoint.cpu", .description = "Plugin checkpoint work on the owning thread", .clock = .thread_cpu });
@@ -170,6 +174,9 @@ pub fn Simulation(comptime Selections: type) type {
             self.metrics.sequence.store(self.completed_tick + 1, .release);
             const duration = self.tick_duration.start();
             defer duration.end();
+            // The thread's own time, which a busy machine cannot stretch, judges the tick budget.
+            const cpu = self.server_tick_cpu.start();
+            defer cpu.end();
             self.state = .ticking;
             errdefer {
                 self.transaction.fail();
@@ -221,6 +228,8 @@ pub fn Simulation(comptime Selections: type) type {
             assert(self.state == .ready);
             const work = self.server_work.start();
             defer work.end();
+            const cpu = self.server_work_cpu.start();
+            defer cpu.end();
             errdefer {
                 self.transaction.fail();
                 self.state = .failed;
