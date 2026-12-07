@@ -1266,9 +1266,11 @@ pub const Streaming = struct {
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         defer self.deps.sessions.retryBackground(self.epoch);
         const turn = self.config.work.maximum(1) catch unreachable;
-        // A pass is cheap and a player may wait on it: tiles are made only once one has nothing to do.
-        const sent = try self.sendBatch(io, turn.operations);
-        const progressed = sent or try self.produce();
+        // A tile is made every pass, just before the send that reads it: edits restart a flood each
+        // tick and stale a tile made a pass ahead, so either a pass that waited for idle or one that
+        // made tiles after sending would never send a column a player keeps editing.
+        const produced = try self.produce();
+        const progressed = (try self.sendBatch(io, turn.operations)) or produced;
         self.waits_for_ticks.store(self.pending, .release);
         if (progressed) self.changed.set(io);
         return progressed;
