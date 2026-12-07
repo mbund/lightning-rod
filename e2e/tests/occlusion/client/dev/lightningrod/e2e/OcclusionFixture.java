@@ -18,6 +18,10 @@ final class OcclusionFixture extends Fixture {
     private int columnPacketsBeforeFloor;
     private final java.util.concurrent.atomic.AtomicInteger columnPackets = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger concealedSectionBlockUpdates = new java.util.concurrent.atomic.AtomicInteger();
+    // Set once the lid is checked: the next column packet for 1, 1 is the one revealing the sealed section.
+    private volatile boolean lidChecked;
+    // Once the column reveals it the section is held, and true states of its open cells may follow.
+    private volatile boolean sealedRevealed;
 
     OcclusionFixture(Recorder r) { super(r); }
     @Override boolean encrypted() { return true; }
@@ -28,11 +32,14 @@ final class OcclusionFixture extends Fixture {
         channel.pipeline().addBefore("packet_handler", "occlusion_probe", new io.netty.channel.ChannelInboundHandlerAdapter() {
             @Override public void channelRead(io.netty.channel.ChannelHandlerContext context, Object message) throws Exception {
                 if (message instanceof net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket packet
-                        && packet.getX() == 1 && packet.getZ() == 1) columnPackets.incrementAndGet();
+                        && packet.getX() == 1 && packet.getZ() == 1) {
+                    columnPackets.incrementAndGet();
+                    if (lidChecked) sealedRevealed = true;
+                }
                 if (message instanceof net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket packet) {
                     packet.runUpdates((position, state) -> {
                         if (position.getX() >> 4 == 1 && position.getZ() >> 4 == 1
-                                && position.getY() >= -16 && position.getY() < 0) concealedSectionBlockUpdates.incrementAndGet();
+                                && position.getY() >= -16 && position.getY() < 0 && !sealedRevealed) concealedSectionBlockUpdates.incrementAndGet();
                     });
                 }
                 super.channelRead(context, message);
@@ -102,6 +109,7 @@ final class OcclusionFixture extends Fixture {
                 if (!game.level.getBlockState(SEALED).is(Blocks.AIR)) { client.fail("sealed_section_disclosed_beneath_lid"); return; }
                 if (!client.screenshot("occlusion_lid_update").done()) return;
                 columnPacketsBeforeFloor = columnPackets.get();
+                lidChecked = true;
                 acknowledged = true;
                 client.send("lid_checked");
             }
