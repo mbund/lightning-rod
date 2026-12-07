@@ -676,10 +676,11 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     if (!options.stream and count > 0) {
         const blocks = simulation.get(vanilla.WorldBlocks);
         const simulated = &blocks.deps.domains.simulation;
-        // Each pass brings rows, two as measured with 128 spread players: one pass a row is enough.
-        var left: usize = simulated.count() + 1;
-        while (true) : (left -= 1) {
-            if (left == 0) return error.BlocksNeverCame;
+        // Each pass brings rows, two as measured with 128 spread players: one pass a row is enough,
+        // and one more registers them, as boundary warm ticks leave the simulation unticked.
+        var passes: usize = 0;
+        while (true) : (passes += 1) {
+            if (passes > simulated.count() + 1) return error.BlocksNeverCame;
             var rows = simulated.iterator(.readable);
             const all = while (rows.next()) |change| {
                 if (!blocks.thereRow(change.row)) break false;
@@ -689,7 +690,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 _ = try blocks.deps.chunks.generation.processBatch(io);
                 try blocks.deps.chunks.poll();
             }
-            try advance(simulation, service, handles[0..count], payloads[left % 2], .idle, &packets, &recipients, &tick_time);
+            try advance(simulation, service, handles[0..count], payloads[passes % 2], .idle, &packets, &recipients, &tick_time);
         }
     }
     const mobs = simulation.get(vanilla.Mobs);
