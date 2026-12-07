@@ -585,7 +585,8 @@ fn sectionOrder(_: void, a: chunks.Section, b: chunks.Section) bool {
 /// Exact compressed chunk packet sizes for recorded events, one relight per column. Terrain
 /// is read from storage as a 3 by 3 column neighborhood, like the lighting workspace.
 const Bytes = struct {
-    const span = 3 * section_hull.side;
+    // Row views stride by the lighting workspace, wider than the three columns kept here.
+    const span = section_views.side;
     const center = 4;
 
     wire: reference.Wire,

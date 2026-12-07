@@ -1,5 +1,7 @@
 const std = @import("std");
 const section_views = @import("lighting").section_views;
+/// Row views stride by the lighting workspace. The scene fills a corner of three columns.
+const side = section_views.side;
 const oracle = @import("oracle");
 const production = @import("occlusion").section_visibility_world;
 const game_data = @import("game_data");
@@ -7,7 +9,7 @@ const game_data = @import("game_data");
 test "production disclosure preserves independent rational ray witnesses through stepped walls and irregular occluders" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const states = try arena.allocator().alloc(u16, 64 * 48 * 48);
+    const states = try arena.allocator().alloc(u16, 64 * side * side);
     var world = try production.World.init(arena.allocator(), .{ .columns = 9, .views = 1, .radius = 1, .mixed_sections = 36 });
     const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
     const air: u16 = @intCast(game_data.registry.block_air_default_state);
@@ -28,17 +30,17 @@ test "production disclosure preserves independent rational ray witnesses through
             const horizontal = ((y >= floor and y < floor + 6) or (y >= roof and y < roof + 6)) and !hole;
             const vertical = ((x >= 8 and x < 10) or (x >= 32 and x < 34) or (z >= 8 and z < 10) or (z >= 32 and z < 34)) and
                 (scene % 3 == 0 or y < 24 or y >= 28 + scene);
-            states[(y * 48 + z) * 48 + x] = if (scene != 11 and (horizontal or vertical)) stone else air;
+            states[(y * side + z) * side + x] = if (scene != 11 and (horizontal or vertical)) stone else air;
         };
         if (scene >= 6 and scene <= 10) {
             var cubes: [24 * 32 * 24]bool = undefined;
             for (&cubes) |*solid| solid.* = rng.uintLessThan(u8, 100) < (scene - 1) * 10;
             for (0..64) |y| for (0..48) |z| for (0..48) |x| {
-                states[(y * 48 + z) * 48 + x] = if (cubes[(y / 2 * 24 + z / 2) * 24 + x / 2]) stone else air;
+                states[(y * side + z) * side + x] = if (cubes[(y / 2 * 24 + z / 2) * 24 + x / 2]) stone else air;
             };
         }
         for (34..39) |y| for (18..23) |z| for (18..23) |x| {
-            states[(y * 48 + z) * 48 + x] = air;
+            states[(y * side + z) * side + x] = air;
         };
         var sections: [36]section_views.Section = undefined;
         var reference: [36]oracle.Section = undefined;
@@ -48,7 +50,7 @@ test "production disclosure preserves independent rational ray witnesses through
             const cz = @as(i32, @intCast(column / 3)) - 1;
             const views = sections[column * 4 ..][0..4];
             for (views, 0..) |*section, y| {
-                section.* = .{ .stamp = .{}, .view = .{ .rows = states[(y * 16 * 48 + column / 3 * 16) * 48 + column % 3 * 16 ..] } };
+                section.* = .{ .stamp = .{}, .view = .{ .rows = states[(y * 16 * side + column / 3 * 16) * side + column % 3 * 16 ..] } };
                 const value = &reference[column * 4 + y];
                 value.* = .{ .position = .{ cx, @intCast(y), cz } };
                 for (0..4096) |local| if (section.view.get(@intCast(local)) == stone) {

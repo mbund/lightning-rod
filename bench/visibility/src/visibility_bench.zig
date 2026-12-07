@@ -118,7 +118,7 @@ const Neighborhood = struct {
     sections: []section_views.Section,
 
     fn init(allocator: std.mem.Allocator, height: usize) !Neighborhood {
-        return .{ .states = try allocator.alloc(u16, 48 * (height + 2) * 16 * 48), .sections = try allocator.alloc(section_views.Section, 9 * height) };
+        return .{ .states = try allocator.alloc(u16, section_views.side * (height + 2) * 16 * section_views.side), .sections = try allocator.alloc(section_views.Section, 9 * height) };
     }
 
     fn load(self: Neighborhood, scene: Scene, x: i32, z: i32) Snapshot {
@@ -127,9 +127,9 @@ const Neighborhood = struct {
         for (0..9) |column| for (0..height) |y| {
             const at = [3]i32{ x + @as(i32, @intCast(column % 3)) - 1, scene.grid.minimum[1] + @as(i32, @intCast(y)), z + @as(i32, @intCast(column / 3)) - 1 };
             const id = scene.grid.index(at);
-            const offset = ((y + 1) * 16 * 48 + column / 3 * 16) * 48 + column % 3 * 16;
+            const offset = ((y + 1) * 16 * section_views.side + column / 3 * 16) * section_views.side + column % 3 * 16;
             if (id) |index| for (0..16) |row_y| for (0..16) |row_z| {
-                @memcpy(self.states[offset + (row_y * 48 + row_z) * 48 ..][0..16], scene.blocks[index * 4096 + (row_y * 16 + row_z) * 16 ..][0..16]);
+                @memcpy(self.states[offset + (row_y * section_views.side + row_z) * section_views.side ..][0..16], scene.blocks[index * 4096 + (row_y * 16 + row_z) * 16 ..][0..16]);
             };
             self.sections[column * height + y] = .{ .stamp = .{ .generation = if (id) |index| index + 1 else 0 }, .view = .{ .rows = self.states[offset..] }, .biomes = if (id) |index| .{ .values = &scene.biomes[index] } else null };
         };
@@ -201,7 +201,7 @@ pub const Wire = struct {
 
     pub fn init(allocator: std.mem.Allocator, height: usize) !Wire {
         const catalog = try protocols.Default.init(allocator);
-        return .{ .engine = try light_engine.Engine.init(allocator, .{ .x = 48, .y = (height + 2) * 16, .z = 48 }, try game_data.lighting.init(allocator)), .workspace = try chunk_encoding.Workspace.init(allocator, (1 << 21) - 1, &catalog.values, try @import("terrain").test_blocks.vanilla(allocator)), .catalog = catalog, .compression = try minecraft_java.Wire.Workspace.init(allocator), .bytes = try allocator.alloc(u8, 1 << 21), .compressed = try allocator.alloc(u8, (1 << 21) + sessions.shared_headroom) };
+        return .{ .engine = try light_engine.Engine.init(allocator, .{ .x = section_views.side, .y = (height + 2) * 16, .z = section_views.side }, try game_data.lighting.init(allocator)), .workspace = try chunk_encoding.Workspace.init(allocator, (1 << 21) - 1, &catalog.values, try @import("terrain").test_blocks.vanilla(allocator)), .catalog = catalog, .compression = try minecraft_java.Wire.Workspace.init(allocator), .bytes = try allocator.alloc(u8, 1 << 21), .compressed = try allocator.alloc(u8, (1 << 21) + sessions.shared_headroom) };
     }
 
     fn size(self: *Wire, scene: Scene, column: usize, neighborhood: Neighborhood, mask: u32) !usize {
