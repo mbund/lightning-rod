@@ -132,9 +132,10 @@ const Probe = struct {
                     self.panicked = true;
                     return;
                 }
-                // The panic goal starts on the next goal update, within two ticks.
+                // The panic goal tries at each goal update while the cow remembers the hurt, 40 ticks
+                // (Mobs.shouldPanic), and a try can find no place to flee to.
                 if (!self.panicked) {
-                    if (self.ticks - self.hit > 3) return error.CowDidNotPanic;
+                    if (self.ticks - self.hit > 40) return error.CowDidNotPanic;
                     return;
                 }
                 if (!cow.motion.on_ground) return;
