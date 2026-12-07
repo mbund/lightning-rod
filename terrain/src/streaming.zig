@@ -666,7 +666,7 @@ pub const Streaming = struct {
         return a == b or self.family(a).light == self.family(b).light;
     }
 
-    const Pending = struct {
+    pub const Pending = struct {
         at: Position,
         world: u32,
         protocol: i32,
@@ -676,6 +676,28 @@ pub const Streaming = struct {
         disclosure: u32 = std.math.maxInt(u32),
         visibility: u32 = std.math.maxInt(u32),
         frontier: u32 = 0,
+    };
+
+    /// The columns encoded so far in a batch. They go out in order before the next, so a column
+    /// after them is encoded as if its players held them.
+    pub const Earlier = struct {
+        pending: []const Pending = &.{},
+        indices: []const usize = &.{},
+        publications: []const sessions.Service.Publication = &.{},
+
+        /// The biome sections an earlier column in the batch discloses to a player, if it goes to them.
+        fn biomeDisclosure(self: Earlier, player: usize, at: Position) ?u32 {
+            assert(self.indices.len == self.publications.len);
+            var found: ?u32 = null;
+            for (self.indices, self.publications) |index, publication| {
+                const item = self.pending[index];
+                if (!std.meta.eql(item.at, at)) continue;
+                for (publication.recipients) |handle| if (handle.index == player) {
+                    found = item.biome_disclosure;
+                };
+            }
+            return found;
+        }
     };
 
     geometry: section_visibility_world.World,
@@ -2088,18 +2110,19 @@ pub const Streaming = struct {
             }
             const biome_source = self.deps.lighting.deliveryBiomes();
             const available = biome_source.available(dimension.sectionCount());
+            const earlier: Earlier = .{ .pending = &pending, .indices = encoded_indices[0..encoded_count], .publications = publications[0..encoded_count] };
             item.biome = disclosedBiome(biome_source, dimension.sectionCount(), item.biome_disclosure & available[4]);
             const neighbors: chunk_encoding.BiomeNeighborhood = .{
                 .source = biome_source,
                 .count = dimension.sectionCount(),
-                .disclosed = self.biomeMasks(item.owner, item.at, item.biome_disclosure, &available),
+                .disclosed = self.biomeMasks(item.owner, item.at, item.biome_disclosure, &available, earlier),
             };
             const sample = item.biome orelse neighbors.first();
             const biome = self.coverBiome(item.owner, sample);
             if (recipients > 1 and item.biome_disclosure != (@as(u32, 1) << @intCast(dimension.sectionCount())) - 1) {
                 matching = 1;
                 for (targets[1..recipients]) |handle| {
-                    const masks = self.biomeMasks(handle.index, item.at, item.biome_disclosure, &available);
+                    const masks = self.biomeMasks(handle.index, item.at, item.biome_disclosure, &available, earlier);
                     if (!std.mem.eql(u32, &masks, &neighbors.disclosed)) continue;
                     const other = self.coverBiome(handle.index, sample);
                     if (other != biome) continue;
@@ -3369,7 +3392,7 @@ pub const Streaming = struct {
         return source.get(count, 4, @ctz(disclosed)).?.get(0);
     }
 
-    fn biomeMasks(self: *const Streaming, index: usize, at: Position, center_mask: u32, available: *const [9]u32) [9]u32 {
+    fn biomeMasks(self: *const Streaming, index: usize, at: Position, center_mask: u32, available: *const [9]u32, earlier: Earlier) [9]u32 {
         var masks: [9]u32 = @splat(0);
         masks[4] = center_mask & available[4];
         if (!self.config.occlusion) return masks;
@@ -3380,6 +3403,10 @@ pub const Streaming = struct {
             if (column == 4 or available[column] == 0) continue;
             const neighbor: Position = .{ .x = at.x + @as(i32, @intCast(column % 3)) - 1, .z = at.z + @as(i32, @intCast(column / 3)) - 1 };
             if (@abs(@as(i64, neighbor.x) - center.x) > radius or @abs(@as(i64, neighbor.z) - center.z) > radius) continue;
+            if (earlier.biomeDisclosure(index, neighbor)) |disclosed| {
+                masks[column] = disclosed & available[column];
+                continue;
+            }
             if (!self.hasSent(index, neighbor)) continue;
             const slot = self.columnIndex(index, neighbor);
             masks[column] = self.biome_disclosed[slot] & ~self.stale[slot] & available[column];
@@ -4316,15 +4343,22 @@ test "biome padding checks only adjacent disclosed columns and excludes stale or
         sent[slot.word] |= slot.mask;
     }
     const expected: [9]u32 = .{ 0, 0, 0, 0, 4, 1, 2, 0, 0 };
-    try std.testing.expectEqual(expected, streaming.biomeMasks(0, center, 4, &available));
-    try std.testing.expectEqual([_]u32{ 0, 0, 0, 0, 4, 0, 0, 0, 0 }, streaming.biomeMasks(1, center, 4, &available));
+    try std.testing.expectEqual(expected, streaming.biomeMasks(0, center, 4, &available, .{}));
+    try std.testing.expectEqual([_]u32{ 0, 0, 0, 0, 4, 0, 0, 0, 0 }, streaming.biomeMasks(1, center, 4, &available, .{}));
     const east: Streaming.Position = .{ .x = -16, .z = 91 };
     stale[streaming.columnIndex(0, east)] = 1;
-    try std.testing.expectEqual(@as(u32, 0), streaming.biomeMasks(0, center, 4, &available)[5]);
+    try std.testing.expectEqual(@as(u32, 0), streaming.biomeMasks(0, center, 4, &available, .{})[5]);
     stale[streaming.columnIndex(0, east)] = 0;
     sent[0] &= ~streaming.sentIndex(0, east).mask;
-    try std.testing.expectEqual(@as(u32, 0), streaming.biomeMasks(0, center, 4, &available)[5]);
-    try std.testing.expectEqual(@as(u32, 0), streaming.biomeMasks(0, .{ .x = -15, .z = 91 }, 4, &available)[5]);
+    try std.testing.expectEqual(@as(u32, 0), streaming.biomeMasks(0, center, 4, &available, .{})[5]);
+    try std.testing.expectEqual(@as(u32, 0), streaming.biomeMasks(0, .{ .x = -15, .z = 91 }, 4, &available, .{})[5]);
+    // A column earlier in the batch counts as held by those it goes to, with what it discloses.
+    const pending = [_]Streaming.Pending{.{ .at = east, .world = 0, .protocol = 0, .owner = 0, .biome_disclosure = 6 }};
+    var recipients = [_]sessions.Handle{.{ .index = 0, .generation = 1 }};
+    const publications = [_]sessions.Service.Publication{.{ .packet = undefined, .length = 0, .recipients = &recipients }};
+    const earlier: Streaming.Earlier = .{ .pending = &pending, .indices = &.{0}, .publications = &publications };
+    try std.testing.expectEqual(@as(u32, 6), streaming.biomeMasks(0, center, 4, &available, earlier)[5]);
+    try std.testing.expectEqual(@as(u32, 0), streaming.biomeMasks(1, center, 4, &available, earlier)[5]);
 }
 
 test "opaque observers receive their collision sections without exposing distant sections" {
