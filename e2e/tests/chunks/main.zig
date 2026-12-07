@@ -68,7 +68,8 @@ const NoGeneration = struct {
         for (batch.requests) |*request| request.result = self.readOne(io, request.section, request.output);
     }
 
-    fn readOne(_: *NoGeneration, _: std.Io, _: Section, _: []u8) !usize {
+    fn readOne(_: *NoGeneration, _: std.Io, section: Section, _: []u8) !usize {
+        std.log.err("event=e2e_unexpected_generation x={d} y={d} z={d}", .{ section.x, section.y, section.z });
         return error.E2eUnexpectedTerrainGeneration;
     }
 };
