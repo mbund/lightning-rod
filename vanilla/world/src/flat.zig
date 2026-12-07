@@ -37,7 +37,8 @@ pub const Flat = struct {
         for (batch.requests) |*request| request.result = self.readOne(io, request.section, request.output);
     }
 
-    fn readOne(self: *Flat, _: std.Io, section: chunks.Section, output: []u8) !usize {
+    /// One section of the flat world, for a source that wraps this one.
+    pub fn readOne(self: *Flat, _: std.Io, section: chunks.Section, output: []u8) !usize {
         const world = self.deps.worlds.get(section.world) orelse return error.UnknownWorld;
 
         if (self.generated_sections.fetchAdd(1, .monotonic) == 0) std.log.info("event=terrain_generation_started", .{});

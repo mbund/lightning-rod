@@ -7,7 +7,7 @@ const ChunkSource = @import("chunks").Source;
 const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 const Section = @import("chunks").Section;
-const Streaming = @import("terrain").streaming.Streaming;
+const chunk_horizon = @import("occlusion").chunk_horizon;
 const e2e = @import("e2e");
 const sessions = @import("sessions");
 const minecraft = @import("minecraft_model");
@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
         terrain_plugins,
         lightning_rod.plugin.configured(Probe, .{ .disk = disk }),
     });
-    if (disk) return e2e.profile.run(init, lightning_rod.plugin.replace(plugins, .{lightning_rod.plugin.configured(NoGeneration, .{})}), .{ .plaintext = true });
+    if (disk) return e2e.profile.run(init, lightning_rod.plugin.replace(plugins, .{lightning_rod.plugin.configured(NoGeneration, .{ .radius = distance })}), .{ .plaintext = true });
     try e2e.profile.run(init, plugins, .{ .plaintext = !std.mem.eql(u8, args.fixture, "encryption"), .compression_threshold = if (std.mem.eql(u8, args.fixture, "isolation")) null else 256, .generation_workers = if (std.mem.eql(u8, args.fixture, "parallel")) 4 else 0 });
 }
 
@@ -52,15 +52,20 @@ fn biomePattern(_: Section, values: *[64]u16) void {
     for (values, 0..) |*biome, index| biome.* = @intCast(protocols.registry.biomeId(names[index % names.len]).?);
 }
 
-// Disk scenarios must resolve every section from storage, including unchanged air sections.
+// Disk scenarios must resolve every section a player is sent from storage, including unchanged air
+// sections. Past that, the margin a flood reads can be made after a restart where the run before
+// found it held, so it is generated as the flat world.
 const NoGeneration = struct {
     pub const id = vanilla.Flat.id;
-    pub const Configuration = struct {};
-    pub const Dependencies = struct { chunks: *Chunks };
+    pub const Configuration = struct { radius: i32 };
+    pub const Dependencies = vanilla.Flat.Dependencies;
 
-    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*NoGeneration {
+    flat: vanilla.Flat,
+    radius: i32,
+
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies, config: Configuration) !*NoGeneration {
         const self = try allocator.create(NoGeneration);
-        self.* = .{};
+        self.* = .{ .flat = .{ .deps = deps, .config = .{ .biomes = biomePattern } }, .radius = config.radius };
         deps.chunks.setSource(ChunkSource.init(self, read));
         return self;
     }
@@ -69,9 +74,14 @@ const NoGeneration = struct {
         for (batch.requests) |*request| request.result = self.readOne(io, request.section, request.output);
     }
 
-    fn readOne(_: *NoGeneration, _: std.Io, section: Section, _: []u8) !usize {
-        std.log.err("event=e2e_unexpected_generation x={d} y={d} z={d}", .{ section.x, section.y, section.z });
-        return error.E2eUnexpectedTerrainGeneration;
+    fn readOne(self: *NoGeneration, io: std.Io, section: Section, output: []u8) !usize {
+        for ([_]i32{ -spawn_offset, spawn_offset }) |coordinate| {
+            const center: chunk_horizon.Position = .{ .x = @divExact(coordinate, 16), .z = @divExact(coordinate, 16) };
+            if (!chunk_horizon.contains(self.radius, center, .{ .x = section.x, .z = section.z })) continue;
+            std.log.err("event=e2e_unexpected_generation x={d} y={d} z={d}", .{ section.x, section.y, section.z });
+            return error.E2eUnexpectedTerrainGeneration;
+        }
+        return self.flat.readOne(io, section, output);
     }
 };
 
@@ -83,11 +93,8 @@ const Probe = struct {
         players: *Players,
         chunks: *Chunks,
         vanilla_worlds: *vanilla.VanillaWorlds,
-        streaming: *Streaming,
     };
     disk: bool,
-    /// Players waiting for their stamp, two peers at most.
-    stamps: [2]?sessions.Handle = @splat(null),
     deps: Dependencies,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies, config: Configuration) !*Probe {
@@ -129,26 +136,14 @@ const Probe = struct {
         return self;
     }
 
-    /// A stamp waits until the server has nothing left to make for that player's view: the run
-    /// on disk reads all the prepare run read, out to the margin its flood reads past what it sends.
     fn message(self: *Probe, handle: sessions.Handle, text: []const u8) !e2e.Control.Result {
         if (!std.mem.eql(u8, text, "chunks_stamp")) return .unhandled;
         if (self.disk) return error.E2eStampDuringDiskRead;
-        if (handle.index >= self.stamps.len or self.stamps[handle.index] != null) return error.E2eStampUnexpected;
-        self.stamps[handle.index] = handle;
+        const player = self.deps.players.records[handle.index];
+        const x: i32 = @intFromFloat(@floor(player.position.x));
+        const z: i32 = @intFromFloat(@floor(player.position.z));
+        for ([_][]const u8{ "minecraft:gold_block", "minecraft:diamond_block", "minecraft:emerald_block" }, 0..) |name, i|
+            try self.deps.chunks.setBlock(player.world, .{ .x = x + 2 + @as(i32, @intCast(i)), .y = 65, .z = z + 2 }, @intCast(protocols.registry.blockStateId(name).?));
         return .handled;
-    }
-
-    pub fn tick(self: *Probe) !void {
-        for (&self.stamps) |*waiting| {
-            const handle = waiting.* orelse continue;
-            if (!try self.deps.streaming.viewPrepared(handle.index)) continue;
-            waiting.* = null;
-            const player = self.deps.players.records[handle.index];
-            const x: i32 = @intFromFloat(@floor(player.position.x));
-            const z: i32 = @intFromFloat(@floor(player.position.z));
-            for ([_][]const u8{ "minecraft:gold_block", "minecraft:diamond_block", "minecraft:emerald_block" }, 0..) |name, i|
-                try self.deps.chunks.setBlock(player.world, .{ .x = x + 2 + @as(i32, @intCast(i)), .y = 65, .z = z + 2 }, @intCast(protocols.registry.blockStateId(name).?));
-        }
     }
 };

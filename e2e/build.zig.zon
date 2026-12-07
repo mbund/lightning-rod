@@ -28,6 +28,7 @@
         .players = .{ .path = "../players" },
         .reload = .{ .path = "../reload" },
         .replication = .{ .path = "../replication" },
+        .occlusion = .{ .path = "../occlusion" },
         .terrain = .{ .path = "../terrain" },
         .worlds = .{ .path = "../worlds" },
     },

@@ -43,6 +43,7 @@ const standard_modules = [_]struct { name: []const u8, dependency: []const u8, m
     .{ .name = "lightning_rod", .dependency = "lightning_rod", .module = "lightning_rod" },
     .{ .name = "minecraft_java", .dependency = "minecraft_java", .module = "minecraft_java" },
     .{ .name = "minecraft_model", .dependency = "minecraft_model", .module = "minecraft_model" },
+    .{ .name = "occlusion", .dependency = "occlusion", .module = "occlusion" },
     .{ .name = "players", .dependency = "players", .module = "players" },
     .{ .name = "records", .dependency = "records", .module = "records" },
     .{ .name = "reload", .dependency = "reload", .module = "reload" },
