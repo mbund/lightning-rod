@@ -17,6 +17,7 @@ pub const dimensions = @import("dimensions.zig");
 pub const native_nbt = @import("native_nbt.zig");
 pub const random = @import("random.zig");
 pub const java_random = @import("java_random.zig");
+pub const java_hash_set = @import("java_hash_set.zig");
 pub const registry = @import("registry.zig");
 pub const registry_identity = @import("registry_identity.zig");
 
