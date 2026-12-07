@@ -29,6 +29,7 @@ const entity_effects = @import("vanilla_world").entity_effects;
 const BlockLoot = @import("block_loot.zig").BlockLoot;
 const fluids = @import("fluids.zig");
 const state_names = @import("vanilla_content").state_names;
+const HashSetOrder = @import("vanilla_content").java_hash_set.HashSetOrder;
 
 const body = bodies.body;
 const clip = bodies.clip;
@@ -184,8 +185,13 @@ pub const Explosions = struct {
     cells: []Cell,
     /// Which explosion the cube was last read for.
     generation: u32 = 0,
-    /// The blocks the rays reached, air among them, as ServerExplosion's list holds them.
+    /// The blocks the rays reached, air among them, in the order they were reached.
     positions: []chunks.Position,
+    /// The order calculateExplodedPositions' HashSet lists them in, and the blocks in that order,
+    /// as ServerExplosion's list holds them.
+    reached: HashSetOrder,
+    order: []u32,
+    listed: []chunks.Position,
     /// The stacks the blocks dropped, each gathered with those it merges with, and the block it pops from.
     collected: []BlockLoot.Pop,
     seen: []Seen,
@@ -223,6 +229,9 @@ pub const Explosions = struct {
             .air_state = state_names.id("minecraft:air") orelse return error.UnknownBlockState,
             .cells = try allocator.alloc(Cell, cube_cells),
             .positions = try allocator.alloc(chunks.Position, cube_cells),
+            .reached = try .init(allocator, @intCast(cube_cells)),
+            .order = try allocator.alloc(u32, cube_cells),
+            .listed = try allocator.alloc(chunks.Position, cube_cells),
             // Each block drops one stack or two as a rule: twice the blocks is the most kept
             // apart before the explosion is refused.
             .collected = try allocator.alloc(BlockLoot.Pop, cube_cells * 2),
@@ -316,23 +325,23 @@ pub const Explosions = struct {
         self.explosions += 1;
         const level = self.deps.levels.level(request.world);
         // The game event it makes is heard by nothing here.
-        const count = try self.reach(&level, request);
+        const listed = try self.reach(&level, request);
         self.knock_count = 0;
         try self.hurtEntities(&level, request);
-        if (request.interaction != .keep) try self.interact(request, self.positions[0..count]);
+        if (request.interaction != .keep) try self.interact(request, listed);
         // ServerExplosion.createFire: no explosion here sets fires.
         self.effects.explosion(request.world, .{
             .center = request.center,
             .radius = request.radius,
-            .block_count = @intCast(count),
+            .block_count = @intCast(listed.len),
             // ServerExplosion.isSmall.
             .large = !(request.radius < 2.0 or request.interaction == .keep),
         }, self.knocks[0..self.knock_count]);
     }
 
     /// ServerExplosion.calculateExplodedPositions: the cells the rays reach with strength left,
-    /// air among them, each once, into `positions`.
-    fn reach(self: *Explosions, level: *const body.Level, request: Request) !usize {
+    /// air among them, each once, as its HashSet lists them.
+    fn reach(self: *Explosions, level: *const body.Level, request: Request) ![]chunks.Position {
         const reach_cells = reachOf(request.radius);
         const width: i32 = 2 * reach_cells + 1;
         const origin: [3]i32 = .{ mth.floor(request.center[0]) - reach_cells, mth.floor(request.center[1]) - reach_cells, mth.floor(request.center[2]) - reach_cells };
@@ -344,6 +353,7 @@ pub const Explosions = struct {
         const generation = self.generation;
         self.section_key = null;
         var count: usize = 0;
+        self.reached.reset();
         for (self.rays) |step| {
             var strength: f32 = request.radius * (0.7 + self.deps.levels.random.nextFloat() * 0.6);
             var x = request.center[0];
@@ -363,6 +373,10 @@ pub const Explosions = struct {
                 if (strength > 0 and held.added != generation) {
                     held.added = generation;
                     self.positions[count] = .{ .x = cell[0], .y = cell[1], .z = cell[2] };
+                    // BlockPos.hashCode. A ray spends at least 0.315 a step of 0.3 out of at
+                    // most 1.3 times the radius, so cells span under 31 a side and no two share
+                    // a hash.
+                    self.reached.add((cell[1] +% cell[2] *% 31) *% 31 +% cell[0]);
                     count += 1;
                 }
                 x += step[0];
@@ -371,7 +385,8 @@ pub const Explosions = struct {
                 strength -= 0.22500001;
             }
         }
-        return count;
+        for (self.reached.order(self.order), self.listed[0..count]) |index, *listed| listed.* = self.positions[index];
+        return self.listed[0..count];
     }
 
     /// What a ray pays to pass a cell, read from the section it lies in.
