@@ -1134,7 +1134,6 @@ pub const Streaming = struct {
         self.deps.chunks.unsubscribeReady(self.changed);
     }
 
-
     fn teleportReady(self: *Streaming, player: *const players.Players.Player) bool {
         const handle = player.handle.?;
         const stream = self.visibility.streams[handle.index];
@@ -1349,18 +1348,21 @@ pub const Streaming = struct {
     /// the column's own and those of neighbours it lies beside, whose frames hold its blocks too.
     fn rewarm(self: *Streaming, world: u32, x: i32, z: i32) void {
         for (self.background_players.values()) |index| {
-            const warm = &self.streams[index].warm;
-            if (warm.world != world) continue;
-            const middle: Position = .{ .x = @divFloor(warm.center.x, warm_tile), .z = @divFloor(warm.center.z, warm_tile) };
             var dz: i32 = -1;
             while (dz <= 1) : (dz += 1) {
                 var dx: i32 = -1;
-                while (dx <= 1) : (dx += 1) {
-                    const at: Position = .{ .x = @divFloor(x + dx, warm_tile) - middle.x, .z = @divFloor(z + dz, warm_tile) - middle.z };
-                    warm.rank = @min(warm.rank, chunk_horizon.spiralIndex(at));
-                }
+                while (dx <= 1) : (dx += 1) self.rewarmColumn(index, world, .{ .x = x + dx, .z = z + dz });
             }
         }
+    }
+
+    /// Sends a player's producer back to the tile of a column, which it may have passed as held.
+    fn rewarmColumn(self: *Streaming, index: usize, world: u32, at: Position) void {
+        const warm = &self.streams[index].warm;
+        if (warm.world != world) return;
+        const middle: Position = .{ .x = @divFloor(warm.center.x, warm_tile), .z = @divFloor(warm.center.z, warm_tile) };
+        const tile: Position = .{ .x = @divFloor(at.x, warm_tile) - middle.x, .z = @divFloor(at.z, warm_tile) - middle.z };
+        warm.rank = @min(warm.rank, chunk_horizon.spiralIndex(tile));
     }
 
     /// The nearest tile of a player's view that is not prepared, in the spiral of tiles around the
@@ -1379,6 +1381,13 @@ pub const Streaming = struct {
         const middle: Position = .{ .x = @divFloor(view.center.x, warm_tile), .z = @divFloor(view.center.z, warm_tile) };
         const rings: usize = @intCast(@max(@max(middle.x - first.x, last.x - middle.x), @max(middle.z - first.z, last.z - middle.z)));
         const ranks = (2 * rings + 1) * (2 * rings + 1);
+        // The column a player stands in is owed before its teleport is let go, and its tile is made
+        // first even where the player holds every column of it.
+        const occupied: ?Position = if (!self.occupied_players.contains(index)) null else if (self.occupiedColumn(index)) |column|
+            .{ .x = @divFloor(column.at.x, warm_tile), .z = @divFloor(column.at.z, warm_tile) }
+        else
+            null;
+        if (occupied) |at| warm.rank = @min(warm.rank, chunk_horizon.spiralIndex(.{ .x = at.x - middle.x, .z = at.z - middle.z }));
         while (warm.rank < ranks) : (warm.rank += 1) {
             const step = chunk_horizon.spiral(warm.rank);
             const at: Position = .{ .x = middle.x + step.x, .z = middle.z + step.z };
@@ -1386,7 +1395,8 @@ pub const Streaming = struct {
             if (try self.deps.lighting.tileCurrent(view.world, at.x * warm_tile, at.z * warm_tile, dimension)) continue;
             // A tile the player holds every column of is kept current for it by changes: an edit
             // there makes its frames stale, but they are made again only for someone still owed it.
-            if (!self.holdsTile(index, at)) return .{ .player = index, .world = view.world, .at = at };
+            const owed = if (occupied) |tile| std.meta.eql(tile, at) else false;
+            if (owed or !self.holdsTile(index, at)) return .{ .player = index, .world = view.world, .at = at };
         }
         return null;
     }
@@ -3714,6 +3724,9 @@ pub const Streaming = struct {
                 return;
             }
         }
+        // Owed again, its tile is made again even if the producer passed it as held. A warm of
+        // another world starts over at its next turn anyway.
+        self.rewarmColumn(index, stream.warm.world, at);
         self.refresh_bits[index * self.grid.words + rank / 64] |= @as(u64, 1) << @intCast(rank % 64);
         stream.cursor = @min(stream.cursor, rank);
         self.pending = true;
