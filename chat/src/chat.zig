@@ -30,6 +30,8 @@ pub const Chat = struct {
     delivered: []sessions.Service.Delivery,
     read: u64 = 0,
     write: u64 = 0,
+    /// Where broadcastTo writes the component of its text.
+    plain: [1099]u8 = undefined,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies, config: Configuration) !*Chat {
         if (config.pending_messages == 0 or config.pending_messages > 4096) return error.InvalidConfiguration;
@@ -73,8 +75,7 @@ pub const Chat = struct {
 
     pub fn broadcastTo(self: *Chat, audience: lightning_rod.system.bit_sets.Selection, text: []const u8) bool {
         std.debug.assert(text.len <= 1096);
-        var bytes: [1099]u8 = undefined;
-        return self.broadcastComponentTo(audience, component.plain(&bytes, text) catch unreachable);
+        return self.broadcastComponentTo(audience, component.plain(&self.plain, text) catch unreachable);
     }
 
     /// Queues one shared message of any text component, given as its network NBT. Returns false

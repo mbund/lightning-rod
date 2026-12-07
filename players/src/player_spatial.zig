@@ -272,11 +272,12 @@ pub const Groups = struct {
     pub fn ordered(self: *Groups) []const usize {
         const held = self.members_held[0..self.members];
         // Each center's slots together in the order they came, then the centers by their first.
-        std.sort.block(Member, held, {}, struct {
+        std.sort.pdq(Member, held, {}, struct {
             fn before(_: void, a: Member, b: Member) bool {
                 if (a.center.world != b.center.world) return a.center.world < b.center.world;
                 if (a.center.x != b.center.x) return a.center.x < b.center.x;
-                return a.center.z < b.center.z;
+                if (a.center.z != b.center.z) return a.center.z < b.center.z;
+                return a.rank < b.rank;
             }
         }.before);
         self.distinct = 0;
@@ -284,9 +285,10 @@ pub const Groups = struct {
             if (at == 0 or !std.meta.eql(held[at - 1].center, member.center)) self.distinct += 1;
             member.first = if (at != 0 and std.meta.eql(held[at - 1].center, member.center)) held[at - 1].first else member.rank;
         }
-        std.sort.block(Member, held, {}, struct {
+        std.sort.pdq(Member, held, {}, struct {
             fn before(_: void, a: Member, b: Member) bool {
-                return a.first < b.first;
+                if (a.first != b.first) return a.first < b.first;
+                return a.rank < b.rank;
             }
         }.before);
         for (held, self.indices[0..held.len]) |member, *index| index.* = member.slot;

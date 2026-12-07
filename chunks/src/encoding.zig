@@ -558,7 +558,7 @@ pub fn valid(bytes: []const u8) bool {
 test "every property at once matches each property alone, and palettes tell which are present" {
     var prng: std.Random.DefaultPrng = .init(9);
     const random = prng.random();
-    var properties: [1200]u8 = undefined;
+    var properties: [1200]u8 = @splat(0);
     random.bytes(&properties);
     var dense: [dense_block_bytes]u8 = undefined;
     var stored: [maximum_decoded_bytes]u8 = undefined;

@@ -123,12 +123,17 @@ pub const CommandDispatch = struct {
             fn of(order: @This(), index: usize) []const u8 {
                 return std.mem.sliceAsBytes(order.visible[index * order.stride ..][0..order.count]);
             }
+            /// Ties by index: players are met in order of their index.
             fn before(order: @This(), a: usize, b: usize) bool {
-                return std.mem.order(u8, order.of(a), order.of(b)) == .lt;
+                return switch (std.mem.order(u8, order.of(a), order.of(b))) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => a < b,
+                };
             }
         };
         const order: Order = .{ .visible = self.visible, .stride = tree.nodes.len, .count = tree.count };
-        std.sort.block(usize, waiting[0..waiting_count], order, Order.before);
+        std.sort.pdq(usize, waiting[0..waiting_count], order, Order.before);
         for (waiting[0..waiting_count], 0..) |index, at| {
             next[index] = null;
             if (at > 0 and std.mem.eql(u8, order.of(waiting[at - 1]), order.of(index))) {

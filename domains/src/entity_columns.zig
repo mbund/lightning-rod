@@ -17,6 +17,8 @@ pub const EntityColumns = struct {
     deps: Dependencies,
     /// Columns made in the space as of the last look for entities outside the loaded domain.
     columns_seen: u64 = 0,
+    /// A run of changed columns, as columnsChanged hands them on.
+    run: [256]entities.Column = undefined,
 
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*EntityColumns {
         const self = try allocator.create(EntityColumns);
@@ -49,7 +51,7 @@ pub const EntityColumns = struct {
     /// The columns of `changes`, a run at a time, to every kind at once: each kind reads a run's
     /// columns from the store together.
     fn columnsChanged(self: *EntityColumns, changes: []const Domains.View.Change, entered: bool) !void {
-        var columns: [256]entities.Column = undefined;
+        const columns = &self.run;
         var start: usize = 0;
         while (start < changes.len) {
             const some = changes[start..@min(changes.len, start + columns.len)];

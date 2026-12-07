@@ -445,6 +445,8 @@ pub const Projectiles = struct {
     /// Per block state, bit `affecting`: whether a projectile in or through it can be changed by
     /// it. Space without any is crossed without reading its blocks.
     affecting_states: []u8,
+    /// The states of the section occupancy reads.
+    section_states: [4096]u16 = undefined,
     /// Which blocks of 4x4x4 of sections read lately hold such states.
     space: chunks.occupancy.Table,
     air_state: u16,
@@ -2836,9 +2838,8 @@ pub const Projectiles = struct {
         const loaded = self.deps.levels.deps.world_blocks;
         // What is not in memory holds nothing yet, and is looked at again.
         const place = loaded.place(section.world, section.x, section.y, section.z) orelse return 0;
-        var states: [4096]u16 = undefined;
-        loaded.view(place).copy(&states);
-        const mask = try chunks.occupancy.of(.{ .dense = @ptrCast(&states) }, self.affecting_states, affecting);
+        loaded.view(place).copy(&self.section_states);
+        const mask = try chunks.occupancy.of(.{ .dense = @ptrCast(&self.section_states) }, self.affecting_states, affecting);
         self.space.put(section, mask);
         return mask;
     }

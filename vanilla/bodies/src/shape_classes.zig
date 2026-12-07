@@ -42,9 +42,11 @@ pub fn classify(allocator: std.mem.Allocator, classes: []u16) !void {
     // with the same start.
     const by_list = try scratch.alloc(u32, all.len);
     for (by_list, 0..) |*at, index| at.* = @intCast(index);
-    std.sort.block(u32, by_list, all, struct {
+    // Ties by index, as a stable sort of the indices in order keeps them.
+    std.sort.pdq(u32, by_list, all, struct {
         fn before(items: []const Shaped, a: u32, b: u32) bool {
-            return items[a].boxes.offset < items[b].boxes.offset;
+            if (items[a].boxes.offset != items[b].boxes.offset) return items[a].boxes.offset < items[b].boxes.offset;
+            return a < b;
         }
     }.before);
     for (by_list, 0..) |at, position| all[at].list = if (position > 0 and all[by_list[position - 1]].boxes.offset == all[at].boxes.offset) all[by_list[position - 1]].list else at;
@@ -57,9 +59,14 @@ pub fn classify(allocator: std.mem.Allocator, classes: []u16) !void {
         list_count += 1;
     };
     const by_bounds = try scratch.dupe(u32, firsts[0..list_count]);
-    std.sort.block(u32, by_bounds, all, struct {
+    // Ties by index: the firsts came in order.
+    std.sort.pdq(u32, by_bounds, all, struct {
         fn before(items: []const Shaped, a: u32, b: u32) bool {
-            return std.mem.order(u64, &items[a].bounds, &items[b].bounds) == .lt;
+            return switch (std.mem.order(u64, &items[a].bounds, &items[b].bounds)) {
+                .lt => true,
+                .gt => false,
+                .eq => a < b,
+            };
         }
     }.before);
     const group_of = try scratch.alloc(u32, all.len);
@@ -98,9 +105,14 @@ pub fn classify(allocator: std.mem.Allocator, classes: []u16) !void {
     };
     const by_class = try scratch.alloc(u32, all.len);
     for (by_class, 0..) |*at, index| at.* = @intCast(index);
-    std.sort.block(u32, by_class, all, struct {
+    // Ties by index, as a stable sort of the indices in order keeps them.
+    std.sort.pdq(u32, by_class, all, struct {
         fn before(items: []const Shaped, a: u32, b: u32) bool {
-            return std.mem.order(u32, &Key.of(items[a]), &Key.of(items[b])) == .lt;
+            return switch (std.mem.order(u32, &Key.of(items[a]), &Key.of(items[b]))) {
+                .lt => true,
+                .gt => false,
+                .eq => a < b,
+            };
         }
     }.before);
     const first_of = try scratch.alloc(u32, all.len);

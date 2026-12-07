@@ -91,7 +91,12 @@ pub const StatusEffects = struct {
     /// Rows as they are read and written, `batch_rows` at most.
     rows: []u8,
 
-    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*StatusEffects {
+    pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*StatusEffects {
+        return allocate(allocator, configuration, deps);
+    }
+
+    /// Rows are read only as players arrive, so a reload reserves the plugin without storage.
+    pub fn allocate(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*StatusEffects {
         const self = try allocator.create(StatusEffects);
         const heads = try allocator.alloc(u32, deps.players.records.len);
         @memset(heads, none);

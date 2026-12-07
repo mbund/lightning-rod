@@ -670,7 +670,7 @@ test "a thread reads what another sends, in order and whole" {
         fn run(self: *@This()) void {
             var at = self.log.cursor(.{ .index = 0, .generation = 1 });
             var expected: u32 = 0;
-            var scratch: [256]u8 = undefined;
+            var scratch: [256]u8 = @splat(0);
             while (expected < total) {
                 const entry = self.log.next(&at) orelse {
                     std.Thread.yield() catch {};
@@ -718,7 +718,7 @@ test "logs of two threads draw on one memory, and neither sees the other's" {
 
         fn run(self: *@This()) void {
             const handle: Handle = .{ .index = 0, .generation = 1 };
-            var packet: [5000]u8 = undefined;
+            var packet: [5000]u8 = @splat(0);
             @memset(&packet, self.mark);
             for (0..20_000) |_| {
                 self.log.append(&.{handle}, .{ .decoded = self.mark }, &packet) catch {

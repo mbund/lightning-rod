@@ -91,6 +91,8 @@ pub const Packer = struct {
     seen: [std.math.maxInt(u16) + 1]u32 = @splat(0),
     place: [std.math.maxInt(u16) + 1]u8 = undefined,
     section: u32 = 0,
+    /// The states the section being packed holds, in the order met.
+    palette: [256]u16 = undefined,
 
     pub fn pack(self: *Packer, states: *const [cells]u16, space: *Packed.Space) Packed {
         if (self.section == std.math.maxInt(u32)) {
@@ -99,7 +101,7 @@ pub const Packer = struct {
         }
         self.section += 1;
         // The states it holds, in the order met, as far as one byte tells them apart.
-        var palette: [256]u16 = undefined;
+        const palette = &self.palette;
         var count: u16 = 0;
         const narrow = for (states) |state| {
             if (self.seen[state] == self.section) continue;
@@ -397,7 +399,7 @@ pub const Sections = struct {
 const testing = std.testing;
 
 fn testMarks() [1024]u8 {
-    var marks: [1024]u8 = undefined;
+    var marks: [1024]u8 = @splat(0);
     for (&marks, 0..) |*of, state| of.* = @as(u8, 1) << @intCast(state % 8);
     return marks;
 }

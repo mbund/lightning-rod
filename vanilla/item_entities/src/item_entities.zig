@@ -233,6 +233,8 @@ pub const ItemEntities = struct {
     session_start: u64 = 0,
     /// Room for the columns holding any, for a restart to load again.
     restart_columns: entities.Array(Column),
+    /// A run of the columns restart reads back.
+    restart_run: [256]Column = undefined,
 
     const record_prefix = 0x30;
     /// Each run of the server's span of the items' clock, kept under the tick it began at with the tick of
@@ -895,7 +897,7 @@ pub const ItemEntities = struct {
         for (0..held) |at| try self.dropColumn(self.restart_columns.at(at).*, false);
         try self.recover();
         // Read back a run at a time, as columns coming into memory are.
-        var run: [256]Column = undefined;
+        const run = &self.restart_run;
         var start: usize = 0;
         while (start < held) {
             const taken = @min(run.len, held - start);

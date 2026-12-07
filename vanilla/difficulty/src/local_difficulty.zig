@@ -689,7 +689,7 @@ test "inhabited time is what columns gained, whenever the server stops and begin
     const allocator = std.testing.allocator;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    var path: [256]u8 = undefined;
+    var path: [256]u8 = @splat(0);
     var store = try storage.Store.init(allocator, std.testing.io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/inhabited", .{directory.sub_path}) });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(allocator);

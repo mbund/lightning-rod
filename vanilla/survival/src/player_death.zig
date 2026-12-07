@@ -68,6 +68,8 @@ pub const PlayerDeath = struct {
     tracked: []Tracked,
     /// Who hears of a death: everyone, as the announcements channel lets them.
     audiences: lightning_rod.system.bit_sets.Matrix,
+    /// The death message, as the death screen and chat take it.
+    message: [1024]u8 = undefined,
     bodies: Visibility.Layer,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*PlayerDeath {
@@ -93,9 +95,9 @@ pub const PlayerDeath = struct {
         const player = &self.deps.players.records[slot];
         const handle = player.handle.?;
         // The death screen, with the message when the rule shows it, and the message to everyone.
-        var buffer: [1024]u8 = undefined;
+        const buffer = &self.message;
         const show = self.deps.player_states.config.show_death_messages;
-        const message = if (show) try self.deps.damage.deathMessage(slot, &buffer) else try component.plain(&buffer, "");
+        const message = if (show) try self.deps.damage.deathMessage(slot, buffer) else try component.plain(buffer, "");
         _ = self.deps.players.sendPacket(writeCombatKill, player.protocol, handle, .{ entity_effects.playerId(slot), message });
         if (show and !self.deps.chat.broadcastComponentTo(.{ .players = self.deps.visibility.announcements.filter(handle, self.audiences.row(0).view(), self.audiences.row(1)) }, message))
             std.log.warn("event=death_message_dropped player={d}", .{slot});

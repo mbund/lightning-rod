@@ -386,11 +386,26 @@ pub const Inventories = struct {
         return item;
     }
 
+    /// What acquireItems keys its custom items by, and the leases it takes on them.
+    const ItemScratch = struct {
+        keys: [128][4]u8,
+        slices: [128][]const u8,
+        leases: [128]records.Cache.Lease,
+    };
+
     pub fn acquireItems(self: *Inventories, ids: []const ItemId, output: []ItemView) !void {
+        // Release builds keep safety, which fills undefined memory: its scratch is written before
+        // it is read. Safety stays on for the work.
+        @setRuntimeSafety(false);
+        var scratch: ItemScratch = undefined;
+        return self.acquireItemsWith(&scratch, ids, output);
+    }
+
+    fn acquireItemsWith(self: *Inventories, scratch: *ItemScratch, ids: []const ItemId, output: []ItemView) !void {
         if (ids.len != output.len or ids.len > 128) return error.WorkingSetTooLarge;
-        var keys: [128][4]u8 = undefined;
-        var slices: [128][]const u8 = undefined;
-        var leases: [128]records.Cache.Lease = undefined;
+        const keys = &scratch.keys;
+        const slices = &scratch.slices;
+        const leases = &scratch.leases;
         var count: usize = 0;
         for (ids, output) |item, *view| {
             view.* = .{};

@@ -56,7 +56,7 @@ pub fn Lookup(comptime Key: type) type {
         pub fn sealLastWins(self: *Self) void {
             assert(!self.sealed);
             const held = self.entries[0..self.count];
-            // Stable, so those of one key stay in the order they were put.
+            // lint: stable sort, those of one key stay in the order they were put.
             std.sort.block(Entry, held, {}, struct {
                 fn before(_: void, a: Entry, b: Entry) bool {
                     return order(bytes(&a.key), bytes(&b.key)) == .lt;

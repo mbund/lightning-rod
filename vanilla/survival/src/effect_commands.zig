@@ -47,13 +47,21 @@ pub const EffectCommands = struct {
     deps: Dependencies,
     random: Random,
     targets: []usize,
+    /// The reply a command sends.
+    reply: [160]u8 = undefined,
     others: ?Others = null,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*EffectCommands {
+        const self = try allocate(allocator, config, deps);
+        self.random = try Random.init(config.seed, deps.storage);
+        return self;
+    }
+
+    pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*EffectCommands {
         const self = try allocator.create(EffectCommands);
         self.* = .{
             .deps = deps,
-            .random = try Random.init(config.seed, deps.storage),
+            .random = .{ .source = .init(config.seed) },
             .targets = try allocator.alloc(usize, deps.players.records.len),
         };
         _ = try deps.commands.register(self, commands.leaf(EffectCommands, Arguments, .{
@@ -125,30 +133,30 @@ pub const EffectCommands = struct {
         if (reached.targets == 0) return context.reply("No entity was found");
         // One target is named: a player by name, anything else as it was given.
         const named = if (reached.targets == 1 and players == 1) self.nameOf(self.targets[0]) else target;
-        var text: [160]u8 = undefined;
+        const text = &self.reply;
         switch (change) {
             .give => |given| {
                 if (reached.changed == 0) return context.reply("Unable to apply this effect (target is either immune to effects, or has something stronger)");
                 const name = game_data.physics.effect(given.effect).name;
                 context.reply(if (reached.targets == 1)
-                    try std.fmt.bufPrint(&text, "Applied effect {s} to {s}", .{ name, named })
+                    try std.fmt.bufPrint(text, "Applied effect {s} to {s}", .{ name, named })
                 else
-                    try std.fmt.bufPrint(&text, "Applied effect {s} to {d} targets", .{ name, reached.targets }));
+                    try std.fmt.bufPrint(text, "Applied effect {s} to {d} targets", .{ name, reached.targets }));
             },
             .remove => |which| {
                 if (reached.changed == 0) return context.reply("Target doesn't have the requested effect");
                 const name = game_data.physics.effect(which).name;
                 context.reply(if (reached.targets == 1)
-                    try std.fmt.bufPrint(&text, "Removed effect {s} from {s}", .{ name, named })
+                    try std.fmt.bufPrint(text, "Removed effect {s} from {s}", .{ name, named })
                 else
-                    try std.fmt.bufPrint(&text, "Removed effect {s} from {d} targets", .{ name, reached.targets }));
+                    try std.fmt.bufPrint(text, "Removed effect {s} from {d} targets", .{ name, reached.targets }));
             },
             .clear => {
                 if (reached.changed == 0) return context.reply("Target has no effects to remove");
                 context.reply(if (reached.targets == 1)
-                    try std.fmt.bufPrint(&text, "Removed every effect from {s}", .{named})
+                    try std.fmt.bufPrint(text, "Removed every effect from {s}", .{named})
                 else
-                    try std.fmt.bufPrint(&text, "Removed every effect from {d} targets", .{reached.targets}));
+                    try std.fmt.bufPrint(text, "Removed every effect from {d} targets", .{reached.targets}));
             },
         }
     }

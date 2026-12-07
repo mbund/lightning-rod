@@ -130,6 +130,10 @@ pub const PlayerStates = struct {
     deps: Dependencies,
     config: Configuration,
     records: []State,
+    /// What checkpoint writes, a batch at a time.
+    checkpoint_keys: [255][17]u8 = undefined,
+    checkpoint_values: [255][row_size]u8 = undefined,
+    checkpoint_writes: [255]persistent_records.Write = undefined,
 
     pub fn experienceKey(uuid: u128) [17]u8 {
         return prefixedKey(1, uuid);
@@ -285,9 +289,9 @@ pub const PlayerStates = struct {
 
     pub fn checkpoint(self: *PlayerStates, space: lightning_rod.storage.Space) !void {
         const table = persistent_records.Table.init(space, self.deps.record_workspaces.resources);
-        var keys: [255][17]u8 = undefined;
-        var values: [255][row_size]u8 = undefined;
-        var writes: [255]persistent_records.Write = undefined;
+        const keys = &self.checkpoint_keys;
+        const values = &self.checkpoint_values;
+        const writes = &self.checkpoint_writes;
         var count: usize = 0;
         errdefer space.fail();
         for (self.deps.players.activeSlots()) |index| {
@@ -599,7 +603,8 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     var key: [16]u8 = undefined;
     std.mem.writeInt(u128, &key, 1, .little);
     var corrupt = states[0].encode();
-    std.mem.writeInt(u32, corrupt[1..5], @bitCast(@as(f32, 25)), .little);
+    // More health than the max_health attribute can ever give.
+    std.mem.writeInt(u32, corrupt[1..5], @bitCast(PlayerStates.max_health_ceiling + 1), .little);
     try persistent_records.Table.init(space, resources).put(&key, &corrupt);
     rows = @splat(.{});
     states = @splat(.{});

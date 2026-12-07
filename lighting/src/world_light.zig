@@ -332,7 +332,7 @@ const TestWorld = struct {
         const buffers = try allocator.create([2][count + 2][section_bytes]u8);
         for (0..columns * columns) |column| {
             for (0..count) |section| {
-                var cells: [4096]u16 = undefined;
+                var cells: [4096]u16 = @splat(0);
                 for (&cells, 0..) |*state, cell| state.* = self.blocks[at(column, section + 1, cell)];
                 try self.sections.load(@intCast(column), section, self.packer.pack(&cells, space));
             }

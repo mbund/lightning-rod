@@ -457,6 +457,7 @@ const Model = struct {
         const container = &self.containers[@backingInt(tick.event.scheduler)][row];
         for (container.items) |held| if (held.event.kind == tick.event.kind and std.meta.eql(held.event.position, tick.event.position)) return;
         try container.append(testing.allocator, tick);
+        // lint: stable sort, a test model that never runs in release.
         std.mem.sort(Tick, container.items, {}, drainOrder);
     }
 
@@ -526,8 +527,9 @@ test "events run as LevelTicks drains its containers, however late columns are a
                 },
                 2 => if (model.live[row]) {
                     // Saved, gone from memory and back, with what stood still meanwhile moved on.
-                    var saved: [512]Pending = undefined;
-                    const count = queue.pending(row, &saved);
+                    const saved = try testing.allocator.alloc(Pending, 512);
+                    defer testing.allocator.free(saved);
+                    const count = queue.pending(row, saved);
                     try testing.expectEqual(model.containers[0][row].items.len + model.containers[1][row].items.len, count);
                     queue.close(row);
                     const moved = random.uintLessThan(u64, 30);

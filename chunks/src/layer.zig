@@ -619,7 +619,7 @@ test "sections as the tick keeps them act as the same sections stored do" {
         for (&stored, &encoded, &kept, spaces, 0..) |*section, *one, *other, *space, index| {
             section.* = if (random.uintLessThan(u8, 3) == 0) .filled(random.uintLessThan(u16, 4)) else if (index / 9 == 1) flat() else .filled(air);
             for (0..random.uintLessThan(usize, 200)) |_| section.set(random.int(u12), random.uintLessThan(u16, 4));
-            var states: [4096]u16 = undefined;
+            var states: [4096]u16 = @splat(0);
             for (&states, 0..) |*state, cell| state.* = std.mem.readInt(u16, section.bytes[1 + cell * 2 ..][0..2], .little);
             // The same blocks at a width they need not take: what is not needed must not show.
             if (round % 3 == 1) {
