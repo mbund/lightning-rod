@@ -76,10 +76,18 @@ final class UpgradeFixture extends Fixture {
                 identity = game.player.getUUID();
                 otherIdentity = other.getUUID();
                 connection = game.getConnection().getConnection();
-                game.player.setPos(expectedX, 65, 3.5);
+                // The server puts back a move of 10 blocks or more in one packet, as vanilla does,
+                // and spawns are spread, so the way to the mark goes 8 blocks a tick at most.
+                double dx = expectedX - game.player.getX();
+                double dz = 3.5 - game.player.getZ();
+                double share = Math.min(1, 8 / Math.max(Math.sqrt(dx * dx + dz * dz), 8));
+                double x = game.player.getX() + dx * share;
+                double z = game.player.getZ() + dz * share;
+                game.player.setPos(x, 65, z);
                 game.player.setYRot(r.peer.equals("alice") ? -90 : 90);
                 game.player.setXRot(0);
-                game.getConnection().send(new ServerboundMovePlayerPacket.PosRot(expectedX, 65, 3.5, game.player.getYRot(), 0, true, false));
+                game.getConnection().send(new ServerboundMovePlayerPacket.PosRot(x, 65, z, game.player.getYRot(), 0, true, false));
+                if (share < 1) return;
                 game.getConnection().sendChat("upgrade-ready-" + r.peer);
                 positioned = true;
             }
