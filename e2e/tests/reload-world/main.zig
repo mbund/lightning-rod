@@ -19,7 +19,11 @@ const progress_ticks = 10;
 
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
-        lightning_rod.plugin.replace(e2e.profile.plugins(), .{lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .render_distance = render_distance })}),
+        lightning_rod.plugin.replace(e2e.profile.plugins(), .{
+            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .render_distance = render_distance }),
+            // Health the test sets must hold until it reads it back, so nothing heals it.
+            lightning_rod.plugin.configured(vanilla.PlayerStates, .{ .natural_regeneration = false }),
+        }),
         lightning_rod.plugin.configured(Probe, .{}),
     });
     try e2e.profile.run(init, plugins, .{ .reload_executable = "/proc/self/exe" });
