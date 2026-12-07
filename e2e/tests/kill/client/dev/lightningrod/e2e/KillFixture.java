@@ -8,16 +8,16 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Items;
 
-/// Alice draws her bow at the cow the server names, for as long as it says, aiming where the
-/// arrow will fall, and lets go. Once the cow is dying she watches its body until it is gone,
-/// counting the orbs and items that came out of it, and tells the server.
+/// Alice draws her bow at the cow the server names, aiming where the arrow will fall, until the
+/// server has counted the draw and says to let go. Once the cow is dying she watches its body
+/// until it is gone, counting the orbs and items that came out of it, and tells the server.
 final class KillFixture extends Fixture {
     private enum Phase { WAITING, SHOOT, SHOT, VERIFIED }
     private Phase phase = Phase.WAITING;
     private int readyJoin = -1;
     private int target;
     private int draw;
-    private int drawn;
+    private boolean letGo;
     /// Ticks the target has stood still, which a full draw waits for: a cow strolling off
     /// moves out of the arrow's way while it flies.
     private int still;
@@ -35,10 +35,11 @@ final class KillFixture extends Fixture {
             String[] fields = text.split(" ");
             draw = Integer.parseInt(fields[1]);
             target = Integer.parseInt(fields[2]);
-            drawn = 0;
+            letGo = false;
             still = 0;
             phase = Phase.SHOOT;
-        } else if (text.equals("verified")) phase = Phase.VERIFIED;
+        } else if (text.equals("release")) letGo = true;
+        else if (text.equals("verified")) phase = Phase.VERIFIED;
         else throw new IllegalStateException("Unexpected kill message " + text);
     }
 
@@ -55,8 +56,9 @@ final class KillFixture extends Fixture {
         if (Math.abs(cow.getX() - lastX) < 0.001 && Math.abs(cow.getZ() - lastZ) < 0.001) still++; else still = 0;
         lastX = cow.getX();
         lastZ = cow.getZ();
-        // A full draw holds at full power until the target has stood still a while.
-        boolean holding = ++drawn < draw || (draw >= 20 && still < 5);
+        // A full draw holds at full power, past the server's word, until the target has stood
+        // still a while.
+        boolean holding = !letGo || (draw >= 20 && still < 5);
         game.options.keyUse.setDown(holding);
         if (!holding) phase = Phase.SHOT;
     }
@@ -87,7 +89,8 @@ final class KillFixture extends Fixture {
         double dz = cow.getZ() - eye.z;
         double horizontal = Math.sqrt(dx * dx + dz * dz);
         double rise = cow.getY() + cow.getBbHeight() / 2 - (eye.y - 0.1);
-        float held = (draw - 1) / 20.0F;
+        // The server counts a tick or two more while its word to let go comes and goes.
+        float held = (draw + 2) / 20.0F;
         double speed = Math.min(1.0F, (held * held + held * 2.0F) / 3.0F) * 3.0;
         float best = 0;
         double error = Double.MAX_VALUE;

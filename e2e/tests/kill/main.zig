@@ -29,18 +29,22 @@ fn spawn(_: *const Players.Player) minecraft.Position {
 const Probe = struct {
     pub const id = "e2e:kill";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { players: *Players, inventories: *Inventories, inventory: *vanilla.PlayerInventory, items: *vanilla.Items, mobs: *vanilla.Mobs, cow: *vanilla.Cow, experience: *vanilla.Experience, dropped: *vanilla.ItemEntities, control: *e2e.Control };
+    pub const Dependencies = struct { players: *Players, inventories: *Inventories, inventory: *vanilla.PlayerInventory, items: *vanilla.Items, mobs: *vanilla.Mobs, cow: *vanilla.Cow, experience: *vanilla.Experience, dropped: *vanilla.ItemEntities, using: *vanilla.ItemUsing, control: *e2e.Control };
     const Phase = enum { waiting, first, panicking, second, dying, gone, done };
     /// The cow spawns here, six blocks ahead of Alice.
     const start: [3]f64 = .{ 0.5, 65, 6.5 };
-    /// What the client draws for: 17 ticks is a partial draw, too weak to kill, and 30 a full
-    /// one, which is critical.
-    const partial = 17;
-    const full = 30;
+    /// The server's count of a draw when it tells the client to let go, as the client's own count
+    /// runs long when a busy machine stalls the server. The release comes back a few ticks later,
+    /// and a draw of 13 to 19 ticks hits for 4 to 6, too weak to kill, so 14 is partial. 20 is
+    /// full, which is critical.
+    const partial = 14;
+    const full = 20;
 
     deps: Dependencies,
     phase: Phase = .waiting,
     cow: u64 = 0,
+    draw: u32 = 0,
+    released: bool = false,
     ticks: u64 = 0,
     hit: u64 = 0,
     panicked: bool = false,
@@ -76,6 +80,17 @@ const Probe = struct {
     fn shoot(self: *Probe, handle: sessions.Handle, draw: u32) !void {
         var buffer: [48]u8 = undefined;
         try self.deps.control.send(handle, try std.fmt.bufPrint(&buffer, "shoot {d} {d}", .{ draw, self.deps.experience.networkId(self.cow) }));
+        self.draw = draw;
+        self.released = false;
+    }
+
+    /// Tells the client to let go once the server has counted the draw.
+    fn release(self: *Probe, handle: sessions.Handle) !void {
+        if (self.released) return;
+        const use = self.deps.using.of(0) orelse return;
+        if (use.ticks < self.draw) return;
+        self.released = true;
+        try self.deps.control.send(handle, "release");
     }
 
     fn give(self: *Probe, index: u16, name: []const u8, count: u16) !void {
@@ -101,6 +116,7 @@ const Probe = struct {
         switch (self.phase) {
             .waiting, .done => {},
             .first => {
+                try self.release(handle);
                 // Read as it stands, so watching it does not wake it.
                 const cow = (try self.deps.mobs.byId(self.cow)) orelse return error.CowGone;
                 if (cow.living.health == 10) return;
@@ -129,6 +145,7 @@ const Probe = struct {
                 try self.shoot(handle, full);
             },
             .second => {
+                try self.release(handle);
                 const cow = (try self.deps.mobs.byId(self.cow)) orelse return error.CowGone;
                 if (!cow.living.dead) return;
                 if (try self.arrows() != 0) return error.ArrowNotSpent;
