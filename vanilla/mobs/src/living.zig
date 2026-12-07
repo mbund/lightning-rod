@@ -100,8 +100,14 @@ pub fn move(mobs: *Mobs, mob: Mob, requested: [3]f64) !void {
     mob.motion.vertical_collision_below = mob.motion.on_ground;
     try checkFallDamage(mobs, mob, moved.moved[1], mob.motion.on_ground, moved.on_state, moved.on);
     if (mob.entity.removed) return;
-    entity_move.stopBlocked(moving, moved);
-    if (moved.vertical()) entity_move.afterFallOn(&level, &mob.motion.velocity, moved.on_state, true);
+    // LivingEntity.getEntityBounciness and getAirDrag: the canonical attribute registry has
+    // neither bounciness nor air_drag_modifier, so they stay at their defaults, and none of the
+    // kinds here flies.
+    entity_move.restitute(&level, &mob.motion.velocity, moved, .{
+        .living = true,
+        .gravity = gravity(mobs, mob),
+        .air_drag = 0.98,
+    });
     try movementEmission(mobs, mob, moved.moved, moved.on, moved.on_state);
     const factor = try blockSpeedFactor(mobs, mob);
     mob.motion.velocity[0] *= factor;

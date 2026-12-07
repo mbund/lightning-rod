@@ -396,7 +396,8 @@ fn move(level: *const body.Level, around: Around, state: *entities.State, boat: 
     const moved = try entity_move.begin(level, moving, requested);
     try checkFallDamage(level, state, boat, moved.moved[1]);
     if (boat.removed) return moved.kept;
-    try entity_move.finish(level, moving, moved);
+    // AbstractBoat.getAirDrag is 1: a boat slows by its own friction.
+    try entity_move.finish(level, moving, moved, .{ .gravity = gravity, .air_drag = 1 });
     return moved.kept;
 }
 

@@ -535,7 +535,7 @@ pub const Tnt = struct {
         const moving = mover(slot, state, primed);
         const moved = try entity_move.begin(level, moving, state.velocity);
         self.checkFallDamage(level, primed, moved.moved[1], moved.on_state);
-        try entity_move.finish(level, moving, moved);
+        try entity_move.finish(level, moving, moved, .{ .gravity = gravity, .air_drag = 0.98 });
         return moved.kept;
     }
 
