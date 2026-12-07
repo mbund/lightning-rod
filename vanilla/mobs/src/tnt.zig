@@ -474,10 +474,12 @@ pub const Tnt = struct {
         const before = state.*;
         const level = self.deps.mobs.level(state.world);
         primed.old_position = state.position;
-        state.velocity[1] -= gravity;
+        // Entity.applyGravity adds (0, -gravity, 0), which turns a zero along x or z positive.
+        state.velocity = .{ state.velocity[0] + 0.0, state.velocity[1] - gravity, state.velocity[2] + 0.0 };
         const movement = try self.move(&level, slot, state, primed);
         try self.applyEffects(&level, slot, state, primed, if (movement) |kept| &.{kept} else &.{});
-        for (&state.velocity) |*axis| axis.* *= 0.98;
+        // Entity.getAirDrag, the float 0.98, from 26.2.
+        for (&state.velocity) |*axis| axis.* *= @as(f64, @as(f32, 0.98));
         if (primed.on_ground) state.velocity = .{ state.velocity[0] * 0.7, state.velocity[1] * -0.5, state.velocity[2] * 0.7 };
         primed.fuse -= 1;
         primed.dirty = true;
