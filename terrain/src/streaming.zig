@@ -1401,6 +1401,11 @@ pub const Streaming = struct {
         return null;
     }
 
+    /// Whether a player's view has no tile left to make, out to the margin its flood reads.
+    pub fn viewPrepared(self: *Streaming, index: usize) !bool {
+        return try self.warmTile(index) == null;
+    }
+
     /// How far a player's view is kept prepared: what it is sent and, when its visibility is
     /// solved, the margin the flood reads past it.
     fn warmRadius(self: *const Streaming, index: usize) i32 {

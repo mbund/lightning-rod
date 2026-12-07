@@ -7,6 +7,7 @@ const ChunkSource = @import("chunks").Source;
 const Chunks = @import("chunks").Chunks;
 const Players = @import("players").players.Players;
 const Section = @import("chunks").Section;
+const Streaming = @import("terrain").streaming.Streaming;
 const e2e = @import("e2e");
 const sessions = @import("sessions");
 const minecraft = @import("minecraft_model");
@@ -82,8 +83,11 @@ const Probe = struct {
         players: *Players,
         chunks: *Chunks,
         vanilla_worlds: *vanilla.VanillaWorlds,
+        streaming: *Streaming,
     };
     disk: bool,
+    /// Players waiting for their stamp, two peers at most.
+    stamps: [2]?sessions.Handle = @splat(null),
     deps: Dependencies,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies, config: Configuration) !*Probe {
@@ -125,14 +129,26 @@ const Probe = struct {
         return self;
     }
 
+    /// A stamp waits until the server has nothing left to make for that player's view: the run
+    /// on disk reads all the prepare run read, out to the margin its flood reads past what it sends.
     fn message(self: *Probe, handle: sessions.Handle, text: []const u8) !e2e.Control.Result {
         if (!std.mem.eql(u8, text, "chunks_stamp")) return .unhandled;
         if (self.disk) return error.E2eStampDuringDiskRead;
-        const player = self.deps.players.records[handle.index];
-        const x: i32 = @intFromFloat(@floor(player.position.x));
-        const z: i32 = @intFromFloat(@floor(player.position.z));
-        for ([_][]const u8{ "minecraft:gold_block", "minecraft:diamond_block", "minecraft:emerald_block" }, 0..) |name, i|
-            try self.deps.chunks.setBlock(player.world, .{ .x = x + 2 + @as(i32, @intCast(i)), .y = 65, .z = z + 2 }, @intCast(protocols.registry.blockStateId(name).?));
+        if (handle.index >= self.stamps.len or self.stamps[handle.index] != null) return error.E2eStampUnexpected;
+        self.stamps[handle.index] = handle;
         return .handled;
+    }
+
+    pub fn tick(self: *Probe) !void {
+        for (&self.stamps) |*waiting| {
+            const handle = waiting.* orelse continue;
+            if (!try self.deps.streaming.viewPrepared(handle.index)) continue;
+            waiting.* = null;
+            const player = self.deps.players.records[handle.index];
+            const x: i32 = @intFromFloat(@floor(player.position.x));
+            const z: i32 = @intFromFloat(@floor(player.position.z));
+            for ([_][]const u8{ "minecraft:gold_block", "minecraft:diamond_block", "minecraft:emerald_block" }, 0..) |name, i|
+                try self.deps.chunks.setBlock(player.world, .{ .x = x + 2 + @as(i32, @intCast(i)), .y = 65, .z = z + 2 }, @intCast(protocols.registry.blockStateId(name).?));
+        }
     }
 };
