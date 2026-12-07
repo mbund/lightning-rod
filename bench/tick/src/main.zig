@@ -584,6 +584,9 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         lightning_rod.plugin.replace(vanilla.plugins(), .{
             lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = 8 }),
             lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
+            // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128 of
+            // them, so past about a hundred the default runs out and their columns never tick.
+            lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = @max(256 * 1024 * 1024, maximum * 441 * 6 * 1024), .blocks_of = game_data.registry.block_state_to_block }),
             lightning_rod.plugin.configured(vanilla.Entities, if (options.entity_memory) |mib| vanilla.Entities.Configuration{ .memory = mib * 1024 * 1024 } else vanilla.Entities.Configuration.forPlayers(maximum)),
             lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
             lightning_rod.plugin.configured(vanilla.Projectiles, .{ .sleep = options.sleep }),
@@ -673,7 +676,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     if (!options.stream and count > 0) {
         const blocks = simulation.get(vanilla.WorldBlocks);
         const simulated = &blocks.deps.domains.simulation;
-        var left: usize = 20_000;
+        // Each pass brings rows, two as measured with 128 spread players: one pass a row is enough.
+        var left: usize = simulated.count() + 1;
         while (true) : (left -= 1) {
             if (left == 0) return error.BlocksNeverCame;
             var rows = simulated.iterator(.readable);
