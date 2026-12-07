@@ -101,7 +101,9 @@ pub fn Host(comptime Context: type) type {
 }
 
 /// Entity.Movement: a stretch of a tick's travel, which block effects trace.
-pub const Movement = struct { from: [3]f64, to: [3]f64, axis_independent: bool };
+/// Entity.Movement: where a move went from and to, and what Entity.move was asked to move by,
+/// which orders the axes the walk goes along one at a time. Merged and implied ones have none.
+pub const Movement = struct { from: [3]f64, to: [3]f64, original: ?[3]f64 };
 
 /// The damage blocks deal, by what vanilla names it.
 pub const Damage = enum { cactus, in_fire, campfire, sweet_berry_bush, lava, hot_floor };
@@ -244,11 +246,6 @@ const Visited = struct {
     }
 };
 
-fn contains(visited: *const Visited, position: [3]i32) bool {
-    for (visited.positions[0..visited.count]) |seen| if (std.meta.eql(seen, position)) return true;
-    return false;
-}
-
 fn boxOf(subject: Subject, position: [3]f64) Box {
     return body.makeBox(position, subject.width, subject.height);
 }
@@ -263,7 +260,7 @@ fn Walk(comptime Context: type) type {
             var count: usize = recorded.len;
             @memcpy(movements[0..count], recorded);
             if (count == 0) {
-                movements[0] = .{ .from = subject.old_position, .to = subject.position, .axis_independent = false };
+                movements[0] = .{ .from = subject.old_position, .to = subject.position, .original = null };
                 count = 1;
             } else {
                 const last = movements[count - 1].to;
@@ -271,7 +268,7 @@ fn Walk(comptime Context: type) type {
                 const dy = last[1] - subject.position[1];
                 const dz = last[2] - subject.position[2];
                 if (dx * dx + dy * dy + dz * dz > @as(f64, @as(f32, 9.9999994e-11))) {
-                    movements[count] = .{ .from = last, .to = subject.position, .axis_independent = false };
+                    movements[count] = .{ .from = last, .to = subject.position, .original = null };
                     count += 1;
                 }
             }
@@ -349,78 +346,108 @@ fn Walk(comptime Context: type) type {
             return try host.level.without(mob_blocks.mark_fluid | mob_blocks.mark_inside, first, last);
         }
 
-        /// Entity.checkInsideBlocks over the tick's movements, each split by axis where it moved
-        /// along them one at a time.
+        /// Entity.checkInsideBlocks over the tick's movements: each may take sixteen steps, split
+        /// by axis in the order its original movement gives when it has one, and a movement that
+        /// spends them all meets what is where it ended.
         fn checkInsideBlocks(host: H, subject: Subject, movements: []const Movement, collector: *Collector) !void {
             const visited = &host.scratch.visited;
             visited.count = 0;
             for (movements) |movement| {
                 var from = movement.from;
                 const delta: [3]f64 = .{ movement.to[0] - from[0], movement.to[1] - from[1], movement.to[2] - from[2] };
-                if (movement.axis_independent and delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2] > 0) {
-                    const order: [3]usize = if (@abs(delta[0]) < @abs(delta[2])) .{ 1, 2, 0 } else .{ 1, 0, 2 };
-                    for (order) |axis| {
+                var remaining: i32 = 16;
+                if (movement.original != null and delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2] > 0) {
+                    for (axisStepOrder(movement.original.?)) |axis| {
                         if (delta[axis] == 0) continue;
                         var to = from;
                         to[axis] += delta[axis];
-                        try checkSegment(host, subject, from, to, collector, visited);
+                        remaining -= try checkSegment(host, subject, from, to, collector, visited, remaining);
                         from = to;
                     }
                 } else {
-                    try checkSegment(host, subject, movement.from, movement.to, collector, visited);
+                    remaining -= try checkSegment(host, subject, movement.from, movement.to, collector, visited, 16);
                 }
+                if (remaining <= 0) _ = try checkSegment(host, subject, movement.to, movement.to, collector, visited, 1);
             }
         }
 
-        /// BlockGetter.forEachBlockIntersectedBetween with Entity.checkInsideBlocks' visitor.
-        fn checkSegment(host: H, subject: Subject, from: [3]f64, to: [3]f64, collector: *Collector, visited: *Visited) !void {
-            const box = boxOf(subject, subject.position);
-            const at_to = box.move(.{ to[0] - subject.position[0], to[1] - subject.position[1], to[2] - subject.position[2] }).inflate(-1.0e-5, -1.0e-5, -1.0e-5);
-            const delta: [3]f64 = .{ to[0] - from[0], to[1] - from[1], to[2] - from[2] };
-            const length = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
-            if (length < @as(f64, @as(f32, 0.99999)) * @as(f64, @as(f32, 0.99999))) {
-                try visitBox(host, subject, at_to, 0, from, to, collector, visited, null);
-                return;
-            }
-            // Long moves walk the box's corner along the travel first, then the rest of the box.
-            const along = &host.scratch.along;
-            along.count = 0;
-            const step = try travel(host, subject, at_to, delta, from, to, collector, visited, along);
-            try visitBox(host, subject, at_to, step + 1, from, to, collector, visited, along);
+        /// Entity.checkInsideBlocks for one segment, with BlockGetter.forEachBlockIntersectedBetween:
+        /// the box where it starts, then the cells its leading corner crosses, then the box where it
+        /// ends. Answers the steps it took.
+        fn checkSegment(host: H, subject: Subject, from: [3]f64, to: [3]f64, collector: *Collector, visited: *Visited, max_steps: i32) !i32 {
+            const distance = (from[0] - to[0]) * (from[0] - to[0]) + (from[1] - to[1]) * (from[1] - to[1]) + (from[2] - to[2]) * (from[2] - to[2]);
+            const far_length: f64 = 1.0 - shrink_f32;
+            var segment: Segment = .{
+                .from = from,
+                .to = to,
+                .box = boxOf(subject, to).inflate(-shrink_f32, -shrink_f32, -shrink_f32),
+                .far = distance > far_length * far_length,
+                .max_steps = max_steps,
+            };
+            try walkBetween(host, subject, &segment, collector, visited);
+            return segment.last_step + 1;
         }
 
-        fn visitBox(host: H, subject: Subject, target: Box, step: i32, from: [3]f64, to: [3]f64, collector: *Collector, visited: *Visited, skip: ?*Visited) !void {
-            // BlockPos.betweenClosed: x fastest, then y, then z.
-            var z = mth.floor(target.min[2]);
-            while (z <= mth.floor(target.max[2])) : (z += 1) {
-                var y = mth.floor(target.min[1]);
-                while (y <= mth.floor(target.max[1])) : (y += 1) {
-                    var x = mth.floor(target.min[0]);
-                    while (x <= mth.floor(target.max[0])) : (x += 1) {
-                        if (skip) |seen| if (contains(seen, .{ x, y, z })) continue;
-                        if (!try visit(host, subject, .{ x, y, z }, step, from, to, collector, visited)) return;
+        fn walkBetween(host: H, subject: Subject, segment: *Segment, collector: *Collector, visited: *Visited) !void {
+            const box = segment.box;
+            const delta: [3]f64 = .{ segment.to[0] - segment.from[0], segment.to[1] - segment.from[1], segment.to[2] - segment.from[2] };
+            const still: f32 = @as(f32, 1.0e-5) * @as(f32, 1.0e-5);
+            if (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2] < @as(f64, still)) {
+                // BlockPos.betweenClosed: x fastest, then y, then z.
+                var z = mth.floor(box.min[2]);
+                while (z <= mth.floor(box.max[2])) : (z += 1) {
+                    var y = mth.floor(box.min[1]);
+                    while (y <= mth.floor(box.max[1])) : (y += 1) {
+                        var x = mth.floor(box.min[0]);
+                        while (x <= mth.floor(box.max[0])) : (x += 1) {
+                            if (!try visit(host, subject, .{ x, y, z }, 0, segment, collector, visited)) return;
+                        }
                     }
                 }
+                return;
+            }
+            const seen = &host.scratch.along;
+            seen.count = 0;
+            const start = box.move(.{ -delta[0], -delta[1], -delta[2] });
+            var corners: Corners = .init(floorOf(start.min), floorOf(start.max), delta);
+            while (corners.next()) |position| {
+                if (!try visit(host, subject, position, 0, segment, collector, visited)) return;
+                _ = seen.add(position);
+            }
+            const steps = try travel(host, subject, delta, segment, collector, visited, seen);
+            if (steps < 0) return;
+            corners = .init(floorOf(box.min), floorOf(box.max), delta);
+            while (corners.next()) |position| {
+                if (!seen.add(position)) continue;
+                if (!try visit(host, subject, position, steps + 1, segment, collector, visited)) return;
             }
         }
 
-        /// BlockGetter.addCollisionsAlongTravel: the cells the box's low corner crosses on its way, and
-        /// the boxes it fills there, each at its step.
-        fn travel(host: H, subject: Subject, target: Box, delta: [3]f64, from: [3]f64, to: [3]f64, collector: *Collector, visited: *Visited, along: *Visited) !i32 {
-            const end = target.min;
-            const start: [3]f64 = .{ end[0] - delta[0], end[1] - delta[1], end[2] - delta[2] };
-            var cell: [3]i32 = .{ mth.floor(start[0]), mth.floor(start[1]), mth.floor(start[2]) };
+        /// BlockGetter.addCollisionsAlongTravel: the cells a corner of the box crosses on its way,
+        /// each with the box behind it, at the step of the cell. Answers the steps, or -1 when
+        /// the walk stopped.
+        fn travel(host: H, subject: Subject, delta: [3]f64, segment: *Segment, collector: *Collector, visited: *Visited, seen: *Visited) !i32 {
+            const target = segment.box;
+            const size: [3]f64 = .{ target.max[0] - target.min[0], target.max[1] - target.min[1], target.max[2] - target.min[2] };
+            const corner = furthestCorner(delta);
+            var to_corner: [3]f64 = undefined;
+            var from_corner: [3]f64 = undefined;
+            var cell: [3]i32 = undefined;
             var sign: [3]i32 = undefined;
             var increment: [3]f64 = undefined;
             var next: [3]f64 = undefined;
             for (0..3) |axis| {
+                // AABB.getCenter, Mth.lerp of a half.
+                const center = target.min[axis] + 0.5 * (target.max[axis] - target.min[axis]);
+                to_corner[axis] = center + size[axis] * 0.5 * @as(f64, @floatFromInt(corner[axis]));
+                from_corner[axis] = to_corner[axis] - delta[axis];
+                cell[axis] = mth.floor(from_corner[axis]);
                 sign[axis] = if (delta[axis] > 0) 1 else if (delta[axis] < 0) -1 else 0;
                 increment[axis] = if (sign[axis] == 0) std.math.floatMax(f64) else @as(f64, @floatFromInt(sign[axis])) / delta[axis];
-                const fraction = start[axis] - @floor(start[axis]);
+                const fraction = from_corner[axis] - @floor(from_corner[axis]);
                 next[axis] = increment[axis] * (if (sign[axis] > 0) 1.0 - fraction else fraction);
             }
-            var step: i32 = 0;
-            const size: [3]f64 = .{ target.max[0] - target.min[0], target.max[1] - target.min[1], target.max[2] - target.min[2] };
+            var iterations: i32 = 0;
             while (next[0] <= 1.0 or next[1] <= 1.0 or next[2] <= 1.0) {
                 if (next[0] < next[1]) {
                     if (next[0] < next[2]) {
@@ -437,47 +464,45 @@ fn Walk(comptime Context: type) type {
                     cell[2] += sign[2];
                     next[2] += increment[2];
                 }
-                const current = step;
-                step += 1;
-                if (current > 16) break;
-                const hit = clipCell(cell, start, end) orelse continue;
-                const corner: [3]f64 = .{
-                    mth.clampDouble(hit[0], @as(f64, @floatFromInt(cell[0])) + @as(f64, @as(f32, 1.0e-5)), @as(f64, @floatFromInt(cell[0])) + 1.0 - @as(f64, @as(f32, 1.0e-5))),
-                    mth.clampDouble(hit[1], @as(f64, @floatFromInt(cell[1])) + @as(f64, @as(f32, 1.0e-5)), @as(f64, @floatFromInt(cell[1])) + 1.0 - @as(f64, @as(f32, 1.0e-5))),
-                    mth.clampDouble(hit[2], @as(f64, @floatFromInt(cell[2])) + @as(f64, @as(f32, 1.0e-5)), @as(f64, @floatFromInt(cell[2])) + 1.0 - @as(f64, @as(f32, 1.0e-5))),
-                };
-                const last: [3]i32 = .{ mth.floor(corner[0] + size[0]), mth.floor(corner[1] + size[1]), mth.floor(corner[2] + size[2]) };
-                var x = cell[0];
-                while (x <= last[0]) : (x += 1) {
-                    var y = cell[1];
-                    while (y <= last[1]) : (y += 1) {
-                        var z = cell[2];
-                        while (z <= last[2]) : (z += 1) {
-                            if (!along.add(.{ x, y, z })) continue;
-                            if (!try visit(host, subject, .{ x, y, z }, current, from, to, collector, visited)) return -1;
-                        }
-                    }
+                const hit = clipCell(cell, from_corner, to_corner) orelse continue;
+                iterations += 1;
+                var opposite: [3]i32 = undefined;
+                for (0..3) |axis| {
+                    const low: f64 = @floatFromInt(cell[axis]);
+                    const near = mth.clampDouble(hit[axis], low + shrink_f32, low + 1.0 - shrink_f32);
+                    opposite[axis] = mth.floor(near - size[axis] * @as(f64, @floatFromInt(corner[axis])));
+                }
+                var corners: Corners = .init(cell, opposite, delta);
+                while (corners.next()) |position| {
+                    if (!seen.add(position)) continue;
+                    if (!try visit(host, subject, position, iterations, segment, collector, visited)) return -1;
                 }
             }
-            return step;
+            return iterations;
         }
 
         /// Entity.checkInsideBlocks' visitor for one block: the block's own effect when the body
-        /// meets its inside shape, then its fluid's.
-        fn visit(host: H, subject: Subject, position: [3]i32, step: i32, from: [3]f64, to: [3]f64, collector: *Collector, visited: *Visited) !bool {
+        /// meets its inside shape, then its fluid's. A block is visited once it is met, so a later
+        /// segment may still meet one an earlier passed by.
+        fn visit(host: H, subject: Subject, position: [3]i32, step: i32, segment: *Segment, collector: *Collector, visited: *Visited) !bool {
             if (!host.alive(host.context)) return false;
+            if (step >= segment.max_steps) return false;
+            segment.last_step = step;
             const level = host.level;
             const state = try level.state(position[0], position[1], position[2]);
             const entry = level.blocks.get(state);
             if (entry.flags.air) return true;
-            if (!visited.add(position)) return true;
-            if (insideActs(entry.kind) or game_data.physics.get(state).fluid != .none) collector.acted = true;
-            if (try meetsInside(host, subject, state, position, from, to)) {
-                collector.advanceStep(step);
-                try entityInside(host, subject, state, position, collector);
-            }
             const physics = game_data.physics.get(state);
-            if (physics.fluid != .none and try meetsFluid(host, subject, position, physics, from, to)) {
+            if (insideActs(entry.kind) or physics.fluid != .none) collector.acted = true;
+            const block_met = try meetsInside(host, subject, state, position, segment.from, segment.to);
+            const fluid_met = physics.fluid != .none and try meetsFluid(host, subject, position, physics, segment.from, segment.to);
+            if (!block_met and !fluid_met) return true;
+            if (!visited.add(position)) return true;
+            if (block_met) {
+                collector.advanceStep(step);
+                try entityInside(host, subject, state, position, collector, segment.far or meetsBlock(segment.box, position));
+            }
+            if (fluid_met) {
                 collector.advanceStep(step);
                 // LavaFluid and WaterFluid.entityInside.
                 if (physics.fluid == .lava) {
@@ -536,7 +561,8 @@ fn Walk(comptime Context: type) type {
         }
 
         /// BlockBehaviour.entityInside, for the blocks that do something to what is inside them.
-        fn entityInside(host: H, subject: Subject, state: u16, position: [3]i32, collector: *Collector) !void {
+        /// Precise when the body ends in the block or came a block or more.
+        fn entityInside(host: H, subject: Subject, state: u16, position: [3]i32, collector: *Collector, precise: bool) !void {
             const level = host.level;
             const entry = level.blocks.get(state);
             const living = host.living != null;
@@ -575,7 +601,8 @@ fn Walk(comptime Context: type) type {
                 .honey_block => try honeySlide(host, subject, position),
                 // WaterlilyBlock.entityInside: a boat breaks it, and its drops fall.
                 .lily_pad => if (host.break_lily_pad) |breaks| try breaks(host.context, position),
-                .bubble_column => {
+                // BubbleColumnBlock.entityInside acts only when precise.
+                .bubble_column => if (precise) {
                     const above = try level.state(position[0], position[1] + 1, position[2]);
                     const open = body.contextFreeBoxes(above, position[0], position[2]).count == 0 and game_data.physics.get(above).fluid == .none;
                     const drag = entry.flags.drag;
@@ -730,3 +757,89 @@ pub fn insideActs(kind: mob_blocks.Kind) bool {
         else => false,
     };
 }
+
+/// The 1.0E-5F vanilla shrinks boxes and clamps corners by, as a double.
+const shrink_f32: f64 = @as(f32, 1.0e-5);
+
+/// A segment the inside walk takes: its ends, the box at its end, and the steps it may take.
+const Segment = struct {
+    from: [3]f64,
+    to: [3]f64,
+    box: Box,
+    /// Whether it came a block or more, so every block it meets counts as precise.
+    far: bool,
+    max_steps: i32,
+    last_step: i32 = 0,
+};
+
+fn floorOf(point: [3]f64) [3]i32 {
+    return .{ mth.floor(point[0]), mth.floor(point[1]), mth.floor(point[2]) };
+}
+
+/// AABB.intersects(BlockPos): whether the box overlaps the block's cube.
+fn meetsBlock(box: Box, position: [3]i32) bool {
+    for (0..3) |axis| {
+        const low: f64 = @floatFromInt(position[axis]);
+        if (!(box.min[axis] < low + 1.0 and box.max[axis] > low)) return false;
+    }
+    return true;
+}
+
+/// Direction.axisStepOrder: y first, then the horizontal axis it moves along more.
+fn axisStepOrder(movement: [3]f64) [3]usize {
+    return if (@abs(movement[0]) < @abs(movement[2])) .{ 1, 2, 0 } else .{ 1, 0, 2 };
+}
+
+/// BlockGetter.getFurthestCorner, as 26.2 writes it.
+fn furthestCorner(direction: [3]f64) [3]i32 {
+    const sign: [3]i32 = .{
+        if (direction[0] >= 0) 1 else -1,
+        if (direction[1] >= 0) 1 else -1,
+        if (direction[2] >= 0) 1 else -1,
+    };
+    const x = @abs(direction[0]);
+    const y = @abs(direction[1]);
+    const z = @abs(direction[2]);
+    if (x <= y and x <= z) return .{ -sign[0], -sign[2], sign[1] };
+    if (y <= z) return .{ sign[2], -sign[1], -sign[0] };
+    return .{ -sign[1], sign[0], -sign[2] };
+}
+
+/// BlockPos.betweenCornersInDirection: the cells between two corners, from the one a direction
+/// leaves, along its axes in Direction.axisStepOrder with the last innermost.
+const Corners = struct {
+    start: [3]i32,
+    steps: [3][3]i32,
+    last: [3]i32,
+    index: [3]i32 = .{ 0, 0, 0 },
+    done: bool = false,
+
+    fn init(first: [3]i32, second: [3]i32, direction: [3]f64) Corners {
+        var result: Corners = .{ .start = undefined, .steps = @splat(@splat(0)), .last = undefined };
+        for (0..3) |axis| result.start[axis] = if (direction[axis] >= 0) @min(first[axis], second[axis]) else @max(first[axis], second[axis]);
+        for (axisStepOrder(direction), 0..) |axis, order| {
+            result.steps[order][axis] = if (direction[axis] >= 0) 1 else -1;
+            result.last[order] = @max(first[axis], second[axis]) - @min(first[axis], second[axis]);
+        }
+        return result;
+    }
+
+    fn next(self: *Corners) ?[3]i32 {
+        if (self.done) return null;
+        var position = self.start;
+        for (self.steps, self.index) |step, index| {
+            for (0..3) |axis| position[axis] += step[axis] * index;
+        }
+        if (self.index[2] < self.last[2]) {
+            self.index[2] += 1;
+        } else if (self.index[1] < self.last[1]) {
+            self.index[1] += 1;
+            self.index[2] = 0;
+        } else if (self.index[0] < self.last[0]) {
+            self.index[0] += 1;
+            self.index[1] = 0;
+            self.index[2] = 0;
+        } else self.done = true;
+        return position;
+    }
+};

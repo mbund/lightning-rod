@@ -68,7 +68,7 @@ fn lengthSquared(vector: [3]f64) f64 {
 fn addMovement(mobs: *Mobs, mob: Mob, movement: Movement) void {
     const movements = &mobs.movements;
     if (mob.motion.movement_count == movements.len) {
-        movements[1] = .{ .from = movements[0].from, .to = movements[1].to, .axis_independent = false };
+        movements[1] = .{ .from = movements[0].from, .to = movements[1].to, .original = null };
         std.mem.copyForwards(Movement, movements[0 .. movements.len - 1], movements[1..]);
         mob.motion.movement_count -= 1;
     }

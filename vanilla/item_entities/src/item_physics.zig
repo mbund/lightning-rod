@@ -43,7 +43,7 @@ pub const ItemPhysics = struct {
     /// crossed, answered by whoever keeps its hazards, given where the body stands after the move.
     pub const Hook = struct {
         context: *anyopaque,
-        apply: *const fn (context: *anyopaque, state: *entities.State, ground: Ground, from: [3]f64) anyerror!void,
+        apply: *const fn (context: *anyopaque, state: *entities.State, ground: Ground, from: [3]f64, original: ?[3]f64) anyerror!void,
     };
 
     deps: Dependencies,
@@ -139,7 +139,8 @@ pub const ItemPhysics = struct {
         const moved = !on_ground or next.velocity[0] * next.velocity[0] + next.velocity[2] * next.velocity[2] > @as(f64, @as(f32, 0.00001)) or movesOnPhase(ticks, entity_id);
         if (moved) {
             for (&next.position, next.velocity) |*position, velocity| position.* += velocity;
-            if (hook) |effects| try effects.apply(effects.context, &next, ground, state.position);
+            // A move with noPhysics records none: the walk takes where the tick began.
+            if (hook) |effects| try effects.apply(effects.context, &next, ground, state.position, null);
             var friction: f32 = 0.98;
             if (on_ground) {
                 const below = try body.onPos(at, ground.supporting, next.position, @as(f32, 0.999999));
@@ -481,7 +482,7 @@ pub const ItemPhysics = struct {
                 next.velocity[0] *= speed;
                 next.velocity[2] *= speed;
             }
-            if (hook) |effects| try effects.apply(effects.context, &next, after, state.position);
+            if (hook) |effects| try effects.apply(effects.context, &next, after, state.position, state.velocity);
             var friction: f32 = 0.98;
             if (grounded) {
                 const below_state = below orelse try at.state(below_position[0], below_position[1], below_position[2]);

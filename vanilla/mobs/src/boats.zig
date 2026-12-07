@@ -160,7 +160,7 @@ pub const Boats = struct {
         fn record(self: *Steer, movement: block_effects.Movement) void {
             // Vanilla keeps a hundred, merging the oldest: a tick of moves from a client is few.
             if (self.move_count == self.moves.len) {
-                self.moves[1] = .{ .from = self.moves[0].from, .to = self.moves[1].to, .axis_independent = false };
+                self.moves[1] = .{ .from = self.moves[0].from, .to = self.moves[1].to, .original = null };
                 std.mem.copyForwards(block_effects.Movement, self.moves[0 .. self.moves.len - 1], self.moves[1..]);
                 self.move_count -= 1;
             }

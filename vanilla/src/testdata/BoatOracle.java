@@ -1,7 +1,7 @@
-// Prints vanilla's boats for boats_test.zig: runs 1.21.8's AbstractBoat.tick for an oak boat no
+// Prints vanilla's boats for boats_test.zig: runs 26.2's AbstractBoat.tick for an oak boat no
 // player steers, on random water, ice, slime and currents, without a server. The level and boat
-// are bare objects with only the fields the tick reads. Run with the Mojang mapped 1.21.8 jar and
-// its libraries:
+// are bare objects with only the fields the tick reads. Run with the 26.2 server jar and its
+// libraries:
 //   java -cp <jar and libraries> BoatOracle.java boat_palette.txt 150 boats.txt
 // Each scenario is a line of its seed, then a line a tick of a hash of the boat's state after it.
 // With `full` after the output, each tick's line is the state itself, for finding where a port
@@ -30,8 +30,8 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.InsideBlockEffectApplier;
 import net.minecraft.world.entity.InterpolationHandler;
-import net.minecraft.world.entity.vehicle.AbstractBoat;
-import net.minecraft.world.entity.vehicle.Boat;
+import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
+import net.minecraft.world.entity.vehicle.boat.Boat;
 import net.minecraft.world.entity.vehicle.VehicleEntity;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
@@ -39,7 +39,6 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
-import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.entity.EntityInLevelCallback;
 import net.minecraft.world.level.gameevent.GameEvent;
@@ -66,8 +65,12 @@ public class BoatOracle {
 
     /// The level a boat reads: the volume, no entities, sounds and events going nowhere.
     public static class FakeLevel extends ServerLevel {
-        public FakeLevel() { super(null, null, null, null, null, null, null, false, 0L, null, false, null); }
+        public FakeLevel() { super(null, null, null, null, null, null, false, 0L, null, false); }
         @Override public BlockState getBlockState(BlockPos pos) { return at(pos); }
+        // 26.2 EntityFluidInteraction asks whether any section the box spans holds fluid before it looks.
+        // Every one says so: looking and finding none leaves what not looking would.
+        static net.minecraft.world.level.chunk.LevelChunk chunk;
+        @Override public net.minecraft.world.level.chunk.ChunkAccess getChunk(int x, int z, net.minecraft.world.level.chunk.status.ChunkStatus status, boolean load) { return chunk; }
         @Override public FluidState getFluidState(BlockPos pos) { return at(pos).getFluidState(); }
         @Override public BlockGetter getChunkForCollisions(int x, int z) { return region; }
         @Override public List<Entity> getEntities(Entity except, AABB box, Predicate<? super Entity> predicate) { return List.of(); }
@@ -135,9 +138,23 @@ public class BoatOracle {
             unsafe.putObject(scoreboard, unsafe.objectFieldOffset(field), field.get(empty));
         }
         var level = (FakeLevel) unsafe.allocateInstance(FakeLevel.class);
-        set(Level.class, level, "threadSafeRandom", RandomSource.createThreadSafe());
+        set(Level.class, level, "soundSeedGenerator", RandomSource.createThreadSafe());
         set(Level.class, level, "random", RandomSource.create(0));
-        set(Level.class, level, "dimensionTypeRegistration", Holder.direct(new DimensionType(java.util.OptionalLong.empty(), true, false, false, true, 1.0, true, false, 0, 256, 256, net.minecraft.tags.BlockTags.INFINIBURN_OVERWORLD, BuiltinDimensionTypes.OVERWORLD_EFFECTS, 0.0F, java.util.Optional.empty(), new DimensionType.MonsterSettings(false, true, net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0))));
+        set(Level.class, level, "dimensionTypeRegistration", Holder.direct(new DimensionType(false, true, false, false, 1.0, 0, 256, 256, net.minecraft.core.HolderSet.empty(), 0.0F, new DimensionType.MonsterSettings(net.minecraft.util.valueproviders.UniformInt.of(0, 7), 0), DimensionType.Skybox.OVERWORLD, net.minecraft.world.level.CardinalLighting.Type.DEFAULT, net.minecraft.world.attribute.EnvironmentAttributeMap.EMPTY, net.minecraft.core.HolderSet.empty(), java.util.Optional.empty())));
+        FakeLevel.chunk = (net.minecraft.world.level.chunk.LevelChunk) unsafe.allocateInstance(net.minecraft.world.level.chunk.LevelChunk.class);
+        var sections = new net.minecraft.world.level.chunk.LevelChunkSection[16];
+        for (int i = 0; i < sections.length; i++) {
+            sections[i] = (net.minecraft.world.level.chunk.LevelChunkSection) unsafe.allocateInstance(net.minecraft.world.level.chunk.LevelChunkSection.class);
+            set(net.minecraft.world.level.chunk.LevelChunkSection.class, sections[i], "fluidCount", (short) 1);
+        }
+        set(net.minecraft.world.level.chunk.ChunkAccess.class, FakeLevel.chunk, "sections", sections);
+        set(net.minecraft.world.level.chunk.ChunkAccess.class, FakeLevel.chunk, "levelHeightAccessor", level);
+        // 26.2 Entity.checkInsideBlocks asks the server whether anyone debugs block intersections.
+        var server = unsafe.allocateInstance(net.minecraft.server.dedicated.DedicatedServer.class);
+        var debug = unsafe.allocateInstance(net.minecraft.util.debug.ServerDebugSubscribers.class);
+        set(net.minecraft.util.debug.ServerDebugSubscribers.class, debug, "enabledSubscriptions", new java.util.HashMap<>());
+        set(net.minecraft.server.MinecraftServer.class, server, "debugSubscribers", debug);
+        set(ServerLevel.class, level, "server", server);
         var palette = new ArrayList<BlockState>();
         for (var line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[0]))) {
             if (line.isBlank()) continue;
@@ -194,9 +211,9 @@ public class BoatOracle {
         double z = 3 + random.nextInt(14000) / 1000.0;
         var velocity = new Vec3((random.nextInt(2001) - 1000) / 2000.0, (random.nextInt(1001) - 500) / 1000.0, (random.nextInt(2001) - 1000) / 2000.0);
         var boat = (Boat) unsafe.allocateInstance(Boat.class);
-        var dimensions = EntityType.OAK_BOAT.getDimensions();
+        var dimensions = net.minecraft.world.entity.EntityTypes.OAK_BOAT.getDimensions();
         set(Entity.class, boat, "level", level);
-        set(Entity.class, boat, "type", EntityType.OAK_BOAT);
+        set(Entity.class, boat, "type", net.minecraft.world.entity.EntityTypes.OAK_BOAT);
         set(Entity.class, boat, "dimensions", dimensions);
         set(Entity.class, boat, "eyeHeight", dimensions.eyeHeight());
         set(Entity.class, boat, "random", RandomSource.create(seed));
@@ -208,8 +225,7 @@ public class BoatOracle {
         set(Entity.class, boat, "position", Vec3.ZERO);
         set(Entity.class, boat, "blockPosition", BlockPos.ZERO);
         set(Entity.class, boat, "chunkPosition", net.minecraft.world.level.ChunkPos.ZERO);
-        set(Entity.class, boat, "fluidHeight", new it.unimi.dsi.fastutil.objects.Object2DoubleArrayMap<>(2));
-        set(Entity.class, boat, "fluidOnEyes", new HashSet<>());
+        set(Entity.class, boat, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction(java.util.Set.of(net.minecraft.tags.FluidTags.WATER, net.minecraft.tags.FluidTags.LAVA)));
         set(Entity.class, boat, "movementThisTick", new ArrayDeque<>());
         set(Entity.class, boat, "finalMovementsThisTick", new ArrayList<>());
         set(Entity.class, boat, "visitedBlocks", new it.unimi.dsi.fastutil.longs.LongOpenHashSet());

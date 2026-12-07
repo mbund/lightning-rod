@@ -61,7 +61,7 @@ pub const Hook = struct {
         return .{ .context = self, .apply = applyHook };
     }
 
-    fn applyHook(context: *anyopaque, body: *entities.State, ground: ItemPhysics.Ground, from: [3]f64) anyerror!void {
+    fn applyHook(context: *anyopaque, body: *entities.State, ground: ItemPhysics.Ground, from: [3]f64, original: ?[3]f64) anyerror!void {
         const self: *Hook = @ptrCast(@alignCast(context));
         const subject = self.subject;
         // The move took what held it back.
@@ -83,7 +83,7 @@ pub const Hook = struct {
             .destroy_block = destroyBlock,
             .lower_cauldron = lowerCauldron,
         };
-        const movement: effects.Movement = .{ .from = from, .to = body.position, .axis_independent = true };
+        const movement: effects.Movement = .{ .from = from, .to = body.position, .original = original };
         _ = try effects.apply(*const Context, &host, .{
             .world = subject.world,
             .position = body.position,

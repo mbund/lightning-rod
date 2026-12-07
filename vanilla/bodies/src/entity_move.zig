@@ -77,7 +77,7 @@ pub fn begin(level: *const body.Level, mover: Mover, requested_in: [3]f64) !Move
         if (mover.fall_distance.* != 0 and moved_squared >= 1.0) {
             if (try clip.clip(level, from, to, .fall_damage_resetting, .water, mover.context) != null) mover.fall_distance.* = 0;
         }
-        kept = .{ .from = from, .to = to, .axis_independent = true };
+        kept = .{ .from = from, .to = to, .original = requested_in };
         mover.position.* = to;
     }
     mover.on_ground.* = requested[1] != moved[1] and requested[1] < 0;

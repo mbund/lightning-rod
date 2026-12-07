@@ -96,8 +96,8 @@ pub const Hazards = struct {
     }
 
     /// Entity.applyEffectsFromBlocks for an item that moved this tick.
-    pub fn apply(self: *Hazards, subject: *Subject, from: [3]f64) !void {
-        const movement: effects.Movement = .{ .from = from, .to = subject.position, .axis_independent = true };
+    pub fn apply(self: *Hazards, subject: *Subject, from: [3]f64, original: ?[3]f64) !void {
+        const movement: effects.Movement = .{ .from = from, .to = subject.position, .original = original };
         const level_view = self.level(subject.world);
         const context: Context = .{ .hazards = self, .subject = subject, .level = &level_view };
         const host = hostOf(&context, &level_view);
@@ -163,12 +163,12 @@ pub const Hook = struct {
         return .{ .context = self, .apply = applyHook };
     }
 
-    fn applyHook(context: *anyopaque, body: *entities.State, ground: ItemPhysics.Ground, from: [3]f64) anyerror!void {
+    fn applyHook(context: *anyopaque, body: *entities.State, ground: ItemPhysics.Ground, from: [3]f64, original: ?[3]f64) anyerror!void {
         const self: *Hook = @ptrCast(@alignCast(context));
-        return self.apply(body, ground, from);
+        return self.apply(body, ground, from, original);
     }
 
-    fn apply(self: *Hook, body: *entities.State, ground: ItemPhysics.Ground, from: [3]f64) !void {
+    fn apply(self: *Hook, body: *entities.State, ground: ItemPhysics.Ground, from: [3]f64, original: ?[3]f64) !void {
         const subject = self.subject;
         subject.position = body.position;
         subject.velocity = body.velocity;
@@ -176,7 +176,7 @@ pub const Hook = struct {
         subject.supporting = ground.supporting;
         // The move took what held it back.
         subject.stuck = .{ 0, 0, 0 };
-        try self.hazards.apply(subject, from);
+        try self.hazards.apply(subject, from, original);
         body.velocity = subject.velocity;
     }
 };

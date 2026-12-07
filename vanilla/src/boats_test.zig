@@ -1,4 +1,4 @@
-//! Boats against vanilla: BoatOracle.java runs vanilla 1.21.8's AbstractBoat.tick for an oak boat
+//! Boats against vanilla: BoatOracle.java runs vanilla 26.2's AbstractBoat.tick for an oak boat
 //! no player steers on random terrain, which the Java and Zig sides build alike from a
 //! java.util.Random of the scenario's seed, and prints a hash of the boat's state after each tick.
 
