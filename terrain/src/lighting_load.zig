@@ -773,9 +773,11 @@ test "a column within reach goes out with the true blocks the hull would hide" {
     try std.testing.expectEqual(@as(u32, 0b11) << offset, held.truthful);
     // The section the packet was written from, word for word.
     const section = streaming.truth_frame.terrain[offset].?.view();
-    var words: [8192]u8 = undefined;
-    var states: [4096]u16 = undefined;
-    try section.materialize(&streaming.encoding.word_decoder, &words, &states);
+    const words = try std.testing.allocator.create([8192]u8);
+    defer std.testing.allocator.destroy(words);
+    const states = try std.testing.allocator.create([4096]u16);
+    defer std.testing.allocator.destroy(states);
+    try section.materialize(&streaming.encoding.word_decoder, words, states);
     try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.blockStateId("minecraft:coal_ore").?)), states[Scene.buried_ore]);
     try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.block_stone_default_state)), states[Scene.buried_ore + 1]);
 }
