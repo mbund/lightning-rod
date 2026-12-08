@@ -695,8 +695,15 @@ test "a thread reads what another sends, in order and whole" {
             std.mem.writeInt(u32, buffer[0..4], number, .little);
             const length = 4 + number % 200;
             @memset(buffer[4..length], @truncate(number));
-            // Room is made as the reader gets on: here the tick waits for it.
-            while (log.append(&.{handle}, .{}, buffer[0..length])) |_| break else |_| _ = log.finishTick(&.{});
+            // Room is made as the reader gets on: here the tick waits for it, and drops nothing.
+            while (true) {
+                log.append(&.{handle}, .{}, buffer[0..length]) catch {
+                    _ = log.finishTick(&.{});
+                    std.Thread.yield() catch {};
+                    continue;
+                };
+                break;
+            }
             number += 1;
             if (number == total) break;
         }
