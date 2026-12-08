@@ -802,7 +802,6 @@ pub const Streaming = struct {
         new_columns: metrics.Counter = .{},
         replacements: metrics.Counter = .{},
         biome_only_replacements: metrics.Counter = .{},
-        truth_unready: metrics.Counter = .{},
         reused: metrics.Counter = .{},
         new_sections: metrics.Counter = .{},
         repeated_sections: metrics.Counter = .{},
@@ -1058,7 +1057,6 @@ pub const Streaming = struct {
                 .new_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.new_columns", .description = "First deliveries to a recipient" }),
                 .replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.replacements", .description = "Column replacements delivered to a recipient" }),
                 .biome_only_replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.biome_only_replacements", .description = "Column replacements without new terrain sections" }),
-                .truth_unready = try deps.metrics.counter(.{ .name = "streaming.delivery.truth_unready", .description = "Columns sent with hull filler within reach because those sections could not be read yet" }),
                 .reused = try deps.metrics.counter(.{ .name = "streaming.delivery.reused", .description = "Refreshes satisfied by previously delivered terrain" }),
                 .oversized_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.oversized_columns", .description = "Columns no page could hold, whose clients were disconnected" }),
                 .new_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.new_sections", .description = "Sections first disclosed or replaced after a world edit" }),
@@ -2191,14 +2189,8 @@ pub const Streaming = struct {
                 matching += 1;
             }
             recipients = matching;
-            const baked = if (item.truth == 0) null else try self.bakeTruth(item, dimension.minimumSection());
-            if (item.truth != 0 and baked == null) {
-                // A reveal is never held back for truth: the column goes out with filler there,
-                // which block sync corrects once the sections can be read.
-                self.deliveries.truth_unready.add(1);
-                item.truth = 0;
-            }
-            const terrain_sections = baked orelse self.deps.lighting.deliveryTerrain(item.disclosure);
+            // Sections the store is still loading or writing back are tried again next pass.
+            const terrain_sections = if (item.truth == 0) self.deps.lighting.deliveryTerrain(item.disclosure) else try self.bakeTruth(item, dimension.minimumSection()) orelse continue;
             light_updates[i] = self.retainLight(item.at, targets[0..recipients], &light);
             const chunk: chunk_encoding.Chunk = .{
                 .world = item.world,
