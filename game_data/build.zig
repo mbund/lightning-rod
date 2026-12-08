@@ -46,7 +46,9 @@ pub fn build(b: *std.Build) void {
         }
     }
     const schema = generator.schema(.{ .input = document.write(), .version = data.path(b, "version.json"), .output = "item_schema.zig" });
-    const registry = generator.registry(.{ .data = data, .canonical = data, .canonical_snapshot = snapshot, .output = "registry.zig" });
+    const extracted = snapshotter.namedLazyPath("data");
+    b.addNamedLazyPath("extracted", extracted);
+    const registry = generator.registry(.{ .data = extracted, .snapshot = snapshot, .canonical_data = extracted, .canonical_snapshot = snapshot, .output = "registry.zig" });
     b.modules.put(b.allocator, "schema", schema) catch @panic("out of memory");
     b.modules.put(b.allocator, "registry", registry) catch @panic("out of memory");
     const module = b.addModule("game_data", .{

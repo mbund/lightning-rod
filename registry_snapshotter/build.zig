@@ -10,6 +10,7 @@ pub fn build(b: *std.Build) void {
         b.addNamedLazyPath("fuels", .{ .cwd_relative = b.pathJoin(&.{ directory, b.fmt("{s}-fuels.bin", .{version}) }) });
         b.addNamedLazyPath("physics", .{ .cwd_relative = b.pathJoin(&.{ directory, b.fmt("{s}-physics.bin", .{version}) }) });
         b.addNamedLazyPath("pack", .{ .cwd_relative = b.pathJoin(&.{ directory, b.fmt("{s}-pack.bin", .{version}) }) });
+        b.addNamedLazyPath("data", .{ .cwd_relative = b.pathJoin(&.{ directory, b.fmt("{s}-data.json", .{version}) }) });
         _ = b.step("snapshot", "Use the prepared Minecraft registries");
         return;
     }
@@ -45,6 +46,7 @@ pub fn build(b: *std.Build) void {
     b.addNamedLazyPath("fuels", command.addPrefixedOutputFileArg("-PfuelOutput=", "fuels.bin"));
     b.addNamedLazyPath("physics", command.addPrefixedOutputFileArg("-PphysicsOutput=", "physics.bin"));
     b.addNamedLazyPath("pack", command.addPrefixedOutputFileArg("-PpackOutput=", "pack.bin"));
+    b.addNamedLazyPath("data", command.addPrefixedOutputFileArg("-PdataOutput=", "data.json"));
     b.addNamedLazyPath("snapshot", output);
     b.step("snapshot", "Extract the selected Minecraft registries").dependOn(&command.step);
 }

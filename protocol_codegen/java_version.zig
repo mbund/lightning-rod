@@ -23,8 +23,8 @@ pub const JavaVersion = struct {
         });
         const schema_data = Codegen.Data.init(b, data.path(""), self.schema_version);
         const registry_data = Codegen.Data.init(b, data.path(""), self.minecraft_version);
-        const canonical = Codegen.Data.init(b, gameplay.namedLazyPath("data"), self.canonical_version);
-        const snapshot = b.dependency("registry_snapshotter", .{ .@"minecraft-version" = self.minecraft_version }).namedLazyPath("snapshot");
+        const snapshotter = b.dependency("registry_snapshotter", .{ .@"minecraft-version" = self.minecraft_version });
+        const snapshot = snapshotter.namedLazyPath("snapshot");
         const schema = if (self.schema_input == null and std.mem.eql(u8, self.minecraft_version, self.canonical_version))
             gameplay.module("schema")
         else
@@ -33,8 +33,9 @@ pub const JavaVersion = struct {
             gameplay.module("registry")
         else
             generator.registry(.{
-                .data = registry_data,
-                .canonical = canonical,
+                .data = snapshotter.namedLazyPath("data"),
+                .snapshot = snapshot,
+                .canonical_data = gameplay.namedLazyPath("extracted"),
                 .canonical_snapshot = gameplay.namedLazyPath("snapshot"),
                 .output = "registry.zig",
             });

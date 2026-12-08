@@ -61,6 +61,8 @@ public final class RegistrySnapshot implements ModInitializer {
             if (pack != null) PackSnapshot.write(Path.of(pack), resources);
             var cooking = System.getProperty("mcc.fuelOutput");
             if (cooking != null) FuelSnapshot.write(Path.of(cooking), lookup);
+            var data = System.getProperty("mcc.dataOutput");
+            if (data != null) DataSnapshot.write(Path.of(data));
             var physics = System.getProperty("mcc.physicsOutput");
             if (physics != null) PhysicsSnapshot.write(Path.of(physics));
             var destination = Path.of(args[0]);

@@ -41,9 +41,12 @@ pub const Codegen = struct {
         output: []const u8,
     };
 
+    /// A release's tables from what registry_snapshotter extracted: its data and registry
+    /// snapshots, and the same for the canonical release ids translate to.
     pub const Registry = struct {
-        data: Data,
-        canonical: Data,
+        data: std.Build.LazyPath,
+        snapshot: std.Build.LazyPath,
+        canonical_data: std.Build.LazyPath,
         canonical_snapshot: std.Build.LazyPath,
         output: []const u8,
     };
@@ -102,10 +105,9 @@ pub const Codegen = struct {
     pub fn registry(self: Codegen, options: Registry) *std.Build.Module {
         const b = self.builder;
         const command = b.addRunArtifact(self.registries);
-        inline for (.{ "blocks.json", "items.json", "entities.json", "sounds.json", "materials.json", "blockCollisionShapes.json", "enchantments.json", "protocol.json", "biomes.json", "effects.json", "attributes.json" }) |name|
-            command.addFileArg(options.data.path(b, name));
-        inline for (.{ "blocks.json", "items.json", "entities.json", "sounds.json", "effects.json", "attributes.json" }) |name|
-            command.addFileArg(options.canonical.path(b, name));
+        command.addFileArg(options.data);
+        command.addFileArg(options.snapshot);
+        command.addFileArg(options.canonical_data);
         command.addFileArg(options.canonical_snapshot);
         return b.createModule(.{
             .root_source_file = command.addOutputFileArg(options.output),

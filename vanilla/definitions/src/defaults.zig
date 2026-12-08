@@ -44,19 +44,10 @@ pub fn defaults(allocator: std.mem.Allocator) !content.Definitions {
     }
     const mining_definitions = try allocator.alloc(mining.Definition, game_data.registry.blocks.len);
     for (game_data.registry.blocks, mining_definitions, 0..) |block, *definition, index| {
-        var tools: std.ArrayList(mining.ToolDefinition) = .empty;
-        for (game_data.registry.material_tools[block.material_offset..][0..block.material_count]) |tool| {
-            var harvest = false;
-            for (game_data.registry.harvest_tools[block.harvest_offset..][0..block.harvest_count]) |kind| harvest = harvest or kind == tool.item_id;
-            try tools.append(allocator, .{ .input = .{ .item = game_data.registry.item_names[@intCast(tool.item_id)] }, .speed = tool.multiplier, .harvest = harvest });
-        }
-        for (game_data.registry.harvest_tools[block.harvest_offset..][0..block.harvest_count]) |kind| {
-            const exists = for (game_data.registry.material_tools[block.material_offset..][0..block.material_count]) |tool| {
-                if (tool.item_id == kind) break true;
-            } else false;
-            if (!exists) try tools.append(allocator, .{ .input = .{ .item = game_data.registry.item_names[@intCast(kind)] }, .harvest = true });
-        }
-        definition.* = .{ .name = game_data.registry.block_state_names[@intCast(block.default_state)], .hardness = block.hardness, .diggable = block.diggable, .requires_tool = block.harvest_count != 0, .experience = game_data.physics.experience(@intCast(index)), .tools = tools.items };
+        const tools = try allocator.alloc(mining.ToolDefinition, block.tool_count);
+        for (tools, game_data.registry.block_tools[block.tool_offset..][0..block.tool_count]) |*tool, extracted|
+            tool.* = .{ .input = .{ .item = game_data.registry.item_names[@intCast(extracted.item_id)] }, .speed = extracted.multiplier, .harvest = extracted.harvest };
+        definition.* = .{ .name = game_data.registry.block_state_names[@intCast(block.default_state)], .hardness = block.hardness, .diggable = block.diggable, .requires_tool = block.requires_tool, .experience = game_data.physics.experience(@intCast(index)), .tools = tools };
     }
     const block_definitions = try blockDefinitions(allocator);
     result.items = item_definitions;

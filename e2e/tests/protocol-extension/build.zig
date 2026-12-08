@@ -54,9 +54,11 @@ pub fn build(b: *std.Build) void {
         .version = data.path(b, "version.json"),
         .output = "downstream_wire.zig",
     }) };
+    const wire_snapshotter = b.dependency("registry_snapshotter", .{ .@"minecraft-version" = "1.21.8" });
     imports[names.len + 1] = .{ .name = "registry", .module = generator.registry(.{
-        .data = data,
-        .canonical = canonical_data,
+        .data = wire_snapshotter.namedLazyPath("data"),
+        .snapshot = wire_snapshotter.namedLazyPath("snapshot"),
+        .canonical_data = snapshotter.namedLazyPath("data"),
         .canonical_snapshot = snapshot,
         .output = "downstream_registry.zig",
     }) };
@@ -73,7 +75,7 @@ pub fn build(b: *std.Build) void {
             imports[names.len + 1],
         },
     });
-    protocols.addAnonymousImport("wire_snapshot", .{ .root_source_file = b.dependency("registry_snapshotter", .{ .@"minecraft-version" = "1.21.8" }).namedLazyPath("snapshot") });
+    protocols.addAnonymousImport("wire_snapshot", .{ .root_source_file = wire_snapshotter.namedLazyPath("snapshot") });
     imports[names.len + 2] = .{ .name = "protocols", .module = protocols };
     b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols);
     imports[names.len + 3] = .{ .name = "e2e_control", .module = b.dependency("e2e_control", .{ .target = target, .optimize = optimize }).module("e2e_control") };
@@ -102,7 +104,7 @@ fn canonicalModule(
 ) *std.Build.Module {
     const game_data = b.dependency("game_data", .{ .target = target, .optimize = optimize });
     const snapshot = snapshotter.namedLazyPath("snapshot");
-    const canonical_registry = generator.registry(.{ .data = canonical_data, .canonical = canonical_data, .canonical_snapshot = snapshot, .output = "canonical_registry.zig" });
+    const canonical_registry = generator.registry(.{ .data = snapshotter.namedLazyPath("data"), .snapshot = snapshot, .canonical_data = snapshotter.namedLazyPath("data"), .canonical_snapshot = snapshot, .output = "canonical_registry.zig" });
     const canonical = b.createModule(.{
         .root_source_file = b.path("canonical.zig"),
         .target = target,

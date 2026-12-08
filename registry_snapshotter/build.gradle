@@ -29,6 +29,8 @@ loom {
                 layout.buildDirectory.file('fuels.bin').get().asFile.absolutePath)
             property 'mcc.physicsOutput', providers.gradleProperty('physicsOutput').getOrElse(
                 layout.buildDirectory.file('physics.bin').get().asFile.absolutePath)
+            property 'mcc.dataOutput', providers.gradleProperty('dataOutput').getOrElse(
+                layout.buildDirectory.file('data.json').get().asFile.absolutePath)
             property 'mcc.packOutput', providers.gradleProperty('packOutput').getOrElse(
                 layout.buildDirectory.file('pack.bin').get().asFile.absolutePath)
         }
