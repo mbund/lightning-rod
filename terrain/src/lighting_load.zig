@@ -28,7 +28,7 @@ const load_budget = 24;
 const load_cache = 24 + 64 + 2 * load_budget + 8 + 24;
 const wire = @import("wire_1_21_5");
 
-const FlightPacket = enum { new_column, replacement, biomes, light, other };
+const FlightPacket = enum { new_column, replacement, biomes, light, blocks, other };
 
 // Prepared packets are zlib streams. The oracle needs only the id and coordinates at their start.
 var prefix_history: [std.compress.flate.max_window_len]u8 = undefined;
@@ -1153,7 +1153,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         }
         if (!found) return error.MissingSurface;
     }
-    if (workload.flight) for (player_records) |*player| {
+    if (workload.flight and streaming_options.position == null) for (player_records) |*player| {
         player.position.y = @max(150, player.position.y);
     };
     try players.rebuildIndexes();
@@ -1217,6 +1217,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         // Columns are paced by the tick, as clients ask for them.
         service.beginTick();
         streaming.endTick(true);
+        blocks.endTick(true);
         service.endTick(true);
         if (!retain_lighting) streaming.deps.lighting.tiles.solved = null;
         {
@@ -1415,13 +1416,15 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                     player.position.x += direction[0];
                     player.position.z += direction[1];
                 } else player.position.x = start.x + @as(f64, @floatFromInt(tick + 1)) * flight_speed / 20;
-                player.position.y = @max(150, start.y);
+                // Above the terrain, unless a position was given.
+                player.position.y = if (streaming_options.position != null) start.y else @max(150, start.y);
                 const after = Streaming.View.capture(player.*).center;
                 required_columns += Streaming.Horizon.differenceCount(@intCast(radius), before, after);
             }
             try players.rebuildIndexes();
             service.beginTick();
             streaming.endTick(true);
+            blocks.endTick(true);
             service.endTick(true);
             skipped_work_ticks += @intFromBool(!streaming_options.flight_settle and overdue >= tick_budget);
             // Late work consumes the next interval instead of receiving a fresh budget.
@@ -1429,6 +1432,13 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
             while (streaming_options.flight_settle or std.Io.Clock.now(.cpu_thread, io).nanoseconds - tick_started + overdue < tick_budget) {
                 polls += 1;
                 if (polls > 100000) return error.StreamingStalled;
+                // Columns are paced by the tick, so settling is given the ticks it takes.
+                if (streaming_options.flight_settle and polls > 1) {
+                    service.beginTick();
+                    streaming.endTick(true);
+                    blocks.endTick(true);
+                    service.endTick(true);
+                }
                 const poll_started = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
                 if (!retain_lighting) streaming.deps.lighting.tiles.solved = null;
                 {
@@ -1459,7 +1469,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                                 chunk_at = .{ .x = std.mem.readInt(i32, header.body[0..4], .big), .z = std.mem.readInt(i32, header.body[4..8], .big) };
                             } else if (header.id == Version.Protocol.play.toClient.packetId(.unload_chunk)) {
                                 unload_at = .{ .z = std.mem.readInt(i32, header.body[0..4], .big), .x = std.mem.readInt(i32, header.body[4..8], .big) };
-                            } else if (header.id == Version.Protocol.play.toClient.packetId(.update_light)) kind = .light else if (header.id == Version.Protocol.play.toClient.packetId(.chunk_biomes)) kind = .biomes;
+                            } else if (header.id == Version.Protocol.play.toClient.packetId(.update_light)) kind = .light else if (header.id == Version.Protocol.play.toClient.packetId(.chunk_biomes)) kind = .biomes else if (header.id == Version.Protocol.play.toClient.packetId(.multi_block_change) or header.id == Version.Protocol.play.toClient.packetId(.block_change)) kind = .blocks;
                         }
                     }
                     flight_bytes += frame.len * packet.recipients.len;
@@ -1513,7 +1523,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         try output.interface.print("Flight: players={d} speed={d:.0}_blocks/s occlusion={} encrypted={} cache_groups={d} settle={} ticks={d} complete_ticks={d} settled_ticks={d} over_budget_ticks={d} skipped_work_ticks={d} max_missing_columns={d} mean_missing_columns={d:.2} CPU_ms={d:.2} max_poll_ms={d:.2} max_tick_ms={d:.2} max_overdue_ms={d:.2} wire_MiB={d:.2} packets={d} encrypted_hash={x}\n", .{ count, flight_speed, concealment, workload.encryption, workload.cache_groups, streaming_options.flight_settle, flight_ticks, complete_ticks, settled_ticks, over_budget_ticks, skipped_work_ticks, maximum_missing, @as(f64, @floatFromInt(missing_sum)) / flight_ticks, @as(f64, @floatFromInt(flight_elapsed)) / std.time.ns_per_ms, @as(f64, @floatFromInt(maximum_poll)) / std.time.ns_per_ms, @as(f64, @floatFromInt(maximum_tick)) / std.time.ns_per_ms, @as(f64, @floatFromInt(maximum_overdue)) / std.time.ns_per_ms, @as(f64, @floatFromInt(flight_bytes)) / (1024 * 1024), flight_packets, flight_encrypted_digest.final() });
         try output.interface.print("Flight coverage: complete_player_ticks={d}/{d} required_new_columns={d} accounting_CPU_ms={d:.2}\n", .{ complete_player_ticks, count * flight_ticks, required_columns, @as(f64, @floatFromInt(accounting_cpu)) / std.time.ns_per_ms });
         try output.interface.print("Flight geometry: visits={d} section_builds={d} group_layouts={d}\n", .{ streaming.geometry.visits - visits_before, streaming.geometry.builds - builds_before, terrain.cache.backend.store.layout_builds - layouts_before });
-        inline for (std.meta.tags(FlightPacket)) |kind| try output.interface.print("Flight traffic: kind={s} packets={d} wire_MiB={d:.2}\n", .{ @tagName(kind), traffic_counts[@backingInt(kind)], @as(f64, @floatFromInt(traffic_bytes[@backingInt(kind)])) / (1024 * 1024) });
+        inline for (std.meta.tags(FlightPacket)) |kind| try output.interface.print("Flight traffic: kind={s} packets={d} wire_MiB={d:.2} wire_bytes={d}\n", .{ @tagName(kind), traffic_counts[@backingInt(kind)], @as(f64, @floatFromInt(traffic_bytes[@backingInt(kind)])) / (1024 * 1024), traffic_bytes[@backingInt(kind)] });
         var compression_ns: u64 = 0;
         var encryption_ns: u64 = 0;
         var io_ns: u64 = 0;
