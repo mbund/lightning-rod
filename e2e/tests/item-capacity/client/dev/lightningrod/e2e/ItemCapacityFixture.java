@@ -28,7 +28,7 @@ final class ItemCapacityFixture extends Fixture {
             client.send("capacity_setup");
             phase = Phase.DROP;
         } else if (phase == Phase.DROP && client.received("capacity placed") && inventory.getItem(0).getCount() == BREAD_COUNT) {
-            game.player.drop(true);
+            PlayerApi.drop(game, true);
             if (r.scenario.endsWith("creative"))
                 game.gameMode.handleCreativeModeItemDrop(new net.minecraft.world.item.ItemStack(Items.BREAD, 4));
             client.fence("capacity-drop");

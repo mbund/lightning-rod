@@ -37,8 +37,8 @@ final class CreativeFixture extends Fixture {
             private boolean breakingVerified;
 
             @Override public void write(ChannelHandlerContext context, Object message, ChannelPromise promise) throws Exception {
-                if (message instanceof ServerboundUseItemOnPacket packet && packet.getHitResult().getBlockPos().equals(PLACED.below())) {
-                    placementSequence = packet.getSequence();
+                if (message instanceof ServerboundUseItemOnPacket packet && PacketApi.useTarget(packet).getBlockPos().equals(PLACED.below())) {
+                    placementSequence = PacketApi.useSequence(packet);
                     placementVerified = false;
                 }
                 if (message instanceof ServerboundPlayerActionPacket packet && packet.getPos().equals(PLACED)
@@ -123,7 +123,7 @@ final class CreativeFixture extends Fixture {
         if (phase == Phase.DROP_ONE) {
             for (String other : r.expectedPeers) if (!client.marked(other + ".creative-placed")) return;
             if (!game.level.getBlockState(placed).is(net.minecraft.world.level.block.Blocks.STONE)) { client.fail("creative_placement_reverted"); return; }
-            if (alice) game.player.drop(false);
+            if (alice) PlayerApi.drop(game, false);
             phase = Phase.DROPPED_ONE;
         }
         int stone = 0;
@@ -138,7 +138,7 @@ final class CreativeFixture extends Fixture {
         }
         if (phase == Phase.DROP_STACK) {
             for (String other : r.expectedPeers) if (!client.marked(other + ".creative-dropped-one")) return;
-            if (alice) game.player.drop(true);
+            if (alice) PlayerApi.drop(game, true);
             phase = Phase.DROPPED_STACK;
         }
         if (phase == Phase.DROPPED_STACK && stone == 8 && subject.getMainHandItem().isEmpty()) {

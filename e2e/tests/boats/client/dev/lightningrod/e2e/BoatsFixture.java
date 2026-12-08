@@ -222,7 +222,7 @@ final class BoatsFixture extends Fixture {
                 if ((r.tick - phaseStart) % 4 != 0) return;
                 lookAt(game, boats.get(0).position());
                 game.gameMode.attack(game.player, boats.get(0));
-                game.player.swing(InteractionHand.MAIN_HAND);
+                PlayerApi.swing(game, InteractionHand.MAIN_HAND);
                 attacks++;
             }
             case BOARD -> {

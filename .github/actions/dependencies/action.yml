@@ -16,6 +16,9 @@ inputs:
   assets:
     description: Restore shared Minecraft assets
     default: 'false'
+  egl:
+    description: Install EGL for clients that open their window through SDL
+    default: 'false'
   previous:
     description: Restore the previous commit's server for the upgrade E2E
     default: 'false'
@@ -93,6 +96,15 @@ runs:
         tar --zstd -xf "$RUNNER_TEMP/ci-dependencies/assets.tar.zst" -C "$RUNNER_TEMP/ci-assets"
         rm "$RUNNER_TEMP/ci-dependencies/assets.tar.zst"
         echo "LIGHTNING_ROD_E2E_ASSETS=$RUNNER_TEMP/ci-assets" >> "$GITHUB_ENV"
+    # The prepared packages match the image they came from. A runner on another image fetches its own.
+    - if: inputs.egl == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh run download "$GITHUB_RUN_ID" --name ci-egl --dir "$RUNNER_TEMP/ci-egl"
+        sudo dpkg -i "$RUNNER_TEMP"/ci-egl/*.deb ||
+          { sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0; }
     - uses: actions/download-artifact@v8
       if: inputs.previous == 'true'
       with:

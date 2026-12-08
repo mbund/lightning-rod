@@ -42,7 +42,7 @@ final class MeleeFixture extends Fixture {
                 var entity = game.level.getEntity(target);
                 if (entity == null) return;
                 game.gameMode.attack(game.player, entity);
-                game.player.swing(InteractionHand.MAIN_HAND);
+                PlayerApi.swing(game, InteractionHand.MAIN_HAND);
                 client.send("attacked");
                 phase = Phase.ATTACKED;
             }

@@ -165,14 +165,15 @@ fn runScenario(init: std.process.Init, arguments: Arguments, test_case: manifest
     try init.environ_map.put("LIGHTNING_ROD_PORT", port[7..]);
     // Online scenarios point the server and every client at a session server of their own.
     var session_server: SessionServer = undefined;
-    var session_properties: [3][]const u8 = undefined;
+    var session_properties: [4][]const u8 = undefined;
     var client_properties: []const []const u8 = &.{};
     if (test_case.session_server) {
         try session_server.start(init.io);
         const host = session_server.host();
         try init.environ_map.put("LIGHTNING_ROD_E2E_SESSION_HOST", host);
-        for (&session_properties, [_][]const u8{ "session", "services", "profiles" }) |*property, service|
+        for (session_properties[0..3], [_][]const u8{ "session", "services", "profiles" }) |*property, service|
             property.* = try std.fmt.allocPrint(init.arena.allocator(), "-Dminecraft.api.{s}.host={s}", .{ service, host });
+        session_properties[3] = try std.fmt.allocPrint(init.arena.allocator(), "-Dminecraft.api.discovery.host={s}{s}", .{ host, SessionServer.discovery_path });
         client_properties = &session_properties;
     }
     defer if (test_case.session_server) {
@@ -365,6 +366,12 @@ fn spawnClient(init: std.process.Init, arguments: Arguments, artifacts: []const 
     defer environment.deinit();
     try environment.put("DISPLAY", display);
     try environment.put("LP_NUM_THREADS", "2");
+    // Clients from 26.3 open their window with SDL. Its X11 driver must draw on Xvfb, not on a
+    // Wayland session the runner inherits, and it asks GLX for an sRGB visual, which Ubuntu
+    // 24.04's Xvfb lacks. Through EGL the same X window gets its sRGB surface.
+    _ = environment.swapRemove("WAYLAND_DISPLAY");
+    try environment.put("SDL_VIDEO_DRIVER", "x11");
+    try environment.put("SDL_VIDEO_FORCE_EGL", "1");
     const bundle = try client_bundle.Bundle.open(init, client.bundle, client_version);
     const base_properties = [_][]const u8{ version, address_arg, events, output, peer_arg, expected, scenario_arg, connect_arg, fixture_arg };
     const properties = try std.mem.concat(init.arena.allocator(), []const u8, &.{ &base_properties, extra_properties });

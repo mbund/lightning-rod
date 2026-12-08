@@ -160,6 +160,8 @@ public final class ProtocolSnapshot implements Interpreter.Codecs {
         for (String name : shared.keySet()) if (uses.getOrDefault(name, 0) == 1 && !cyclic(name, refers)) once.add(name);
         // And a type holding no record or choice is written where it is used, however often.
         for (var entry : shared.entrySet()) if (Wire.plain(entry.getValue())) once.add(entry.getKey());
+        // And a type that only names another, as 26.3 BlockPos names position, is that type.
+        for (var entry : shared.entrySet()) if (entry.getValue() instanceof Wire.Ref) once.add(entry.getKey());
         java.util.function.Function<String, Wire> resolve = new java.util.function.Function<>() {
             @Override public Wire apply(String name) {
                 Wire wire = inline.apply(name);

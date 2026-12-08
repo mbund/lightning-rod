@@ -18,6 +18,7 @@
         .v1_21_11 = .{ .path = "../protocol_versions/v1_21_11" },
         .v26_1 = .{ .path = "../protocol_versions/v26_1" },
         .v26_2 = .{ .path = "../protocol_versions/v26_2" },
+        .v26_3 = .{ .path = "../protocol_versions/v26_3" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "catalog.zig", "src" },
 }

@@ -1,5 +1,6 @@
 package dev.lightningrod.e2e.mixin;
 
+import dev.lightningrod.e2e.PacketApi;
 import dev.lightningrod.e2e.Recorder;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
@@ -65,12 +66,11 @@ abstract class ChunkStreamingMixin {
     // TAIL counts only successfully handled packets.
     @Inject(method = "handleLevelChunkWithLight", at = @At("TAIL"))
     private void chunkData(ClientboundLevelChunkWithLightPacket packet, CallbackInfo info) {
+        var light = PacketApi.light(packet);
         Recorder.instance().chunkData(
-            packet.getX(), packet.getZ(),
-            packet.getLightData().getSkyYMask().cardinality(),
-            packet.getLightData().getBlockYMask().cardinality(),
-            packet.getLightData().getSkyUpdates().size(),
-            packet.getLightData().getBlockUpdates().size()
+            PacketApi.chunkX(packet), PacketApi.chunkZ(packet),
+            PacketApi.skySections(light), PacketApi.blockSections(light),
+            PacketApi.skyUpdates(light), PacketApi.blockUpdates(light)
         );
     }
 

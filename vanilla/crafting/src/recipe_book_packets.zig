@@ -14,6 +14,7 @@ const wire_1_21_9 = @import("wire_1_21_9");
 const wire_1_21_11 = @import("wire_1_21_11");
 const wire_26_1 = @import("wire_26_1");
 const wire_26_2 = @import("wire_26_2");
+const wire_26_3 = @import("wire_26_3");
 
 pub const Slot = union(enum) {
     empty,
@@ -37,21 +38,21 @@ pub const Display = struct {
 pub const Context = struct { table: *const recipes.BookTable, displays: []const Display, items: *Items, recipient: u128 };
 const SlotArgs = struct { slot: *const Slot, registry: packets.Registry, context: Context };
 const DisplayArgs = struct { id: usize, registry: packets.Registry, context: Context };
-const slot_callbacks = .{ Codec(wire_1_21_5).slot, Codec(wire_1_21_6).slot, Codec(wire_1_21_8).slot, Codec(wire_1_21_9).slot, Codec(wire_1_21_11).slot, Codec(wire_26_1).slot, Codec(wire_26_2).slot };
-const display_callbacks = .{ Codec(wire_1_21_5).display, Codec(wire_1_21_6).display, Codec(wire_1_21_8).display, Codec(wire_1_21_9).display, Codec(wire_1_21_11).display, Codec(wire_26_1).display, Codec(wire_26_2).display };
+const slot_callbacks = .{ Codec(wire_1_21_5).slot, Codec(wire_1_21_6).slot, Codec(wire_1_21_8).slot, Codec(wire_1_21_9).slot, Codec(wire_1_21_11).slot, Codec(wire_26_1).slot, Codec(wire_26_2).slot, Codec(wire_26_3).slot };
+const display_callbacks = .{ Codec(wire_1_21_5).display, Codec(wire_1_21_6).display, Codec(wire_1_21_8).display, Codec(wire_1_21_9).display, Codec(wire_1_21_11).display, Codec(wire_26_1).display, Codec(wire_26_2).display, Codec(wire_26_3).display };
 const writeSlot = packets.nested(slot_callbacks).write;
 const writeDisplay = packets.nested(display_callbacks).write;
 const CompositeArgs = struct { values: []const Slot, registry: packets.Registry, context: Context };
-const composite_callbacks = .{ Codec(wire_1_21_5).composite, Codec(wire_1_21_6).composite, Codec(wire_1_21_8).composite, Codec(wire_1_21_9).composite, Codec(wire_1_21_11).composite, Codec(wire_26_1).composite, Codec(wire_26_2).composite };
+const composite_callbacks = .{ Codec(wire_1_21_5).composite, Codec(wire_1_21_6).composite, Codec(wire_1_21_8).composite, Codec(wire_1_21_9).composite, Codec(wire_1_21_11).composite, Codec(wire_26_1).composite, Codec(wire_26_2).composite, Codec(wire_26_3).composite };
 const writeComposite = packets.nested(composite_callbacks).write;
 const RemainderArgs = struct { input: *const Slot, remainder: *const Slot, registry: packets.Registry, context: Context };
-const remainder_callbacks = .{ Codec(wire_1_21_5).withRemainder, Codec(wire_1_21_6).withRemainder, Codec(wire_1_21_8).withRemainder, Codec(wire_1_21_9).withRemainder, Codec(wire_1_21_11).withRemainder, Codec(wire_26_1).withRemainder, Codec(wire_26_2).withRemainder };
+const remainder_callbacks = .{ Codec(wire_1_21_5).withRemainder, Codec(wire_1_21_6).withRemainder, Codec(wire_1_21_8).withRemainder, Codec(wire_1_21_9).withRemainder, Codec(wire_1_21_11).withRemainder, Codec(wire_26_1).withRemainder, Codec(wire_26_2).withRemainder, Codec(wire_26_3).withRemainder };
 const writeRemainder = packets.nested(remainder_callbacks).write;
-pub const add = .{ Codec(wire_1_21_5).add, Codec(wire_1_21_6).add, Codec(wire_1_21_8).add, Codec(wire_1_21_9).add, Codec(wire_1_21_11).add, Codec(wire_26_1).add, Codec(wire_26_2).add };
-pub const ghost = .{ Codec(wire_1_21_5).ghost, Codec(wire_1_21_6).ghost, Codec(wire_1_21_8).ghost, Codec(wire_1_21_9).ghost, Codec(wire_1_21_11).ghost, Codec(wire_26_1).ghost, Codec(wire_26_2).ghost };
+pub const add = .{ Codec(wire_1_21_5).add, Codec(wire_1_21_6).add, Codec(wire_1_21_8).add, Codec(wire_1_21_9).add, Codec(wire_1_21_11).add, Codec(wire_26_1).add, Codec(wire_26_2).add, Codec(wire_26_3).add };
+pub const ghost = .{ Codec(wire_1_21_5).ghost, Codec(wire_1_21_6).ghost, Codec(wire_1_21_8).ghost, Codec(wire_1_21_9).ghost, Codec(wire_1_21_11).ghost, Codec(wire_26_1).ghost, Codec(wire_26_2).ghost, Codec(wire_26_3).ghost };
 pub const settings = .{ writeSettings_1_21_5, writeSettings_1_21_6 };
-pub const properties = .{ Codec(wire_1_21_5).properties, Codec(wire_1_21_6).properties, Codec(wire_1_21_8).properties, Codec(wire_1_21_9).properties, Codec(wire_1_21_11).properties, Codec(wire_26_1).properties, Codec(wire_26_2).properties };
-pub const remove = .{ Codec(wire_1_21_5).remove, Codec(wire_1_21_6).remove, Codec(wire_1_21_8).remove, Codec(wire_1_21_9).remove, Codec(wire_1_21_11).remove, Codec(wire_26_1).remove, Codec(wire_26_2).remove };
+pub const properties = .{ Codec(wire_1_21_5).properties, Codec(wire_1_21_6).properties, Codec(wire_1_21_8).properties, Codec(wire_1_21_9).properties, Codec(wire_1_21_11).properties, Codec(wire_26_1).properties, Codec(wire_26_2).properties, Codec(wire_26_3).properties };
+pub const remove = .{ Codec(wire_1_21_5).remove, Codec(wire_1_21_6).remove, Codec(wire_1_21_8).remove, Codec(wire_1_21_9).remove, Codec(wire_1_21_11).remove, Codec(wire_26_1).remove, Codec(wire_26_2).remove, Codec(wire_26_3).remove };
 
 const IDsArgs = struct { ingredient: recipes.Ingredient, registry: packets.Registry, table: *const recipes.BookTable };
 const writeIDs = packets.nested(.{encodeIDs}).write;

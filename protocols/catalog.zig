@@ -15,6 +15,7 @@ pub const versions = [_]Version{
     .{ .package = "v1_21_11", .minecraft_version = "1.21.11", .accepted_names = &.{"1.21.11"}, .protocol_number = 774 },
     .{ .package = "v26_1", .minecraft_version = "26.1", .accepted_names = &.{ "26.1", "26.1.1", "26.1.2" }, .protocol_number = 775 },
     .{ .package = "v26_2", .minecraft_version = "26.2", .accepted_names = &.{"26.2"}, .protocol_number = 776 },
+    .{ .package = "v26_3", .minecraft_version = "26.3", .accepted_names = &.{"26.3"}, .protocol_number = 777 },
 };
 
 pub const latest: Version = latest: {

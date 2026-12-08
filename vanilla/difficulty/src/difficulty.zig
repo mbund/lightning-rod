@@ -92,7 +92,7 @@ pub const Difficulty = struct {
     }
 
     fn write_1_21_5(packet: wire_1_21_5.play.toClient.packet_change_difficulty.Writer, level: Level, locked: bool) ![]u8 {
-        return (try (try packet.difficulty(@backingInt(level))).difficultyLocked(locked)).finish();
+        return (try (try packet.difficulty(@backingInt(level))).locked(locked)).finish();
     }
 
     fn write_1_21_6(packet: wire_1_21_6.play.toClient.packet_change_difficulty.Writer, level: Level, locked: bool) ![]u8 {

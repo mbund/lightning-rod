@@ -31,30 +31,29 @@ pub fn select(comptime Version: type, comptime callbacks: anytype) usize {
     const handlers = candidates(callbacks);
     if (handlers.len == 0) @compileError("at least one packet callback is required");
     const First = Cursor(handlers[0]);
-    const Packets = @field(@field(Version.Protocol, First.phase), First.direction);
-    if (!@hasField(Packets.PacketName, First.packet_name))
-        @compileError(std.fmt.comptimePrint("protocol {d} has no {s}.{s}.{s} packet", .{ Version.protocol_number, First.phase, First.direction, First.packet_name }));
-    const Actual = Packets.PacketBody(@field(Packets.PacketName, First.packet_name));
     var selected: ?usize = null;
     var latest: i32 = std.math.minInt(i32);
     for (handlers, 0..) |handler, index| {
         const Source = Cursor(handler);
-        if (!std.mem.eql(u8, Source.packet_name, First.packet_name) or
-            !std.mem.eql(u8, Source.phase, First.phase) or
+        // A later release may carry the same thing in another packet, as 26.3 does swings.
+        if (!std.mem.eql(u8, Source.phase, First.phase) or
             !std.mem.eql(u8, Source.direction, First.direction) or
             !std.mem.eql(u8, Source.cursor_mode, First.cursor_mode))
-            @compileError("packet callbacks must implement the same packet, phase, direction, and cursor mode");
+            @compileError("packet callbacks must share phase, direction, and cursor mode");
         for (0..index) |previous|
             if (Cursor(handlers[previous]).protocol_number == Source.protocol_number)
                 @compileError("duplicate packet callback source protocol");
-        if (Source.protocol_number <= Actual.protocol_number and Source.protocol_number > latest) {
+        if (Source.protocol_number <= Version.Protocol.protocol_number and Source.protocol_number > latest) {
             selected = index;
             latest = Source.protocol_number;
         }
     }
     const index = selected orelse @compileError(std.fmt.comptimePrint("no {s}.{s}.{s} callback supports protocol {d}", .{ First.phase, First.direction, First.packet_name, Version.protocol_number }));
     const Source = Cursor(handlers[index]);
-    Source.requireCompatible(Actual);
+    const Packets = @field(@field(Version.Protocol, Source.phase), Source.direction);
+    if (!@hasField(Packets.PacketName, Source.packet_name))
+        @compileError(std.fmt.comptimePrint("protocol {d} has no {s}.{s}.{s} packet", .{ Version.protocol_number, Source.phase, Source.direction, Source.packet_name }));
+    Source.requireCompatible(Packets.PacketBody(@field(Packets.PacketName, Source.packet_name)));
     return index;
 }
 

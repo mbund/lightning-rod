@@ -16,6 +16,7 @@ const protocols = @import("minecraft_packets").protocols;
 const support = @import("protocol_support");
 const wire = @import("wire_1_21_5");
 const packed_wire = @import("wire_1_21_9");
+const wire_26_3 = @import("wire_26_3");
 const Players = @import("players").players.Players;
 const EffectLook = @import("players").player_state.EffectLook;
 const Tracking = @import("tracking.zig").Tracking;
@@ -271,7 +272,7 @@ pub const SwirlEntry = wire.DataValue.cases.value.particles.Writer;
 /// LivingEntity.DATA_EFFECT_PARTICLES, 10 in every release.
 pub fn writeSwirlEntry(packet: SwirlEntry, swirl: []const Swirl) !SwirlEntry.Done {
     var list = try (try (try packet.id(10)).serializer()).value(swirl.len);
-    for (swirl) |particle| try list.advance(try packets.nested(.{ SwirlParticle(wire).write, SwirlParticle(packed_wire).write, SwirlParticle(@import("wire_26_1")).write, SwirlParticle(@import("wire_26_2")).write }).write((try list.next()).?, particle));
+    for (swirl) |particle| try list.advance(try packets.nested(.{ SwirlParticle(wire).write, SwirlParticle(packed_wire).write, SwirlParticle(@import("wire_26_1")).write, SwirlParticle(@import("wire_26_2")).write, SwirlParticle(wire_26_3).write }).write((try list.next()).?, particle));
     return list.finish();
 }
 
@@ -1542,16 +1543,19 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 .spawn => |value| try delivery.send(recipients, .{ spawnLegacy, spawnPacked }, .{value}, 128),
                 .metadata => |value| try self.deliverData(recipients, value.id, value.data, value.changes),
                 .velocity => |value| try delivery.send(recipients, .{ writeVelocityLegacy, writeVelocityPacked }, .{ value.id, value.velocity }, 64),
-                .sync => |value| try delivery.send(recipients, writeSync, .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, 128),
+                .sync => |value| try delivery.send(recipients, write_sync, .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, 128),
                 .exact => |value| try delivery.send(recipients, writeExact, .{value}, 128),
-                .relative => |value| try delivery.send(recipients, writeRelative, .{ value.id, value.delta, value.on_ground }, 32),
-                .relative_motion => |value| try delivery.sendGroup(recipients, .{ writeRelative, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.delta, value.on_ground }, .{ value.id, value.velocity } }, &.{ 32, 64 }),
-                .sync_motion => |value| try delivery.sendGroup(recipients, .{ writeSync, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, .{ value.id, value.velocity } }, &.{ 128, 64 }),
-                .look => |value| try delivery.send(recipients, writeLook, .{ value.id, value.yaw, value.pitch, value.on_ground }, 32),
-                .move_look => |value| try delivery.send(recipients, writeMoveLook, .{ value.id, value.delta, value.yaw, value.pitch, value.on_ground }, 32),
+                .relative => |value| try delivery.send(recipients, write_relative, .{ value.id, value.delta, value.on_ground }, 32),
+                .relative_motion => |value| try delivery.sendGroup(recipients, .{ write_relative, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.delta, value.on_ground }, .{ value.id, value.velocity } }, &.{ 32, 64 }),
+                .sync_motion => |value| try delivery.sendGroup(recipients, .{ write_sync, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, .{ value.id, value.velocity } }, &.{ 128, 64 }),
+                .look => |value| try delivery.send(recipients, write_look, .{ value.id, value.yaw, value.pitch, value.on_ground }, 32),
+                .move_look => |value| try delivery.send(recipients, write_move_look, .{ value.id, value.delta, value.yaw, value.pitch, value.on_ground }, 32),
                 .head => |value| try delivery.send(recipients, writeHead, .{ value.id, value.yaw }, 32),
                 .damage => |value| try delivery.send(recipients, writeDamage, .{ value.id, value.type_id, value.cause }, 32),
-                .animation => |value| try delivery.send(recipients, writeAnimation, .{ value.id, value.animation }, 32),
+                .animation => |value| try if (Players.Animation.isSwing(value.animation))
+                    delivery.send(recipients, Players.write_swing, .{ value.id, value.animation }, 32)
+                else
+                    delivery.send(recipients, Players.write_animation, .{ value.id, value.animation }, 32),
                 .collect => |value| try delivery.send(recipients, writeCollect, .{ value.id, value.collector, value.count }, 32),
                 .passengers => |value| try delivery.send(recipients, writePassengers, .{ value.id, value.passengers }, 64),
                 .equipment => |value| try self.deliverEquipment(recipients, value.id, value.mask),
@@ -1616,13 +1620,13 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                         return;
                     } else try self.batch.send(queued, writeMetadata, .{ value.id, value.data, value.changes, &self.spec, @as(?u128, null) }, self.dataBytes(slot)),
                     .velocity => |value| try self.batch.send(queued, .{ writeVelocityLegacy, writeVelocityPacked }, .{ value.id, value.velocity }, 64),
-                    .sync => |value| try self.batch.send(queued, writeSync, .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, 128),
+                    .sync => |value| try self.batch.send(queued, write_sync, .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, 128),
                     .exact => |value| try self.batch.send(queued, writeExact, .{value}, 128),
-                    .relative => |value| try self.batch.send(queued, writeRelative, .{ value.id, value.delta, value.on_ground }, 32),
-                    .relative_motion => |value| try self.batch.sendGroup(queued, .{ writeRelative, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.delta, value.on_ground }, .{ value.id, value.velocity } }, &.{ 32, 64 }),
-                    .sync_motion => |value| try self.batch.sendGroup(queued, .{ writeSync, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, .{ value.id, value.velocity } }, &.{ 128, 64 }),
-                    .look => |value| try self.batch.send(queued, writeLook, .{ value.id, value.yaw, value.pitch, value.on_ground }, 32),
-                    .move_look => |value| try self.batch.send(queued, writeMoveLook, .{ value.id, value.delta, value.yaw, value.pitch, value.on_ground }, 32),
+                    .relative => |value| try self.batch.send(queued, write_relative, .{ value.id, value.delta, value.on_ground }, 32),
+                    .relative_motion => |value| try self.batch.sendGroup(queued, .{ write_relative, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.delta, value.on_ground }, .{ value.id, value.velocity } }, &.{ 32, 64 }),
+                    .sync_motion => |value| try self.batch.sendGroup(queued, .{ write_sync, .{ writeVelocityLegacy, writeVelocityPacked } }, .{ .{ value.id, value.position, value.velocity, value.yaw, value.pitch, value.on_ground }, .{ value.id, value.velocity } }, &.{ 128, 64 }),
+                    .look => |value| try self.batch.send(queued, write_look, .{ value.id, value.yaw, value.pitch, value.on_ground }, 32),
+                    .move_look => |value| try self.batch.send(queued, write_move_look, .{ value.id, value.delta, value.yaw, value.pitch, value.on_ground }, 32),
                     .head => |value| try self.batch.send(queued, writeHead, .{ value.id, value.yaw }, 32),
                     .passengers => |value| try self.batch.send(queued, writePassengers, .{ value.id, value.passengers }, 64),
                     else => unreachable,
@@ -1886,6 +1890,10 @@ fn spawnPacked(packet: packed_wire.play.toClient.packet_add_entity.Writer, regis
     return (try rotated.data(spawn.data)).finish();
 }
 
+pub const write_relative = .{ writeRelative, writeRelativeSteps };
+pub const write_look = .{ writeLook, writeLookGrounded };
+pub const write_move_look = .{ writeMoveLook, writeMoveLookSteps };
+
 fn writeRelative(packet: wire.play.toClient.packet_move_entity_pos.Writer, id: i32, delta: [3]i16, on_ground: bool) ![]u8 {
     return (try (try (try (try (try packet.entityId(id)).xa(delta[0])).ya(delta[1])).za(delta[2])).onGround(on_ground)).finish();
 }
@@ -1896,6 +1904,26 @@ fn writeLook(packet: wire.play.toClient.packet_move_entity_rot.Writer, id: i32, 
 
 fn writeMoveLook(packet: wire.play.toClient.packet_move_entity_pos_rot.Writer, id: i32, delta: [3]i16, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
     return (try (try (try (try (try (try (try packet.entityId(id)).xa(delta[0])).ya(delta[1])).za(delta[2])).yRot(yaw)).xRot(pitch)).onGround(on_ground)).finish();
+}
+
+/// From 26.3 a move may be steps over ticks, counted with whether it is on the ground ahead of
+/// them. One move is no steps and its delta.
+fn writeRelativeSteps(packet: wire_26_3.play.toClient.packet_move_entity_pos.Writer, id: i32, delta: [3]i16, on_ground: bool) ![]u8 {
+    var moved = try (try (try packet.entityId(id)).flags(.{ .stepCount = 0, .onGround = on_ground })).delta();
+    var linear = try (try moved.begin()).case_0();
+    return (try moved.advance(try linear.advance(try (try (try (try linear.begin()).xa(delta[0])).ya(delta[1])).za(delta[2])))).finish();
+}
+
+/// From 26.3 whether it is on the ground goes ahead of where it looks.
+fn writeLookGrounded(packet: wire_26_3.play.toClient.packet_move_entity_rot.Writer, id: i32, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
+    return (try (try (try (try packet.entityId(id)).onGround(on_ground)).yRot(yaw)).xRot(pitch)).finish();
+}
+
+fn writeMoveLookSteps(packet: wire_26_3.play.toClient.packet_move_entity_pos_rot.Writer, id: i32, delta: [3]i16, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
+    var moved = try (try (try packet.entityId(id)).flags(.{ .stepCount = 0, .onGround = on_ground })).delta();
+    var linear = try (try moved.begin()).case_0();
+    const placed = try moved.advance(try linear.advance(try (try (try (try linear.begin()).xa(delta[0])).ya(delta[1])).za(delta[2])));
+    return (try (try placed.yRot(yaw)).xRot(pitch)).finish();
 }
 
 /// An entity's exact state: ClientboundTeleportEntityPacket, which sets where it is and how it
@@ -1910,12 +1938,23 @@ fn writeExact(packet: wire.play.toClient.packet_teleport_entity.Writer, exact: E
     return (try (try (try (try moved.yRot(exact.yaw)).xRot(exact.pitch)).relatives(0)).onGround(exact.on_ground)).finish();
 }
 
+pub const write_sync = .{ writeSync, writeSyncPath };
+
 fn writeSync(packet: wire.play.toClient.packet_entity_position_sync.Writer, id: i32, position: [3]f64, velocity: [3]f64, yaw: f32, pitch: f32, on_ground: bool) ![]u8 {
     var place = try (try packet.id(id)).position();
     const placed = try place.advance(try packets.nested(.{Players.writeVec3}).write(try place.begin(), position));
     var delta = try placed.deltaMovement();
     const moved = try delta.advance(try packets.nested(.{Players.writeVec3}).write(try delta.begin(), velocity));
     return (try (try (try moved.yRot(yaw)).xRot(pitch)).onGround(on_ground)).finish();
+}
+
+/// From 26.3 where it is goes as a path, here of one point, and how it moves is not sent.
+fn writeSyncPath(packet: wire_26_3.play.toClient.packet_entity_position_sync.Writer, id: i32, position: [3]f64, velocity: [3]f64, yaw: f32, pitch: f32, on_ground: bool) ![]u8 {
+    _ = velocity;
+    var path = try (try (try packet.id(id)).type(0)).data();
+    var point = try (try path.begin()).case_linear();
+    const placed = try path.advance(try point.advance(try packets.nested(.{Players.writeVec3}).write(try point.begin(), position)));
+    return (try (try (try placed.yRot(yaw)).xRot(pitch)).onGround(on_ground)).finish();
 }
 
 fn writeVelocityLegacy(packet: wire.play.toClient.packet_set_entity_motion.Writer, id: i32, velocity: [3]f64) ![]u8 {
@@ -1928,10 +1967,6 @@ fn writeVelocityPacked(packet: packed_wire.play.toClient.packet_set_entity_motio
 
 fn writeHead(packet: wire.play.toClient.packet_rotate_head.Writer, id: i32, head: i8) ![]u8 {
     return (try (try packet.entityId(id)).yHeadRot(head)).finish();
-}
-
-fn writeAnimation(packet: wire.play.toClient.packet_animate.Writer, id: i32, animation: u8) ![]u8 {
-    return (try (try packet.id(id)).action(@bitCast(animation))).finish();
 }
 
 fn writeStatus(packet: wire.play.toClient.packet_entity_event.Writer, id: i32, status: u8) ![]u8 {

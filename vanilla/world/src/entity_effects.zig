@@ -58,7 +58,10 @@ pub const EntityEffects = struct {
             .velocity => |value| encoder.fanout(.{ writeVelocityLegacy, writeVelocityPacked }, targets, .{ value.id, value.velocity }, 64, deliveries),
             .damage => |value| encoder.fanout(writeDamage, targets, .{value}, 64, deliveries),
             .hurt_animation => |value| encoder.fanout(writeHurtAnimation, targets, .{ value.id, value.yaw }, 32, deliveries),
-            .animation => |value| encoder.fanout(writeAnimation, targets, .{ value.id, value.animation }, 32, deliveries),
+            .animation => |value| if (Players.Animation.isSwing(value.animation))
+                encoder.fanout(Players.write_swing, targets, .{ value.id, value.animation }, 32, deliveries)
+            else
+                encoder.fanout(Players.write_animation, targets, .{ value.id, value.animation }, 32, deliveries),
             .status => |value| encoder.fanout(writeStatus, targets, .{ value.id, value.status }, 32, deliveries),
         }) catch |err| std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
     }
@@ -108,10 +111,6 @@ fn writeDamage(packet: wire.play.toClient.packet_damage_event.Writer, value: Dam
 
 fn writeHurtAnimation(packet: wire.play.toClient.packet_hurt_animation.Writer, id: i32, yaw: f32) ![]u8 {
     return (try (try packet.id(id)).yaw(yaw)).finish();
-}
-
-fn writeAnimation(packet: wire.play.toClient.packet_animate.Writer, id: i32, animation: u8) ![]u8 {
-    return (try (try packet.id(id)).action(@bitCast(animation))).finish();
 }
 
 fn writeStatus(packet: wire.play.toClient.packet_entity_event.Writer, id: i32, status: u8) ![]u8 {

@@ -71,7 +71,7 @@ fn schema(b: *std.Build, generator: *std.Build.Step.Compile, support: *std.Build
     const command = b.addRunArtifact(generator);
     command.addFileArg(files.add(b.fmt("{s}.json", .{name}), json));
     const output = command.addOutputFileArg("schema.zig");
-    command.addFileArg(files.add(b.fmt("{s}-version.json", .{name}), b.fmt("{{\"version\":{d}}}", .{version})));
+    command.addArg(b.fmt("{d}", .{version}));
     return b.createModule(.{ .root_source_file = output, .target = b.graph.host, .optimize = .debug, .imports = &.{.{ .name = "protocol_support", .module = support }} });
 }
 

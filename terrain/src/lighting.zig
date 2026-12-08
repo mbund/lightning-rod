@@ -10,6 +10,8 @@ const chunks = @import("chunks");
 const sessions = @import("sessions");
 const worlds = @import("worlds");
 const wire_1_21_5 = @import("wire_1_21_5");
+const wire_26_3 = @import("wire_26_3");
+const support = @import("protocol_support");
 const storage = @import("storage");
 const metrics = @import("metrics");
 const records = @import("records");
@@ -1316,6 +1318,7 @@ pub const Data = struct {
         return 2;
     }
 
+    /// Exact with masks as longs. Masks as bytes are never longer.
     pub fn encodedSize(self: Data) usize {
         assert(self.count > 2 and self.count <= maximum_sections + 2);
         const selected_sections = self.selected();
@@ -1331,15 +1334,15 @@ pub const Data = struct {
         return 4 * 9 + 2 + 2 * (sections + 2) * (2 + 2048);
     }
 
-    pub fn write(self: Data, writer: *std.Io.Writer) !void {
-        return self.writeData(writer, null, null);
+    pub fn write(self: Data, writer: *std.Io.Writer, comptime masks: Masks) !void {
+        return self.writeData(writer, null, null, masks);
     }
 
-    pub fn writeFragments(self: Data, fragments: *deflate.fragments.Stream, uniforms: *Uniforms) !void {
-        return self.writeData(&fragments.writer, fragments, uniforms);
+    pub fn writeFragments(self: Data, fragments: *deflate.fragments.Stream, uniforms: *Uniforms, comptime masks: Masks) !void {
+        return self.writeData(&fragments.writer, fragments, uniforms, masks);
     }
 
-    fn writeData(self: Data, writer: *std.Io.Writer, fragments: ?*deflate.fragments.Stream, uniforms: ?*Uniforms) !void {
+    fn writeData(self: Data, writer: *std.Io.Writer, fragments: ?*deflate.fragments.Stream, uniforms: ?*Uniforms, comptime masks: Masks) !void {
         assert(self.count > 2 and self.count <= maximum_sections + 2);
         const all = (@as(u64, 1) << @intCast(self.count)) - 1;
         assert((@as(u64, self.masks[0] | self.masks[1]) & ~all) == 0);
@@ -1356,14 +1359,7 @@ pub const Data = struct {
         const selected_sections = self.selected();
         const nonzero_sections = self.nonzero();
         const filtered = [2]u32{ nonzero_sections[0] & selected_sections[0], nonzero_sections[1] & selected_sections[1] };
-        for ([_]u32{ filtered[1], filtered[0] }) |bits| {
-            try varint(writer, 1);
-            try writer.writeInt(u64, bits, .big);
-        }
-        for ([_]u32{ selected_sections[1] & ~filtered[1], selected_sections[0] & ~filtered[0] }) |bits| {
-            try varint(writer, 1);
-            try writer.writeInt(u64, bits, .big);
-        }
+        for ([_]u32{ filtered[1], filtered[0], selected_sections[1] & ~filtered[1], selected_sections[0] & ~filtered[0] }) |bits| try writeMask(writer, bits, masks);
         inline for (.{ lighting.Layer.sky, lighting.Layer.block }, .{ 1, 0 }) |layer, index| {
             var bits = filtered[index];
             try varint(writer, @popCount(bits));
@@ -1538,13 +1534,46 @@ comptime {
     assert(@sizeOf(Receipt) == 32);
 }
 
-pub fn writeUpdate(packet: wire_1_21_5.play.toClient.packet_light_update.Writer, x: i32, z: i32, data: Data) ![]u8 {
-    const cursor = packet._cursor;
+/// How a release writes the four section masks of a light payload.
+pub const Masks = enum {
+    /// BitSet.toLongArray, before 26.3. One long always holds them.
+    longs,
+    /// BitSet.toByteArray from 26.3: little endian, with no zero bytes at the end.
+    bytes,
+};
+
+fn writeMask(writer: *std.Io.Writer, bits: u32, comptime masks: Masks) !void {
+    switch (masks) {
+        .longs => {
+            try varint(writer, 1);
+            try writer.writeInt(u64, bits, .big);
+        },
+        .bytes => {
+            const length: u8 = @intCast((32 - @as(u8, @clz(bits)) + 7) / 8);
+            try varint(writer, length);
+            var bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &bytes, bits, .little);
+            try writer.writeAll(bytes[0..length]);
+        },
+    }
+}
+
+pub const writeUpdate = .{ writeUpdateLongs, writeUpdateBytes };
+
+fn writeUpdateLongs(packet: wire_1_21_5.play.toClient.packet_light_update.Writer, x: i32, z: i32, data: Data) ![]u8 {
+    return encodeUpdate(packet._cursor, x, z, data, .longs);
+}
+
+fn writeUpdateBytes(packet: wire_26_3.play.toClient.packet_light_update.Writer, x: i32, z: i32, data: Data) ![]u8 {
+    return encodeUpdate(packet._cursor, x, z, data, .bytes);
+}
+
+fn encodeUpdate(cursor: support.cursor.State(.write), x: i32, z: i32, data: Data, comptime masks: Masks) ![]u8 {
     var writer: std.Io.Writer = .fixed(cursor.buffer);
     writer.end = cursor.buffer.len - cursor.rest.len;
     try varint(&writer, x);
     try varint(&writer, z);
-    try data.write(&writer);
+    try data.write(&writer, masks);
     return cursor.buffer[0..writer.end];
 }
 
@@ -1578,9 +1607,9 @@ test "uniform light runs preserve complete sparse packets without runtime alloca
         const selection = if (iteration < 32) all else random.random().int(u32) & all;
         const data: Data = .{ .source = .{ .stored = &view }, .count = maximum_sections + 2, .masks = .{ all, all }, .selection = selection };
         var plain: std.Io.Writer = .fixed(expected);
-        try data.write(&plain);
+        try data.write(&plain, .longs);
         var fragments = try deflate.fragments.Stream.begin(encoded);
-        try data.writeFragments(&fragments, uniforms);
+        try data.writeFragments(&fragments, uniforms, .longs);
         const frame = try fragments.finish();
         try std.testing.expectEqualSlices(u8, plain.buffered(), try decoder.decode(frame, actual));
         if (iteration < 16) try std.testing.expect(frame.len < plain.end / 10);
@@ -1615,7 +1644,7 @@ test "partial light updates preserve unselected client sections" {
     var buffer: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     const data: Data = .{ .source = .{ .computed = &engine }, .count = 3, .masks = .{ 0, 7 }, .disclosure = 1, .selection = 2 };
-    try data.write(&writer);
+    try data.write(&writer, .longs);
     for ([_]u64{ 2, 0, 0, 2 }, 0..) |expected, index| {
         try std.testing.expectEqual(@as(u8, 1), buffer[index * 9]);
         try std.testing.expectEqual(expected, std.mem.readInt(u64, buffer[index * 9 + 1 ..][0..8], .big));
@@ -1697,7 +1726,7 @@ test "omitted lighting leaves client arrays unchanged and computed light remains
     try std.testing.expectEqual([2]u32{ 7, 0 }, receipts.retained(0, receipts.capture(data)));
     data.retained = receipts.retained(0, receipts.capture(data));
     var writer: std.Io.Writer = .fixed(&buffer);
-    try data.write(&writer);
+    try data.write(&writer, .longs);
     for ([_]u64{ 7, 0, 0, 0 }, 0..) |expected, index| {
         try std.testing.expectEqual(@as(u8, 1), buffer[index * 9]);
         try std.testing.expectEqual(expected, std.mem.readInt(u64, buffer[index * 9 + 1 ..][0..8], .big));
@@ -1708,7 +1737,7 @@ test "omitted lighting leaves client arrays unchanged and computed light remains
     receipts.apply(0, receipts.capture(dark));
     dark.retained = receipts.retained(0, receipts.capture(dark));
     writer = .fixed(&buffer);
-    try dark.write(&writer);
+    try dark.write(&writer, .longs);
     try std.testing.expectEqual(@as(usize, 38), writer.end);
     for (0..4) |index| try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, buffer[index * 9 + 1 ..][0..8], .big));
     try std.testing.expectEqual([2]u32{ 7, 0 }, receipts.retained(0, receipts.capture(data)));
@@ -1737,7 +1766,7 @@ test "retained lighting matches a client model through rejected updates reveals 
         for (0..2) |pass| {
             data.retained = receipts.retained(0, receipts.capture(data));
             var writer: std.Io.Writer = .fixed(&buffer);
-            try data.write(&writer);
+            try data.write(&writer, .longs);
             try std.testing.expectEqual(data.encodedSize(), writer.end);
             var reader = std.Io.Reader.fixed(writer.buffered());
             var masks: [4]u64 = undefined;
@@ -1830,7 +1859,7 @@ test "a client that reads unsent sky above as lit sees true light through full s
         if (implied != 0) left_out += 1;
 
         var writer: std.Io.Writer = .fixed(&buffer);
-        try data.write(&writer);
+        try data.write(&writer, .longs);
         try std.testing.expectEqual(data.encodedSize(), writer.end);
         var reader = std.Io.Reader.fixed(writer.buffered());
         var masks: [4]u64 = undefined;
@@ -2240,7 +2269,7 @@ test "stored lighting matches computed packets, and a dirty neighbourhood is bak
     try worker.begin(.{ .mode = .snapshot });
     try worker.finish();
     var before: std.Io.Writer = .fixed(expected);
-    try fixture.service.tiles.data().write(&before);
+    try fixture.service.tiles.data().write(&before, .longs);
     try fixture.terrain.checkpoint(try fixture.store.openSpace(chunks.Chunks.id));
     try worker.begin(.{ .mode = .bake });
     try worker.finish();
@@ -2253,7 +2282,7 @@ test "stored lighting matches computed packets, and a dirty neighbourhood is bak
     try std.testing.expect(fixture.service.delivery_prepared);
     try std.testing.expectEqual(solves, fixture.service.tiles.work.relights);
     var after: std.Io.Writer = .fixed(actual);
-    try fixture.service.deliveryData().write(&after);
+    try fixture.service.deliveryData().write(&after, .longs);
     try std.testing.expectEqualSlices(u8, before.buffered(), after.buffered());
     try fixture.prepareDeliveries(&deliveries);
     try fixture.terrain.setBlock(0, position, 0);
@@ -2309,7 +2338,7 @@ test "a tile is solved once and keeps the frame of every column, which deliverie
         try worker.begin(.{ .mode = .snapshot, .x = x });
         try worker.finish();
         var solved: std.Io.Writer = .fixed(expected);
-        try fixture.service.tiles.data().write(&solved);
+        try fixture.service.tiles.data().write(&solved, .longs);
         const solves = fixture.service.tiles.work.relights + fixture.service.tiles.work.scrolls;
         const deliveries = [_]Lighting.Delivery{.{ .world = 0, .x = x, .z = 0, .dimension = fixture.dimensions.get(0).?.dimension }};
         try fixture.prepareDeliveries(&deliveries);
@@ -2317,7 +2346,7 @@ test "a tile is solved once and keeps the frame of every column, which deliverie
         try worker.finish();
         try std.testing.expect(fixture.service.delivery_prepared and fixture.service.stored_view != &fixture.service.fallback_view);
         var stored: std.Io.Writer = .fixed(actual);
-        try fixture.service.deliveryData().write(&stored);
+        try fixture.service.deliveryData().write(&stored, .longs);
         try std.testing.expectEqualSlices(u8, solved.buffered(), stored.buffered());
         // Delivered from the kept frame, not solved again.
         try std.testing.expectEqual(solves, fixture.service.tiles.work.relights + fixture.service.tiles.work.scrolls);

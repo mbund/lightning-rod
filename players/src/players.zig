@@ -4,6 +4,7 @@ const game_data = @import("game_data");
 const persistent_records = @import("records");
 const std = @import("std");
 const wire_26_2 = @import("wire_26_2");
+const wire_26_3 = @import("wire_26_3");
 const wire_1_21_5 = @import("wire_1_21_5");
 const worlds = @import("worlds");
 const sessions = @import("sessions");
@@ -350,7 +351,7 @@ pub const Players = struct {
         try self.initIndexes(allocator);
         try self.rebuildIndexes();
         try deps.input.onLifecycle(self, onLifecycle);
-        try deps.input.on(.accept_teleportation, self, onTeleportConfirm);
+        try deps.input.on(.accept_teleportation, self, .{ onTeleportConfirm, onTeleportConfirmAt });
         try deps.input.on(.player_loaded, self, onPlayerLoaded);
         try deps.input.on(.move_player_pos, self, onPosition);
         try deps.input.on(.move_player_pos_rot, self, onPositionLook);
@@ -361,7 +362,7 @@ pub const Players = struct {
         try deps.input.on(.player_command, self, onEntityAction);
         try deps.input.on(.client_information, self, onSettings);
         try deps.input.on(.player_input, self, onControls);
-        try deps.input.on(.player_action, self, onDig);
+        try deps.input.on(.player_action, self, .{ onDig, onDigRenumbered });
         try deps.input.on(.chat_session_update, self, onChatSession);
         return self;
     }
@@ -593,25 +594,62 @@ pub const Players = struct {
         const face, const c = b.data3d() catch return error.InvalidPacket;
         const sequence, const done = c.sequence() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
-        const dig: minecraft.Dig = .{
+        return self.handleDig(handle, action_id, .{ .x = position.x, .y = position.y, .z = position.z }, face, sequence, temporary);
+    }
+
+    /// From 26.3 the client may change the face it breaks, status 1, which moves those after it one
+    /// on. Mining here keeps no face.
+    fn onDigRenumbered(self: *Players, handle: sessions.Handle, body: wire_26_3.play.toServer.packet_player_action.Reader, temporary: std.mem.Allocator) !void {
+        const action_id, const a = body.action() catch return error.InvalidPacket;
+        const position, const b = a.pos() catch return error.InvalidPacket;
+        const face, const c = b.data3d() catch return error.InvalidPacket;
+        const sequence, const done = c.sequence() catch return error.InvalidPacket;
+        done.finish() catch return error.InvalidPacket;
+        if (action_id == 1) return;
+        return self.handleDig(handle, if (action_id == 0) 0 else action_id - 1, .{ .x = position.x, .y = position.y, .z = position.z }, face, sequence, temporary);
+    }
+
+    fn handleDig(self: *Players, handle: sessions.Handle, action_id: i32, position: minecraft.BlockPosition, face: i8, sequence: i32, temporary: std.mem.Allocator) !void {
+        const request: minecraft.Dig = .{
             .action = std.enums.fromInt(minecraft.DigAction, action_id) orelse return error.InvalidPacket,
-            .position = .{ .x = position.x, .y = position.y, .z = position.z },
+            .position = position,
             .face = face,
             .sequence = sequence,
         };
-        for (self.dig_handlers[0..self.dig_count]) |listener| try listener.vtable.call(listener.context, handle, dig, temporary);
+        for (self.dig_handlers[0..self.dig_count]) |listener| try listener.vtable.call(listener.context, handle, request, temporary);
     }
 
     fn onTeleportConfirm(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_accept_teleportation.Reader) !void {
         const teleport_id, const done = body.id() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
+        _ = self.acceptTeleport(handle, teleport_id);
+    }
+
+    /// From 26.3 the client says where it ended up. handleAcceptTeleportPacket refuses values that
+    /// are not finite, then takes it as a move there, off the ground.
+    fn onTeleportConfirmAt(self: *Players, handle: sessions.Handle, body: wire_26_3.play.toServer.packet_accept_teleportation.Reader) !void {
+        const teleport_id, const a = body.id() catch return error.InvalidPacket;
+        const x, const b = a.x() catch return error.InvalidPacket;
+        const y, const c = b.y() catch return error.InvalidPacket;
+        const z, const d = c.z() catch return error.InvalidPacket;
+        const yaw, const e = d.yRot() catch return error.InvalidPacket;
+        const pitch, const done = e.xRot() catch return error.InvalidPacket;
+        done.finish() catch return error.InvalidPacket;
+        for ([_]f64{ x, y, z, yaw, pitch }) |value| if (!std.math.isFinite(value)) return error.InvalidPacket;
+        if (!self.acceptTeleport(handle, teleport_id)) return;
+        try self.applyMovement(handle, .{ .position = .{ .x = x, .y = y, .z = z }, .rotation = .{ .yaw = yaw, .pitch = pitch }, .on_ground = false, .horizontal_collision = false });
+    }
+
+    /// Whether this confirms the teleport the player waits on.
+    fn acceptTeleport(self: *Players, handle: sessions.Handle, teleport_id: i32) bool {
         const player = &self.records[handle.index];
-        if (player.stage != .awaiting_teleport or teleport_id != player.teleport_id) return;
+        if (player.stage != .awaiting_teleport or teleport_id != player.teleport_id) return false;
         player.stage = .ready;
         // handleAcceptTeleport: moves are measured from where it was sent.
         player.first_good = player.position;
         player.settled_life = player.life;
         player.arrivals +%= 1;
+        return true;
     }
 
     /// The world players with nothing saved appear in. The configured world comes first,
@@ -1086,19 +1124,64 @@ pub const Players = struct {
         return (try (try packet.x(at[0])).y(at[1])).z(at[2]);
     }
 
-    const writeLogin = .{ writeLogin_1_21_5, writeLogin_26_2 };
+    /// ClientboundAnimatePacket's actions as numbered until 26.3. From 26.3 it keeps only wake
+    /// up and the two critical hits, renumbered, and a swing is ClientboundSwingAnimationPacket.
+    pub const Animation = struct {
+        pub const swing_main_hand: u8 = 0;
+        pub const wake_up: u8 = 2;
+        pub const swing_off_hand: u8 = 3;
+        pub const critical_hit: u8 = 4;
+        pub const magic_critical_hit: u8 = 5;
+
+        pub fn isSwing(animation: u8) bool {
+            return animation == swing_main_hand or animation == swing_off_hand;
+        }
+    };
+
+    /// Any animation but a swing.
+    pub const write_animation = .{ writeAnimate, writeAnimateRenumbered };
+    pub const write_swing = .{ writeAnimate, writeSwing };
+
+    fn writeAnimate(packet: wire_1_21_5.play.toClient.packet_animate.Writer, entity: i32, animation: u8) ![]u8 {
+        return (try (try packet.id(entity)).action(@bitCast(animation))).finish();
+    }
+
+    fn writeAnimateRenumbered(packet: wire_26_3.play.toClient.packet_animate.Writer, entity: i32, animation: u8) ![]u8 {
+        const action: u8 = switch (animation) {
+            Animation.wake_up => 0,
+            Animation.critical_hit => 1,
+            Animation.magic_critical_hit => 2,
+            else => unreachable,
+        };
+        return (try (try packet.id(entity)).action(@bitCast(action))).finish();
+    }
+
+    /// LivingEntity.swing from 26.3: the hand and how the held item swings. Every swing here is
+    /// SwingAnimation.DEFAULT, a whack of six ticks.
+    fn writeSwing(packet: wire_26_3.play.toClient.packet_swing_animation.Writer, entity: i32, animation: u8) ![]u8 {
+        assert(Animation.isSwing(animation));
+        const hand: i32 = if (animation == Animation.swing_off_hand) 1 else 0;
+        return (try (try (try (try packet.entityId(entity)).hand(hand)).type(1)).duration(6)).finish();
+    }
+
+    const writeLogin = .{ writeLogin_1_21_5, writeLogin_26_2, writeLogin_26_3 };
 
     fn writeLogin_1_21_5(packet: wire_1_21_5.play.toClient.packet_login.Writer, selected: *const sessions.Protocol, login: minecraft.Login, secure: bool) ![]u8 {
-        return writeLoginBody(packet, selected, login, secure, false);
+        return writeLoginBody(packet, selected, login, secure, false, false);
     }
 
     fn writeLogin_26_2(packet: wire_26_2.play.toClient.packet_login.Writer, selected: *const sessions.Protocol, login: minecraft.Login, secure: bool) ![]u8 {
-        return writeLoginBody(packet, selected, login, secure, true);
+        return writeLoginBody(packet, selected, login, secure, true, false);
+    }
+
+    /// From 26.3 the game modes are varints and where the player died is a GlobalPos.
+    fn writeLogin_26_3(packet: wire_26_3.play.toClient.packet_login.Writer, selected: *const sessions.Protocol, login: minecraft.Login, secure: bool) ![]u8 {
+        return writeLoginBody(packet, selected, login, secure, true, true);
     }
 
     /// A player Mojang vouched for is told the server is in online mode, which 26.2 clients wait for
     /// before they make a chat key, and that it takes only signed chat.
-    fn writeLoginBody(packet: anytype, selected: *const sessions.Protocol, login: minecraft.Login, secure: bool, comptime online_mode: bool) ![]u8 {
+    fn writeLoginBody(packet: anytype, selected: *const sessions.Protocol, login: minecraft.Login, secure: bool, comptime online_mode: bool, comptime global_pos: bool) ![]u8 {
         const dimension = try selected.registryId("minecraft:dimension_type", login.dimension_type);
         const entity = try packet.playerId(login.entity_id);
         const hardcore = try entity.hardcore(false);
@@ -1115,17 +1198,24 @@ pub const Players = struct {
         // CommonPlayerSpawnInfo, as respawns carry it too.
         const named = try (try (try crafting.dimensionType(dimension)).dimension(login.world_name)).seed(login.hashed_seed);
         var death = try (try (try (try (try named.gameType(login.gamemode)).previousGameType(-1)).isDebug(false)).isFlat(false)).lastDeathLocation();
-        const world_done = try (try (try death.advance(try writeDeath(try death.begin(), login.death))).portalCooldown(0)).seaLevel(login.sea_level);
+        const world_done = try (try (try death.advance(try writeDeath(try death.begin(), login.death, global_pos))).portalCooldown(0)).seaLevel(login.sea_level);
         const chat_policy = if (comptime online_mode) try world_done.onlineMode(secure) else world_done;
         return (try chat_policy.enforcesSecureChat(secure)).finish();
     }
 
-    fn writeRespawn(packet: wire_1_21_5.play.toClient.packet_respawn.Writer, selected: *const sessions.Protocol, dimension_name: []const u8, world_name: []const u8, mode: i8, keep_data: u8, death: ?minecraft.GlobalPosition) ![]u8 {
-        const dimension = try selected.registryId("minecraft:dimension_type", dimension_name);
-        const named = try (try (try packet.dimensionType(dimension)).dimension(world_name)).seed(0);
-        var last_death = try (try (try (try (try named.gameType(mode)).previousGameType(-1)).isDebug(false)).isFlat(false)).lastDeathLocation();
-        const placed = try (try (try last_death.advance(try writeDeath(try last_death.begin(), death))).portalCooldown(0)).seaLevel(63);
-        return (try placed.dataToKeep(@bitCast(keep_data))).finish();
+    const writeRespawn = .{ Respawn(wire_1_21_5, false).write, Respawn(wire_26_3, true).write };
+
+    /// From 26.3 the game modes are varints and where the player died is a GlobalPos.
+    fn Respawn(comptime layout: type, comptime global_pos: bool) type {
+        return struct {
+            fn write(packet: layout.play.toClient.packet_respawn.Writer, selected: *const sessions.Protocol, dimension_name: []const u8, world_name: []const u8, mode: i8, keep_data: u8, death: ?minecraft.GlobalPosition) ![]u8 {
+                const dimension = try selected.registryId("minecraft:dimension_type", dimension_name);
+                const named = try (try (try packet.dimensionType(dimension)).dimension(world_name)).seed(0);
+                var last_death = try (try (try (try (try named.gameType(mode)).previousGameType(-1)).isDebug(false)).isFlat(false)).lastDeathLocation();
+                const placed = try (try (try last_death.advance(try writeDeath(try last_death.begin(), death, global_pos))).portalCooldown(0)).seaLevel(63);
+                return (try placed.dataToKeep(@bitCast(keep_data))).finish();
+            }
+        };
     }
 
     /// A profile's properties: its textures, when it has them, as login success and player info
@@ -1161,11 +1251,17 @@ pub const Players = struct {
     }
 
     /// CommonPlayerSpawnInfo.lastDeathLocation: the world and block, or nothing.
-    fn writeDeath(choice: anytype, death: ?minecraft.GlobalPosition) !@TypeOf(choice).Done {
+    fn writeDeath(choice: anytype, death: ?minecraft.GlobalPosition, comptime global_pos: bool) !@TypeOf(choice).Done {
         const where = death orelse return choice.none();
         var present = try choice.some();
+        if (comptime global_pos) return present.advance(try minecraft_packets.nested(.{writeGlobalPos}).write(try present.begin(), where));
         const named = try (try present.begin()).dimension(where.world);
         return present.advance(try named.pos(.{ .x = where.at[0], .y = @intCast(where.at[1]), .z = where.at[2] }));
+    }
+
+    /// GlobalPos: the world and the block, written in place before 26.3.
+    fn writeGlobalPos(packet: wire_1_21_5.GlobalPos.Writer, where: minecraft.GlobalPosition) !wire_1_21_5.GlobalPos.Writer.Done {
+        return (try packet.dimension(where.world)).pos(.{ .x = where.at[0], .y = @intCast(where.at[1]), .z = where.at[2] });
     }
 
     pub fn find(self: *Players, uuid: u128) ?*Player {

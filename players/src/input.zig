@@ -34,6 +34,11 @@ pub const Input = struct {
         };
 
         @memset(self.rejected, 0);
+        // Each release unrolls two loops over its serverbound packets.
+        comptime var branches: usize = 1_000;
+        inline for (protocols.implementations) |Version|
+            branches += 2 * 8 * @typeInfo(Version.Protocol.play.toServer.PacketName).@"enum".field_names.len;
+        @setEvalBranchQuota(branches);
         inline for (protocols.implementations, 0..) |Version, index| {
             const Packet = Version.Protocol.play.toServer;
             var maximum: usize = 0;

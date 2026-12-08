@@ -44,7 +44,7 @@ final class ItemsFixture extends Fixture {
         if (r.tick - phaseStarted > 600) { client.fail("items_timeout_stage_" + phase); return; }
         if (phase == Phase.HAND_MINED && r.peer.equals("bob")) {
             for (var player : game.level.players()) {
-                if (player.getName().getString().equals("alice") && player.swinging && !sawMiningSwing) {
+                if (player.getName().getString().equals("alice") && PlayerApi.swinging(player) && !sawMiningSwing) {
                     if (!client.screenshot("survival_mining_swing").done()) return;
                     sawMiningSwing = true;
                     client.event("survival_mining_swing_observed", "entity", player.getId());
@@ -131,8 +131,7 @@ final class ItemsFixture extends Fixture {
         var second = new BlockPos(5, 65, -2);
         if (phase == Phase.MINING_READY && game.level.getBlockState(first).is(net.minecraft.world.level.block.Blocks.STONE)) {
             if (r.peer.equals("alice")) {
-                org.lwjgl.glfw.GLFW.glfwFocusWindow(ClientApi.window(game));
-                game.mouseHandler.grabMouse();
+                MouseApi.grab(game);
                 if (!game.mouseHandler.isMouseGrabbed()) return;
                 game.options.keyAttack.setDown(false);
             }

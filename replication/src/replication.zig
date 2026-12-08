@@ -782,15 +782,15 @@ pub const Replication = struct {
                     start = stop;
                     const result = switch (phase) {
                         .movement => if (absolute)
-                            players.deps.packets.fanout(writePosition, recipients[0..count], .{ entity_id, subject.position, minecraft.Position{ .x = 0, .y = 0, .z = 0 }, subject.rotation, subject.on_ground }, 128, deliveries[0..count])
+                            players.deps.packets.fanout(entity_sync.write_sync, recipients[0..count], .{ entity_id, [3]f64{ subject.position.x, subject.position.y, subject.position.z }, [3]f64{ 0, 0, 0 }, subject.rotation.yaw, subject.rotation.pitch, subject.on_ground }, 128, deliveries[0..count])
                         else switch (key.move) {
-                            .both => players.deps.packets.fanout(writeMove, recipients[0..count], .{
-                                entity_id, @as(i16, @intCast(position[0] - key.baseline[0])), @as(i16, @intCast(position[1] - key.baseline[1])), @as(i16, @intCast(position[2] - key.baseline[2])), yaw, pitch, subject.on_ground,
+                            .both => players.deps.packets.fanout(entity_sync.write_move_look, recipients[0..count], .{
+                                entity_id, [3]i16{ @as(i16, @intCast(position[0] - key.baseline[0])), @as(i16, @intCast(position[1] - key.baseline[1])), @as(i16, @intCast(position[2] - key.baseline[2])) }, yaw, pitch, subject.on_ground,
                             }, 32, deliveries[0..count]),
-                            .position => players.deps.packets.fanout(writeShift, recipients[0..count], .{
-                                entity_id, @as(i16, @intCast(position[0] - key.baseline[0])), @as(i16, @intCast(position[1] - key.baseline[1])), @as(i16, @intCast(position[2] - key.baseline[2])), subject.on_ground,
+                            .position => players.deps.packets.fanout(entity_sync.write_relative, recipients[0..count], .{
+                                entity_id, [3]i16{ @as(i16, @intCast(position[0] - key.baseline[0])), @as(i16, @intCast(position[1] - key.baseline[1])), @as(i16, @intCast(position[2] - key.baseline[2])) }, subject.on_ground,
                             }, 32, deliveries[0..count]),
-                            .look => players.deps.packets.fanout(writeLook, recipients[0..count], .{ entity_id, yaw, pitch, subject.on_ground }, 32, deliveries[0..count]),
+                            .look => players.deps.packets.fanout(entity_sync.write_look, recipients[0..count], .{ entity_id, yaw, pitch, subject.on_ground }, 32, deliveries[0..count]),
                         },
                         .head => players.deps.packets.fanout(writeHeadRotation, recipients[0..count], .{ entity_id, yaw }, 16, deliveries[0..count]),
                         .flags => players.deps.packets.fanout(writeFlags, recipients[0..count], .{ entity_id, self.subjects[index].flags, &players.records[index].effect_look }, flags_bytes, deliveries[0..count]),
@@ -851,15 +851,15 @@ pub const Replication = struct {
                     if (phase_needed) {
                         const receipt = switch (phase) {
                             .movement => if (!relative(position, common.value.position))
-                                players.deps.packets.broadcast(&self.broadcast, writePosition, excluded, required, .{ entity_id, subject.position, minecraft.Position{ .x = 0, .y = 0, .z = 0 }, subject.rotation, subject.on_ground }, 128)
+                                players.deps.packets.broadcast(&self.broadcast, entity_sync.write_sync, excluded, required, .{ entity_id, [3]f64{ subject.position.x, subject.position.y, subject.position.z }, [3]f64{ 0, 0, 0 }, subject.rotation.yaw, subject.rotation.pitch, subject.on_ground }, 128)
                             else switch (Move.of(position, yaw, pitch, common.value)) {
-                                .both => players.deps.packets.broadcast(&self.broadcast, writeMove, excluded, required, .{
-                                    entity_id, @as(i16, @intCast(position[0] - common.value.position[0])), @as(i16, @intCast(position[1] - common.value.position[1])), @as(i16, @intCast(position[2] - common.value.position[2])), yaw, pitch, subject.on_ground,
+                                .both => players.deps.packets.broadcast(&self.broadcast, entity_sync.write_move_look, excluded, required, .{
+                                    entity_id, [3]i16{ @as(i16, @intCast(position[0] - common.value.position[0])), @as(i16, @intCast(position[1] - common.value.position[1])), @as(i16, @intCast(position[2] - common.value.position[2])) }, yaw, pitch, subject.on_ground,
                                 }, 32),
-                                .position => players.deps.packets.broadcast(&self.broadcast, writeShift, excluded, required, .{
-                                    entity_id, @as(i16, @intCast(position[0] - common.value.position[0])), @as(i16, @intCast(position[1] - common.value.position[1])), @as(i16, @intCast(position[2] - common.value.position[2])), subject.on_ground,
+                                .position => players.deps.packets.broadcast(&self.broadcast, entity_sync.write_relative, excluded, required, .{
+                                    entity_id, [3]i16{ @as(i16, @intCast(position[0] - common.value.position[0])), @as(i16, @intCast(position[1] - common.value.position[1])), @as(i16, @intCast(position[2] - common.value.position[2])) }, subject.on_ground,
                                 }, 32),
-                                .look => players.deps.packets.broadcast(&self.broadcast, writeLook, excluded, required, .{ entity_id, yaw, pitch, subject.on_ground }, 32),
+                                .look => players.deps.packets.broadcast(&self.broadcast, entity_sync.write_look, excluded, required, .{ entity_id, yaw, pitch, subject.on_ground }, 32),
                             },
                             .head => players.deps.packets.broadcast(&self.broadcast, writeHeadRotation, excluded, required, .{ entity_id, yaw }, 16),
                             .flags => players.deps.packets.broadcast(&self.broadcast, writeFlags, excluded, required, .{ entity_id, self.subjects[index].flags, &players.records[index].effect_look }, flags_bytes),
@@ -1077,14 +1077,6 @@ pub const Replication = struct {
         return (try entry.finish()).finish();
     }
 
-    fn writePosition(packet: wire_1_21_5.play.toClient.packet_entity_position_sync.Writer, entity_id: i32, at: minecraft.Position, motion: minecraft.Position, rotation: minecraft.Rotation, on_ground: bool) ![]u8 {
-        var place = try (try packet.id(entity_id)).position();
-        const placed = try place.advance(try packets.nested(.{Players.writeVec3}).write(try place.begin(), .{ at.x, at.y, at.z }));
-        var delta = try placed.deltaMovement();
-        const moved = try delta.advance(try packets.nested(.{Players.writeVec3}).write(try delta.begin(), .{ motion.x, motion.y, motion.z }));
-        return (try (try (try moved.yRot(rotation.yaw)).xRot(rotation.pitch)).onGround(on_ground)).finish();
-    }
-
     fn writeInfo(packet: wire_1_21_5.play.toClient.packet_player_info_update.Writer, uuid: u128, mode: minecraft.GameMode, is_listed: bool) ![]u8 {
         const action = try packet.actions(.{ .update_game_mode = true, .update_listed = true });
         var entries = try action.entries(1);
@@ -1138,26 +1130,6 @@ pub const Replication = struct {
         const players = try packet.profileIds(1);
         const entry = try players.element(uuid);
         return (try entry.finish()).finish();
-    }
-
-    fn writeMove(packet: wire_1_21_5.play.toClient.packet_move_entity_pos_rot.Writer, entity_id: i32, dx: i16, dy: i16, dz: i16, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
-        const entity = try packet.entityId(entity_id);
-        const x = try entity.xa(dx);
-        const y = try x.ya(dy);
-        const z = try y.za(dz);
-        const facing = try z.yRot(yaw);
-        return (try (try facing.xRot(pitch)).onGround(on_ground)).finish();
-    }
-
-    fn writeShift(packet: wire_1_21_5.play.toClient.packet_move_entity_pos.Writer, entity_id: i32, dx: i16, dy: i16, dz: i16, on_ground: bool) ![]u8 {
-        const entity = try packet.entityId(entity_id);
-        const x = try entity.xa(dx);
-        const y = try x.ya(dy);
-        return (try (try y.za(dz)).onGround(on_ground)).finish();
-    }
-
-    fn writeLook(packet: wire_1_21_5.play.toClient.packet_move_entity_rot.Writer, entity_id: i32, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
-        return (try (try (try (try packet.entityId(entity_id)).yRot(yaw)).xRot(pitch)).onGround(on_ground)).finish();
     }
 
     fn writeHeadRotation(packet: wire_1_21_5.play.toClient.packet_rotate_head.Writer, entity_id: i32, yaw: i8) ![]u8 {

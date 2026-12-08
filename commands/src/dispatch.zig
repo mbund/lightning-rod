@@ -4,6 +4,7 @@ const wire_1_21_5 = @import("wire_1_21_5");
 const wire_1_21_11 = @import("wire_1_21_11");
 const wire_26_1 = @import("wire_26_1");
 const wire_26_2 = @import("wire_26_2");
+const wire_26_3 = @import("wire_26_3");
 const commands = @import("commands.zig");
 const sessions = @import("sessions");
 const packets = @import("minecraft_packets");
@@ -316,7 +317,7 @@ pub const CommandDispatch = struct {
         reply.chat.system(reply.handle, text);
     }
 
-    const writeTree = .{ writeTree_1_21_5, writeTree_1_21_6, writeTree_26_2 };
+    const writeTree = .{ writeTree_1_21_5, writeTree_1_21_6, writeTree_26_2, writeTree_26_3 };
 
     // 1.21.6 added minecraft:hex_color ahead of minecraft:message, which moved it from 19 to 20.
     fn writeTree_1_21_5(packet: wire_1_21_5.play.toClient.packet_commands.Writer, tree: *const commands.Commands, visible: []const bool) ![]u8 {
@@ -329,6 +330,11 @@ pub const CommandDispatch = struct {
 
     // 26.2 named minecraft:color minecraft:team_color, at the same place.
     fn writeTree_26_2(packet: wire_26_2.play.toClient.packet_commands.Writer, tree: *const commands.Commands, visible: []const bool) ![]u8 {
+        return commands.wire.treePacket(packet, tree, visible, 20);
+    }
+
+    // 26.3 added parsers after minecraft:message, which stays at 20.
+    fn writeTree_26_3(packet: wire_26_3.play.toClient.packet_commands.Writer, tree: *const commands.Commands, visible: []const bool) ![]u8 {
         return commands.wire.treePacket(packet, tree, visible, 20);
     }
 

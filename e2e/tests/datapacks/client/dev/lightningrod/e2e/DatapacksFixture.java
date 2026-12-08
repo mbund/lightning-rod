@@ -1,10 +1,8 @@
 package dev.lightningrod.e2e;
 
 import net.minecraft.client.Minecraft;
-import dev.lightningrod.e2e.mixin.MouseHandlerAccessor;
 import net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback;
 import net.minecraft.network.chat.Component;
-import org.lwjgl.glfw.GLFW;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
@@ -253,10 +251,7 @@ final class DatapacksFixture extends Fixture {
 
     private boolean hoverAt(Minecraft game, double x, double y, ItemStack item, String label) {
         if (!label.equals(hoverLabel)) { hoverLabel = label; tooltipItem = ItemStack.EMPTY; }
-        var screen = GuiApi.screen(game);
-        int[] width = new int[1], height = new int[1];
-        GLFW.glfwGetWindowSize(ClientApi.window(game), width, height);
-        ((MouseHandlerAccessor)game.mouseHandler).lightningRod$move(ClientApi.window(game), x * width[0] / screen.width, y * height[0] / screen.height);
+        MouseApi.hover(game, x, y);
         if (item.isEmpty() || !ItemStack.isSameItemSameComponents(tooltipItem, item)) return false;
         return client.screenshot(label).done();
     }

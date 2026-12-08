@@ -11,6 +11,7 @@ const std = @import("std");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const metrics = @import("metrics");
 const wire_1_21_5 = @import("wire_1_21_5");
+const wire_26_3 = @import("wire_26_3");
 const packets = @import("minecraft_packets");
 const block_changes = @import("terrain").block_changes;
 const block_actions = @import("block_actions.zig");
@@ -160,7 +161,11 @@ pub const Mining = struct {
             .loot_scratch = .init(try allocator.alloc(u8, configuration.loot_scratch_bytes)),
         };
         try deps.players.observeDig(self, onDig);
-        try deps.input.on(.swing, self, onSwing);
+        inline for (packets.protocols.implementations) |Version| {
+            const Serverbound = Version.Protocol.play.toServer.PacketName;
+            if (@hasField(Serverbound, "swing")) try deps.input.onVersion(Version, .swing, self, onSwing);
+            if (@hasField(Serverbound, "punch")) try deps.input.onVersion(Version, .punch, self, onPunch);
+        }
         try deps.player_ticks.on(.entity, .init(Mining, self, turn));
         try deps.player_ticks.on(.after_entities, .init(Mining, self, afterEntities));
         return self;
@@ -179,6 +184,17 @@ pub const Mining = struct {
     fn onSwing(self: *Mining, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_swing.Reader) !void {
         const hand, const done = body.hand() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
+        self.swing(handle, if (hand == 0) Players.Animation.swing_main_hand else Players.Animation.swing_off_hand);
+    }
+
+    /// From 26.3 handlePunch, which swings the main hand.
+    fn onPunch(self: *Mining, handle: sessions.Handle, body: wire_26_3.play.toServer.packet_punch.Reader) !void {
+        body.finish() catch return error.InvalidPacket;
+        self.swing(handle, Players.Animation.swing_main_hand);
+    }
+
+    /// LivingEntity.swing: whoever sees the player sees its arm swing.
+    fn swing(self: *Mining, handle: sessions.Handle, animation: u8) void {
         const players = self.deps.players;
         const player = players.records[handle.index];
         if (player.stage != .ready) return;
@@ -196,7 +212,7 @@ pub const Mining = struct {
             targets[count] = .{ .handle = recipient, .protocol = observer.protocol };
             count += 1;
         }
-        players.deps.packets.fanout(writeAnimation, targets[0..count], .{ @as(i32, @intCast(handle.index + 1)), @as(u8, if (hand == 0) 0 else 3) }, 2048, deliveries[0..count]) catch |err|
+        players.deps.packets.fanout(Players.write_swing, targets[0..count], .{ @as(i32, @intCast(handle.index + 1)), animation }, 2048, deliveries[0..count]) catch |err|
             std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
     }
 
@@ -639,10 +655,6 @@ pub const Mining = struct {
                 if (if (wanted) view.current.view().contains(other) else !view.watchers.view().contains(other)) view.pending.remove(other);
             }
         }
-    }
-
-    fn writeAnimation(packet: wire_1_21_5.play.toClient.packet_animate.Writer, entity: i32, animation: u8) ![]u8 {
-        return (try (try packet.id(entity)).action(@bitCast(animation))).finish();
     }
 
     fn writeWorldEvent(cursor: wire_1_21_5.play.toClient.packet_level_event.Writer, mapping: packets.Registry, position: minecraft.BlockPosition, block: u32) ![]u8 {

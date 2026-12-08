@@ -5,5 +5,6 @@
   {"release": "1.21.9", "api": "input", "fabric": "0.134.1+1.21.9"},
   {"release": "1.21.11", "api": "network", "fabric": "0.141.6+1.21.11"},
   {"release": "26.1", "api": "modern", "fabric": "0.145.1+26.1"},
-  {"release": "26.2", "api": "current", "fabric": "0.161.0+26.2"}
+  {"release": "26.2", "api": "current", "fabric": "0.161.0+26.2"},
+  {"release": "26.3", "api": "record", "fabric": "0.169.0+26.3"}
 ]

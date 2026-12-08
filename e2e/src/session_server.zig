@@ -92,6 +92,12 @@ pub const SessionServer = struct {
             return request.respond(json, .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
         }
         const json_headers: []const std.http.Header = &.{.{ .name = "content-type", .value = "application/json" }};
+        // Clients from 26.3 (authlib 10) ask where each service lives before calling it.
+        if (request.head.method == .GET and std.mem.eql(u8, target, discovery_path)) {
+            var response: [2048]u8 = undefined;
+            const json = try std.fmt.bufPrint(&response, discovery, .{ .host = self.host() });
+            return request.respond(json, .{ .extra_headers = json_headers });
+        }
         // The keys clients check chat keys with, in place of Mojang's.
         if (request.head.method == .GET and std.mem.eql(u8, target, "/publickeys"))
             return request.respond(chat_keys.services, .{ .extra_headers = json_headers });
@@ -112,6 +118,18 @@ pub const SessionServer = struct {
         }
         return request.respond("", .{ .status = .not_found });
     }
+
+    pub const discovery_path = "/discovery";
+
+    /// The services above under the names authlib 10 looks them up by. Any environment but
+    /// "offline" counts as available.
+    const discovery =
+        \\{{"environment":"e2e","product":"minecraft","discovery":{{"product":"minecraft",
+        \\"authentication":{{"endpoints":{{"getPublicKeys":{{"uri":"{[host]s}/publickeys"}}}}}},
+        \\"session":{{"endpoints":{{"join":{{"uri":"{[host]s}/session/minecraft/join"}},"verify":{{"uri":"{[host]s}/session/minecraft/hasJoined"}},"getProfileById":{{"uri":"{[host]s}/session/minecraft/profile/{{profileId}}"}}}}}},
+        \\"player":{{"endpoints":{{"getAttributes":{{"uri":"{[host]s}/player/attributes"}},"getBlocklist":{{"uri":"{[host]s}/privacy/blocklist"}},"getCertificates":{{"uri":"{[host]s}/player/certificates"}}}}}},
+        \\"profiles":{{"endpoints":{{}}}},"telemetry":{{"endpoints":{{}}}}}}}}
+    ;
 
     const attributes =
         \\{"privileges":{"onlineChat":{"enabled":true},"multiplayerServer":{"enabled":true},"multiplayerRealms":{"enabled":false},"telemetry":{"enabled":false},"optionalTelemetry":{"enabled":false}},"profanityFilterPreferences":{"profanityFilterOn":false}}
@@ -194,4 +212,33 @@ test "answers whether a player joined with the hash they gave" {
     try std.testing.expectEqual(std.http.Status.no_content, unknown.status);
     const rejected = try client.fetch(.{ .location = .{ .url = try std.fmt.bufPrint(&url, "{s}/session/minecraft/hasJoined?username=mallory&serverId=-7c9d", .{server.host()}) } });
     try std.testing.expectEqual(std.http.Status.no_content, rejected.status);
+}
+
+test "tells authlib 10 where each service lives" {
+    const io = std.testing.io;
+    var server: SessionServer = undefined;
+    try server.start(io);
+    defer server.stop();
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var url: [256]u8 = undefined;
+    var body: [2048]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&body);
+    const response = try client.fetch(.{ .location = .{ .url = try std.fmt.bufPrint(&url, "{s}{s}", .{ server.host(), SessionServer.discovery_path }) }, .response_writer = &writer });
+    try std.testing.expectEqual(std.http.Status.ok, response.status);
+
+    const Endpoint = struct { uri: []const u8 };
+    const Discovery = struct {
+        environment: []const u8,
+        discovery: struct {
+            session: struct { endpoints: struct { join: Endpoint, verify: Endpoint, getProfileById: Endpoint } },
+            player: struct { endpoints: struct { getCertificates: Endpoint } },
+        },
+    };
+    const parsed = try std.json.parseFromSlice(Discovery, std.testing.allocator, writer.buffered(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expect(!std.mem.eql(u8, parsed.value.environment, "offline"));
+    const join = parsed.value.discovery.session.endpoints.join.uri;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&url, "{s}/session/minecraft/join", .{server.host()}), join);
+    try std.testing.expect(std.mem.endsWith(u8, parsed.value.discovery.session.endpoints.getProfileById.uri, "/{profileId}"));
 }

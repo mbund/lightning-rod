@@ -14,6 +14,7 @@ const sessions = @import("sessions");
 const support = @import("protocol_support");
 const wire_1_21_5 = @import("wire_1_21_5");
 const wire_26_1 = @import("wire_26_1");
+const wire_26_3 = @import("wire_26_3");
 const lightning_rod = @import("lightning_rod");
 const lighting = @import("lighting.zig");
 const worlds = @import("worlds");
@@ -158,7 +159,8 @@ pub const Workspace = struct {
             .number = Version.protocol_number,
             .fluids = comptime switch (sessions.packet_api.select(Version, write)) {
                 0 => false,
-                1 => true,
+                // 26.3 writes its light masks apart, which no cached frame holds.
+                1, 2 => true,
                 else => @compileError("Chunk delivery layout needs a distinct encoding identity"),
             },
             .registry = packets.Registry.forVersion(Version),
@@ -922,7 +924,7 @@ pub const Delivery = struct {
     }
 };
 
-pub const write = .{ writeLegacy, writeFluidCount };
+pub const write = .{ writeLegacy, writeFluidCount, writeByteMasks };
 
 fn deliverySpace(cache: *const delivery_cache.Workspace) error{ DeliveryDeferred, DeliveryRecordTooLarge } {
     return if (cache.used == 0) error.DeliveryRecordTooLarge else error.DeliveryDeferred;
@@ -944,17 +946,22 @@ fn storedHeightmap(chunk: Chunk) ?chunks.Light.Heightmap {
     return heightmap;
 }
 
-pub const write_delivery = .{ writeLegacyDelivery, writeFluidDelivery };
+pub const write_delivery = .{ writeLegacyDelivery, writeFluidDelivery, writeByteMaskDelivery };
 
 fn writeLegacyDelivery(packet: wire_1_21_5.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Delivery, protocol: *const sessions.Protocol) ![]u8 {
-    return encodeDelivery(packet._cursor, registry, prepared, protocol, false);
+    return encodeDelivery(packet._cursor, registry, prepared, protocol, false, .longs);
 }
 
 fn writeFluidDelivery(packet: wire_26_1.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Delivery, protocol: *const sessions.Protocol) ![]u8 {
-    return encodeDelivery(packet._cursor, registry, prepared, protocol, true);
+    return encodeDelivery(packet._cursor, registry, prepared, protocol, true, .longs);
 }
 
-fn encodeDelivery(cursor: support.cursor.State(.write), registry: packets.Registry, delivery: *const Delivery, protocol: *const sessions.Protocol, comptime fluids: bool) ![]u8 {
+/// 26.3 writes the light masks as bytes.
+fn writeByteMaskDelivery(packet: wire_26_3.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Delivery, protocol: *const sessions.Protocol) ![]u8 {
+    return encodeDelivery(packet._cursor, registry, prepared, protocol, true, .bytes);
+}
+
+fn encodeDelivery(cursor: support.cursor.State(.write), registry: packets.Registry, delivery: *const Delivery, protocol: *const sessions.Protocol, comptime fluids: bool, comptime masks: lighting.Masks) ![]u8 {
     assert(delivery.owner.active and delivery.owner.generation == delivery.generation);
     const prepared = &delivery.packet;
     const chunk = prepared.chunk;
@@ -990,7 +997,7 @@ fn encodeDelivery(cursor: support.cursor.State(.write), registry: packets.Regist
     try writeSectionEntities(writer, prepared, protocol, mapping);
     var light = chunk.light;
     light.disclosure &= chunk.disclosure;
-    try light.writeFragments(stream, workspace.uniform_light);
+    try light.writeFragments(stream, workspace.uniform_light, masks);
     assert(stream.count() <= prepared.maximum_size);
     return stream.finish();
 }
@@ -1115,15 +1122,19 @@ fn writeUniformBlock(writer: *std.Io.Writer, registry: packets.Registry, state: 
 }
 
 fn writeLegacy(packet: wire_1_21_5.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
-    return encode(packet._cursor, registry, prepared, protocol, false);
+    return encode(packet._cursor, registry, prepared, protocol, false, .longs);
 }
 
 fn writeFluidCount(packet: wire_26_1.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
-    return encode(packet._cursor, registry, prepared, protocol, true);
+    return encode(packet._cursor, registry, prepared, protocol, true, .longs);
+}
+
+fn writeByteMasks(packet: wire_26_3.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
+    return encode(packet._cursor, registry, prepared, protocol, true, .bytes);
 }
 
 // The schema exposes chunkData as opaque bytes, so section encoding must handle the 26.1 fluid count.
-fn encode(cursor: support.cursor.State(.write), registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol, comptime write_fluid_count: bool) ![]u8 {
+fn encode(cursor: support.cursor.State(.write), registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol, comptime write_fluid_count: bool, comptime masks: lighting.Masks) ![]u8 {
     const chunk = prepared.chunk;
     assert(chunk.workspace.preparation == prepared.preparation);
     const x = chunk.x;
@@ -1318,7 +1329,7 @@ fn encode(cursor: support.cursor.State(.write), registry: packets.Registry, prep
     }
     var light = chunk.light;
     light.disclosure &= chunk.disclosure;
-    try light.write(writer);
+    try light.write(writer, masks);
     assert(writer.end <= prepared.maximum_size);
     return output[0..writer.end];
 }
@@ -1621,10 +1632,10 @@ test "baked terrain produces identical packets through both section layouts and 
         }
         inline for (.{ false, true }) |fluids| for ([_]u32{ 0, 1 }) |disclosure| for ([_]u32{ 0, disclosure }) |frontier| {
             var chunk: Chunk = .{ .x = -17, .z = 33, .sections = .{ .loaded = &loaded }, .biome = biome, .minimum_section = 0, .workspace = native_workspace, .light = .{ .source = .{ .stored = &view }, .count = 3, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 1 }, .disclosure = disclosure, .biome_disclosure = disclosure, .frontier = frontier };
-            const expected = try encode(.init(loaded_output), registry, &(try native_workspace.prepare(chunk)), &protocol, fluids);
+            const expected = try encode(.init(loaded_output), registry, &(try native_workspace.prepare(chunk)), &protocol, fluids, .longs);
             chunk.sections = .{ .baked = .{ .view = &view } };
             chunk.workspace = baked_workspace;
-            const actual = try encode(.init(baked_output), registry, &(try baked_workspace.prepare(chunk)), &protocol, fluids);
+            const actual = try encode(.init(baked_output), registry, &(try baked_workspace.prepare(chunk)), &protocol, fluids, .longs);
             try std.testing.expectEqualSlices(u8, expected, actual);
             const prepared = try baked_workspace.prepare(chunk);
             if (frontier != 0) {
@@ -1632,7 +1643,7 @@ test "baked terrain produces identical packets through both section layouts and 
                 try std.testing.expectEqual(@as(u16, 0), baked_workspace.summaryAt(0).state.block_entities);
             }
             const compiled = try baked_workspace.prepareDelivery(caches[@intFromBool(fluids)], chunk);
-            const delivery_bytes = try encodeDelivery(.init(wire_output), registry, &compiled, &protocol, fluids);
+            const delivery_bytes = try encodeDelivery(.init(wire_output), registry, &compiled, &protocol, fluids, .longs);
             const delivered = try inflater.decode(delivery_bytes, inflated_output);
             try std.testing.expectEqualSlices(u8, expected, delivered);
         };
@@ -1677,9 +1688,9 @@ test "baked frames from different places keep their own section summaries in one
     // the workspace learned about the first must not stand for the second.
     for (&views) |*view| {
         var chunk: Chunk = .{ .x = -17, .z = 33, .sections = .{ .baked = .{ .view = view } }, .biome = biome, .minimum_section = 0, .workspace = workspace, .light = .{ .source = .{ .stored = view }, .count = 3, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 1 }, .disclosure = 1, .biome_disclosure = 1 };
-        const shared = try encode(.init(actual), registry, &(try workspace.prepare(chunk)), &protocol, false);
+        const shared = try encode(.init(actual), registry, &(try workspace.prepare(chunk)), &protocol, false, .longs);
         chunk.workspace = try Workspace.init(allocator, 1 << 20, &.{.{ .number = 0 }}, try testBlocks(allocator));
-        const alone = try encode(.init(expected), registry, &(try chunk.workspace.prepare(chunk)), &protocol, false);
+        const alone = try encode(.init(expected), registry, &(try chunk.workspace.prepare(chunk)), &protocol, false, .longs);
         try std.testing.expectEqualSlices(u8, alone, shared);
     }
 }
@@ -1728,9 +1739,9 @@ test "uniform section runs preserve biomes counts and every wire layout" {
             chunk.disclosure = disclosure;
             chunk.biome_disclosure = disclosure;
             for (&sections, &cells) |*section, *values| section.biomes = .{ .values = values };
-            const expected = try encode(.init(expected_bytes), registry, &(try workspace.prepare(chunk)), &protocol, fluids);
+            const expected = try encode(.init(expected_bytes), registry, &(try workspace.prepare(chunk)), &protocol, fluids, .longs);
             for (&sections, &cells) |*section, *values| section.biomes = .{ .constant = values[0] };
-            const actual = try encode(.init(actual_bytes), registry, &(try workspace.prepare(chunk)), &protocol, fluids);
+            const actual = try encode(.init(actual_bytes), registry, &(try workspace.prepare(chunk)), &protocol, fluids, .longs);
             try std.testing.expectEqualSlices(u8, expected, actual);
             if (run == sections.len) for (&sections) |*section| {
                 section.biomes = null;
@@ -1795,15 +1806,15 @@ test "section summaries invalidate on edits and slot reuse and recover after err
         .light = snapshot.data(),
     };
     var short: [640]u8 = undefined;
-    try std.testing.expectError(error.WriteFailed, encode(.init(&short), registry, &(try column.workspace.prepare(column)), &protocol, true));
+    try std.testing.expectError(error.WriteFailed, encode(.init(&short), registry, &(try column.workspace.prepare(column)), &protocol, true, .longs));
     for (workspace.palette_indices) |index| try std.testing.expectEqual(std.math.maxInt(u16), index);
     var reused: [32 * 1024]u8 = undefined;
     var fresh: [32 * 1024]u8 = undefined;
     inline for (.{ false, true }) |fluid_count| {
         column.workspace = workspace;
-        const actual = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, fluid_count);
+        const actual = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, fluid_count, .longs);
         column.workspace = try Workspace.init(arena.allocator(), 1 << 20, &.{.{ .number = 0 }}, try testBlocks(arena.allocator()));
-        const expected = try encode(.init(&fresh), registry, &(try column.workspace.prepare(column)), &protocol, fluid_count);
+        const expected = try encode(.init(&fresh), registry, &(try column.workspace.prepare(column)), &protocol, fluid_count, .longs);
         try std.testing.expectEqualSlices(u8, expected, actual);
     }
     const revision = workspace.summaries[0].state.stamp;
@@ -1848,7 +1859,7 @@ test "section summaries invalidate on edits and slot reuse and recover after err
     column.workspace = workspace;
     column.disclosure = 0;
     column.concealment = 1;
-    const concealed = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, true);
+    const concealed = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, true, .longs);
     var reader = std.Io.Reader.fixed(concealed);
     _ = try reader.take(8);
     try std.testing.expectEqual(@as(u32, 2), try readVarint(&reader));
@@ -1878,7 +1889,7 @@ test "section summaries invalidate on edits and slot reuse and recover after err
     concealed_sections[0].stamp.revision += 1;
     column.light.coverage = 0;
     column.light.disclosure = 0;
-    _ = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, true);
+    _ = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, true, .longs);
 }
 
 fn prepareSnapshot(snapshot: *lighting.Workspace, terrain: *chunks.Chunks, dimension: worlds.Worlds.Dimension, x: i32) !void {

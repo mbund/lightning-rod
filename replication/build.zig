@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
     module.addImport("wire_1_21_9", b.dependency("protocol_1_21_9", .{ .target = target, .optimize = optimize }).module("wire"));
     module.addImport("wire_26_1", b.dependency("protocol_26_1", .{ .target = target, .optimize = optimize }).module("wire"));
     module.addImport("wire_26_2", b.dependency("protocol_26_2", .{ .target = target, .optimize = optimize }).module("wire"));
+    module.addImport("wire_26_3", b.dependency("protocol_26_3", .{ .target = target, .optimize = optimize }).module("wire"));
     module.addImport("protocol_support", b.dependency("protocol_support", .{ .target = target, .optimize = optimize }).module("encoding"));
 
     // Standalone development selects every supported release, as a server does by default,

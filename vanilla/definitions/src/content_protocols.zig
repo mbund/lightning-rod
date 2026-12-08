@@ -44,7 +44,9 @@ pub fn configure(registries: *const Registries, presentations: []const Registrie
         var changed = false;
         for (@constCast(snapshot.registries)) |*registry| {
             const loaded = registries.get(registry.id) orelse continue;
-            if (!registry.synchronized) continue;
+            // A registry the baseline keeps static has no data to lay over one a later release
+            // synchronizes, as 26.3 does decorated_pot_pattern.
+            if (!registry.synchronized or !loaded.synchronized) continue;
             const registry_presentations: std.StringHashMapUnmanaged([]const u8) = projected.get(registry.id) orelse .empty;
             var entries: std.ArrayList(Builder.RegistryEntry) = .empty;
             for (registry.entries) |entry| {

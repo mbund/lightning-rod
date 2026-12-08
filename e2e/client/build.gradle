@@ -6,7 +6,9 @@ def clientSource = file(providers.gradleProperty('clientSource').getOrElse(Syste
 def clientApi = providers.gradleProperty('client_api').getOrElse(
     new groovy.json.JsonSlurper().parse(new File(clientSource, 'versions.json'))
         .find { it.release == minecraft_version }.api)
-def unobfuscated = ['modern', 'current'].contains(clientApi)
+// 26.3 made many packets records: the current API with record accessors.
+def records = clientApi == 'record'
+def unobfuscated = ['modern', 'current', 'record'].contains(clientApi)
 apply plugin: unobfuscated ? 'net.fabricmc.fabric-loom' : 'fabric-loom'
 version = project.mod_version
 group = project.maven_group
@@ -21,15 +23,17 @@ loom {
 sourceSets.main.java.setSrcDirs([new File(clientSource, unobfuscated ? 'src/modern/java' : 'src/main/java')])
 sourceSets.main.resources.setSrcDirs([new File(clientSource, 'src/main/resources')])
 sourceSets.client.java.setSrcDirs([new File(clientSource, 'src/client/java')])
-sourceSets.client.java.srcDir(new File(clientSource, ['current', 'modern', 'network'].contains(clientApi) ? "src/${clientApi}-game/java" : 'src/legacy-game/java'))
-sourceSets.client.java.srcDir(new File(clientSource, clientApi == 'current' ? 'src/current-gui/java' : 'src/legacy-gui/java'))
+sourceSets.client.java.srcDir(new File(clientSource, records ? 'src/current-game/java' : ['current', 'modern', 'network'].contains(clientApi) ? "src/${clientApi}-game/java" : 'src/legacy-game/java'))
+sourceSets.client.java.srcDir(new File(clientSource, ['current', 'record'].contains(clientApi) ? 'src/current-gui/java' : 'src/legacy-gui/java'))
 sourceSets.client.java.srcDir(new File(clientSource, clientApi == 'legacy' ? 'src/legacy-input/java' : 'src/current-input/java'))
 sourceSets.client.java.srcDir(new File(clientSource, ['legacy', 'input'].contains(clientApi) ? 'src/legacy-book/java' : 'src/current-book/java'))
 sourceSets.client.java.srcDir(new File(clientSource, ['legacy', 'input'].contains(clientApi) ? 'src/legacy-network/java' : 'src/current-network/java'))
 sourceSets.client.java.srcDir(new File(clientSource, unobfuscated ? 'src/modern-payload/java' : 'src/legacy-payload/java'))
 sourceSets.client.java.srcDir(new File(clientSource, unobfuscated ? 'src/modern-entity/java' : 'src/legacy-entity/java'))
-sourceSets.client.java.srcDir(new File(clientSource, minecraft_version == '1.21.5' ? 'src/legacy-terrain/java' : ['legacy', 'input'].contains(clientApi) ? 'src/mesh-terrain/java' : 'src/fading-terrain/java'))
+sourceSets.client.java.srcDir(new File(clientSource, minecraft_version == '1.21.5' ? 'src/legacy-terrain/java' : ['legacy', 'input'].contains(clientApi) ? 'src/mesh-terrain/java' : records ? 'src/record-terrain/java' : 'src/fading-terrain/java'))
 sourceSets.client.java.srcDir(new File(clientSource, minecraft_version == '1.21.5' ? 'src/older-client/java' : 'src/newer-client/java'))
+sourceSets.client.java.srcDir(new File(clientSource, records ? 'src/record-packets/java' : 'src/getter-packets/java'))
+sourceSets.client.java.srcDir(new File(clientSource, records ? 'src/record-controls/java' : 'src/legacy-controls/java'))
 dependencies {
     minecraft "com.mojang:minecraft:${minecraft_version}"
     if (!unobfuscated) mappings loom.officialMojangMappings()

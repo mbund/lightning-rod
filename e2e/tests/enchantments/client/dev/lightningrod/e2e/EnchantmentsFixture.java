@@ -1,10 +1,8 @@
 package dev.lightningrod.e2e;
 
 import net.minecraft.client.Minecraft;
-import dev.lightningrod.e2e.mixin.MouseHandlerAccessor;
 import net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
-import org.lwjgl.glfw.GLFW;
 import net.minecraft.client.tutorial.TutorialSteps;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.InteractionHand;
@@ -95,9 +93,7 @@ final class EnchantmentsFixture extends Fixture {
                 var slot = game.player.containerMenu.getSlot(36);
                 double x = (screen.width - 176) / 2 + slot.x + 8;
                 double y = (screen.height - 166) / 2 + slot.y + 8;
-                int[] width = new int[1], height = new int[1];
-                GLFW.glfwGetWindowSize(ClientApi.window(game), width, height);
-                ((MouseHandlerAccessor)game.mouseHandler).lightningRod$move(ClientApi.window(game), x * width[0] / screen.width, y * height[0] / screen.height);
+                MouseApi.hover(game, x, y);
                 if (!tooltipSeen || !client.screenshot("storm_calling_tooltip").done()) return;
                 GuiApi.screen(game, null);
                 tooltipCaptured = true;

@@ -9,6 +9,7 @@ const lightning_rod = @import("lightning_rod");
 const sessions = @import("sessions");
 const minecraft_packets = @import("minecraft_packets");
 const wire = @import("wire_1_21_5");
+const wire_26_3 = @import("wire_26_3");
 const players_package = @import("players");
 const Players = players_package.players.Players;
 const Player = Players.Player;
@@ -847,7 +848,7 @@ pub const PlayerChat = struct {
             packed_seen[position] = cached(&state.cache, seen_messages[position]);
         }
         const packet: Outgoing = .{ .chat = self, .message = message, .global_index = state.global_index, .packed_seen = packed_seen[0..message.last_seen_count], .chat_type = chat_type };
-        self.deps.packets.sendPacket(writePlayerChat, target.protocol, target.handle, .{&packet}, message.bound()) catch |err| switch (err) {
+        self.deps.packets.sendPacket(write_player_chat, target.protocol, target.handle, .{&packet}, message.bound()) catch |err| switch (err) {
             error.Closed => return,
             else => std.debug.panic("invalid player chat packet: {s}", .{@errorName(err)}),
         };
@@ -867,39 +868,69 @@ pub const PlayerChat = struct {
         chat_type: i32,
     };
 
-    fn writePlayerChat(packet: wire.play.toClient.packet_player_chat.Writer, outgoing: *const Outgoing) ![]u8 {
-        const message = outgoing.message;
-        const kept = outgoing.chat.kept;
-        const a = try (try (try packet.globalIndex(outgoing.global_index)).sender(message.sender)).index(message.index);
-        var signature = try a.signature();
-        const present = try signature.begin();
-        const b = try signature.advance(if (message.signature == none) try present.none() else try present.some(&kept[message.signature].bytes));
-        const c = try (try (try b.content(message.text[0..message.text_len])).timeStamp(message.timestamp)).salt(message.salt);
-        // The acknowledged messages: by their position in the recipient's cache, else their signature.
-        var seen = try c.lastSeen(message.last_seen_count);
-        for (message.last_seen[0..message.last_seen_count], outgoing.packed_seen) |slot, position| {
-            const entry = (try seen.next()).?;
-            var full = try (try entry.id(if (position) |found| @intCast(found + 1) else 0)).fullSignature();
-            const value = try full.begin();
-            try seen.advance(try full.advance(if (position != null) try value.case_default() else try value.case_0(&outgoing.chat.kept[slot].bytes)));
+    const write_player_chat = .{ PlayerChatWriter(wire, false).write, PlayerChatWriter(wire_26_3, true).write };
+
+    /// ClientboundPlayerChatPacket. From 26.3 each acknowledged signature is MessageSignature.Packed
+    /// as a named type, and the filter mask's field is data.
+    fn PlayerChatWriter(comptime layout: type, comptime named: bool) type {
+        return struct {
+            fn write(packet: layout.play.toClient.packet_player_chat.Writer, outgoing: *const Outgoing) ![]u8 {
+                const message = outgoing.message;
+                const kept = outgoing.chat.kept;
+                const a = try (try (try packet.globalIndex(outgoing.global_index)).sender(message.sender)).index(message.index);
+                var signature = try a.signature();
+                const present = try signature.begin();
+                const b = try signature.advance(if (message.signature == none) try present.none() else try present.some(&kept[message.signature].bytes));
+                const c = try (try (try b.content(message.text[0..message.text_len])).timeStamp(message.timestamp)).salt(message.salt);
+                // The acknowledged messages: by their position in the recipient's cache, else their signature.
+                var seen = try c.lastSeen(message.last_seen_count);
+                for (message.last_seen[0..message.last_seen_count], outgoing.packed_seen) |slot, position| {
+                    const entry = (try seen.next()).?;
+                    const acknowledged: Acknowledged = .{ .position = position, .signature = &outgoing.chat.kept[slot].bytes };
+                    if (comptime named) {
+                        try seen.advance(try minecraft_packets.nested(.{writeAcknowledged}).write(entry, acknowledged));
+                    } else {
+                        var full = try (try entry.id(acknowledged.id())).fullSignature();
+                        const value = try full.begin();
+                        try seen.advance(try full.advance(if (position != null) try value.case_default() else try value.case_0(acknowledged.signature)));
+                    }
+                }
+                const d = try seen.finish();
+                var unsigned = try d.unsignedContent();
+                const unsigned_value = try unsigned.begin();
+                const e = try unsigned.advance(if (message.content_len == 0) try unsigned_value.none() else try unsigned_value.some(message.content[0..message.content_len]));
+                const f = try e.type(0);
+                var mask = if (comptime named) try f.data() else try f.filterMaskMask();
+                const g = try mask.advance(try (try mask.begin()).case_default());
+                var holder = try g.chatType();
+                // A chat type by its registry id, which the holder writes one past, zero meaning one inline.
+                const h = try holder.advance(try (try holder.begin()).id(outgoing.chat_type + 1));
+                const i = try h.name(message.name[0..message.name_len]);
+                var target = try i.targetName();
+                const target_value = try target.begin();
+                const done = try target.advance(if (message.target_len == 0) try target_value.none() else try target_value.some(message.target[0..message.target_len]));
+                const bytes = done.finish();
+                assert(bytes.len <= message.bound());
+                return bytes;
+            }
+        };
+    }
+
+    /// A signature the recipient acknowledged: by its position in the recipient's cache, else in full.
+    const Acknowledged = struct {
+        position: ?usize,
+        signature: *const [256]u8,
+
+        /// One past the position, zero meaning the signature follows.
+        fn id(self: Acknowledged) i32 {
+            return if (self.position) |found| @intCast(found + 1) else 0;
         }
-        const d = try seen.finish();
-        var unsigned = try d.unsignedContent();
-        const unsigned_value = try unsigned.begin();
-        const e = try unsigned.advance(if (message.content_len == 0) try unsigned_value.none() else try unsigned_value.some(message.content[0..message.content_len]));
-        const f = try e.type(0);
-        var mask = try f.filterMaskMask();
-        const g = try mask.advance(try (try mask.begin()).case_default());
-        var holder = try g.chatType();
-        // A chat type by its registry id, which the holder writes one past, zero meaning one inline.
-        const h = try holder.advance(try (try holder.begin()).id(outgoing.chat_type + 1));
-        const i = try h.name(message.name[0..message.name_len]);
-        var target = try i.targetName();
-        const target_value = try target.begin();
-        const done = try target.advance(if (message.target_len == 0) try target_value.none() else try target_value.some(message.target[0..message.target_len]));
-        const bytes = done.finish();
-        assert(bytes.len <= message.bound());
-        return bytes;
+    };
+
+    fn writeAcknowledged(packet: wire_26_3.MessageSignaturePacked.Writer, acknowledged: Acknowledged) !wire_26_3.MessageSignaturePacked.Writer.Done {
+        var full = try (try packet.id(acknowledged.id())).fullSignature();
+        const value = try full.begin();
+        return full.advance(if (acknowledged.position != null) try value.case_default() else try value.case_0(acknowledged.signature));
     }
 
 };

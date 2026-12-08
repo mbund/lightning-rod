@@ -25,6 +25,7 @@ jobs:
           registries: 'true'
           clients: ${{ matrix.clients }}
           assets: 'true'
+          egl: 'true'
           previous: ${{ matrix.upgrade }}
       - name: Real-client acceptance
         working-directory: e2e/tests/${{ matrix.directory }}

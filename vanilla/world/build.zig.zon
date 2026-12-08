@@ -17,6 +17,7 @@
         .protocol_1_21_11 = .{ .path = "../../protocol_versions/v1_21_11" },
         .protocol_26_1 = .{ .path = "../../protocol_versions/v26_1" },
         .protocol_26_2 = .{ .path = "../../protocol_versions/v26_2" },
+        .protocol_26_3 = .{ .path = "../../protocol_versions/v26_3" },
         .records = .{ .path = "../../records" },
         .sessions = .{ .path = "../../sessions" },
         .storage = .{ .path = "../../storage" },

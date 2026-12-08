@@ -39,7 +39,7 @@ final class OcclusionFixture extends Fixture {
         channel.pipeline().addBefore("packet_handler", "occlusion_probe", new io.netty.channel.ChannelInboundHandlerAdapter() {
             @Override public void channelRead(io.netty.channel.ChannelHandlerContext context, Object message) throws Exception {
                 if (message instanceof net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket packet
-                        && packet.getX() == 1 && packet.getZ() == 1) {
+                        && PacketApi.chunkX(packet) == 1 && PacketApi.chunkZ(packet) == 1) {
                     columnPackets.incrementAndGet();
                     if (lidChecked) sealedRevealed = true;
                 }

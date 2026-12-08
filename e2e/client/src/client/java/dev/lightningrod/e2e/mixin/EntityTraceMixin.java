@@ -2,6 +2,7 @@ package dev.lightningrod.e2e.mixin;
 
 import dev.lightningrod.e2e.EntityTrace;
 import dev.lightningrod.e2e.EntityApi;
+import dev.lightningrod.e2e.PacketApi;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
@@ -50,6 +51,6 @@ abstract class EntityTraceMixin {
 
     @Inject(method = "handleRemoveEntities", at = @At("TAIL"))
     private void traceRemoval(ClientboundRemoveEntitiesPacket packet, CallbackInfo info) {
-        packet.getEntityIds().forEach(id -> EntityTrace.instance().removed(id));
+        PacketApi.removedIds(packet).forEach(id -> EntityTrace.instance().removed(id));
     }
 }

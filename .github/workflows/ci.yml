@@ -111,6 +111,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/ci-prepared/client-${{ matrix.release }}.tar.zst
           key: ci-client-${{ matrix.release }}-${{ runner.os }}-${{ hashFiles('e2e/client/**') }}
+      # Every release resolves the same plugin classpath: cached for all, not fetched by each of eight at once.
+      - uses: actions/cache@v5
+        if: steps.client.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: ci-gradle-client-${{ runner.os }}-${{ hashFiles('e2e/client/*.gradle', 'e2e/client/gradle.properties', 'e2e/client/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ci-gradle-client-${{ runner.os }}-
       - uses: ./.github/actions/dependencies
         if: steps.client.outputs.cache-hit != 'true'
         with:
@@ -155,6 +164,15 @@ jobs:
             ${{ runner.temp }}/ci-registries/${{ matrix.release }}-data.json
             ${{ runner.temp }}/ci-registries/${{ matrix.release }}-protocol.json
           key: ci-registry-${{ matrix.release }}-${{ runner.os }}-${{ hashFiles('registry_snapshotter/**') }}
+      # Every release resolves the same plugin classpath: cached for all, not fetched by each of eight at once.
+      - uses: actions/cache@v5
+        if: steps.registry.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: ci-gradle-registry-${{ runner.os }}-${{ hashFiles('registry_snapshotter/*.gradle', 'registry_snapshotter/gradle.properties', 'registry_snapshotter/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ci-gradle-registry-${{ runner.os }}-
       - uses: ./.github/actions/dependencies
         if: steps.registry.outputs.cache-hit != 'true'
         with:
@@ -221,6 +239,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/ci-prepared/assets.tar.zst
           key: ci-assets-${{ hashFiles('e2e/client/versions.json', 'e2e/client/src/test/java/dev/lightningrod/e2e/PrepareAssets.java') }}
+      # The same Gradle build as the client jobs, so the same dependency cache.
+      - uses: actions/cache@v5
+        if: steps.assets.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: ci-gradle-client-${{ runner.os }}-${{ hashFiles('e2e/client/*.gradle', 'e2e/client/gradle.properties', 'e2e/client/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ci-gradle-client-${{ runner.os }}-
       - uses: ./.github/actions/dependencies
         if: steps.assets.outputs.cache-hit != 'true'
         with:
@@ -238,6 +265,32 @@ jobs:
         with:
           name: ci-assets
           path: ${{ runner.temp }}/ci-prepared/assets.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      # SDL clients from 26.3 reach GL through EGL, which the runner image lacks. Its packages are
+      # fetched once per image, at the versions the image installed, and E2E jobs install them offline.
+      - name: Runner image
+        id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5
+        id: egl
+        with:
+          path: ${{ runner.temp }}/ci-prepared/egl
+          key: ci-egl-${{ runner.os }}-${{ steps.image.outputs.version }}
+      - name: Download EGL packages
+        if: steps.egl.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-prepared/egl"
+          cd "$RUNNER_TEMP/ci-prepared/egl"
+          installed() { dpkg-query -W -f='${Version}' "$1"; }
+          packages=("libegl1=$(installed libglvnd0)" "libegl-mesa0=$(installed mesa-libgallium)" libwayland-client0)
+          apt-get download "${packages[@]}" || { sudo apt-get update && apt-get download "${packages[@]}"; }
+          ls -l
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-egl
+          path: ${{ runner.temp }}/ci-prepared/egl
           compression-level: 0
           if-no-files-found: error
           retention-days: 1

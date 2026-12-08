@@ -1,0 +1,14 @@
+.{
+    .name = .lightning_rod_protocol_26_3,
+    .version = "0.1.0",
+    .fingerprint = 0xdf17642726da7c97,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .protocol_codegen = .{ .path = "../../protocol_codegen" },
+        .game_data = .{ .path = "../../game_data" },
+        .minecraft_java = .{ .path = "../../minecraft_java" },
+        .registry_snapshotter = .{ .path = "../../registry_snapshotter" },
+        .encoding = .{ .path = "../../protocol_encoding" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

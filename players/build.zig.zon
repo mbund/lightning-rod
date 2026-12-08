@@ -12,6 +12,7 @@
         .minecraft_packets = .{ .path = "../minecraft_packets" },
         .protocol_1_21_5 = .{ .path = "../protocol_versions/v1_21_5" },
         .protocol_26_2 = .{ .path = "../protocol_versions/v26_2" },
+        .protocol_26_3 = .{ .path = "../protocol_versions/v26_3" },
         .records = .{ .path = "../records" },
         .sessions = .{ .path = "../sessions" },
         .worlds = .{ .path = "../worlds" },
