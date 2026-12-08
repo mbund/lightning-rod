@@ -20,10 +20,10 @@ pub const ExtraNegotiation = struct {
         return self;
     }
 
-    fn onResponse(_: *ExtraNegotiation, _: sessions.InputScope, state: *SessionLoginState, packet: wire.login.toServer.packet_common_cookie_response.Reader, _: []u8) !sessions.LoginInputEffect {
+    fn onResponse(_: *ExtraNegotiation, _: sessions.InputScope, state: *SessionLoginState, packet: wire.login.toServer.packet_cookie_response.Reader, _: []u8) !sessions.LoginInputEffect {
         const key, const value = try packet.key();
         if (!std.mem.eql(u8, key, "example:probe") or !state.requested or state.answered) return error.InvalidExtraNegotiation;
-        var optional = try value.value();
+        var optional = try value.payload();
         switch (try (try optional.begin()).value()) {
             .none => |done| try (try optional.advance(done)).finish(),
             .some => return error.UnexpectedCookieValue,
@@ -44,7 +44,7 @@ pub const ExtraNegotiation = struct {
         }
     }
 
-    fn writeRequest(packet: wire.login.toClient.packet_common_cookie_request.Writer) ![]u8 {
-        return (try packet.cookie("example:probe")).finish();
+    fn writeRequest(packet: wire.login.toClient.packet_cookie_request.Writer) ![]u8 {
+        return (try packet.key("example:probe")).finish();
     }
 };

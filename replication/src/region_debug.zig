@@ -204,46 +204,43 @@ pub const RegionDebug = struct {
         return true;
     }
 
-    fn writeRemove(packet: wire.play.toClient.packet_entity_destroy.Writer, entity: i32) ![]u8 {
+    fn writeRemove(packet: wire.play.toClient.packet_remove_entities.Writer, entity: i32) ![]u8 {
         return (try (try (try packet.entityIds(1)).element(entity)).finish()).finish();
     }
 
     const Display = struct { edge: debug.Edge, state: i32 };
-    fn writeDisplay(packet: wire.play.toClient.packet_entity_metadata.Writer, registry: packets.Registry, entity: i32, edge: debug.Edge) ![]u8 {
-        var metadata = try (try packet.entityId(entity)).metadata();
-        return (try metadata.advance(try packets.nested(.{writeMetadata}).write(try metadata.begin(), Display{ .edge = edge, .state = try registry.blockState(game_data.registry.block_white_concrete_default_state) }))).finish();
+    fn writeDisplay(packet: wire.play.toClient.packet_set_entity_data.Writer, registry: packets.Registry, entity: i32, edge: debug.Edge) ![]u8 {
+        const metadata = try packet.id(entity);
+        return writeMetadata(metadata, Display{ .edge = edge, .state = try registry.blockState(game_data.registry.block_white_concrete_default_state) });
     }
 
-    fn writeMetadata(packet: wire.entityMetadata.Writer, value: Display) !wire.entityMetadata.Writer.Done {
-        var entries = try packet.value(6);
+    fn writeMetadata(packet: packets.Returned(wire.play.toClient.packet_set_entity_data.Writer.id), value: Display) ![]u8 {
+        var entries = try packet.packedItems(6);
         try entries.advance(try packets.nested(.{writeFlags}).write((try entries.next()).?, {}));
         try entries.advance(try packets.nested(.{writeScale}).write((try entries.next()).?, value.edge.scale));
         try entries.advance(try packets.nested(.{writeInt}).write((try entries.next()).?, .{ .key = 16, .value = 0xf000f0 }));
         try entries.advance(try packets.nested(.{writeRange}).write((try entries.next()).?, {}));
         try entries.advance(try packets.nested(.{writeInt}).write((try entries.next()).?, .{ .key = 22, .value = @intCast(value.edge.color) }));
         try entries.advance(try packets.nested(.{writeBlock}).write((try entries.next()).?, value.state));
-        return entries.finish();
+        return (try entries.finish()).finish();
     }
 
     const IntEntry = struct { key: u8, value: i32 };
-    fn writeInt(packet: wire.entityMetadataEntry.cases.value.int.Writer, value: IntEntry) !wire.entityMetadataEntry.cases.value.int.Writer.Done {
-        return (try (try packet.key(value.key)).type()).value(value.value);
+    fn writeInt(packet: wire.DataValue.cases.value.int.Writer, value: IntEntry) !wire.DataValue.cases.value.int.Writer.Done {
+        return (try (try packet.id(@bitCast(value.key))).serializer()).value(value.value);
     }
-    fn writeFlags(packet: wire.entityMetadataEntry.cases.value.byte.Writer, _: void) !wire.entityMetadataEntry.cases.value.byte.Writer.Done {
-        return (try (try packet.key(0)).type()).value(0x40);
+    fn writeFlags(packet: wire.DataValue.cases.value.byte.Writer, _: void) !wire.DataValue.cases.value.byte.Writer.Done {
+        return (try (try packet.id(0)).serializer()).value(0x40);
     }
-    fn writeRange(packet: wire.entityMetadataEntry.cases.value.float.Writer, _: void) !wire.entityMetadataEntry.cases.value.float.Writer.Done {
-        return (try (try packet.key(17)).type()).value(64);
+    fn writeRange(packet: wire.DataValue.cases.value.float.Writer, _: void) !wire.DataValue.cases.value.float.Writer.Done {
+        return (try (try packet.id(17)).serializer()).value(64);
     }
-    fn writeBlock(packet: wire.entityMetadataEntry.cases.value.block_state.Writer, state: i32) !wire.entityMetadataEntry.cases.value.block_state.Writer.Done {
-        return (try (try packet.key(23)).type()).value(state);
+    fn writeBlock(packet: wire.DataValue.cases.value.block_state.Writer, state: i32) !wire.DataValue.cases.value.block_state.Writer.Done {
+        return (try (try packet.id(23)).serializer()).value(state);
     }
-    fn writeScale(packet: wire.entityMetadataEntry.cases.value.vector3.Writer, scale: [3]f32) !wire.entityMetadataEntry.cases.value.vector3.Writer.Done {
-        var value = try (try (try packet.key(12)).type()).value();
-        return value.advance(try packets.nested(.{writeVector}).write(try value.begin(), scale));
-    }
-    fn writeVector(packet: wire.vec3f.Writer, scale: [3]f32) !wire.vec3f.Writer.Done {
-        return (try (try packet.x(scale[0])).y(scale[1])).z(scale[2]);
+    fn writeScale(packet: wire.DataValue.cases.value.vector3.Writer, scale: [3]f32) !wire.DataValue.cases.value.vector3.Writer.Done {
+        var value = try (try (try packet.id(12)).serializer()).value();
+        return value.advance(try (try (try (try value.begin()).x(scale[0])).y(scale[1])).z(scale[2]));
     }
 
     fn writeLabel(packet: wire.play.toClient.packet_system_chat.Writer, text: []const u8) ![]u8 {
@@ -252,7 +249,7 @@ pub const RegionDebug = struct {
         nbt[0] = 8;
         std.mem.writeInt(u16, nbt[1..3], @intCast(text.len), .big);
         @memcpy(nbt[3..][0..text.len], text);
-        return (try (try packet.content(nbt[0 .. text.len + 3])).isActionBar(true)).finish();
+        return (try (try packet.content(nbt[0 .. text.len + 3])).overlay(true)).finish();
     }
 };
 
@@ -262,8 +259,8 @@ test "persistent debug displays and labels encode for each selected protocol" {
         const registry: packets.Registry = .{ .entities = Version.Registry.canonical_entity_to_wire, .items = Version.Registry.canonical_item_to_wire, .blocks = Version.Registry.canonical_block_to_wire, .block_states = Version.Registry.canonical_block_state_to_wire, .block_state_bits = Version.Registry.block_state_bits, .sounds = Version.Registry.canonical_sound_to_wire, .effects = Version.Registry.canonical_effect_to_wire, .attributes = Version.Registry.canonical_attribute_to_wire };
         const bytes = try sessions.packet_api.encode(Version, RegionDebug.writeDisplay, &buffer, .{ registry, 123, debug.Edge{ .position = .{ -12.5, 83, 63.25 }, .scale = .{ 512, 0.2, 0.2 }, .color = 0x40ff60 } });
         const header = try Version.Protocol.play.toClient.readHeader(bytes);
-        const metadata = try Version.Protocol.play.toClient.readBody(.entity_metadata, header);
-        const entity, _ = try metadata.entityId();
+        const metadata = try Version.Protocol.play.toClient.readBody(.set_entity_data, header);
+        const entity, _ = try metadata.id();
         try std.testing.expectEqual(@as(i32, 123), entity);
         try (try metadata.scan()).finish();
         const label = try sessions.packet_api.encode(Version, RegionDebug.writeLabel, &buffer, .{"FROZEN cell 1,2,3"});

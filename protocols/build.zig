@@ -74,6 +74,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "nbt", .module = nbt },
         },
     });
+    // What changed on the wire between two releases, by default the newest two, each extracted from
+    // its own jar.
+    const after = b.option([]const u8, "after", "Release whose packets schema-diff compares") orelse catalog.latest.minecraft_version;
+    const before = b.option([]const u8, "before", "Release schema-diff compares against") orelse catalog.versions[catalog.versions.len - 2].minecraft_version;
+    const diff = b.addRunArtifact(b.dependency("protocol_codegen", .{}).artifact("schema-diff"));
+    diff.addFileArg(b.dependency("registry_snapshotter", .{ .@"minecraft-version" = before }).namedLazyPath("protocol"));
+    diff.addFileArg(b.dependency("registry_snapshotter", .{ .@"minecraft-version" = after }).namedLazyPath("protocol"));
+    b.step("schema-diff", "Print the packets that changed between -Dbefore and -Dafter").dependOn(&diff.step);
     b.step("test", "Verify registry translations across the selected protocols").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     b.getInstallStep().dependOn(&b.addLibrary(.{ .name = "protocols", .root_module = module }).step);
 }

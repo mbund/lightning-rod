@@ -53,12 +53,12 @@ pub const Custom = struct {
 
     fn handshake(bytes: []const u8) !sessions.protocol.Handshake {
         const header = try wire.handshaking.toServer.readHeader(bytes);
-        if (header.id != wire.handshaking.toServer.packetId(.set_protocol)) return error.BadHandshake;
-        const a = try wire.handshaking.toServer.readBody(.set_protocol, header);
+        if (header.id != wire.handshaking.toServer.packetId(.intention)) return error.BadHandshake;
+        const a = try wire.handshaking.toServer.readBody(.intention, header);
         const version, const b = try a.protocolVersion();
-        const host, const c = try b.serverHost();
-        _, const d = try c.serverPort();
-        const intent, const done = try d.nextState();
+        const host, const c = try b.hostName();
+        _, const d = try c.port();
+        const intent, const done = try d.type();
         try done.finish();
         if (host.len > 255) return error.BadHandshake;
         if (version != 772 and version != 9002) return error.UnsupportedProtocol;

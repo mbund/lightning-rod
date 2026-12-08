@@ -103,6 +103,6 @@ pub const ItemCooldowns = struct {
     }
 };
 
-fn writeCooldown(packet: wire.play.toClient.packet_set_cooldown.Writer, group: []const u8, ticks: i32) ![]u8 {
-    return (try (try packet.cooldownGroup(group)).cooldownTicks(ticks)).finish();
+fn writeCooldown(packet: wire.play.toClient.packet_cooldown.Writer, group: []const u8, ticks: i32) ![]u8 {
+    return (try (try packet.cooldownGroup(group)).duration(ticks)).finish();
 }

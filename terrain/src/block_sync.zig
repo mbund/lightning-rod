@@ -1036,9 +1036,9 @@ pub const BlockSynchronization = struct {
         return progressed;
     }
 
-    fn writeAcknowledgment(packet: wire_1_21_5.play.toClient.packet_acknowledge_player_digging.Writer, sequence: i32) ![]u8 {
+    fn writeAcknowledgment(packet: wire_1_21_5.play.toClient.packet_block_changed_ack.Writer, sequence: i32) ![]u8 {
         assert(sequence >= 0);
-        return (try packet.sequenceId(sequence)).finish();
+        return (try packet.sequence(sequence)).finish();
     }
 
     fn resetObserver(self: *BlockSynchronization, index: usize, generation: u32, life: u32, world: u32) void {
@@ -1056,12 +1056,12 @@ pub const BlockSynchronization = struct {
         self.observers[index] = .{ .generation = generation, .life = life, .world = world, .pending_bits = pending, .full_bits = full, .change_bits = changes, .nonempty = nonempty };
     }
 
-    fn writeChanges(packet: wire_1_21_5.play.toClient.packet_multi_block_change.Writer, registry: packets.Registry, section: chunks.Section, view: chunks.View, mask: *const [64]u64) ![]u8 {
+    fn writeChanges(packet: wire_1_21_5.play.toClient.packet_section_blocks_update.Writer, registry: packets.Registry, section: chunks.Section, view: chunks.View, mask: *const [64]u64) ![]u8 {
         var count: u32 = 0;
         for (mask) |bits| count += @popCount(bits);
 
-        const positioned = try packet.chunkCoordinates(.{ .x = section.x, .z = section.z, .y = section.y });
-        var records = try positioned.records(count);
+        const positioned = try packet.sectionPos(.{ .x = section.x, .z = section.z, .y = section.y });
+        var records = try positioned.positions(count);
 
         for (mask, 0..) |word, index| {
             var bits = word;

@@ -294,8 +294,8 @@ pub const Boats = struct {
         // its own push.
         try deps.collisions.register(kinds, .{ .context = self, .solid = boatBox, .pushable = boatBox, .pickable = boatBox, .position = boatPosition, .nudge = boatNudge, .pushes = boatPushes });
         deps.mobs.boats = self;
-        try deps.input.on(.vehicle_move, self, onVehicleMove);
-        try deps.input.on(.steer_boat, self, onSteerBoat);
+        try deps.input.on(.move_vehicle, self, onVehicleMove);
+        try deps.input.on(.paddle_boat, self, onSteerBoat);
         deps.players.openVehicleInventories(.{ .context = self, .open = openRidden });
         return self;
     }
@@ -1009,9 +1009,9 @@ pub const Boats = struct {
     }
 
     /// ServerGamePacketListenerImpl.handlePaddleBoat: the paddles of the boat the player steers.
-    fn onSteerBoat(self: *Boats, handle: sessions.Handle, packet: wire.play.toServer.packet_steer_boat.Reader) !void {
-        const left, const a = try packet.leftPaddle();
-        const right, const done = try a.rightPaddle();
+    fn onSteerBoat(self: *Boats, handle: sessions.Handle, packet: wire.play.toServer.packet_paddle_boat.Reader) !void {
+        const left, const a = try packet.left();
+        const right, const done = try a.right();
         try done.finish();
         const slot = self.steered(handle) orelse return;
         const stored = self.boats.ptr(slot);
@@ -1032,12 +1032,12 @@ pub const Boats = struct {
 
     /// ServerGamePacketListenerImpl.handleMoveVehicle: where the rider's client moved the boat it
     /// steers, taken unless too fast, or wrong where blocks or entities stand.
-    fn onVehicleMove(self: *Boats, handle: sessions.Handle, packet: wire.play.toServer.packet_vehicle_move.Reader) !void {
+    fn onVehicleMove(self: *Boats, handle: sessions.Handle, packet: wire.play.toServer.packet_move_vehicle.Reader) !void {
         const x, const a = try packet.x();
         const y, const b = try a.y();
         const z, const c = try b.z();
-        const yaw, const d = try c.yaw();
-        const pitch, const e = try d.pitch();
+        const yaw, const d = try c.yRot();
+        const pitch, const e = try d.xRot();
         const on_ground, const done = try e.onGround();
         try done.finish();
         const player = &self.deps.players.records[handle.index];
@@ -1228,6 +1228,6 @@ pub const Boats = struct {
 const writePassengers = entity_sync.writePassengers;
 
 /// ClientboundMoveVehiclePacket: where the server has the boat its rider steers.
-fn writeVehicleMove(packet: wire.play.toClient.packet_vehicle_move.Writer, position: [3]f64, yaw: f32, pitch: f32) ![]u8 {
-    return (try (try (try (try (try packet.x(position[0])).y(position[1])).z(position[2])).yaw(yaw)).pitch(pitch)).finish();
+fn writeVehicleMove(packet: wire.play.toClient.packet_move_vehicle.Writer, position: [3]f64, yaw: f32, pitch: f32) ![]u8 {
+    return (try (try (try (try (try packet.x(position[0])).y(position[1])).z(position[2])).yRot(yaw)).xRot(pitch)).finish();
 }

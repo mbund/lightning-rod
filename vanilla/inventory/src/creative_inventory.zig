@@ -41,7 +41,7 @@ pub const CreativeInventory = struct {
             .deps = deps,
             .decode_scratch = try allocator.alloc(u8, deps.inventories.config.max_item_bytes),
         };
-        try deps.input.on(.set_creative_slot, self, onCreativeSlot);
+        try deps.input.on(.set_creative_mode_slot, self, onCreativeSlot);
         try deps.players.observeDig(self, onDig);
         // ServerPlayer.tick sends what changed in its inventory, at its place among entities.
         try deps.player_ticks.on(.entity, .init(CreativeInventory, self, turn));
@@ -53,13 +53,13 @@ pub const CreativeInventory = struct {
         try self.apply(handle.index, .{ .dig = dig });
     }
 
-    fn onCreativeSlot(self: *CreativeInventory, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_set_creative_slot.Reader) !void {
+    fn onCreativeSlot(self: *CreativeInventory, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_set_creative_mode_slot.Reader) !void {
         const player = self.deps.players.records[handle.index];
         if (player.handle == null or player.stage != .ready or self.deps.player_states.of(&player).gamemode != .creative) return;
-        const slot, const next = body.slot() catch return error.InvalidPacket;
+        const slot, const next = body.slotNum() catch return error.InvalidPacket;
         if (slot != -1 and (slot < 1 or slot > 45)) return;
         const selected = try self.deps.packets.definition(body.protocolNumber());
-        const value = item_packets.readStack(self.deps.items, self.decode_scratch, &self.decode_components, next._cursor.rest, selected, self.deps.players.records[handle.index].uuid) catch |err| {
+        const value = item_packets.readStack(self.deps.items, self.decode_scratch, &self.decode_components, next, selected, self.deps.players.records[handle.index].uuid) catch |err| {
             std.log.warn("event=creative_item_rejected protocol={d} error={s}", .{ selected.number, @errorName(err) });
             self.deps.inventory.states[handle.index].dirty = PlayerInventory.all_slots;
             return;

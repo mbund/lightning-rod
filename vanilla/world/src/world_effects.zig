@@ -157,33 +157,33 @@ pub const Effects = struct {
     }
 };
 
-fn writeParticles(packet: wire_1_21_5.play.toClient.packet_world_particles.Writer, mapping: packets.Registry, request: Effects.Particles) ![]u8 {
-    const placed = try (try (try (try (try packet.longDistance(false)).alwaysShow(false)).x(request.at.x)).y(request.at.y)).z(request.at.z);
-    const spread = try (try (try (try placed.offsetX(request.offset[0])).offsetY(request.offset[1])).offsetZ(request.offset[2])).velocityOffset(request.speed);
-    var particle = try (try spread.amount(request.count)).particle();
-    return (try particle.advance(try packets.nested(.{ writeParticle, writeParticlePacked, writeParticleModern, writeParticleLatest }).write(try particle.begin(), try mapping.particleId(request.particle)))).finish();
+fn writeParticles(packet: wire_1_21_5.play.toClient.packet_level_particles.Writer, mapping: packets.Registry, request: Effects.Particles) ![]u8 {
+    const placed = try (try (try (try (try packet.overrideLimiter(false)).alwaysShow(false)).x(request.at.x)).y(request.at.y)).z(request.at.z);
+    const spread = try (try (try (try placed.xDist(request.offset[0])).yDist(request.offset[1])).zDist(request.offset[2])).maxSpeed(request.speed);
+    var particle = try (try spread.count(request.count)).particle();
+    return (try particle.advance(try packets.nested(particle_writers).write(try particle.begin(), try mapping.particleId(request.particle)))).finish();
 }
 
 /// A particle with no data of its own.
-fn writeParticle(packet: wire_1_21_5.Particle.Writer, id: i32) !wire_1_21_5.Particle.Writer.Done {
+fn writeParticle(packet: wire_1_21_5.ParticleTypes.Writer, id: i32) !wire_1_21_5.ParticleTypes.Writer.Done {
     var data = try (try packet.type(id)).data();
     return data.advance(try (try data.begin()).case_default());
 }
 
 /// The same from 1.21.9, whose particles carry other data.
-fn writeParticlePacked(packet: wire_1_21_9.Particle.Writer, id: i32) !wire_1_21_9.Particle.Writer.Done {
+fn writeParticlePacked(packet: wire_1_21_9.ParticleTypes.Writer, id: i32) !wire_1_21_9.ParticleTypes.Writer.Done {
     var data = try (try packet.type(id)).data();
     return data.advance(try (try data.begin()).case_default());
 }
 
 /// And from 26.1.
-fn writeParticleModern(packet: wire_26_1.Particle.Writer, id: i32) !wire_26_1.Particle.Writer.Done {
+fn writeParticleModern(packet: wire_26_1.ParticleTypes.Writer, id: i32) !wire_26_1.ParticleTypes.Writer.Done {
     var data = try (try packet.type(id)).data();
     return data.advance(try (try data.begin()).case_default());
 }
 
 /// And from 26.2.
-fn writeParticleLatest(packet: wire_26_2.Particle.Writer, id: i32) !wire_26_2.Particle.Writer.Done {
+fn writeParticleLatest(packet: wire_26_2.ParticleTypes.Writer, id: i32) !wire_26_2.ParticleTypes.Writer.Done {
     var data = try (try packet.type(id)).data();
     return data.advance(try (try data.begin()).case_default());
 }
@@ -195,99 +195,63 @@ fn explosionParticle(mapping: packets.Registry, blast: Effects.Blast) !i32 {
 }
 
 /// ClientboundExplodePacket until 1.21.9: the centre, the push, the particle and the sound.
-fn writeExplosion(packet: wire_1_21_5.play.toClient.packet_explosion.Writer, mapping: packets.Registry, blast: Effects.Blast, push: ?[3]f64) ![]u8 {
+fn writeExplosion(packet: wire_1_21_5.play.toClient.packet_explode.Writer, mapping: packets.Registry, blast: Effects.Blast, push: ?[3]f64) ![]u8 {
     var knock = try (try (try (try packet.x(blast.center[0])).y(blast.center[1])).z(blast.center[2])).playerKnockback();
     const knocked = if (push) |value| knocked: {
         var present = try (try knock.begin()).some();
         break :knocked try present.advance(try packets.nested(.{writeVec3}).write(try present.begin(), value));
     } else try (try knock.begin()).none();
     var particle = try (try knock.advance(knocked)).explosionParticle();
-    var sound = try (try particle.advance(try packets.nested(particle_writers).write(try particle.begin(), try explosionParticle(mapping, blast)))).sound();
+    var sound = try (try particle.advance(try packets.nested(particle_writers).write(try particle.begin(), try explosionParticle(mapping, blast)))).explosionSound();
     return (try sound.advance(try packets.nested(.{writeSoundHolder}).write(try sound.begin(), SoundName{ .name = explode_sound.name, .id = soundIdOf(mapping, explode_sound.name) }))).finish();
 }
 
 /// From 1.21.9: its radius and how many blocks it reached too, and the particles the client
 /// spreads over those blocks, Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES: poof and smoke, alike.
-fn writeExplosionPacked(packet: wire_1_21_9.play.toClient.packet_explosion.Writer, mapping: packets.Registry, blast: Effects.Blast, push: ?[3]f64) ![]u8 {
-    var center = try packet.center();
-    const placed = try center.advance(try packets.nested(.{writeVec3}).write(try center.begin(), blast.center));
+fn writeExplosionPacked(packet: wire_1_21_9.play.toClient.packet_explode.Writer, mapping: packets.Registry, blast: Effects.Blast, push: ?[3]f64) ![]u8 {
+    const placed = try (try (try packet.x(blast.center[0])).y(blast.center[1])).z(blast.center[2]);
     var knock = try (try (try placed.radius(blast.radius)).blockCount(blast.block_count)).playerKnockback();
     const knocked = if (push) |value| knocked: {
         var present = try (try knock.begin()).some();
         break :knocked try present.advance(try packets.nested(.{writeVec3}).write(try present.begin(), value));
     } else try (try knock.begin()).none();
     var particle = try (try knock.advance(knocked)).explosionParticle();
-    var sound = try (try particle.advance(try packets.nested(particle_writers).write(try particle.begin(), try explosionParticle(mapping, blast)))).sound();
-    var entries = try (try sound.advance(try packets.nested(.{writeSoundHolder}).write(try sound.begin(), SoundName{ .name = explode_sound.name, .id = soundIdOf(mapping, explode_sound.name) }))).blockParticles(2);
+    var sound = try (try particle.advance(try packets.nested(particle_writers).write(try particle.begin(), try explosionParticle(mapping, blast)))).explosionSound();
+    var entries = try (try sound.advance(try packets.nested(.{writeSoundHolder}).write(try sound.begin(), SoundName{ .name = explode_sound.name, .id = soundIdOf(mapping, explode_sound.name) }))).items(2);
     const spread = [_]struct { particle: packets.Particle, scaling: f32 }{ .{ .particle = .poof, .scaling = 0.5 }, .{ .particle = .smoke, .scaling = 1.0 } };
     for (spread) |kind| {
-        var entry = (try entries.next()).?;
-        _ = &entry;
-        try entries.advance(try packets.nested(block_particle_writers).write(entry, BlockParticle{ .id = try mapping.particleId(kind.particle), .scaling = kind.scaling }));
+        var spread_particle = try (try entries.next()).?.particle();
+        const spread_placed = try spread_particle.advance(try packets.nested(particle_writers).write(try spread_particle.begin(), try mapping.particleId(kind.particle)));
+        try entries.advance(try (try (try spread_placed.scaling(kind.scaling)).speed(1.0)).weight(1));
     }
     return (try entries.finish()).finish();
 }
 
-const BlockParticle = struct { id: i32, scaling: f32 };
-
 const particle_writers = .{ writeParticle, writeParticlePacked, writeParticleModern, writeParticleLatest };
-const block_particle_writers = .{ writeBlockParticle, writeBlockParticleModern, writeBlockParticleLatest };
-const block_particle_info_writers = .{ writeBlockParticleInfo, writeBlockParticleInfoModern, writeBlockParticleInfoLatest };
 
-/// An entry of the explosion's block particles, ExplosionParticleInfo with its weight, from 1.21.9.
-fn writeBlockParticle(packet: wire_1_21_9.play.toClient.ExplosionParticleEntry.Writer, value: BlockParticle) !wire_1_21_9.play.toClient.ExplosionParticleEntry.Writer.Done {
-    var data = try packet.data();
-    return (try data.advance(try packets.nested(block_particle_info_writers).write(try data.begin(), value))).weight(1);
+fn writeWorldEvent(cursor: wire_1_21_5.play.toClient.packet_level_event.Writer, _: packets.Registry, position: chunks.Position, event: i32, data: i32) ![]u8 {
+    const packet = try cursor.type(event);
+    const located = try packet.pos(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) });
+    return (try (try located.data(data)).globalEvent(false)).finish();
 }
 
-fn writeBlockParticleModern(packet: wire_26_1.play.toClient.ExplosionParticleEntry.Writer, value: BlockParticle) !wire_26_1.play.toClient.ExplosionParticleEntry.Writer.Done {
-    var data = try packet.data();
-    return (try data.advance(try packets.nested(block_particle_info_writers).write(try data.begin(), value))).weight(1);
+fn writeBlockEvent(packet: wire_1_21_5.play.toClient.packet_block_event.Writer, registry: packets.Registry, position: chunks.Position, block: u16, a: u8, b: u8) ![]u8 {
+    return (try (try (try (try packet.pos(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) })).b0(@bitCast(a))).b1(@bitCast(b))).block(try registry.blockId(block))).finish();
 }
 
-fn writeBlockParticleLatest(packet: wire_26_2.play.toClient.ExplosionParticleEntry.Writer, value: BlockParticle) !wire_26_2.play.toClient.ExplosionParticleEntry.Writer.Done {
-    var data = try packet.data();
-    return (try data.advance(try packets.nested(block_particle_info_writers).write(try data.begin(), value))).weight(1);
-}
-
-fn writeBlockParticleInfo(packet: wire_1_21_9.play.toClient.ExplosionParticleInfo.Writer, value: BlockParticle) !wire_1_21_9.play.toClient.ExplosionParticleInfo.Writer.Done {
-    var particle = try packet.particle();
-    return (try (try particle.advance(try packets.nested(particle_writers).write(try particle.begin(), value.id))).scaling(value.scaling)).speed(1.0);
-}
-
-fn writeBlockParticleInfoModern(packet: wire_26_1.play.toClient.ExplosionParticleInfo.Writer, value: BlockParticle) !wire_26_1.play.toClient.ExplosionParticleInfo.Writer.Done {
-    var particle = try packet.particle();
-    return (try (try particle.advance(try packets.nested(particle_writers).write(try particle.begin(), value.id))).scaling(value.scaling)).speed(1.0);
-}
-
-fn writeBlockParticleInfoLatest(packet: wire_26_2.play.toClient.ExplosionParticleInfo.Writer, value: BlockParticle) !wire_26_2.play.toClient.ExplosionParticleInfo.Writer.Done {
-    var particle = try packet.particle();
-    return (try (try particle.advance(try packets.nested(particle_writers).write(try particle.begin(), value.id))).scaling(value.scaling)).speed(1.0);
-}
-
-fn writeWorldEvent(cursor: wire_1_21_5.play.toClient.packet_world_event.Writer, _: packets.Registry, position: chunks.Position, event: i32, data: i32) ![]u8 {
-    const packet = try cursor.effectId(event);
-    const located = try packet.location(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) });
-    return (try (try located.data(data)).global(false)).finish();
-}
-
-fn writeBlockEvent(packet: wire_1_21_5.play.toClient.packet_block_action.Writer, registry: packets.Registry, position: chunks.Position, block: u16, a: u8, b: u8) ![]u8 {
-    return (try (try (try (try packet.location(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) })).byte1(a)).byte2(b)).blockId(try registry.blockId(block))).finish();
-}
-
-fn writeSound(packet: wire_1_21_5.play.toClient.packet_sound_effect.Writer, mapping: packets.Registry, name: []const u8, category: u8, at: minecraft.Position, volume: f32, pitch: f32, seed: i64) ![]u8 {
+fn writeSound(packet: wire_1_21_5.play.toClient.packet_sound.Writer, mapping: packets.Registry, name: []const u8, category: u8, at: minecraft.Position, volume: f32, pitch: f32, seed: i64) ![]u8 {
     var holder = try packet.sound();
     const selected = try packets.nested(.{writeSoundHolder}).write(try holder.begin(), SoundName{ .name = name, .id = soundIdOf(mapping, name) });
-    const categorised = try (try holder.advance(selected)).soundCategory(category);
+    const categorised = try (try holder.advance(selected)).source(category);
     const located = try (try (try categorised.x(@intFromFloat(at.x * 8))).y(@intFromFloat(at.y * 8))).z(@intFromFloat(at.z * 8));
     return (try (try (try located.volume(volume)).pitch(pitch)).seed(seed)).finish();
 }
 
-fn writeEntitySound(packet: wire_1_21_5.play.toClient.packet_entity_sound_effect.Writer, mapping: packets.Registry, name: []const u8, category: u8, entity: i32, volume: f32, pitch: f32, seed: i64) ![]u8 {
+fn writeEntitySound(packet: wire_1_21_5.play.toClient.packet_sound_entity.Writer, mapping: packets.Registry, name: []const u8, category: u8, entity: i32, volume: f32, pitch: f32, seed: i64) ![]u8 {
     var holder = try packet.sound();
     const selected = try packets.nested(.{writeSoundHolder}).write(try holder.begin(), SoundName{ .name = name, .id = soundIdOf(mapping, name) });
-    const categorised = try (try holder.advance(selected)).soundCategory(category);
-    return (try (try (try (try categorised.entityId(entity)).volume(volume)).pitch(pitch)).seed(seed)).finish();
+    const categorised = try (try holder.advance(selected)).source(category);
+    return (try (try (try (try categorised.id(entity)).volume(volume)).pitch(pitch)).seed(seed)).finish();
 }
 
 /// A sound and the id a holder of it carries on the wire, where the release has it: three bytes or
@@ -298,15 +262,11 @@ pub fn soundIdOf(mapping: packets.Registry, name: []const u8) ?i32 {
     return mapping.soundId(game_data.registry.soundId(name) orelse return null) catch null;
 }
 
-pub fn writeSoundHolder(packet: wire_1_21_5.ItemSoundHolder.Writer, sound: SoundName) !wire_1_21_5.ItemSoundHolder.Writer.Done {
-    if (sound.id) |id| return packet.soundId(id);
-    var data = try packet.data();
-    return data.advance(try packets.nested(.{writeSoundEvent}).write(try data.begin(), sound.name));
-}
-
-fn writeSoundEvent(packet: wire_1_21_5.ItemSoundEvent.Writer, name: []const u8) !wire_1_21_5.ItemSoundEvent.Writer.Done {
-    var range = try (try packet.soundName(name)).fixedRange();
-    return range.advance(try (try range.begin()).none());
+pub fn writeSoundHolder(packet: wire_1_21_5.SoundEvent.Writer, sound: SoundName) !wire_1_21_5.SoundEvent.Writer.Done {
+    if (sound.id) |id| return packet.id(id);
+    var value = try packet.value();
+    var range = try (try (try value.begin()).location(sound.name)).fixedRange();
+    return value.advance(try range.advance(try (try range.begin()).none()));
 }
 
 test "every sound the server makes goes by its id, the release's own" {
@@ -323,6 +283,6 @@ test "every sound the server makes goes by its id, the release's own" {
     try std.testing.expectEqual(null, game_data.registry.soundId("minecraft:no.such.sound"));
 }
 
-fn writeVec3(packet: wire_1_21_5.vec3f64.Writer, at: [3]f64) !wire_1_21_5.vec3f64.Writer.Done {
+fn writeVec3(packet: wire_1_21_5.Vec3.Writer, at: [3]f64) !wire_1_21_5.Vec3.Writer.Done {
     return (try (try packet.x(at[0])).y(at[1])).z(at[2]);
 }

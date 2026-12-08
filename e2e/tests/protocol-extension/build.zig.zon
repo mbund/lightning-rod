@@ -15,10 +15,6 @@
         .sessions = .{ .path = "../../../sessions" },
         .game_data = .{ .path = "../../../game_data" },
         .encoding = .{ .path = "../../../protocol_encoding" },
-        .minecraft_data = .{
-            .url = "git+https://github.com/PrismarineJS/minecraft-data#f59168c3ce23158527ea7c3743ac16f18f96cf25",
-            .hash = "N-V-__8AAFXUwxriGAbVVALGcyTN3vNwdm1KkaoBAUbzQZyB",
-        },
         .minecraft_packets = .{ .path = "../../../minecraft_packets" },
         .minecraft_java = .{ .path = "../../../minecraft_java" },
         .connection = .{ .path = "../../../connection" },

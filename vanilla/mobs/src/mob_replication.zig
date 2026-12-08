@@ -299,7 +299,7 @@ fn equipment(self: *MobReplication, slot: u32) entity_sync.Equipment {
     return .{ .held = mob.gear.held(), .writer = .{ .context = self, .write = writeEquipped } };
 }
 
-fn writeEquipped(context: *anyopaque, slot: u32, equipment_slot: u3, destination: wire.Slot.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.Slot.Completion {
+fn writeEquipped(context: *anyopaque, slot: u32, equipment_slot: u3, destination: wire.OptionalItemStack.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.OptionalItemStack.Completion {
     const self: *MobReplication = @ptrCast(@alignCast(context));
     const mobs = self.deps.mobs;
     const mob = try mobs.inSlot(slot);

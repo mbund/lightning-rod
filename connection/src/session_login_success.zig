@@ -3,8 +3,9 @@ const wire_1_21_5 = @import("wire_1_21_5");
 const wire_26_2 = @import("wire_26_2");
 const sessions = @import("sessions");
 const protocols = @import("minecraft_packets").protocols;
+const packets = @import("minecraft_packets");
 const Disconnect = @import("session_disconnect.zig").Disconnect;
-const writeTexturesProperty = @import("players").players.Players.writeTexturesProperty;
+const writeProperties = @import("players").players.Players.writeProperties;
 
 pub const LoginSuccess = struct {
     pub const id = "minecraft:login_success";
@@ -59,18 +60,16 @@ pub const LoginSuccess = struct {
         }
     }
 
-    fn writeSuccess(packet: wire_1_21_5.login.toClient.packet_success.Writer, uuid: u128, name: []const u8, textures: ?sessions.Textures, _: u128) ![]u8 {
-        const identified = try packet.uuid(uuid);
-        var properties = try (try identified.username(name)).properties(@intFromBool(textures != null));
-        if (textures) |value| try properties.advance(try writeTexturesProperty((try properties.next()).?, value));
-        return (try properties.finish()).finish();
+    fn writeSuccess(packet: wire_1_21_5.login.toClient.packet_login_finished.Writer, uuid: u128, name: []const u8, textures: ?sessions.Textures, _: u128) ![]u8 {
+        const identified = try packet.id(uuid);
+        var properties = try (try identified.name(name)).properties();
+        return (try properties.advance(try packets.nested(.{writeProperties}).write(try properties.begin(), textures))).finish();
     }
 
-    fn writeSuccessWithSession(packet: wire_26_2.login.toClient.packet_success.Writer, uuid: u128, name: []const u8, textures: ?sessions.Textures, session_uuid: u128) ![]u8 {
-        const identified = try packet.uuid(uuid);
-        var properties = try (try identified.username(name)).properties(@intFromBool(textures != null));
-        if (textures) |value| try properties.advance(try writeTexturesProperty((try properties.next()).?, value));
-        return (try (try properties.finish()).sessionId(session_uuid)).finish();
+    fn writeSuccessWithSession(packet: wire_26_2.login.toClient.packet_login_finished.Writer, uuid: u128, name: []const u8, textures: ?sessions.Textures, session_uuid: u128) ![]u8 {
+        const identified = try packet.id(uuid);
+        var properties = try (try identified.name(name)).properties();
+        return (try (try properties.advance(try packets.nested(.{writeProperties}).write(try properties.begin(), textures))).sessionId(session_uuid)).finish();
     }
 
     fn onAcknowledged(_: *LoginSuccess, _: sessions.InputScope, state: *SessionLoginState, packet: wire_1_21_5.login.toServer.packet_login_acknowledged.Reader, _: []u8) !sessions.LoginInputEffect {

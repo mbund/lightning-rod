@@ -65,7 +65,7 @@ pub const Chat = struct {
     }
 
     fn writeChat(packet: wire_1_21_5.play.toClient.packet_system_chat.Writer, content: []const u8) ![]u8 {
-        return (try (try packet.content(content)).isActionBar(false)).finish();
+        return (try (try packet.content(content)).overlay(false)).finish();
     }
 
     /// Queues one shared message. Returns false when the bounded queue is full.

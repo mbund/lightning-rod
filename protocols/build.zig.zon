@@ -9,6 +9,8 @@
         .encoding = .{ .path = "../protocol_encoding" },
         .sessions = .{ .path = "../sessions" },
         .nbt = .{ .path = "../nbt" },
+        .protocol_codegen = .{ .path = "../protocol_codegen" },
+        .registry_snapshotter = .{ .path = "../registry_snapshotter" },
         .v1_21_5 = .{ .path = "../protocol_versions/v1_21_5" },
         .v1_21_6 = .{ .path = "../protocol_versions/v1_21_6" },
         .v1_21_8 = .{ .path = "../protocol_versions/v1_21_8" },

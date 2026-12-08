@@ -200,12 +200,12 @@ pub fn RegistryPackets(comptime Wire: type) type {
         fn encodeRegistry(storage: []u8, registry: Registry, known: bool, reference: ?Registry) ![]const u8 {
             var cursor = try (try Wire.configuration.toClient.write(storage[framing_headroom..])
                 .registry_data())
-                .id(registry.id);
+                .registry(registry.id);
             var entries = try cursor.entries(registry.entries.len);
 
             for (registry.entries) |entry| {
-                const value = try (try entries.next()).?.key(entry.id);
-                var optional = try value.value();
+                const value = try (try entries.next()).?.id(entry.id);
+                var optional = try value.data();
                 const child = try optional.begin();
                 const held = known and if (reference) |base| for (base.entries) |candidate| {
                     if (std.mem.eql(u8, candidate.id, entry.id)) break std.mem.eql(u8, candidate.nbt, entry.nbt);
@@ -220,7 +220,7 @@ pub fn RegistryPackets(comptime Wire: type) type {
 
         fn encodeTags(storage: []u8, tags: []const u8) ![]const u8 {
             const output = storage[framing_headroom..];
-            const rest = try support.write_varint(output, Wire.configuration.toClient.packetId(.tags));
+            const rest = try support.write_varint(output, Wire.configuration.toClient.packetId(.update_tags));
             @memcpy(rest[0..tags.len], tags);
             return output[0 .. output.len - rest.len + tags.len];
         }
@@ -240,8 +240,8 @@ pub fn RegistryPackets(comptime Wire: type) type {
             if (snapshot.registries.len == 0 or snapshot.tags.len == 0) return error.IncompleteRegistrySnapshot;
             var scratch: support.NbtScratch = undefined;
 
-            const tags = try Wire.configuration.toClient.readBody(.tags, .{
-                .id = Wire.configuration.toClient.packetId(.tags),
+            const tags = try Wire.configuration.toClient.readBody(.update_tags, .{
+                .id = Wire.configuration.toClient.packetId(.update_tags),
                 .body = snapshot.tags,
             });
             try (try tags.scan()).finish();

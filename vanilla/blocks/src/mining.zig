@@ -160,7 +160,7 @@ pub const Mining = struct {
             .loot_scratch = .init(try allocator.alloc(u8, configuration.loot_scratch_bytes)),
         };
         try deps.players.observeDig(self, onDig);
-        try deps.input.on(.arm_animation, self, onSwing);
+        try deps.input.on(.swing, self, onSwing);
         try deps.player_ticks.on(.entity, .init(Mining, self, turn));
         try deps.player_ticks.on(.after_entities, .init(Mining, self, afterEntities));
         return self;
@@ -176,7 +176,7 @@ pub const Mining = struct {
         });
     }
 
-    fn onSwing(self: *Mining, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_arm_animation.Reader) !void {
+    fn onSwing(self: *Mining, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_swing.Reader) !void {
         const hand, const done = body.hand() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         const players = self.deps.players;
@@ -641,19 +641,19 @@ pub const Mining = struct {
         }
     }
 
-    fn writeAnimation(packet: wire_1_21_5.play.toClient.packet_animation.Writer, entity: i32, animation: u8) ![]u8 {
-        return (try (try packet.entityId(entity)).animation(animation)).finish();
+    fn writeAnimation(packet: wire_1_21_5.play.toClient.packet_animate.Writer, entity: i32, animation: u8) ![]u8 {
+        return (try (try packet.id(entity)).action(@bitCast(animation))).finish();
     }
 
-    fn writeWorldEvent(cursor: wire_1_21_5.play.toClient.packet_world_event.Writer, mapping: packets.Registry, position: minecraft.BlockPosition, block: u32) ![]u8 {
-        const packet = try cursor.effectId(2001);
-        const located = try packet.location(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) });
-        return (try (try located.data(try mapping.blockState(@intCast(block)))).global(false)).finish();
+    fn writeWorldEvent(cursor: wire_1_21_5.play.toClient.packet_level_event.Writer, mapping: packets.Registry, position: minecraft.BlockPosition, block: u32) ![]u8 {
+        const packet = try cursor.type(2001);
+        const located = try packet.pos(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) });
+        return (try (try located.data(try mapping.blockState(@intCast(block)))).globalEvent(false)).finish();
     }
 
-    fn writeBlockProgress(cursor: wire_1_21_5.play.toClient.packet_block_break_animation.Writer, entity: i32, position: minecraft.BlockPosition, stage: i8) ![]u8 {
-        const packet = try cursor.entityId(entity);
-        const located = try packet.location(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) });
-        return (try located.destroyStage(stage)).finish();
+    fn writeBlockProgress(cursor: wire_1_21_5.play.toClient.packet_block_destruction.Writer, entity: i32, position: minecraft.BlockPosition, stage: i8) ![]u8 {
+        const packet = try cursor.id(entity);
+        const located = try packet.pos(.{ .x = @intCast(position.x), .y = @intCast(position.y), .z = @intCast(position.z) });
+        return (try located.progress(stage)).finish();
     }
 };

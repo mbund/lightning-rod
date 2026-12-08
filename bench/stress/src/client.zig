@@ -53,8 +53,8 @@ pub const Client = struct {
         try send(&writer.interface, raw.buffered(), false);
         var name_buffer: [16]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buffer, "stress_{d}", .{self.index});
-        const hello = try Protocol.login.toServer.write(&packet).login_start();
-        try send(&writer.interface, (try (try hello.username(name)).playerUUID(0)).finish(), false);
+        const hello = try Protocol.login.toServer.write(&packet).hello();
+        try send(&writer.interface, (try (try hello.name(name)).profileId(0)).finish(), false);
         var phase: enum { login, configuration, play } = .login;
         while (true) {
             const length = readVarint(&reader.interface) catch |err| {
@@ -69,17 +69,17 @@ pub const Client = struct {
             switch (phase) {
                 .login => {
                     const header = try Protocol.login.toClient.readHeader(body);
-                    if (header.id == Protocol.login.toClient.packetId(.compress)) {
+                    if (header.id == Protocol.login.toClient.packetId(.login_compression)) {
                         codec.compressed = true;
-                    } else if (header.id == Protocol.login.toClient.packetId(.success)) {
+                    } else if (header.id == Protocol.login.toClient.packetId(.login_finished)) {
                         try send(&writer.interface, (try Protocol.login.toServer.write(&packet).login_acknowledged()).finish(), codec.compressed);
                         // A client says how far it sees as it configures; without it the server
                         // sends vanilla's default of two chunks.
-                        const settings = try (try (try (try Protocol.configuration.toServer.write(&packet).settings()).locale("en_us")).viewDistance(view_distance)).chatFlags(0);
-                        const shown = try (try (try (try settings.chatColors(true)).skinParts(0x7f)).mainHand(1)).enableTextFiltering(false);
-                        try send(&writer.interface, (try (try shown.enableServerListing(true)).particleStatus(0)).finish(), codec.compressed);
+                        const settings = try (try (try (try Protocol.configuration.toServer.write(&packet).client_information()).language("en_us")).viewDistance(view_distance)).chatVisibility(0);
+                        const shown = try (try (try (try settings.chatColors(true)).modelCustomisation(0x7f)).mainHand(1)).textFilteringEnabled(false);
+                        try send(&writer.interface, (try (try shown.allowsListing(true)).particleStatus(0)).finish(), codec.compressed);
                         phase = .configuration;
-                    } else if (header.id == Protocol.login.toClient.packetId(.disconnect)) return error.LoginRejected;
+                    } else if (header.id == Protocol.login.toClient.packetId(.login_disconnect)) return error.LoginRejected;
                 },
                 .configuration => {
                     const header = try Protocol.configuration.toClient.readHeader(body);
@@ -97,29 +97,29 @@ pub const Client = struct {
                 },
                 .play => {
                     const header = try Protocol.play.toClient.readHeader(body);
-                    if (header.id == Protocol.play.toClient.packetId(.position)) {
-                        const position = try Protocol.play.toClient.readBody(.position, header);
-                        const id, _ = try position.teleportId();
-                        try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).teleport_confirm()).teleportId(id)).finish(), codec.compressed);
+                    if (header.id == Protocol.play.toClient.packetId(.player_position)) {
+                        const position = try Protocol.play.toClient.readBody(.player_position, header);
+                        const id, _ = try position.id();
+                        try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).accept_teleportation()).id(id)).finish(), codec.compressed);
                         try send(&writer.interface, (try Protocol.play.toServer.write(&packet).player_loaded()).finish(), codec.compressed);
                     } else if (header.id == Protocol.play.toClient.packetId(.keep_alive)) {
                         const keepalive = try Protocol.play.toClient.readBody(.keep_alive, header);
-                        const id, _ = try keepalive.keepAliveId();
-                        try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).keep_alive()).keepAliveId(id)).finish(), codec.compressed);
-                    } else if (header.id == Protocol.play.toClient.packetId(.map_chunk)) {
+                        const id, _ = try keepalive.id();
+                        try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).keep_alive()).id(id)).finish(), codec.compressed);
+                    } else if (header.id == Protocol.play.toClient.packetId(.level_chunk_with_light)) {
                         self.chunks += 1;
                         self.chunk_bytes += length;
                     } else if (header.id == Protocol.play.toClient.packetId(.chunk_batch_finished)) {
                         // As vanilla's client acknowledges a batch, asking for as many as the server allows,
                         // so that the bots never pace the server.
-                        try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).chunk_batch_received()).chunksPerTick(64)).finish(), codec.compressed);
+                        try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).chunk_batch_received()).desiredChunksPerTick(64)).finish(), codec.compressed);
                     } else if (header.id == Protocol.play.toClient.packetId(.ping)) {
                         const ping = try Protocol.play.toClient.readBody(.ping, header);
                         const id, _ = try ping.id();
                         try send(&writer.interface, (try (try Protocol.play.toServer.write(&packet).pong()).id(id)).finish(), codec.compressed);
-                    } else if (header.id == Protocol.play.toClient.packetId(.unload_chunk)) {
+                    } else if (header.id == Protocol.play.toClient.packetId(.forget_level_chunk)) {
                         self.unloads += 1;
-                    } else if (header.id == Protocol.play.toClient.packetId(.kick_disconnect)) return;
+                    } else if (header.id == Protocol.play.toClient.packetId(.disconnect)) return;
                 },
             }
         }

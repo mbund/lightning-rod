@@ -36,11 +36,11 @@ pub const Disconnect = struct {
         return try sessions.packet_api.encodeFor(protocols.implementations, writePlayDisconnect, profile.protocol, output, .{component[0 .. 3 + message.len]});
     }
 
-    fn writeLoginDisconnect(packet: wire_1_21_5.login.toClient.packet_disconnect.Writer, json: []const u8) ![]u8 {
+    fn writeLoginDisconnect(packet: wire_1_21_5.login.toClient.packet_login_disconnect.Writer, json: []const u8) ![]u8 {
         return (try packet.reason(json)).finish();
     }
 
-    fn writePlayDisconnect(packet: wire_1_21_5.play.toClient.packet_kick_disconnect.Writer, component: []const u8) ![]u8 {
+    fn writePlayDisconnect(packet: wire_1_21_5.play.toClient.packet_disconnect.Writer, component: []const u8) ![]u8 {
         return (try packet.reason(component)).finish();
     }
 };

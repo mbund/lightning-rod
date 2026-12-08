@@ -307,61 +307,24 @@ pub const Bossbars = struct {
         }
     }
 
-    fn writeBossbar(packet: wire_1_21_5.play.toClient.packet_boss_bar.Writer, uuid: u128, operation: Operation, title_nbt: []const u8, progress: f32, color: i32, dividers: i32) ![]u8 {
-        const action = try packet.entityUUID(uuid);
-        const after_action = try action.action(@intFromEnum(operation));
-
-        var title = try after_action.title();
-        const after_title = switch (operation) {
-            .add, .title => blk: {
-                const done = if (operation == .add) try (try title.begin()).case_0(title_nbt) else try (try title.begin()).case_3(title_nbt);
-                break :blk try title.advance(done);
+    fn writeBossbar(packet: wire_1_21_5.play.toClient.packet_boss_event.Writer, uuid: u128, operation: Operation, title_nbt: []const u8, progress: f32, color: i32, dividers: i32) ![]u8 {
+        // ClientboundBossEventPacket: the operation, then what that operation carries.
+        var data = try (try (try packet.id(uuid)).type(@intFromEnum(operation))).data();
+        const begun = try data.begin();
+        const done = switch (operation) {
+            .add => add: {
+                var add = try begun.case_add();
+                const styled = try (try (try (try (try add.begin()).name(title_nbt)).progress(progress)).color(color)).overlay(dividers);
+                break :add try add.advance(try styled.value(.{}));
             },
-            else => blk: {
-                break :blk try title.advance(try (try title.begin()).case_default());
-            },
-        };
-
-        var health = try after_title.health();
-        const after_health = switch (operation) {
-            .add, .progress => blk: {
-                const done = if (operation == .add) try (try health.begin()).case_0(progress) else try (try health.begin()).case_2(progress);
-                break :blk try health.advance(done);
-            },
-            else => blk: {
-                break :blk try health.advance(try (try health.begin()).case_default());
+            .remove => try begun.case_remove(),
+            .progress => try begun.case_update_progress(progress),
+            .title => try begun.case_update_name(title_nbt),
+            .style => style: {
+                var style = try begun.case_update_style();
+                break :style try style.advance(try (try (try style.begin()).color(color)).overlay(dividers));
             },
         };
-
-        var color_field = try after_health.color();
-        const after_color = switch (operation) {
-            .add, .style => blk: {
-                const done = if (operation == .add) try (try color_field.begin()).case_0(color) else try (try color_field.begin()).case_4(color);
-                break :blk try color_field.advance(done);
-            },
-            else => blk: {
-                break :blk try color_field.advance(try (try color_field.begin()).case_default());
-            },
-        };
-
-        var dividers_field = try after_color.dividers();
-        const after_dividers = switch (operation) {
-            .add, .style => blk: {
-                const done = if (operation == .add) try (try dividers_field.begin()).case_0(dividers) else try (try dividers_field.begin()).case_4(dividers);
-                break :blk try dividers_field.advance(done);
-            },
-            else => blk: {
-                break :blk try dividers_field.advance(try (try dividers_field.begin()).case_default());
-            },
-        };
-
-        var flags_field = try after_dividers.flags();
-        const after_flags = if (operation == .add) blk: {
-            break :blk try flags_field.advance(try (try flags_field.begin()).case_0(0));
-        } else blk: {
-            break :blk try flags_field.advance(try (try flags_field.begin()).case_default());
-        };
-
-        return after_flags.finish();
+        return (try data.advance(done)).finish();
     }
 };

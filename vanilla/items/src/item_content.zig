@@ -8,10 +8,10 @@ const packets = @import("minecraft_packets");
 const Packets = packets.Packets;
 const custom_data = @import("vanilla_content").custom_data;
 
-const Custom = wire.SlotComponent.cases.data.custom_data.Payload;
-const Stew = wire.SlotComponent.cases.data.suspicious_stew_effects.Payload;
-const Potion = wire.SlotComponent.cases.data.potion_contents.Payload;
-const BlockState = wire.SlotComponent.cases.data.block_state.Payload;
+const Custom = wire.TypedDataComponent.cases.value.custom_data.Payload;
+const Stew = wire.TypedDataComponent.cases.value.suspicious_stew_effects.Payload;
+const Potion = wire.TypedDataComponent.cases.value.potion_contents.Payload;
+const BlockState = wire.TypedDataComponent.cases.value.block_state.Payload;
 
 pub const ItemContent = struct {
     pub const id = "minecraft:item_content";
@@ -46,13 +46,13 @@ pub const ItemContent = struct {
     }
 
     fn readBlockState(packet: BlockState.Reader, _: *ItemContent, context: components.ReadContext) !BlockState.Reader.Done {
-        var properties = try packet.properties();
+        var properties = try packet.value();
         if (properties.remaining > 64) return error.InvalidComponent;
         const Property = struct { name: []const u8, value: []const u8 };
         var values: [64]Property = undefined;
         var count: usize = 0;
         while (try properties.next()) |property| {
-            const name, const next = try property.name();
+            const name, const next = try property.key();
             const value, const done = try next.value();
             const existing = for (values[0..count]) |*entry| {
                 if (std.mem.eql(u8, entry.name, name)) break entry;
@@ -79,12 +79,12 @@ pub const ItemContent = struct {
     fn writeBlockState(packet: BlockState.Writer, _: *ItemContent, context: components.WriteContext) !BlockState.Writer.Done {
         const count, var bytes = try encoding.read_varint(context.value orelse return error.Corrupt);
         if (count < 0 or count > 64) return error.Corrupt;
-        var properties = try packet.properties(@intCast(count));
+        var properties = try packet.value(@intCast(count));
         for (0..@intCast(count)) |_| {
             const name, const after_name = try encoding.read_buffer_counted(bytes, i32);
             const value, const rest = try encoding.read_buffer_counted(after_name, i32);
             const entry = (try properties.next()).?;
-            try properties.advance(try (try entry.name(name)).value(value));
+            try properties.advance(try (try entry.key(name)).value(value));
             bytes = rest;
         }
         if (bytes.len != 0) return error.Corrupt;
@@ -92,7 +92,7 @@ pub const ItemContent = struct {
     }
 
     fn readStew(packet: Stew.Reader, _: *ItemContent, context: components.ReadContext) !Stew.Reader.Done {
-        var effects = try packet.effects();
+        var effects = try packet.value();
         if (effects.remaining > 256) return error.InvalidComponent;
         context.output.* = try encoding.write_varint(context.output.*, @intCast(effects.remaining));
         while (try effects.next()) |entry| {
@@ -112,7 +112,7 @@ pub const ItemContent = struct {
         const count, var bytes = try encoding.read_varint(context.value orelse return error.Corrupt);
         if (count < 0 or count > 256) return error.Corrupt;
         const selected = try self.deps.packets.definition(context.protocol);
-        var effects = try packet.effects(@intCast(count));
+        var effects = try packet.value(@intCast(count));
         for (0..@intCast(count)) |_| {
             const effect_id, const after_id = try encoding.read_varint(bytes);
             const duration, const rest = try encoding.read_varint(after_id);
@@ -137,7 +137,7 @@ pub const ItemContent = struct {
         const flags = &context.output.*[0];
         flags.* = 0;
         context.output.* = context.output.*[1..];
-        var potion_field = try packet.potionId();
+        var potion_field = try packet.potion();
         var potion = try potion_field.begin();
         const after_potion = switch (try potion.value()) {
             .none => |done| try potion_field.advance(done),
@@ -169,12 +169,18 @@ pub const ItemContent = struct {
         if (effects.remaining > max_potion_effects) return error.InvalidComponent;
         context.output.* = try encoding.write_varint(context.output.*, @intCast(effects.remaining));
         while (try effects.next()) |entry| {
-            const effect_id, const next = try entry.id();
+            const effect_id, const next = try entry.effect();
             const name = try context.selected.registryName("minecraft:mob_effect", effect_id);
             const canonical = try game_data.snapshot.id(game_data.registry_snapshot, "minecraft:mob_effect", name) orelse return error.UnsupportedComponent;
             context.output.* = try encoding.write_varint(context.output.*, @intCast(canonical));
-            var details = try next.details();
-            try effects.advance(try details.advance(try readDetails(try details.begin(), context, 0)));
+            const level, const after_amplifier = try next.amplifier();
+            const duration, const after_duration = try after_amplifier.duration();
+            const ambient, const after_ambient = try after_duration.ambient();
+            const particles, const after_particles = try after_ambient.showParticles();
+            const icon, const after_icon = try after_particles.showIcon();
+            const effect_flags = try keepDetails(context, level, duration, ambient, particles, icon);
+            var hidden_field = try after_icon.hiddenEffect();
+            try effects.advance(try hidden_field.advance(try readHidden(@TypeOf(try hidden_field.begin()), try hidden_field.begin(), context, effect_flags, 0)));
         }
         const after_effects = try effects.finish();
         var name_field = try after_effects.customName();
@@ -193,13 +199,32 @@ pub const ItemContent = struct {
 
     /// A MobEffectInstance.Details: amplifier, duration and a flag byte (1 ambient, 2 particles,
     /// 4 icon, 8 hides another), then what it hides.
-    fn readDetails(details: wire.ItemEffectDetail.Reader, context: components.ReadContext, depth: usize) anyerror!wire.ItemEffectDetail.Reader.Done {
+    /// MobEffectInstance.Details, an effect's settings, kept as its level, duration and flags.
+    fn readDetails(details: wire.Details.Reader, context: components.ReadContext, depth: usize) anyerror!wire.Details.Reader.Done {
         if (depth >= max_hidden) return error.InvalidComponent;
         const level, const after_amplifier = try details.amplifier();
         const duration, const after_duration = try after_amplifier.duration();
         const ambient, const after_ambient = try after_duration.ambient();
         const particles, const after_particles = try after_ambient.showParticles();
         const icon, const after_icon = try after_particles.showIcon();
+        const flags = try keepDetails(context, level, duration, ambient, particles, icon);
+        var hidden_field = try after_icon.hiddenEffect();
+        return hidden_field.advance(try readHidden(@TypeOf(try hidden_field.begin()), try hidden_field.begin(), context, flags, depth));
+    }
+
+    /// The effect a stronger one hides, which returns when that one ends, flagged in the details.
+    fn readHidden(comptime Option: type, hidden: Option, context: components.ReadContext, flags: *u8, depth: usize) !Option.Done {
+        return switch (try hidden.value()) {
+            .none => |done| done,
+            .some => |found| some: {
+                flags.* |= 8;
+                var child = found;
+                break :some try child.advance(try readDetails(try child.begin(), context, depth + 1));
+            },
+        };
+    }
+
+    fn keepDetails(context: components.ReadContext, level: i32, duration: i32, ambient: bool, particles: bool, icon: bool) !*u8 {
         if (level < 0 or level > 255 or duration < -1) return error.InvalidComponent;
         context.output.* = try encoding.write_varint(context.output.*, level);
         context.output.* = try encoding.write_varint(context.output.*, duration);
@@ -207,17 +232,7 @@ pub const ItemContent = struct {
         const flags = &context.output.*[0];
         flags.* = @as(u8, @intFromBool(ambient)) | @as(u8, @intFromBool(particles)) << 1 | @as(u8, @intFromBool(icon)) << 2;
         context.output.* = context.output.*[1..];
-        var hidden_field = try after_icon.hiddenEffect();
-        var hidden = try hidden_field.begin();
-        return switch (try hidden.value()) {
-            .none => |done| try hidden_field.advance(done),
-            .some => |found| some: {
-                flags.* |= 8;
-                var child = found;
-                const inner = try readDetails(try child.begin(), context, depth + 1);
-                break :some try hidden_field.advance(try child.advance(inner));
-            },
-        };
+        return flags;
     }
 
     fn writePotion(packet: Potion.Writer, self: *ItemContent, context: components.WriteContext) !Potion.Writer.Done {
@@ -226,7 +241,7 @@ pub const ItemContent = struct {
         const flags = bytes[0];
         bytes = bytes[1..];
         const selected = try self.deps.packets.definition(context.protocol);
-        var potion_field = try packet.potionId();
+        var potion_field = try packet.potion();
         const after_potion = if (flags & 1 != 0) present: {
             const canonical, const rest = try encoding.read_varint(bytes);
             bytes = rest;
@@ -264,25 +279,35 @@ pub const ItemContent = struct {
 
     const KeptEffect = struct { id: i32, bytes: *[]const u8 };
 
-    fn writePotionEffect(packet: wire.ItemPotionEffect.Writer, kept: KeptEffect) !wire.ItemPotionEffect.Writer.Done {
-        var details = try (try packet.id(kept.id)).details();
-        return details.advance(try packets.nested(.{writeDetails}).write(try details.begin(), .{ .bytes = kept.bytes, .depth = 0 }));
+    fn writePotionEffect(packet: wire.MobEffectInstance.Writer, kept: KeptEffect) !wire.MobEffectInstance.Writer.Done {
+        const details = try takeDetails(kept.bytes);
+        const shown = try (try (try (try (try (try packet.effect(kept.id)).amplifier(details.level)).duration(details.duration)).ambient(details.flags & 1 != 0)).showParticles(details.flags & 2 != 0)).showIcon(details.flags & 4 != 0);
+        var hidden_field = try shown.hiddenEffect();
+        return hidden_field.advance(try writeHidden(@TypeOf(try hidden_field.begin()), try hidden_field.begin(), kept.bytes, details.flags, 0));
     }
 
     const KeptDetails = struct { bytes: *[]const u8, depth: usize };
 
-    fn writeDetails(packet: wire.ItemEffectDetail.Writer, kept: KeptDetails) anyerror!wire.ItemEffectDetail.Writer.Done {
+    fn writeDetails(packet: wire.Details.Writer, kept: KeptDetails) anyerror!wire.Details.Writer.Done {
         if (kept.depth >= max_hidden) return error.Corrupt;
-        const level, const after_level = try encoding.read_varint(kept.bytes.*);
+        const details = try takeDetails(kept.bytes);
+        const shown = try (try (try (try (try packet.amplifier(details.level)).duration(details.duration)).ambient(details.flags & 1 != 0)).showParticles(details.flags & 2 != 0)).showIcon(details.flags & 4 != 0);
+        var hidden_field = try shown.hiddenEffect();
+        return hidden_field.advance(try writeHidden(@TypeOf(try hidden_field.begin()), try hidden_field.begin(), kept.bytes, details.flags, kept.depth));
+    }
+
+    fn writeHidden(comptime Option: type, hidden: Option, bytes: *[]const u8, flags: u8, depth: usize) !Option.Done {
+        if (flags & 8 == 0) return hidden.none();
+        var inner = try hidden.some();
+        return inner.advance(try packets.nested(.{writeDetails}).write(try inner.begin(), .{ .bytes = bytes, .depth = depth + 1 }));
+    }
+
+    /// An effect's kept level, duration and flags, from the item's canonical bytes.
+    fn takeDetails(bytes: *[]const u8) !struct { level: i32, duration: i32, flags: u8 } {
+        const level, const after_level = try encoding.read_varint(bytes.*);
         const duration, const after_duration = try encoding.read_varint(after_level);
         if (after_duration.len < 1) return error.Corrupt;
-        const flags = after_duration[0];
-        kept.bytes.* = after_duration[1..];
-        const shown = try (try (try (try (try packet.amplifier(level)).duration(duration)).ambient(flags & 1 != 0)).showParticles(flags & 2 != 0)).showIcon(flags & 4 != 0);
-        var hidden_field = try shown.hiddenEffect();
-        var hidden = try hidden_field.begin();
-        if (flags & 8 == 0) return hidden_field.advance(try hidden.none());
-        var inner = try hidden.some();
-        return hidden_field.advance(try inner.advance(try packets.nested(.{writeDetails}).write(try inner.begin(), .{ .bytes = kept.bytes, .depth = kept.depth + 1 })));
+        bytes.* = after_duration[1..];
+        return .{ .level = level, .duration = duration, .flags = after_duration[0] };
     }
 };

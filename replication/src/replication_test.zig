@@ -118,8 +118,8 @@ test "everyone is told a player left before another takes the slot" {
     fixture.log.clear();
     try fixture.step();
     for (0..2) |observer| {
-        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.entity_destroy)));
-        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.player_remove)));
+        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.remove_entities)));
+        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.player_info_remove)));
     }
     try std.testing.expect(fixture.replication.lifecycle.drained(2));
     try std.testing.expect(!fixture.service.held[2]);
@@ -130,9 +130,9 @@ test "everyone is told a player left before another takes the slot" {
     fixture.log.clear();
     try fixture.step();
     for (0..2) |observer| {
-        try std.testing.expect(fixture.log.count(observer, Client.packetId(.player_info)) >= 1);
-        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.spawn_entity)));
-        try std.testing.expectEqual(@as(usize, 0), fixture.log.count(observer, Client.packetId(.player_remove)));
+        try std.testing.expect(fixture.log.count(observer, Client.packetId(.player_info_update)) >= 1);
+        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.add_entity)));
+        try std.testing.expectEqual(@as(usize, 0), fixture.log.count(observer, Client.packetId(.player_info_remove)));
     }
     try std.testing.expect(!fixture.disconnected());
 }
@@ -150,10 +150,10 @@ test "a late joiner hears of everyone, and everyone hears of it" {
     fixture.log.clear();
     try fixture.step();
     for (0..2) |observer| {
-        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.spawn_entity)));
+        try std.testing.expectEqual(@as(usize, 1), fixture.log.count(observer, Client.packetId(.add_entity)));
         try std.testing.expect(fixture.replication.state(2, observer).known);
     }
-    try std.testing.expectEqual(@as(usize, 2), fixture.log.count(2, Client.packetId(.spawn_entity)));
+    try std.testing.expectEqual(@as(usize, 2), fixture.log.count(2, Client.packetId(.add_entity)));
     for (0..2) |subject| try std.testing.expect(fixture.replication.state(subject, 2).known);
 }
 
@@ -168,8 +168,8 @@ test "hiding a player from one observer tells that observer alone" {
     try layer.updateMany(&.{.{ .subjects = &.{fixture.players.records[1].handle.?}, .observers = .{ .players = .{ .words = &only_zero, .capacity = 3 } }, .channels = &.{ fixture.visibility.player_entity, fixture.visibility.tab_list }, .excluded = true }});
     fixture.log.clear();
     try fixture.step();
-    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.entity_destroy)));
-    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.player_remove)));
+    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.remove_entities)));
+    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.player_info_remove)));
     try std.testing.expect(!fixture.replication.state(1, 0).known);
     try std.testing.expectEqual(@as(usize, 0), fixture.log.counts[2]);
     try std.testing.expect(fixture.replication.state(1, 2).known);
@@ -189,15 +189,15 @@ test "game mode and chat key changes reach only the observers that know the play
     fixture.modes[1] = .creative;
     fixture.log.clear();
     try fixture.step();
-    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.player_info)));
-    try std.testing.expectEqual(@as(usize, 0), fixture.log.count(2, Client.packetId(.player_info)));
+    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.player_info_update)));
+    try std.testing.expectEqual(@as(usize, 0), fixture.log.count(2, Client.packetId(.player_info_update)));
     try std.testing.expectEqual(minecraft.GameMode.creative, fixture.replication.state(1, 0).gamemode.?);
 
     fixture.players.records[1].chat_revision += 1;
     fixture.log.clear();
     try fixture.step();
-    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.player_info)));
-    try std.testing.expectEqual(@as(usize, 0), fixture.log.count(2, Client.packetId(.player_info)));
+    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, Client.packetId(.player_info_update)));
+    try std.testing.expectEqual(@as(usize, 0), fixture.log.count(2, Client.packetId(.player_info_update)));
     try std.testing.expect(fixture.replication.state(1, 0).chat);
 }
 
@@ -224,7 +224,7 @@ test "observers that fall behind catch up with relative moves, even with 512 pla
     for (0..4) |_| try fixture.step();
     for (0..count) |subject| try std.testing.expectEqual(@as(usize, count), fixture.replication.lifecycle.knownBy(subject).count());
     fixture.log.clear();
-    const sync = Client.packetId(.sync_entity_position);
+    const sync = Client.packetId(.entity_position_sync);
     for (0..3) |_| {
         for (fixture.players.records) |*player| player.position.x += 0.3;
         try fixture.step();
@@ -236,7 +236,7 @@ test "observers that fall behind catch up with relative moves, even with 512 pla
     var moves: usize = 0;
     for (0..count) |client| {
         try std.testing.expectEqual(@as(usize, 0), fixture.log.count(client, sync));
-        moves += fixture.log.count(client, Client.packetId(.rel_entity_move));
+        moves += fixture.log.count(client, Client.packetId(.move_entity_pos));
     }
     try std.testing.expect(moves > 0);
     try std.testing.expect(!fixture.disconnected());

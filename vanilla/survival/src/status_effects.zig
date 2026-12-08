@@ -421,14 +421,14 @@ pub const StatusEffects = struct {
     // Packets.
 
     /// ClientboundUpdateMobEffectPacket.
-    fn writeUpdate(packet: wire_1_21_5.play.toClient.packet_entity_effect.Writer, mapping: packets.Registry, entity_id: i32, instance: Instance, blend: bool) ![]u8 {
-        const effect = try (try packet.entityId(entity_id)).effectId(try mapping.effectId(instance.effect));
-        return (try (try (try effect.amplifier(instance.amplifier)).duration(instance.duration)).flags(@bitCast(instance.packetFlags(blend)))).finish();
+    fn writeUpdate(packet: wire_1_21_5.play.toClient.packet_update_mob_effect.Writer, mapping: packets.Registry, entity_id: i32, instance: Instance, blend: bool) ![]u8 {
+        const effect = try (try packet.entityId(entity_id)).effect(try mapping.effectId(instance.effect));
+        return (try (try (try effect.effectAmplifier(instance.amplifier)).effectDurationTicks(instance.duration)).flags(@bitCast(instance.packetFlags(blend)))).finish();
     }
 
     /// ClientboundRemoveMobEffectPacket.
-    fn writeRemove(packet: wire_1_21_5.play.toClient.packet_remove_entity_effect.Writer, mapping: packets.Registry, entity_id: i32, effect: u8) ![]u8 {
-        return (try (try packet.entityId(entity_id)).effectId(try mapping.effectId(effect))).finish();
+    fn writeRemove(packet: wire_1_21_5.play.toClient.packet_remove_mob_effect.Writer, mapping: packets.Registry, entity_id: i32, effect: u8) ![]u8 {
+        return (try (try packet.entityId(entity_id)).effect(try mapping.effectId(effect))).finish();
     }
 };
 

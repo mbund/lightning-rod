@@ -153,6 +153,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ci-registries/${{ matrix.release }}*.bin
             ${{ runner.temp }}/ci-registries/${{ matrix.release }}-data.json
+            ${{ runner.temp }}/ci-registries/${{ matrix.release }}-protocol.json
           key: ci-registry-${{ matrix.release }}-${{ runner.os }}-${{ hashFiles('registry_snapshotter/**') }}
       - uses: ./.github/actions/dependencies
         if: steps.registry.outputs.cache-hit != 'true'
@@ -166,11 +167,16 @@ jobs:
           VERSION: ${{ matrix.release }}
           API: ${{ matrix.api }}
         run: |
+          # Fuel values and the physics flags are gone from the layered API on, where only the protocol needs the release.
+          gameplay=()
+          if [ "$API" != layered ]; then
+            gameplay=("-PfuelOutput=$RUNNER_TEMP/ci-registries/$VERSION-fuels.bin" "-PphysicsOutput=$RUNNER_TEMP/ci-registries/$VERSION-physics.bin")
+          fi
           ./gradlew --no-daemon "-Pminecraft_version=$VERSION" "-Pregistry_api=$API" \
             "-PsnapshotOutput=$RUNNER_TEMP/ci-registries/$VERSION.bin" \
             "-PlightingOutput=$RUNNER_TEMP/ci-registries/$VERSION-lighting.bin" \
-            "-PfuelOutput=$RUNNER_TEMP/ci-registries/$VERSION-fuels.bin" \
-            "-PphysicsOutput=$RUNNER_TEMP/ci-registries/$VERSION-physics.bin" \
+            "${gameplay[@]}" \
+            "-PprotocolOutput=$RUNNER_TEMP/ci-registries/$VERSION-protocol.json" \
             "-PpackOutput=$RUNNER_TEMP/ci-registries/$VERSION-pack.bin" \
             "-PdataOutput=$RUNNER_TEMP/ci-registries/$VERSION-data.json" \
             registrySnapshot lightingSnapshot
@@ -180,6 +186,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ci-registries/${{ matrix.release }}*.bin
             ${{ runner.temp }}/ci-registries/${{ matrix.release }}-data.json
+            ${{ runner.temp }}/ci-registries/${{ matrix.release }}-protocol.json
           if-no-files-found: error
           retention-days: 1
 

@@ -1538,7 +1538,7 @@ comptime {
     assert(@sizeOf(Receipt) == 32);
 }
 
-pub fn writeUpdate(packet: wire_1_21_5.play.toClient.packet_update_light.Writer, x: i32, z: i32, data: Data) ![]u8 {
+pub fn writeUpdate(packet: wire_1_21_5.play.toClient.packet_light_update.Writer, x: i32, z: i32, data: Data) ![]u8 {
     const cursor = packet._cursor;
     var writer: std.Io.Writer = .fixed(cursor.buffer);
     writer.end = cursor.buffer.len - cursor.rest.len;

@@ -189,9 +189,9 @@ const Fixture = struct {
     }
 
     fn apply(self: *Fixture, client: usize, id: i32, payload: []const u8) !void {
-        if (id == Client.packetId(.spawn_entity)) {
-            const entity, const a = try Client.packet_spawn_entity.read(payload).entityId();
-            _, const b = try a.objectUUID();
+        if (id == Client.packetId(.add_entity)) {
+            const entity, const a = try Client.packet_add_entity.read(payload).id();
+            _, const b = try a.uuid();
             _, const c = try b.type();
             const x, const d = try c.x();
             const y, const e = try d.y();
@@ -203,8 +203,8 @@ const Fixture = struct {
             _ = f;
             const view = self.sync.views.at(entities.Entities.slotOfNetwork(entity));
             seen.* = .{ .known = true, .position = .{ x, y, z }, .yaw = view.yaw, .pitch = view.pitch, .head = view.head_yaw };
-        } else if (id == Client.packetId(.entity_destroy)) {
-            var ids = try Client.packet_entity_destroy.read(payload).entityIds();
+        } else if (id == Client.packetId(.remove_entities)) {
+            var ids = try Client.packet_remove_entities.read(payload).entityIds();
             while (try ids.next()) |element| {
                 const entity, const read_done = try element.value();
                 try ids.advance(read_done);
@@ -212,31 +212,32 @@ const Fixture = struct {
                 try std.testing.expect(seen.known);
                 seen.known = false;
             }
-        } else if (id == Client.packetId(.entity_teleport)) {
+        } else if (id == Client.packetId(.teleport_entity)) {
             // One its clients cannot predict goes on ServerEntity's schedule, which sends none.
             return error.TestUnexpectedResult;
-        } else if (id == Client.packetId(.rel_entity_move)) {
-            const entity, const a = try Client.packet_rel_entity_move.read(payload).entityId();
-            const dx, const b = try a.dX();
-            const dy, const c = try b.dY();
-            const dz, _ = try c.dZ();
+        } else if (id == Client.packetId(.move_entity_pos)) {
+            const entity, const a = try Client.packet_move_entity_pos.read(payload).entityId();
+            const dx, const b = try a.xa();
+            const dy, const c = try b.ya();
+            const dz, _ = try c.za();
             moveBy(self.seenOf(client, entity), .{ dx, dy, dz });
-        } else if (id == Client.packetId(.entity_move_look)) {
-            const entity, const a = try Client.packet_entity_move_look.read(payload).entityId();
-            const dx, const b = try a.dX();
-            const dy, const c = try b.dY();
-            const dz, const d = try c.dZ();
-            const yaw, _ = try d.yaw();
+        } else if (id == Client.packetId(.move_entity_pos_rot)) {
+            const entity, const a = try Client.packet_move_entity_pos_rot.read(payload).entityId();
+            const dx, const b = try a.xa();
+            const dy, const c = try b.ya();
+            const dz, const d = try c.za();
+            const yaw, _ = try d.yRot();
             const seen = self.seenOf(client, entity);
             moveBy(seen, .{ dx, dy, dz });
             seen.yaw = yaw;
-        } else if (id == Client.packetId(.entity_look)) {
-            const entity, const a = try Client.packet_entity_look.read(payload).entityId();
-            const yaw, _ = try a.yaw();
+        } else if (id == Client.packetId(.move_entity_rot)) {
+            const entity, const a = try Client.packet_move_entity_rot.read(payload).entityId();
+            const yaw, _ = try a.yRot();
             self.seenOf(client, entity).yaw = yaw;
-        } else if (id == Client.packetId(.sync_entity_position)) {
-            const entity, const a = try Client.packet_sync_entity_position.read(payload).entityId();
-            const x, const b = try a.x();
+        } else if (id == Client.packetId(.entity_position_sync)) {
+            const entity, const a = try Client.packet_entity_position_sync.read(payload).id();
+            var place = try a.position();
+            const x, const b = try (try place.begin()).x();
             const y, const c = try b.y();
             const z, _ = try c.z();
             const seen = self.seenOf(client, entity);
@@ -246,13 +247,13 @@ const Fixture = struct {
             const view = self.sync.views.at(entities.Entities.slotOfNetwork(entity));
             seen.yaw = view.yaw;
             seen.pitch = view.pitch;
-        } else if (id == Client.packetId(.entity_head_rotation)) {
-            const entity, const a = try Client.packet_entity_head_rotation.read(payload).entityId();
-            const head, _ = try a.headYaw();
+        } else if (id == Client.packetId(.rotate_head)) {
+            const entity, const a = try Client.packet_rotate_head.read(payload).entityId();
+            const head, _ = try a.yHeadRot();
             const seen = self.seenOf(client, entity);
             try std.testing.expect(seen.known);
             seen.head = head;
-        } else if (id == Client.packetId(.entity_metadata)) {
+        } else if (id == Client.packetId(.set_entity_data)) {
             var reader = std.Io.Reader.fixed(payload);
             const entity: i32 = @intCast(try varint(&reader));
             const seen = self.seenOf(client, entity);

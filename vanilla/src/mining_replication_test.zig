@@ -159,10 +159,10 @@ const Fixture = struct {
 
     fn dig(self: *Fixture, index: usize, status: i32, at: minecraft.BlockPosition) !void {
         var buffer: [128]u8 = undefined;
-        const packet = try Protocol.play.toServer.write(&buffer).block_dig();
-        const action = try packet.status(status);
-        const located = try action.location(.{ .x = at.x, .y = @intCast(at.y), .z = at.z });
-        const bytes = (try (try located.face(1)).sequence(0)).finish();
+        const packet = try Protocol.play.toServer.write(&buffer).player_action();
+        const action = try packet.action(status);
+        const located = try action.pos(.{ .x = at.x, .y = @intCast(at.y), .z = at.z });
+        const bytes = (try (try located.data3d(1)).sequence(0)).finish();
         const incoming = [_][]const u8{bytes};
         const events = [_]sessions.Event{.{ .input = .{ .handle = self.mining.deps.players.records[index].handle.?, .protocol = selected_protocols[0].number, .packets = .{ .packets = &incoming } } }};
         self.service.input_events = &events;
@@ -200,11 +200,11 @@ const Fixture = struct {
         var batch = self.service.outputBatch();
         while (batch.next()) |packet| {
             const header = try Protocol.play.toClient.readHeader(packet.bytes);
-            if (header.id != Protocol.play.toClient.packetId(.block_break_animation)) continue;
-            const reader = Protocol.play.toClient.packet_block_break_animation.read(header.body);
-            const entity, const located = try reader.entityId();
-            const at, const staged = try located.location();
-            const stage, const done = try staged.destroyStage();
+            if (header.id != Protocol.play.toClient.packetId(.block_destruction)) continue;
+            const reader = Protocol.play.toClient.packet_block_destruction.read(header.body);
+            const entity, const located = try reader.id();
+            const at, const staged = try located.pos();
+            const stage, const done = try staged.progress();
             try done.finish();
             const subject: usize = @intCast(entity - 1);
             try std.testing.expect(subject < self.mining.states.len);

@@ -212,7 +212,7 @@ test "cold lighting streams do not block a ready player behind a paused generato
         var deliveries: [2]usize = @splat(0);
         var chunk_id: ?i32 = null;
         inline for (protocols.implementations) |Version| if (Version.protocol_number == catalog.values[0].number) {
-            chunk_id = Version.Protocol.play.toClient.packetId(.map_chunk);
+            chunk_id = Version.Protocol.play.toClient.packetId(.level_chunk_with_light);
         };
         for (0..2) |phase| {
             if (phase == 1) terrain.generation.parallel.store(false, .release);
@@ -451,7 +451,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     defer background.stop();
     var light_id: ?i32 = null;
     inline for (protocols.implementations) |Version| if (Version.protocol_number == catalog.values[0].number) {
-        light_id = Version.Protocol.play.toClient.packetId(.update_light);
+        light_id = Version.Protocol.play.toClient.packetId(.light_update);
     };
     const reference = try @import("lighting.zig").Workspace.init(allocator, try terrain.client(.{ .name = "lighting", .sections = @min(192, terrain.unbudgeted()) }), light_rules.light);
     const clients = try allocator.alloc(ClientLight, count * window * window);
@@ -1550,11 +1550,11 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                     var unload_at: ?Streaming.Position = null;
                     inline for (protocols.implementations) |Version| {
                         if (protocol == Version.protocol_number) {
-                            if (header.id == Version.Protocol.play.toClient.packetId(.map_chunk)) {
+                            if (header.id == Version.Protocol.play.toClient.packetId(.level_chunk_with_light)) {
                                 chunk_at = .{ .x = std.mem.readInt(i32, header.body[0..4], .big), .z = std.mem.readInt(i32, header.body[4..8], .big) };
-                            } else if (header.id == Version.Protocol.play.toClient.packetId(.unload_chunk)) {
+                            } else if (header.id == Version.Protocol.play.toClient.packetId(.forget_level_chunk)) {
                                 unload_at = .{ .z = std.mem.readInt(i32, header.body[0..4], .big), .x = std.mem.readInt(i32, header.body[4..8], .big) };
-                            } else if (header.id == Version.Protocol.play.toClient.packetId(.update_light)) kind = .light else if (header.id == Version.Protocol.play.toClient.packetId(.chunk_biomes)) kind = .biomes else if (header.id == Version.Protocol.play.toClient.packetId(.multi_block_change) or header.id == Version.Protocol.play.toClient.packetId(.block_change)) kind = .blocks;
+                            } else if (header.id == Version.Protocol.play.toClient.packetId(.light_update)) kind = .light else if (header.id == Version.Protocol.play.toClient.packetId(.chunks_biomes)) kind = .biomes else if (header.id == Version.Protocol.play.toClient.packetId(.section_blocks_update) or header.id == Version.Protocol.play.toClient.packetId(.block_update)) kind = .blocks;
                         }
                     }
                     flight_bytes += frame.len * packet.recipients.len;

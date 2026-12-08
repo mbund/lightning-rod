@@ -31,7 +31,7 @@ pub const LoginEncryption = struct {
         if (configuration.authenticate and configuration.key == null) return error.AuthenticationNeedsEncryption;
         const self = try allocator.create(LoginEncryption);
         self.* = .{ .key = configuration.key, .authenticate = configuration.authenticate, .profiles = deps.profiles };
-        try deps.input.login.on(.encryption_begin, self, onResponse);
+        try deps.input.login.on(.key, self, onResponse);
         try deps.phases.onLogin(self, onLogin);
         return self;
     }
@@ -54,17 +54,17 @@ pub const LoginEncryption = struct {
         }
     }
 
-    fn writeChallenge(packet: wire_1_21_5.login.toClient.packet_encryption_begin.Writer, public_key: []const u8, token: *const [4]u8, authenticate: bool) ![]u8 {
+    fn writeChallenge(packet: wire_1_21_5.login.toClient.packet_hello.Writer, public_key: []const u8, token: *const [4]u8, authenticate: bool) ![]u8 {
         const a = try packet.serverId(server_id);
         const b = try a.publicKey(public_key);
-        const c = try b.verifyToken(token);
+        const c = try b.challenge(token);
         return (try c.shouldAuthenticate(authenticate)).finish();
     }
 
-    fn onResponse(self: *LoginEncryption, _: sessions.InputScope, state: *SessionLoginState, packet: wire_1_21_5.login.toServer.packet_encryption_begin.Reader, _: []u8) !sessions.LoginInputEffect {
+    fn onResponse(self: *LoginEncryption, _: sessions.InputScope, state: *SessionLoginState, packet: wire_1_21_5.login.toServer.packet_key.Reader, _: []u8) !sessions.LoginInputEffect {
         if (state.stage != .challenge_sent) return error.InvalidEncryption;
-        const encrypted_secret, const a = try packet.sharedSecret();
-        const encrypted_token, const done = try a.verifyToken();
+        const encrypted_secret, const a = try packet.keybytes();
+        const encrypted_token, const done = try a.encryptedChallenge();
         try done.finish();
         if (encrypted_secret.len != java.RsaPrivateKey.ciphertext_bytes or encrypted_token.len != encrypted_secret.len)
             return error.InvalidEncryption;

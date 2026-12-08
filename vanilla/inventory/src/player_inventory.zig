@@ -58,13 +58,13 @@ pub const PlayerInventory = struct {
     pub const table_grid_count = 9;
     pub const all_slots = (@as(u64, 1) << 47) - 1;
 
-    pub fn writeInventory(packet: wire_1_21_5.play.toClient.packet_window_items.Writer, registry: packets.Registry, store: *Items, revision: i32, contents: []const inventories.Contents, recipient: u128) ![]u8 {
+    pub fn writeInventory(packet: wire_1_21_5.play.toClient.packet_container_set_content.Writer, registry: packets.Registry, store: *Items, revision: i32, contents: []const inventories.Contents, recipient: u128) ![]u8 {
         assert(contents.len == 47);
         return writeContents(packet, registry, store, 0, revision, contents[0..46], contents[46], recipient);
     }
 
-    pub fn writeContents(packet: wire_1_21_5.play.toClient.packet_window_items.Writer, registry: packets.Registry, store: *Items, window: i32, revision: i32, contents: []const inventories.Contents, carried_stack: inventories.Contents, recipient: u128) ![]u8 {
-        const body = try (try packet.windowId(window)).stateId(revision);
+    pub fn writeContents(packet: wire_1_21_5.play.toClient.packet_container_set_content.Writer, registry: packets.Registry, store: *Items, window: i32, revision: i32, contents: []const inventories.Contents, carried_stack: inventories.Contents, recipient: u128) ![]u8 {
+        const body = try (try packet.containerId(window)).stateId(revision);
         var items = try body.items(@intCast(contents.len));
         var base: usize = 0;
         while (base < contents.len) {
@@ -427,18 +427,18 @@ pub const PlayerInventory = struct {
         assert(state.dirty == 0);
     }
 
-    pub fn writeSlot(packet: wire_1_21_5.play.toClient.packet_set_slot.Writer, registry: packets.Registry, store: *Items, revision: i32, slot: i16, stack: ?inventories.Stack, recipient: u128, view: ?Items.View) ![]u8 {
+    pub fn writeSlot(packet: wire_1_21_5.play.toClient.packet_container_set_slot.Writer, registry: packets.Registry, store: *Items, revision: i32, slot: i16, stack: ?inventories.Stack, recipient: u128, view: ?Items.View) ![]u8 {
         assert(slot >= 0 and slot < 46);
         return writeWindowSlot(packet, registry, store, 0, revision, slot, stack, recipient, view);
     }
 
-    pub fn writeWindowSlot(packet: wire_1_21_5.play.toClient.packet_set_slot.Writer, registry: packets.Registry, store: *Items, window_id: i32, revision: i32, slot: i16, stack: ?inventories.Stack, recipient: u128, view: ?Items.View) ![]u8 {
+    pub fn writeWindowSlot(packet: wire_1_21_5.play.toClient.packet_container_set_slot.Writer, registry: packets.Registry, store: *Items, window_id: i32, revision: i32, slot: i16, stack: ?inventories.Stack, recipient: u128, view: ?Items.View) ![]u8 {
         assert(slot >= 0 and slot < 90);
         assert((stack == null) == (view == null));
-        const window = try packet.windowId(window_id);
+        const window = try packet.containerId(window_id);
         const state = try window.stateId(revision);
         const position = try state.slot(slot);
-        var item = try position.item();
+        var item = try position.itemStack();
         const done = try item_packets.writeSlot(try item.begin(), .{
             .registry = registry,
             .items = store,

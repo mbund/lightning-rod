@@ -333,11 +333,18 @@ pub const Emitter = struct {
 
                     var checks: std.Io.Writer.Allocating = .init(self.allocator);
 
-                    for (node.branches) |branch|
+                    // A void default takes too the tags whose own case is void: data-less values written alike.
+                    const void_default = node.fallback != s.none and try self.isVoid(node.fallback);
+                    for (node.branches) |branch| {
+                        if (void_default and try self.isVoid(branch.node)) continue;
                         try checks.writer.print("if ({s} == {}) return error.InvalidTag;\n", .{ selector, branch.value });
+                    }
 
+                    // A case may itself be named default, as an enum constant DEFAULT is.
+                    var named_default = false;
+                    for (node.branches) |branch| named_default = named_default or std.mem.eql(u8, branch.name, "default");
                     if (node.fallback != s.none)
-                        try self.emitEntry(mode, node.fallback, "case_default", end, s.none, .{ .code = checks.written() });
+                        try self.emitEntry(mode, node.fallback, if (named_default) "case_otherwise" else "case_default", end, s.none, .{ .code = checks.written() });
 
                     if (std.mem.eql(u8, mode, "read")) {
                         if (node.branches.len == 0 and node.fallback == s.none) {
@@ -360,8 +367,9 @@ pub const Emitter = struct {
 
                         const fallback = if (node.fallback == s.none) "" else try self.referenceType(mode, try self.graph.resolve(node.fallback));
 
+                        const otherwise = if (named_default) "otherwise" else "default";
                         if (node.fallback != s.none)
-                            try self.out.print("default: {s},\n", .{try self.gate(fallback, end, mode, s.none)});
+                            try self.out.print("{s}: {s},\n", .{ otherwise, try self.gate(fallback, end, mode, s.none) });
 
                         try self.out.writeAll("} { const _state = self._cursor;\n");
 
@@ -374,7 +382,7 @@ pub const Emitter = struct {
                             });
 
                         if (node.fallback != s.none)
-                            try self.out.print("return .{{ .default = {s} }}; }}\n", .{try self.gateInit(fallback, end)})
+                            try self.out.print("return .{{ .{s} = {s} }}; }}\n", .{ otherwise, try self.gateInit(fallback, end) })
                         else
                             try self.out.writeAll("return error.InvalidTag; }\n");
                     }
@@ -530,9 +538,9 @@ pub const Emitter = struct {
 
         if (std.mem.eql(u8, mode, "write")) {
             if (!set) try self.out.print(
-                \\pub fn @"{s}"(self: @This(), id: i32) c.Error!{s} {{ if (id <= 0) return error.InvalidTag;
+                \\pub fn @"{s}"(self: @This(), registry_id: i32) c.Error!{s} {{ if (registry_id <= 0) return error.InvalidTag;
                 \\var _state = self._cursor;
-                \\_state.rest = try wire.write_varint(_state.rest, id);
+                \\_state.rest = try wire.write_varint(_state.rest, registry_id);
                 \\return .{{ ._cursor = _state, ._context = self._context }};
                 \\}}
                 \\
@@ -655,7 +663,11 @@ pub const Emitter = struct {
                 },
                 else => unreachable,
             }
-        } else if (std.mem.eql(u8, node.codec, "packed_bits")) try self.out.print("const rest = try wire.write_packed_bits(output, {}, raw);\n", .{node.count.fixed}) else if (std.mem.eql(u8, node.codec, "void")) try self.out.writeAll("_ = value; const rest = output;\n") else try self.out.print("const rest = try wire.write_{s}(output, {s});\n", .{ node.codec, if (has_members) "@intCast(raw)" else "value" });
+        } else if (std.mem.eql(u8, node.codec, "packed_bits")) try self.out.print("const rest = try wire.write_packed_bits(output, {}, raw);\n", .{node.count.fixed}) else if (std.mem.eql(u8, node.codec, "void")) try self.out.writeAll("_ = value; const rest = output;\n") else if (has_members) {
+            // Members fill the codec's bits: its integer from them, the top bit its sign.
+            const integer = try valueType(self.allocator, node.codec);
+            try self.out.print("const rest = try wire.write_{s}(output, @bitCast(@as(@Int(.unsigned, @bitSizeOf({s})), @truncate(raw))));\n", .{ node.codec, integer });
+        } else try self.out.print("const rest = try wire.write_{s}(output, value);\n", .{node.codec});
         try self.out.print(
             \\return .{{ rest, {s} }};
             \\}}
@@ -831,6 +843,11 @@ pub const Emitter = struct {
         if (std.mem.eql(u8, mode, "write") and try self.isDestination(id))
             return self.fmt("c.Destination(\"{s}\")", .{try self.schemaName(id)});
         return name;
+    }
+
+    fn isVoid(self: *Emitter, id: s.Id) !bool {
+        const node = self.graph.nodes.items[try self.graph.resolve(id)];
+        return node.kind == .scalar and std.mem.eql(u8, node.codec, "void");
     }
 
     fn isDestination(self: *Emitter, id: s.Id) !bool {

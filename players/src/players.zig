@@ -350,18 +350,18 @@ pub const Players = struct {
         try self.initIndexes(allocator);
         try self.rebuildIndexes();
         try deps.input.onLifecycle(self, onLifecycle);
-        try deps.input.on(.teleport_confirm, self, onTeleportConfirm);
+        try deps.input.on(.accept_teleportation, self, onTeleportConfirm);
         try deps.input.on(.player_loaded, self, onPlayerLoaded);
-        try deps.input.on(.position, self, onPosition);
-        try deps.input.on(.position_look, self, onPositionLook);
-        try deps.input.on(.look, self, onLook);
-        try deps.input.on(.flying, self, onGround);
-        try deps.input.on(.tick_end, self, onTickEnd);
+        try deps.input.on(.move_player_pos, self, onPosition);
+        try deps.input.on(.move_player_pos_rot, self, onPositionLook);
+        try deps.input.on(.move_player_rot, self, onLook);
+        try deps.input.on(.move_player_status_only, self, onGround);
+        try deps.input.on(.client_tick_end, self, onTickEnd);
         try deps.input.on(.chunk_batch_received, self, onChunkBatchReceived);
-        try deps.input.on(.entity_action, self, onEntityAction);
-        try deps.input.on(.settings, self, onSettings);
+        try deps.input.on(.player_command, self, onEntityAction);
+        try deps.input.on(.client_information, self, onSettings);
         try deps.input.on(.player_input, self, onControls);
-        try deps.input.on(.block_dig, self, onDig);
+        try deps.input.on(.player_action, self, onDig);
         try deps.input.on(.chat_session_update, self, onChatSession);
         return self;
     }
@@ -587,10 +587,10 @@ pub const Players = struct {
         self.dig_count += 1;
     }
 
-    fn onDig(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_block_dig.Reader, temporary: std.mem.Allocator) !void {
-        const action_id, const a = body.status() catch return error.InvalidPacket;
-        const position, const b = a.location() catch return error.InvalidPacket;
-        const face, const c = b.face() catch return error.InvalidPacket;
+    fn onDig(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_player_action.Reader, temporary: std.mem.Allocator) !void {
+        const action_id, const a = body.action() catch return error.InvalidPacket;
+        const position, const b = a.pos() catch return error.InvalidPacket;
+        const face, const c = b.data3d() catch return error.InvalidPacket;
         const sequence, const done = c.sequence() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         const dig: minecraft.Dig = .{
@@ -602,8 +602,8 @@ pub const Players = struct {
         for (self.dig_handlers[0..self.dig_count]) |listener| try listener.vtable.call(listener.context, handle, dig, temporary);
     }
 
-    fn onTeleportConfirm(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_teleport_confirm.Reader) !void {
-        const teleport_id, const done = body.teleportId() catch return error.InvalidPacket;
+    fn onTeleportConfirm(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_accept_teleportation.Reader) !void {
+        const teleport_id, const done = body.id() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         const player = &self.records[handle.index];
         if (player.stage != .awaiting_teleport or teleport_id != player.teleport_id) return;
@@ -663,7 +663,7 @@ pub const Players = struct {
 
     /// ServerGamePacketListenerImpl.handleClientTickEnd: a client tick without a move packet
     /// moved nothing.
-    fn onTickEnd(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_tick_end.Reader) !void {
+    fn onTickEnd(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_client_tick_end.Reader) !void {
         body.finish() catch return error.InvalidPacket;
         const player = &self.records[handle.index];
         if (!player.moved) player.known_movement = @splat(0);
@@ -672,7 +672,7 @@ pub const Players = struct {
     }
 
     fn onChunkBatchReceived(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_chunk_batch_received.Reader) !void {
-        const rate, const done = body.chunksPerTick() catch return error.InvalidPacket;
+        const rate, const done = body.desiredChunksPerTick() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         const player = &self.records[handle.index];
         player.batches_received +%= 1;
@@ -686,38 +686,38 @@ pub const Players = struct {
         player.loaded = true;
     }
 
-    fn onPosition(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_position.Reader) !void {
+    fn onPosition(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_move_player_pos.Reader) !void {
         const x, const a = body.x() catch return error.InvalidPacket;
         const y, const b = a.y() catch return error.InvalidPacket;
         const z, const c = b.z() catch return error.InvalidPacket;
-        const flags, const done = c.flags() catch return error.InvalidPacket;
+        const flags, const done = c.value() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
-        try self.applyMovement(handle, .{ .position = .{ .x = x, .y = y, .z = z }, .on_ground = flags.onGround, .horizontal_collision = flags.hasHorizontalCollision });
+        try self.applyMovement(handle, .{ .position = .{ .x = x, .y = y, .z = z }, .on_ground = flags.onGround, .horizontal_collision = flags.horizontalCollision });
     }
 
-    fn onPositionLook(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_position_look.Reader) !void {
+    fn onPositionLook(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_move_player_pos_rot.Reader) !void {
         const x, const a = body.x() catch return error.InvalidPacket;
         const y, const b = a.y() catch return error.InvalidPacket;
         const z, const c = b.z() catch return error.InvalidPacket;
-        const yaw, const d = c.yaw() catch return error.InvalidPacket;
-        const pitch, const e = d.pitch() catch return error.InvalidPacket;
-        const flags, const done = e.flags() catch return error.InvalidPacket;
+        const yaw, const d = c.yRot() catch return error.InvalidPacket;
+        const pitch, const e = d.xRot() catch return error.InvalidPacket;
+        const flags, const done = e.value() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
-        try self.applyMovement(handle, .{ .position = .{ .x = x, .y = y, .z = z }, .rotation = .{ .yaw = yaw, .pitch = pitch }, .on_ground = flags.onGround, .horizontal_collision = flags.hasHorizontalCollision });
+        try self.applyMovement(handle, .{ .position = .{ .x = x, .y = y, .z = z }, .rotation = .{ .yaw = yaw, .pitch = pitch }, .on_ground = flags.onGround, .horizontal_collision = flags.horizontalCollision });
     }
 
-    fn onLook(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_look.Reader) !void {
-        const yaw, const a = body.yaw() catch return error.InvalidPacket;
-        const pitch, const b = a.pitch() catch return error.InvalidPacket;
-        const flags, const done = b.flags() catch return error.InvalidPacket;
+    fn onLook(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_move_player_rot.Reader) !void {
+        const yaw, const a = body.yRot() catch return error.InvalidPacket;
+        const pitch, const b = a.xRot() catch return error.InvalidPacket;
+        const flags, const done = b.value() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
-        try self.applyMovement(handle, .{ .rotation = .{ .yaw = yaw, .pitch = pitch }, .on_ground = flags.onGround, .horizontal_collision = flags.hasHorizontalCollision });
+        try self.applyMovement(handle, .{ .rotation = .{ .yaw = yaw, .pitch = pitch }, .on_ground = flags.onGround, .horizontal_collision = flags.horizontalCollision });
     }
 
-    fn onGround(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_flying.Reader) !void {
-        const flags, const done = body.flags() catch return error.InvalidPacket;
+    fn onGround(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_move_player_status_only.Reader) !void {
+        const flags, const done = body.value() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
-        try self.applyMovement(handle, .{ .on_ground = flags.onGround, .horizontal_collision = flags.hasHorizontalCollision });
+        try self.applyMovement(handle, .{ .on_ground = flags.onGround, .horizontal_collision = flags.horizontalCollision });
     }
 
     fn applyMovement(self: *Players, handle: sessions.Handle, movement: minecraft.Movement) !void {
@@ -774,12 +774,12 @@ pub const Players = struct {
     }
 
     /// The client changed its settings in play. Only the skin layers it shows matter to others.
-    fn onSettings(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_common_settings.Reader) !void {
-        _, const a = body.locale() catch return error.InvalidPacket;
+    fn onSettings(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_client_information.Reader) !void {
+        _, const a = body.language() catch return error.InvalidPacket;
         const requested, const b = a.viewDistance() catch return error.InvalidPacket;
-        const chat_mode, const c = b.chatFlags() catch return error.InvalidPacket;
+        const chat_mode, const c = b.chatVisibility() catch return error.InvalidPacket;
         _, const d = c.chatColors() catch return error.InvalidPacket;
-        const skin_parts, _ = d.skinParts() catch return error.InvalidPacket;
+        const skin_parts, _ = d.modelCustomisation() catch return error.InvalidPacket;
         const player = &self.records[handle.index];
         player.chat_mode = if (chat_mode >= 0 and chat_mode <= 2) @intCast(chat_mode) else 0;
         // Streaming and visibility read the distance from the record each tick.
@@ -810,10 +810,10 @@ pub const Players = struct {
 
     /// The client's chat key, as vanilla's handleChatSessionUpdate takes it.
     fn onChatSession(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_chat_session_update.Reader) !void {
-        const session_id, const a = body.sessionUUID() catch return error.InvalidPacket;
-        const expires_at, const b = a.expireTime() catch return error.InvalidPacket;
-        const key, const c = b.publicKey() catch return error.InvalidPacket;
-        const key_signature, _ = c.signature() catch return error.InvalidPacket;
+        const session_id, const a = body.sessionId() catch return error.InvalidPacket;
+        const expires_at, const b = a.expiresAt() catch return error.InvalidPacket;
+        const key, const c = b.key() catch return error.InvalidPacket;
+        const key_signature, _ = c.keySignature() catch return error.InvalidPacket;
         // Vanilla's limits on the two fields.
         if (key.len > 512 or key_signature.len > 4096) return error.InvalidPacket;
         const player = &self.records[handle.index];
@@ -846,7 +846,7 @@ pub const Players = struct {
         return error.Refused;
     }
 
-    fn writeRefusal(packet: wire_1_21_5.play.toClient.packet_kick_disconnect.Writer, key: []const u8) ![]u8 {
+    fn writeRefusal(packet: wire_1_21_5.play.toClient.packet_disconnect.Writer, key: []const u8) ![]u8 {
         var component: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&component);
         try writer.writeByte(10);
@@ -865,10 +865,10 @@ pub const Players = struct {
         return std.math.clamp(asked, 2, self.config.render_distance);
     }
 
-    fn onEntityAction(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_entity_action.Reader) !void {
-        const entity_id, const a = body.entityId() catch return error.InvalidPacket;
-        const action_id, const b = a.actionId() catch return error.InvalidPacket;
-        _, const done = b.jumpBoost() catch return error.InvalidPacket;
+    fn onEntityAction(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_player_command.Reader) !void {
+        const entity_id, const a = body.id() catch return error.InvalidPacket;
+        const action_id, const b = a.action() catch return error.InvalidPacket;
+        _, const done = b.data() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         if (entity_id != handle.index + 1) return;
         const player = &self.records[handle.index];
@@ -883,7 +883,7 @@ pub const Players = struct {
     }
 
     fn onControls(self: *Players, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_player_input.Reader) !void {
-        const controls, const done = body.inputs() catch return error.InvalidPacket;
+        const controls, const done = body.input() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         const player = &self.records[handle.index];
         player.flags.sneaking = controls.shift;
@@ -1031,12 +1031,12 @@ pub const Players = struct {
         return done.finish();
     }
 
-    pub fn writePlayerAdd(packet: wire_1_21_5.play.toClient.packet_player_info.Writer, uuid: u128, name: []const u8, textures: ?sessions.Textures, chat: ?*const ChatSession, mode: i32) ![]u8 {
+    pub fn writePlayerAdd(packet: wire_1_21_5.play.toClient.packet_player_info_update.Writer, uuid: u128, name: []const u8, textures: ?sessions.Textures, chat: ?*const ChatSession, mode: i32) ![]u8 {
         return writePlayerProfile(packet, uuid, name, textures, chat, mode, true);
     }
 
-    pub fn writePlayerProfile(packet: wire_1_21_5.play.toClient.packet_player_info.Writer, uuid: u128, name: []const u8, textures: ?sessions.Textures, chat: ?*const ChatSession, mode: i32, is_listed: bool) ![]u8 {
-        const action = try packet.action(.{
+    pub fn writePlayerProfile(packet: wire_1_21_5.play.toClient.packet_player_info_update.Writer, uuid: u128, name: []const u8, textures: ?sessions.Textures, chat: ?*const ChatSession, mode: i32, is_listed: bool) ![]u8 {
+        const action = try packet.actions(.{
             .add_player = true,
             .initialize_chat = true,
             .update_game_mode = true,
@@ -1046,42 +1046,44 @@ pub const Players = struct {
             .update_hat = true,
             .update_list_order = true,
         });
-        var entries = try action.data(1);
+        var entries = try action.entries(1);
         const entry = (try entries.next()).?;
-        var player = try (try entry.uuid(uuid)).player();
+        var player = try (try entry.profileId(uuid)).addPlayer();
         var present = try (try player.begin()).case_true();
-        const profile = try minecraft_packets.nested(.{writeProfile}).write(try present.begin(), .{ .name = name, .textures = textures });
+        var properties = try (try (try present.begin()).name(name)).properties();
+        const profile = try properties.advance(try minecraft_packets.nested(.{writeProperties}).write(try properties.begin(), textures));
         const named = try player.advance(try present.advance(profile));
-        var chat_session = try named.chatSession();
+        var chat_session = try named.initializeChat();
         var chat_present = try (try chat_session.begin()).case_true();
-        const chat_data = try minecraft_packets.nested(.{writeChatSession}).write(try chat_present.begin(), chat);
+        const chat_data = try writeChatSession(try chat_present.begin(), chat);
         const chatted = try chat_session.advance(try chat_present.advance(chat_data));
-        var gamemode = try chatted.gamemode();
+        var gamemode = try chatted.updateGameMode();
         const game = try gamemode.advance(try (try gamemode.begin()).case_true(mode));
-        var listed = try game.listed();
-        const listing = try listed.advance(try (try listed.begin()).case_true(@intFromBool(is_listed)));
-        var latency = try listing.latency();
+        var listed = try game.updateListed();
+        const listing = try listed.advance(try (try listed.begin()).case_true(is_listed));
+        var latency = try listing.updateLatency();
         const latency_value = try latency.advance(try (try latency.begin()).case_true(0));
-        var display = try latency_value.displayName();
+        var display = try latency_value.updateDisplayName();
         var display_present = try (try display.begin()).case_true();
         const display_value = try display.advance(try display_present.advance(try (try display_present.begin()).none()));
-        var priority = try display_value.listPriority();
+        var priority = try display_value.updateListOrder();
         const priority_value = try priority.advance(try (try priority.begin()).case_true(0));
-        var hat = try priority_value.showHat();
+        var hat = try priority_value.updateHat();
         try entries.advance(try hat.advance(try (try hat.begin()).case_true(true)));
         return (try entries.finish()).finish();
     }
 
-    fn writeTeleport(packet: wire_1_21_5.play.toClient.packet_position.Writer, teleport_id: i32, position: minecraft.Position, rotation: minecraft.Rotation) ![]u8 {
-        const target = try packet.teleportId(teleport_id);
-        const x = try target.x(position.x);
-        const y = try x.y(position.y);
-        const z = try y.z(position.z);
-        const vx = try z.dx(0);
-        const vy = try vx.dy(0);
-        const vz = try vy.dz(0);
-        const yaw = try vz.yaw(rotation.yaw);
-        return (try (try yaw.pitch(rotation.pitch)).flags(.{})).finish();
+    fn writeTeleport(packet: wire_1_21_5.play.toClient.packet_player_position.Writer, teleport_id: i32, position: minecraft.Position, rotation: minecraft.Rotation) ![]u8 {
+        var at = try (try packet.id(teleport_id)).position();
+        const placed = try at.advance(try minecraft_packets.nested(.{writeVec3}).write(try at.begin(), .{ position.x, position.y, position.z }));
+        var delta = try placed.deltaMovement();
+        const moved = try delta.advance(try minecraft_packets.nested(.{writeVec3}).write(try delta.begin(), .{ 0, 0, 0 }));
+        return (try (try (try moved.yRot(rotation.yaw)).xRot(rotation.pitch)).relatives(0)).finish();
+    }
+
+    /// A Vec3 as Vec3.STREAM_CODEC writes it, for the packets that carry positions and movements.
+    pub fn writeVec3(packet: wire_1_21_5.Vec3.Writer, at: [3]f64) !wire_1_21_5.Vec3.Writer.Done {
+        return (try (try packet.x(at[0])).y(at[1])).z(at[2]);
     }
 
     const writeLogin = .{ writeLogin_1_21_5, writeLogin_26_2 };
@@ -1098,37 +1100,39 @@ pub const Players = struct {
     /// before they make a chat key, and that it takes only signed chat.
     fn writeLoginBody(packet: anytype, selected: *const sessions.Protocol, login: minecraft.Login, secure: bool, comptime online_mode: bool) ![]u8 {
         const dimension = try selected.registryId("minecraft:dimension_type", login.dimension_type);
-        const entity = try packet.entityId(login.entity_id);
-        const hardcore = try entity.isHardcore(false);
-        var world_names = try hardcore.worldNames(login.world_names.len);
+        const entity = try packet.playerId(login.entity_id);
+        const hardcore = try entity.hardcore(false);
+        var world_names = try hardcore.levels(login.world_names.len);
 
         for (login.world_names) |name| world_names = try world_names.element(name);
         const names = try world_names.finish();
         const maximum = try names.maxPlayers(login.max_players);
-        const view = try maximum.viewDistance(login.view_distance);
+        const view = try maximum.chunkRadius(login.view_distance);
         const simulation = try view.simulationDistance(login.simulation_distance);
         const debug = try simulation.reducedDebugInfo(false);
-        const respawn_screen = try debug.enableRespawnScreen(login.respawn_screen);
+        const respawn_screen = try debug.showDeathScreen(login.respawn_screen);
         const crafting = try respawn_screen.doLimitedCrafting(false);
-        var world_state = try crafting.worldState();
-        const spawn = try minecraft_packets.nested(.{writeSpawnInfo}).write(try world_state.begin(), .{ .dimension = dimension, .name = login.world_name, .seed = login.hashed_seed, .mode = login.gamemode, .sea_level = login.sea_level, .death = login.death });
-        const world_done = try world_state.advance(spawn);
+        // CommonPlayerSpawnInfo, as respawns carry it too.
+        const named = try (try (try crafting.dimensionType(dimension)).dimension(login.world_name)).seed(login.hashed_seed);
+        var death = try (try (try (try (try named.gameType(login.gamemode)).previousGameType(-1)).isDebug(false)).isFlat(false)).lastDeathLocation();
+        const world_done = try (try (try death.advance(try writeDeath(try death.begin(), login.death))).portalCooldown(0)).seaLevel(login.sea_level);
         const chat_policy = if (comptime online_mode) try world_done.onlineMode(secure) else world_done;
         return (try chat_policy.enforcesSecureChat(secure)).finish();
     }
 
     fn writeRespawn(packet: wire_1_21_5.play.toClient.packet_respawn.Writer, selected: *const sessions.Protocol, dimension_name: []const u8, world_name: []const u8, mode: i8, keep_data: u8, death: ?minecraft.GlobalPosition) ![]u8 {
         const dimension = try selected.registryId("minecraft:dimension_type", dimension_name);
-        var world_state = try packet.worldState();
-        const spawn = try minecraft_packets.nested(.{writeSpawnInfo}).write(try world_state.begin(), .{ .dimension = dimension, .name = world_name, .mode = mode, .death = death });
-        return (try (try world_state.advance(spawn)).copyMetadata(keep_data)).finish();
+        const named = try (try (try packet.dimensionType(dimension)).dimension(world_name)).seed(0);
+        var last_death = try (try (try (try (try named.gameType(mode)).previousGameType(-1)).isDebug(false)).isFlat(false)).lastDeathLocation();
+        const placed = try (try (try last_death.advance(try writeDeath(try last_death.begin(), death))).portalCooldown(0)).seaLevel(63);
+        return (try placed.dataToKeep(@bitCast(keep_data))).finish();
     }
 
-    const Profile = struct { name: []const u8, textures: ?sessions.Textures };
-
-    fn writeProfile(packet: wire_1_21_5.game_profile.Writer, profile: Profile) !wire_1_21_5.game_profile.Writer.Done {
-        var properties = try (try packet.name(profile.name)).properties(@intFromBool(profile.textures != null));
-        if (profile.textures) |textures| try properties.advance(try writeTexturesProperty((try properties.next()).?, textures));
+    /// A profile's properties: its textures, when it has them, as login success and player info
+    /// both carry them.
+    pub fn writeProperties(packet: wire_1_21_5.GameProfileProperties.Writer, textures: ?sessions.Textures) !wire_1_21_5.GameProfileProperties.Writer.Done {
+        var properties = try packet.value(@intFromBool(textures != null));
+        if (textures) |value| try properties.advance(try writeTexturesProperty((try properties.next()).?, value));
         return properties.finish();
     }
 
@@ -1142,16 +1146,12 @@ pub const Players = struct {
     }
 
     /// A player's chat key in a player info entry, or none, which clears what the client had.
-    pub fn writeChatSession(packet: wire_1_21_5.chat_session.Writer, chat: ?*const ChatSession) !wire_1_21_5.chat_session.Writer.Done {
-        const session = chat orelse return packet.none();
-        var present = try packet.some();
-        var key = try (try (try present.begin()).uuid(session.id)).publicKey();
-        const expiring = try (try key.begin()).expireTime(session.expires_at);
-        const keyed = try expiring.keyBytes(&session.key);
-        return present.advance(try key.advance(try keyed.keySignature(session.keySignature())));
+    pub fn writeChatSession(choice: anytype, chat: ?*const ChatSession) !@TypeOf(choice).Done {
+        const session = chat orelse return choice.none();
+        var present = try choice.some();
+        const keyed = try (try (try (try present.begin()).sessionId(session.id)).expiresAt(session.expires_at)).key(&session.key);
+        return present.advance(try keyed.keySignature(session.keySignature()));
     }
-
-    const SpawnInfo = struct { dimension: i32, name: []const u8, mode: i8, seed: i64 = 0, sea_level: i32 = 63, death: ?minecraft.GlobalPosition = null };
 
     /// Where the player last died, as CommonPlayerSpawnInfo.lastDeathLocation tells its client.
     fn deathPlace(self: *const Players, player: *const Player) ?minecraft.GlobalPosition {
@@ -1160,27 +1160,12 @@ pub const Players = struct {
         return .{ .world = world.name, .at = death.position };
     }
 
-    fn writeDeathPlace(packet: anytype, death: minecraft.GlobalPosition) !@TypeOf(packet).Done {
-        const named = try packet.dimensionName(death.world);
-        return named.location(.{ .x = death.at[0], .y = @intCast(death.at[1]), .z = death.at[2] });
-    }
-
-    fn writeSpawnInfo(packet: wire_1_21_5.play.toClient.SpawnInfo.Writer, args: SpawnInfo) !wire_1_21_5.play.toClient.SpawnInfo.Writer.Done {
-        const identified = try packet.dimension(args.dimension);
-        const named = try identified.name(args.name);
-        const seeded = try named.hashedSeed(args.seed);
-        const game = try seeded.gamemode(args.mode);
-        const previous = try game.previousGamemode(255);
-        const debug = try previous.isDebug(false);
-        const flat = try debug.isFlat(false);
-        var death = try flat.death();
-        const told = if (args.death) |where| told: {
-            var present = try (try death.begin()).some();
-            const placed = try writeDeathPlace(try present.begin(), where);
-            break :told try death.advance(try present.advance(placed));
-        } else try death.advance(try (try death.begin()).none());
-        const cooldown = try told.portalCooldown(0);
-        return cooldown.seaLevel(args.sea_level);
+    /// CommonPlayerSpawnInfo.lastDeathLocation: the world and block, or nothing.
+    fn writeDeath(choice: anytype, death: ?minecraft.GlobalPosition) !@TypeOf(choice).Done {
+        const where = death orelse return choice.none();
+        var present = try choice.some();
+        const named = try (try present.begin()).dimension(where.world);
+        return present.advance(try named.pos(.{ .x = where.at[0], .y = @intCast(where.at[1]), .z = where.at[2] }));
     }
 
     pub fn find(self: *Players, uuid: u128) ?*Player {

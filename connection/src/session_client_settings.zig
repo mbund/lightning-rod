@@ -19,27 +19,27 @@ pub const ClientSettings = struct {
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*ClientSettings {
         const self = try allocator.create(ClientSettings);
         self.* = .{ .profiles = deps.profiles };
-        try deps.input.configuration.on(.settings, self, onSettings);
-        try deps.input.play.on(.settings, self, onPlaySettings);
+        try deps.input.configuration.on(.client_information, self, onSettings);
+        try deps.input.play.on(.client_information, self, onPlaySettings);
         return self;
     }
 
-    fn onSettings(self: *ClientSettings, scope: sessions.InputScope, _: *SessionConfigurationState, packet: wire_1_21_5.configuration.toServer.packet_common_settings.Reader, _: []u8) !sessions.ConfigurationInputEffect {
+    fn onSettings(self: *ClientSettings, scope: sessions.InputScope, _: *SessionConfigurationState, packet: wire_1_21_5.configuration.toServer.packet_client_information.Reader, _: []u8) !sessions.ConfigurationInputEffect {
         try self.remember(scope.profile.connection, packet);
         return .none;
     }
 
-    fn onPlaySettings(self: *ClientSettings, scope: sessions.InputScope, _: *SessionPlayState, packet: wire_1_21_5.play.toServer.packet_common_settings.Reader, _: []u8) !sessions.PlayInputEffect {
+    fn onPlaySettings(self: *ClientSettings, scope: sessions.InputScope, _: *SessionPlayState, packet: wire_1_21_5.play.toServer.packet_client_information.Reader, _: []u8) !sessions.PlayInputEffect {
         try self.remember(scope.profile.connection, packet);
         return .none;
     }
 
     fn remember(self: *ClientSettings, connection: sessions.Handle, packet: anytype) !void {
-        _, const a = try packet.locale();
+        _, const a = try packet.language();
         const view_distance, const b = try a.viewDistance();
-        const chat_mode, const c = try b.chatFlags();
+        const chat_mode, const c = try b.chatVisibility();
         _, const d = try c.chatColors();
-        const skin_parts, _ = try d.skinParts();
+        const skin_parts, _ = try d.modelCustomisation();
         const profile = self.profiles.of(connection);
         profile.skin_parts = @bitCast(skin_parts);
         // Anything but a positive distance is no distance, as if the client had not said.

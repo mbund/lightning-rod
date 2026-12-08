@@ -12,3 +12,9 @@ pub const Particle = registry.Particle;
 pub fn nested(comptime handlers: anytype) type {
     return support.cursor.Nested(protocols.implementations, handlers);
 }
+
+/// What a cursor method gives on success: the cursor after a field, for writing a packet's
+/// fields from a function that takes the packet part way.
+pub fn Returned(comptime method: anytype) type {
+    return @typeInfo(@typeInfo(@TypeOf(method)).@"fn".return_type.?).error_union.payload;
+}

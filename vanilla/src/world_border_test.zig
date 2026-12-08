@@ -59,29 +59,29 @@ const Fixture = struct {
             var recipients = packet.recipients.iterator();
             while (recipients.next()) |recipient| {
                 const client = &told[recipient.index];
-                if (header.id == Protocol.play.toClient.packetId(.initialize_world_border)) {
+                if (header.id == Protocol.play.toClient.packetId(.initialize_border)) {
                     client.initialize += 1;
-                    const x, const a = try Protocol.play.toClient.packet_initialize_world_border.read(header.body).x();
-                    const z, const b = try a.z();
-                    const old, const c = try b.oldDiameter();
-                    const new, const d = try c.newDiameter();
-                    _, const e = try d.speed();
-                    const boundary, const f = try e.portalTeleportBoundary();
+                    const x, const a = try Protocol.play.toClient.packet_initialize_border.read(header.body).newCenterX();
+                    const z, const b = try a.newCenterZ();
+                    const old, const c = try b.oldSize();
+                    const new, const d = try c.newSize();
+                    _, const e = try d.lerpTime();
+                    const boundary, const f = try e.newAbsoluteMaxSize();
                     try std.testing.expectEqual(@as(i32, 29_999_984), boundary);
                     const blocks, const g = try f.warningBlocks();
                     try std.testing.expectEqual(self.world_border.warning_blocks, blocks);
                     _, const done = try g.warningTime();
                     try done.finish();
                     client.border = .{ x, z, old, new };
-                } else if (header.id == Protocol.play.toClient.packetId(.world_border_center)) {
+                } else if (header.id == Protocol.play.toClient.packetId(.set_border_center)) {
                     client.center += 1;
-                } else if (header.id == Protocol.play.toClient.packetId(.world_border_lerp_size)) {
+                } else if (header.id == Protocol.play.toClient.packetId(.set_border_lerp_size)) {
                     client.lerp += 1;
-                } else if (header.id == Protocol.play.toClient.packetId(.world_border_size)) {
+                } else if (header.id == Protocol.play.toClient.packetId(.set_border_size)) {
                     client.size += 1;
-                } else if (header.id == Protocol.play.toClient.packetId(.world_border_warning_delay)) {
+                } else if (header.id == Protocol.play.toClient.packetId(.set_border_warning_delay)) {
                     client.warning_time += 1;
-                } else if (header.id == Protocol.play.toClient.packetId(.world_border_warning_reach)) {
+                } else if (header.id == Protocol.play.toClient.packetId(.set_border_warning_distance)) {
                     client.warning_blocks += 1;
                 } else return error.UnexpectedPacket;
             }

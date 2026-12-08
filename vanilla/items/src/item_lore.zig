@@ -4,7 +4,7 @@ const encoding = @import("protocol_support");
 const components = @import("item_components.zig");
 const Items = @import("items.zig").Items;
 
-pub const Payload = wire.SlotComponent.cases.data.lore.Payload;
+pub const Payload = wire.TypedDataComponent.cases.value.lore.Payload;
 
 pub const Lore = struct {
     pub const id = "minecraft:item_lore";

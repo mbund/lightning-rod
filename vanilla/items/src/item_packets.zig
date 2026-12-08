@@ -11,10 +11,14 @@ const Items = @import("items.zig").Items;
 
 pub const Incoming = struct { count: u16, kind: u32, components: []const data.Component, encoded_bytes: usize };
 
-pub fn readStack(items: *Items, scratch: []u8, entries: []data.Component, bytes: []const u8, selected: *const sessions.Protocol, recipient: u128) !?Incoming {
-    const packet = wire.UntrustedSlot.read(bytes);
-    const count, const counted = try packet.itemCount();
-    var choice = try counted.anon_1();
+/// ServerboundSetCreativeModeSlotPacket after its slot: the stack, ItemStack's untrusted codec,
+/// whose components each carry their length.
+pub const CreativeStack = @typeInfo(packets.Returned(wire.play.toServer.packet_set_creative_mode_slot.Reader.slotNum)).@"struct".field_types[1];
+
+/// Reads the stack a creative slot packet carries, and the packet's end.
+pub fn readStack(items: *Items, scratch: []u8, entries: []data.Component, packet: CreativeStack, selected: *const sessions.Protocol, recipient: u128) !?Incoming {
+    const count, const counted = try packet.count();
+    var choice = try counted.data();
     const branch = try choice.begin();
     if (count == 0) {
         _, const done = try branch.case_0();
@@ -23,11 +27,10 @@ pub fn readStack(items: *Items, scratch: []u8, entries: []data.Component, bytes:
     }
     if (count < 0 or count > 99) return error.InvalidItemCount;
     var contents = try branch.case_default();
-    const item, const identified = try (try contents.begin()).itemId();
+    const item, const identified = try (try contents.begin()).item();
     var kind: ?u32 = null;
     inline for (protocols.implementations) |Version| {
         if (selected.number == Version.protocol_number) {
-            comptime wire.UntrustedSlot.Reader.requireCompatible(Version.Protocol.UntrustedSlot.Reader);
             if (item < 0 or item >= Version.Registry.wire_item_to_canonical.len) return error.UnsupportedItem;
             const mapped = Version.Registry.wire_item_to_canonical[@intCast(item)];
             if (mapped < 0) return error.UnsupportedItem;
@@ -35,18 +38,18 @@ pub fn readStack(items: *Items, scratch: []u8, entries: []data.Component, bytes:
         }
     }
     const canonical = kind orelse return error.UnsupportedProtocol;
-    const added, const after_added = try identified.addedComponentCount();
-    const removed, const counts = try after_added.removedComponentCount();
+    const added, const after_added = try identified.mapCount();
+    const removed, const counts = try after_added.map2Count();
     if (added < 0 or removed < 0 or added > data.maximum_components or removed > data.maximum_components - added) return error.ItemTooLarge;
     if (entries.len < @as(usize, @intCast(added + removed))) return error.ItemTooLarge;
     var seen: [data.maximum_components]u64 = undefined;
     var seen_count: usize = 0;
     var output = scratch;
-    var added_entries = try counts.components();
+    var added_entries = try counts.map();
     var index: usize = 0;
     while (try added_entries.next()) |entry| {
-        const tag, const payload = try entry.type();
-        const encoded, const done = try payload.data();
+        const tag, const payload = try entry.key();
+        const encoded, const done = try payload.value();
         const start = output;
         var retain = true;
         const key = try items.components.dispatch.readPayload(selected.number, tag, encoded, .{ .output = &output, .retain = &retain, .selected = selected, .recipient = recipient });
@@ -60,9 +63,9 @@ pub fn readStack(items: *Items, scratch: []u8, entries: []data.Component, bytes:
         } else output = start;
         try added_entries.advance(done);
     }
-    var removed_entries = try (try added_entries.finish()).removeComponents();
+    var removed_entries = try (try added_entries.finish()).map2();
     while (try removed_entries.next()) |entry| {
-        const tag, const done = try entry.type();
+        const tag, const done = try entry.value();
         const key = try items.components.dispatch.keyForTag(selected.number, tag);
         for (seen[0..seen_count]) |previous| if (previous == key) return error.DuplicateComponent;
         seen[seen_count] = key;
@@ -88,28 +91,28 @@ pub const SlotArguments = struct {
     view: ?data.View,
 };
 
-pub const writeSlot: fn (destination: wire.Slot.Destination, args: SlotArguments) anyerror!wire.Slot.Completion = packets.nested(.{encodeSlot}).write;
+pub const writeSlot: fn (destination: wire.OptionalItemStack.Destination, args: SlotArguments) anyerror!wire.OptionalItemStack.Completion = packets.nested(.{encodeSlot}).write;
 
 pub const writeTemplate: fn (destination: wire_26_1.ItemStackTemplate.Destination, args: SlotArguments) anyerror!wire_26_1.ItemStackTemplate.Completion = packets.nested(.{encodeTemplate}).write;
 
-fn encodeSlot(packet: wire.Slot.Writer, args: SlotArguments) !wire.Slot.Writer.Done {
+fn encodeSlot(packet: wire.OptionalItemStack.Writer, args: SlotArguments) !wire.OptionalItemStack.Writer.Done {
     std.debug.assert((args.stack == null) == (args.view == null));
-    const counted = try packet.itemCount(if (args.stack) |value| value.count else 0);
-    var choice = try counted.anon_1();
+    const counted = try packet.count(if (args.stack) |value| value.count else 0);
+    var choice = try counted.data();
     const branch = try choice.begin();
     if (args.stack == null) return choice.advance(try branch.case_0());
     var contents = try branch.case_default();
-    const Body = @TypeOf(try contents.begin());
-    const identified = try (try contents.begin()).itemId(try args.registry.itemId(@intCast(args.view.?.kind)));
-    return choice.advance(try contents.advance(try encodeComponents(@TypeOf(identified), Body.Done, identified, args)));
+    var patch = try (try (try contents.begin()).item(try args.registry.itemId(@intCast(args.view.?.kind)))).value();
+    return choice.advance(try contents.advance(try patch.advance(try packets.nested(.{encodePatch}).write(try patch.begin(), args))));
 }
 
 fn encodeTemplate(packet: wire_26_1.ItemStackTemplate.Writer, args: SlotArguments) !wire_26_1.ItemStackTemplate.Writer.Done {
-    const identified = try (try packet.itemId(try args.registry.itemId(@intCast(args.view.?.kind)))).itemCount(args.stack.?.count);
-    return encodeComponents(@TypeOf(identified), wire_26_1.ItemStackTemplate.Writer.Done, identified, args);
+    var patch = try (try (try packet.item(try args.registry.itemId(@intCast(args.view.?.kind)))).count(args.stack.?.count)).components();
+    return patch.advance(try packets.nested(.{encodePatch}).write(try patch.begin(), args));
 }
 
-fn encodeComponents(comptime Writer: type, comptime Done: type, packet: Writer, args: SlotArguments) !Done {
+/// DataComponentPatch: the components a stack adds, then those it removes, each by its type.
+fn encodePatch(packet: wire.DataComponentPatch.Writer, args: SlotArguments) !wire.DataComponentPatch.Writer.Done {
     const registry = args.registry;
     const items = args.items;
     const recipient = args.recipient;
@@ -133,8 +136,8 @@ fn encodeComponents(comptime Writer: type, comptime Done: type, packet: Writer, 
             .absent => {},
         }
     }
-    const counts = try (try packet.addedComponentCount(@intCast(emitted.count()))).removedComponentCount(@intCast(removals.count()));
-    var entries = try counts.components();
+    const counts = try (try packet.mapCount(@intCast(emitted.count()))).map2Count(@intCast(removals.count()));
+    var entries = try counts.map();
     var writing = emitted.iterator(.{});
     while (writing.next()) |index| {
         const entry = (try entries.next()).?;
@@ -146,11 +149,10 @@ fn encodeComponents(comptime Writer: type, comptime Done: type, packet: Writer, 
             .recipient = recipient,
         }));
     }
-    var removed_entries = try (try entries.finish()).removeComponents();
+    var removed_entries = try (try entries.finish()).map2();
     for (items.components.order[0..count]) |index| {
         if (!removals.isSet(index)) continue;
-        const entry = (try removed_entries.next()).?;
-        try removed_entries.advance(try entry.type(@intCast(try items.components.dispatch.tagAt(packet._cursor.protocol_number, index))));
+        removed_entries = try removed_entries.element(@intCast(try items.components.dispatch.tagAt(packet._cursor.protocol_number, index)));
     }
     return removed_entries.finish();
 }

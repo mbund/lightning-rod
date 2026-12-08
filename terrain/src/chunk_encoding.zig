@@ -946,11 +946,11 @@ fn storedHeightmap(chunk: Chunk) ?chunks.Light.Heightmap {
 
 pub const write_delivery = .{ writeLegacyDelivery, writeFluidDelivery };
 
-fn writeLegacyDelivery(packet: wire_1_21_5.play.toClient.packet_map_chunk.Writer, registry: packets.Registry, prepared: *const Delivery, protocol: *const sessions.Protocol) ![]u8 {
+fn writeLegacyDelivery(packet: wire_1_21_5.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Delivery, protocol: *const sessions.Protocol) ![]u8 {
     return encodeDelivery(packet._cursor, registry, prepared, protocol, false);
 }
 
-fn writeFluidDelivery(packet: wire_26_1.play.toClient.packet_map_chunk.Writer, registry: packets.Registry, prepared: *const Delivery, protocol: *const sessions.Protocol) ![]u8 {
+fn writeFluidDelivery(packet: wire_26_1.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Delivery, protocol: *const sessions.Protocol) ![]u8 {
     return encodeDelivery(packet._cursor, registry, prepared, protocol, true);
 }
 
@@ -1114,11 +1114,11 @@ fn writeUniformBlock(writer: *std.Io.Writer, registry: packets.Registry, state: 
     try varint(writer, try registry.blockState(state));
 }
 
-fn writeLegacy(packet: wire_1_21_5.play.toClient.packet_map_chunk.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
+fn writeLegacy(packet: wire_1_21_5.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
     return encode(packet._cursor, registry, prepared, protocol, false);
 }
 
-fn writeFluidCount(packet: wire_26_1.play.toClient.packet_map_chunk.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
+fn writeFluidCount(packet: wire_26_1.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
     return encode(packet._cursor, registry, prepared, protocol, true);
 }
 

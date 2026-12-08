@@ -26,19 +26,19 @@ const Wire = struct {
             defer {}
             self.packets += 1;
             const header = try Protocol.play.toClient.readHeader(packet.bytes);
-            if (header.id == Protocol.play.toClient.packetId(.player_info)) {
-                const action, const data = try Protocol.play.toClient.packet_player_info.read(header.body).action();
-                var entries = try data.data();
+            if (header.id == Protocol.play.toClient.packetId(.player_info_update)) {
+                const action, const data = try Protocol.play.toClient.packet_player_info_update.read(header.body).actions();
+                var entries = try data.entries();
                 while (try entries.next()) |entry| {
-                    const uuid, const named = try entry.uuid();
+                    const uuid, const named = try entry.profileId();
                     const subject: usize = @intCast(uuid - 1);
-                    var profile = try named.player();
+                    var profile = try named.addPlayer();
                     _, const profiled = try profile.encoded();
-                    var chat = try profiled.chatSession();
+                    var chat = try profiled.initializeChat();
                     _, const chatted = try chat.encoded();
-                    var mode = try chatted.gamemode();
+                    var mode = try chatted.updateGameMode();
                     _, const moded = try mode.encoded();
-                    var listed = try moded.listed();
+                    var listed = try moded.updateListed();
                     const value, const listing = try listed.encoded();
                     var recipient_iterator = packet.recipients.iterator();
                     while (recipient_iterator.next()) |recipient| {
@@ -49,18 +49,18 @@ const Wire = struct {
                             view.listed = value[0] != 0;
                         }
                     }
-                    var latency = try listing.latency();
+                    var latency = try listing.updateLatency();
                     _, const timed = try latency.encoded();
-                    var display = try timed.displayName();
+                    var display = try timed.updateDisplayName();
                     _, const displayed = try display.encoded();
-                    var order = try displayed.listPriority();
+                    var order = try displayed.updateListOrder();
                     _, const ordered = try order.encoded();
-                    var hat = try ordered.showHat();
+                    var hat = try ordered.updateHat();
                     _, const done = try hat.encoded();
                     try entries.advance(done);
                 }
                 try (try entries.finish()).finish();
-            } else if (header.id == Protocol.play.toClient.packetId(.spawn_entity)) {
+            } else if (header.id == Protocol.play.toClient.packetId(.add_entity)) {
                 const entity, _ = try support.read_varint(header.body);
                 const subject: usize = @intCast(entity - 1);
                 var recipient_iterator = packet.recipients.iterator();
@@ -69,13 +69,13 @@ const Wire = struct {
                     try std.testing.expect(view.known and !view.spawned);
                     view.spawned = true;
                 }
-            } else if (header.id == Protocol.play.toClient.packetId(.entity_destroy)) {
+            } else if (header.id == Protocol.play.toClient.packetId(.remove_entities)) {
                 const count, const entities = try support.read_varint(header.body);
                 try std.testing.expectEqual(@as(i32, 1), count);
                 const entity, _ = try support.read_varint(entities);
                 var recipient_iterator = packet.recipients.iterator();
                 while (recipient_iterator.next()) |recipient| self.clients[recipient.index][@intCast(entity - 1)].spawned = false;
-            } else if (header.id == Protocol.play.toClient.packetId(.player_remove)) {
+            } else if (header.id == Protocol.play.toClient.packetId(.player_info_remove)) {
                 const count, const uuids = try support.read_varint(header.body);
                 try std.testing.expectEqual(@as(i32, 1), count);
                 const subject: usize = @intCast(std.mem.readInt(u128, uuids[0..16], .big) - 1);

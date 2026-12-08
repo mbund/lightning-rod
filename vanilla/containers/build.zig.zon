@@ -16,6 +16,7 @@
         .domains = .{ .path = "../../domains" },
         .players = .{ .path = "../../players" },
         .protocol_1_21_5 = .{ .path = "../../protocol_versions/v1_21_5" },
+        .protocol_26_1 = .{ .path = "../../protocol_versions/v26_1" },
         .records = .{ .path = "../../records" },
         .sessions = .{ .path = "../../sessions" },
         .ticks = .{ .path = "../../ticks" },

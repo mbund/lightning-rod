@@ -9,10 +9,6 @@
         .minecraft_java = .{ .path = "../../minecraft_java" },
         .registry_snapshotter = .{ .path = "../../registry_snapshotter" },
         .encoding = .{ .path = "../../protocol_encoding" },
-        .minecraft_data = .{
-            .url = "git+https://github.com/PrismarineJS/minecraft-data#f59168c3ce23158527ea7c3743ac16f18f96cf25",
-            .hash = "N-V-__8AAFXUwxriGAbVVALGcyTN3vNwdm1KkaoBAUbzQZyB",
-        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

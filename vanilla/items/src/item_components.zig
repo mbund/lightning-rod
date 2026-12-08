@@ -9,7 +9,7 @@ const schemas = block: {
     var values: [protocols.implementations.len]type = undefined;
     for (protocols.implementations, &values) |Version, *value| value.* = struct {
         pub const protocol_number = Version.protocol_number;
-        pub const SlotComponent = Version.Protocol.SlotComponent;
+        pub const TypedDataComponent = Version.Protocol.TypedDataComponent;
         pub const case_tags = Version.Protocol.case_tags;
     };
     break :block values;
@@ -49,7 +49,7 @@ pub const WriteContext = struct {
     recipient: u128,
 };
 
-pub const Dispatch = support.cursor.Dispatch(schemas, "SlotComponent", "data", ReadContext, WriteContext);
+pub const Dispatch = support.cursor.Dispatch(schemas, "TypedDataComponent", "value", ReadContext, WriteContext);
 
 pub const Components = struct {
     pub const Provider = struct {

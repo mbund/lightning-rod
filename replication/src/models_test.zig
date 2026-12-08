@@ -271,30 +271,28 @@ const Fixture = struct {
     }
 
     fn apply(self: *Fixture, client: usize, id: i32, payload: []const u8) !void {
-        if (id == Client.packetId(.spawn_entity)) {
+        if (id == Client.packetId(.add_entity)) {
             // Entity.recreateFromPacket: where it is, its velocity as the packet rounds it, and in
             // the air; its tick count begins.
-            const entity, const a = try Client.packet_spawn_entity.read(payload).entityId();
-            _, const b = try a.objectUUID();
+            const entity, const a = try Client.packet_add_entity.read(payload).id();
+            _, const b = try a.uuid();
             _, const c = try b.type();
             const x, const d = try c.x();
             const y, const e = try d.y();
             const z, const f = try e.z();
-            _, const g = try f.pitch();
-            _, const h = try g.yaw();
-            _, const i = try h.headPitch();
-            _, const j = try i.objectData();
+            _, const g = try f.xRot();
+            _, const h = try g.yRot();
+            _, const i = try h.yHeadRot();
+            _, const j = try i.data();
             const seen = self.seenOf(client, entity);
             try std.testing.expect(!seen.known);
-            var motion = try j.velocity();
-            const vx, const k = try (try motion.begin()).x();
-            const vy, const l = try k.y();
-            const vz, const m = try l.z();
-            _ = try motion.advance(m);
+            const vx, const k = try j.xa();
+            const vy, const l = try k.ya();
+            const vz, _ = try l.za();
             // Entity.syncPacketPositionCodec: relative moves count from where it was spawned.
             seen.* = .{ .known = true, .model = .{ .position = .{ x, y, z }, .velocity = .{ shortVelocity(vx), shortVelocity(vy), shortVelocity(vz) }, .on_ground = false, .base = .{ x, y, z }, .based = true } };
-        } else if (id == Client.packetId(.entity_destroy)) {
-            var ids = try Client.packet_entity_destroy.read(payload).entityIds();
+        } else if (id == Client.packetId(.remove_entities)) {
+            var ids = try Client.packet_remove_entities.read(payload).entityIds();
             while (try ids.next()) |element| {
                 const entity, const read_done = try element.value();
                 try ids.advance(read_done);
@@ -302,17 +300,19 @@ const Fixture = struct {
                 try std.testing.expect(seen.known);
                 seen.known = false;
             }
-        } else if (id == Client.packetId(.entity_teleport)) {
-            const entity, const a = try Client.packet_entity_teleport.read(payload).entityId();
-            const x, const b = try a.x();
+        } else if (id == Client.packetId(.teleport_entity)) {
+            const entity, const a = try Client.packet_teleport_entity.read(payload).id();
+            var place = try a.position();
+            const x, const b = try (try place.begin()).x();
             const y, const c = try b.y();
             const z, const d = try c.z();
-            const dx, const e = try d.dx();
-            const dy, const f = try e.dy();
-            const dz, const g = try f.dz();
-            _, const h = try g.yaw();
-            _, const i = try h.pitch();
-            _, const j = try i.flags();
+            var delta = try (try place.advance(d)).deltaMovement();
+            const dx, const e = try (try delta.begin()).x();
+            const dy, const f = try e.y();
+            const dz, const g = try f.z();
+            _, const h = try (try delta.advance(g)).yRot();
+            _, const i = try h.xRot();
+            _, const j = try i.relatives();
             const ground, _ = try j.onGround();
             const seen = self.seenOf(client, entity);
             try std.testing.expect(seen.known);
@@ -321,25 +321,23 @@ const Fixture = struct {
             seen.model.position = .{ x, y, z };
             seen.model.velocity = .{ dx, dy, dz };
             seen.model.on_ground = ground;
-        } else if (id == Client.packetId(.entity_velocity)) {
+        } else if (id == Client.packetId(.set_entity_motion)) {
             // Entity.lerpMotion: how it moves, as the packet rounds it.
-            const entity, const a = try Client.packet_entity_velocity.read(payload).entityId();
+            const entity, const a = try Client.packet_set_entity_motion.read(payload).id();
             const seen = self.seenOf(client, entity);
             try std.testing.expect(seen.known);
             self.sent_motion += 1;
-            var motion = try a.velocity();
-            const vx, const b = try (try motion.begin()).x();
-            const vy, const c = try b.y();
-            const vz, const d = try c.z();
-            _ = try motion.advance(d);
+            const vx, const b = try a.xa();
+            const vy, const c = try b.ya();
+            const vz, _ = try c.za();
             seen.model.velocity = .{ shortVelocity(vx), shortVelocity(vy), shortVelocity(vz) };
-        } else if (id == Client.packetId(.rel_entity_move)) {
+        } else if (id == Client.packetId(.move_entity_pos)) {
             // VecDeltaCodec.decode from its base, which then is where it went: an axis not moved
             // keeps the base's.
-            const entity, const a = try Client.packet_rel_entity_move.read(payload).entityId();
-            const dx, const b = try a.dX();
-            const dy, const c = try b.dY();
-            const dz, const d = try c.dZ();
+            const entity, const a = try Client.packet_move_entity_pos.read(payload).entityId();
+            const dx, const b = try a.xa();
+            const dy, const c = try b.ya();
+            const dz, const d = try c.za();
             const ground, _ = try d.onGround();
             const seen = self.seenOf(client, entity);
             try std.testing.expect(seen.known);
@@ -349,18 +347,20 @@ const Fixture = struct {
             }
             seen.model.position = seen.model.base;
             seen.model.on_ground = ground;
-        } else if (id == Client.packetId(.sync_entity_position)) {
+        } else if (id == Client.packetId(.entity_position_sync)) {
             // ClientPacketListener.handleEntityPositionSync: its base and where it is, and whether
             // it is on the ground; how it moves is left.
-            const entity, const a = try Client.packet_sync_entity_position.read(payload).entityId();
-            const x, const b = try a.x();
+            const entity, const a = try Client.packet_entity_position_sync.read(payload).id();
+            var place = try a.position();
+            const x, const b = try (try place.begin()).x();
             const y, const c = try b.y();
             const z, const d = try c.z();
-            _, const e = try d.dx();
-            _, const g = try e.dy();
-            _, const h = try g.dz();
-            _, const i = try h.yaw();
-            _, const j = try i.pitch();
+            var delta = try (try place.advance(d)).deltaMovement();
+            _, const e = try (try delta.begin()).x();
+            _, const g = try e.y();
+            _, const h = try g.z();
+            _, const i = try (try delta.advance(h)).yRot();
+            _, const j = try i.xRot();
             const ground, _ = try j.onGround();
             const seen = self.seenOf(client, entity);
             try std.testing.expect(seen.known);
@@ -368,7 +368,7 @@ const Fixture = struct {
             seen.model.base = .{ x, y, z };
             seen.model.position = .{ x, y, z };
             seen.model.on_ground = ground;
-        } else if (id == Client.packetId(.entity_move_look)) {
+        } else if (id == Client.packetId(.move_entity_pos_rot)) {
             // Clients that step it are never sent a turn.
             return error.TestUnexpectedResult;
         }

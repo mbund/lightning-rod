@@ -115,9 +115,9 @@ pub const RecipeBook = struct {
         try self.definitionsChanged();
         try deps.definitions.registry.onChange(self, definitionsChanged);
         try deps.definitions.registry.checkWith(self, validate);
-        try deps.input.on(.craft_recipe_request, self, onPlace);
-        try deps.input.on(.recipe_book, self, onSettings);
-        try deps.input.on(.displayed_recipe, self, onDisplayed);
+        try deps.input.on(.place_recipe, self, onPlace);
+        try deps.input.on(.recipe_book_change_settings, self, onSettings);
+        try deps.input.on(.recipe_book_seen_recipe, self, onDisplayed);
         return self;
     }
 
@@ -361,18 +361,18 @@ pub const RecipeBook = struct {
         return std.meta.eql(current, handle);
     }
 
-    fn onSettings(self: *RecipeBook, handle: sessions.Handle, packet: wire.play.toServer.packet_recipe_book.Reader) !void {
+    fn onSettings(self: *RecipeBook, handle: sessions.Handle, packet: wire.play.toServer.packet_recipe_book_change_settings.Reader) !void {
         if (!self.validHandle(handle)) return;
-        const book, const a = try packet.bookId();
-        const open, const b = try a.bookOpen();
-        const filter, const done = try b.filterActive();
+        const book, const a = try packet.bookType();
+        const open, const b = try a.isOpen();
+        const filter, const done = try b.isFiltering();
         try done.finish();
         if (book < 0 or book > 3) return error.InvalidPacket;
         try self.configure(handle.index, @fromBackingInt(@intCast(book)), .{ .open = open, .craftable = filter });
     }
-    fn onDisplayed(self: *RecipeBook, handle: sessions.Handle, packet: wire.play.toServer.packet_displayed_recipe.Reader) !void {
+    fn onDisplayed(self: *RecipeBook, handle: sessions.Handle, packet: wire.play.toServer.packet_recipe_book_seen_recipe.Reader) !void {
         if (!self.validHandle(handle)) return;
-        const id_recipe, const done = try packet.recipeId();
+        const id_recipe, const done = try packet.recipe();
         try done.finish();
         if (id_recipe < 0 or id_recipe >= self.identities.len) return;
         try self.bind(handle.index);
@@ -382,11 +382,11 @@ pub const RecipeBook = struct {
             self.states[handle.index].dirty = true;
         }
     }
-    fn onPlace(self: *RecipeBook, handle: sessions.Handle, packet: wire.play.toServer.packet_craft_recipe_request.Reader) !void {
+    fn onPlace(self: *RecipeBook, handle: sessions.Handle, packet: wire.play.toServer.packet_place_recipe.Reader) !void {
         if (!self.validHandle(handle)) return;
-        const window, const a = try packet.windowId();
-        const recipe, const b = try a.recipeId();
-        const all, const done = try b.makeAll();
+        const window, const a = try packet.containerId();
+        const recipe, const b = try a.recipe();
+        const all, const done = try b.useMaxItems();
         try done.finish();
         if (recipe < 0 or recipe >= self.identities.len) return;
         try self.bind(handle.index);

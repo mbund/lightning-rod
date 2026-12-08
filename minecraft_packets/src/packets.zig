@@ -37,8 +37,8 @@ fn GroupWriter(comptime callbacks: anytype) type {
             const offset: usize = @intFromBool(bundled);
             std.debug.assert(buffers.len == callbacks.len + offset * 2 and buffers.len == lengths.len);
             if (bundled) {
-                lengths[0] = (try (try Version.Protocol.play.toClient.write(buffers[0]).bundle_delimiter()).value()).finish().len;
-                lengths[lengths.len - 1] = (try (try Version.Protocol.play.toClient.write(buffers[buffers.len - 1]).bundle_delimiter()).value()).finish().len;
+                lengths[0] = (try Version.Protocol.play.toClient.write(buffers[0]).bundle_delimiter()).finish().len;
+                lengths[lengths.len - 1] = (try Version.Protocol.play.toClient.write(buffers[buffers.len - 1]).bundle_delimiter()).finish().len;
             }
             inline for (callbacks, 0..) |callback, index| {
                 lengths[index + offset] = (Writer(callback).write(Version, buffers[index + offset], arguments[index]) catch |err| switch (@as(anyerror, err)) {

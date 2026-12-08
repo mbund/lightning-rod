@@ -8,7 +8,7 @@ const data = @import("item_data.zig");
 const Items = @import("items.zig").Items;
 const item_actions = @import("item_actions.zig");
 
-const Payload = wire.SlotComponent.cases.data.enchantments.Payload;
+const Payload = wire.TypedDataComponent.cases.value.enchantments.Payload;
 
 pub const Enchantments = struct {
     pub const Registry = EnchantmentRegistry;
@@ -34,11 +34,11 @@ pub const Enchantments = struct {
     fn read(packet: Payload.Reader, _: *Enchantments, context: components.ReadContext) !Payload.Reader.Done {
         var entries: [256]Entry = undefined;
         var count: usize = 0;
-        var sequence = try packet.enchantments();
+        var sequence = try packet.value();
         while (try sequence.next()) |entry| {
             if (count == entries.len) return error.InvalidComponent;
-            const enchantment, const next = try entry.id();
-            const level_value, const done = try next.level();
+            const enchantment, const next = try entry.key();
+            const level_value, const done = try next.value();
             if (level_value < 0 or level_value > 255) return error.InvalidComponent;
             entries[count] = .{ .name = try context.selected.registryName("minecraft:enchantment", enchantment), .level = @intCast(level_value) };
             count += 1;
@@ -110,10 +110,10 @@ pub const Enchantments = struct {
             levels[count] = enchantment.level;
             count += 1;
         }
-        var sequence = try packet.enchantments(count);
+        var sequence = try packet.value(count);
         for (ids[0..count], levels[0..count]) |numeric, level_value| {
             const entry = (try sequence.next()).?;
-            try sequence.advance(try (try entry.id(numeric)).level(@intCast(level_value)));
+            try sequence.advance(try (try entry.key(numeric)).value(@intCast(level_value)));
         }
         return sequence.finish();
     }

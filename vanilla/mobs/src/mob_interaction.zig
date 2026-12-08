@@ -68,7 +68,7 @@ pub const MobInteraction = struct {
             .random = .init(0x7368656172),
             .scratch = .init(try allocator.alloc(u8, 16 * 1024)),
         };
-        try deps.input.on(.use_entity, self, .{ onUse, onUseModern });
+        try deps.input.on(.interact, self, .{ onUse, onUseModern });
         inline for (protocols.implementations) |Version| {
             if (@hasField(Version.Protocol.play.toServer.PacketName, "attack")) try deps.input.onVersion(Version, .attack, self, onAttack);
         }
@@ -83,61 +83,43 @@ pub const MobInteraction = struct {
         return .{ .owner = player.uuid, .index = if (hand == .off) 45 else 36 + @as(u16, state.selected_slot) };
     }
 
-    fn onUse(self: *MobInteraction, handle: sessions.Handle, packet: wire.play.toServer.packet_use_entity.Reader) !void {
-        const target, const a = try packet.target();
-        const mouse, const b = try a.mouse();
-        if (mouse < 0 or mouse > 2) return error.InvalidPacket;
-        var x_field = try b.x();
-        const after_x = if (mouse == 2) blk: {
-            _, const done = try (try x_field.begin()).case_2();
-            break :blk try x_field.advance(done);
-        } else blk: {
-            _, const done = try (try x_field.begin()).case_default();
-            break :blk try x_field.advance(done);
-        };
-        var y_field = try after_x.y();
-        const after_y = if (mouse == 2) blk: {
-            _, const done = try (try y_field.begin()).case_2();
-            break :blk try y_field.advance(done);
-        } else blk: {
-            _, const done = try (try y_field.begin()).case_default();
-            break :blk try y_field.advance(done);
-        };
-        var z_field = try after_y.z();
-        const after_z = if (mouse == 2) blk: {
-            _, const done = try (try z_field.begin()).case_2();
-            break :blk try z_field.advance(done);
-        } else blk: {
-            _, const done = try (try z_field.begin()).case_default();
-            break :blk try z_field.advance(done);
-        };
-        var hand_field = try after_z.hand();
+    /// ServerboundInteractPacket before 26.1: the entity, the action, what the action carries,
+    /// then whether the player sneaks.
+    fn onUse(self: *MobInteraction, handle: sessions.Handle, packet: wire.play.toServer.packet_interact.Reader) !void {
+        const target, const a = try packet.entityId();
+        const action, const b = try a.type();
+        var data = try b.action();
         var hand: i32 = 0;
-        const after_hand = switch (mouse) {
+        const after = switch (action) {
             0 => blk: {
-                hand, const done = try (try hand_field.begin()).case_0();
-                break :blk try hand_field.advance(done);
+                hand, const done = try (try data.begin()).case_interact();
+                break :blk try data.advance(done);
+            },
+            1 => blk: {
+                _, const done = try (try data.begin()).case_attack();
+                break :blk try data.advance(done);
             },
             2 => blk: {
-                hand, const done = try (try hand_field.begin()).case_2();
-                break :blk try hand_field.advance(done);
+                var at = try (try data.begin()).case_interact_at();
+                _, const x = try (try at.begin()).x();
+                _, const y = try x.y();
+                _, const z = try y.z();
+                hand, const done = try z.hand();
+                break :blk try data.advance(try at.advance(done));
             },
-            else => blk: {
-                _, const done = try (try hand_field.begin()).case_default();
-                break :blk try hand_field.advance(done);
-            },
+            else => return error.InvalidPacket,
         };
-        _, const end = try after_hand.sneaking();
+        _, const end = try after.usingSecondaryAction();
         try end.finish();
-        try self.dispatch(handle, target, mouse, hand);
+        try self.dispatch(handle, target, action, hand);
     }
 
     /// 26.1 split attacks out, and every use is an interaction at a point on the entity.
-    fn onUseModern(self: *MobInteraction, handle: sessions.Handle, packet: modern_wire.play.toServer.packet_use_entity.Reader) !void {
-        const target, const a = try packet.target();
+    fn onUseModern(self: *MobInteraction, handle: sessions.Handle, packet: modern_wire.play.toServer.packet_interact.Reader) !void {
+        const target, const a = try packet.entityId();
         const hand, const b = try a.hand();
         _, const c = try b.location();
-        _, const end = try c.sneaking();
+        _, const end = try c.usingSecondaryAction();
         try end.finish();
         try self.dispatch(handle, target, 0, hand);
     }

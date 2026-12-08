@@ -289,7 +289,7 @@ pub const ItemReplication = struct {
 
     /// The stack read this tick for the item being written. One not read with its batch is read
     /// now: an item a client with no room missed as it was sent is behind, and caught up at once.
-    fn writeStack(context: *anyopaque, destination: wire.Slot.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.Slot.Completion {
+    fn writeStack(context: *anyopaque, destination: wire.OptionalItemStack.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.OptionalItemStack.Completion {
         const self: *ItemReplication = @ptrCast(@alignCast(context));
         if (self.readOf(self.writing)) |read| return item_packets.writeSlot(destination, .{ .registry = registry, .items = self.deps.items, .stack = read.stack, .recipient = recipient orelse 0, .view = read.view });
         const stack = try self.unreadStack(self.writing);

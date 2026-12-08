@@ -1,6 +1,7 @@
 const std = @import("std");
 const sessions = @import("sessions");
 const wire_1_21_5 = @import("wire_1_21_5");
+const packets = @import("minecraft_packets");
 
 pub fn Plugin(comptime Catalog: type) type {
     const implementations = Catalog.versions;
@@ -64,9 +65,9 @@ pub fn Plugin(comptime Catalog: type) type {
                         .waiting => return .wait,
                         .known, .unknown => {},
                     };
-                    const packets = if (state.packs == .known) prepared.known else prepared.packets;
-                    if (state.index < packets.values.len) {
-                        const bytes = packets.values[state.index].bytes;
+                    const prepared_packets = if (state.packs == .known) prepared.known else prepared.packets;
+                    if (state.index < prepared_packets.values.len) {
+                        const bytes = prepared_packets.values[state.index].bytes;
                         state.index += 1;
                         return .{ .send = bytes };
                     }
@@ -76,17 +77,21 @@ pub fn Plugin(comptime Catalog: type) type {
             return error.UnsupportedProtocol;
         }
 
-        fn writeFlags(packet: wire_1_21_5.configuration.toClient.packet_feature_flags.Writer, features: []const []const u8) ![]u8 {
+        fn writeFlags(packet: wire_1_21_5.configuration.toClient.packet_update_enabled_features.Writer, features: []const []const u8) ![]u8 {
             var flags = try packet.features(features.len);
             for (features) |feature| flags = try flags.element(feature);
             return (try flags.finish()).finish();
         }
 
-        fn writePacks(packet: wire_1_21_5.configuration.toClient.packet_common_select_known_packs.Writer, version: []const u8) ![]u8 {
-            var packs = try packet.packs(1);
-            const pack = try (try (try (try packs.next()).?.namespace("minecraft")).id("core")).version(version);
-            try packs.advance(pack);
+        fn writePacks(packet: wire_1_21_5.configuration.toClient.packet_select_known_packs.Writer, version: []const u8) ![]u8 {
+            var packs = try packet.knownPacks(1);
+            try packs.advance(try packets.nested(.{writePack}).write((try packs.next()).?, version));
             return (try packs.finish()).finish();
+        }
+
+        /// The one pack the server knows, minecraft:core at its release.
+        fn writePack(packet: wire_1_21_5.KnownPack.Writer, version: []const u8) !wire_1_21_5.KnownPack.Writer.Done {
+            return (try (try packet.namespace("minecraft")).id("core")).version(version);
         }
     };
 }

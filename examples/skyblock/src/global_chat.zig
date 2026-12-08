@@ -196,11 +196,11 @@ pub const GlobalChat = struct {
             .recipients = try allocator.alloc(sessions.Handle, 8 * deps.players.records.len),
             .lagged = try allocator.alloc(sessions.Handle, deps.players.records.len),
         };
-        try deps.input.on(.chat_message, self, message);
+        try deps.input.on(.chat, self, message);
         return self;
     }
 
-    fn message(self: *GlobalChat, handle: sessions.Handle, body: wire.play.toServer.packet_chat_message.Reader) !void {
+    fn message(self: *GlobalChat, handle: sessions.Handle, body: wire.play.toServer.packet_chat.Reader) !void {
         const text, _ = body.message() catch return error.InvalidPacket;
         const player = self.deps.players.records[handle.index];
         if (!player.inPlay()) return;

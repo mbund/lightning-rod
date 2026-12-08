@@ -308,14 +308,14 @@ pub const Equipment = struct {
         }
     }
 
-    fn writeEquipment(packet: wire_1_21_5.play.toClient.packet_entity_equipment.Writer, registry: packets.Registry, store: *Items, entity: i32, mask: u6, stacks: *const [6]?inventories.Stack, recipient: u128, views: *const [6]?Items.View) ![]u8 {
+    fn writeEquipment(packet: wire_1_21_5.play.toClient.packet_set_equipment.Writer, registry: packets.Registry, store: *Items, entity: i32, mask: u6, stacks: *const [6]?inventories.Stack, recipient: u128, views: *const [6]?Items.View) ![]u8 {
         assert(mask != 0);
-        var equipments = try (try packet.entityId(entity)).equipments(@popCount(mask));
+        var equipments = try (try packet.entity(entity)).slots(@popCount(mask));
         for (stacks, views, 0..) |stack, view, slot| {
             if (mask & (@as(u6, 1) << @intCast(slot)) == 0) continue;
             assert((stack == null) == (view == null));
             const entry = (try equipments.next()).?;
-            var item = try (try entry.slot(@intCast(slot))).item();
+            var item = try (try entry.first(@intCast(slot))).second();
             const done = try item_packets.writeSlot(try item.begin(), .{
                 .registry = registry,
                 .items = store,

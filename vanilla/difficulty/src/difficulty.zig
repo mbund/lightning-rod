@@ -91,12 +91,12 @@ pub const Difficulty = struct {
         try records.Value.init(space).write(&.{ 1, @backingInt(self.level), @intFromBool(self.locked) });
     }
 
-    fn write_1_21_5(packet: wire_1_21_5.play.toClient.packet_difficulty.Writer, level: Level, locked: bool) ![]u8 {
+    fn write_1_21_5(packet: wire_1_21_5.play.toClient.packet_change_difficulty.Writer, level: Level, locked: bool) ![]u8 {
         return (try (try packet.difficulty(@backingInt(level))).difficultyLocked(locked)).finish();
     }
 
-    fn write_1_21_6(packet: wire_1_21_6.play.toClient.packet_difficulty.Writer, level: Level, locked: bool) ![]u8 {
-        return (try (try packet.difficulty(@backingInt(level))).difficultyLocked(locked)).finish();
+    fn write_1_21_6(packet: wire_1_21_6.play.toClient.packet_change_difficulty.Writer, level: Level, locked: bool) ![]u8 {
+        return (try (try packet.difficulty(@backingInt(level))).locked(locked)).finish();
     }
 };
 

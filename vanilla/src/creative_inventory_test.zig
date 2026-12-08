@@ -127,8 +127,8 @@ test "survival cursor placements drops and close preserve ownership across resta
             }
             if (cut == .closed) {
                 var buffer: [16]u8 = undefined;
-                const packet = try protocols.implementations[0].Protocol.play.toServer.write(&buffer).close_window();
-                const incoming = [_][]const u8{(try packet.windowId(0)).finish()};
+                const packet = try protocols.implementations[0].Protocol.play.toServer.write(&buffer).container_close();
+                const incoming = [_][]const u8{(try packet.containerId(0)).finish()};
                 const events = [_]sessions.Event{.{ .input = .{ .handle = fixture.players.records[0].handle.?, .protocol = selected[0].number, .packets = .{ .packets = &incoming } } }};
                 fixture.service.input_events = &events;
                 try fixture.input.tick(std.testing.failing_allocator);

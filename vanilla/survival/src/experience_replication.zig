@@ -205,14 +205,14 @@ pub const ExperienceReplication = struct {
     }
 };
 
-fn writeExperience(packet: wire.play.toClient.packet_experience.Writer, value: State) ![]u8 {
-    return (try (try (try packet.experienceBar(value.progress)).level(value.level)).totalExperience(value.total)).finish();
+fn writeExperience(packet: wire.play.toClient.packet_set_experience.Writer, value: State) ![]u8 {
+    return (try (try (try packet.experienceProgress(value.progress)).experienceLevel(value.level)).totalExperience(value.total)).finish();
 }
 
-fn writeLevelSound(packet: wire.play.toClient.packet_sound_effect.Writer, mapping: packets.Registry, position: minecraft.Position, volume: f32, seed: i64) ![]u8 {
+fn writeLevelSound(packet: wire.play.toClient.packet_sound.Writer, mapping: packets.Registry, position: minecraft.Position, volume: f32, seed: i64) ![]u8 {
     var sound = try packet.sound();
     const selected = try packets.nested(.{world_effects.writeSoundHolder}).write(try sound.begin(), world_effects.SoundName{ .name = level_up, .id = world_effects.soundIdOf(mapping, level_up) });
-    const category = try (try sound.advance(selected)).soundCategory(7);
+    const category = try (try sound.advance(selected)).source(7);
     const located = try (try (try category.x(@intFromFloat(position.x * 8))).y(@intFromFloat(position.y * 8))).z(@intFromFloat(position.z * 8));
     return (try (try (try located.volume(volume)).pitch(1)).seed(seed)).finish();
 }

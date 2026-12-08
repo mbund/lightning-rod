@@ -29,7 +29,7 @@ const item_components = @import("vanilla_items").item_components;
 const native_nbt = @import("vanilla_content").native_nbt;
 
 const ComputedName = struct {
-    const Text = wire.SlotComponent.cases.data.custom_name.Payload;
+    const Text = wire.TypedDataComponent.cases.value.custom_name.Payload;
     bytes: []const u8,
 
     fn present(_: *ComputedName, _: item_data.View, _: u128, _: ?item_data.Component) item_components.Presentation {
@@ -403,9 +403,9 @@ test "native item defaults reach every client while explicit components take pre
         try std.testing.expectEqual(@as(u16, @intCast(expected_limit)), try fixture.items.maximum(view));
         inline for (protocols.Default.versions) |Version| {
             var bytes: [256]u8 = undefined;
-            const packet = try Version.Protocol.play.toClient.write(&bytes).set_slot();
-            const position = try (try (try packet.windowId(0)).stateId(1)).slot(0);
-            var output = try position.item();
+            const packet = try Version.Protocol.play.toClient.write(&bytes).container_set_slot();
+            const position = try (try (try packet.containerId(0)).stateId(1)).slot(0);
+            var output = try position.itemStack();
             const destination = try output.begin();
             const start = destination._cursor.rest;
             const done = try item_packets.writeSlot(destination, .{
@@ -492,9 +492,9 @@ test "damage is the stack's: it shows as a definition holding it would, and sett
         for ([_]inventories.Item{ worn, old }, &encoded, &lengths) |item, *bytes, *length| {
             const pinned = try fixture.ownership.acquireItem(item.definition);
             defer pinned.release();
-            const packet = try Version.Protocol.play.toClient.write(bytes).set_slot();
-            const position = try (try (try packet.windowId(0)).stateId(1)).slot(0);
-            var output = try position.item();
+            const packet = try Version.Protocol.play.toClient.write(bytes).container_set_slot();
+            const position = try (try (try packet.containerId(0)).stateId(1)).slot(0);
+            var output = try position.itemStack();
             const destination = try output.begin();
             const start = destination._cursor.rest;
             const done = try item_packets.writeSlot(destination, .{

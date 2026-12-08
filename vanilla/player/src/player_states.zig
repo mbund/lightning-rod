@@ -160,8 +160,8 @@ pub const PlayerStates = struct {
         deps.players.setRules(.init(PlayerStates, self, gameModeOf, spawnWorld, spawnPoint));
         try deps.players.observePresence(PlayerStates, self, onPresence);
         try deps.input.on(.client_command, self, onClientCommand);
-        try deps.input.on(.held_item_slot, self, onHeldSlot);
-        try deps.input.on(.abilities, self, onAbilities);
+        try deps.input.on(.set_carried_item, self, onHeldSlot);
+        try deps.input.on(.player_abilities, self, onAbilities);
         return self;
     }
 
@@ -440,7 +440,7 @@ pub const PlayerStates = struct {
     }
 
     fn onClientCommand(self: *PlayerStates, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_client_command.Reader) !void {
-        const action, const done = body.actionId() catch return error.InvalidPacket;
+        const action, const done = body.action() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         const player = &self.deps.players.records[handle.index];
         const state = &self.records[handle.index];
@@ -457,59 +457,52 @@ pub const PlayerStates = struct {
         state.food_sent = -1;
     }
 
-    fn onHeldSlot(self: *PlayerStates, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_held_item_slot.Reader) !void {
-        const slot, const done = body.slotId() catch return error.InvalidPacket;
+    fn onHeldSlot(self: *PlayerStates, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_set_carried_item.Reader) !void {
+        const slot, const done = body.slot() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         if (slot >= 0 and slot <= 8) self.records[handle.index].selected_slot = @intCast(slot);
     }
 
-    fn onAbilities(self: *PlayerStates, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_abilities.Reader) !void {
-        const flags, const done = body.flags() catch return error.InvalidPacket;
+    fn onAbilities(self: *PlayerStates, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_player_abilities.Reader) !void {
+        const flags, const done = body.value() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         const state = &self.records[handle.index];
-        state.flying = state.gamemode == .spectator or (state.gamemode == .creative and flags & 2 != 0);
+        state.flying = state.gamemode == .spectator or (state.gamemode == .creative and flags.isFlying);
     }
 
     const writeSpawn = .{ writeSpawn_1_21_5, writeSpawn_1_21_9 };
 
-    fn writeSpawn_1_21_5(packet: wire_1_21_5.play.toClient.packet_spawn_position.Writer, _: []const u8, at: [3]i32, angle: f32) ![]u8 {
-        const located = try packet.location(.{ .x = at[0], .y = @intCast(at[1]), .z = at[2] });
+    fn writeSpawn_1_21_5(packet: wire_1_21_5.play.toClient.packet_set_default_spawn_position.Writer, _: []const u8, at: [3]i32, angle: f32) ![]u8 {
+        const located = try packet.pos(.{ .x = at[0], .y = @intCast(at[1]), .z = at[2] });
         return (try located.angle(angle)).finish();
     }
 
     /// Since 1.21.9 the spawn names its world and has a pitch beside the angle.
-    fn writeSpawn_1_21_9(packet: wire_1_21_9.play.toClient.packet_spawn_position.Writer, world: []const u8, at: [3]i32, angle: f32) ![]u8 {
-        var global = try packet.globalPos();
-        const located = try minecraft_packets.nested(.{writeGlobalPos}).write(try global.begin(), .{ world, at });
-        const placed = try global.advance(located);
+    fn writeSpawn_1_21_9(packet: wire_1_21_9.play.toClient.packet_set_default_spawn_position.Writer, world: []const u8, at: [3]i32, angle: f32) ![]u8 {
+        const placed = try (try packet.dimension(world)).pos(.{ .x = at[0], .y = @intCast(at[1]), .z = at[2] });
         return (try (try placed.yaw(angle)).pitch(0)).finish();
     }
 
-    fn writeGlobalPos(packet: wire_1_21_9.GlobalPos.Writer, args: struct { []const u8, [3]i32 }) !wire_1_21_9.GlobalPos.Writer.Done {
-        const named = try packet.dimensionName(args[0]);
-        return named.location(.{ .x = args[1][0], .y = @intCast(args[1][1]), .z = args[1][2] });
-    }
-
-    fn writeSelectedSlot(packet: wire_1_21_5.play.toClient.packet_held_item_slot.Writer, slot: u4) ![]u8 {
+    fn writeSelectedSlot(packet: wire_1_21_5.play.toClient.packet_set_held_slot.Writer, slot: u4) ![]u8 {
         assert(slot <= 8);
         return (try packet.slot(slot)).finish();
     }
 
-    fn writeHealth(packet: wire_1_21_5.play.toClient.packet_update_health.Writer, health: f32, food: i32, saturation: f32) ![]u8 {
+    fn writeHealth(packet: wire_1_21_5.play.toClient.packet_set_health.Writer, health: f32, food: i32, saturation: f32) ![]u8 {
         const value = try packet.health(health);
         const fed = try value.food(food);
-        return (try fed.foodSaturation(saturation)).finish();
+        return (try fed.saturation(saturation)).finish();
     }
 
-    fn writeAbilities(packet: wire_1_21_5.play.toClient.packet_abilities.Writer, flags: u8) ![]u8 {
-        const enabled = try packet.flags(@bitCast(flags));
+    fn writeAbilities(packet: wire_1_21_5.play.toClient.packet_player_abilities.Writer, flags: u8) ![]u8 {
+        const enabled = try packet.value(.{ .invulnerable = flags & 1 != 0, .isFlying = flags & 2 != 0, .canFly = flags & 4 != 0, .instabuild = flags & 8 != 0 });
         const flying = try enabled.flyingSpeed(0.05);
         return (try flying.walkingSpeed(0.1)).finish();
     }
 
-    fn writeGameMode(packet: wire_1_21_5.play.toClient.packet_game_state_change.Writer, mode: minecraft.GameMode) ![]u8 {
-        const reason = try packet.reason(3);
-        return (try reason.gameMode(@floatFromInt(@backingInt(mode)))).finish();
+    fn writeGameMode(packet: wire_1_21_5.play.toClient.packet_game_event.Writer, mode: minecraft.GameMode) ![]u8 {
+        const reason = try packet.id(3);
+        return (try reason.param(@floatFromInt(@backingInt(mode)))).finish();
     }
 };
 

@@ -84,13 +84,8 @@ pub fn playerId(slot: usize) i32 {
     return @intCast(slot + 1);
 }
 
-fn writeVelocityLegacy(packet: wire.play.toClient.packet_entity_velocity.Writer, id: i32, velocity: [3]f64) ![]u8 {
-    var value = try (try packet.entityId(id)).velocity();
-    return (try value.advance(try packets.nested(.{writeShortVelocity}).write(try value.begin(), velocity))).finish();
-}
-
-fn writeShortVelocity(packet: wire.vec3i16.Writer, motion: [3]f64) !wire.vec3i16.Writer.Done {
-    return (try (try packet.x(shortVelocity(motion[0]))).y(shortVelocity(motion[1]))).z(shortVelocity(motion[2]));
+fn writeVelocityLegacy(packet: wire.play.toClient.packet_set_entity_motion.Writer, id: i32, velocity: [3]f64) ![]u8 {
+    return (try (try (try (try packet.id(id)).xa(shortVelocity(velocity[0]))).ya(shortVelocity(velocity[1]))).za(shortVelocity(velocity[2]))).finish();
 }
 
 /// ClientboundSetEntityMotionPacket's shorts before 1.21.9: eighths of a thousandth of a block.
@@ -98,31 +93,27 @@ fn shortVelocity(value: f64) i16 {
     return @intFromFloat(std.math.clamp(value, -3.9, 3.9) * 8000);
 }
 
-fn writeVelocityPacked(packet: packed_wire.play.toClient.packet_entity_velocity.Writer, id: i32, velocity: [3]f64) ![]u8 {
-    return (try (try packet.entityId(id)).velocity(.{ .x = velocity[0], .y = velocity[1], .z = velocity[2] })).finish();
+fn writeVelocityPacked(packet: packed_wire.play.toClient.packet_set_entity_motion.Writer, id: i32, velocity: [3]f64) ![]u8 {
+    return (try (try packet.id(id)).movement(.{ .x = velocity[0], .y = velocity[1], .z = velocity[2] })).finish();
 }
 
 fn writeDamage(packet: wire.play.toClient.packet_damage_event.Writer, value: Damage) ![]u8 {
-    const typed = try (try (try (try packet.entityId(value.id)).sourceTypeId(value.type_id)).sourceCauseId(value.cause)).sourceDirectId(value.direct);
+    const typed = try (try (try (try packet.entityId(value.id)).sourceType(value.type_id)).sourceCauseId(value.cause)).sourceDirectId(value.direct);
     var position = try typed.sourcePosition();
     const source = value.source orelse return (try position.advance(try (try position.begin()).none())).finish();
     var present = try (try position.begin()).some();
-    const located = try packets.nested(.{writeVec3}).write(try present.begin(), source);
+    const located = try (try (try (try present.begin()).x(source[0])).y(source[1])).z(source[2]);
     return (try position.advance(try present.advance(located))).finish();
 }
 
-fn writeVec3(packet: wire.vec3f64.Writer, at: [3]f64) !wire.vec3f64.Writer.Done {
-    return (try (try packet.x(at[0])).y(at[1])).z(at[2]);
-}
-
 fn writeHurtAnimation(packet: wire.play.toClient.packet_hurt_animation.Writer, id: i32, yaw: f32) ![]u8 {
-    return (try (try packet.entityId(id)).yaw(yaw)).finish();
+    return (try (try packet.id(id)).yaw(yaw)).finish();
 }
 
-fn writeAnimation(packet: wire.play.toClient.packet_animation.Writer, id: i32, animation: u8) ![]u8 {
-    return (try (try packet.entityId(id)).animation(animation)).finish();
+fn writeAnimation(packet: wire.play.toClient.packet_animate.Writer, id: i32, animation: u8) ![]u8 {
+    return (try (try packet.id(id)).action(@bitCast(animation))).finish();
 }
 
-fn writeStatus(packet: wire.play.toClient.packet_entity_status.Writer, id: i32, status: u8) ![]u8 {
-    return (try (try packet.entityId(id)).entityStatus(@bitCast(status))).finish();
+fn writeStatus(packet: wire.play.toClient.packet_entity_event.Writer, id: i32, status: u8) ![]u8 {
+    return (try (try packet.entityId(id)).eventId(@bitCast(status))).finish();
 }

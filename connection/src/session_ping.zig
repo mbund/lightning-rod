@@ -27,7 +27,7 @@ pub const Ping = struct {
     }
 
     fn onRequest(_: *Ping, _: sessions.InputScope, state: *SessionPlayState, packet: wire_1_21_5.play.toServer.packet_ping_request.Reader, _: []u8) !sessions.PlayInputEffect {
-        const value, const done = try packet.id();
+        const value, const done = try packet.time();
         try done.finish();
         if (state.count == state.pending.len) return .none;
         state.pending[state.count] = value;
@@ -49,21 +49,21 @@ pub const Ping = struct {
         return null;
     }
 
-    fn writeResponse(packet: wire_1_21_5.play.toClient.packet_ping_response.Writer, value: i64) ![]u8 {
-        return (try packet.id(value)).finish();
+    fn writeResponse(packet: wire_1_21_5.play.toClient.packet_pong_response.Writer, value: i64) ![]u8 {
+        return (try packet.time(value)).finish();
     }
 };
 
 fn request(buffer: []u8, value: i64) !wire_1_21_5.play.toServer.packet_ping_request.Reader {
-    const bytes = (try (try wire_1_21_5.play.toServer.write(buffer).ping_request()).id(value)).finish();
+    const bytes = (try (try wire_1_21_5.play.toServer.write(buffer).ping_request()).time(value)).finish();
     const header = try wire_1_21_5.play.toServer.readHeader(bytes);
     return .{ ._cursor = .{ .buffer = header.body, .rest = header.body } };
 }
 
 fn answered(bytes: []const u8) !i64 {
     const header = try wire_1_21_5.play.toClient.readHeader(bytes);
-    const reader: wire_1_21_5.play.toClient.packet_ping_response.Reader = .{ ._cursor = .{ .buffer = header.body, .rest = header.body } };
-    const value, const done = try reader.id();
+    const reader: wire_1_21_5.play.toClient.packet_pong_response.Reader = .{ ._cursor = .{ .buffer = header.body, .rest = header.body } };
+    const value, const done = try reader.time();
     try done.finish();
     return value;
 }

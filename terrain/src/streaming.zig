@@ -654,11 +654,11 @@ pub const Streaming = struct {
             const Clientbound = Version.Protocol.play.toClient;
             wire.* = .{
                 .number = Version.protocol_number,
-                .chunk_id = Clientbound.packetId(.map_chunk),
-                .chunk_layout = Clientbound.PacketBody(.map_chunk).layout_fingerprint,
+                .chunk_id = Clientbound.packetId(.level_chunk_with_light),
+                .chunk_layout = Clientbound.PacketBody(.level_chunk_with_light).layout_fingerprint,
                 .chunk_writer = sessions.packet_api.select(Version, chunk_encoding.write_delivery),
-                .light_id = Clientbound.packetId(.update_light),
-                .light_layout = Clientbound.PacketBody(.update_light).layout_fingerprint,
+                .light_id = Clientbound.packetId(.light_update),
+                .light_layout = Clientbound.PacketBody(.light_update).layout_fingerprint,
             };
         }
         break :wires result;
@@ -4018,16 +4018,16 @@ pub const Streaming = struct {
         self.touch(index);
     }
 
-    fn writeUnload(packet: wire_1_21_5.play.toClient.packet_unload_chunk.Writer, at: Position) ![]u8 {
-        return (try (try packet.chunkZ(at.z)).chunkX(at.x)).finish();
+    fn writeUnload(packet: wire_1_21_5.play.toClient.packet_forget_level_chunk.Writer, at: Position) ![]u8 {
+        return (try packet.pos(.{ .z = at.z, .x = at.x })).finish();
     }
 
-    fn writeTerrainReady(packet: wire_1_21_5.play.toClient.packet_game_state_change.Writer) ![]u8 {
-        return (try (try packet.reason(13)).gameMode(0)).finish();
+    fn writeTerrainReady(packet: wire_1_21_5.play.toClient.packet_game_event.Writer) ![]u8 {
+        return (try (try packet.id(13)).param(0)).finish();
     }
 
-    fn writeViewCenter(packet: wire_1_21_5.play.toClient.packet_update_view_position.Writer, at: Position) ![]u8 {
-        return (try (try packet.chunkX(at.x)).chunkZ(at.z)).finish();
+    fn writeViewCenter(packet: wire_1_21_5.play.toClient.packet_set_chunk_cache_center.Writer, at: Position) ![]u8 {
+        return (try (try packet.x(at.x)).z(at.z)).finish();
     }
 };
 

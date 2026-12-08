@@ -174,7 +174,7 @@ pub const PlayerDeath = struct {
         }
     }
 
-    fn writeCombatKill(packet: wire_1_21_5.play.toClient.packet_death_combat_event.Writer, player: i32, message: []const u8) ![]u8 {
+    fn writeCombatKill(packet: wire_1_21_5.play.toClient.packet_player_combat_kill.Writer, player: i32, message: []const u8) ![]u8 {
         return (try (try packet.playerId(player)).message(message)).finish();
     }
 };

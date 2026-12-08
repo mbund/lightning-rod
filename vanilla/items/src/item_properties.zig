@@ -9,9 +9,9 @@ const Items = @import("items.zig").Items;
 const EnchantmentRegistry = @import("enchantment_registry.zig").EnchantmentRegistry;
 const Players = @import("players").players.Players;
 
-const Integer = wire.SlotComponent.cases.data.max_stack_size.Payload;
-const Text = wire.SlotComponent.cases.data.custom_name.Payload;
-const Empty = wire.SlotComponent.cases.data.unbreakable.Payload;
+const Integer = wire.TypedDataComponent.cases.value.max_stack_size.Payload;
+const Text = wire.TypedDataComponent.cases.value.custom_name.Payload;
+const Empty = wire.TypedDataComponent.cases.value.unbreakable.Payload;
 
 pub const ItemProperties = struct {
     pub const id = "minecraft:item_properties";

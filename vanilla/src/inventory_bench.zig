@@ -328,11 +328,11 @@ pub fn benchmarkEquipment() !void {
     try output.interface.flush();
 }
 
-fn writeEquipmentGroup(packet: wire.play.toClient.packet_entity_equipment.Writer, registry: packets.Registry, items: *Items, stacks: *const [6]inventories.Stack, views: *const [6]Items.View) ![]u8 {
-    var entries = try (try packet.entityId(1)).equipments(6);
+fn writeEquipmentGroup(packet: wire.play.toClient.packet_set_equipment.Writer, registry: packets.Registry, items: *Items, stacks: *const [6]inventories.Stack, views: *const [6]Items.View) ![]u8 {
+    var entries = try (try packet.entity(1)).slots(6);
     for (stacks, views, 0..) |stack, view, slot| {
         const entry = (try entries.next()).?;
-        var item = try (try entry.slot(@intCast(slot))).item();
+        var item = try (try entry.first(@intCast(slot))).second();
         const done = try item_packets.writeSlot(try item.begin(), .{ .registry = registry, .items = items, .stack = stack, .recipient = 2, .view = view });
         try entries.advance(try item.advance(done));
     }
@@ -1363,13 +1363,13 @@ pub fn benchmarkBlockPlanning() !void {
         // acknowledgement.
         var acknowledgment = retry.next().?;
         var header = try Protocol.play.toClient.readHeader(acknowledgment.bytes);
-        while (header.id == Protocol.play.toClient.packetId(.multi_block_change)) {
+        while (header.id == Protocol.play.toClient.packetId(.section_blocks_update)) {
             try std.testing.expectEqual(count, acknowledgment.recipients.len);
             acknowledgment = retry.next().?;
             header = try Protocol.play.toClient.readHeader(acknowledgment.bytes);
         }
-        try std.testing.expectEqual(Protocol.play.toClient.packetId(.acknowledge_player_digging), header.id);
-        const sequence, const done = try Protocol.play.toClient.packet_acknowledge_player_digging.read(header.body).sequenceId();
+        try std.testing.expectEqual(Protocol.play.toClient.packetId(.block_changed_ack), header.id);
+        const sequence, const done = try Protocol.play.toClient.packet_block_changed_ack.read(header.body).sequence();
         try done.finish();
         try std.testing.expectEqual(@as(i32, 42), sequence);
         try std.testing.expectEqual(@as(usize, 1), acknowledgment.recipients.len);

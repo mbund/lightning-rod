@@ -12,14 +12,14 @@ pub const LoginStart = struct {
 
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*LoginStart {
         const self = try allocator.create(LoginStart);
-        try deps.input.login.on(.login_start, self, onStart);
+        try deps.input.login.on(.hello, self, onStart);
         try deps.phases.onLogin(self, onLogin);
         return self;
     }
 
-    fn onStart(_: *LoginStart, _: sessions.InputScope, state: *SessionLoginState, packet: wire_1_21_5.login.toServer.packet_login_start.Reader, _: []u8) !sessions.LoginInputEffect {
-        const name, const a = try packet.username();
-        _, const done = try a.playerUUID();
+    fn onStart(_: *LoginStart, _: sessions.InputScope, state: *SessionLoginState, packet: wire_1_21_5.login.toServer.packet_hello.Reader, _: []u8) !sessions.LoginInputEffect {
+        const name, const a = try packet.name();
+        _, const done = try a.profileId();
         try done.finish();
 
         if (name.len == 0 or name.len > 16) return error.InvalidName;

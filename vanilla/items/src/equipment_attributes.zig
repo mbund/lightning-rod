@@ -360,11 +360,11 @@ pub const EquipmentAttributes = struct {
         state.* = .{};
     }
 
-    fn write(packet: wire.play.toClient.packet_entity_update_attributes.Writer, registry: packets.Registry, entity: i32, properties: []const Property) ![]u8 {
-        var entries = try (try packet.entityId(entity)).properties(properties.len);
+    fn write(packet: wire.play.toClient.packet_update_attributes.Writer, registry: packets.Registry, entity: i32, properties: []const Property) ![]u8 {
+        var entries = try (try packet.entityId(entity)).attributes(properties.len);
         for (properties) |property| {
             const entry = (try entries.next()).?;
-            const modifiers = try (try (try entry.key(try registry.attributeId(@intCast(property.id)))).value(property.value)).modifiers(0);
+            const modifiers = try (try (try entry.attribute(try registry.attributeId(@intCast(property.id)))).base(property.value)).modifiers(0);
             try entries.advance(try modifiers.finish());
         }
         return (try entries.finish()).finish();

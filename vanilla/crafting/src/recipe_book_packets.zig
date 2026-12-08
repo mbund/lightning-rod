@@ -41,15 +41,21 @@ const slot_callbacks = .{ Codec(wire_1_21_5).slot, Codec(wire_1_21_6).slot, Code
 const display_callbacks = .{ Codec(wire_1_21_5).display, Codec(wire_1_21_6).display, Codec(wire_1_21_8).display, Codec(wire_1_21_9).display, Codec(wire_1_21_11).display, Codec(wire_26_1).display, Codec(wire_26_2).display };
 const writeSlot = packets.nested(slot_callbacks).write;
 const writeDisplay = packets.nested(display_callbacks).write;
+const CompositeArgs = struct { values: []const Slot, registry: packets.Registry, context: Context };
+const composite_callbacks = .{ Codec(wire_1_21_5).composite, Codec(wire_1_21_6).composite, Codec(wire_1_21_8).composite, Codec(wire_1_21_9).composite, Codec(wire_1_21_11).composite, Codec(wire_26_1).composite, Codec(wire_26_2).composite };
+const writeComposite = packets.nested(composite_callbacks).write;
+const RemainderArgs = struct { input: *const Slot, remainder: *const Slot, registry: packets.Registry, context: Context };
+const remainder_callbacks = .{ Codec(wire_1_21_5).withRemainder, Codec(wire_1_21_6).withRemainder, Codec(wire_1_21_8).withRemainder, Codec(wire_1_21_9).withRemainder, Codec(wire_1_21_11).withRemainder, Codec(wire_26_1).withRemainder, Codec(wire_26_2).withRemainder };
+const writeRemainder = packets.nested(remainder_callbacks).write;
 pub const add = .{ Codec(wire_1_21_5).add, Codec(wire_1_21_6).add, Codec(wire_1_21_8).add, Codec(wire_1_21_9).add, Codec(wire_1_21_11).add, Codec(wire_26_1).add, Codec(wire_26_2).add };
 pub const ghost = .{ Codec(wire_1_21_5).ghost, Codec(wire_1_21_6).ghost, Codec(wire_1_21_8).ghost, Codec(wire_1_21_9).ghost, Codec(wire_1_21_11).ghost, Codec(wire_26_1).ghost, Codec(wire_26_2).ghost };
-pub const settings = .{ Codec(wire_1_21_5).settings, Codec(wire_1_21_6).settings, Codec(wire_1_21_8).settings, Codec(wire_1_21_9).settings, Codec(wire_1_21_11).settings, Codec(wire_26_1).settings, Codec(wire_26_2).settings };
+pub const settings = .{ writeSettings_1_21_5, writeSettings_1_21_6 };
 pub const properties = .{ Codec(wire_1_21_5).properties, Codec(wire_1_21_6).properties, Codec(wire_1_21_8).properties, Codec(wire_1_21_9).properties, Codec(wire_1_21_11).properties, Codec(wire_26_1).properties, Codec(wire_26_2).properties };
 pub const remove = .{ Codec(wire_1_21_5).remove, Codec(wire_1_21_6).remove, Codec(wire_1_21_8).remove, Codec(wire_1_21_9).remove, Codec(wire_1_21_11).remove, Codec(wire_26_1).remove, Codec(wire_26_2).remove };
 
 const IDsArgs = struct { ingredient: recipes.Ingredient, registry: packets.Registry, table: *const recipes.BookTable };
 const writeIDs = packets.nested(.{encodeIDs}).write;
-fn encodeIDs(packet: wire_1_21_5.IDSet.Writer, args: IDsArgs) !wire_1_21_5.IDSet.Writer.Done {
+fn encodeIDs(packet: wire_1_21_5.ContentsIngredient.Writer, args: IDsArgs) !wire_1_21_5.ContentsIngredient.Writer.Done {
     const choices = args.table.alternatives[args.ingredient.offset..][0..args.ingredient.count];
     var count: usize = 0;
     for (choices) |kind| if (args.registry.items[kind] >= 0) {
@@ -62,8 +68,25 @@ fn encodeIDs(packet: wire_1_21_5.IDSet.Writer, args: IDsArgs) !wire_1_21_5.IDSet
     return values.finish();
 }
 
-const writeSetting = packets.nested(.{encodeSetting}).write;
-fn encodeSetting(packet: wire_1_21_6.play.toClient.RecipeBookSetting.Writer, value: u8) !wire_1_21_6.play.toClient.RecipeBookSetting.Writer.Done {
+/// RecipeBookSettings: whether each book is open and filtering, two bits a book from crafting up.
+fn writeSettings_1_21_5(packet: wire_1_21_5.play.toClient.packet_recipe_book_settings.Writer, value: u8) ![]u8 {
+    const crafting_book = try (try packet.craftingOpen(value & 1 != 0)).craftingFiltering(value & 2 != 0);
+    const furnace = try (try crafting_book.furnaceOpen(value & 4 != 0)).furnaceFiltering(value & 8 != 0);
+    const blast = try (try furnace.blastFurnaceOpen(value & 16 != 0)).blastFurnaceFiltering(value & 32 != 0);
+    return (try (try blast.smokerOpen(value & 64 != 0)).smokerFiltering(value & 128 != 0)).finish();
+}
+
+/// 1.21.6 writes each book's two flags as a TypeSettings.
+fn writeSettings_1_21_6(packet: wire_1_21_6.play.toClient.packet_recipe_book_settings.Writer, value: u8) ![]u8 {
+    var crafting_book = try packet.crafting();
+    var furnace = try (try crafting_book.advance(try writeBook(try crafting_book.begin(), value & 3))).furnace();
+    var blast = try (try furnace.advance(try writeBook(try furnace.begin(), (value >> 2) & 3))).blastFurnace();
+    var smoker = try (try blast.advance(try writeBook(try blast.begin(), (value >> 4) & 3))).smoker();
+    return (try smoker.advance(try writeBook(try smoker.begin(), (value >> 6) & 3))).finish();
+}
+
+const writeBook = packets.nested(.{encodeBook}).write;
+fn encodeBook(packet: wire_1_21_6.TypeSettings.Writer, value: u8) !wire_1_21_6.TypeSettings.Writer.Done {
     return (try packet.open(value & 1 != 0)).filtering(value & 2 != 0);
 }
 
@@ -134,9 +157,9 @@ fn stack(allocator: std.mem.Allocator, items: *const Items, draft: crafting.Draf
 
 fn Codec(comptime Wire: type) type {
     return struct {
-        const SlotTag = Wire.play.toClient.SlotDisplay.cases.data.Tag;
-        const RecipeTag = Wire.play.toClient.RecipeDisplay.cases.data.Tag;
-        fn slot(packet: Wire.play.toClient.SlotDisplay.Writer, args: SlotArgs) anyerror!Wire.play.toClient.SlotDisplay.Writer.Done {
+        const SlotTag = Wire.SlotDisplay.cases.data.Tag;
+        const RecipeTag = Wire.RecipeDisplay.cases.data.Tag;
+        fn slot(packet: Wire.SlotDisplay.Writer, args: SlotArgs) anyerror!Wire.SlotDisplay.Writer.Done {
             switch (args.slot.*) {
                 .empty => {
                     var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.empty)))).data();
@@ -165,30 +188,43 @@ fn Codec(comptime Wire: type) type {
                 },
                 .composite => |values| {
                     var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.composite)))).data();
-                    var count: usize = 0;
-                    for (values) |*value| if (supported(value, args.registry.items, args.context.items, packet._cursor.protocol_number)) {
-                        count += 1;
-                    };
-                    var values_packet = try (try choice.begin()).case_composite(count);
-                    for (values) |*value| {
-                        if (!supported(value, args.registry.items, args.context.items, packet._cursor.protocol_number)) continue;
-                        const entry = (try values_packet.next()).?;
-                        try values_packet.advance(try writeSlot(entry, .{ .slot = value, .registry = args.registry, .context = args.context }));
-                    }
-                    return choice.advance(try values_packet.finish());
+                    var composite_field = try (try choice.begin()).case_composite();
+                    const written = try writeComposite(try composite_field.begin(), .{ .values = values, .registry = args.registry, .context = args.context });
+                    return choice.advance(try composite_field.advance(written));
                 },
                 .remainder => |value| {
                     var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.with_remainder)))).data();
                     var body = try (try choice.begin()).case_with_remainder();
-                    var input = try (try body.begin()).input();
-                    const after_input = try input.advance(try writeSlot(try input.begin(), .{ .slot = value.input, .registry = args.registry, .context = args.context }));
-                    var remaining = try after_input.remainder();
-                    return choice.advance(try body.advance(try remaining.advance(try writeSlot(try remaining.begin(), .{ .slot = value.remainder, .registry = args.registry, .context = args.context }))));
+                    const written = try writeRemainder(try body.begin(), .{ .input = value.input, .remainder = value.remainder, .registry = args.registry, .context = args.context });
+                    return choice.advance(try body.advance(written));
                 },
             }
         }
 
-        fn display(packet: Wire.play.toClient.RecipeDisplay.Writer, args: DisplayArgs) anyerror!Wire.play.toClient.RecipeDisplay.Writer.Done {
+        /// SlotDisplay.WithRemainder: an input and what using it leaves.
+        fn withRemainder(packet: Wire.WithRemainder.Writer, args: RemainderArgs) anyerror!Wire.WithRemainder.Writer.Done {
+            var input = try packet.input();
+            const after_input = try input.advance(try writeSlot(try input.begin(), .{ .slot = args.input, .registry = args.registry, .context = args.context }));
+            var remaining = try after_input.remainder();
+            return remaining.advance(try writeSlot(try remaining.begin(), .{ .slot = args.remainder, .registry = args.registry, .context = args.context }));
+        }
+
+        /// SlotDisplay.Composite: the slots this release can show.
+        fn composite(packet: Wire.Composite.Writer, args: CompositeArgs) anyerror!Wire.Composite.Writer.Done {
+            var count: usize = 0;
+            for (args.values) |*value| if (supported(value, args.registry.items, args.context.items, packet._cursor.protocol_number)) {
+                count += 1;
+            };
+            var values_packet = try packet.value(count);
+            for (args.values) |*value| {
+                if (!supported(value, args.registry.items, args.context.items, packet._cursor.protocol_number)) continue;
+                const entry = (try values_packet.next()).?;
+                try values_packet.advance(try writeSlot(entry, .{ .slot = value, .registry = args.registry, .context = args.context }));
+            }
+            return values_packet.finish();
+        }
+
+        fn display(packet: Wire.RecipeDisplay.Writer, args: DisplayArgs) anyerror!Wire.RecipeDisplay.Writer.Done {
             const recipe = args.context.table.book[args.id];
             const slots = args.context.displays[args.id];
             if (recipe.furnace) {
@@ -237,9 +273,7 @@ fn Codec(comptime Wire: type) type {
             var entries = try packet.entries(ids.len);
             for (ids, entry_flags) |id, flags_value| {
                 const recipe = context.table.book[id];
-                var value = try (try entries.next()).?.recipe();
-                const display_packet = try (try value.begin()).displayId(@intCast(id));
-                var display_child = try display_packet.display();
+                var display_child = try (try (try entries.next()).?.id(@intCast(id))).display();
                 const after_display = try display_child.advance(try writeDisplay(try display_child.begin(), .{ .id = id, .registry = registry, .context = context }));
                 const grouped = try after_display.group(recipe.group_id);
                 var requirements = try (try grouped.category(@intCast(@intFromEnum(recipe.category)))).craftingRequirements();
@@ -255,47 +289,39 @@ fn Codec(comptime Wire: type) type {
                     try required.advance(try writeIDs(target, .{ .ingredient = ingredient.ingredient, .registry = registry, .table = context.table }));
                 }
                 const completed = try required.finish();
-                const flags = try value.advance(try requirements.advance(completed));
-                try entries.advance(try flags.flags(.{ .notification = flags_value & 1 != 0 and recipe.show_notification, .highlight = flags_value & 2 != 0 }));
+                const required_done = try requirements.advance(completed);
+                // RecipeBookAdd.Entry flags: notification, then highlight.
+                const notification: i8 = @intFromBool(flags_value & 1 != 0 and recipe.show_notification);
+                const highlight: i8 = @intFromBool(flags_value & 2 != 0);
+                try entries.advance(try required_done.flags(notification | highlight << 1));
             }
             return (try (try entries.finish()).replace(replace)).finish();
         }
 
-        pub fn ghost(packet: Wire.play.toClient.packet_craft_recipe_response.Writer, registry: packets.Registry, context: Context, window: i32, id: usize) ![]u8 {
-            var child = try (try packet.windowId(@intCast(window))).recipeDisplay();
+        pub fn ghost(packet: Wire.play.toClient.packet_place_ghost_recipe.Writer, registry: packets.Registry, context: Context, window: i32, id: usize) ![]u8 {
+            var child = try (try packet.containerId(@intCast(window))).recipeDisplay();
             return (try child.advance(try writeDisplay(try child.begin(), .{ .id = id, .registry = registry, .context = context }))).finish();
         }
 
-        pub fn settings(packet: Wire.play.toClient.packet_recipe_book_settings.Writer, value: u8) ![]u8 {
-            if (comptime @hasDecl(Wire.play.toClient.packet_recipe_book_settings.Writer, "craftingGuiOpen")) {
-                return (try (try (try (try (try (try (try (try packet.craftingGuiOpen(value & 1 != 0)).craftingFilteringCraftable(value & 2 != 0)).smeltingGuiOpen(value & 4 != 0)).smeltingFilteringCraftable(value & 8 != 0)).blastGuiOpen(value & 16 != 0)).blastFilteringCraftable(value & 32 != 0)).smokerGuiOpen(value & 64 != 0)).smokerFilteringCraftable(value & 128 != 0)).finish();
-            }
-            var crafting_settings = try packet.crafting();
-            var furnace = try (try crafting_settings.advance(try writeSetting(try crafting_settings.begin(), value & 3))).furnace();
-            var blast = try (try furnace.advance(try writeSetting(try furnace.begin(), (value >> 2) & 3))).blast();
-            var smoker = try (try blast.advance(try writeSetting(try blast.begin(), (value >> 4) & 3))).smoker();
-            return (try smoker.advance(try writeSetting(try smoker.begin(), (value >> 6) & 3))).finish();
-        }
-
         pub fn remove(packet: Wire.play.toClient.packet_recipe_book_remove.Writer, ids: []const u32) ![]u8 {
-            var values = try packet.recipeIds(ids.len);
+            var values = try packet.recipes(ids.len);
             for (ids) |id| values = try values.element(@intCast(id));
             return (try values.finish()).finish();
         }
 
-        pub fn properties(packet: Wire.play.toClient.packet_declare_recipes.Writer, registry: packets.Registry, table: *const recipes.BookTable) ![]u8 {
-            var values = try packet.recipes(1);
+        pub fn properties(packet: Wire.play.toClient.packet_update_recipes.Writer, registry: packets.Registry, table: *const recipes.BookTable) ![]u8 {
+            var values = try packet.itemSets(1);
             const entry = (try values.next()).?;
             var count: usize = 0;
             for (table.cooking, 0..) |recipe, id| if (recipe != null and registry.items[id] >= 0) {
                 count += 1;
             };
-            var inputs = try (try entry.name("minecraft:furnace_input")).items(count);
+            var inputs = try (try entry.key("minecraft:furnace_input")).value(count);
             for (table.cooking, 0..) |recipe, id| if (recipe != null and registry.items[id] >= 0) {
                 inputs = try inputs.element(registry.items[id]);
             };
             try values.advance(try inputs.finish());
-            return (try (try (try values.finish()).stoneCutterRecipes(0)).finish()).finish();
+            return (try (try (try values.finish()).stonecutterRecipes(0)).finish()).finish();
         }
     };
 }

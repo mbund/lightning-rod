@@ -4,6 +4,7 @@ const std = @import("std");
 const menu_click = @import("vanilla_inventory").menu_click;
 const Containers = @import("containers.zig").Containers;
 const wire_1_21_5 = @import("wire_1_21_5");
+const wire_26_1 = @import("wire_26_1");
 const inventories = @import("inventories");
 const sessions = @import("sessions");
 const minecraft = @import("minecraft_model");
@@ -39,8 +40,8 @@ pub const InventoryMenus = struct {
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*InventoryMenus {
         const self = try allocator.create(InventoryMenus);
         self.* = .{ .deps = deps };
-        try deps.input.on(.window_click, self, onClick);
-        try deps.input.on(.close_window, self, onClose);
+        try deps.input.on(.container_click, self, .{ onClick_1_21_5, onClick_26_1 });
+        try deps.input.on(.container_close, self, onClose);
         try deps.players.observeDig(self, onDig);
         // ServerPlayer.tick sends what changed in its menu, at its place among entities.
         try deps.player_ticks.on(.entity, .init(InventoryMenus, self, turn));
@@ -52,26 +53,60 @@ pub const InventoryMenus = struct {
         try self.apply(handle.index, .{ .dig = dig });
     }
 
-    fn onClose(self: *InventoryMenus, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_close_window.Reader) !void {
-        const window, const done = body.windowId() catch return error.InvalidPacket;
+    fn onClose(self: *InventoryMenus, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_container_close.Reader) !void {
+        const window, const done = body.containerId() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         if (window != 0) return self.deps.containers.closeWindow(handle, window);
         if (!self.deps.inventory.states[handle.index].external) try self.deps.inventory.closeMenu(handle.index);
     }
 
-    fn onClick(self: *InventoryMenus, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_window_click.Reader) !void {
-        const window, const a = body.windowId() catch return error.InvalidPacket;
+    fn onClick_1_21_5(self: *InventoryMenus, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_container_click.Reader) !void {
+        const head, const d = try readClickHead(wire_1_21_5.play.toServer.packet_container_click.Reader, body);
+        const mode, const e = d.clickType() catch return error.InvalidPacket;
+        try readClickTail(@TypeOf(e), e);
+        return self.onClick(handle, head, mode);
+    }
+
+    /// 26.1 named the click's kind ContainerInput.
+    fn onClick_26_1(self: *InventoryMenus, handle: sessions.Handle, body: wire_26_1.play.toServer.packet_container_click.Reader) !void {
+        const head, const d = try readClickHead(wire_26_1.play.toServer.packet_container_click.Reader, body);
+        const mode, const e = d.containerInput() catch return error.InvalidPacket;
+        try readClickTail(@TypeOf(e), e);
+        return self.onClick(handle, head, mode);
+    }
+
+    const ClickHead = struct { window: i32, state_id: i32, slot: i16, button: i8 };
+
+    fn readClickHead(comptime Reader: type, body: Reader) !struct { ClickHead, ClickRest(Reader) } {
+        const window, const a = body.containerId() catch return error.InvalidPacket;
         const state_id, const b = a.stateId() catch return error.InvalidPacket;
-        const slot, const c = b.slot() catch return error.InvalidPacket;
-        const button, const d = c.mouseButton() catch return error.InvalidPacket;
-        const mode, const e = d.mode() catch return error.InvalidPacket;
-        var changed = e.changedSlots() catch return error.InvalidPacket;
+        const slot, const c = b.slotNum() catch return error.InvalidPacket;
+        const button, const d = c.buttonNum() catch return error.InvalidPacket;
+        return .{ .{ .window = window, .state_id = state_id, .slot = slot, .button = button }, d };
+    }
+
+    /// The reader after the button, where the releases part.
+    fn ClickRest(comptime Reader: type) type {
+        const after_state = Next(Next(Reader.containerId).stateId);
+        return Next(Next(after_state.slotNum).buttonNum);
+    }
+
+    fn Next(comptime method: anytype) type {
+        return @typeInfo(packets.Returned(method)).@"struct".field_types[1];
+    }
+
+    /// The changed slots and carried item, hashes the server does not trust, as vanilla does not.
+    fn readClickTail(comptime Reader: type, rest: Reader) !void {
+        var changed = rest.changedSlots() catch return error.InvalidPacket;
         _, const f = changed.encoded() catch return error.InvalidPacket;
-        var cursor_item = f.cursorItem() catch return error.InvalidPacket;
-        _, const done = cursor_item.encoded() catch return error.InvalidPacket;
+        var carried = f.carriedItem() catch return error.InvalidPacket;
+        _, const done = carried.encoded() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
-        const click: minecraft.InventoryClick = .{ .window_id = window, .state_id = state_id, .slot = slot, .button = button, .mode = mode };
-        if (window != 0) return self.deps.containers.click(handle, click);
+    }
+
+    fn onClick(self: *InventoryMenus, handle: sessions.Handle, head: ClickHead, mode: i32) !void {
+        const click: minecraft.InventoryClick = .{ .window_id = head.window, .state_id = head.state_id, .slot = head.slot, .button = head.button, .mode = mode };
+        if (head.window != 0) return self.deps.containers.click(handle, click);
         if (!self.deps.inventory.states[handle.index].external) try self.apply(handle.index, .{ .inventory_click = click });
     }
 

@@ -24,7 +24,7 @@ pub const Keepalive = struct {
     }
 
     fn onResponse(self: *Keepalive, scope: sessions.InputScope, state: *SessionPlayState, packet: wire_1_21_5.play.toServer.packet_keep_alive.Reader, _: []u8) !sessions.PlayInputEffect {
-        const value, const done = try packet.keepAliveId();
+        const value, const done = try packet.id();
         try done.finish();
         if (state.expected) |expected| {
             if (value != expected) return error.InvalidKeepalive;
@@ -57,7 +57,7 @@ pub const Keepalive = struct {
     }
 
     fn writeKeepalive(packet: wire_1_21_5.play.toClient.packet_keep_alive.Writer, value: i64) ![]u8 {
-        return (try packet.keepAliveId(value)).finish();
+        return (try packet.id(value)).finish();
     }
 };
 
@@ -81,7 +81,7 @@ test "keepalive deadlines follow attachment, send, response, timeout, and parkin
 
     var response: [128]u8 = undefined;
     const writer = try wire_1_21_5.play.toServer.write(&response).keep_alive();
-    const bytes = (try writer.keepAliveId(expected)).finish();
+    const bytes = (try writer.id(expected)).finish();
     const header = try wire_1_21_5.play.toServer.readHeader(bytes);
     const now = poll.now + std.time.ns_per_s;
     const packet: wire_1_21_5.play.toServer.packet_keep_alive.Reader = .{ ._cursor = .{ .buffer = header.body, .rest = header.body } };

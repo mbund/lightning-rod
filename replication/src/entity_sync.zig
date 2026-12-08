@@ -162,7 +162,8 @@ pub const Parts = packed struct(u8) {
 };
 
 /// An entity data packet's list of entries, as the protocol writes it.
-const MetadataList = @typeInfo(@typeInfo(@TypeOf(wire.entityMetadata.Writer.value)).@"fn".return_type.?).error_union.payload;
+const MetadataList = packets.Returned(packets.Returned(wire.play.toClient.packet_set_entity_data.Writer.id).packedItems);
+
 
 /// What a living entity wears and holds, by EquipmentSlot's order: main hand, off hand, feet,
 /// legs, chest, head. Its kind writes each stack, an empty one where a slot holds nothing.
@@ -174,14 +175,14 @@ pub const Equipment = struct {
 
 pub const EquipmentWriter = struct {
     context: *anyopaque,
-    write: *const fn (context: *anyopaque, slot: u32, equipment_slot: u3, destination: wire.Slot.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.Slot.Completion,
+    write: *const fn (context: *anyopaque, slot: u32, equipment_slot: u3, destination: wire.OptionalItemStack.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.OptionalItemStack.Completion,
 };
 
 /// An item stack written into an entry: the kind's own writer and what it reads, as a stack's
 /// encoding is the items' affair.
 pub const StackWriter = struct {
     context: *anyopaque,
-    write: *const fn (context: *anyopaque, destination: wire.Slot.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.Slot.Completion,
+    write: *const fn (context: *anyopaque, destination: wire.OptionalItemStack.Destination, registry: packets.Registry, recipient: ?u128) anyerror!wire.OptionalItemStack.Completion,
 };
 
 /// The entries of one entity data packet as a kind writes them, in their keys' order, each with
@@ -222,10 +223,10 @@ pub const Entries = struct {
     }
 
     pub fn putItemStack(self: *Entries, key: u8, stack: StackWriter) !void {
-        const Writer = wire.entityMetadataEntry.cases.value.item_stack.Writer;
+        const Writer = wire.DataValue.cases.value.item_stack.Writer;
         const write = struct {
             fn write(packet: Writer, entry: StackEntry) !Writer.Done {
-                var value = try (try (try packet.key(entry.key)).type()).value();
+                var value = try (try (try packet.id(@bitCast(entry.key))).serializer()).value();
                 return value.advance(try entry.stack.write(entry.stack.context, try value.begin(), entry.registry, entry.recipient));
             }
         }.write;
@@ -242,10 +243,10 @@ pub const Entries = struct {
     const StackEntry = struct { key: u8, stack: StackWriter, registry: packets.Registry, recipient: ?u128 };
 
     fn put(self: *Entries, comptime serializer: []const u8, comptime Value: type, key: u8, value: Value) !void {
-        const Writer = @field(wire.entityMetadataEntry.cases.value, serializer).Writer;
+        const Writer = @field(wire.DataValue.cases.value, serializer).Writer;
         const write = struct {
             fn write(packet: Writer, entry: Entry(Value)) !Writer.Done {
-                return (try (try packet.key(entry.key)).type()).value(entry.value);
+                return (try (try packet.id(@bitCast(entry.key))).serializer()).value(entry.value);
             }
         }.write;
         try self.list.advance(try packets.nested(.{write}).write((try self.list.next()).?, Entry(Value){ .key = key, .value = value }));
@@ -265,11 +266,11 @@ pub fn swirlOf(mapping: packets.Registry, look: *const EffectLook, room: *[max_s
     return room[0..look.count];
 }
 
-pub const SwirlEntry = wire.entityMetadataEntry.cases.value.particles.Writer;
+pub const SwirlEntry = wire.DataValue.cases.value.particles.Writer;
 
 /// LivingEntity.DATA_EFFECT_PARTICLES, 10 in every release.
 pub fn writeSwirlEntry(packet: SwirlEntry, swirl: []const Swirl) !SwirlEntry.Done {
-    var list = try (try (try packet.key(10)).type()).value(swirl.len);
+    var list = try (try (try packet.id(10)).serializer()).value(swirl.len);
     for (swirl) |particle| try list.advance(try packets.nested(.{ SwirlParticle(wire).write, SwirlParticle(packed_wire).write, SwirlParticle(@import("wire_26_1")).write, SwirlParticle(@import("wire_26_2")).write }).write((try list.next()).?, particle));
     return list.finish();
 }
@@ -277,7 +278,7 @@ pub fn writeSwirlEntry(packet: SwirlEntry, swirl: []const Swirl) !SwirlEntry.Don
 /// One particle of the swirl: the colored entity_effect, or another with no data.
 fn SwirlParticle(comptime layout: type) type {
     return struct {
-        fn write(packet: layout.Particle.Writer, particle: Swirl) !layout.Particle.Writer.Done {
+        fn write(packet: layout.ParticleTypes.Writer, particle: Swirl) !layout.ParticleTypes.Writer.Done {
             var data = try (try packet.type(particle.id)).data();
             const begun = try data.begin();
             return data.advance(if (particle.color) |color| try begun.case_entity_effect(@bitCast(color)) else try begun.case_default());
@@ -1778,33 +1779,25 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         }
 
         /// ClientboundSetEquipmentPacket: the slots of the mask in EquipmentSlot's order.
-        fn writeEquipment(packet: wire.play.toClient.packet_entity_equipment.Writer, registry: packets.Registry, id: i32, mask: u6, writer: EquipmentWriter, recipient: ?u128) ![]u8 {
+        fn writeEquipment(packet: wire.play.toClient.packet_set_equipment.Writer, registry: packets.Registry, id: i32, mask: u6, writer: EquipmentWriter, recipient: ?u128) ![]u8 {
             assert(mask != 0);
-            var equipments = try (try packet.entityId(id)).equipments(@popCount(mask));
+            var equipments = try (try packet.entity(id)).slots(@popCount(mask));
             var each = mask;
             while (each != 0) : (each &= each - 1) {
                 const at: u3 = @intCast(@ctz(each));
                 const entry = (try equipments.next()).?;
-                var item = try (try entry.slot(at)).item();
+                var item = try (try entry.first(at)).second();
                 const done = try writer.write(writer.context, entities.Entities.slotOfNetwork(id), at, try item.begin(), registry, recipient);
                 try equipments.advance(try item.advance(done));
             }
             return (try equipments.finish()).finish();
         }
 
-        fn writeMetadata(packet: wire.play.toClient.packet_entity_metadata.Writer, registry: packets.Registry, id: i32, data: Data, changes: DataChanges, spec: *const Spec, recipient: ?u128) ![]u8 {
-            var metadata = try (try packet.entityId(id)).metadata();
-            const done = try packets.nested(.{writeEntries}).write(try metadata.begin(), Values{ .data = data, .changes = changes, .protocol = packet.layoutProtocol(), .spec = spec, .slot = entities.Entities.slotOfNetwork(id), .recipient = recipient, .registry = registry });
-            return (try metadata.advance(done)).finish();
-        }
-
-        const Values = struct { data: Data, changes: DataChanges, protocol: i32, spec: *const Spec, slot: u32, recipient: ?u128, registry: packets.Registry };
-
-        fn writeEntries(packet: wire.entityMetadata.Writer, values: Values) !wire.entityMetadata.Writer.Done {
-            var list = try packet.value(values.changes.count());
-            var entries: Entries = .{ .list = &list, .protocol = values.protocol, .slot = values.slot, .recipient = values.recipient, .registry = values.registry };
-            try values.spec.write_data(values.spec.kind, &entries, values.data, values.changes);
-            return list.finish();
+        fn writeMetadata(packet: wire.play.toClient.packet_set_entity_data.Writer, registry: packets.Registry, id: i32, data: Data, changes: DataChanges, spec: *const Spec, recipient: ?u128) ![]u8 {
+            var list = try (try packet.id(id)).packedItems(changes.count());
+            var entries: Entries = .{ .list = &list, .protocol = packet.layoutProtocol(), .slot = entities.Entities.slotOfNetwork(id), .recipient = recipient, .registry = registry };
+            try spec.write_data(spec.kind, &entries, data, changes);
+            return (try list.finish()).finish();
         }
     };
 }
@@ -1877,77 +1870,75 @@ const Spawn = struct {
     head_yaw: i8,
 };
 
-fn spawnLegacy(packet: wire.play.toClient.packet_spawn_entity.Writer, registry: packets.Registry, spawn: Spawn) ![]u8 {
-    const positioned = try (try (try (try (try (try packet.entityId(spawn.id)).objectUUID(spawn.uuid)).type(try registry.entityId(@intCast(spawn.kind)))).x(spawn.position[0])).y(spawn.position[1])).z(spawn.position[2]);
-    const data = try (try (try (try positioned.pitch(spawn.pitch)).yaw(spawn.yaw)).headPitch(spawn.head_yaw)).objectData(spawn.data);
-    var velocity = try data.velocity();
-    return (try velocity.advance(try packets.nested(.{writeShortVelocity}).write(try velocity.begin(), spawn.velocity))).finish();
-}
-
-fn writeShortVelocity(packet: wire.vec3i16.Writer, motion: [3]f64) !wire.vec3i16.Writer.Done {
-    return (try (try packet.x(shortVelocity(motion[0]))).y(shortVelocity(motion[1]))).z(shortVelocity(motion[2]));
+fn spawnLegacy(packet: wire.play.toClient.packet_add_entity.Writer, registry: packets.Registry, spawn: Spawn) ![]u8 {
+    const positioned = try (try (try (try (try (try packet.id(spawn.id)).uuid(spawn.uuid)).type(try registry.entityId(@intCast(spawn.kind)))).x(spawn.position[0])).y(spawn.position[1])).z(spawn.position[2]);
+    const data = try (try (try (try positioned.xRot(spawn.pitch)).yRot(spawn.yaw)).yHeadRot(spawn.head_yaw)).data(spawn.data);
+    return (try (try (try data.xa(shortVelocity(spawn.velocity[0]))).ya(shortVelocity(spawn.velocity[1]))).za(shortVelocity(spawn.velocity[2]))).finish();
 }
 
 fn shortVelocity(value: f64) i16 {
     return @intFromFloat(std.math.clamp(value, -3.9, 3.9) * 8000);
 }
 
-fn spawnPacked(packet: packed_wire.play.toClient.packet_spawn_entity.Writer, registry: packets.Registry, spawn: Spawn) ![]u8 {
-    const positioned = try (try (try (try (try (try packet.entityId(spawn.id)).objectUUID(spawn.uuid)).type(try registry.entityId(@intCast(spawn.kind)))).x(spawn.position[0])).y(spawn.position[1])).z(spawn.position[2]);
-    const rotated = try (try (try (try positioned.velocity(.{ .x = spawn.velocity[0], .y = spawn.velocity[1], .z = spawn.velocity[2] })).pitch(spawn.pitch)).yaw(spawn.yaw)).headPitch(spawn.head_yaw);
-    return (try rotated.objectData(spawn.data)).finish();
+fn spawnPacked(packet: packed_wire.play.toClient.packet_add_entity.Writer, registry: packets.Registry, spawn: Spawn) ![]u8 {
+    const positioned = try (try (try (try (try (try packet.id(spawn.id)).uuid(spawn.uuid)).type(try registry.entityId(@intCast(spawn.kind)))).x(spawn.position[0])).y(spawn.position[1])).z(spawn.position[2]);
+    const rotated = try (try (try (try positioned.movement(.{ .x = spawn.velocity[0], .y = spawn.velocity[1], .z = spawn.velocity[2] })).xRot(spawn.pitch)).yRot(spawn.yaw)).yHeadRot(spawn.head_yaw);
+    return (try rotated.data(spawn.data)).finish();
 }
 
-fn writeRelative(packet: wire.play.toClient.packet_rel_entity_move.Writer, id: i32, delta: [3]i16, on_ground: bool) ![]u8 {
-    return (try (try (try (try (try packet.entityId(id)).dX(delta[0])).dY(delta[1])).dZ(delta[2])).onGround(on_ground)).finish();
+fn writeRelative(packet: wire.play.toClient.packet_move_entity_pos.Writer, id: i32, delta: [3]i16, on_ground: bool) ![]u8 {
+    return (try (try (try (try (try packet.entityId(id)).xa(delta[0])).ya(delta[1])).za(delta[2])).onGround(on_ground)).finish();
 }
 
-fn writeLook(packet: wire.play.toClient.packet_entity_look.Writer, id: i32, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
-    return (try (try (try (try packet.entityId(id)).yaw(yaw)).pitch(pitch)).onGround(on_ground)).finish();
+fn writeLook(packet: wire.play.toClient.packet_move_entity_rot.Writer, id: i32, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
+    return (try (try (try (try packet.entityId(id)).yRot(yaw)).xRot(pitch)).onGround(on_ground)).finish();
 }
 
-fn writeMoveLook(packet: wire.play.toClient.packet_entity_move_look.Writer, id: i32, delta: [3]i16, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
-    return (try (try (try (try (try (try (try packet.entityId(id)).dX(delta[0])).dY(delta[1])).dZ(delta[2])).yaw(yaw)).pitch(pitch)).onGround(on_ground)).finish();
+fn writeMoveLook(packet: wire.play.toClient.packet_move_entity_pos_rot.Writer, id: i32, delta: [3]i16, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
+    return (try (try (try (try (try (try (try packet.entityId(id)).xa(delta[0])).ya(delta[1])).za(delta[2])).yRot(yaw)).xRot(pitch)).onGround(on_ground)).finish();
 }
 
 /// An entity's exact state: ClientboundTeleportEntityPacket, which sets where it is and how it
 /// moves to the bit, and whether it is on the ground.
 const Exact = struct { id: i32, position: [3]f64, velocity: [3]f64, yaw: f32, pitch: f32, on_ground: bool };
 
-fn writeExact(packet: wire.play.toClient.packet_entity_teleport.Writer, exact: Exact) ![]u8 {
-    const positioned = try (try (try (try packet.entityId(exact.id)).x(exact.position[0])).y(exact.position[1])).z(exact.position[2]);
-    const moving = try (try (try positioned.dx(exact.velocity[0])).dy(exact.velocity[1])).dz(exact.velocity[2]);
-    return (try (try (try (try moving.yaw(exact.yaw)).pitch(exact.pitch)).flags(.{})).onGround(exact.on_ground)).finish();
+fn writeExact(packet: wire.play.toClient.packet_teleport_entity.Writer, exact: Exact) ![]u8 {
+    var place = try (try packet.id(exact.id)).position();
+    const placed = try place.advance(try packets.nested(.{Players.writeVec3}).write(try place.begin(), exact.position));
+    var delta = try placed.deltaMovement();
+    const moved = try delta.advance(try packets.nested(.{Players.writeVec3}).write(try delta.begin(), exact.velocity));
+    return (try (try (try (try moved.yRot(exact.yaw)).xRot(exact.pitch)).relatives(0)).onGround(exact.on_ground)).finish();
 }
 
-fn writeSync(packet: wire.play.toClient.packet_sync_entity_position.Writer, id: i32, position: [3]f64, velocity: [3]f64, yaw: f32, pitch: f32, on_ground: bool) ![]u8 {
-    const positioned = try (try (try (try packet.entityId(id)).x(position[0])).y(position[1])).z(position[2]);
-    const moving = try (try (try positioned.dx(velocity[0])).dy(velocity[1])).dz(velocity[2]);
-    return (try (try (try moving.yaw(yaw)).pitch(pitch)).onGround(on_ground)).finish();
+fn writeSync(packet: wire.play.toClient.packet_entity_position_sync.Writer, id: i32, position: [3]f64, velocity: [3]f64, yaw: f32, pitch: f32, on_ground: bool) ![]u8 {
+    var place = try (try packet.id(id)).position();
+    const placed = try place.advance(try packets.nested(.{Players.writeVec3}).write(try place.begin(), position));
+    var delta = try placed.deltaMovement();
+    const moved = try delta.advance(try packets.nested(.{Players.writeVec3}).write(try delta.begin(), velocity));
+    return (try (try (try moved.yRot(yaw)).xRot(pitch)).onGround(on_ground)).finish();
 }
 
-fn writeVelocityLegacy(packet: wire.play.toClient.packet_entity_velocity.Writer, id: i32, velocity: [3]f64) ![]u8 {
-    var value = try (try packet.entityId(id)).velocity();
-    return (try value.advance(try packets.nested(.{writeShortVelocity}).write(try value.begin(), velocity))).finish();
+fn writeVelocityLegacy(packet: wire.play.toClient.packet_set_entity_motion.Writer, id: i32, velocity: [3]f64) ![]u8 {
+    return (try (try (try (try packet.id(id)).xa(shortVelocity(velocity[0]))).ya(shortVelocity(velocity[1]))).za(shortVelocity(velocity[2]))).finish();
 }
 
-fn writeVelocityPacked(packet: packed_wire.play.toClient.packet_entity_velocity.Writer, id: i32, velocity: [3]f64) ![]u8 {
-    return (try (try packet.entityId(id)).velocity(.{ .x = velocity[0], .y = velocity[1], .z = velocity[2] })).finish();
+fn writeVelocityPacked(packet: packed_wire.play.toClient.packet_set_entity_motion.Writer, id: i32, velocity: [3]f64) ![]u8 {
+    return (try (try packet.id(id)).movement(.{ .x = velocity[0], .y = velocity[1], .z = velocity[2] })).finish();
 }
 
-fn writeHead(packet: wire.play.toClient.packet_entity_head_rotation.Writer, id: i32, head: i8) ![]u8 {
-    return (try (try packet.entityId(id)).headYaw(head)).finish();
+fn writeHead(packet: wire.play.toClient.packet_rotate_head.Writer, id: i32, head: i8) ![]u8 {
+    return (try (try packet.entityId(id)).yHeadRot(head)).finish();
 }
 
-fn writeAnimation(packet: wire.play.toClient.packet_animation.Writer, id: i32, animation: u8) ![]u8 {
-    return (try (try packet.entityId(id)).animation(animation)).finish();
+fn writeAnimation(packet: wire.play.toClient.packet_animate.Writer, id: i32, animation: u8) ![]u8 {
+    return (try (try packet.id(id)).action(@bitCast(animation))).finish();
 }
 
-fn writeStatus(packet: wire.play.toClient.packet_entity_status.Writer, id: i32, status: u8) ![]u8 {
-    return (try (try packet.entityId(id)).entityStatus(@bitCast(status))).finish();
+fn writeStatus(packet: wire.play.toClient.packet_entity_event.Writer, id: i32, status: u8) ![]u8 {
+    return (try (try packet.entityId(id)).eventId(@bitCast(status))).finish();
 }
 
-fn writeRemove(packet: wire.play.toClient.packet_entity_destroy.Writer, id: i32) ![]u8 {
+fn writeRemove(packet: wire.play.toClient.packet_remove_entities.Writer, id: i32) ![]u8 {
     const ids = try packet.entityIds(1);
     const entry = try ids.element(id);
     return (try entry.finish()).finish();
@@ -1955,19 +1946,19 @@ fn writeRemove(packet: wire.play.toClient.packet_entity_destroy.Writer, id: i32)
 
 /// ClientboundSetPassengersPacket.
 pub fn writePassengers(packet: wire.play.toClient.packet_set_passengers.Writer, id: i32, passengers: Passengers) ![]u8 {
-    var list = try (try packet.entityId(id)).passengers(passengers.count);
+    var list = try (try packet.vehicle(id)).passengers(passengers.count);
     for (passengers.slice()) |passenger| list = try list.element(passenger);
     return (try list.finish()).finish();
 }
 
-fn writeCollect(packet: wire.play.toClient.packet_collect.Writer, id: i32, collector: i32, count: i32) ![]u8 {
-    return (try (try (try packet.collectedEntityId(id)).collectorEntityId(collector)).pickupItemCount(count)).finish();
+fn writeCollect(packet: wire.play.toClient.packet_take_item_entity.Writer, id: i32, collector: i32, count: i32) ![]u8 {
+    return (try (try (try packet.itemId(id)).playerId(collector)).amount(count)).finish();
 }
 
 /// ClientboundDamageEventPacket. The cause and the direct cause are the same here, and no damage
 /// has a position of its own.
 fn writeDamage(packet: wire.play.toClient.packet_damage_event.Writer, id: i32, type_id: i32, cause: i32) ![]u8 {
-    const typed = try (try (try (try packet.entityId(id)).sourceTypeId(type_id)).sourceCauseId(cause)).sourceDirectId(cause);
+    const typed = try (try (try (try packet.entityId(id)).sourceType(type_id)).sourceCauseId(cause)).sourceDirectId(cause);
     var position = try typed.sourcePosition();
     return (try position.advance(try (try position.begin()).none())).finish();
 }

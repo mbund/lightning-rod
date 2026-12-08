@@ -3,6 +3,7 @@ const wire_1_21_6 = @import("wire_1_21_6");
 const wire_1_21_5 = @import("wire_1_21_5");
 const wire_1_21_11 = @import("wire_1_21_11");
 const wire_26_1 = @import("wire_26_1");
+const wire_26_2 = @import("wire_26_2");
 const commands = @import("commands.zig");
 const sessions = @import("sessions");
 const packets = @import("minecraft_packets");
@@ -74,7 +75,7 @@ pub const CommandDispatch = struct {
         self.* = .{ .waiting = try allocator.alloc(usize, states.len), .heads = try allocator.alloc(usize, states.len), .tails = try allocator.alloc(usize, states.len), .next = try allocator.alloc(?usize, states.len), .targets = try allocator.alloc(sessions.Service.Target, states.len), .delivered = try allocator.alloc(sessions.Service.Delivery, states.len), .deps = deps, .states = states, .visible = visible, .listeners = try allocator.alloc(Listener, config.command_observers) };
         try deps.input.on(.chat_command, self, onCommand);
         try deps.input.on(.chat_command_signed, self, .{ onSignedCommand_1_21_5, onSignedCommand_1_21_11, onSignedCommand_26_1 });
-        try deps.input.on(.tab_complete, self, onCompletion);
+        try deps.input.on(.command_suggestion, self, onCompletion);
         return self;
     }
 
@@ -215,7 +216,7 @@ pub const CommandDispatch = struct {
     /// handleSignedChatCommand takes it.
     fn onSignedCommand(self: *CommandDispatch, handle: sessions.Handle, body: anytype) !void {
         const value, const a = body.command() catch return error.InvalidPacket;
-        const timestamp, const b = a.timestamp() catch return error.InvalidPacket;
+        const timestamp, const b = a.timeStamp() catch return error.InvalidPacket;
         const salt, const c = b.salt() catch return error.InvalidPacket;
         var list = c.argumentSignatures() catch return error.InvalidPacket;
         var names: [PlayerChat.command_arguments_max][]const u8 = undefined;
@@ -223,7 +224,7 @@ pub const CommandDispatch = struct {
         var count: usize = 0;
         while (list.next() catch return error.InvalidPacket) |entry| {
             if (count == names.len) return error.InvalidPacket;
-            const name, const named = entry.argumentName() catch return error.InvalidPacket;
+            const name, const named = entry.name() catch return error.InvalidPacket;
             const signature, const signed = named.signature() catch return error.InvalidPacket;
             if (name.len > 16 or signature.len != player_chat.signature_bytes) return error.InvalidPacket;
             names[count] = name;
@@ -232,7 +233,7 @@ pub const CommandDispatch = struct {
             list.advance(signed) catch return error.InvalidPacket;
         }
         const d = list.finish() catch return error.InvalidPacket;
-        const offset, const e = d.messageCount() catch return error.InvalidPacket;
+        const offset, const e = d.offset() catch return error.InvalidPacket;
         const acknowledged, const f = e.acknowledged() catch return error.InvalidPacket;
         const checksum, _ = f.checksum() catch return error.InvalidPacket;
         if (acknowledged.len != 3) return error.InvalidPacket;
@@ -291,9 +292,9 @@ pub const CommandDispatch = struct {
         self.listener_count += 1;
     }
 
-    fn onCompletion(self: *CommandDispatch, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_tab_complete.Reader) !void {
-        const request_id, const next = body.transactionId() catch return error.InvalidPacket;
-        const value, const done = next.text() catch return error.InvalidPacket;
+    fn onCompletion(self: *CommandDispatch, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_command_suggestion.Reader) !void {
+        const request_id, const next = body.id() catch return error.InvalidPacket;
+        const value, const done = next.command() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;
         if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidPacket;
 
@@ -315,18 +316,23 @@ pub const CommandDispatch = struct {
         reply.chat.system(reply.handle, text);
     }
 
-    const writeTree = .{ writeTree_1_21_5, writeTree_1_21_6 };
+    const writeTree = .{ writeTree_1_21_5, writeTree_1_21_6, writeTree_26_2 };
 
     // 1.21.6 added minecraft:hex_color ahead of minecraft:message, which moved it from 19 to 20.
-    fn writeTree_1_21_5(packet: wire_1_21_5.play.toClient.packet_declare_commands.Writer, tree: *const commands.Commands, visible: []const bool) ![]u8 {
+    fn writeTree_1_21_5(packet: wire_1_21_5.play.toClient.packet_commands.Writer, tree: *const commands.Commands, visible: []const bool) ![]u8 {
         return commands.wire.treePacket(packet, tree, visible, 19);
     }
 
-    fn writeTree_1_21_6(packet: wire_1_21_6.play.toClient.packet_declare_commands.Writer, tree: *const commands.Commands, visible: []const bool) ![]u8 {
+    fn writeTree_1_21_6(packet: wire_1_21_6.play.toClient.packet_commands.Writer, tree: *const commands.Commands, visible: []const bool) ![]u8 {
         return commands.wire.treePacket(packet, tree, visible, 20);
     }
 
-    fn writeCompletions(packet: wire_1_21_5.play.toClient.packet_tab_complete.Writer, request_id: i32, input: []const u8, suggestions: *const commands.Suggestions) ![]u8 {
+    // 26.2 named minecraft:color minecraft:team_color, at the same place.
+    fn writeTree_26_2(packet: wire_26_2.play.toClient.packet_commands.Writer, tree: *const commands.Commands, visible: []const bool) ![]u8 {
+        return commands.wire.treePacket(packet, tree, visible, 20);
+    }
+
+    fn writeCompletions(packet: wire_1_21_5.play.toClient.packet_command_suggestions.Writer, request_id: i32, input: []const u8, suggestions: *const commands.Suggestions) ![]u8 {
         return commands.wire.completions(packet, request_id, input, suggestions);
     }
 };

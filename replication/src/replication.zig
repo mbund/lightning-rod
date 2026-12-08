@@ -1038,179 +1038,168 @@ pub const Replication = struct {
         return .{ .entities = self.viewer_revisions[subject], .visibility = self.deps.visibility.player_entity.revision(subject) };
     }
 
-    fn writeSpawnLegacy(packet: wire_1_21_5.play.toClient.packet_spawn_entity.Writer, registry: packets.Registry, value: Spawn) ![]u8 {
-        const entity = try packet.entityId(value.entity_id);
-        const uuid = try entity.objectUUID(value.uuid);
+    fn writeSpawnLegacy(packet: wire_1_21_5.play.toClient.packet_add_entity.Writer, registry: packets.Registry, value: Spawn) ![]u8 {
+        const entity = try packet.id(value.entity_id);
+        const uuid = try entity.uuid(value.uuid);
         const kind = try uuid.type(try registry.entityId(game_data.entities.player));
         const x = try kind.x(value.position.x);
         const y = try x.y(value.position.y);
         const z = try y.z(value.position.z);
 
-        const pitch = try z.pitch(value.pitch);
-        const yaw = try pitch.yaw(value.yaw);
-        const head = try yaw.headPitch(value.head_yaw);
-        const data = try head.objectData(0);
-        var velocity = try data.velocity();
-        return (try velocity.advance(try packets.nested(.{writeVelocity}).write(try velocity.begin(), {}))).finish();
+        const pitch = try z.xRot(value.pitch);
+        const yaw = try pitch.yRot(value.yaw);
+        const head = try yaw.yHeadRot(value.head_yaw);
+        const data = try head.data(0);
+        return (try (try (try data.xa(0)).ya(0)).za(0)).finish();
     }
 
-    fn writeVelocity(packet: wire_1_21_5.vec3i16.Writer, _: void) !wire_1_21_5.vec3i16.Writer.Done {
-        return (try (try packet.x(0)).y(0)).z(0);
-    }
-
-    fn writeSpawnPacked(packet: wire_1_21_9.play.toClient.packet_spawn_entity.Writer, registry: packets.Registry, value: Spawn) ![]u8 {
-        const entity = try packet.entityId(value.entity_id);
-        const uuid = try entity.objectUUID(value.uuid);
+    fn writeSpawnPacked(packet: wire_1_21_9.play.toClient.packet_add_entity.Writer, registry: packets.Registry, value: Spawn) ![]u8 {
+        const entity = try packet.id(value.entity_id);
+        const uuid = try entity.uuid(value.uuid);
         const kind = try uuid.type(try registry.entityId(game_data.entities.player));
         const x = try kind.x(value.position.x);
         const y = try x.y(value.position.y);
         const z = try y.z(value.position.z);
-        const velocity = try z.velocity(.{
+        const velocity = try z.movement(.{
             .x = 0,
             .y = 0,
             .z = 0,
         });
-        const pitch = try velocity.pitch(value.pitch);
-        const yaw = try pitch.yaw(value.yaw);
-        const head = try yaw.headPitch(value.head_yaw);
-        return (try head.objectData(0)).finish();
+        const pitch = try velocity.xRot(value.pitch);
+        const yaw = try pitch.yRot(value.yaw);
+        const head = try yaw.yHeadRot(value.head_yaw);
+        return (try head.data(0)).finish();
     }
 
-    fn writeRemove(packet: wire_1_21_5.play.toClient.packet_entity_destroy.Writer, entity_id: i32) ![]u8 {
+    fn writeRemove(packet: wire_1_21_5.play.toClient.packet_remove_entities.Writer, entity_id: i32) ![]u8 {
         const ids = try packet.entityIds(1);
         const entry = try ids.element(entity_id);
         return (try entry.finish()).finish();
     }
 
-    fn writePosition(packet: wire_1_21_5.play.toClient.packet_sync_entity_position.Writer, entity_id: i32, at: minecraft.Position, motion: minecraft.Position, rotation: minecraft.Rotation, on_ground: bool) ![]u8 {
-        const entity = try packet.entityId(entity_id);
-        const x = try entity.x(at.x);
-        const y = try x.y(at.y);
-        const z = try y.z(at.z);
-        const vx = try z.dx(motion.x);
-        const vy = try vx.dy(motion.y);
-        const vz = try vy.dz(motion.z);
-        const yaw = try vz.yaw(rotation.yaw);
-        return (try (try yaw.pitch(rotation.pitch)).onGround(on_ground)).finish();
+    fn writePosition(packet: wire_1_21_5.play.toClient.packet_entity_position_sync.Writer, entity_id: i32, at: minecraft.Position, motion: minecraft.Position, rotation: minecraft.Rotation, on_ground: bool) ![]u8 {
+        var place = try (try packet.id(entity_id)).position();
+        const placed = try place.advance(try packets.nested(.{Players.writeVec3}).write(try place.begin(), .{ at.x, at.y, at.z }));
+        var delta = try placed.deltaMovement();
+        const moved = try delta.advance(try packets.nested(.{Players.writeVec3}).write(try delta.begin(), .{ motion.x, motion.y, motion.z }));
+        return (try (try (try moved.yRot(rotation.yaw)).xRot(rotation.pitch)).onGround(on_ground)).finish();
     }
 
-    fn writeInfo(packet: wire_1_21_5.play.toClient.packet_player_info.Writer, uuid: u128, mode: minecraft.GameMode, is_listed: bool) ![]u8 {
-        const action = try packet.action(.{ .update_game_mode = true, .update_listed = true });
-        var entries = try action.data(1);
+    fn writeInfo(packet: wire_1_21_5.play.toClient.packet_player_info_update.Writer, uuid: u128, mode: minecraft.GameMode, is_listed: bool) ![]u8 {
+        const action = try packet.actions(.{ .update_game_mode = true, .update_listed = true });
+        var entries = try action.entries(1);
         const entry = (try entries.next()).?;
-        var player = try (try entry.uuid(uuid)).player();
+        var player = try (try entry.profileId(uuid)).addPlayer();
         const absent_player = try player.advance(try (try player.begin()).case_default());
-        var chat = try absent_player.chatSession();
+        var chat = try absent_player.initializeChat();
         const absent_chat = try chat.advance(try (try chat.begin()).case_default());
-        var gamemode = try absent_chat.gamemode();
+        var gamemode = try absent_chat.updateGameMode();
         const selected = try gamemode.advance(try (try gamemode.begin()).case_true(@backingInt(mode)));
-        var listed = try selected.listed();
-        const absent_listed = try listed.advance(try (try listed.begin()).case_true(@intFromBool(is_listed)));
-        var latency = try absent_listed.latency();
+        var listed = try selected.updateListed();
+        const absent_listed = try listed.advance(try (try listed.begin()).case_true(is_listed));
+        var latency = try absent_listed.updateLatency();
         const absent_latency = try latency.advance(try (try latency.begin()).case_default());
-        var display = try absent_latency.displayName();
+        var display = try absent_latency.updateDisplayName();
         const absent_display = try display.advance(try (try display.begin()).case_default());
-        var priority = try absent_display.listPriority();
+        var priority = try absent_display.updateListOrder();
         const absent_priority = try priority.advance(try (try priority.begin()).case_default());
-        var hat = try absent_priority.showHat();
+        var hat = try absent_priority.updateHat();
         try entries.advance(try hat.advance(try (try hat.begin()).case_default()));
         return (try entries.finish()).finish();
     }
 
     /// A player's new chat key, as vanilla tells everyone when it takes one.
-    fn writeChatInfo(packet: wire_1_21_5.play.toClient.packet_player_info.Writer, uuid: u128, session: ?*const ChatSession) ![]u8 {
-        const action = try packet.action(.{ .initialize_chat = true });
-        var entries = try action.data(1);
+    fn writeChatInfo(packet: wire_1_21_5.play.toClient.packet_player_info_update.Writer, uuid: u128, session: ?*const ChatSession) ![]u8 {
+        const action = try packet.actions(.{ .initialize_chat = true });
+        var entries = try action.entries(1);
         const entry = (try entries.next()).?;
-        var player = try (try entry.uuid(uuid)).player();
+        var player = try (try entry.profileId(uuid)).addPlayer();
         const absent_player = try player.advance(try (try player.begin()).case_default());
-        var chat = try absent_player.chatSession();
+        var chat = try absent_player.initializeChat();
         var present = try (try chat.begin()).case_true();
-        const key = try packets.nested(.{Players.writeChatSession}).write(try present.begin(), session);
+        const key = try Players.writeChatSession(try present.begin(), session);
         const chatted = try chat.advance(try present.advance(key));
-        var gamemode = try chatted.gamemode();
+        var gamemode = try chatted.updateGameMode();
         const absent_gamemode = try gamemode.advance(try (try gamemode.begin()).case_default());
-        var listed = try absent_gamemode.listed();
+        var listed = try absent_gamemode.updateListed();
         const absent_listed = try listed.advance(try (try listed.begin()).case_default());
-        var latency = try absent_listed.latency();
+        var latency = try absent_listed.updateLatency();
         const absent_latency = try latency.advance(try (try latency.begin()).case_default());
-        var display = try absent_latency.displayName();
+        var display = try absent_latency.updateDisplayName();
         const absent_display = try display.advance(try (try display.begin()).case_default());
-        var priority = try absent_display.listPriority();
+        var priority = try absent_display.updateListOrder();
         const absent_priority = try priority.advance(try (try priority.begin()).case_default());
-        var hat = try absent_priority.showHat();
+        var hat = try absent_priority.updateHat();
         try entries.advance(try hat.advance(try (try hat.begin()).case_default()));
         return (try entries.finish()).finish();
     }
 
-    fn writePlayerRemove(packet: wire_1_21_5.play.toClient.packet_player_remove.Writer, uuid: u128) ![]u8 {
-        const players = try packet.players(1);
+    fn writePlayerRemove(packet: wire_1_21_5.play.toClient.packet_player_info_remove.Writer, uuid: u128) ![]u8 {
+        const players = try packet.profileIds(1);
         const entry = try players.element(uuid);
         return (try entry.finish()).finish();
     }
 
-    fn writeMove(packet: wire_1_21_5.play.toClient.packet_entity_move_look.Writer, entity_id: i32, dx: i16, dy: i16, dz: i16, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
+    fn writeMove(packet: wire_1_21_5.play.toClient.packet_move_entity_pos_rot.Writer, entity_id: i32, dx: i16, dy: i16, dz: i16, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
         const entity = try packet.entityId(entity_id);
-        const x = try entity.dX(dx);
-        const y = try x.dY(dy);
-        const z = try y.dZ(dz);
-        const facing = try z.yaw(yaw);
-        return (try (try facing.pitch(pitch)).onGround(on_ground)).finish();
+        const x = try entity.xa(dx);
+        const y = try x.ya(dy);
+        const z = try y.za(dz);
+        const facing = try z.yRot(yaw);
+        return (try (try facing.xRot(pitch)).onGround(on_ground)).finish();
     }
 
-    fn writeShift(packet: wire_1_21_5.play.toClient.packet_rel_entity_move.Writer, entity_id: i32, dx: i16, dy: i16, dz: i16, on_ground: bool) ![]u8 {
+    fn writeShift(packet: wire_1_21_5.play.toClient.packet_move_entity_pos.Writer, entity_id: i32, dx: i16, dy: i16, dz: i16, on_ground: bool) ![]u8 {
         const entity = try packet.entityId(entity_id);
-        const x = try entity.dX(dx);
-        const y = try x.dY(dy);
-        return (try (try y.dZ(dz)).onGround(on_ground)).finish();
+        const x = try entity.xa(dx);
+        const y = try x.ya(dy);
+        return (try (try y.za(dz)).onGround(on_ground)).finish();
     }
 
-    fn writeLook(packet: wire_1_21_5.play.toClient.packet_entity_look.Writer, entity_id: i32, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
-        return (try (try (try (try packet.entityId(entity_id)).yaw(yaw)).pitch(pitch)).onGround(on_ground)).finish();
+    fn writeLook(packet: wire_1_21_5.play.toClient.packet_move_entity_rot.Writer, entity_id: i32, yaw: i8, pitch: i8, on_ground: bool) ![]u8 {
+        return (try (try (try (try packet.entityId(entity_id)).yRot(yaw)).xRot(pitch)).onGround(on_ground)).finish();
     }
 
-    fn writeHeadRotation(packet: wire_1_21_5.play.toClient.packet_entity_head_rotation.Writer, entity_id: i32, yaw: i8) ![]u8 {
-        return (try (try packet.entityId(entity_id)).headYaw(yaw)).finish();
+    fn writeHeadRotation(packet: wire_1_21_5.play.toClient.packet_rotate_head.Writer, entity_id: i32, yaw: i8) ![]u8 {
+        return (try (try packet.entityId(entity_id)).yHeadRot(yaw)).finish();
     }
 
-    fn writeFlags(packet: wire_1_21_5.play.toClient.packet_entity_metadata.Writer, mapping: packets.Registry, entity_id: i32, appearance: Appearance, look: *const EffectLook) ![]u8 {
-        const entity = try packet.entityId(entity_id);
-        var metadata = try entity.metadata();
+    fn writeFlags(packet: wire_1_21_5.play.toClient.packet_set_entity_data.Writer, mapping: packets.Registry, entity_id: i32, appearance: Appearance, look: *const EffectLook) ![]u8 {
+        const metadata = try packet.id(entity_id);
         // 1.21.9 put Avatar between living entities and players, whose main hand and skin
         // layers come first, which moved the skin layers from 17 to 16 and the absorption from
         // 15 to 17.
         const avatar = packet.layoutProtocol() >= 773;
         var room: [entity_sync.max_swirl]Swirl = undefined;
         const swirl = try entity_sync.swirlOf(mapping, look, &room);
-        return (try metadata.advance(try packets.nested(.{writeFlagMetadata}).write(try metadata.begin(), .{
+        return writeFlagMetadata(metadata, .{
             .appearance = appearance,
             .skin_key = if (avatar) 16 else 17,
             .absorption_key = if (avatar) 17 else 15,
             .look = look,
             .swirl = swirl,
-        }))).finish();
+        });
     }
 
-    fn writeOwnLook(packet: wire_1_21_5.play.toClient.packet_entity_metadata.Writer, mapping: packets.Registry, entity_id: i32, look: *const EffectLook) ![]u8 {
-        const entity = try packet.entityId(entity_id);
-        var metadata = try entity.metadata();
+    fn writeOwnLook(packet: wire_1_21_5.play.toClient.packet_set_entity_data.Writer, mapping: packets.Registry, entity_id: i32, look: *const EffectLook) ![]u8 {
+        const metadata = try packet.id(entity_id);
         var room: [entity_sync.max_swirl]Swirl = undefined;
         const swirl = try entity_sync.swirlOf(mapping, look, &room);
-        return (try metadata.advance(try packets.nested(.{writeLookMetadata}).write(try metadata.begin(), .{
+        return writeLookMetadata(metadata, .{
             .appearance = .{},
             .skin_key = 0,
             .absorption_key = if (packet.layoutProtocol() >= 773) 17 else 15,
             .look = look,
             .swirl = swirl,
-        }))).finish();
+        });
     }
 
-    fn writeLookMetadata(packet: wire_1_21_5.entityMetadata.Writer, value: FlagMetadata) !wire_1_21_5.entityMetadata.Writer.Done {
-        var entries = try packet.value(3);
+    fn writeLookMetadata(packet: packets.Returned(wire_1_21_5.play.toClient.packet_set_entity_data.Writer.id), value: FlagMetadata) ![]u8 {
+        var entries = try packet.packedItems(3);
         try entries.advance(try packets.nested(.{entity_sync.writeSwirlEntry}).write((try entries.next()).?, value.swirl));
         try entries.advance(try packets.nested(.{writeAmbienceEntry}).write((try entries.next()).?, value.look.ambient));
         try entries.advance(try packets.nested(.{writeAbsorptionEntry}).write((try entries.next()).?, value));
-        return entries.finish();
+        return (try entries.finish()).finish();
     }
 
     const Swirl = entity_sync.Swirl;
@@ -1218,9 +1207,9 @@ pub const Replication = struct {
 
     /// The flags, pose, living flags and skin layers, then, once the player's effects showed
     /// anything, LivingEntity's effect particles and ambience and Player's absorption.
-    fn writeFlagMetadata(packet: wire_1_21_5.entityMetadata.Writer, value: FlagMetadata) !wire_1_21_5.entityMetadata.Writer.Done {
+    fn writeFlagMetadata(packet: packets.Returned(wire_1_21_5.play.toClient.packet_set_entity_data.Writer.id), value: FlagMetadata) ![]u8 {
         const effects = value.look.revision != 0;
-        var entries = try packet.value(if (effects) 7 else 4);
+        var entries = try packet.packedItems(if (effects) 7 else 4);
         try entries.advance(try packets.nested(.{writeFlagEntry}).write((try entries.next()).?, value.appearance.flags));
         try entries.advance(try packets.nested(.{writePoseEntry}).write((try entries.next()).?, value.appearance.flags));
         try entries.advance(try packets.nested(.{writeLivingEntry}).write((try entries.next()).?, value.appearance.living));
@@ -1230,39 +1219,39 @@ pub const Replication = struct {
             try entries.advance(try packets.nested(.{writeAmbienceEntry}).write((try entries.next()).?, value.look.ambient));
             try entries.advance(try packets.nested(.{writeAbsorptionEntry}).write((try entries.next()).?, value));
         }
-        return entries.finish();
+        return (try entries.finish()).finish();
     }
 
-    const AmbienceEntry = wire_1_21_5.entityMetadataEntry.cases.value.boolean.Writer;
-    const AbsorptionEntry = wire_1_21_5.entityMetadataEntry.cases.value.float.Writer;
+    const AmbienceEntry = wire_1_21_5.DataValue.cases.value.boolean.Writer;
+    const AbsorptionEntry = wire_1_21_5.DataValue.cases.value.float.Writer;
 
     /// LivingEntity.DATA_EFFECT_AMBIENCE_ID, 11 in every release.
     fn writeAmbienceEntry(packet: AmbienceEntry, ambient: bool) !AmbienceEntry.Done {
-        return (try (try packet.key(11)).type()).value(ambient);
+        return (try (try packet.id(11)).serializer()).value(ambient);
     }
 
     fn writeAbsorptionEntry(packet: AbsorptionEntry, value: FlagMetadata) !AbsorptionEntry.Done {
-        return (try (try packet.key(value.absorption_key)).type()).value(value.look.absorption);
+        return (try (try packet.id(@bitCast(value.absorption_key))).serializer()).value(value.look.absorption);
     }
 
     fn writeSkinEntry(packet: FlagEntry, value: FlagMetadata) !FlagEntry.Done {
-        return (try (try packet.key(value.skin_key)).type()).value(@bitCast(value.appearance.skin_parts));
+        return (try (try packet.id(@bitCast(value.skin_key))).serializer()).value(@bitCast(value.appearance.skin_parts));
     }
 
-    const FlagEntry = wire_1_21_5.entityMetadataEntry.cases.value.byte.Writer;
-    const PoseEntry = wire_1_21_5.entityMetadataEntry.cases.value.pose.Writer;
+    const FlagEntry = wire_1_21_5.DataValue.cases.value.byte.Writer;
+    const PoseEntry = wire_1_21_5.DataValue.cases.value.pose.Writer;
 
     fn writeFlagEntry(packet: FlagEntry, flags: minecraft.EntityFlags) !FlagEntry.Done {
-        return (try (try packet.key(0)).type()).value(@bitCast(flags));
+        return (try (try packet.id(0)).serializer()).value(@bitCast(flags));
     }
 
     /// LivingEntity.DATA_LIVING_ENTITY_FLAGS, the first living entity field in every release.
     fn writeLivingEntry(packet: FlagEntry, flags: minecraft.LivingFlags) !FlagEntry.Done {
-        return (try (try packet.key(8)).type()).value(@bitCast(flags));
+        return (try (try packet.id(8)).serializer()).value(@bitCast(flags));
     }
 
     fn writePoseEntry(packet: PoseEntry, flags: minecraft.EntityFlags) !PoseEntry.Done {
-        return (try (try packet.key(6)).type()).value(if (flags.sneaking) 5 else 0);
+        return (try (try packet.id(6)).serializer()).value(if (flags.sneaking) 5 else 0);
     }
 };
 
@@ -1416,9 +1405,9 @@ test "players update every second tick with the movement that changed" {
             var seen: Seen = .{};
             while (endpoint.take()) |packet| {
                 const id = (Client.readHeader(packet.bytes) catch unreachable).id;
-                if (id == Client.packetId(.rel_entity_move)) seen.shift += 1;
-                if (id == Client.packetId(.entity_look)) seen.look += 1;
-                if (id == Client.packetId(.entity_move_look)) seen.both += 1;
+                if (id == Client.packetId(.move_entity_pos)) seen.shift += 1;
+                if (id == Client.packetId(.move_entity_rot)) seen.look += 1;
+                if (id == Client.packetId(.move_entity_pos_rot)) seen.both += 1;
             }
             return seen;
         }
@@ -1491,7 +1480,7 @@ test "a teleport within the world spawns nobody again, for the one teleported or
                     var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
                     while (pieces.next()) |bytes| {
                         const id = (try Client.readHeader(bytes)).id;
-                        const row: usize = if (id == Client.packetId(.spawn_entity)) 0 else if (id == Client.packetId(.entity_destroy)) 1 else continue;
+                        const row: usize = if (id == Client.packetId(.add_entity)) 0 else if (id == Client.packetId(.remove_entities)) 1 else continue;
                         var each = packet.recipients.iterator();
                         while (each.next()) |handle| sent[row][handle.index] += 1;
                     }

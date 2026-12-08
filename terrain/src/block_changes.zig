@@ -172,16 +172,16 @@ pub const BlockChanges = struct {
         }
     }
 
-    fn writeBlock(packet: wire_1_21_5.play.toClient.packet_block_change.Writer, registry: packets.Registry, position: chunks.Position, state: u16) ![]u8 {
+    fn writeBlock(packet: wire_1_21_5.play.toClient.packet_block_update.Writer, registry: packets.Registry, position: chunks.Position, state: u16) ![]u8 {
         const mapped = registry.blockState(@intCast(state)) catch return error.UnsupportedBlock;
-        return (try (try packet.location(.{ .x = position.x, .y = @intCast(position.y), .z = position.z })).type(@intCast(mapped))).finish();
+        return (try (try packet.pos(.{ .x = position.x, .y = @intCast(position.y), .z = position.z })).blockState(@intCast(mapped))).finish();
     }
 
-    fn writeSection(packet: wire_1_21_5.play.toClient.packet_multi_block_change.Writer, registry: packets.Registry, section: chunks.Section, view: world_blocks_module.world_blocks.View, mask: *const [64]u64) ![]u8 {
+    fn writeSection(packet: wire_1_21_5.play.toClient.packet_section_blocks_update.Writer, registry: packets.Registry, section: chunks.Section, view: world_blocks_module.world_blocks.View, mask: *const [64]u64) ![]u8 {
         var count: u32 = 0;
         for (mask) |bits| count += @popCount(bits);
-        const positioned = try packet.chunkCoordinates(.{ .x = section.x, .z = section.z, .y = section.y });
-        var records = try positioned.records(count);
+        const positioned = try packet.sectionPos(.{ .x = @intCast(section.x), .z = @intCast(section.z), .y = @intCast(section.y) });
+        var records = try positioned.positions(count);
         for (mask, 0..) |word, index| {
             var bits = word;
             while (bits != 0) : (bits &= bits - 1) {
@@ -196,8 +196,8 @@ pub const BlockChanges = struct {
         return (try records.finish()).finish();
     }
 
-    fn writeAcknowledgment(packet: wire_1_21_5.play.toClient.packet_acknowledge_player_digging.Writer, sequence: i32) ![]u8 {
-        return (try packet.sequenceId(sequence)).finish();
+    fn writeAcknowledgment(packet: wire_1_21_5.play.toClient.packet_block_changed_ack.Writer, sequence: i32) ![]u8 {
+        return (try packet.sequence(sequence)).finish();
     }
 };
 

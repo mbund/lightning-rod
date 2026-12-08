@@ -241,7 +241,7 @@ test "configuration offers vanilla's pack and leaves out the data of entries a c
         for ([_]bool{ true, false }) |holds| {
             var state: Plugin.SessionConfigurationState = .{};
             const flags = try plugin.onConfiguration(scope, &state, .begin, &output);
-            try std.testing.expectEqual(Version.Protocol.configuration.toClient.packetId(.feature_flags), (try Version.Protocol.configuration.toClient.readHeader(flags.send)).id);
+            try std.testing.expectEqual(Version.Protocol.configuration.toClient.packetId(.update_enabled_features), (try Version.Protocol.configuration.toClient.readHeader(flags.send)).id);
             const offer = try plugin.onConfiguration(scope, &state, .poll, &output);
             const header = try Version.Protocol.configuration.toClient.readHeader(offer.send);
             try std.testing.expectEqual(Version.Protocol.configuration.toClient.packetId(.select_known_packs), header.id);

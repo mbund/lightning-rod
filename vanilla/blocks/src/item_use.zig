@@ -22,10 +22,9 @@ pub const ItemUse = struct {
     fn onUse(self: *ItemUse, handle: sessions.Handle, packet: wire.play.toServer.packet_use_item.Reader) !void {
         const hand, const a = try packet.hand();
         const sequence, const b = try a.sequence();
-        var rotation = try b.rotation();
-        const yaw, const c = try (try rotation.begin()).x();
-        const pitch, const d = try c.y();
-        try (try rotation.advance(d)).finish();
+        const yaw, const c = try b.yRot();
+        const pitch, const d = try c.xRot();
+        try d.finish();
         if (!std.math.isFinite(yaw) or !std.math.isFinite(pitch) or hand < 0 or hand > 1 or sequence < 0) return error.InvalidPacket;
         var player = self.deps.players.records[handle.index];
         if (player.stage != .ready) return;

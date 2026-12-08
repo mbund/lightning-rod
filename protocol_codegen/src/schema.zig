@@ -264,8 +264,10 @@ pub const Graph = struct {
         } else if (std.mem.eql(u8, constructor, "bitfield") or std.mem.eql(u8, constructor, "bitflags")) {
             node.kind = .scalar;
             const flags = std.mem.eql(u8, constructor, "bitflags");
-            node.codec = if (flags) try string(try get(options, "type")) else "packed_bits";
-            const members = try array(if (flags) try get(options, "flags") else options);
+            // A bitfield in an integer codec names it: `{"type": codec, "fields": members}`.
+            const typed = !flags and options == .object;
+            node.codec = if (flags or typed) try string(try get(options, "type")) else "packed_bits";
+            const members = try array(if (flags) try get(options, "flags") else if (typed) try get(options, "fields") else options);
             node.members = try self.allocator.alloc(Member, members.len);
             var total: u8 = 0;
 

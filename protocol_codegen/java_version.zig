@@ -3,15 +3,11 @@ const Codegen = @import("codegen.zig").Codegen;
 
 pub const JavaVersion = struct {
     minecraft_version: []const u8,
-    schema_version: []const u8,
     canonical_version: []const u8,
-    data_dependency: []const u8 = "minecraft_data",
-    schema_input: ?std.Build.LazyPath = null,
 
     pub fn add(self: JavaVersion, b: *std.Build) *std.Build.Module {
         const target = b.standardTargetOptions(.{});
         const optimize = b.standardOptimizeOption(.{});
-        const data = b.dependency(self.data_dependency, .{});
         const gameplay = b.dependency("game_data", .{ .target = target, .optimize = optimize });
         const java = b.dependency("minecraft_java", .{ .target = target, .optimize = optimize });
         const support = b.dependency("encoding", .{ .target = target, .optimize = optimize }).module("encoding");
@@ -21,14 +17,14 @@ pub const JavaVersion = struct {
             .optimize = optimize,
             .support = support,
         });
-        const schema_data = Codegen.Data.init(b, data.path(""), self.schema_version);
-        const registry_data = Codegen.Data.init(b, data.path(""), self.minecraft_version);
         const snapshotter = b.dependency("registry_snapshotter", .{ .@"minecraft-version" = self.minecraft_version });
         const snapshot = snapshotter.namedLazyPath("snapshot");
-        const schema = if (self.schema_input == null and std.mem.eql(u8, self.minecraft_version, self.canonical_version))
+        // The packets as the release's own encoders write them, extracted with its registries.
+        const protocol = snapshotter.namedLazyPath("protocol");
+        const schema = if (std.mem.eql(u8, self.minecraft_version, self.canonical_version))
             gameplay.module("schema")
         else
-            generator.schema(.{ .input = self.schema_input orelse schema_data.path(b, "protocol.json"), .version = registry_data.path(b, "version.json"), .output = "schema.zig" });
+            generator.schema(.{ .input = protocol, .output = "schema.zig" });
         const registry = if (std.mem.eql(u8, self.minecraft_version, self.canonical_version))
             gameplay.module("registry")
         else

@@ -209,8 +209,8 @@ pub const PlayerChat = struct {
             .tracked_capacity = tracked_capacity,
             .messages = messages,
         };
-        if (config.chat_input) try deps.input.on(.chat_message, self, onChat);
-        try deps.input.on(.message_acknowledgement, self, onAcknowledgement);
+        if (config.chat_input) try deps.input.on(.chat, self, onChat);
+        try deps.input.on(.chat_ack, self, onAcknowledgement);
         try deps.players.observePresence(PlayerChat, self, onPresence);
         return self;
     }
@@ -449,8 +449,8 @@ pub const PlayerChat = struct {
 
     // Input -----------------------------------------------------------------------------------
 
-    fn onAcknowledgement(self: *PlayerChat, handle: sessions.Handle, body: wire.play.toServer.packet_message_acknowledgement.Reader) !void {
-        const count, _ = body.count() catch return error.InvalidPacket;
+    fn onAcknowledgement(self: *PlayerChat, handle: sessions.Handle, body: wire.play.toServer.packet_chat_ack.Reader) !void {
+        const count, _ = body.offset() catch return error.InvalidPacket;
         if (self.current(handle) == null) return;
         self.applyOffset(handle.index, count) catch {
             if (!self.synced(handle.index)) return;
@@ -458,9 +458,9 @@ pub const PlayerChat = struct {
         };
     }
 
-    fn onChat(self: *PlayerChat, handle: sessions.Handle, body: wire.play.toServer.packet_chat_message.Reader) !void {
+    fn onChat(self: *PlayerChat, handle: sessions.Handle, body: wire.play.toServer.packet_chat.Reader) !void {
         const text, const a = body.message() catch return error.InvalidPacket;
-        const timestamp, const b = a.timestamp() catch return error.InvalidPacket;
+        const timestamp, const b = a.timeStamp() catch return error.InvalidPacket;
         const salt, const c = b.salt() catch return error.InvalidPacket;
         var signature_field = c.signature() catch return error.InvalidPacket;
         var signature: ?Signature = null;
@@ -870,23 +870,31 @@ pub const PlayerChat = struct {
     fn writePlayerChat(packet: wire.play.toClient.packet_player_chat.Writer, outgoing: *const Outgoing) ![]u8 {
         const message = outgoing.message;
         const kept = outgoing.chat.kept;
-        const a = try (try (try packet.globalIndex(outgoing.global_index)).senderUuid(message.sender)).index(message.index);
+        const a = try (try (try packet.globalIndex(outgoing.global_index)).sender(message.sender)).index(message.index);
         var signature = try a.signature();
         const present = try signature.begin();
         const b = try signature.advance(if (message.signature == none) try present.none() else try present.some(&kept[message.signature].bytes));
-        const c = try (try (try b.plainMessage(message.text[0..message.text_len])).timestamp(message.timestamp)).salt(message.salt);
-        var previous = try c.previousMessages();
-        const d = try previous.advance(try minecraft_packets.nested(.{writePrevious}).write(try previous.begin(), outgoing));
-        var unsigned = try d.unsignedChatContent();
+        const c = try (try (try b.content(message.text[0..message.text_len])).timeStamp(message.timestamp)).salt(message.salt);
+        // The acknowledged messages: by their position in the recipient's cache, else their signature.
+        var seen = try c.lastSeen(message.last_seen_count);
+        for (message.last_seen[0..message.last_seen_count], outgoing.packed_seen) |slot, position| {
+            const entry = (try seen.next()).?;
+            var full = try (try entry.id(if (position) |found| @intCast(found + 1) else 0)).fullSignature();
+            const value = try full.begin();
+            try seen.advance(try full.advance(if (position != null) try value.case_default() else try value.case_0(&outgoing.chat.kept[slot].bytes)));
+        }
+        const d = try seen.finish();
+        var unsigned = try d.unsignedContent();
         const unsigned_value = try unsigned.begin();
         const e = try unsigned.advance(if (message.content_len == 0) try unsigned_value.none() else try unsigned_value.some(message.content[0..message.content_len]));
-        const f = try e.filterType(0);
-        var mask = try f.filterTypeMask();
+        const f = try e.type(0);
+        var mask = try f.filterMaskMask();
         const g = try mask.advance(try (try mask.begin()).case_default());
-        var holder = try g.type();
-        const h = try holder.advance(try minecraft_packets.nested(.{writeChatType}).write(try holder.begin(), outgoing.chat_type));
-        const i = try h.networkName(message.name[0..message.name_len]);
-        var target = try i.networkTargetName();
+        var holder = try g.chatType();
+        // A chat type by its registry id, which the holder writes one past, zero meaning one inline.
+        const h = try holder.advance(try (try holder.begin()).id(outgoing.chat_type + 1));
+        const i = try h.name(message.name[0..message.name_len]);
+        var target = try i.targetName();
         const target_value = try target.begin();
         const done = try target.advance(if (message.target_len == 0) try target_value.none() else try target_value.some(message.target[0..message.target_len]));
         const bytes = done.finish();
@@ -894,25 +902,6 @@ pub const PlayerChat = struct {
         return bytes;
     }
 
-    /// A chat type by its registry id, which the holder writes one past, zero meaning one inline.
-    fn writeChatType(packet: wire.play.toClient.ChatTypesHolder.Writer, registry_id: i32) !wire.play.toClient.ChatTypesHolder.Writer.Done {
-        return packet.chatType(registry_id + 1);
-    }
-
-    /// What the message acknowledges: the position in the recipient's cache of each signature it
-    /// has, after one, and in full each it lacks.
-    fn writePrevious(packet: wire.previousMessages.Writer, outgoing: *const Outgoing) !wire.previousMessages.Writer.Done {
-        const message = outgoing.message;
-        var list = try packet.value(message.last_seen_count);
-        for (message.last_seen[0..message.last_seen_count], outgoing.packed_seen) |slot, position| {
-            const entry = (try list.next()).?;
-            const numbered = try entry.id(if (position) |found| @intCast(found + 1) else 0);
-            var full = try numbered.signature();
-            const value = try full.begin();
-            try list.advance(try full.advance(if (position != null) try value.case_default() else try value.case_0(&outgoing.chat.kept[slot].bytes)));
-        }
-        return list.finish();
-    }
 };
 
 const testing = std.testing;

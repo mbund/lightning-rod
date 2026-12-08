@@ -52,18 +52,18 @@ pub const Placement = struct {
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Placement {
         const self = try allocator.create(Placement);
         self.* = .{ .deps = deps };
-        try deps.input.on(.block_place, self, onPlace);
+        try deps.input.on(.use_item_on, self, onPlace);
         return self;
     }
 
-    fn onPlace(self: *Placement, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_block_place.Reader) !void {
+    fn onPlace(self: *Placement, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_use_item_on.Reader) !void {
         const hand, const a = body.hand() catch return error.InvalidPacket;
-        const target_position, const b = a.location() catch return error.InvalidPacket;
+        const target_position, const b = a.blockPos() catch return error.InvalidPacket;
         const face, const c = b.direction() catch return error.InvalidPacket;
-        const cursor_x, const d = c.cursorX() catch return error.InvalidPacket;
-        const cursor_y, const e = d.cursorY() catch return error.InvalidPacket;
-        const cursor_z, const f = e.cursorZ() catch return error.InvalidPacket;
-        const inside, const g = f.insideBlock() catch return error.InvalidPacket;
+        const cursor_x, const d = c.x() catch return error.InvalidPacket;
+        const cursor_y, const e = d.y() catch return error.InvalidPacket;
+        const cursor_z, const f = e.z() catch return error.InvalidPacket;
+        const inside, const g = f.inside() catch return error.InvalidPacket;
         const border, const h = g.worldBorderHit() catch return error.InvalidPacket;
         const sequence, const done = h.sequence() catch return error.InvalidPacket;
         done.finish() catch return error.InvalidPacket;

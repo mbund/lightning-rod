@@ -21,15 +21,15 @@ pub const Status = struct {
             return error.InvalidStatusConfiguration;
         const self = try allocator.create(Status);
         self.* = .{ .configuration = configuration };
-        try deps.input.status.on(.ping_start, self, onRequest);
-        try deps.input.status.on(.ping, self, onPing);
+        try deps.input.status.on(.status_request, self, onRequest);
+        try deps.input.status.on(.ping_request, self, onPing);
         return self;
     }
 
     fn onRequest(
         self: *Status,
         request: sessions.StatusRequest,
-        packet: wire_1_21_5.status.toServer.packet_ping_start.Reader,
+        packet: wire_1_21_5.status.toServer.packet_status_request.Reader,
         output: []u8,
     ) ![]const u8 {
         try packet.finish();
@@ -50,7 +50,7 @@ pub const Status = struct {
     fn onPing(
         _: *Status,
         request: sessions.StatusRequest,
-        packet: wire_1_21_5.status.toServer.packet_ping.Reader,
+        packet: wire_1_21_5.status.toServer.packet_ping_request.Reader,
         output: []u8,
     ) ![]const u8 {
         const time, const done = try packet.time();
@@ -58,11 +58,11 @@ pub const Status = struct {
         return sessions.packet_api.encodeFor(protocols.implementations, writePing, request.protocol, output, .{time});
     }
 
-    fn writeResponse(packet: wire_1_21_5.status.toClient.packet_server_info.Writer, json: []const u8) ![]u8 {
-        return (try packet.response(json)).finish();
+    fn writeResponse(packet: wire_1_21_5.status.toClient.packet_status_response.Writer, json: []const u8) ![]u8 {
+        return (try packet.status(json)).finish();
     }
 
-    fn writePing(packet: wire_1_21_5.status.toClient.packet_ping.Writer, time: i64) ![]u8 {
+    fn writePing(packet: wire_1_21_5.status.toClient.packet_pong_response.Writer, time: i64) ![]u8 {
         return (try packet.time(time)).finish();
     }
 };

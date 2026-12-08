@@ -104,7 +104,7 @@ pub const StormStick = struct {
         }
     }
 
-    fn remove(packet: wire.play.toClient.packet_entity_destroy.Writer, network_id: i32) ![]u8 {
+    fn remove(packet: wire.play.toClient.packet_remove_entities.Writer, network_id: i32) ![]u8 {
         return (try (try (try packet.entityIds(1)).element(network_id)).finish()).finish();
     }
 };

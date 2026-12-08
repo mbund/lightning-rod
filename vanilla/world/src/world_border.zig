@@ -429,45 +429,45 @@ pub const WorldBorder = struct {
     const writeLerp = .{ writeLerp_1_21_5, writeLerp_1_21_11 };
     const writeWarningTime = .{ writeWarningTime_1_21_5, writeWarningTime_1_21_11 };
 
-    fn writeInitialize_1_21_5(packet: wire_1_21_5.play.toClient.packet_initialize_world_border.Writer, value: Shape) ![]u8 {
-        const located = try (try packet.x(value.center_x)).z(value.center_z);
-        const sized = try (try located.oldDiameter(value.size)).newDiameter(value.target);
-        const timed = try (try sized.speed(value.milliseconds())).portalTeleportBoundary(@intFromFloat(max_radius));
+    fn writeInitialize_1_21_5(packet: wire_1_21_5.play.toClient.packet_initialize_border.Writer, value: Shape) ![]u8 {
+        const located = try (try packet.newCenterX(value.center_x)).newCenterZ(value.center_z);
+        const sized = try (try located.oldSize(value.size)).newSize(value.target);
+        const timed = try (try sized.lerpTime(value.milliseconds())).newAbsoluteMaxSize(@intFromFloat(max_radius));
         return (try (try timed.warningBlocks(value.warning_blocks)).warningTime(value.warning_time)).finish();
     }
 
-    fn writeInitialize_1_21_11(packet: wire_1_21_11.play.toClient.packet_initialize_world_border.Writer, value: Shape) ![]u8 {
-        const located = try (try packet.x(value.center_x)).z(value.center_z);
-        const sized = try (try located.oldDiameter(value.size)).newDiameter(value.target);
-        const timed = try (try sized.speed(value.ticks())).portalTeleportBoundary(@intFromFloat(max_radius));
+    fn writeInitialize_1_21_11(packet: wire_1_21_11.play.toClient.packet_initialize_border.Writer, value: Shape) ![]u8 {
+        const located = try (try packet.newCenterX(value.center_x)).newCenterZ(value.center_z);
+        const sized = try (try located.oldSize(value.size)).newSize(value.target);
+        const timed = try (try sized.lerpTime(value.ticks())).newAbsoluteMaxSize(@intFromFloat(max_radius));
         return (try (try timed.warningBlocks(value.warning_blocks)).warningTime(value.warningTicks())).finish();
     }
 
-    fn writeCenter(packet: wire_1_21_5.play.toClient.packet_world_border_center.Writer, value: Shape) ![]u8 {
-        return (try (try packet.x(value.center_x)).z(value.center_z)).finish();
+    fn writeCenter(packet: wire_1_21_5.play.toClient.packet_set_border_center.Writer, value: Shape) ![]u8 {
+        return (try (try packet.newCenterX(value.center_x)).newCenterZ(value.center_z)).finish();
     }
 
-    fn writeLerp_1_21_5(packet: wire_1_21_5.play.toClient.packet_world_border_lerp_size.Writer, value: Shape) ![]u8 {
-        return (try (try (try packet.oldDiameter(value.size)).newDiameter(value.target)).speed(value.milliseconds())).finish();
+    fn writeLerp_1_21_5(packet: wire_1_21_5.play.toClient.packet_set_border_lerp_size.Writer, value: Shape) ![]u8 {
+        return (try (try (try packet.oldSize(value.size)).newSize(value.target)).lerpTime(value.milliseconds())).finish();
     }
 
-    fn writeLerp_1_21_11(packet: wire_1_21_11.play.toClient.packet_world_border_lerp_size.Writer, value: Shape) ![]u8 {
-        return (try (try (try packet.oldDiameter(value.size)).newDiameter(value.target)).speed(value.ticks())).finish();
+    fn writeLerp_1_21_11(packet: wire_1_21_11.play.toClient.packet_set_border_lerp_size.Writer, value: Shape) ![]u8 {
+        return (try (try (try packet.oldSize(value.size)).newSize(value.target)).lerpTime(value.ticks())).finish();
     }
 
-    fn writeSize(packet: wire_1_21_5.play.toClient.packet_world_border_size.Writer, value: Shape) ![]u8 {
-        return (try packet.diameter(value.size)).finish();
+    fn writeSize(packet: wire_1_21_5.play.toClient.packet_set_border_size.Writer, value: Shape) ![]u8 {
+        return (try packet.size(value.size)).finish();
     }
 
-    fn writeWarningTime_1_21_5(packet: wire_1_21_5.play.toClient.packet_world_border_warning_delay.Writer, value: Shape) ![]u8 {
-        return (try packet.warningTime(value.warning_time)).finish();
+    fn writeWarningTime_1_21_5(packet: wire_1_21_5.play.toClient.packet_set_border_warning_delay.Writer, value: Shape) ![]u8 {
+        return (try packet.warningDelay(value.warning_time)).finish();
     }
 
-    fn writeWarningTime_1_21_11(packet: wire_1_21_11.play.toClient.packet_world_border_warning_delay.Writer, value: Shape) ![]u8 {
-        return (try packet.warningTime(value.warningTicks())).finish();
+    fn writeWarningTime_1_21_11(packet: wire_1_21_11.play.toClient.packet_set_border_warning_delay.Writer, value: Shape) ![]u8 {
+        return (try packet.warningDelay(value.warningTicks())).finish();
     }
 
-    fn writeWarningBlocks(packet: wire_1_21_5.play.toClient.packet_world_border_warning_reach.Writer, value: Shape) ![]u8 {
+    fn writeWarningBlocks(packet: wire_1_21_5.play.toClient.packet_set_border_warning_distance.Writer, value: Shape) ![]u8 {
         return (try packet.warningBlocks(value.warning_blocks)).finish();
     }
 

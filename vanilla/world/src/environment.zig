@@ -160,7 +160,7 @@ pub const Environment = struct {
                         targets[count] = .{ .handle = handle, .protocol = player.protocol };
                         count += 1;
                     }
-                    // Java's event IDs are 1 = stop rain and 2 = start rain, despite Prismarine's reversed labels.
+                    // The client stops rain on event 1 and starts it on event 2.
                     const reason: u8 = switch (stage) {
                         0, 3 => 7,
                         1, 4 => 8,
@@ -202,15 +202,15 @@ pub const Environment = struct {
         if (time.daylight_cycle) time.day_time +%= 1;
     }
 
-    fn writeTime(packet: wire_1_21_5.play.toClient.packet_update_time.Writer, time: *const Time, _: *const sessions.Protocol) ![]u8 {
-        return (try (try (try packet.age(time.game_time)).time(time.day_time)).tickDayTime(time.daylight_cycle)).finish();
+    fn writeTime(packet: wire_1_21_5.play.toClient.packet_set_time.Writer, time: *const Time, _: *const sessions.Protocol) ![]u8 {
+        return (try (try (try packet.gameTime(time.game_time)).dayTime(time.day_time)).tickDayTime(time.daylight_cycle)).finish();
     }
 
-    fn writeClocks(packet: wire_26_1.play.toClient.packet_update_time.Writer, time: *const Time, protocol: *const sessions.Protocol) ![]u8 {
-        var clocks = try (try packet.age(time.game_time)).clockUpdates(2);
+    fn writeClocks(packet: wire_26_1.play.toClient.packet_set_time.Writer, time: *const Time, protocol: *const sessions.Protocol) ![]u8 {
+        var clocks = try (try packet.gameTime(time.game_time)).clockUpdates(2);
         for ([_][]const u8{ "minecraft:overworld", "minecraft:the_end" }) |name| {
             const entry = (try clocks.next()).?;
-            const clock = try entry.id(try protocol.registryId("minecraft:world_clock", name));
+            const clock = try entry.key(try protocol.registryId("minecraft:world_clock", name));
             const ticks = try clock.totalTicks(time.day_time);
             const fraction = try ticks.partialTick(0);
             try clocks.advance(try fraction.rate(if (time.daylight_cycle) 1 else 0));
@@ -218,7 +218,7 @@ pub const Environment = struct {
         return (try clocks.finish()).finish();
     }
 
-    fn writeWeather(packet: wire_1_21_5.play.toClient.packet_game_state_change.Writer, reason: u8, value: f32) ![]u8 {
-        return (try (try packet.reason(reason)).gameMode(value)).finish();
+    fn writeWeather(packet: wire_1_21_5.play.toClient.packet_game_event.Writer, reason: u8, value: f32) ![]u8 {
+        return (try (try packet.id(@bitCast(reason))).param(value)).finish();
     }
 };

@@ -626,13 +626,13 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         player_states.records[index] = .{ .uuid = player.uuid, .gamemode = if (options.survival) .survival else .creative };
         player.name[0] = 'p';
         for (0..2) |phase| {
-            const packet = try Protocol.play.toServer.write(&buffers[phase][index]).position_look();
+            const packet = try Protocol.play.toServer.write(&buffers[phase][index]).move_player_pos_rot();
             const x = try packet.x(player.position.x + @as(f64, @floatFromInt(phase)) * 0.125);
             const y = try x.y(player.position.y);
             const z = try y.z(player.position.z);
-            const yaw = try z.yaw(@as(f32, @floatFromInt(phase)) * 5);
-            const pitch = try yaw.pitch(0);
-            payloads[phase][index][0] = (try pitch.flags(.{ .onGround = true, .hasHorizontalCollision = false })).finish();
+            const yaw = try z.yRot(@as(f32, @floatFromInt(phase)) * 5);
+            const pitch = try yaw.xRot(0);
+            payloads[phase][index][0] = (try pitch.value(.{ .onGround = true, .horizontalCollision = false })).finish();
         }
     }
     try players.rebuildIndexes();

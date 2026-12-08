@@ -35,7 +35,7 @@ pub const LoginCompression = struct {
         }
     }
 
-    fn writeCompression(packet: wire_1_21_5.login.toClient.packet_compress.Writer, threshold: i32) ![]u8 {
-        return (try packet.threshold(threshold)).finish();
+    fn writeCompression(packet: wire_1_21_5.login.toClient.packet_login_compression.Writer, threshold: i32) ![]u8 {
+        return (try packet.compressionThreshold(threshold)).finish();
     }
 };

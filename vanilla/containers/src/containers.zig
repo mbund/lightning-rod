@@ -1052,7 +1052,7 @@ pub const Containers = struct {
     }
 };
 
-fn writeOpen(packet: wire.play.toClient.packet_open_window.Writer, window: i32, kind: i32, title: []const u8) ![]u8 {
+fn writeOpen(packet: wire.play.toClient.packet_open_screen.Writer, window: i32, kind: i32, title: []const u8) ![]u8 {
     var bytes: [96]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&bytes);
     try writer.writeAll(&.{ 10, 8, 0, 9 });
@@ -1060,15 +1060,15 @@ fn writeOpen(packet: wire.play.toClient.packet_open_window.Writer, window: i32, 
     try writer.writeInt(u16, @intCast(title.len), .big);
     try writer.writeAll(title);
     try writer.writeByte(0);
-    return (try (try (try packet.windowId(window)).inventoryType(kind)).windowTitle(writer.buffered())).finish();
+    return (try (try (try packet.containerId(window)).type(kind)).title(writer.buffered())).finish();
 }
 
-fn writeClose(packet: wire.play.toClient.packet_close_window.Writer, window: i32) ![]u8 {
-    return (try packet.windowId(window)).finish();
+fn writeClose(packet: wire.play.toClient.packet_container_close.Writer, window: i32) ![]u8 {
+    return (try packet.containerId(window)).finish();
 }
 
-fn writeProperty(packet: wire.play.toClient.packet_craft_progress_bar.Writer, window: i32, property: i16, value: i16) ![]u8 {
-    return (try (try (try packet.windowId(window)).property(property)).value(value)).finish();
+fn writeProperty(packet: wire.play.toClient.packet_container_set_data.Writer, window: i32, property: i16, value: i16) ![]u8 {
+    return (try (try (try packet.containerId(window)).id(property)).value(value)).finish();
 }
 
 pub const Persistence = struct {

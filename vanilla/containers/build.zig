@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     inline for (.{ "world_blocks", "domains", "chunks", "commands", "game_data", "inventories", "lightning_rod", "metrics", "minecraft_model", "minecraft_packets", "players", "records", "sessions", "storage", "ticks", "vanilla_blocks", "vanilla_bodies", "vanilla_content", "vanilla_crafting", "vanilla_inventory", "vanilla_item_entities", "vanilla_items", "vanilla_player", "vanilla_survival" }) |name|
         module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     module.addImport("wire_1_21_5", b.dependency("protocol_1_21_5", .{ .target = target, .optimize = optimize }).module("wire"));
+    module.addImport("wire_26_1", b.dependency("protocol_26_1", .{ .target = target, .optimize = optimize }).module("wire"));
 
     // Standalone development selects every supported release, as a server does by default,
     // so encodings that differ between releases are always compiled and tested. Consumers
