@@ -43,7 +43,7 @@ fn packetPrefix(packet: sessions.Service.Taken) ![]const u8 {
     return prefix_bytes[0..length];
 }
 
-fn encryptPacket(ciphers: []minecraft_java.Wire, source: []const u8, output: []u8, recipients: sessions.Recipients, timer: metrics.Timer, digest: *std.hash.Wyhash) void {
+fn encryptPacket(ciphers: []minecraft_java.Wire, source: []const u8, output: []u8, recipients: sessions.Service.TakenRecipients, timer: metrics.Timer, digest: *std.hash.Wyhash) void {
     var selected = recipients.iterator();
     const stride = output.len / @min(ciphers.len, minecraft_java.Wire.encryption_batch_size);
     std.debug.assert(source.len <= stride);
@@ -1016,6 +1016,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     defer if (compression) |*workspace| workspace.deinit();
     const compressed = try allocator.alloc(u8, (1 << 21) + sessions.shared_headroom);
     const decoded = try allocator.alloc(u8, compressed.len);
+    const framing = try allocator.alloc(u8, compressed.len);
     const encrypted = try allocator.alloc(u8, if (workload.encryption) compressed.len * @min(count, minecraft_java.Wire.encryption_batch_size) else 0);
     const ciphers = try allocator.alloc(minecraft_java.Wire, if (workload.encryption) count else 0);
     for (ciphers, 0..) |*cipher, index| {
@@ -1213,6 +1214,10 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     while (!complete) {
         passes += 1;
         if (passes > 100000 * count) return error.StreamingStalled;
+        // Columns are paced by the tick, as clients ask for them.
+        service.beginTick();
+        streaming.endTick(true);
+        service.endTick(true);
         if (!retain_lighting) streaming.deps.lighting.tiles.solved = null;
         {
             const timing = terrain_cpu.start();
@@ -1234,7 +1239,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                 const frame = frame: {
                     const timing = compression_cpu.start();
                     defer timing.end();
-                    break :frame if (packet.meta.decoded == 0) try compression.?.encode(service.output.framingStorage(packet), packet.bytes.len, 256, compressed) else try compression.?.prepared(service.output.framingStorage(packet), packet.bytes.len, packet.meta.decoded, 256, compressed);
+                    break :frame if (packet.meta.decoded == 0) try compression.?.encode(framingStorage(framing, packet.bytes), packet.bytes.len, 256, compressed) else try compression.?.prepared(framingStorage(framing, packet.bytes), packet.bytes.len, packet.meta.decoded, 256, compressed);
                 };
                 wire_bytes += frame.len;
                 if (corpus_writer) |*writer| {
@@ -1317,7 +1322,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
     var output = std.Io.File.stdout().writerStreaming(io, &output_buffer);
     if (streaming_options.corpus) |output_path| try output.interface.print("Packet corpus: {s}. Capture I/O is included in pipeline timings.\n", .{output_path});
     try output.interface.writeAll("Native world streaming with protocol compression, excluding sockets and client rendering\nocclusion chunks   CPU_ms   wall_ms  packet_MiB wire_MiB  pipeline_MiB  decoded  batches  relights  visits  sweep_batches columns sweeps occluded section_builds change_lookups packet_hash\n");
-    try output.interface.print("players={d} spacing_chunks={d} encryption={} {s}={d} recipient_wire_MiB={d:.2} reserved_MiB={d:.2} runtime_allocations=0 encrypted_hash={x}\n", .{ count, spacing, workload.encryption, "deliveries", deliveries, @as(f64, @floatFromInt(recipient_bytes)) / (1024 * 1024), @as(f64, @floatFromInt(reserved_bytes)) / (1024 * 1024), encrypted_digest.final() });
+    try output.interface.print("players={d} spacing_chunks={d} encryption={} {s}={d} recipient_wire_MiB={d:.2} recipient_wire_bytes={d} reserved_MiB={d:.2} runtime_allocations=0 encrypted_hash={x}\n", .{ count, spacing, workload.encryption, "deliveries", deliveries, @as(f64, @floatFromInt(recipient_bytes)) / (1024 * 1024), recipient_bytes, @as(f64, @floatFromInt(reserved_bytes)) / (1024 * 1024), encrypted_digest.final() });
     try output.interface.print("Observer horizons: radius_chunks={d} columns_per_player={d} minimum_separation_chunks={d} overlapping_pairs={d} overlapping_light_halos={d}\n", .{ delivery_radius, target, minimum_separation, overlapping_horizons, overlapping_light_halos });
     try output.interface.print("Benchmark codec output buffers included above: compression_MiB={d:.2} encryption_MiB={d:.2}\n", .{ @as(f64, @floatFromInt(compressed.len)) / (1024 * 1024), @as(f64, @floatFromInt(encrypted.len)) / (1024 * 1024) });
     try output.interface.print("Streaming fairness: maximum_column_lead={d}\nplayer first_column_CPU_ms halfway_CPU_ms complete_CPU_ms wire_MiB\n", .{maximum_lead});
@@ -1441,7 +1446,7 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
                     const frame = frame: {
                         const timing = compression_cpu.start();
                         defer timing.end();
-                        break :frame if (packet.meta.decoded == 0) try compression.?.encode(service.output.framingStorage(packet), packet.bytes.len, 256, compressed) else try compression.?.prepared(service.output.framingStorage(packet), packet.bytes.len, packet.meta.decoded, 256, compressed);
+                        break :frame if (packet.meta.decoded == 0) try compression.?.encode(framingStorage(framing, packet.bytes), packet.bytes.len, 256, compressed) else try compression.?.prepared(framingStorage(framing, packet.bytes), packet.bytes.len, packet.meta.decoded, 256, compressed);
                     };
                     const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
                     const protocol = player_records[packet.recipients.first().?.index].protocol;
@@ -1641,4 +1646,11 @@ test "streams send each player the view distance it asks for, and follow changes
     try Settle.run(context, .{ render_distance, 5 });
     player_records[1].view_distance = players.viewDistance(1);
     try Settle.run(context, .{ render_distance, 2 });
+}
+
+/// A packet's bytes after the room its frame header takes, as a session frames it in place.
+fn framingStorage(room: []u8, bytes: []const u8) []u8 {
+    std.debug.assert(bytes.len <= room.len - sessions.shared_headroom);
+    @memcpy(room[sessions.shared_headroom..][0..bytes.len], bytes);
+    return room;
 }
