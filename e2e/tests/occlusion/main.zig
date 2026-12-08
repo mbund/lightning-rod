@@ -13,7 +13,9 @@ const minecraft = @import("minecraft_model");
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 2, .render_distance = 2, .spawn_for_player = spawn }),
+            // Moves are checked as in play: a client whose floor is opened falls through what it
+            // has not been sent yet, and the server puts it back on what is there.
+            lightning_rod.plugin.configured(Players, .{ .maximum = 2, .render_distance = 2, .spawn_for_player = spawn }),
         }),
         lightning_rod.plugin.configured(Probe, .{}),
     });
