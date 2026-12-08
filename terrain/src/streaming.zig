@@ -137,6 +137,14 @@ pub const Streaming = struct {
     pub const Position = chunk_horizon.Position;
     pub const Horizon = chunk_horizon;
 
+    /// How far from its eye block a player reaches blocks: creative's block interaction range,
+    /// the largest a player has by default. A client predicts only what it can mine or build
+    /// against, so blocks within reach are held with every true state, the rest with hull filler.
+    pub const reach = 5;
+    /// The most sections on one axis that blocks within `reach` span.
+    pub const reach_sections_max = (2 * reach + 15) / 16 + 1;
+    pub const Reach = struct { min: [3]i32, max: [3]i32 };
+
     pub const View = struct {
         handle: ?sessions.Handle,
         world: u32,
@@ -160,6 +168,19 @@ pub const Streaming = struct {
         /// The section the player's eyes are in, the middle of the sections it always holds whole.
         pub fn eyeSection(self: View) chunks.Section {
             return .{ .world = self.world, .x = @divFloor(self.eye_min[0], 16), .y = @divFloor(self.eye_max, 16), .z = @divFloor(self.eye_min[2], 16) };
+        }
+
+        /// The sections holding blocks within `reach` of the player's eye block, as the lowest
+        /// and highest section on each axis.
+        pub fn reachSections(self: View) Reach {
+            const eye = [3]i32{ self.eye_min[0], self.eye_max, self.eye_min[2] };
+            var result: Reach = undefined;
+            for (eye, 0..) |block, axis| {
+                result.min[axis] = @divFloor(block - reach, 16);
+                result.max[axis] = @divFloor(block + reach, 16);
+                assert(result.max[axis] - result.min[axis] < reach_sections_max);
+            }
+            return result;
         }
 
         pub fn capture(player: players.Players.Player) View {
@@ -681,6 +702,8 @@ pub const Streaming = struct {
         disclosure: u32 = std.math.maxInt(u32),
         visibility: u32 = std.math.maxInt(u32),
         frontier: u32 = 0,
+        /// The sections within the owner's reach, sent with every true state.
+        truth: u32 = 0,
     };
 
     /// The columns encoded so far in a batch. They go out in order before the next, so a column
@@ -718,8 +741,14 @@ pub const Streaming = struct {
     disclosed: []u32,
     /// By column, sent while a sweep was under way.
     provisional: []bool,
-    /// Completed chunk packets per column slot. Hull corrections follow each delivery.
-    column_deliveries: []u32,
+    /// By column slot, the sections the client holds with every true state rather than hull
+    /// filler: those within reach when the column was delivered, and those block sync corrected
+    /// since. Set by each delivery.
+    truthful: []u32,
+    /// Bakes the true sections within reach into a copy of the column's frame.
+    truth_baker: *chunks.Prepared.Baker,
+    truth_bytes: *[reach_sections_max][chunks.Prepared.maximum_bytes]u8,
+    truth_frame: chunks.Light.View,
     /// By player, a count that rises whenever anything block sync reads of its near columns may
     /// have changed: what was sent, delivered, stale or occluded, and where its stream is. Never
     /// reset, so a count seen once is never seen again for other state.
@@ -773,6 +802,7 @@ pub const Streaming = struct {
         new_columns: metrics.Counter = .{},
         replacements: metrics.Counter = .{},
         biome_only_replacements: metrics.Counter = .{},
+        truth_unready: metrics.Counter = .{},
         reused: metrics.Counter = .{},
         new_sections: metrics.Counter = .{},
         repeated_sections: metrics.Counter = .{},
@@ -926,8 +956,8 @@ pub const Streaming = struct {
         @memset(disclosed, 0);
         const provisional = try allocator.alloc(bool, occluded.len);
         @memset(provisional, false);
-        const column_deliveries = try allocator.alloc(u32, occluded.len);
-        @memset(column_deliveries, 0);
+        const truthful = try allocator.alloc(u32, occluded.len);
+        @memset(truthful, 0);
         const near_revisions = try allocator.alloc(u64, streams.len);
         @memset(near_revisions, 0);
         const delivered_at = try allocator.alloc(u64, occluded.len);
@@ -974,7 +1004,10 @@ pub const Streaming = struct {
             .stale = stale,
             .disclosed = disclosed,
             .provisional = provisional,
-            .column_deliveries = column_deliveries,
+            .truthful = truthful,
+            .truth_baker = try chunks.Prepared.Baker.init(allocator),
+            .truth_bytes = try allocator.create([reach_sections_max][chunks.Prepared.maximum_bytes]u8),
+            .truth_frame = .{ .header = undefined },
             .near_revisions = near_revisions,
             .delivered_at = delivered_at,
             .painted = try allocator.dupe(u32, stale),
@@ -1025,6 +1058,7 @@ pub const Streaming = struct {
                 .new_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.new_columns", .description = "First deliveries to a recipient" }),
                 .replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.replacements", .description = "Column replacements delivered to a recipient" }),
                 .biome_only_replacements = try deps.metrics.counter(.{ .name = "streaming.delivery.biome_only_replacements", .description = "Column replacements without new terrain sections" }),
+                .truth_unready = try deps.metrics.counter(.{ .name = "streaming.delivery.truth_unready", .description = "Columns sent with hull filler within reach because those sections could not be read yet" }),
                 .reused = try deps.metrics.counter(.{ .name = "streaming.delivery.reused", .description = "Refreshes satisfied by previously delivered terrain" }),
                 .oversized_columns = try deps.metrics.counter(.{ .name = "streaming.delivery.oversized_columns", .description = "Columns no page could hold, whose clients were disconnected" }),
                 .new_sections = try deps.metrics.counter(.{ .name = "streaming.delivery.new_sections", .description = "Sections first disclosed or replaced after a world edit" }),
@@ -2146,12 +2180,31 @@ pub const Streaming = struct {
                 recipients = matching;
                 assert(recipients != 0 and targets[0].index == item.owner);
             }
+            // Sections within the owner's reach go out with every true state, so the packet is
+            // shared only by players with the same sections of it within reach.
+            const shown = item.disclosure & ~item.frontier;
+            item.truth = self.truthMask(item.owner, item.world, item.at, dimension.minimumSection(), dimension.sectionCount()) & shown;
+            matching = 1;
+            for (targets[1..recipients]) |handle| {
+                if (self.truthMask(handle.index, item.world, item.at, dimension.minimumSection(), dimension.sectionCount()) & shown != item.truth) continue;
+                targets[matching] = handle;
+                matching += 1;
+            }
+            recipients = matching;
+            const baked = if (item.truth == 0) null else try self.bakeTruth(item, dimension.minimumSection());
+            if (item.truth != 0 and baked == null) {
+                // A reveal is never held back for truth: the column goes out with filler there,
+                // which block sync corrects once the sections can be read.
+                self.deliveries.truth_unready.add(1);
+                item.truth = 0;
+            }
+            const terrain_sections = baked orelse self.deps.lighting.deliveryTerrain(item.disclosure);
             light_updates[i] = self.retainLight(item.at, targets[0..recipients], &light);
             const chunk: chunk_encoding.Chunk = .{
                 .world = item.world,
                 .x = item.at.x,
                 .z = item.at.z,
-                .sections = self.deps.lighting.deliveryTerrain(item.disclosure),
+                .sections = terrain_sections,
                 .biome = biome,
                 .minimum_section = dimension.minimumSection(),
                 .workspace = self.encoding,
@@ -2250,7 +2303,7 @@ pub const Streaming = struct {
                 if (self.streams[handle.index].debug_history) self.painted[slot] = item.frontier;
                 self.stale[slot] = 0;
                 self.disclosed[slot] = item.disclosure & ((@as(u32, 1) << @intCast(self.streams[handle.index].section_count)) - 1);
-                self.column_deliveries[slot] +%= 1;
+                self.truthful[slot] = item.truth;
                 self.touch(handle.index);
                 self.delivered_at[slot] = self.ticks_seen;
                 self.clearRefresh(handle.index, item.at);
@@ -3097,15 +3150,79 @@ pub const Streaming = struct {
             stream.setup != .opening and chunk_horizon.contains(self.streamRadius(index), stream.center, .{ .x = x, .z = z }) and self.hasSent(index, .{ .x = x, .z = z });
     }
 
-    /// What block sync asks of a column near a player, the column found once: null where
-    /// `visibleView` is false.
-    pub const NearColumn = struct { delivery: u32, ready: bool, occluded: u32 };
+    /// What block sync asks of a column a player holds: null where `visibleView` is false.
+    pub const HeldColumn = struct { ready: bool, occluded: u32, truthful: u32 };
 
-    pub fn nearColumn(self: *const Streaming, index: usize, view: View, at: Position) ?NearColumn {
+    pub fn heldColumn(self: *const Streaming, index: usize, view: View, at: Position) ?HeldColumn {
         if (!self.visibleView(index, view, view.world, at.x, at.z)) return null;
         const slot = self.columnIndex(index, at);
         const occluded = self.occluded[slot];
-        return .{ .delivery = self.column_deliveries[slot], .ready = self.stale[slot] & ~occluded == 0, .occluded = occluded };
+        return .{ .ready = self.stale[slot] & ~occluded == 0, .occluded = occluded, .truthful = self.truthful[slot] };
+    }
+
+    /// Records sections of a held column whose true states the player was sent, so they are
+    /// not sent again until a delivery replaces the column.
+    pub fn markTruthful(self: *Streaming, index: usize, at: Position, sections: u32) void {
+        assert(self.hasSent(index, at));
+        self.truthful[self.columnIndex(index, at)] |= sections;
+    }
+
+    /// The sections of a column within a player's reach.
+    fn truthMask(self: *const Streaming, index: usize, world: u32, at: Position, minimum: i32, count: usize) u32 {
+        const view = self.views[index];
+        if (view.world != world) return 0;
+        const box = view.reachSections();
+        if (at.x < box.min[0] or at.x > box.max[0] or at.z < box.min[2] or at.z > box.max[2]) return 0;
+        var mask: u32 = 0;
+        var y = box.min[1];
+        while (y <= box.max[1]) : (y += 1) {
+            const offset = y - minimum;
+            if (offset >= 0 and offset < count) mask |= @as(u32, 1) << @intCast(offset);
+        }
+        return mask;
+    }
+
+    /// The column's frame with the sections of `item.truth` baked from their true states rather
+    /// than with hull filler, or null while one of them cannot be read yet.
+    fn bakeTruth(self: *Streaming, item: *const Pending, minimum: i32) !?chunk_encoding.Sections {
+        const frame = self.deps.lighting.deliveryTerrain(item.disclosure).baked.view;
+        assert(item.truth != 0 and @popCount(item.truth) <= reach_sections_max);
+        var positions: [reach_sections_max]chunks.Section = undefined;
+        var offsets: [reach_sections_max]usize = undefined;
+        var count: usize = 0;
+        var bits = item.truth;
+        while (bits != 0) : (bits &= bits - 1) {
+            offsets[count] = @ctz(bits);
+            positions[count] = .{ .world = item.world, .x = item.at.x, .y = minimum + @as(i32, @intCast(offsets[count])), .z = item.at.z };
+            count += 1;
+        }
+        var leases: [reach_sections_max]chunks.Lease = undefined;
+        var ready: [1]bool = undefined;
+        try self.chunk_client.prepareMany(&.{.{ .sections = positions[0..count], .leases = leases[0..count], .priority = .{ .urgency = .occupied, .player = item.owner } }}, &ready);
+        if (!ready[0]) return null;
+        defer self.deps.chunks.releaseMany(leases[0..count]);
+        self.truth_frame = frame.*;
+        const header = &self.truth_frame.header;
+        for (offsets[0..count], leases[0..count], self.truth_bytes[0..count]) |offset, lease, *bytes| {
+            const bit = @as(u32, 1) << @intCast(offset);
+            const view = lease.view();
+            const result: chunks.Prepared.Baker.Result = if (view == .uniform) .{ .uniform = view.uniform } else baked: {
+                for (0..256) |row| self.truth_baker.states[row * 16 ..][0..16].* = view.row(@intCast(row));
+                break :baked try self.truth_baker.encode(self.deps.lighting.terrain_properties, bytes);
+            };
+            switch (result) {
+                .uniform => |state| {
+                    header.uniform |= bit;
+                    header.states[offset] = state;
+                    self.truth_frame.terrain[offset] = null;
+                },
+                .section => |encoded| {
+                    header.uniform &= ~bit;
+                    self.truth_frame.terrain[offset] = try chunks.Prepared.Section.validate(encoded);
+                },
+            }
+        }
+        return .{ .baked = .{ .view = &self.truth_frame } };
     }
 
     fn sentIndex(self: *const Streaming, index: usize, at: Position) chunk_horizon.Index.Bit {
@@ -3453,11 +3570,6 @@ pub const Streaming = struct {
     /// or the one after.
     pub fn deliveredBy(self: *const Streaming, index: usize, at: Position, ticks: u64) bool {
         return self.hasSent(index, at) and self.delivered_at[self.columnIndex(index, at)] + 2 <= ticks;
-    }
-
-    /// Changes whenever a chunk packet for the column completes for this player.
-    pub fn columnDelivery(self: *const Streaming, index: usize, at: Position) u32 {
-        return self.column_deliveries[self.columnIndex(index, at)];
     }
 
     pub fn visibilityReady(self: *const Streaming, index: usize, at: Position) bool {
@@ -5614,4 +5726,19 @@ test "a tick's batches count once against what may go unacknowledged, as vanilla
     sender.pace(view, 0, .client);
     try std.testing.expectEqual(@as(u8, 0), sender.ticks_waiting);
     try std.testing.expectEqual(@as(f32, 1), sender.quota);
+}
+
+test "sections within reach span one or two sections per axis around the eye block" {
+    const view = struct {
+        fn at(x: i32, eye_y: i32, z: i32) Streaming.View {
+            return .{ .handle = null, .world = 0, .protocol = 0, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 }, .eye_min = .{ x, 0, z }, .eye_max = eye_y };
+        }
+    }.at;
+    // Blocks 5 to 10 of a section reach no other section, 4 and 11 reach one neighbour each.
+    const middle = view(5, 10, 21).reachSections();
+    try std.testing.expectEqual([3]i32{ 0, 0, 1 }, middle.min);
+    try std.testing.expectEqual([3]i32{ 0, 0, 1 }, middle.max);
+    const edges = view(4, 11, -12).reachSections();
+    try std.testing.expectEqual([3]i32{ -1, 0, -2 }, edges.min);
+    try std.testing.expectEqual([3]i32{ 0, 1, -1 }, edges.max);
 }

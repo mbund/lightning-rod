@@ -52,16 +52,12 @@ pub const BlockSynchronization = struct {
         full_bits: []u64 = &.{},
         change_bits: []u64 = &.{},
         nonempty: std.DynamicBitSetUnmanaged = .{},
-        /// With hull replacement, the eye section and, per cell around it, the section whose true
-        /// states were requested with the column delivery they correct.
-        near_eye: chunks.Section = .{ .world = 0, .x = 0, .y = 0, .z = 0 },
-        near: [27]Near = @splat(.{}),
+        /// The sections within reach when they were last gone through.
+        near_reach: Streaming.Reach = .{ .min = @splat(0), .max = @splat(0) },
         /// Streaming's near revision for the player when its near sections were last gone through,
         /// while that pass settled them: until the eye or the revision moves, it would change nothing.
         near_revision: u64 = 0,
         near_settled: bool = false,
-
-        const Near = struct { section: chunks.Section = .{ .world = 0, .x = 0, .y = 0, .z = 0 }, delivery: u32 = 0, valid: bool = false };
 
         const Selection = struct { bit: ?usize = null, examined: usize = 0 };
 
@@ -396,61 +392,57 @@ pub const BlockSynchronization = struct {
         }
     }
 
-    /// Clients hold hull filler in delivered terrain. The 27 sections around the player's eye
-    /// section get every true state once per column delivery, so nearby mining and client
-    /// prediction see real blocks. A redelivered column carries filler again and is corrected
-    /// again. Only sections the player already holds are corrected, after their column arrived.
+    /// Clients hold hull filler in delivered terrain, except in sections within reach of the
+    /// player when the column was delivered (`Streaming.reach`). A section that comes within
+    /// reach later gets the true states of its filled cells once, so a client predicts mining
+    /// and building against real blocks. Streaming keeps which sections a player holds true
+    /// until a delivery replaces the column.
     fn requestNearSections(self: *BlockSynchronization) !void {
         const streaming = self.deps.streaming;
         for (self.views, self.observers, 0..) |view, *observer, index| {
             const handle = view.handle orelse continue;
             if (!view.ready) continue;
             if (observer.generation != handle.generation or observer.life != view.life or observer.world != view.world) self.resetObserver(index, handle.generation, view.life, view.world);
-            const eye = view.eyeSection();
-            if (!std.meta.eql(observer.near_eye, eye)) {
-                observer.near = remapNear(&observer.near, eye);
-                observer.near_eye = eye;
+            const reach = view.reachSections();
+            if (!std.meta.eql(observer.near_reach, reach)) {
+                observer.near_reach = reach;
                 observer.near_settled = false;
             }
             const revision = streaming.nearRevision(index);
             if (observer.near_settled and observer.near_revision == revision) {
                 // What a pass reads moves only with the revision: one now must find nothing to do.
-                if (@import("builtin").mode == .debug) assert(!try self.nearSections(index, view, observer, eye, false));
+                if (@import("builtin").mode == .debug) assert(!try self.nearSections(index, view, reach, false));
                 continue;
             }
-            _ = try self.nearSections(index, view, observer, eye, true);
+            _ = try self.nearSections(index, view, reach, true);
             observer.near_revision = revision;
             observer.near_settled = true;
         }
     }
 
-    /// Goes through a player's near sections, requesting the true states of those a delivery
-    /// left filler in. Whether any was due; checking only, nothing is asked or kept.
-    fn nearSections(self: *BlockSynchronization, index: usize, view: Streaming.View, observer: *Observer, eye: chunks.Section, comptime apply: bool) !bool {
+    /// Goes through the sections within a player's reach, requesting the true states of those it
+    /// holds with filler. Whether any was due; checking only, nothing is asked or kept.
+    fn nearSections(self: *BlockSynchronization, index: usize, view: Streaming.View, reach: Streaming.Reach, comptime apply: bool) !bool {
         const streaming = self.deps.streaming;
+        const dimension = (self.deps.worlds.get(view.world) orelse return false).dimension;
         var due = false;
-        {
-            const dimension = (self.deps.worlds.get(view.world) orelse return false).dimension;
-            // By column, each found once for its three sections: a section delivered as it was
-            // last looked at is passed over before anything else is asked of it.
-            for (0..9) |column_cell| {
-                const column: Streaming.Position = .{ .x = eye.x + @as(i32, @intCast(column_cell % 3)) - 1, .z = eye.z + @as(i32, @intCast(column_cell / 3)) - 1 };
-                const near = streaming.nearColumn(index, view, column) orelse continue;
-                for (0..3) |layer| {
-                    const cell = column_cell / 3 * 9 + layer * 3 + column_cell % 3;
-                    const slot = &observer.near[cell];
-                    const section = nearSection(eye, cell);
-                    if (!sectionTracked(section)) continue;
-                    if (slot.valid and slot.delivery == near.delivery) {
-                        assert(std.meta.eql(slot.section, section));
-                        continue;
-                    }
-                    const offset = section.y - dimension.minimumSection();
-                    if (offset < 0 or offset >= dimension.sectionCount()) continue;
-                    if (!near.ready or near.occluded & (@as(u32, 1) << @intCast(offset)) != 0) continue;
+        var x = reach.min[0];
+        while (x <= reach.max[0]) : (x += 1) {
+            var z = reach.min[2];
+            while (z <= reach.max[2]) : (z += 1) {
+                const column = streaming.heldColumn(index, view, .{ .x = x, .z = z }) orelse continue;
+                // A stale column is delivered again, with what is then within reach true.
+                if (!column.ready) continue;
+                var y = reach.min[1];
+                while (y <= reach.max[1]) : (y += 1) {
+                    const section: chunks.Section = .{ .world = view.world, .x = x, .y = y, .z = z };
+                    const offset = y - dimension.minimumSection();
+                    if (!sectionTracked(section) or offset < 0 or offset >= dimension.sectionCount()) continue;
+                    const bit = @as(u32, 1) << @intCast(offset);
+                    if (column.occluded & bit != 0 or column.truthful & bit != 0) continue;
                     due = true;
                     if (!apply) continue;
-                    slot.* = .{ .section = section, .delivery = near.delivery, .valid = true };
+                    streaming.markTruthful(index, .{ .x = x, .z = z }, bit);
                     var cells: [64]u64 = undefined;
                     switch (try self.hullCells(index, section, &cells)) {
                         .none => {},
@@ -503,31 +495,6 @@ pub const BlockSynchronization = struct {
         return if (section_hull.changedCells(&states, &planes, self.hull_table, mask) == 0) .none else .cells;
     }
 
-    /// Keeps corrections of sections that stay within one section of the new eye section.
-    fn remapNear(near: *const [27]Observer.Near, eye: chunks.Section) [27]Observer.Near {
-        var result: [27]Observer.Near = @splat(.{});
-        for (near) |entry| {
-            if (!entry.valid or entry.section.world != eye.world) continue;
-            const offset = [3]i32{ entry.section.x - eye.x, entry.section.y - eye.y, entry.section.z - eye.z };
-            if (@abs(offset[0]) > 1 or @abs(offset[1]) > 1 or @abs(offset[2]) > 1) continue;
-            const cell: usize = @intCast((offset[2] + 1) * 9 + (offset[1] + 1) * 3 + offset[0] + 1);
-            assert(std.meta.eql(nearSection(eye, cell), entry.section));
-            result[cell] = entry;
-        }
-        return result;
-    }
-
-    fn nearSection(eye: chunks.Section, cell: usize) chunks.Section {
-        assert(cell < 27);
-        return .{
-            .world = eye.world,
-            .x = eye.x + @as(i32, @intCast(cell % 3)) - 1,
-            .y = eye.y + @as(i32, @intCast(cell / 3 % 3)) - 1,
-            .z = eye.z + @as(i32, @intCast(cell / 9)) - 1,
-        };
-    }
-
-    /// Sends every true state of a pending section to one observer.
     /// Sends one player the true states of some cells of a section it holds.
     fn requestCells(self: *BlockSynchronization, index: usize, section: chunks.Section, mask: *const [64]u64) void {
         const observer = &self.observers[index];
@@ -1368,27 +1335,4 @@ test "edits that open a block expose their face neighbours across section border
     try std.testing.expectEqual(chunks.Section{ .world = 0, .x = 2, .y = 1, .z = -2 }, others[4].section);
     const north: u12 = 0 * 256 + 15 * 16 + 15;
     try std.testing.expect(others[4].mask[north / 64] & (@as(u64, 1) << @intCast(north % 64)) != 0);
-}
-
-test "near corrections follow the eye section and drop sections that leave its neighbourhood" {
-    const eye: chunks.Section = .{ .world = 1, .x = 4, .y = 2, .z = -3 };
-    var near: [27]BlockSynchronization.Observer.Near = undefined;
-    for (&near, 0..) |*entry, cell| entry.* = .{ .section = BlockSynchronization.nearSection(eye, cell), .delivery = @intCast(cell), .valid = true };
-    const moved: chunks.Section = .{ .world = 1, .x = 5, .y = 2, .z = -3 };
-    const result = BlockSynchronization.remapNear(&near, moved);
-    var kept: usize = 0;
-    for (result, 0..) |entry, cell| {
-        if (!entry.valid) {
-            // Cells on the leading side were never corrected.
-            try std.testing.expectEqual(@as(usize, 2), cell % 3);
-            continue;
-        }
-        kept += 1;
-        try std.testing.expectEqual(BlockSynchronization.nearSection(moved, cell), entry.section);
-        // The entry came from the cell one step further along x around the old eye.
-        try std.testing.expectEqual(@as(u32, @intCast(cell + 1)), entry.delivery);
-    }
-    try std.testing.expectEqual(@as(usize, 18), kept);
-    const other_world = BlockSynchronization.remapNear(&near, .{ .world = 2, .x = 4, .y = 2, .z = -3 });
-    for (other_world) |entry| try std.testing.expect(!entry.valid);
 }
