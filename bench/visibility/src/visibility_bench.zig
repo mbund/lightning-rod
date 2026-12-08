@@ -213,7 +213,7 @@ pub const Wire = struct {
             if (self.engine.sectionNonempty(.block, .{ 1, section, 1 })) masks[0] |= @as(u32, 1) << @intCast(section);
             if (self.engine.sectionNonempty(.sky, .{ 1, section, 1 })) masks[1] |= @as(u32, 1) << @intCast(section);
         }
-        const chunk: chunk_encoding.Chunk = .{ .x = position[0], .z = position[2], .minimum_section = position[1], .sections = .{ .loaded = neighborhood.sections[4 * scene.grid.height ..][0..scene.grid.height] }, .workspace = self.workspace, .biome = game_data.registry.biomeId("minecraft:plains").?, .light = .{ .source = .{ .computed = &self.engine }, .count = scene.grid.height + 2, .masks = masks }, .disclosure = mask };
+        const chunk: chunk_encoding.Chunk = .{ .x = position[0], .z = position[2], .minimum_section = position[1], .sections = .{ .loaded = neighborhood.sections[4 * scene.grid.height ..][0..scene.grid.height] }, .workspace = self.workspace, .biome = game_data.registry.biomeId("minecraft:plains").?, .light = .{ .source = .{ .computed = &self.engine }, .count = scene.grid.height + 2, .masks = masks }, .disclosure = mask, .concealment = 0 };
         const prepared = try self.workspace.prepare(chunk);
         const encoded = try sessions.packet_api.encode(Version, chunk_encoding.write, self.bytes, .{ mapping, &prepared, &self.catalog.values[0] });
         if (encoded.len >= 256) return (try self.compression.compress(encoded, self.compressed)).len;

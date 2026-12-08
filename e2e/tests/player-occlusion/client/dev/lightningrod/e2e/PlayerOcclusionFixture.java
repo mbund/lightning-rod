@@ -65,8 +65,7 @@ final class PlayerOcclusionFixture extends Fixture {
                 client.send("edit_checked");
             }
             case HIDDEN -> {
-                // Concealed ground reads as stone, and the sky above it as the air it is.
-                if (r.peer.equals("bob") && (!game.level.getBlockState(SURFACE).is(Blocks.STONE)
+                if (r.peer.equals("bob") && (!game.level.getBlockState(SURFACE).is(Blocks.AIR)
                         || !game.level.getBlockState(UPPER_AIR).is(Blocks.AIR))) {
                     client.fail("surface_above_sealed_cave_disclosed");
                     return;

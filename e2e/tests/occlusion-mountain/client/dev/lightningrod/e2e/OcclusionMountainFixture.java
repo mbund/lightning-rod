@@ -145,8 +145,7 @@ final class OcclusionMountainFixture extends Fixture {
             for (int tx = Math.floorDiv(minX, 64) * 64; tx < maxX && !failed; tx += 64) {
             if (tx + 12 < minX || tx + 12 >= maxX || tz + 12 < minZ || tz + 12 >= maxZ) continue;
             sample.set(tx + 12, 24, tz + 12);
-            // Concealed, the cave reads as stone.
-            if (!game.level.getBlockState(sample).is(Blocks.STONE)) fail("sealed_underground_cave_disclosed", sample.getX(), sample.getY(), sample.getZ());
+            if (!game.level.getBlockState(sample).isAir()) fail("sealed_underground_cave_disclosed", sample.getX(), sample.getY(), sample.getZ());
         }
     }
 

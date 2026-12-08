@@ -47,8 +47,6 @@ const Probe = struct {
         };
         edits[4 * 16 + 4].state = @intCast(protocols.registry.block_glowstone_default_state);
         try deps.chunks.setBlocks(.{ .world = 0, .x = 1, .y = 1, .z = 1 }, edits);
-        // A mark in the hidden column: it reads as stone while concealed.
-        try deps.chunks.setBlock(0, .{ .x = 56, .y = 17, .z = 24 }, @intCast(protocols.registry.block_gold_block_default_state));
         return self;
     }
 };

@@ -14,9 +14,9 @@ final class OcclusionFixture extends Fixture {
         Blocks.SPAWNER, Blocks.TRIAL_SPAWNER, Blocks.VAULT, Blocks.BEE_NEST, Blocks.BEEHIVE
     };
     // What concealed sections are sent as. Every mark below is something else, so a mark that
-    // reads as stone is concealed.
+    // reads as air is concealed.
     private static boolean concealed(Minecraft game, BlockPos position) {
-        return game.level.getBlockState(position).is(Blocks.STONE);
+        return game.level.getBlockState(position).is(Blocks.AIR);
     }
 
     private long started;
@@ -124,8 +124,8 @@ final class OcclusionFixture extends Fixture {
                 client.send("lid_checked");
             }
             case "floor_opened" -> {
-                // Falling through the opened section, alice lands on the one under it, held or not:
-                // concealed space is solid to the client, never a hole to fall into.
+                // Falling through the opened section, alice lands on the one under it: by then it is
+                // one of the sections around her, held whole, so she never falls into hidden space.
                 if (alice && game.player.getY() < -0.01) { client.fail("fell_into_concealed_section"); return; }
                 if (!game.level.getBlockState(SEALED).is(Blocks.EMERALD_BLOCK)) return;
                 if (alice && !close(game.player.getY(), 0, 0.1)) return;
@@ -166,7 +166,7 @@ final class OcclusionFixture extends Fixture {
     private boolean blockEntitiesMatch(Minecraft game, boolean disclosed) {
         for (int index = 0; index < BLOCK_ENTITIES.length; index++) {
             var state = game.level.getBlockState(new BlockPos(24 + index, 17, 24));
-            if (!state.is(disclosed ? BLOCK_ENTITIES[index] : Blocks.STONE)) return false;
+            if (!state.is(disclosed ? BLOCK_ENTITIES[index] : Blocks.AIR)) return false;
         }
         return true;
     }
