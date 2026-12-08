@@ -406,7 +406,7 @@ pub const BlockSynchronization = struct {
             const handle = view.handle orelse continue;
             if (!view.ready) continue;
             if (observer.generation != handle.generation or observer.life != view.life or observer.world != view.world) self.resetObserver(index, handle.generation, view.life, view.world);
-            const eye: chunks.Section = .{ .world = view.world, .x = @divFloor(view.eye_min[0], 16), .y = @divFloor(view.eye_max, 16), .z = @divFloor(view.eye_min[2], 16) };
+            const eye = view.eyeSection();
             if (!std.meta.eql(observer.near_eye, eye)) {
                 observer.near = remapNear(&observer.near, eye);
                 observer.near_eye = eye;

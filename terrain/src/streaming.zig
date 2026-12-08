@@ -157,6 +157,11 @@ pub const Streaming = struct {
         batches_received: u32 = 0,
         chunks_per_tick: f32 = 9,
 
+        /// The section the player's eyes are in, the middle of the sections it always holds whole.
+        pub fn eyeSection(self: View) chunks.Section {
+            return .{ .world = self.world, .x = @divFloor(self.eye_min[0], 16), .y = @divFloor(self.eye_max, 16), .z = @divFloor(self.eye_min[2], 16) };
+        }
+
         pub fn capture(player: players.Players.Player) View {
             return .{
                 .batches_received = player.batches_received,
@@ -1945,15 +1950,14 @@ pub const Streaming = struct {
             const dimension = self.deps.worlds.get(item.world).?.dimension;
             const column: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = dimension.minimumSection() };
             const query = if (self.hasSent(owner, item.at)) self.columnView(owner, item.at) else null;
-            if (query) |ready_query| {
-                const mask = self.sectionMask(owner, column, dimension.sectionCount(), ready_query);
-                const desired = mask | self.constantMask(owner, column, dimension.sectionCount());
+            if (query != null) {
+                const masks = self.disclosureMasks(owner, column, dimension.sectionCount());
                 if (service.backgroundEpoch() != self.epoch) return progressed;
-                item.visibility = mask;
-                item.biome_disclosure = mask;
-                self.hideSections(owner, item.at, ~mask);
-                self.restoreSections(owner, item.at, mask);
-                if (self.canReuseColumn(owner, item.at, desired, mask)) {
+                item.visibility = masks.visibility;
+                item.biome_disclosure = masks.visibility;
+                self.hideSections(owner, item.at, ~masks.visibility);
+                self.restoreSections(owner, item.at, masks.visibility);
+                if (self.canReuseColumn(owner, item.at, masks.disclosure, masks.visibility)) {
                     self.deliveries.reused.add(1);
                     self.finishRefresh(&item, &.{handle});
                     progressed = true;
@@ -2068,7 +2072,7 @@ pub const Streaming = struct {
             item.visibility = candidate.visibility;
             item.frontier = self.frontierMask(item.owner, item.at);
             item.disclosure = candidate.disclosure | ~((@as(u32, 1) << @intCast(dimension.sectionCount())) - 1);
-            item.biome_disclosure = (item.visibility | self.collisionMask(item.owner, column, dimension.sectionCount())) & item.disclosure;
+            item.biome_disclosure = (item.visibility | self.nearMask(item.owner, column, dimension.sectionCount())) & item.disclosure;
             if (service.backgroundEpoch() == self.epoch) {
                 for (targets[0..recipients]) |handle| if (self.hasSent(handle.index, item.at)) {
                     self.hideSections(handle.index, item.at, ~candidate.visibility);
@@ -2155,7 +2159,6 @@ pub const Streaming = struct {
                 .disclosure = item.disclosure,
                 .biome_disclosure = item.biome_disclosure,
                 .biome_neighbors = if (self.config.occlusion) &neighbors else null,
-                .concealment = 0,
                 .frontier = item.frontier,
             };
             const definition = try self.deps.packets.definition(item.protocol);
@@ -2424,7 +2427,7 @@ pub const Streaming = struct {
                 if (stream.delivered == 0 and !std.meta.eql(item.at, stream.center)) continue;
                 if (self.needsSource(index) and !self.deliveryReady(index, item.at)) {
                     const location: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = stream.minimum_section };
-                    if (self.collisionMask(index, location, stream.section_count) == 0) continue;
+                    if (self.nearMask(index, location, stream.section_count) == 0) continue;
                 }
                 if (owner_state == null) owner_state = self.disclosureState(item.owner, item.at);
                 if (!std.meta.eql(owner_state.?, self.disclosureState(index, item.at))) continue;
@@ -2889,7 +2892,10 @@ pub const Streaming = struct {
                 .life = view.life,
                 .epoch = self.epoch,
                 .revision = self.geometry_revision,
-                .cell = .{ @divFloor(view.eye_min[0], 16), @divFloor(view.eye_max, 16), @divFloor(view.eye_min[2], 16) },
+                .cell = cell: {
+                    const eye = view.eyeSection();
+                    break :cell .{ eye.x, eye.y, eye.z };
+                },
                 .source = if (source.origin) |origin| origin.bounds() else null,
                 .component = if (source.origin) |origin| origin.component else 0,
                 .occlusion_active = self.canConceal(handle.index),
@@ -3237,7 +3243,7 @@ pub const Streaming = struct {
         if (!self.geometry.ready(query)) return 0;
         const stream = self.streams[index];
         const column: section_visibility_world.Column = .{ .world = self.views[index].world, .x = at.x, .z = at.z, .minimum = stream.minimum_section };
-        return self.geometry.stoppingMask(query, at.x, at.z) & ~self.collisionMask(index, column, stream.section_count);
+        return self.geometry.stoppingMask(query, at.x, at.z) & ~self.nearMask(index, column, stream.section_count);
     }
 
     fn canConceal(self: *const Streaming, index: usize) bool {
@@ -3264,7 +3270,7 @@ pub const Streaming = struct {
     }
 
     fn disclosureMasks(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) DisclosureMasks {
-        const occupied = self.collisionMask(index, column, count);
+        const occupied = self.nearMask(index, column, count);
         if (!self.config.occlusion or !self.views[index].occlusion) {
             const all = self.unrestrictedMask(index, count);
             return .{ .visibility = all, .disclosure = all };
@@ -3283,7 +3289,7 @@ pub const Streaming = struct {
             const relative = chunk_horizon.spiral(offset);
             const column: DeliveryColumn = .{ .world = view.world, .at = .{ .x = view.center.x + relative.x, .z = view.center.z + relative.z } };
             if (stream.delivered == 0 and !std.meta.eql(column.at, stream.center)) continue;
-            const occupied = self.collisionMask(index, .{ .world = column.world, .x = column.at.x, .z = column.at.z, .minimum = stream.minimum_section }, stream.section_count);
+            const occupied = self.nearMask(index, .{ .world = column.world, .x = column.at.x, .z = column.at.z, .minimum = stream.minimum_section }, stream.section_count);
             if (occupied == 0) continue;
             if (!self.hasSent(index, column.at) or self.missingSections(index, column.at, occupied) != 0 or self.occludedMask(index, column.at) & occupied != 0) return column;
         }
@@ -3345,10 +3351,12 @@ pub const Streaming = struct {
         if (stream.delivered == 0 and !std.meta.eql(column.at, stream.center)) return false;
         if (self.hasSent(index, column.at)) {
             if (!self.needsRefresh(index, column.at)) return false;
-            if (self.columnView(index, column.at)) |query| {
+            // Decided as the pass decides it (`disclosureMasks`), or a column let through as
+            // reused would be sent past the grant.
+            if (self.columnView(index, column.at) != null) {
                 const location: section_visibility_world.Column = .{ .world = column.world, .x = column.at.x, .z = column.at.z, .minimum = stream.minimum_section };
-                const mask = self.sectionMask(index, location, stream.section_count, query);
-                if (self.canReuseColumn(index, column.at, mask | self.constantMask(index, location, stream.section_count), mask)) return true;
+                const masks = self.disclosureMasks(index, location, stream.section_count);
+                if (self.canReuseColumn(index, column.at, masks.disclosure, masks.visibility)) return true;
             }
         }
         // As many as its client takes a tick, in batches it acknowledges.
@@ -3361,15 +3369,22 @@ pub const Streaming = struct {
         return (@as(u32, 1) << @intCast(count)) - 1;
     }
 
-    fn collisionMask(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) u32 {
+    /// The sections of a column the player always holds whole: the 27 around its eye section
+    /// (`View.eyeSection`). They reach past vanilla's block interaction range and one block more
+    /// (5.5 at most, in creative), so nothing the client breaks on its own prediction, nor what
+    /// that opens, is hidden from it, and nothing it can fall or step into is either. A range
+    /// raised past 15 by an attribute would outgrow them. Block sync corrects their filler.
+    fn nearMask(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) u32 {
         const view = self.views[index];
         assert(count > 0 and count <= section_views.maximum_sections);
         assert(column.world == view.world and view.eye_max >= view.eye_min[1]);
-        for ([_]usize{ 0, 2 }, [_]i32{ column.x, column.z }) |axis, coordinate| {
-            if (@divFloor(view.eye_min[axis] - 1, 16) > coordinate or @divFloor(view.eye_min[axis] + 1, 16) < coordinate) return 0;
-        }
-        const lower = std.math.clamp(@divFloor(view.eye_min[1] - 1, 16) - column.minimum, 0, @as(i32, @intCast(count)) - 1);
-        const upper = std.math.clamp(@divFloor(view.eye_max, 16) - column.minimum, 0, @as(i32, @intCast(count)) - 1);
+        const eye = view.eyeSection();
+        if (@abs(column.x - eye.x) > 1 or @abs(column.z - eye.z) > 1) return 0;
+        const middle = eye.y - column.minimum;
+        const last: i32 = @intCast(count - 1);
+        if (middle + 1 < 0 or middle - 1 > last) return 0;
+        const lower = @max(middle - 1, 0);
+        const upper = @min(middle + 1, last);
         return ((@as(u32, 1) << @intCast(upper + 1)) - 1) & ~((@as(u32, 1) << @intCast(lower)) - 1);
     }
 
@@ -4374,27 +4389,35 @@ test "biome padding checks only adjacent disclosed columns and excludes stale or
     try std.testing.expectEqual(@as(u32, 0), streaming.biomeMasks(1, center, 4, &available, earlier)[5]);
 }
 
-test "opaque observers receive their collision sections without exposing distant sections" {
+test "opaque observers hold the 27 sections around their eyes whole and nothing past them" {
     var views = [_]Streaming.View{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 772, .life = 1, .ready = true, .center = .{ .x = 1, .z = 1 }, .eye_min = .{ 20, -8, 20 }, .eye_max = -7 }};
     var streaming: Streaming = undefined;
     var near_revisions: [64]u64 = @splat(0);
     streaming.near_revisions = &near_revisions;
     streaming.views = &views;
-    const column: section_visibility_world.Column = .{ .world = 0, .x = 1, .z = 1, .minimum = -4 };
-    try std.testing.expectEqual(@as(u32, 1 << 3), streaming.collisionMask(0, column, 24));
-    try std.testing.expectEqual(@as(u32, 0), streaming.collisionMask(0, .{ .world = 0, .x = 2, .z = 1, .minimum = -4 }, 24));
+    // Eyes in section (1, -1, 1): sections -2 to 0 of the nine columns around it.
+    for ([_]i32{ 0, 1, 2 }) |x| for ([_]i32{ 0, 1, 2 }) |z| {
+        try std.testing.expectEqual(@as(u32, 7 << 2), streaming.nearMask(0, .{ .world = 0, .x = x, .z = z, .minimum = -4 }, 24));
+    };
+    try std.testing.expectEqual(@as(u32, 0), streaming.nearMask(0, .{ .world = 0, .x = 3, .z = 1, .minimum = -4 }, 24));
+    try std.testing.expectEqual(@as(u32, 0), streaming.nearMask(0, .{ .world = 0, .x = 1, .z = -1, .minimum = -4 }, 24));
+    // Standing on a floor at the top of section 0, the section beneath the floor is held too.
     views[0].eye_min = .{ 0, 16, 0 };
     views[0].eye_max = 17;
-    for ([_]i32{ -1, 0 }) |x| for ([_]i32{ -1, 0 }) |z| {
-        try std.testing.expectEqual(@as(u32, 3 << 4), streaming.collisionMask(0, .{ .world = 0, .x = x, .z = z, .minimum = -4 }, 24));
+    for ([_]i32{ -1, 0, 1 }) |x| for ([_]i32{ -1, 0, 1 }) |z| {
+        try std.testing.expectEqual(@as(u32, 7 << 4), streaming.nearMask(0, .{ .world = 0, .x = x, .z = z, .minimum = -4 }, 24));
     };
+    // At the bottom of the world only what exists is held.
+    views[0].eye_min = .{ 0, -63, 0 };
+    views[0].eye_max = -62;
+    try std.testing.expectEqual(@as(u32, 3), streaming.nearMask(0, .{ .world = 0, .x = 0, .z = 0, .minimum = -4 }, 24));
 }
 
 test "frontier debug toggles rebuild stopping metadata and restore painted sections before reuse" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var subjects: players.Players = .{ .deps = undefined, .config = .{ .render_distance = 0 }, .spawn_world = 0, .records = &.{}, .dig_handlers = &.{} };
-    var views = [_]Streaming.View{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 772, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 }, .eye_min = .{ 8, 16, 8 }, .eye_max = 17 }};
+    var views = [_]Streaming.View{.{ .handle = .{ .index = 0, .generation = 1 }, .world = 0, .protocol = 772, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 }, .eye_min = .{ 8, 14, 8 }, .eye_max = 15 }};
     var streams = [_]Streaming.Stream{.{ .generation = 1, .setup = .streaming, .section_count = 3, .minimum_section = 0 }};
     var sources: [1]Streaming.Source = @splat(.{ .known = true });
     var sent = [_]u64{1};
@@ -4426,7 +4449,8 @@ test "frontier debug toggles rebuild stopping metadata and restore painted secti
     streaming.pending = false;
     streaming.dirty_words = try .initEmpty(arena.allocator(), 1);
     streaming.geometry = try .init(arena.allocator(), .{ .columns = 1, .views = 1, .radius = 0 });
-    const origin: section_visibility_world.Source = .{ .section = .{ .world = 0, .x = 0, .y = 1, .z = 0 }, .component = 0, .point = .{ 8, 17, 8 }, .camera_bounds = .{ .minimum = .{ 0, 16, 0 }, .maximum = .{ 16, 32, 16 } } };
+    // Eyes in section 0: sections 0 and 1 are near, the frontier of section 2 is the flood's.
+    const origin: section_visibility_world.Source = .{ .section = .{ .world = 0, .x = 0, .y = 0, .z = 0 }, .component = 0, .point = .{ 8, 15, 8 }, .camera_bounds = .{ .minimum = .{ 0, 0, 0 }, .maximum = .{ 16, 16, 16 } } };
     setVisibilitySnapshot(&streaming.geometry, 0, &origin, 0, 3, 0, 7);
     sources[0].origin = &origin;
     const at: Streaming.Position = .{ .x = 0, .z = 0 };
@@ -4514,22 +4538,40 @@ test "occupied terrain bypasses occlusion readiness and follows vertical movemen
     streaming.stale = &stale;
     streaming.grid = .init(streaming.deliveryRadius() * 2 + 1);
     const column: section_visibility_world.Column = .{ .world = 0, .x = 0, .z = 0, .minimum = -4 };
+    // Eyes in section 4: sections 3 to 5, at offsets 7 to 9.
+    const near: u32 = 7 << 7;
+    const hold = struct {
+        fn all(s: *Streaming, mask: u32) void {
+            for ([_]i32{ -1, 0, 1 }) |x| for ([_]i32{ -1, 0, 1 }) |z| {
+                const at: Streaming.Position = .{ .x = x, .z = z };
+                const bit = s.sentIndex(0, at);
+                s.sent[bit.word] |= bit.mask;
+                s.disclosed[s.columnIndex(0, at)] |= mask;
+                s.occluded[s.columnIndex(0, at)] &= ~mask;
+            };
+        }
+    }.all;
     try std.testing.expect(streaming.needsSource(0));
     try std.testing.expect(!streaming.placementReady(0));
-    try std.testing.expectEqual(@as(u32, 1 << 8), streaming.disclosureMasks(0, column, 24).disclosure);
+    try std.testing.expectEqual(near, streaming.disclosureMasks(0, column, 24).disclosure);
     try std.testing.expectEqual(Streaming.DeliveryColumn{ .world = 0, .at = .{ .x = 0, .z = 0 } }, streaming.occupiedColumn(0).?);
-    disclosed[0] = 1 << 8;
+    disclosed[0] = near;
     try std.testing.expect(streaming.occupiedColumn(0) != null);
-    occluded[0] &= ~@as(u32, 1 << 8);
+    occluded[0] &= ~near;
+    // Its own column held, the columns around it are owed, and it is not placed before them.
+    const around = streaming.occupiedColumn(0).?;
+    try std.testing.expect(!std.meta.eql(around.at, Streaming.Position{ .x = 0, .z = 0 }));
+    try std.testing.expect(!streaming.placementReady(0));
+    hold(&streaming, near);
     try std.testing.expect(streaming.occupiedColumn(0) == null);
     try std.testing.expect(streaming.needsSource(0));
     try std.testing.expect(streaming.placementReady(0));
+    // Climbing into section 5 owes section 6 in every column around.
     views[0].eye_min[1] = 80;
     views[0].eye_max = 81;
-    try std.testing.expectEqual(@as(u32, 3 << 8), streaming.disclosureMasks(0, column, 24).disclosure);
+    try std.testing.expectEqual(@as(u32, 7 << 8), streaming.disclosureMasks(0, column, 24).disclosure);
     try std.testing.expect(streaming.occupiedColumn(0) != null);
-    disclosed[0] = 3 << 8;
-    occluded[0] &= ~@as(u32, 3 << 8);
+    hold(&streaming, 7 << 8);
     try std.testing.expect(streaming.occupiedColumn(0) == null);
     stale[0] = 1 << 8;
     try std.testing.expect(streaming.occupiedColumn(0) != null);
@@ -4615,8 +4657,10 @@ test "chunk audiences respect source readiness retained state and initial center
     var subjects: players.Players = .{ .deps = undefined, .config = .{ .maximum = 2, .render_distance = 1 }, .spawn_world = 0, .records = &records, .dig_handlers = &.{} };
     var streams: [2]Streaming.Stream = @splat(.{ .generation = 1, .setup = .streaming, .delivered = columns });
     var sources = [_]Streaming.Source{ .{}, .{ .known = true } };
+    // Eyes just across the corner of the center column: of the columns below, only the center
+    // is near, so readiness alone decides whether the others are shared.
     var views: [2]Streaming.View = undefined;
-    for (&views, 0..) |*view, index| view.* = .{ .handle = .{ .index = index, .generation = 1 }, .world = 0, .protocol = 772, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 } };
+    for (&views, 0..) |*view, index| view.* = .{ .handle = .{ .index = index, .generation = 1 }, .world = 0, .protocol = 772, .life = 0, .ready = true, .center = .{ .x = 0, .z = 0 }, .eye_min = .{ -1, 0, -1 }, .eye_max = 0 };
     var occluded: [columns * 2]u32 = @splat(1);
     var stale: [columns * 2]u32 = @splat(0);
     var disclosed: [columns * 2]u32 = @splat(0);
@@ -4770,7 +4814,9 @@ test "independent sources share only matching column disclosure and retained sta
     for (&sources, 0..) |*source, index| {
         const origin: section_visibility_world.Source = .{ .section = .{ .world = 0, .x = @intCast(index), .y = 4, .z = 0 }, .component = 0, .point = .{ @as(i32, @intCast(index)) * 16, 65, 0 }, .camera_bounds = .{ .minimum = .{ 0, 64, 0 }, .maximum = .{ 32, 80, 16 } } };
         source.known = true;
-        setVisibilitySnapshot(&streaming.geometry, index, &origin, -4, 24, 1, 3 << 7);
+        // Above the near sections both players hold whole (offsets 7 to 9), so only the
+        // flood decides these.
+        setVisibilitySnapshot(&streaming.geometry, index, &origin, -4, 24, 1, 3 << 11);
     }
     bounded.fail_index = bounded.alloc_index;
     bounded.resize_fail_index = bounded.resize_index;
@@ -4785,17 +4831,18 @@ test "independent sources share only matching column disclosure and retained sta
     const query = &streaming.geometry.views[1];
     query.masks[3] = 0;
     try std.testing.expect(streaming.canConceal(0) and streaming.canConceal(1));
-    try std.testing.expectEqual(@as(u32, 3 << 7), streaming.geometry.mask(0, 0, 0));
+    try std.testing.expectEqual(@as(u32, 3 << 11), streaming.geometry.mask(0, 0, 0));
     try std.testing.expectEqual(@as(u32, 0), streaming.geometry.mask(1, 0, 0));
     try std.testing.expect(!streaming.sameDisclosure(0, 1, at));
-    query.masks[3] = 3 << 7;
+    query.masks[3] = 3 << 11;
     query.ready = false;
     try std.testing.expect(!streaming.sameDisclosure(0, 1, at));
     query.ready = true;
     for (streaming.geometry.views[0..sources.len]) |view| @memset(view.masks, 0);
     for (8..24) |section| streaming.geometry.learnSection(.{ .world = 0, .x = 0, .z = 0, .minimum = -4 }, 24, section, .{ .uniform = 0 });
     try std.testing.expect(streaming.constantMask(0, .{ .world = 0, .x = 0, .z = 0, .minimum = -4 }, 24) & (1 << 8) != 0);
-    try std.testing.expect(!streaming.sameDisclosure(0, 1, at));
+    // Neither flood shows anything: both hold their near sections and the sky above, alike.
+    try std.testing.expect(streaming.sameDisclosure(0, 1, at));
     try std.testing.expect(!bounded.has_induced_failure);
 }
 
@@ -5111,7 +5158,7 @@ test "circular arrivals remain pending until accepted while visibility is unavai
     try std.testing.expectEqual(expected, delivered);
 }
 
-test "observer collision disclosure changes even when world visibility masks agree" {
+test "observer near disclosure changes even when world visibility masks agree" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -5154,7 +5201,8 @@ test "observer collision disclosure changes even when world visibility masks agr
     for (0..25) |rank| {
         const at = streaming.order.at(streams[0].center, rank);
         if (!chunk_horizon.contains(2, streams[0].center, at)) continue;
-        const expected: u32 = if ((at.x == 0 or at.x == 1) and at.z == 0) 1 else 0;
+        // Eyes in section (1, 0, 0): both sections of the nine columns around it.
+        const expected: u32 = if (at.x >= 0 and at.x <= 2 and at.z >= -1 and at.z <= 1) 3 else 0;
         try std.testing.expectEqual(expected, ~occluded[streaming.columnIndex(0, at)] & 3);
     }
     try std.testing.expectEqual(@as(u64, 0), pending[0]);
