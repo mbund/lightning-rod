@@ -5,13 +5,20 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.Blocks;
 
 final class OcclusionFixture extends Fixture {
-    private static final BlockPos DEEP = new BlockPos(20, -32, 20);
+    // Two sections below every eye in the scene, past the 27 sections each player holds whole.
+    private static final BlockPos DEEP = new BlockPos(20, -48, 20);
     private static final BlockPos SEALED = new BlockPos(20, -1, 20);
     private static final BlockPos MARKER = new BlockPos(20, 16, 20);
     private static final BlockPos LID = new BlockPos(20, 15, 20);
     private static final net.minecraft.world.level.block.Block[] BLOCK_ENTITIES = {
         Blocks.SPAWNER, Blocks.TRIAL_SPAWNER, Blocks.VAULT, Blocks.BEE_NEST, Blocks.BEEHIVE
     };
+    // What concealed sections are sent as. Every mark below is something else, so a mark that
+    // reads as stone is concealed.
+    private static boolean concealed(Minecraft game, BlockPos position) {
+        return game.level.getBlockState(position).is(Blocks.STONE);
+    }
+
     private long started;
     private String phase = "surface";
     private boolean acknowledged;
@@ -68,7 +75,7 @@ final class OcclusionFixture extends Fixture {
         boolean alice = r.peer.equals("alice");
         switch (phase) {
             case "surface" -> {
-                if (!marker.is(Blocks.AIR) || visibleEntities(game) != 0) { client.fail("underground_disclosed_at_surface"); return; }
+                if (!concealed(game, MARKER) || visibleEntities(game) != 0) { client.fail("underground_disclosed_at_surface"); return; }
                 if (!blockEntitiesMatch(game, false)) { client.fail("block_entity_section_disclosed_at_surface"); return; }
                 if (!client.screenshot("occlusion_surface").done()) return;
                 acknowledged = true;
@@ -84,7 +91,7 @@ final class OcclusionFixture extends Fixture {
             }
             case "check_surface" -> {
                 if (alice) return;
-                if (!marker.is(Blocks.AIR) || visibleEntities(game) != 0 || !close(game.player.getY(), 65, 0.1)) {
+                if (!concealed(game, MARKER) || visibleEntities(game) != 0 || !close(game.player.getY(), 65, 0.1)) {
                     client.fail("other_observer_disclosure_leaked");
                     return;
                 }
@@ -98,15 +105,18 @@ final class OcclusionFixture extends Fixture {
                 if (!alice && !close(game.player.getY(), 65, 0.1)) { client.fail("surface_observer_moved"); return; }
                 if (!client.screenshot("occlusion_opened").done()) return;
                 acknowledged = true;
-                if (!game.level.getBlockState(SEALED).is(Blocks.AIR)) { client.fail("sealed_section_disclosed"); return; }
-                if (!game.level.getBlockState(LID).is(Blocks.AIR)) { client.fail("section_beneath_closed_floor_disclosed"); return; }
+                if (!concealed(game, SEALED)) { client.fail("sealed_section_disclosed"); return; }
+                // Alice holds the section under her floor whole, being next to her eyes. Bob sees
+                // only down the shaft to the floor.
+                if (alice != game.level.getBlockState(LID).is(Blocks.IRON_BLOCK)) { client.fail("near_section_not_held_whole"); return; }
+                if (!alice && !concealed(game, LID)) { client.fail("section_beneath_closed_floor_disclosed"); return; }
                 columnPacketsBeforeFloor = columnPackets.get();
                 client.send("opened_checked");
             }
             case "lid_opened" -> {
                 if (!game.level.getBlockState(LID).is(Blocks.IRON_BLOCK)) return;
-                if (columnPackets.get() <= columnPacketsBeforeFloor) { client.fail("section_lid_missing_palette_update"); return; }
-                if (!game.level.getBlockState(SEALED).is(Blocks.AIR)) { client.fail("sealed_section_disclosed_beneath_lid"); return; }
+                if (!alice && columnPackets.get() <= columnPacketsBeforeFloor) { client.fail("section_lid_missing_palette_update"); return; }
+                if (!concealed(game, SEALED)) { client.fail("sealed_section_disclosed_beneath_lid"); return; }
                 if (!client.screenshot("occlusion_lid_update").done()) return;
                 columnPacketsBeforeFloor = columnPackets.get();
                 lidChecked = true;
@@ -114,10 +124,14 @@ final class OcclusionFixture extends Fixture {
                 client.send("lid_checked");
             }
             case "floor_opened" -> {
+                // Falling through the opened section, alice lands on the one under it, held or not:
+                // concealed space is solid to the client, never a hole to fall into.
+                if (alice && game.player.getY() < -0.01) { client.fail("fell_into_concealed_section"); return; }
                 if (!game.level.getBlockState(SEALED).is(Blocks.EMERALD_BLOCK)) return;
+                if (alice && !close(game.player.getY(), 0, 0.1)) return;
                 if (columnPackets.get() <= columnPacketsBeforeFloor) { client.fail("section_reveal_missing_palette_update"); return; }
                 if (concealedSectionBlockUpdates.get() != 0) { client.fail("section_reveal_used_individual_block_updates"); return; }
-                if (!game.level.getBlockState(DEEP).is(Blocks.AIR)) { client.fail("deep_section_disclosed"); return; }
+                if (!concealed(game, DEEP)) { client.fail("deep_section_disclosed"); return; }
                 if (!client.screenshot("occlusion_section_update").done()) return;
                 client.event("section_reveal", "chunk_packets", columnPackets.get() - columnPacketsBeforeFloor,
                         "individual_block_updates", concealedSectionBlockUpdates.get());
@@ -127,8 +141,8 @@ final class OcclusionFixture extends Fixture {
             }
             case "inside_block" -> {
                 if (alice) {
-                    if (!game.level.getBlockState(DEEP).is(Blocks.AIR)) { client.fail("other_observer_fallback_leaked"); return; }
-                } else if (!game.level.getBlockState(DEEP).is(Blocks.AIR)) {
+                    if (!concealed(game, DEEP)) { client.fail("other_observer_fallback_leaked"); return; }
+                } else if (!concealed(game, DEEP)) {
                     client.fail("opaque_observer_bypassed_concealment");
                     return;
                 }
@@ -152,7 +166,7 @@ final class OcclusionFixture extends Fixture {
     private boolean blockEntitiesMatch(Minecraft game, boolean disclosed) {
         for (int index = 0; index < BLOCK_ENTITIES.length; index++) {
             var state = game.level.getBlockState(new BlockPos(24 + index, 17, 24));
-            if (!state.is(disclosed ? BLOCK_ENTITIES[index] : Blocks.AIR)) return false;
+            if (!state.is(disclosed ? BLOCK_ENTITIES[index] : Blocks.STONE)) return false;
         }
         return true;
     }

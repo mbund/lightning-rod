@@ -167,7 +167,8 @@ pub const Workspace = struct {
     }
 
     /// A column's packet, from its frame, which every protocol writes alike.
-    pub fn prepareDelivery(self: *Workspace, cache: *delivery_cache.Workspace, chunk: Chunk) !Delivery {
+    pub fn prepareDelivery(self: *Workspace, cache: *delivery_cache.Workspace, given: Chunk) !Delivery {
+        const chunk = withSky(given);
         assert(chunk.sections == .baked);
         self.baked = chunk.sections.baked.view;
         // Baked frames reach one workspace from more than one place, and no number those
@@ -203,7 +204,8 @@ pub const Workspace = struct {
         return error.UnsupportedProtocol;
     }
 
-    pub fn prepare(self: *Workspace, chunk: Chunk) !Prepared {
+    pub fn prepare(self: *Workspace, given: Chunk) !Prepared {
+        const chunk = withSky(given);
         assert(chunk.workspace == self);
         if (chunk.sections == .baked) {
             const value = chunk.sections.baked;
@@ -459,6 +461,36 @@ pub const Workspace = struct {
         return if (self.disclosure & (@as(u32, 1) << @intCast(index)) != 0) &self.summaries[index] else &self.cover;
     }
 };
+
+pub const concealment_filler: u16 = @intCast(game_data.registry.block_stone_default_state);
+
+/// The column with its open sky disclosed. Biomes stay as they were chosen: air shows nothing of
+/// them, but a biome would tell of the column hidden under it.
+fn withSky(given: Chunk) Chunk {
+    var chunk = given;
+    chunk.biome_disclosure = given.disclosure & given.biome_disclosure;
+    chunk.disclosure |= skyAir(chunk.sections);
+    return chunk;
+}
+
+/// The sections above a column's highest one that is not all air. They hide nothing, and
+/// sending them as filler would roof the sky, so they always go out true.
+fn skyAir(sections: Sections) u32 {
+    var blocked: u32 = 0;
+    switch (sections) {
+        .loaded => |values| for (values, 0..) |section, index| {
+            if (section.view != .uniform or !isAir(section.view.uniform)) blocked |= @as(u32, 1) << @intCast(index);
+        },
+        .baked => |value| for (0..value.view.header.count) |index| {
+            const bit = @as(u32, 1) << @intCast(index);
+            if (value.view.header.uniform & bit == 0 or !isAir(value.view.header.states[index])) blocked |= bit;
+        },
+    }
+    const count = sections.count();
+    assert(count > 0 and count <= 32);
+    const all: u32 = @truncate((@as(u64, 1) << @intCast(count)) - 1);
+    return all & ~@as(u32, @truncate((@as(u64, 1) << @intCast(32 - @clz(blocked))) - 1));
+}
 
 fn isAir(state: u16) bool {
     return state == game_data.registry.block_air_default_state or state == game_data.registry.block_cave_air_default_state or state == game_data.registry.block_void_air_default_state;
@@ -890,7 +922,9 @@ pub const Chunk = struct {
     disclosure: u32 = std.math.maxInt(u32),
     biome_disclosure: u32 = std.math.maxInt(u32),
     biome_neighbors: ?*const BiomeNeighborhood = null,
-    concealment: u16 = 0,
+    /// What hidden sections are sent as: solid, so a client never moves into space it has not
+    /// been told the truth about. Open sky above the column is sent true (`skyAir`).
+    concealment: u16 = concealment_filler,
     frontier: u32 = 0,
 };
 
@@ -1522,8 +1556,8 @@ test "concealed sections borrow the nearest disclosed biome without exposing hid
     for (covered, 0..) |section, index| {
         const expected: usize = if (index <= 2) 0 else 4;
         try std.testing.expect(section.biomes.?.values == &biomes[expected]);
-        try std.testing.expectEqual(@as(u16, if (index == 0 or index == 4) 1 else 0), section.view.get(0));
-        try std.testing.expectEqual(@as(u16, if (index == 0 or index == 4) 4096 else 0), workspace.summaryAt(index).state.count);
+        try std.testing.expectEqual(@as(u16, if (index == 0 or index == 4) 1 else concealment_filler), section.view.get(0));
+        try std.testing.expectEqual(@as(u16, 4096), workspace.summaryAt(index).state.count);
     }
     chunk.disclosure = 0;
     for (workspace.representation(chunk)) |section| try std.testing.expect(section.biomes == null);
@@ -2085,6 +2119,31 @@ test "biome planes match expanded cells through every palette width and protocol
     }
 }
 
+test "hidden sections go out solid below the column's top and true in the sky above it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const workspace = try Workspace.init(arena.allocator(), 1 << 20, &.{.{ .number = 0 }}, try testBlocks(arena.allocator()));
+    const air: u16 = @intCast(game_data.registry.block_air_default_state);
+    const cave: u16 = @intCast(game_data.registry.block_cave_air_default_state);
+    const dirt: u16 = @intCast(game_data.registry.block_dirt_default_state);
+    // An empty cave section under the ground, the ground, then two of sky.
+    const states = [_]u16{ dirt, cave, dirt, air, air };
+    var sections: [states.len]section_views.Section = undefined;
+    for (&sections, states) |*section, state| section.* = .{ .stamp = .{ .constant = state }, .view = .{ .uniform = state } };
+    try std.testing.expectEqual(@as(u32, 0b11000), skyAir(.{ .loaded = &sections }));
+    for ([_]u32{ 0, 0b00100, 0b10001 }) |disclosure| {
+        const chunk = withSky(.{ .x = 0, .z = 0, .minimum_section = 0, .sections = .{ .loaded = &sections }, .biome = 0, .workspace = workspace, .light = undefined, .disclosure = disclosure });
+        try std.testing.expectEqual(disclosure | 0b11000, chunk.disclosure);
+        for (workspace.representation(chunk), states, 0..) |section, state, index| {
+            const shown = chunk.disclosure & (@as(u32, 1) << @intCast(index)) != 0;
+            try std.testing.expectEqual(if (shown) state else concealment_filler, section.view.get(0));
+        }
+    }
+    // A column of nothing but air hides nothing.
+    for (&sections) |*section| section.* = .{ .stamp = .{ .constant = air }, .view = .{ .uniform = air } };
+    try std.testing.expectEqual(@as(u32, 0b11111), skyAir(.{ .loaded = &sections }));
+}
+
 test "disclosure variants retain immutable source summaries" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2102,7 +2161,7 @@ test "disclosure variants retain immutable source summaries" {
     chunk.disclosure = 2;
     try workspace.prepareSections(workspace.representation(chunk));
     try std.testing.expectEqualDeep(source, workspace.summaries[0].state);
-    try std.testing.expectEqual(@as(u16, 0), workspace.summaryAt(0).state.count);
+    try std.testing.expectEqual(@as(u16, 4096), workspace.summaryAt(0).state.count);
     const builds = workspace.summary_builds;
     chunk.disclosure = 3;
     try workspace.prepareSections(workspace.representation(chunk));

@@ -60,12 +60,13 @@ final class OcclusionTransitionFixture extends Fixture {
                         || game.level.getBrightness(LightLayer.BLOCK, RETAINED_LIGHT) != BLOCK_LIGHT) return;
                 lamp = Lamp.RESTORED;
             }
+            // Concealed ground reads as stone, and the sky above the highest ground as the air it is.
             for (var offset : HORIZON) {
-                if (!game.level.getBlockState(at(offset, 64)).is(Blocks.AIR)
+                if (!game.level.getBlockState(at(offset, 64)).is(Blocks.STONE)
                         || !game.level.getBlockState(at(offset, 96)).is(Blocks.AIR)) { client.fail("sealed_cave_disclosed_horizon"); return; }
             }
             for (int distance : MARKER_COLUMNS) for (int height : MARKER_HEIGHTS) {
-                if (!game.level.getBlockState(at(new int[]{distance, 0}, height)).is(Blocks.AIR)) {
+                if (!game.level.getBlockState(at(new int[]{distance, 0}, height)).is(Blocks.STONE)) {
                     client.fail("sealed_cave_disclosed_elevated_terrain");
                     return;
                 }

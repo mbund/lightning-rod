@@ -31,7 +31,8 @@ final class OcclusionBiomesFixture extends Fixture {
         }
         for (int height : new int[]{17, 80, 303}) {
             var hidden = new BlockPos(56, height, 24);
-            if (!game.level.getBlockState(hidden).is(Blocks.AIR)) { client.fail("concealed_column_disclosed"); return; }
+            // Concealed ground reads as stone, and the sky above it as the air it is.
+            if (!game.level.getBlockState(hidden).is(height == 17 ? Blocks.STONE : Blocks.AIR)) { client.fail("concealed_column_disclosed"); return; }
             var expected = height == 17 ? Biomes.DESERT : Biomes.BADLANDS;
             if (!game.level.getNoiseBiome(hidden.getX() >> 2, hidden.getY() >> 2, hidden.getZ() >> 2).is(expected)) {
                 client.fail("cover_biome_did_not_use_nearest_disclosed_column_" + height);

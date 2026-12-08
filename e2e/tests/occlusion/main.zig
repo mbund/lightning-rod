@@ -13,8 +13,8 @@ const minecraft = @import("minecraft_model");
 pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
-            // Moves are checked as in play: a client whose floor is opened falls through what it
-            // has not been sent yet, and the server puts it back on what is there.
+            // Moves are checked as in play: a client that fell into space it was not told the
+            // truth about would be put back, and the fixture fails if alice sinks that far.
             lightning_rod.plugin.configured(Players, .{ .maximum = 2, .render_distance = 2, .spawn_for_player = spawn }),
         }),
         lightning_rod.plugin.configured(Probe, .{}),
@@ -67,7 +67,8 @@ const Probe = struct {
         }
         try deps.chunks.setBlock(0, .{ .x = 20, .y = 15, .z = 20 }, @intCast(protocols.registry.block_iron_block_default_state));
         try deps.chunks.setBlock(0, .{ .x = 20, .y = -1, .z = 20 }, @intCast(protocols.registry.block_emerald_block_default_state));
-        try deps.chunks.setBlock(0, .{ .x = 20, .y = -32, .z = 20 }, @intCast(protocols.registry.block_diamond_block_default_state));
+        // Two sections below every eye in the scene, past the 27 sections each player holds whole.
+        try deps.chunks.setBlock(0, .{ .x = 20, .y = -48, .z = 20 }, @intCast(protocols.registry.block_diamond_block_default_state));
         var item: [1]u64 = undefined;
         try deps.dropped.createMany(&.{.{ .world = 0, .position = .{ 29.5, 17.5, 29.5 }, .stack = .{ .item = try deps.items.define("minecraft:diamond"), .count = 1 }, .metadata = .{ .pickup_delay = 32767 } }}, &item);
         try deps.experience.award(0, .{ 30.5, 17.5, 30.5 }, 1);

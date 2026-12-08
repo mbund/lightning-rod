@@ -705,7 +705,6 @@ const Bytes = struct {
             .biome = game_data.registry.biomeId("minecraft:plains").?,
             .light = .{ .source = .{ .computed = &wire.engine }, .count = baker.height + 2, .masks = light_masks },
             .disclosure = mask,
-            .concealment = 0,
         };
         const prepared = try wire.workspace.prepare(chunk);
         const encoded = try sessions.packet_api.encode(Version, chunk_encoding.write, wire.bytes, .{ mapping, &prepared, &wire.catalog.values[0] });
