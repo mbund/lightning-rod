@@ -67,12 +67,29 @@ pub const Scene = struct {
     empty: bool = false,
     /// The column at the origin holds noise in eight sections, too much for a small page.
     noisy: bool = false,
+    /// Section 4 of every column is stone round a coal ore at its middle, which the hull hides.
+    buried: bool = false,
+
+    pub const buried_ore: usize = 8 * 256 + 8 * 16 + 8;
 
     pub fn read(self: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
         for (batch.requests) |*request| {
             request.output[0] = 3;
             for (0..64) |cell| std.mem.writeInt(u16, request.output[1 + cell * 2 ..][0..2], @intCast(game_data.registry.biomeId("minecraft:plains").?), .little);
             const blocks = request.output[chunks.encoding.biome_header_bytes..];
+            if (self.buried and request.section.y == 4) {
+                blocks[0] = 1;
+                for (0..4096) |local| {
+                    const value = if (local == buried_ore) game_data.registry.blockStateId("minecraft:coal_ore").? else game_data.registry.block_stone_default_state;
+                    std.mem.writeInt(u16, blocks[1 + local * 2 ..][0..2], @intCast(value), .little);
+                }
+                request.result = chunks.encoding.maximum_decoded_bytes;
+                continue;
+            }
+            if (self.buried) {
+                request.result = chunks.encoding.biome_header_bytes + chunks.uniform(0, blocks);
+                continue;
+            }
             if (self.noisy and request.section.x == 0 and request.section.z == 0 and request.section.y >= 0 and request.section.y < 8) {
                 blocks[0] = 1;
                 var prng: std.Random.DefaultPrng = .init(@intCast(request.section.y + 1));
@@ -693,6 +710,74 @@ test "a column larger than a page goes alone with room for it, and its player st
     try std.testing.expect(largest > page_bytes);
     try std.testing.expectEqual(@as(u64, 0), streaming.deliveries.oversized_columns.value());
     try std.testing.expectEqual(@as(u32, 0), service.disconnects[0].load(.acquire));
+}
+
+test "a column within reach goes out with the true blocks the hull would hide" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
+    defer registry.deinit();
+    var path: [256]u8 = undefined;
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/reach-truth", .{directory.sub_path}) });
+    defer store.deinit();
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
+    const world = try dimensions.create(.{ .name = "test:reach", .dimension = .{ .name = "test:dimension", .minimum_section = -4, .section_count = 24, .skylight = true } });
+    var catalog = try protocols.Default.init(allocator);
+    defer catalog.deinit(allocator);
+    var sink: Sink = .{};
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .pages = 16, .page_bytes = 64 * 1024, .protocols = &catalog.values });
+    defer {
+        if (service.tick_active) service.endTick(false);
+        var remaining = service.outputBatch();
+        while (remaining.next()) |_| {}
+        service.deinit();
+    }
+    // Standing on section 4, whose ore is within reach of its eyes.
+    var player_records: [1]Players.Player = .{.{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 80, .z = 8.5 }, .protocol = catalog.values[0].number }};
+    service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+    var players: Players = .{ .deps = undefined, .config = .{ .maximum = 1, .render_distance = 2 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try players.initIndexes(allocator);
+    try players.rebuildIndexes();
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    var source: Scene = .{ .buried = true };
+    terrain.setSource(chunks.Source.init(&source, Scene.read));
+    const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
+    const block_properties = try test_blocks.vanilla(allocator);
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
+    defer service.unsubscribeOutput(streaming.changed);
+    defer terrain.unsubscribeReady(streaming.changed);
+    const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
+    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .blocks = blocks, .io = io };
+    background.start();
+    defer background.stop();
+    for (0..2048) |_| {
+        service.beginTick();
+        streaming.endTick(true);
+        blocks.endTick(true);
+        service.endTick(true);
+        while (try terrain.generation.processOne(io)) {}
+        try terrain.poll();
+        try background.poll();
+        var taken = service.outputBatch();
+        while (taken.next()) |packet| streaming.clientsTook(packet);
+        // The first column a player is sent is the one it stands in.
+        if (streaming.streams[0].delivered != 0) break;
+    } else return error.ColumnNeverSent;
+    const offset = 4 - -4;
+    const held = streaming.heldColumn(0, Streaming.View.capture(player_records[0]), .{ .x = 0, .z = 0 }) orelse return error.ColumnNotHeld;
+    // Its eye block at 81 reaches 76 to 86: section 4 and the air of section 5 above it.
+    try std.testing.expectEqual(@as(u32, 0b11) << offset, held.truthful);
+    // The section the packet was written from, word for word.
+    const section = streaming.truth_frame.terrain[offset].?.view();
+    var words: [8192]u8 = undefined;
+    var states: [4096]u16 = undefined;
+    try section.materialize(&streaming.encoding.word_decoder, &words, &states);
+    try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.blockStateId("minecraft:coal_ore").?)), states[Scene.buried_ore]);
+    try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.block_stone_default_state)), states[Scene.buried_ore + 1]);
 }
 
 test "streaming movement preserves planned owners while delivery catches up" {
