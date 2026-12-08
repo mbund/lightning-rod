@@ -32,7 +32,7 @@ final class DataSnapshot {
         var shapes = new LinkedHashMap<List<AABB>, Integer>();
         try (BufferedWriter file = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8); var json = new JsonWriter(file)) {
             json.beginObject();
-            json.name("name").value(SharedConstants.getCurrentVersion().name());
+            json.name("name").value(versionName());
             json.name("protocol").value(SharedConstants.getProtocolVersion());
             json.name("blocks").beginArray();
             for (var block : BuiltInRegistries.BLOCK) block(json, block, tools, shapes);
@@ -60,6 +60,19 @@ final class DataSnapshot {
             json.endObject();
         }
         Files.move(temporary, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /// The release's name: `getName()` before 1.21.6, `name()` after.
+    private static String versionName() throws ReflectiveOperationException {
+        Object version = SharedConstants.getCurrentVersion();
+        for (String method : new String[] { "name", "getName" }) {
+            try {
+                return (String) version.getClass().getMethod(method).invoke(version);
+            } catch (NoSuchMethodException error) {
+                // the other release's name
+            }
+        }
+        throw new NoSuchMethodException("No version name on " + version.getClass());
     }
 
     private static void block(JsonWriter json, Block block, List<Item> tools, LinkedHashMap<List<AABB>, Integer> shapes) throws Exception {

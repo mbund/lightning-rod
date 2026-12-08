@@ -12,7 +12,6 @@ import net.minecraft.tags.TagKey;
 import net.minecraft.world.flag.FeatureFlags;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.ItemLike;
-import net.minecraft.world.level.block.entity.FuelValues;
 
 public final class FuelSnapshot {
     private record Rule(int kind, String name, int ticks) {}
@@ -37,11 +36,10 @@ public final class FuelSnapshot {
 
     static void write(Path path, RegistryAccess lookup) throws Exception {
         Files.createDirectories(path.toAbsolutePath().getParent());
-        FuelApi.prepare(lookup);
         rules.clear();
         depth = 0;
         recording = Thread.currentThread();
-        try { FuelValues.vanillaBurnTimes(lookup, FeatureFlags.DEFAULT_FLAGS); }
+        try { FuelApi.burnTimes(lookup, FeatureFlags.DEFAULT_FLAGS); }
         finally { recording = null; }
         if (rules.isEmpty() || depth != 0) throw new IllegalStateException("Fuel builder instrumentation missing");
         try (var output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(path)))) {

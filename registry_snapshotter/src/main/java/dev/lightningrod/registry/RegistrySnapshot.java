@@ -24,9 +24,7 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.Bootstrap;
-import net.minecraft.server.RegistryLayer;
 import net.minecraft.server.packs.PackType;
-import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.tags.TagLoader;
 import net.minecraft.tags.TagNetworkSerialization;
@@ -49,14 +47,17 @@ public final class RegistrySnapshot implements ModInitializer {
         if (args.length != 1) throw new IllegalArgumentException("Expected output path");
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        var protocol = System.getProperty("mcc.protocolOutput");
+        var trace = System.getProperty("mcc.protocolTrace");
+        if (protocol != null) dev.lightningrod.registry.protocol.ProtocolSnapshot.write(Path.of(protocol), trace == null ? null : Path.of(trace), SharedConstants.getProtocolVersion());
         var builtin = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
         try (var resources = new MultiPackResourceManager(PackType.SERVER_DATA,
-                List.of(ServerPacksSource.createVanillaPackSource()))) {
+                List.of(RegistryLoader.vanilla()))) {
             var pending = TagLoader.loadTagsForExistingRegistries(resources, builtin);
             for (var tags : pending) tags.apply();
-            var dynamic = RegistryLoader.load(resources, builtin);
-            var combined = RegistryLayer.createRegistryAccess().replaceFrom(RegistryLayer.WORLDGEN, dynamic);
+            var combined = RegistryLoader.load(resources, builtin);
             var lookup = combined.compositeAccess();
+            RegistryLoader.bind(lookup);
             var pack = System.getProperty("mcc.packOutput");
             if (pack != null) PackSnapshot.write(Path.of(pack), resources);
             var cooking = System.getProperty("mcc.fuelOutput");
@@ -84,7 +85,7 @@ public final class RegistrySnapshot implements ModInitializer {
                         for (var group : groups.entrySet()) {
                             tags.writeUtf(group.getKey());
                             scratch.clear();
-                            group.getValue().write(scratch);
+                            RegistryLoader.write(group.getValue(), scratch);
                             var entries = new TreeMap<String, int[]>();
                             int count = scratch.readVarInt();
                             for (int i = 0; i < count; i++) {

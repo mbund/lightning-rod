@@ -3,6 +3,16 @@ package dev.lightningrod.registry;
 import net.minecraft.util.valueproviders.IntProvider;
 
 final class PhysicsApi {
+    // Gone in 26.3: the physics snapshot is only for releases that have it.
+    private static java.lang.reflect.Method blocksMotion;
+    static boolean blocksMotion(net.minecraft.world.level.block.state.BlockState state) {
+        try {
+            if (blocksMotion == null) blocksMotion = net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.class.getMethod("blocksMotion");
+            return (boolean) blocksMotion.invoke(state);
+        } catch (ReflectiveOperationException failed) {
+            throw new IllegalStateException("No blocksMotion on this release", failed);
+        }
+    }
     static int minimum(IntProvider provider) { return provider.minInclusive(); }
     static int maximum(IntProvider provider) { return provider.maxInclusive(); }
     // Since 26.1 a holder set, which every vanilla item fills from a tag.

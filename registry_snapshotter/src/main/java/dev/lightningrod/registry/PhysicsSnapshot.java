@@ -70,7 +70,7 @@ final class PhysicsSnapshot {
                 output.writeInt(Integer.reverseBytes(Float.floatToRawIntBits(state.getBlock().getSpeedFactor())));
                 output.writeByte(fluid.is(FluidTags.WATER) ? 1 : fluid.is(FluidTags.LAVA) ? 2 : 0);
                 output.writeByte(fluid.getAmount());
-                int flags = state.blocksMotion() ? 1 : 0;
+                int flags = PhysicsApi.blocksMotion(state) ? 1 : 0;
                 if (!fluid.isEmpty() && fluid.hasProperty(FlowingFluid.FALLING) && fluid.getValue(FlowingFluid.FALLING)) flags |= 2;
                 if (state.getBlock() instanceof IceBlock) flags |= 4;
                 if (state.is(net.minecraft.world.level.block.Blocks.WATER) || state.is(net.minecraft.world.level.block.Blocks.BUBBLE_COLUMN)) flags |= 8;

@@ -1,5 +1,5 @@
 {
-  "required": true,
+  "required": false,
   "package": "dev.lightningrod.registry.mixin",
   "mixins": ["FuelBuilderMixin"],
   "injectors": {"defaultRequire": 1}

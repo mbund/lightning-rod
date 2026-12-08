@@ -5,5 +5,6 @@
   {"release": "1.21.9", "api": "input"},
   {"release": "1.21.11", "api": "network"},
   {"release": "26.1", "api": "modern"},
-  {"release": "26.2", "api": "current"}
+  {"release": "26.2", "api": "current"},
+  {"release": "26.3", "api": "layered"}
 ]

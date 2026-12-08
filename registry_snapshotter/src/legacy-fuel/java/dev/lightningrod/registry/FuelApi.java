@@ -5,6 +5,6 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 
 final class FuelApi {
-    static void prepare(RegistryAccess lookup) {}
+    static void burnTimes(RegistryAccess lookup, net.minecraft.world.flag.FeatureFlagSet flags) { net.minecraft.world.level.block.entity.FuelValues.vanillaBurnTimes(lookup, flags); }
     static ItemStack remainder(Item item) { return item.getCraftingRemainder(); }
 }

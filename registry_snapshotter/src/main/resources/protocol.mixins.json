@@ -1,0 +1,6 @@
+{
+  "required": true,
+  "package": "dev.lightningrod.registry.mixin",
+  "mixins": ["ProtocolBuilderMixin"],
+  "injectors": {"defaultRequire": 1}
+}
