@@ -82,7 +82,6 @@ pub const Mining = struct {
         started: u64 = 0,
         active: bool = false,
         finishing: bool = false,
-        complete: bool = false,
         stage: i8 = -1,
         selected_slot: u4 = 0,
         tool: BlockLoot.Tool = .{},
@@ -256,7 +255,6 @@ pub const Mining = struct {
         if (action == .cancel) {
             state.active = false;
             state.finishing = false;
-            state.complete = false;
             state.stage = -1;
             return;
         }
@@ -284,11 +282,111 @@ pub const Mining = struct {
             state.started = current_tick;
             state.active = true;
             state.finishing = false;
-            state.complete = status.gamemode == .creative or delta >= 1;
+            // ServerPlayerGameMode.handleBlockBreakAction breaks creative and instant digs as the
+            // packet is handled, so the moves after it find the block gone.
+            if (status.gamemode == .creative or delta >= 1) try self.destroy(handle.index, state, block, evaluation, held);
         } else if (state.active and std.meta.eql(state.position, minecraft.BlockPosition{ .x = position.x, .y = position.y, .z = position.z })) {
-            state.complete = delta * @as(f32, @floatFromInt(current_tick - state.started + 1)) >= 0.7;
-            state.finishing = !state.complete;
+            if (delta * @as(f32, @floatFromInt(current_tick - state.started + 1)) >= 0.7) {
+                try self.destroy(handle.index, state, block, evaluation, held);
+            } else state.finishing = true;
         }
+    }
+
+    /// ServerPlayerGameMode.destroyAndAck: the block a player dug is broken and its digging ends.
+    /// A block an action denies is put back for the player.
+    fn destroy(self: *Mining, index: usize, state: *State, block: u16, evaluation: Registry.Result, held: inventories.Contents) !void {
+        const players = self.deps.players;
+        const player = players.records[index];
+        const handle = player.handle.?;
+        const creative = self.deps.player_states.records[index].gamemode == .creative;
+        const position: chunks.Position = .{ .x = state.position.x, .y = state.position.y, .z = state.position.z };
+        const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 + @as(u16, state.selected_slot) };
+        defer {
+            state.active = false;
+            state.finishing = false;
+            state.stage = -1;
+        }
+        // ServerPlayerGameMode.destroyBlock: Level.removeBlock, so what the block
+        // held drops first, then the tool wears, then Block.playerDestroy with the
+        // tool as it was: hunger, the loot thrown, then the experience.
+        self.loot_scratch.reset();
+        const removed = try self.deps.actions.apply(.{
+            .action = .remove,
+            .player = &player,
+            .position = position,
+            .state = block,
+        });
+        if (removed == .denied) {
+            try self.deps.blocks.correct(player.world, position);
+            return;
+        }
+        if (removed == .pass or evaluation.replacement != 0) try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = evaluation.replacement }}, .{});
+        var worn = held.stack;
+
+        if (!creative) {
+            const tool = if (held.stack) |stack| try self.deps.items.acquire(stack) else null;
+            defer if (tool) |prepared| prepared.release();
+            // ItemStack.mineBlock.
+            if (held.stack) |stack| {
+                if (evaluation.hardness != 0 and evaluation.tool_damage > 0) worn = try self.deps.durability.wear(stack, .{
+                    .amount = @intCast(evaluation.tool_damage),
+                    .slot = 0,
+                    .actor = &player,
+                    .random = self.deps.levels.stdRandom(),
+                    .scratch = &self.loot_scratch,
+                });
+            }
+            if (evaluation.harvest and evaluation.diggable) {
+                self.deps.player_states.exhaust(&player, 0.005);
+                var stacks: [loot_tables.maximum_drops]inventories.Stack = undefined;
+                var pops: [loot_tables.maximum_drops]BlockLoot.Pop = undefined;
+                const found = try self.deps.loot.drops(.{ .world = player.world, .position = position, .state = block, .tool = if (tool) |prepared| prepared.view else null, .player = player.uuid }, &stacks);
+                for (found, pops[0..found.len]) |stack, *thrown| thrown.* = .{ .position = position, .stack = stack };
+                try self.deps.loot.pop(player.world, pops[0..found.len]);
+                // BlockState.spawnAfterBreak: EnchantmentHelper.processBlockExperience.
+                var experience = self.deps.loot.experience(block);
+                if (state.tool.enchanted and evaluation.experience.enchantments) {
+                    experience = @max(0, try self.deps.enchantments.effects.modify(.{
+                        .item = tool.?.view,
+                        .slot = 0,
+                        .amount = @floatFromInt(experience),
+                        .channel = .block_experience,
+                        .random = self.deps.levels.stdRandom(),
+                        .player = player.uuid,
+                        .actor = &player,
+                        .location = .{ .world = player.world, .position = .{ .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) } },
+                        .scratch = &self.loot_scratch,
+                    }));
+                }
+                try self.deps.loot.award(player.world, position, experience);
+            }
+        }
+
+        if (!std.meta.eql(worn, held.stack)) {
+            const committed = try self.deps.inventories.set(slot, held.revision, worn);
+            assert(committed);
+            self.deps.menus.changed(index);
+        }
+
+        var candidates = players.nearby(player.world, player.position, players.config.render_distance);
+        const targets = self.targets;
+        const deliveries = self.deliveries;
+        var count: usize = 0;
+        while (candidates.next()) |other| {
+            if (!self.deps.visibility.player_entity.allows(handle, other)) continue;
+            const observer = players.records[other];
+            const recipient = observer.handle orelse continue;
+            if (other == index or observer.world != player.world or observer.stage != .ready) continue;
+            if (!players.sees(observer, player.position)) continue;
+            if (!self.disclosed(index, other)) continue;
+            if (self.deps.streaming) |streaming| {
+                if (!streaming.snapshotVisibility().blockVisible(other, &observer, player.world, .{ position.x, position.y, position.z })) continue;
+            }
+            targets[count] = .{ .handle = recipient, .protocol = observer.protocol };
+            count += 1;
+        }
+        players.deps.packets.fanout(writeWorldEvent, targets[0..count], .{ state.position, block }, 2048, deliveries[0..count]) catch |err|
+            std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
     }
 
     /// At its turn: who mining keeps track of, and none mines who cannot.
@@ -327,7 +425,6 @@ pub const Mining = struct {
             }
             const handle = player.handle.?;
             assert(status.uuid == player.uuid);
-            const creative = status.gamemode == .creative;
 
             if (state.generation != handle.generation or state.teleport_id != player.teleport_id)
                 state.* = .{
@@ -340,8 +437,6 @@ pub const Mining = struct {
             if (!state.active and state.stage == -1) continue;
             const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 + @as(u16, state.selected_slot) };
             const held = try self.deps.inventories.get(slot);
-            var complete = state.complete;
-
             var stage: i8 = -1;
             if (state.active) {
                 const position: chunks.Position = .{ .x = state.position.x, .y = state.position.y, .z = state.position.z };
@@ -349,103 +444,13 @@ pub const Mining = struct {
 
                 if (block == 0) state.active = false else {
                     const evaluation = try self.evaluateBlock(&player, state, block, state.position, held.stack);
-                    if (!evaluation.diggable or evaluation.hardness < 0) {
-                        state.active = false;
-                        complete = false;
-                    }
+                    if (!evaluation.diggable or evaluation.hardness < 0) state.active = false;
                     const progress = if (!evaluation.diggable or evaluation.hardness < 0) @as(f32, 0) else if (evaluation.hardness == 0) @as(f32, 1) else evaluation.speed / evaluation.hardness / @as(f32, if (evaluation.harvest) 30 else 100) / @as(f32, if (player.on_ground) 1 else 5) * @as(f32, @floatFromInt(players.ticks - state.started + 1));
-                    complete = complete or (state.finishing and progress >= 1);
                     stage = if (state.active) @intFromFloat(@min(9, @floor(progress * 10))) else -1;
-                    if (complete) {
-                        // ServerPlayerGameMode.destroyBlock: Level.removeBlock, so what the block
-                        // held drops first, then the tool wears, then Block.playerDestroy with the
-                        // tool as it was: hunger, the loot thrown, then the experience.
-                        self.loot_scratch.reset();
-                        const removed = try self.deps.actions.apply(.{
-                            .action = .remove,
-                            .player = &player,
-                            .position = position,
-                            .state = block,
-                        });
-                        if (removed == .denied) {
-                            try self.deps.blocks.correct(player.world, position);
-                            state.active = false;
-                            state.finishing = false;
-                            state.complete = false;
-                            state.stage = -1;
-                            continue;
-                        }
-                        if (removed == .pass or evaluation.replacement != 0) try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = evaluation.replacement }}, .{});
-                        var worn = held.stack;
-
-                        if (!creative) {
-                            const tool = if (held.stack) |stack| try self.deps.items.acquire(stack) else null;
-                            defer if (tool) |prepared| prepared.release();
-                            // ItemStack.mineBlock.
-                            if (held.stack) |stack| {
-                                if (evaluation.hardness != 0 and evaluation.tool_damage > 0) worn = try self.deps.durability.wear(stack, .{
-                                    .amount = @intCast(evaluation.tool_damage),
-                                    .slot = 0,
-                                    .actor = &player,
-                                    .random = self.deps.levels.stdRandom(),
-                                    .scratch = &self.loot_scratch,
-                                });
-                            }
-                            if (evaluation.harvest and evaluation.diggable) {
-                                self.deps.player_states.exhaust(&player, 0.005);
-                                var stacks: [loot_tables.maximum_drops]inventories.Stack = undefined;
-                                var pops: [loot_tables.maximum_drops]BlockLoot.Pop = undefined;
-                                const found = try self.deps.loot.drops(.{ .world = player.world, .position = position, .state = block, .tool = if (tool) |prepared| prepared.view else null, .player = player.uuid }, &stacks);
-                                for (found, pops[0..found.len]) |stack, *thrown| thrown.* = .{ .position = position, .stack = stack };
-                                try self.deps.loot.pop(player.world, pops[0..found.len]);
-                                // BlockState.spawnAfterBreak: EnchantmentHelper.processBlockExperience.
-                                var experience = self.deps.loot.experience(block);
-                                if (state.tool.enchanted and evaluation.experience.enchantments) {
-                                    experience = @max(0, try self.deps.enchantments.effects.modify(.{
-                                        .item = tool.?.view,
-                                        .slot = 0,
-                                        .amount = @floatFromInt(experience),
-                                        .channel = .block_experience,
-                                        .random = self.deps.levels.stdRandom(),
-                                        .player = player.uuid,
-                                        .actor = &player,
-                                        .location = .{ .world = player.world, .position = .{ .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) } },
-                                        .scratch = &self.loot_scratch,
-                                    }));
-                                }
-                                try self.deps.loot.award(player.world, position, experience);
-                            }
-                        }
-
-                        if (!std.meta.eql(worn, held.stack)) {
-                            const committed = try self.deps.inventories.set(slot, held.revision, worn);
-                            assert(committed);
-                            self.deps.menus.changed(index);
-                        }
-
-                        var candidates = players.nearby(player.world, player.position, players.config.render_distance);
-                        const targets = self.targets;
-                        const deliveries = self.deliveries;
-                        var count: usize = 0;
-                        while (candidates.next()) |other| {
-                            if (!self.deps.visibility.player_entity.allows(handle, other)) continue;
-                            const observer = players.records[other];
-                            const recipient = observer.handle orelse continue;
-                            if (other == index or observer.world != player.world or observer.stage != .ready) continue;
-                            if (!players.sees(observer, player.position)) continue;
-                            if (!self.disclosed(index, other)) continue;
-                            if (self.deps.streaming) |streaming| {
-                                if (!streaming.snapshotVisibility().blockVisible(other, &observer, player.world, .{ position.x, position.y, position.z })) continue;
-                            }
-                            targets[count] = .{ .handle = recipient, .protocol = observer.protocol };
-                            count += 1;
-                        }
-                        players.deps.packets.fanout(writeWorldEvent, targets[0..count], .{ state.position, block }, 2048, deliveries[0..count]) catch |err|
-                            std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
-
-                        state.active = false;
-                        state.finishing = false;
-                        state.complete = false;
+                    // ServerPlayerGameMode.tick's delayed destroy: a dig its client finished before
+                    // the server counted it done breaks once it is.
+                    if (state.active and state.finishing and progress >= 1) {
+                        try self.destroy(index, state, block, evaluation, held);
                         stage = -1;
                     }
                 }

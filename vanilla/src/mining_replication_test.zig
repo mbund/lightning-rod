@@ -44,6 +44,9 @@ const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 const Protocol = protocols.implementations[0].Protocol;
 const selected_protocols = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
 const position: minecraft.BlockPosition = .{ .x = 8, .y = 65, .z = 8 };
+/// A clock this far on counts any dig in these tests done: the slowest, a spawner by hand, gains
+/// 0.002 a tick and is done at 0.7, after 350 ticks.
+const finished_ticks: u64 = 1 << 16;
 
 const Sink = struct {
     pub fn notify(_: *Sink, _: std.Io) void {}
@@ -165,6 +168,14 @@ const Fixture = struct {
         self.service.input_events = &events;
         defer self.service.input_events = &.{};
         try self.mining.deps.input.tick(std.testing.failing_allocator);
+    }
+
+    /// Finishes a player's dig as its client does once the block is done: started at tick zero,
+    /// so a clock moved on by `finished_ticks` counts any dig here done.
+    fn finishDig(self: *Fixture, index: usize, at: minecraft.BlockPosition) !void {
+        std.debug.assert(self.mining.deps.players.ticks >= finished_ticks);
+        self.mining.states[index].started = 0;
+        try self.dig(index, 2, at);
     }
 
     fn tick(self: *Fixture) !Delivery {
@@ -405,6 +416,7 @@ pub fn verifyReadWindow() !void {
     defer registry.deinit();
     var fixture = try Fixture.init(allocator, &store, &registry, 2);
     defer fixture.deinit();
+    fixture.mining.deps.players.ticks = finished_ticks;
     const Action = struct {
         terrain: *chunks.Chunks,
         calls: usize = 0,
@@ -420,10 +432,12 @@ pub fn verifyReadWindow() !void {
     var action: Action = .{ .terrain = fixture.mining.deps.chunks };
     const obsidian: u16 = @intCast(game_data.registry.block_obsidian_default_state);
     try fixture.mining.deps.actions.register(BlockActions.Handler.init(&action, obsidian, obsidian, Action.apply));
-    for (fixture.mining.deps.players.records, fixture.mining.states, 0..) |*player, *state, index| {
+    for (0..fixture.mining.deps.players.records.len) |index| {
         fixture.mining.deps.player_states.records[index].gamemode = .creative;
-        state.* = .{ .generation = player.handle.?.generation, .teleport_id = player.teleport_id, .active = true, .complete = true, .position = .{ .x = position.x + @as(i32, @intCast(index)), .y = position.y, .z = position.z } };
+        try fixture.dig(index, 0, .{ .x = position.x + @as(i32, @intCast(index)), .y = position.y, .z = position.z });
     }
+    // Broken as the dig is handled, before any move after it in the same input is checked.
+    try std.testing.expectEqual(@as(usize, 1), action.calls);
     _ = try fixture.tick();
     try std.testing.expectEqual(@as(usize, 1), action.calls);
     for (fixture.mining.states) |state| {
@@ -441,7 +455,8 @@ pub fn verifyReadWindow() !void {
     const before = (try ownership.get(slot)).stack.?;
     const at: chunks.Position = .{ .x = position.x, .y = position.y, .z = position.z };
     try action.terrain.setBlock(player.world, at, game_data.registry.block_stone_default_state);
-    fixture.mining.states[0] = .{ .generation = player.handle.?.generation, .teleport_id = player.teleport_id, .active = true, .complete = true, .position = position };
+    try fixture.dig(0, 0, position);
+    try fixture.finishDig(0, position);
     _ = try fixture.tick();
     try std.testing.expectEqual(@as(u16, 0), (try fixture.mining.deps.world_blocks.read(1, player.world, .{at}))[0]);
     try std.testing.expectEqual(@as(usize, 1), action.calls);
@@ -613,6 +628,7 @@ pub fn verifyExperience() !void {
         defer registry.deinit();
         var fixture = try Fixture.init(allocator, &store, &registry, 1);
         defer fixture.deinit();
+        fixture.mining.deps.players.ticks = finished_ticks;
         const player = &fixture.mining.deps.players.records[0];
         fixture.mining.deps.player_states.records[0].gamemode = case.mode;
         const world = player.world;
@@ -652,7 +668,7 @@ pub fn verifyExperience() !void {
         const random_before = fixture.mining.deps.levels.random.state();
         bounded.fail_index = bounded.alloc_index;
         try fixture.dig(0, 0, position);
-        if (fixture.mining.states[0].active) fixture.mining.states[0].complete = true;
+        if (fixture.mining.states[0].active) try fixture.finishDig(0, position);
         _ = try fixture.tick();
         var total: i32 = 0;
         var live: [128]u64 = undefined;
