@@ -27,6 +27,7 @@ const Streaming = @import("terrain").streaming.Streaming;
 const Lighting = @import("terrain").lighting.Lighting;
 const Doors = @import("vanilla_blocks").doors.Doors;
 const Cake = @import("vanilla_blocks").cake.Cake;
+const Candles = @import("vanilla_blocks").candles.Candles;
 const Campfires = @import("vanilla_blocks").campfires.Campfires;
 const fluids = @import("vanilla_blocks").fluids;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -123,6 +124,8 @@ const Fixture = struct {
         _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
         _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states });
         _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states });
+        // Without loot: a candle that loses its support drops what it holds, which menu_test checks.
+        _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
         _ = try Placement.init(allocator, .{
             .item_actions = try ItemActions.init(allocator, .{}, .{ .player_states = player_states, .items = items }),
             .definitions = gameplay_definitions.placement,
@@ -360,4 +363,74 @@ test "campfires face the placer, signal over hay, and are placed out in water" {
     try std.testing.expectEqualStrings("minecraft:campfire[facing=east,lit=false,signal_fire=true,waterlogged=true]", name(fluids.placedIn(lit, water)));
     const candle: u16 = @intCast(game_data.registry.blockStateId("minecraft:candle[candles=2,lit=true,waterlogged=false]").?);
     try std.testing.expectEqualStrings("minecraft:candle[candles=2,lit=false,waterlogged=true]", name(fluids.placedIn(candle, water)));
+}
+
+test "candles stack to four unless sneaking, stand where a center holds them, and an empty hand puts them out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/candles", .{temporary.sub_path});
+    var store = try storage.Store.init(allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(allocator, std.testing.io, .{});
+    defer registry.deinit();
+    var fixture = try Fixture.init(allocator, &store, &registry);
+    defer fixture.deinit();
+    const player = &fixture.players.records[0];
+    fixture.players.records[1].handle = null;
+    const world = player.world;
+    // Putting a candle out is heard.
+    for (fixture.players.records) |*record| record.protocol = protocols.implementations[0].protocol_number;
+    const candle = try fixture.items.define("minecraft:candle");
+    const at: chunks.Position = .{ .x = 1, .y = 65, .z = 1 };
+    const above: chunks.Position = .{ .x = at.x, .y = at.y + 1, .z = at.z };
+    const name = struct {
+        fn of(state: u16) []const u8 {
+            return game_data.registry.blockStateName(state).?;
+        }
+    }.of;
+    const state = struct {
+        fn of(text: []const u8) u16 {
+            return @intCast(game_data.registry.blockStateId(text).?);
+        }
+    }.of;
+
+    // The same candle used on a candle goes into it, up to four. A fifth goes above, where a
+    // candle's top holds nothing.
+    try std.testing.expectEqualStrings("minecraft:candle[candles=1,lit=false,waterlogged=false]", name(try fixture.place(at, candle)));
+    for (2..5) |count| {
+        var expected: [96]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "minecraft:candle[candles={d},lit=false,waterlogged=false]", .{count}), name(try fixture.use(at, 0)));
+    }
+    try std.testing.expectEqualStrings("minecraft:candle[candles=4,lit=false,waterlogged=false]", name(try fixture.use(at, 0)));
+    try std.testing.expectEqual(@as(u16, 0), (try fixture.world_blocks.read(1, world, .{above}))[0]);
+    // Lit candles stay lit with one more. Sneaking places against them instead.
+    try fixture.world_blocks.set(world, &.{.{ .position = at, .state = state("minecraft:candle[candles=1,lit=true,waterlogged=false]") }}, .{});
+    try std.testing.expectEqualStrings("minecraft:candle[candles=2,lit=true,waterlogged=false]", name(try fixture.use(at, 0)));
+    player.flags.sneaking = true;
+    try std.testing.expectEqualStrings("minecraft:candle[candles=2,lit=true,waterlogged=false]", name(try fixture.use(at, 0)));
+    try std.testing.expectEqual(@as(u16, 0), (try fixture.world_blocks.read(1, world, .{above}))[0]);
+    player.flags.sneaking = false;
+
+    // An empty hand puts them out, in a mode that may build.
+    const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
+    try std.testing.expect(try fixture.inventories.set(slot, (try fixture.inventories.get(slot)).revision, null));
+    const state_of = fixture.player_states.of(player);
+    state_of.gamemode = .adventure;
+    try std.testing.expectEqualStrings("minecraft:candle[candles=2,lit=true,waterlogged=false]", name(try fixture.use(at, 0)));
+    state_of.gamemode = .survival;
+    try std.testing.expectEqualStrings("minecraft:candle[candles=2,lit=false,waterlogged=false]", name(try fixture.use(at, 0)));
+
+    // CandleBlock.canSurvive: a bottom slab's top is too low, a fence post holds the center.
+    const elsewhere: chunks.Position = .{ .x = 3, .y = 65, .z = 1 };
+    const support: chunks.Position = .{ .x = elsewhere.x, .y = elsewhere.y - 1, .z = elsewhere.z };
+    try std.testing.expect(try fixture.inventories.set(slot, (try fixture.inventories.get(slot)).revision, .{ .item = candle, .count = 64 }));
+    try fixture.terrain.setBlock(world, support, state("minecraft:oak_slab[type=bottom,waterlogged=false]"));
+    _ = try fixture.use(support, 0);
+    try std.testing.expectEqual(@as(u16, 0), (try fixture.world_blocks.read(1, world, .{elsewhere}))[0]);
+    try fixture.terrain.setBlock(world, support, state("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]"));
+    _ = try fixture.use(support, 0);
+    try std.testing.expectEqualStrings("minecraft:candle[candles=1,lit=false,waterlogged=false]", name((try fixture.world_blocks.read(1, world, .{elsewhere}))[0]));
 }

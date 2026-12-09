@@ -220,6 +220,7 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
                 const at = std.mem.indexOf(u8, renamed, "lit=true").?;
                 renamed = try std.fmt.bufPrint(scratch[256..], "{s}lit=false{s}", .{ renamed[0..at], renamed[at + "lit=true".len ..] });
                 if (std.mem.eql(u8, block, "minecraft:campfire") or std.mem.eql(u8, block, "minecraft:soul_campfire")) doused[index] = "minecraft:block.fire.extinguish";
+                if (std.mem.endsWith(u8, block, "candle")) doused[index] = "minecraft:block.candle.extinguish";
             }
             waterlog[index] = state_names.id(renamed) orelse return error.UnknownBlockState;
             if (!lit) dry[waterlog[index]] = state;
@@ -754,7 +755,8 @@ pub const Fluids = struct {
     /// Waterloggable.tryFillWithFluid: still water fills a dry waterloggable block and ticks there.
     pub fn fill(self: *Fluids, world: u32, position: chunks.Position, state: u16, fluid: Fluid) !bool {
         if (tables.fillable[state] != .waterloggable or tables.waterlogged[state] or fluid.kind != .water or !fluid.still()) return false;
-        // CampfireBlock.placeLiquid: a lit campfire hisses before the water is let in.
+        // CampfireBlock.placeLiquid: a lit campfire hisses before the water is let in. CandleBlock's
+        // sounds after, which goes out first all the same: block changes are sent at step 8.
         if (tables.doused[state]) |sound| self.effects.blockSound(world, position, sound, .blocks, 1, 1, @bitCast(self.sound_seeds.next()), null);
         try self.set(world, position, tables.waterlog[state]);
         try self.schedule(world, position, .{ .kind = .water, .still = true }, 5);

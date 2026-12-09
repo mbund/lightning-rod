@@ -35,6 +35,8 @@ const chunks = @import("chunks");
 const entities = @import("entities");
 const Ticks = @import("ticks").ticks.Ticks;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
+const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
+const Candles = @import("vanilla_blocks").candles.Candles;
 const Containers = @import("vanilla_containers").containers.Containers;
 const ContainerKey = @import("vanilla_containers").containers.Key;
 const furnace = @import("vanilla_containers").furnace;
@@ -1916,4 +1918,50 @@ fn setBody(experience: *Experience, entity: u64, comptime field: []const u8, val
     var body = try bodyOf(experience, entity);
     @field(body, field) = value;
     try experience.put(entity, try orbOf(experience, entity), body);
+}
+
+test "a candle that loses its support drops what stood in it and leaves the water it held" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/candles", .{directory.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
+    const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
+    defer fixture.service.deinit();
+    const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
+    const world_blocks = containers.deps.world_blocks;
+    const loot = try BlockLoot.init(arena.allocator(), .{}, .{
+        .loot = fixture.definitions.loot,
+        .mining = fixture.definitions.mining,
+        .levels = containers.deps.levels,
+        .world_blocks = world_blocks,
+        .inventories = fixture.ownership,
+        .items = fixture.items,
+        .dropped = fixture.dropped,
+        .experience = containers.deps.experience,
+    });
+    _ = try Candles.init(arena.allocator(), .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot });
+    // The break is seen.
+    for (fixture.players.records) |*record| record.protocol = selected[0].number;
+    const world = fixture.players.records[0].world;
+    const at: chunks.Position = .{ .x = 0, .y = 9, .z = 0 };
+    const below: chunks.Position = .{ .x = 0, .y = 8, .z = 0 };
+    try containers.deps.chunks.setBlock(world, below, game_data.registry.block_stone_default_state);
+    try containers.deps.chunks.setBlock(world, at, @intCast(game_data.registry.blockStateId("minecraft:blue_candle[candles=3,lit=false,waterlogged=true]").?));
+    try world_blocks.set(world, &.{.{ .position = below, .state = 0 }}, .{});
+    try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?)), (try world_blocks.read(1, world, .{at}))[0]);
+    const dropped = fixture.dropped;
+    try std.testing.expectEqual(@as(usize, 1), dropped.count());
+    var rows = dropped.rows();
+    const row = (try rows.next()).?;
+    const body = (try dropped.deps.entities.getById(row.id)).?;
+    const stack = (try fixture.ownership.get(ItemEntities.slot(body))).stack.?;
+    try std.testing.expectEqual(@as(u16, 3), stack.count);
+    try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:blue_candle").?)), try fixture.items.kind(stack));
 }

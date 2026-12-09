@@ -21,6 +21,8 @@ const Tables = struct {
     replaceable: []const bool,
     /// By block state, the snow layers, 0 for every other state.
     snow_layers: []const u8,
+    /// By block state, the candles standing in a candle, 0 for every other state.
+    candles: []const u8,
     snow: u16,
 };
 
@@ -38,7 +40,8 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
     const count = registry.block_state_names.len;
     const replaceable = try allocator.alloc(bool, count);
     const snow_layers = try allocator.alloc(u8, count);
-    for (registry.block_state_names, replaceable, snow_layers) |name, *flag, *layers| {
+    const candles = try allocator.alloc(u8, count);
+    for (registry.block_state_names, replaceable, snow_layers, candles) |name, *flag, *layers, *standing| {
         const block = name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len];
         const short = if (std.mem.startsWith(u8, block, "minecraft:")) block["minecraft:".len..] else block;
         flag.* = for (replaceable_blocks) |listed| {
@@ -49,9 +52,14 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
             const begin = std.mem.indexOf(u8, name, "layers=").? + "layers=".len;
             layers.* = name[begin] - '0';
         }
+        standing.* = 0;
+        if (std.mem.endsWith(u8, short, "candle")) {
+            const begin = std.mem.indexOf(u8, name, "candles=").? + "candles=".len;
+            standing.* = name[begin] - '0';
+        }
     }
     const snow_state = registry.blockStateId("minecraft:snow[layers=1]") orelse return error.UnknownBlockState;
-    tables = .{ .replaceable = replaceable, .snow_layers = snow_layers, .snow = registry.block_state_to_block[@intCast(snow_state)] };
+    tables = .{ .replaceable = replaceable, .snow_layers = snow_layers, .candles = candles, .snow = registry.block_state_to_block[@intCast(snow_state)] };
     tables_ready.store(true, .release);
 }
 
@@ -61,9 +69,12 @@ pub fn isReplaceable(state: u16) bool {
     return tables.replaceable[state];
 }
 
-/// Whether a block of `placing`, or a fluid when null, may take the place of `state`.
-pub fn canReplace(state: u16, placing: ?u16) bool {
+/// Whether a block of `placing`, or a fluid when null, may take the place of `state`, placed by a
+/// player sneaking or not.
+pub fn canReplace(state: u16, placing: ?u16, sneaking: bool) bool {
     ensureTables();
+    // CandleBlock.canBeReplaced: the same candle adds one more, up to four, unless sneaking.
+    if (tables.candles[state] != 0) return !sneaking and placing == registry.block_state_to_block[state] and tables.candles[state] < 4;
     if (!tables.replaceable[state]) return false;
     const block = registry.block_state_to_block[state];
     // Snow takes more snow as another layer, which is no replacement, and gives way to anything
@@ -79,14 +90,14 @@ test "fluids and plants give way to placed blocks and snow only one layer deep" 
         }
     };
     const stone_block = registry.block_state_to_block[state.of("minecraft:stone")];
-    try std.testing.expect(canReplace(state.of("minecraft:water[level=0]"), stone_block));
-    try std.testing.expect(canReplace(state.of("minecraft:lava[level=3]"), stone_block));
-    try std.testing.expect(canReplace(state.of("minecraft:short_grass"), stone_block));
-    try std.testing.expect(canReplace(0, stone_block));
-    try std.testing.expect(!canReplace(state.of("minecraft:stone"), stone_block));
-    try std.testing.expect(canReplace(state.of("minecraft:snow[layers=1]"), stone_block));
-    try std.testing.expect(!canReplace(state.of("minecraft:snow[layers=2]"), stone_block));
+    try std.testing.expect(canReplace(state.of("minecraft:water[level=0]"), stone_block, false));
+    try std.testing.expect(canReplace(state.of("minecraft:lava[level=3]"), stone_block, false));
+    try std.testing.expect(canReplace(state.of("minecraft:short_grass"), stone_block, false));
+    try std.testing.expect(canReplace(0, stone_block, false));
+    try std.testing.expect(!canReplace(state.of("minecraft:stone"), stone_block, false));
+    try std.testing.expect(canReplace(state.of("minecraft:snow[layers=1]"), stone_block, false));
+    try std.testing.expect(!canReplace(state.of("minecraft:snow[layers=2]"), stone_block, false));
     // A vine does not take the place of a vine, it grows another face.
     const vine = state.of("minecraft:vine[east=false,north=false,south=false,up=false,west=true]");
-    try std.testing.expect(!canReplace(vine, registry.block_state_to_block[vine]));
+    try std.testing.expect(!canReplace(vine, registry.block_state_to_block[vine], false));
 }

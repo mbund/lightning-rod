@@ -123,7 +123,7 @@ pub const Placement = struct {
         // ItemPlacementContext: a block that gives way is replaced where it is, and otherwise the
         // block goes against the clicked face.
         var position = place.position;
-        if (!replaceable.canReplace((try self.deps.world_blocks.read(1, player.world, .{clicked}))[0], placing orelse std.math.maxInt(u16))) {
+        if (!replaceable.canReplace((try self.deps.world_blocks.read(1, player.world, .{clicked}))[0], placing orelse std.math.maxInt(u16), player.flags.sneaking)) {
             const offset = [_][3]i32{ .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 } };
             position.x += offset[@intCast(place.face)][0];
             position.y += offset[@intCast(place.face)][1];
@@ -173,7 +173,7 @@ pub const Placement = struct {
             }
         }
 
-        var allowed = block != 0 and replaceable.canReplace(previous, game_data.registry.block_state_to_block[block]) and state.health > 0 and (state.gamemode == .creative or state.gamemode == .survival);
+        var allowed = block != 0 and replaceable.canReplace(previous, game_data.registry.block_state_to_block[block], player.flags.sneaking) and state.health > 0 and (state.gamemode == .creative or state.gamemode == .survival);
         const custom = if (allowed) try self.deps.actions.apply(.{
             .action = .place,
             .player = &player,
