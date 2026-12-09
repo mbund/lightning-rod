@@ -6,7 +6,7 @@ const std = @import("std");
 const game_data = @import("game_data");
 const Lighting = @import("terrain").lighting.Lighting;
 const LightSample = @import("terrain").lighting.Sample;
-const Blocks = @import("vanilla_content").blocks.Blocks;
+const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 const custom_data = @import("vanilla_content").custom_data;
 const Weather = @import("vanilla_world").weather.Weather;
 const body = @import("vanilla_bodies").body;
@@ -19,7 +19,7 @@ pub const Rain = struct {
         /// lowers the temperature above.
         sea_level: i32 = -63,
     };
-    pub const Dependencies = struct { weather: *Weather, lighting: *Lighting, block_definitions: *Blocks };
+    pub const Dependencies = struct { weather: *Weather, lighting: *Lighting, client: *ClientRegistries };
 
     config: Configuration,
     deps: Dependencies,
@@ -30,7 +30,7 @@ pub const Rain = struct {
         const self = try allocator.create(Rain);
         self.* = .{ .config = config, .deps = deps, .climate = .init() };
         try self.readClimates();
-        try deps.block_definitions.registry.onChange(self, readClimates);
+        try deps.client.registry.onChange(self, readClimates);
         return self;
     }
 
@@ -39,7 +39,7 @@ pub const Rain = struct {
     /// a datapack may change.
     fn readClimates(self: *Rain) !void {
         @memset(&self.climates, .{});
-        const biomes = self.deps.block_definitions.client.get("minecraft:worldgen/biome") orelse return;
+        const biomes = self.deps.client.client.get("minecraft:worldgen/biome") orelse return;
         for (biomes.entries) |entry| {
             const biome = game_data.registry.biomeId(entry.name) orelse continue;
             const compound = try custom_data.Compound.init(entry.nbt);
