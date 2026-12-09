@@ -22,7 +22,10 @@ pub const State = struct {
     blocks_motion: bool,
     falling: bool,
     ice: bool,
+    /// The full faces, by bit: west, east, north, south, down, up.
     sturdy: u8,
+    /// Whether the top holds what stands on a block's center, SupportType.CENTER.
+    center_support: bool = false,
     collision_top_full: bool = false,
     air: bool = false,
     liquid_block: bool = false,
@@ -733,7 +736,7 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
         pub fn get(state: u16) State {
             std.debug.assert(state < expected_states);
             const entry = bytes[20 + @as(usize, state) * 26 ..][0..12];
-            return .{ .friction = @bitCast(std.mem.readInt(u32, entry[0..4], .little)), .speed = @bitCast(std.mem.readInt(u32, entry[4..8], .little)), .fluid = @fromBackingInt(@intCast(entry[8])), .amount = entry[9], .blocks_motion = entry[10] & 1 != 0, .falling = entry[10] & 2 != 0, .ice = entry[10] & 4 != 0, .water_block = entry[10] & 8 != 0, .sturdy = entry[11], .collision_top_full = entry[10] & 16 != 0, .air = entry[10] & 32 != 0, .liquid_block = entry[10] & 64 != 0, .ignited_by_lava = entry[10] & 128 != 0 };
+            return .{ .friction = @bitCast(std.mem.readInt(u32, entry[0..4], .little)), .speed = @bitCast(std.mem.readInt(u32, entry[4..8], .little)), .fluid = @fromBackingInt(@intCast(entry[8])), .amount = entry[9], .blocks_motion = entry[10] & 1 != 0, .falling = entry[10] & 2 != 0, .ice = entry[10] & 4 != 0, .water_block = entry[10] & 8 != 0, .sturdy = entry[11] & 0x3f, .center_support = entry[11] & 0x40 != 0, .collision_top_full = entry[10] & 16 != 0, .air = entry[10] & 32 != 0, .liquid_block = entry[10] & 64 != 0, .ignited_by_lava = entry[10] & 128 != 0 };
         }
     };
 }

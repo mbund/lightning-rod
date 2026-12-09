@@ -26,6 +26,7 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.IceBlock;
+import net.minecraft.world.level.block.SupportType;
 import net.minecraft.world.level.material.FlowingFluid;
 
 final class PhysicsSnapshot {
@@ -81,6 +82,8 @@ final class PhysicsSnapshot {
                 output.writeByte(flags);
                 int sturdy = 0;
                 for (int i = 0; i < faces.length; i++) if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, faces[i])) sturdy |= 1 << i;
+                // Block.canSupportCenter from above: candles, lanterns and the like stand on it.
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.UP, SupportType.CENTER)) sturdy |= 1 << 6;
                 output.writeByte(sturdy);
                 for (int shape : collisions.get(stateIndex)) {
                     if (shape > 65535) throw new IllegalStateException("Too many spawn collision shapes");

@@ -45,3 +45,14 @@ test "fire odds and lava ignition come from the game per state" {
     try std.testing.expectEqual(physics_data.Flammability{ .ignite = 0, .burn = 0 }, physics.flammability(door));
     try std.testing.expect(physics.get(door).ignited_by_lava);
 }
+
+test "a top holds what stands on its center where vanilla's center support says so" {
+    try std.testing.expect(physics.get(testState("minecraft:stone")).center_support);
+    // A fence post is thin but holds the center, a top slab does, and a bottom slab's top is too low.
+    try std.testing.expect(physics.get(testState("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]")).center_support);
+    try std.testing.expect(physics.get(testState("minecraft:oak_slab[type=top,waterlogged=false]")).center_support);
+    try std.testing.expect(!physics.get(testState("minecraft:oak_slab[type=bottom,waterlogged=false]")).center_support);
+    try std.testing.expect(!physics.get(testState("minecraft:air")).center_support);
+    try std.testing.expect(!physics.get(testState("minecraft:oak_sapling[stage=0]")).center_support);
+    try std.testing.expectEqual(@as(u8, 0), physics.get(testState("minecraft:stone")).sturdy & 0xc0);
+}
