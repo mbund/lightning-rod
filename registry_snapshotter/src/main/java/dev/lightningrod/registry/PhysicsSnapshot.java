@@ -58,7 +58,7 @@ final class PhysicsSnapshot {
         }
         int boxCount = shapes.keySet().stream().mapToInt(List::size).sum();
         try (var output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(destination)))) {
-            output.write("LRPHYS12".getBytes(StandardCharsets.US_ASCII));
+            output.write("LRPHYS13".getBytes(StandardCharsets.US_ASCII));
             output.writeInt(Block.BLOCK_STATE_REGISTRY.size());
             output.writeInt(shapes.size());
             output.writeInt(boxCount);
@@ -77,6 +77,7 @@ final class PhysicsSnapshot {
                 if (Block.isFaceFull(state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO), Direction.UP)) flags |= 16;
                 if (state.isAir()) flags |= 32;
                 if (state.getBlock() instanceof LiquidBlock) flags |= 64;
+                if (state.ignitedByLava()) flags |= 128;
                 output.writeByte(flags);
                 int sturdy = 0;
                 for (int i = 0; i < faces.length; i++) if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, faces[i])) sturdy |= 1 << i;
@@ -138,6 +139,14 @@ final class PhysicsSnapshot {
             for (int shape : outlines) {
                 if (shape > 65535) throw new IllegalStateException("Too many outline shapes");
                 output.writeShort(Short.reverseBytes((short)shape));
+            }
+            var fire = (dev.lightningrod.registry.mixin.FireOdds) net.minecraft.world.level.block.Blocks.FIRE;
+            for (var state : Block.BLOCK_STATE_REGISTRY) {
+                int ignite = fire.lightningRod$igniteOdds(state);
+                int burn = fire.lightningRod$burnOdds(state);
+                if (ignite < 0 || ignite > 255 || burn < 0 || burn > 255) throw new IllegalStateException("Fire odds exceed snapshot bounds");
+                output.writeByte(ignite);
+                output.writeByte(burn);
             }
             MobSnapshot.write(output);
             ItemSnapshot.write(output);

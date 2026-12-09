@@ -49,6 +49,7 @@ pub fn build(b: *std.Build) void {
         .name = "game_data",
         .root_module = module,
     }).step);
+    b.step("test", "Verify the gameplay data read from the game").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
 }
 
 pub fn identity(b: *std.Build, registry: *std.Build.Module, version_name: []const u8) std.Build.LazyPath {

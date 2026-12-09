@@ -1,3 +1,4 @@
+const std = @import("std");
 pub const schema = @import("schema");
 pub const registry = @import("registry");
 pub const encoding = @import("support");
@@ -20,3 +21,27 @@ comptime {
 
 pub const fuel_data = @import("fuels.zig");
 pub const fuels = fuel_data.Data(registry.items.len, @embedFile("fuel_snapshot"));
+
+fn testState(name: []const u8) u16 {
+    for (registry.block_state_names, 0..) |state, index| if (std.mem.eql(u8, state, name)) return @intCast(index);
+    @panic("no such block state");
+}
+
+test "fire odds and lava ignition come from the game per state" {
+    try std.testing.expectEqual(physics_data.Flammability{ .ignite = 5, .burn = 20 }, physics.flammability(testState("minecraft:oak_planks")));
+    try std.testing.expectEqual(physics_data.Flammability{ .ignite = 15, .burn = 100 }, physics.flammability(testState("minecraft:tnt[unstable=false]")));
+    try std.testing.expectEqual(physics_data.Flammability{ .ignite = 60, .burn = 20 }, physics.flammability(testState("minecraft:hay_block[axis=y]")));
+    try std.testing.expectEqual(physics_data.Flammability{ .ignite = 5, .burn = 20 }, physics.flammability(testState("minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]")));
+    // Fire reads a waterlogged state as not burning at all.
+    try std.testing.expectEqual(physics_data.Flammability{ .ignite = 0, .burn = 0 }, physics.flammability(testState("minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=true]")));
+    try std.testing.expectEqual(physics_data.Flammability{ .ignite = 0, .burn = 0 }, physics.flammability(testState("minecraft:stone")));
+    try std.testing.expect(physics.get(testState("minecraft:oak_planks")).ignited_by_lava);
+    try std.testing.expect(!physics.get(testState("minecraft:stone")).ignited_by_lava);
+    // Lava ignition is a block property apart from the odds: coal blocks burn and lava never lights
+    // them, while lava lights doors that fire does not spread to.
+    try std.testing.expectEqual(physics_data.Flammability{ .ignite = 5, .burn = 5 }, physics.flammability(testState("minecraft:coal_block")));
+    try std.testing.expect(!physics.get(testState("minecraft:coal_block")).ignited_by_lava);
+    const door = testState("minecraft:acacia_door[facing=north,half=lower,hinge=left,open=false,powered=false]");
+    try std.testing.expectEqual(physics_data.Flammability{ .ignite = 0, .burn = 0 }, physics.flammability(door));
+    try std.testing.expect(physics.get(door).ignited_by_lava);
+}

@@ -4,6 +4,6 @@
   "version": "${version}",
   "environment": "*",
   "entrypoints": { "main": ["dev.lightningrod.registry.RegistrySnapshot"] },
-  "mixins": ["fuel.mixins.json", "protocol.mixins.json"],
+  "mixins": ["fuel.mixins.json", "physics.mixins.json", "protocol.mixins.json"],
   "depends": { "fabricloader": ">=0.19.3", "minecraft": "${minecraft_version}", "java": ">=21" }
 }

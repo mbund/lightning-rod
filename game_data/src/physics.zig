@@ -8,6 +8,10 @@ pub const Rendering = struct {
     debug_bounds: bool,
 };
 
+/// Fire's odds for a state, zero where it does not burn, waterlogged states included: how readily
+/// fire spreads onto it, and how readily fire burns it away.
+pub const Flammability = struct { ignite: u8, burn: u8 };
+
 pub const Fluid = enum(u8) { none, water, lava };
 pub const State = struct {
     friction: f32,
@@ -22,6 +26,8 @@ pub const State = struct {
     collision_top_full: bool = false,
     air: bool = false,
     liquid_block: bool = false,
+    /// Lava sets fire beside it (`BlockStateBase.ignitedByLava`), a set apart from the fire odds.
+    ignited_by_lava: bool = false,
 
     pub fn height(self: State) f32 {
         return @as(f32, @floatFromInt(self.amount)) / 9;
@@ -330,7 +336,8 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
     const experience_offset = boxes_offset + box_count * 48;
     const rendering_offset = experience_offset + 4 + expected_blocks * 4;
     const outline_offset = rendering_offset + expected_states;
-    const mob_states_offset = outline_offset + expected_states * 2;
+    const fire_offset = outline_offset + expected_states * 2;
+    const mob_states_offset = fire_offset + expected_states * 2;
     const entity_types_offset = mob_states_offset + 4 + expected_states * mob_state_size;
     const entity_type_count = std.mem.readInt(u32, bytes[entity_types_offset..][0..4], .big);
     const layout = comptime entities: {
@@ -412,7 +419,7 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
     };
     std.debug.assert(modifiers.offsets.len == items.count);
     std.debug.assert(bytes.len == modifiers.end);
-    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS12"));
+    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS13"));
     std.debug.assert(std.mem.readInt(u32, bytes[8..12], .big) == expected_states);
     std.debug.assert(std.mem.readInt(u32, bytes[experience_offset..][0..4], .big) == expected_blocks);
     std.debug.assert(std.mem.readInt(u32, bytes[mob_states_offset..][0..4], .big) == expected_states);
@@ -717,10 +724,16 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
             return .{ .occluder = flags & 1 != 0, .block_entity = flags & 2 != 0, .beacon = flags & 4 != 0, .gateway = flags & 8 != 0, .debug_bounds = flags & 16 != 0 };
         }
 
+        pub fn flammability(state: u16) Flammability {
+            std.debug.assert(state < expected_states);
+            const entry = bytes[fire_offset + @as(usize, state) * 2 ..][0..2];
+            return .{ .ignite = entry[0], .burn = entry[1] };
+        }
+
         pub fn get(state: u16) State {
             std.debug.assert(state < expected_states);
             const entry = bytes[20 + @as(usize, state) * 26 ..][0..12];
-            return .{ .friction = @bitCast(std.mem.readInt(u32, entry[0..4], .little)), .speed = @bitCast(std.mem.readInt(u32, entry[4..8], .little)), .fluid = @fromBackingInt(@intCast(entry[8])), .amount = entry[9], .blocks_motion = entry[10] & 1 != 0, .falling = entry[10] & 2 != 0, .ice = entry[10] & 4 != 0, .water_block = entry[10] & 8 != 0, .sturdy = entry[11], .collision_top_full = entry[10] & 16 != 0, .air = entry[10] & 32 != 0, .liquid_block = entry[10] & 64 != 0 };
+            return .{ .friction = @bitCast(std.mem.readInt(u32, entry[0..4], .little)), .speed = @bitCast(std.mem.readInt(u32, entry[4..8], .little)), .fluid = @fromBackingInt(@intCast(entry[8])), .amount = entry[9], .blocks_motion = entry[10] & 1 != 0, .falling = entry[10] & 2 != 0, .ice = entry[10] & 4 != 0, .water_block = entry[10] & 8 != 0, .sturdy = entry[11], .collision_top_full = entry[10] & 16 != 0, .air = entry[10] & 32 != 0, .liquid_block = entry[10] & 64 != 0, .ignited_by_lava = entry[10] & 128 != 0 };
         }
     };
 }
