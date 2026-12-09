@@ -2154,6 +2154,20 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     try std.testing.expectEqual(@as(u16, 4), (try held(fixture.ownership, hand)).?.count);
     for (0..2) |slot| try std.testing.expectEqual(@as(?inventories.Stack, .{ .item = beef, .count = 1 }), try held(fixture.ownership, .{ .owner = key.owner(), .index = @intCast(slot) }));
     try std.testing.expect(containers.isLit(key));
+    // Clients are told what lies on it: CampfireBlockEntity.getUpdateTag.
+    const tag = struct {
+        fn of(source: *chunks.Chunks, place: ContainerKey, output: []u8) !?[]const u8 {
+            var values: [1]?[]const u8 = undefined;
+            var complete: [1]bool = undefined;
+            var read: records.PackedRead = .{ .bytes = output, .values = &values, .complete = &complete };
+            try source.blockEntities(place.world, &.{place.position}, &read);
+            return values[0];
+        }
+    }.of;
+    var tag_bytes: [512]u8 = undefined;
+    const beef_tag = .{ 8, 0, 2 } ++ "id" ++ .{ 0, 14 } ++ "minecraft:beef" ++ .{ 3, 0, 5 } ++ "count" ++ .{ 0, 0, 0, 1, 0 };
+    const two_beef = .{ 10, 9, 0, 5 } ++ "Items" ++ .{ 10, 0, 0, 0, 2 } ++ .{ 1, 0, 4 } ++ "Slot" ++ .{0} ++ beef_tag ++ .{ 1, 0, 4 } ++ "Slot" ++ .{1} ++ beef_tag ++ .{0};
+    try std.testing.expectEqualSlices(u8, two_beef, (try tag(containers.deps.chunks, key, &tag_bytes)).?);
 
     // Cooking takes the recipe's 600 ticks. Out, a slot cools two a tick, and lit again goes on.
     for (0..100) |_| try furnace.tick(containers);
@@ -2173,6 +2187,8 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     }
     for (0..4) |slot| try std.testing.expect(try held(fixture.ownership, .{ .owner = key.owner(), .index = @intCast(slot) }) == null);
     try std.testing.expect(!containers.isLit(key));
+    // Cooked and dropped, the list is kept empty.
+    try std.testing.expectEqualSlices(u8, .{ 10, 9, 0, 5 } ++ "Items" ++ .{ 10, 0, 0, 0, 0, 0 }, (try tag(containers.deps.chunks, key, &tag_bytes)).?);
 
     // Full, it takes the use and nothing more.
     try std.testing.expect(try fixture.ownership.set(hand, (try fixture.ownership.get(hand)).revision, .{ .item = beef, .count = 5 }));
@@ -2183,4 +2199,6 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     try world_blocks.set(world, &.{.{ .position = at, .state = 0 }}, .{});
     try std.testing.expectEqual(@as(usize, 6), fixture.dropped.count());
     try std.testing.expect(!containers.isLit(key));
+    // Its data goes with it.
+    try std.testing.expect(try tag(containers.deps.chunks, key, &tag_bytes) == null);
 }

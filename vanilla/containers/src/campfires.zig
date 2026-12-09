@@ -105,6 +105,42 @@ pub const State = struct {
     }
 };
 
+/// The most CampfireBlockEntity.getUpdateTag takes.
+pub const data_max = @import("vanilla_content").container_blocks.campfire_data_max;
+
+/// CampfireBlockEntity.getUpdateTag: ContainerHelper.saveAllItems keeping the list when empty, each
+/// food with its slot, id and count, as clients are told what lies on the campfire. Components are
+/// not sent: food shows as its plain item.
+pub fn updateTag(output: *[data_max]u8, items: *@import("vanilla_items").items.Items, contents: [slots]?inventories.Stack) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(output);
+    var count: i32 = 0;
+    for (contents) |stack| count += @intFromBool(stack != null);
+    try writer.writeByte(10);
+    try tagName(&writer, 9, "Items");
+    try writer.writeByte(10);
+    try writer.writeInt(i32, count, .big);
+    for (contents, 0..) |value, slot| {
+        const stack = value orelse continue;
+        try tagName(&writer, 1, "Slot");
+        try writer.writeByte(@intCast(slot));
+        const name = game_data.registry.item_names[try items.kind(stack)];
+        try tagName(&writer, 8, "id");
+        try writer.writeInt(u16, @intCast(name.len), .big);
+        try writer.writeAll(name);
+        try tagName(&writer, 3, "count");
+        try writer.writeInt(i32, stack.count, .big);
+        try writer.writeByte(0);
+    }
+    try writer.writeByte(0);
+    return writer.buffered();
+}
+
+fn tagName(writer: *std.Io.Writer, tag: u8, name: []const u8) !void {
+    try writer.writeByte(tag);
+    try writer.writeInt(u16, @intCast(name.len), .big);
+    try writer.writeAll(name);
+}
+
 /// CampfireBlockEntity.cookTick while lit, else cooldownTick: the slots after, food that is done
 /// dropped as it finishes, slot by slot.
 pub fn advance(self: *containers.Containers, key: containers.Key, state: *State, lit: bool, contents: [slots]inventories.Contents) ![slots]?inventories.Stack {
@@ -215,6 +251,12 @@ pub const Campfires = struct {
         state.progress[free] = 0;
         const committed = try owner.inventories.set(at[free], contents[free].revision, .{ .item = food.item, .count = 1 });
         assert(committed);
+        // CampfireBlockEntity.markUpdated: clients see the food.
+        var stacks: [slots]?inventories.Stack = undefined;
+        for (&stacks, contents) |*stack, value| stack.* = value.stack;
+        stacks[free] = .{ .item = food.item, .count = 1 };
+        var tag: [data_max]u8 = undefined;
+        try self.deps.world_blocks.setData(key.world, &.{.{ .position = key.position, .bytes = try updateTag(&tag, owner.inventory.deps.items, stacks) }});
         try self.deps.held_items.consume(request.player, if (hit.hand == 0) .main else .off);
         return .applied;
     }

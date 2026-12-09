@@ -58,6 +58,22 @@ const stride = campfires.slots;
 /// Lit furnaces and campfires with food, in the order they began, as vanilla's block entity
 /// tickers, each where blocks tick. Those begun as this runs wait for the next tick, as vanilla's
 /// pending tickers do.
+/// Each campfire's tag, those of one world together, in order.
+fn setTags(self: *containers.Containers, keys: []const containers.Key, tags: []const [campfires.data_max]u8, lengths: []const usize) !void {
+    var entries: [batch_size]@import("world_blocks").WorldBlocks.Data = undefined;
+    var start: usize = 0;
+    while (start < keys.len) {
+        const world = keys[start].world;
+        var count: usize = 0;
+        while (start + count < keys.len and keys[start + count].world == world) : (count += 1) {
+            const at = start + count;
+            entries[count] = .{ .position = keys[at].position, .bytes = tags[at][0..lengths[at]] };
+        }
+        try self.deps.world_blocks.setData(world, entries[0..count]);
+        start += count;
+    }
+}
+
 pub fn tick(self: *containers.Containers) !void {
     const capacity = @min(batch_size, self.deps.inventories.cache.entries.len / stride);
     std.debug.assert(capacity > 0);
@@ -89,6 +105,11 @@ pub fn tick(self: *containers.Containers) !void {
         var lit_worlds: [batch_size]u32 = undefined;
         var lit_edits: [batch_size]Edit = undefined;
         var lit_count: usize = 0;
+        // Campfires whose food changed tell clients, as cookTick's sendBlockUpdated.
+        var tag_keys: [batch_size]containers.Key = undefined;
+        var tags: [batch_size][campfires.data_max]u8 = undefined;
+        var tag_lengths: [batch_size]usize = undefined;
+        var tag_count: usize = 0;
         errdefer self.deps.storage.fail();
         for (0..count) |index| {
             const key = keys[index];
@@ -126,11 +147,18 @@ pub fn tick(self: *containers.Containers) !void {
                     }
                     const next = try campfires.advance(self, key, campfire, self.campfire_layout.propertiesOf(block).lit, old.*);
                     var food = false;
+                    var changed = false;
                     for (slots[index * stride ..][0..stride], old, next) |slot, previous, stack| {
                         food = food or stack != null;
                         if (std.meta.eql(previous.stack, stack)) continue;
                         edits[edited] = .{ .slot = slot, .revision = previous.revision, .stack = stack };
                         edited += 1;
+                        changed = true;
+                    }
+                    if (changed) {
+                        tag_keys[tag_count] = key;
+                        tag_lengths[tag_count] = (try campfires.updateTag(&tags[tag_count], self.deps.inventory.deps.items, next)).len;
+                        tag_count += 1;
                     }
                     if (!food) try self.deactivate(key);
                 },
@@ -141,6 +169,7 @@ pub fn tick(self: *containers.Containers) !void {
             std.debug.assert(committed);
         }
         for (lit_worlds[0..lit_count], lit_edits[0..lit_count]) |world, edit| try self.deps.world_blocks.set(world, &.{edit}, .{});
+        try setTags(self, tag_keys[0..tag_count], tags[0..tag_count], tag_lengths[0..tag_count]);
     }
     self.compactFurnaces();
 }

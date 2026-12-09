@@ -105,13 +105,32 @@ test "containers face the placing player in every quadrant" {
     for ([_]f32{ 0, 90, 180, -90 }, [_]Facing{ .north, .east, .south, .west }) |yaw, facing| try std.testing.expectEqual(facing, placedFacing(yaw));
 }
 
-/// The block entity types containers carry, as the engine names them in chunk data.
-pub const entity_types = [_]BlockProperties.EntityType{ .{ .name = "minecraft:chest" }, .{ .name = "minecraft:furnace" } };
+/// The longest item name, which a slot's id is at most.
+const item_name_max = longest: {
+    @setEvalBranchQuota(1 << 20);
+    var length: usize = 0;
+    for (game_data.registry.item_names) |name| length = @max(length, name.len);
+    break :longest length;
+};
+/// A campfire slot in its tag: its Slot byte, id string and count int, then its end.
+const campfire_slot_max = (3 + 4 + 1) + (3 + 2 + 2 + item_name_max) + (3 + 5 + 4) + 1;
+/// The most CampfireBlockEntity.getUpdateTag takes: the root, the Items list with all four slots,
+/// the end.
+pub const campfire_data_max = 1 + (3 + 5 + 1 + 4) + 4 * campfire_slot_max + 1;
+
+/// The block entity types containers carry, as the engine names them in chunk data, and the most
+/// data each sends clients of itself.
+pub const entity_types = [_]BlockProperties.EntityType{
+    .{ .name = "minecraft:chest" },
+    .{ .name = "minecraft:furnace" },
+    .{ .name = "minecraft:campfire", .data_max = campfire_data_max },
+};
 
 /// Which of `entity_types` a state carries.
 pub fn entityType(state: u16) ?u8 {
     const block = game_data.registry.block_state_to_block[state];
     if (block == game_data.registry.block_state_to_block[game_data.registry.block_chest_default_state]) return 0;
     if (block == game_data.registry.block_state_to_block[game_data.registry.block_furnace_default_state]) return 1;
+    if (block == game_data.registry.block_state_to_block[game_data.registry.block_campfire_default_state] or block == game_data.registry.block_state_to_block[game_data.registry.block_soul_campfire_default_state]) return 2;
     return null;
 }

@@ -30,7 +30,9 @@ pub fn worldBlocks(allocator: std.mem.Allocator, terrain: *chunks.Chunks, dimens
     players.records[0] = .{};
     try players.initIndexes(allocator);
     const domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = players });
-    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
+    // Block entities keep what clients are sent of them, as vanilla's blocks say.
+    const definitions = try @import("vanilla_definitions").defaults.blocks(allocator);
+    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .blocks = &definitions.published });
 }
 
 /// The blocks around a column come into memory, the terrain thread's work done here.
