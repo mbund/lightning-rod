@@ -59,7 +59,7 @@ final class PhysicsSnapshot {
         }
         int boxCount = shapes.keySet().stream().mapToInt(List::size).sum();
         try (var output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(destination)))) {
-            output.write("LRPHYS13".getBytes(StandardCharsets.US_ASCII));
+            output.write("LRPHYS14".getBytes(StandardCharsets.US_ASCII));
             output.writeInt(Block.BLOCK_STATE_REGISTRY.size());
             output.writeInt(shapes.size());
             output.writeInt(boxCount);
@@ -152,6 +152,30 @@ final class PhysicsSnapshot {
                 if (ignite < 0 || ignite > 255 || burn < 0 || burn > 255) throw new IllegalStateException("Fire odds exceed snapshot bounds");
                 output.writeByte(ignite);
                 output.writeByte(burn);
+            }
+            // BlockEntityType: the types in registry order, then the one each state carries, 255
+            // where it carries none.
+            var types = new ArrayList<net.minecraft.world.level.block.entity.BlockEntityType<?>>();
+            for (var type : BuiltInRegistries.BLOCK_ENTITY_TYPE) {
+                if (BuiltInRegistries.BLOCK_ENTITY_TYPE.getId(type) != types.size()) throw new IllegalStateException("Block entity types out of registry order");
+                types.add(type);
+            }
+            if (types.size() >= 255) throw new IllegalStateException("Too many block entity types");
+            output.writeInt(types.size());
+            for (var type : types) {
+                byte[] name = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type).toString().getBytes(StandardCharsets.UTF_8);
+                output.writeShort(name.length);
+                output.write(name);
+            }
+            for (var state : Block.BLOCK_STATE_REGISTRY) {
+                int carried = 255;
+                for (int index = 0; index < types.size(); index++) {
+                    if (!types.get(index).isValid(state)) continue;
+                    if (carried != 255) throw new IllegalStateException("State valid for two block entity types: " + state);
+                    carried = index;
+                }
+                if (state.hasBlockEntity() != (carried != 255)) throw new IllegalStateException("Block entity type disagrees with hasBlockEntity: " + state);
+                output.writeByte(carried);
             }
             MobSnapshot.write(output);
             ItemSnapshot.write(output);

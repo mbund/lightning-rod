@@ -62,3 +62,20 @@ test "a top holds what stands on its center where vanilla's center support says 
     try std.testing.expect(!physics.get(testState("minecraft:air")).center_support_below);
     try std.testing.expectEqual(@as(u8, 0), physics.get(testState("minecraft:stone")).sturdy & 0xc0);
 }
+
+test "block entity types and the states that carry them come from the game" {
+    const named = struct {
+        fn of(state: u16) ?[]const u8 {
+            return physics.block_entity_types[physics.blockEntityType(state) orelse return null];
+        }
+    }.of;
+    try std.testing.expectEqualStrings("minecraft:chest", named(testState("minecraft:chest[facing=north,type=single,waterlogged=false]")).?);
+    try std.testing.expectEqualStrings("minecraft:furnace", named(testState("minecraft:furnace[facing=east,lit=true]")).?);
+    try std.testing.expectEqualStrings("minecraft:campfire", named(testState("minecraft:soul_campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]")).?);
+    try std.testing.expectEqualStrings("minecraft:hanging_sign", named(testState("minecraft:oak_wall_hanging_sign[facing=north,waterlogged=false]")).?);
+    try std.testing.expectEqualStrings("minecraft:bed", named(testState("minecraft:red_bed[facing=north,occupied=false,part=head]")).?);
+    try std.testing.expect(named(testState("minecraft:stone")) == null);
+    try std.testing.expect(named(testState("minecraft:crafting_table")) == null);
+    // Exactly the states that have a block entity carry a type.
+    for (0..registry.block_state_names.len) |state| try std.testing.expectEqual(physics.rendering(@intCast(state)).block_entity, physics.blockEntityType(@intCast(state)) != null);
+}

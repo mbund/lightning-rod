@@ -20,7 +20,7 @@ pub fn Data(comptime items: usize, comptime bytes: []const u8) type {
                 const ticks = try self.reader.takeInt(u32, .big);
                 const name = try self.reader.take(try self.reader.takeInt(u16, .big));
                 self.remaining -= 1;
-                return .{ .kind = @enumFromInt(kind), .ticks = ticks, .name = name };
+                return .{ .kind = @fromBackingInt(@intCast(kind)), .ticks = ticks, .name = name };
             }
         };
 

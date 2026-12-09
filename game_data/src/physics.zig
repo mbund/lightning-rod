@@ -285,7 +285,7 @@ pub const Effect = struct {
         return .{
             .attribute = self.names[std.mem.readInt(u16, entry[0..2], .big)],
             .id = self.names[std.mem.readInt(u16, entry[2..4], .big)],
-            .operation = @enumFromInt(entry[4]),
+            .operation = @fromBackingInt(@intCast(entry[4])),
             .amount = @bitCast(std.mem.readInt(u64, entry[5..13], .big)),
         };
     }
@@ -342,7 +342,20 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
     const rendering_offset = experience_offset + 4 + expected_blocks * 4;
     const outline_offset = rendering_offset + expected_states;
     const fire_offset = outline_offset + expected_states * 2;
-    const mob_states_offset = fire_offset + expected_states * 2;
+    const block_entities = comptime block_entities: {
+        @setEvalBranchQuota(100_000);
+        var at: usize = fire_offset + expected_states * 2;
+        const count = std.mem.readInt(u32, bytes[at..][0..4], .big);
+        at += 4;
+        var names: [count][]const u8 = undefined;
+        for (&names) |*name| {
+            const length = std.mem.readInt(u16, bytes[at..][0..2], .big);
+            name.* = bytes[at + 2 ..][0..length];
+            at += 2 + length;
+        }
+        break :block_entities .{ .names = names, .states = at };
+    };
+    const mob_states_offset = block_entities.states + expected_states;
     const entity_types_offset = mob_states_offset + 4 + expected_states * mob_state_size;
     const entity_type_count = std.mem.readInt(u32, bytes[entity_types_offset..][0..4], .big);
     const layout = comptime entities: {
@@ -424,12 +437,24 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
     };
     std.debug.assert(modifiers.offsets.len == items.count);
     std.debug.assert(bytes.len == modifiers.end);
-    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS13"));
+    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS14"));
     std.debug.assert(std.mem.readInt(u32, bytes[8..12], .big) == expected_states);
     std.debug.assert(std.mem.readInt(u32, bytes[experience_offset..][0..4], .big) == expected_blocks);
     std.debug.assert(std.mem.readInt(u32, bytes[mob_states_offset..][0..4], .big) == expected_states);
     return struct {
         pub const entity_types = entity_type_count;
+        /// BlockEntityType's registry, in its order.
+        pub const block_entity_types = block_entities.names;
+
+        /// The block entity type a state carries, as an index into `block_entity_types`.
+        pub fn blockEntityType(state: u16) ?u8 {
+            std.debug.assert(state < expected_states);
+            const index = bytes[block_entities.states + state];
+            if (index == 255) return null;
+            std.debug.assert(index < block_entity_types.len);
+            return index;
+        }
+
         const name_table = modifiers.names;
 
         /// Mth.SIN, sine in 65536 steps of a turn, as the JVM rounds it.
@@ -596,7 +621,7 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
             const at = modifiers.effects[id];
             return .{
                 .name = modifiers.names[std.mem.readInt(u16, bytes[at..][0..2], .big)],
-                .category = @enumFromInt(bytes[at + 2]),
+                .category = @fromBackingInt(@intCast(bytes[at + 2])),
                 .color = std.mem.readInt(u32, bytes[at + 3 ..][0..4], .big),
                 .instantaneous = bytes[at + 7] != 0,
                 .particle = modifiers.names[std.mem.readInt(u16, bytes[at + 8 ..][0..2], .big)],
