@@ -41,6 +41,7 @@ const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 const PlayerTicks = @import("players").player_ticks.PlayerTicks;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 const Protocol = protocols.implementations[0].Protocol;
 const selected_protocols = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
 const position: minecraft.BlockPosition = .{ .x = 8, .y = 65, .z = 8 };
@@ -100,6 +101,7 @@ const Fixture = struct {
         const domains = try Domains.init(allocator, .{}, .{ .players = players });
         const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
         const gameplay_definitions = try vanilla_content.prepare(allocator);
+        const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
         const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players });
         const player_states = try PlayerStates.init(allocator, .{ .gamemode = .survival }, .{ .record_workspaces = workspaces, .players = players, .input = input, .packets = encoding, .storage = try store.openSpace(PlayerStates.id), .worlds = dimensions, .vanilla_worlds = undefined, .world_border = world_border });
         for (player_states.records, 0..) |*state, at| state.* = .{ .uuid = at + 1, .gamemode = .survival };
@@ -114,7 +116,7 @@ const Fixture = struct {
             .metrics = registry,
             .record_workspaces = workspaces,
         });
-        const menus = try PlayerInventory.init(allocator, .{}, .{ .crafting = gameplay_definitions.crafting, .furnaces = gameplay_definitions.furnaces, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .equipment = try EquipmentSlots.init(allocator, .{ .items = items, .enchantments = gameplay_definitions.enchantments }), .dropped = dropped });
+        const menus = try PlayerInventory.init(allocator, .{}, .{ .crafting = gameplay_definitions_kinds.crafting, .furnaces = gameplay_definitions_kinds.furnaces, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .equipment = try EquipmentSlots.init(allocator, .{ .items = items, .enchantments = gameplay_definitions.enchantments }), .dropped = dropped });
         const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .cache_sections = 256, .cache_groups = 8 }, .{ .metrics = registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
         const light = try Lighting.init(allocator, .{ .chunk_sections = 24 }, .{ .metrics = registry, .blocks = &gameplay_definitions.blocks.published, .chunks = terrain, .worlds = dimensions });
         const streaming = try Streaming.init(allocator, std.testing.io, .{ .chunk_sections = 24, .occlusion = false }, .{ .metrics = registry, .players = players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .lighting = light, .blocks = &gameplay_definitions.blocks.published });

@@ -10,7 +10,7 @@ const Supply = struct { stack: inventories.Stack, kind: u32, count: u16, limit: 
 pub fn place(items: *Items, table: *const recipes.BookTable, recipe: *const recipes.BookEntry, stacks: []?inventories.Stack, grid: []const usize, width: usize, inventory_begin: usize, all: bool) !Result {
     assert(stacks.len <= 92 and inventory_begin + 36 <= stacks.len);
     assert((width == 1 and grid.len == 1) or ((width == 2 or width == 3) and grid.len == width * width));
-    if ((recipe.furnace and width != 1) or (!recipe.furnace and width == 1) or recipe.width > width or recipe.height > width or recipe.ingredients.len > grid.len) return .blocked;
+    if ((recipe.layout == .cooking and width != 1) or (recipe.layout == .grid and width == 1) or recipe.width > width or recipe.height > width or recipe.ingredients.len > grid.len) return .blocked;
     var working: [92]?inventories.Stack = undefined;
     @memcpy(working[0..stacks.len], stacks);
     const next = working[0..stacks.len];

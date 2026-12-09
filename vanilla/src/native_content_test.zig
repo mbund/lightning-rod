@@ -5,6 +5,7 @@ const lightning_rod = @import("lightning_rod");
 const vanilla = @import("lib.zig");
 const protocols = @import("minecraft_packets").protocols;
 const native_nbt = @import("vanilla_content").native_nbt;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 
 test "default gameplay composition and client configuration have no datapack dependency" {
     const selections = vanilla.plugins();
@@ -13,9 +14,10 @@ test "default gameplay composition and client configuration have no datapack dep
     defer arena.deinit();
     const allocator = arena.allocator();
     const content = try vanilla.prepareDefinitions(allocator);
+    const kinds = try RecipeKinds.init(allocator, content);
     var selected = try protocols.Default.init(allocator);
     try provider.configureProtocols(content, protocols.Default, allocator, &selected);
-    try std.testing.expect(content.crafting.table.crafting.len > 100);
+    try std.testing.expect(kinds.crafting.table.crafting.len > 100);
 }
 
 test "custom registry compatibility is explicit and independent of datapack loading" {
@@ -64,9 +66,11 @@ test "client configuration does not implicitly install vanilla gameplay definiti
     defer arena.deinit();
     const allocator = arena.allocator();
     const content = try provider.prepare(allocator);
+    const content_kinds = try RecipeKinds.init(allocator, content);
     var selected = try protocols.Default.init(allocator);
     try provider.configureProtocols(content, protocols.Default, allocator, &selected);
     try std.testing.expectEqual(@as(usize, 0), content.book.table.book.len);
-    for (content.furnaces.table.fuels) |fuel| try std.testing.expectEqual(@as(u32, 0), fuel.ticks);
+    // Fuels are the furnace's own, as in vanilla, but nothing cooks without recipes.
+    for (content_kinds.furnaces.table.recipes) |recipe| try std.testing.expect(recipe == null);
     for (content.book.table.remainders) |remainder| try std.testing.expect(remainder == null);
 }

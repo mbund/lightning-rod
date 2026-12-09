@@ -143,7 +143,7 @@ pub fn prepare(allocator: std.mem.Allocator, table: *const recipes.BookTable, it
         display.* = .{
             .ingredients = ingredients,
             .result = try stack(allocator, items, entry.result),
-            .station = .{ .item = @intCast(game_data.registry.itemId(if (entry.furnace) "minecraft:furnace" else "minecraft:crafting_table").?) },
+            .station = .{ .item = entry.station },
             .stack_count = stacks,
             .base_bytes = maximum + (try data.encodedSize(entry.result.components)) * 2 + 64,
         };
@@ -228,7 +228,7 @@ fn Codec(comptime Wire: type) type {
         fn display(packet: Wire.RecipeDisplay.Writer, args: DisplayArgs) anyerror!Wire.RecipeDisplay.Writer.Done {
             const recipe = args.context.table.book[args.id];
             const slots = args.context.displays[args.id];
-            if (recipe.furnace) {
+            if (recipe.layout == .cooking) {
                 var choice = try (try packet.type(@intCast(@backingInt(RecipeTag.furnace)))).data();
                 var body = try (try choice.begin()).case_furnace();
                 var input = try (try body.begin()).ingredient();
@@ -311,17 +311,15 @@ fn Codec(comptime Wire: type) type {
         }
 
         pub fn properties(packet: Wire.play.toClient.packet_update_recipes.Writer, registry: packets.Registry, table: *const recipes.BookTable) ![]u8 {
-            // RecipePropertySet: what goes in a furnace, and what a campfire takes, which the client
-            // reads to put food on one rather than eat it.
-            var values = try packet.itemSets(2);
-            for ([_][]const u8{ "minecraft:furnace_input", "minecraft:campfire_input" }, [_][]const ?recipes.Recipe{ table.cooking, table.campfire }) |key, cooked| {
+            // RecipePropertySet: what each recipe type tells clients its blocks take, which they read,
+            // for one, to put food on a campfire rather than eat it.
+            var values = try packet.itemSets(table.property_sets.len);
+            for (table.property_sets) |set| {
                 const entry = (try values.next()).?;
                 var count: usize = 0;
-                for (cooked, 0..) |recipe, id| if (recipe != null and registry.items[id] >= 0) {
-                    count += 1;
-                };
-                var inputs = try (try entry.key(key)).value(count);
-                for (cooked, 0..) |recipe, id| if (recipe != null and registry.items[id] >= 0) {
+                for (set.items) |id| count += @intFromBool(registry.items[id] >= 0);
+                var inputs = try (try entry.key(set.name)).value(count);
+                for (set.items) |id| if (registry.items[id] >= 0) {
                     inputs = try inputs.element(registry.items[id]);
                 };
                 try values.advance(try inputs.finish());

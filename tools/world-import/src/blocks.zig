@@ -81,7 +81,7 @@ fn importFurnace(owner: *world_import.Import, scratch: std.mem.Allocator, doc: n
     try owner.inventories.getMany(&slots, &contents);
     for (&stacks, contents) |*stack, content| stack.* = content.stack;
     var recipe_scratch = std.heap.FixedBufferAllocator.init(try scratch.alloc(u8, 256 * 1024));
-    const selected = try owner.content.furnaces.prepareSmelting(owner.items, .{ .world = key.world, .position = .{ .x = key.position.x, .y = key.position.y, .z = key.position.z } }, stacks, &recipe_scratch);
+    const selected = try owner.kinds.furnaces.prepareSmelting(owner.items, .{ .world = key.world, .position = .{ .x = key.position.x, .y = key.position.y, .z = key.position.z } }, stacks, &recipe_scratch);
     defer selected.release();
     if (selected.input_kind) |kind| state.input = @intCast(kind);
     if (selected.recipe) |recipe| {
@@ -90,7 +90,7 @@ fn importFurnace(owner: *world_import.Import, scratch: std.mem.Allocator, doc: n
             state.cook = 0;
         }
         state.duration = recipe.plan.ticks;
-        std.crypto.hash.Blake3.hash(owner.content.furnaces.table.cooking_names[recipe.index], &state.recipe, .{});
+        std.crypto.hash.Blake3.hash(owner.kinds.furnaces.table.cooking_names[recipe.index], &state.recipe, .{});
         if (recipe.dynamic) state.source = stacks[0].?.item;
     } else if (state.cook != 0) {
         try owner.unsupported("furnace", "missing smelting recipe");
@@ -102,7 +102,7 @@ fn importFurnace(owner: *world_import.Import, scratch: std.mem.Allocator, doc: n
     if (node.childNamed(doc.nodes, "RecipesUsed")) |recipes| {
         var iterator = recipes.childIterator(doc.nodes);
         while (iterator.next()) |recipe| {
-            const known = for (owner.content.furnaces.table.cooking_names) |name| {
+            const known = for (owner.kinds.furnaces.table.cooking_names) |name| {
                 if (std.mem.eql(u8, name, recipe.name)) break true;
             } else false;
             if (!known) {

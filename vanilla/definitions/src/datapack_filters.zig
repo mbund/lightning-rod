@@ -11,8 +11,7 @@ const fields = .{
     .{ "enchantments", "entries", "enchantment" },
     .{ "enchantments", "effects", "enchantment" },
     .{ "client", "entries", "" },
-    .{ "crafting", "recipes", "recipe" },
-    .{ "furnaces", "recipes", "recipe" },
+    .{ "recipes", "recipes", "recipe" },
     .{ "loot", "tables", "loot_table" },
     .{ "book", "unlocks", "advancement" },
 };

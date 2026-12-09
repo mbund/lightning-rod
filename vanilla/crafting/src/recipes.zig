@@ -50,14 +50,34 @@ pub const FuelConversionDefinition = struct {
     result: ?[]const u8,
 };
 pub const FuelConversion = struct { input: u32, fuel: u32, result: ?u32 };
+/// A recipe type a table compiles, as its plugin names it.
+pub const Type = struct {
+    name: []const u8,
+    /// A recipe's book category by the category it names, the first when it names none. A name not
+    /// listed is refused.
+    categories: []const NamedCategory,
+    /// A cooking recipe's time when it gives none.
+    ticks: u32 = 0,
+};
+pub const NamedCategory = struct { name: []const u8, category: Category };
+
+/// What a table compiles and how: the types it takes, the crafting grid's or cooking's tables, and
+/// the station its book entries show.
 pub const Rules = struct {
-    mode: enum { all, crafting, furnace } = .all,
+    types: []const Type = &.{},
+    tables: enum { grid, cooking } = .grid,
+    /// Whether custom recipes, which the crafting grid runs, are compiled.
+    algorithms: bool = false,
+    /// Whether cooking recipes may carry a callback.
+    callbacks: bool = false,
+    station: u32 = 0,
     properties: []const item_registry.Properties = &.{},
     item_remainders: []const ?u32 = &.{},
     fuels: []const FuelDefinition = &.{},
     fuel_conversions: []const FuelConversionDefinition = &.{},
 };
 
+/// RecipeBookCategories, the registry clients know, in its order.
 pub const Category = enum {
     crafting_building_blocks,
     crafting_redstone,
@@ -66,7 +86,16 @@ pub const Category = enum {
     furnace_food,
     furnace_blocks,
     furnace_misc,
+    blast_furnace_blocks,
+    blast_furnace_misc,
+    smoker_food,
+    stonecutter,
+    smithing,
+    campfire,
 };
+/// How the book shows a recipe, as the RecipeDisplay types clients know: on a crafting grid, or
+/// with one input cooked over fuel.
+pub const Layout = enum { grid, cooking };
 pub const DisplayInput = struct { input: ?Input = null, components: []const Component = &.{} };
 pub const Display = struct {
     width: u8 = 0,
@@ -84,7 +113,9 @@ pub const BookEntry = struct {
     result: crafting.Draft,
     width: u8 = 0,
     height: u8 = 0,
-    furnace: bool = false,
+    layout: Layout = .grid,
+    /// The item the book shows it made at.
+    station: u32,
     ticks: u32 = 0,
     experience: f32 = 0,
     category: Category = .crafting_misc,
@@ -99,15 +130,14 @@ pub const BookTable = struct {
     book: []const BookEntry,
     alternatives: []const u32,
     remainders: []const ?u32,
-    cooking: []const ?Recipe,
-    /// By input item, what a campfire cooks it into.
-    campfire: []const ?Recipe = &.{},
+    property_sets: []const PropertySet = &.{},
 };
-pub const FurnaceTable = struct {
+/// RecipePropertySet: items clients are told a block takes, such as what goes in a furnace.
+pub const PropertySet = struct { name: []const u8, items: []const u32 };
+pub const CookingTable = struct {
     variants: []const []const Recipe = &.{},
+    /// By input item, the recipe that cooks it.
     recipes: []const ?Recipe,
-    /// By input item, CampfireCookingRecipe: no book entry and no experience.
-    campfire: []const ?Recipe = &.{},
     book: []const BookEntry,
     cooking_names: []const []const u8,
     cooking_experience: []const f32,
@@ -186,7 +216,6 @@ pub const CraftingTable = struct {
 pub const Prepared = struct {
     variants: []const []const Recipe = &.{},
     recipes: []const ?Recipe,
-    campfire: []const ?Recipe = &.{},
     book: []const BookEntry = &.{},
     cooking_names: []const []const u8 = &.{},
     cooking_experience: []const f32 = &.{},
@@ -200,8 +229,8 @@ pub const Prepared = struct {
     pub fn craftingTable(self: *const Prepared) CraftingTable {
         return .{ .book = self.book, .crafting = self.crafting, .algorithms = self.algorithms, .remainders = self.remainders, .alternatives = self.alternatives };
     }
-    pub fn furnaceTable(self: *const Prepared) FurnaceTable {
-        return .{ .variants = self.variants, .book = self.book, .recipes = self.recipes, .campfire = self.campfire, .cooking_names = self.cooking_names, .cooking_experience = self.cooking_experience, .fuels = self.fuels, .remainders = self.remainders, .fuel_conversions = self.fuel_conversions, .alternatives = self.alternatives };
+    pub fn cookingTable(self: *const Prepared) CookingTable {
+        return .{ .variants = self.variants, .book = self.book, .recipes = self.recipes, .cooking_names = self.cooking_names, .cooking_experience = self.cooking_experience, .fuels = self.fuels, .remainders = self.remainders, .fuel_conversions = self.fuel_conversions, .alternatives = self.alternatives };
     }
 };
 
@@ -211,18 +240,20 @@ pub const Definition = union(enum) {
     algorithmic: crafting.Binding,
     shaped: Shaped,
     shapeless: Shapeless,
-    smelting: Smelting,
-    /// The same fields as smelting: CampfireCookingRecipe is an AbstractCookingRecipe too.
-    campfire_cooking: Smelting,
+    /// AbstractCookingRecipe's: one input cooked into a result, as furnaces and campfires cook.
+    cooking: Cooking,
 };
 const Input = item_inputs.Input;
 pub const Result = struct { item: []const u8, count: u16 = 1, components: []const Component = &.{} };
 pub const Key = struct { symbol: u21, input: Input };
-pub const Book = struct { group: []const u8 = "", category: Category = .crafting_misc, show_notification: bool = true };
+/// A recipe's book fields: its category by the name its type gives it meaning.
+pub const Book = struct { group: []const u8 = "", category: []const u8 = "", show_notification: bool = true };
 pub const Shaped = struct { book: Book = .{}, pattern: []const []const u8, keys: []const Key, result: Result };
 pub const Shapeless = struct { book: Book = .{}, ingredients: []const Input, result: Result };
-pub const Smelting = struct { book: Book = .{}, input: Input, result: Result, ticks: u32 = 200, experience: f32 = 0, callback: ?smelting_behavior.Binding = null };
-pub const Entry = struct { name: []const u8, definition: Definition };
+/// Ticks null take the type's.
+pub const Cooking = struct { book: Book = .{}, input: Input, result: Result, ticks: ?u32 = null, experience: f32 = 0, callback: ?smelting_behavior.Binding = null };
+/// A recipe: its name, its type's name, and what it holds.
+pub const Entry = struct { name: []const u8, type: []const u8, definition: Definition };
 const ids = @import("vanilla_content").content_ids;
 const Tags = @import("vanilla_content").content_tags.Tags;
 
@@ -231,8 +262,8 @@ pub const Preparation = struct {
     temporary: std.mem.Allocator,
     tags: *const Tags,
     items: ids.Names = .empty,
+    rules: Rules,
     cooking: []?Recipe,
-    campfire: []?Recipe,
     variants: []std.ArrayList(Recipe),
     has_variants: bool = false,
     crafting: std.ArrayList(Craft) = .empty,
@@ -256,16 +287,15 @@ pub const Preparation = struct {
             .allocator = allocator,
             .temporary = temporary,
             .tags = tags,
-            .cooking = try allocator.alloc(?Recipe, if (rules.mode == .crafting) 0 else item_names.len),
-            .campfire = try allocator.alloc(?Recipe, if (rules.mode == .crafting) 0 else item_names.len),
-            .variants = try temporary.alloc(std.ArrayList(Recipe), if (rules.mode == .crafting) 0 else item_names.len),
-            .fuels = try allocator.alloc(Fuel, if (rules.mode == .crafting) 0 else item_names.len),
+            .rules = rules,
+            .cooking = try allocator.alloc(?Recipe, if (rules.tables == .grid) 0 else item_names.len),
+            .variants = try temporary.alloc(std.ArrayList(Recipe), if (rules.tables == .grid) 0 else item_names.len),
+            .fuels = try allocator.alloc(Fuel, if (rules.tables == .grid) 0 else item_names.len),
             .remainders = remainders,
             .properties = rules.properties,
             .fuel_conversions = try allocator.alloc(FuelConversion, rules.fuel_conversions.len),
         };
         @memset(self.cooking, null);
-        @memset(self.campfire, null);
         @memset(self.variants, .empty);
         @memset(self.fuels, .{});
         self.items = try ids.index(temporary, item_names);
@@ -275,6 +305,8 @@ pub const Preparation = struct {
                 if (ticks > std.math.maxInt(i32)) return error.InvalidFuelDuration;
             } else if (rule.callback == null) return error.InvalidFuelDefinition;
             if (rule.slot_limit) |limit| if (limit > 99) return error.InvalidFuelSlotLimit;
+            // FuelValues.Builder reads a tag with getTagOrEmpty: one that is not there names nothing.
+            if (rule.input == .tag and self.tags.find(try ids.identifier(self.allocator, rule.input.tag)) == null) continue;
             const input = try self.ingredient(rule.input);
             for (self.alternatives.items[input.offset..][0..input.count]) |kind| {
                 const previous = self.fuels[kind];
@@ -289,7 +321,11 @@ pub const Preparation = struct {
         return self;
     }
 
-    pub fn compile(self: *Preparation, name: []const u8, definition: Definition) !void {
+    /// Compiles a recipe of a type the rules take, or a custom one when they take those. The
+    /// type's schema must be the tables'.
+    pub fn compile(self: *Preparation, name: []const u8, kind: ?Type, definition: Definition) !void {
+        const grid = definition != .cooking;
+        if (grid != (self.rules.tables == .grid)) return error.InvalidRecipe;
         switch (definition) {
             .algorithmic => |binding| {
                 const index = self.algorithms.items.len;
@@ -309,6 +345,7 @@ pub const Preparation = struct {
                         .width = display.width,
                         .height = display.height,
                         .algorithm = index,
+                        .station = self.rules.station,
                         .category = display.category,
                         .group = try self.allocator.dupe(u8, display.group),
                         .initially_unlocked = display.initially_unlocked,
@@ -365,52 +402,56 @@ pub const Preparation = struct {
                     }
                 };
                 try self.crafting.append(self.temporary, craft);
-                try self.bookCraft(craft, shaped.book);
+                try self.bookCraft(craft, kind, shaped.book);
             },
             .shapeless => |shapeless| {
                 if (shapeless.ingredients.len == 0 or shapeless.ingredients.len > 9) return error.InvalidRecipe;
                 var craft: Craft = .{ .name = try self.allocator.dupe(u8, name), .width = 0, .height = 0, .count = @intCast(shapeless.ingredients.len), .components = try self.copyComponents(shapeless.result.components), .output = try self.item(shapeless.result.item), .amount = try validCount(shapeless.result.count) };
                 for (shapeless.ingredients, 0..) |input, index| craft.ingredients[index] = try self.ingredient(input);
                 try self.crafting.append(self.temporary, craft);
-                try self.bookCraft(craft, shapeless.book);
+                try self.bookCraft(craft, kind, shapeless.book);
             },
-            .smelting => |smelting| {
-                if (smelting.ticks == 0 or smelting.ticks > std.math.maxInt(i32) or !std.math.isFinite(smelting.experience) or smelting.experience < 0) return error.InvalidRecipe;
-                const ingredient_value = try self.ingredient(smelting.input);
+            .cooking => |cooking| {
+                const cooking_type = kind orelse return error.InvalidRecipe;
+                const ticks = cooking.ticks orelse cooking_type.ticks;
+                if (ticks == 0 or ticks > std.math.maxInt(i32) or !std.math.isFinite(cooking.experience) or cooking.experience < 0) return error.InvalidRecipe;
+                if (cooking.callback != null and !self.rules.callbacks) return error.InvalidRecipe;
+                const ingredient_value = try self.ingredient(cooking.input);
                 const index: u32 = @intCast(self.cooking_names.items.len);
-                const output = try self.item(smelting.result.item);
-                const components = try self.copyComponents(smelting.result.components);
+                const output = try self.item(cooking.result.item);
+                const components = try self.copyComponents(cooking.result.components);
                 const stack_limit = try item_registry.maximum(self.properties, output, components);
-                const count = try validCount(smelting.result.count);
+                const count = try validCount(cooking.result.count);
                 if (count > stack_limit) return error.InvalidRecipeResult;
                 // Encoded once, so a result that cannot be is refused here. A custom result is given its id
-                // as it is smelted, as only the store gives ids.
+                // as it is cooked, as only the store gives ids.
                 _ = try item_data.encode(try self.temporary.alloc(u8, try item_data.encodedSize(components)), output, components);
                 const item_id: ?inventories.Item = if (components.len == 0) .plain(output) else null;
-                const callback = if (smelting.callback) |binding| block: {
+                const callback = if (cooking.callback) |binding| block: {
                     const owned = try self.allocator.create(smelting_behavior.Binding);
                     owned.* = binding;
                     break :block owned;
                 } else null;
-                const recipe: Recipe = .{ .callback = callback, .index = index, .components = components, .output = output, .item_id = item_id, .stack_limit = stack_limit, .count = count, .ticks = smelting.ticks, .experience = smelting.experience };
+                const recipe: Recipe = .{ .callback = callback, .index = index, .components = components, .output = output, .item_id = item_id, .stack_limit = stack_limit, .count = count, .ticks = ticks, .experience = cooking.experience };
                 try self.cooking_names.append(self.temporary, try self.allocator.dupe(u8, name));
-                try self.cooking_experience.append(self.temporary, smelting.experience);
+                try self.cooking_experience.append(self.temporary, cooking.experience);
+                // AbstractCookingRecipe.display: the input over any fuel, at the station.
                 const ingredients = try self.allocator.alloc(BookIngredient, 1);
                 ingredients[0] = .{ .ingredient = ingredient_value };
                 try self.book.append(self.temporary, .{
                     .name = self.cooking_names.items[index],
                     .ingredients = ingredients,
                     .result = .{ .kind = recipe.output, .count = recipe.count, .components = recipe.components },
-                    .furnace = true,
+                    .layout = .cooking,
+                    .station = self.rules.station,
                     .ticks = recipe.ticks,
                     .experience = recipe.experience,
-                    .category = switch (smelting.book.category) {
-                        .crafting_misc => .furnace_misc,
-                        else => smelting.book.category,
-                    },
-                    .group = try self.allocator.dupe(u8, smelting.book.group),
-                    .show_notification = smelting.book.show_notification,
+                    .category = try category(cooking_type, cooking.book.category),
+                    .group = try self.allocator.dupe(u8, cooking.book.group),
+                    .show_notification = cooking.book.show_notification,
                 });
+                // RecipeManager.getRecipeFor: the first by name that takes the input, before which a
+                // callback's recipe gives way to a plain one.
                 for (self.alternatives.items[ingredient_value.offset..][0..ingredient_value.count]) |input| {
                     if (callback != null) {
                         try self.variants[input].append(self.temporary, recipe);
@@ -419,26 +460,10 @@ pub const Preparation = struct {
                     if (self.cooking[input] == null or (self.cooking[input].?.callback != null and callback == null)) self.cooking[input] = recipe;
                 }
             },
-            .campfire_cooking => |cooking| {
-                // CampfireBlockEntity cooks with nothing but the recipe's result and time.
-                if (cooking.ticks == 0 or cooking.ticks > std.math.maxInt(i32) or cooking.callback != null) return error.InvalidRecipe;
-                const ingredient_value = try self.ingredient(cooking.input);
-                const output = try self.item(cooking.result.item);
-                const components = try self.copyComponents(cooking.result.components);
-                const stack_limit = try item_registry.maximum(self.properties, output, components);
-                const count = try validCount(cooking.result.count);
-                if (count > stack_limit) return error.InvalidRecipeResult;
-                _ = try item_data.encode(try self.temporary.alloc(u8, try item_data.encodedSize(components)), output, components);
-                const recipe: Recipe = .{ .components = components, .output = output, .item_id = if (components.len == 0) .plain(output) else null, .stack_limit = stack_limit, .count = count, .ticks = cooking.ticks, .experience = 0 };
-                // RecipeManager.getRecipeFor: the first by name that takes the input.
-                for (self.alternatives.items[ingredient_value.offset..][0..ingredient_value.count]) |input| {
-                    if (self.campfire[input] == null) self.campfire[input] = recipe;
-                }
-            },
         }
     }
 
-    fn bookCraft(self: *Preparation, craft: Craft, metadata: Book) !void {
+    fn bookCraft(self: *Preparation, craft: Craft, kind: ?Type, metadata: Book) !void {
         const ingredients = try self.allocator.alloc(BookIngredient, craft.count);
         for (craft.ingredients[0..craft.count], ingredients) |input, *prepared| prepared.* = .{ .ingredient = input };
         try self.book.append(self.temporary, .{
@@ -447,7 +472,8 @@ pub const Preparation = struct {
             .width = craft.width,
             .height = craft.height,
             .result = .{ .kind = craft.output, .count = craft.amount, .components = craft.components },
-            .category = metadata.category,
+            .station = self.rules.station,
+            .category = try category(kind orelse return error.InvalidRecipe, metadata.category),
             .group = try self.allocator.dupe(u8, metadata.group),
             .show_notification = metadata.show_notification,
         });
@@ -501,7 +527,6 @@ pub const Preparation = struct {
             .book = try self.allocator.dupe(BookEntry, self.book.items),
             .algorithms = try self.allocator.dupe(Algorithm, self.algorithms.items),
             .recipes = self.cooking,
-            .campfire = self.campfire,
             .cooking_names = try self.allocator.dupe([]const u8, self.cooking_names.items),
             .cooking_experience = try self.allocator.dupe(f32, self.cooking_experience.items),
             .fuels = self.fuels,
@@ -522,8 +547,39 @@ pub fn prepare(allocator: std.mem.Allocator, temporary: std.mem.Allocator, tags:
     }
     selected.sealLastWins();
     var preparation = try Preparation.init(allocator, temporary, tags, item_names, rules);
-    for (selected.entries[0..selected.count]) |kept| try preparation.compile(kept.key, definitions[kept.index].definition);
+    for (selected.entries[0..selected.count]) |kept| {
+        const entry = definitions[kept.index];
+        // A custom recipe's type is its own, which the rules take as a whole.
+        if (entry.definition == .algorithmic) {
+            if (rules.algorithms) try preparation.compile(kept.key, null, entry.definition);
+            continue;
+        }
+        const kind = for (rules.types) |value| {
+            if (std.mem.eql(u8, value.name, entry.type)) break value;
+        } else continue;
+        try preparation.compile(kept.key, kind, entry.definition);
+    }
     return preparation.finish();
+}
+
+/// The book category a recipe of a type names.
+fn category(kind: Type, name: []const u8) !Category {
+    if (name.len == 0) return kind.categories[0].category;
+    for (kind.categories) |named| if (std.mem.eql(u8, named.name, name)) return named.category;
+    return error.InvalidRecipe;
+}
+
+/// The items a cooking table takes, as a RecipePropertySet.
+pub fn propertySet(allocator: std.mem.Allocator, name: []const u8, table: []const ?Recipe) !PropertySet {
+    var count: usize = 0;
+    for (table) |recipe| count += @intFromBool(recipe != null);
+    const items = try allocator.alloc(u32, count);
+    var at: usize = 0;
+    for (table, 0..) |recipe, item| if (recipe != null) {
+        items[at] = @intCast(item);
+        at += 1;
+    };
+    return .{ .name = name, .items = items };
 }
 
 fn validCount(count: u16) !u16 {
@@ -536,13 +592,14 @@ test "native recipes resolve tags and match shaped and shapeless inputs" {
     defer arena.deinit();
     const allocator = arena.allocator();
     const tags = try Tags.prepare(allocator, allocator, &.{.{ .registry = "minecraft:item", .name = "test:ingredients", .values = &.{ .{ .id = "minecraft:stone" }, .{ .id = "minecraft:dirt" } } }}, "minecraft:item", &.{ "minecraft:stone", "minecraft:dirt", "minecraft:diamond" });
+    const grid: Rules = .{ .types = &.{.{ .name = "test:grid", .categories = &.{.{ .name = "misc", .category = .crafting_misc }} }} };
     const entries = [_]Entry{
-        .{ .name = "test:shaped", .definition = .{ .shaped = .{ .pattern = &.{"SS"}, .keys = &.{.{ .symbol = 'S', .input = .{ .item = "minecraft:stone" } }}, .result = .{ .item = "minecraft:diamond" } } } },
-        .{ .name = "test:shapeless", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:ingredients" }}, .result = .{ .item = "minecraft:diamond", .count = 2 } } } },
+        .{ .name = "test:shaped", .type = "test:grid", .definition = .{ .shaped = .{ .pattern = &.{"SS"}, .keys = &.{.{ .symbol = 'S', .input = .{ .item = "minecraft:stone" } }}, .result = .{ .item = "minecraft:diamond" } } } },
+        .{ .name = "test:shapeless", .type = "test:grid", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:ingredients" }}, .result = .{ .item = "minecraft:diamond", .count = 2 } } } },
     };
-    const table = try prepare(allocator, allocator, &tags, &.{ "minecraft:stone", "minecraft:dirt", "minecraft:diamond" }, .{}, &entries);
+    const table = try prepare(allocator, allocator, &tags, &.{ "minecraft:stone", "minecraft:dirt", "minecraft:diamond" }, grid, &entries);
     try std.testing.expectEqualStrings("test:shaped", table.craftingTable().matches(&.{ 0, 0, null, null }, 2).?.name);
     try std.testing.expectEqualStrings("test:shapeless", table.craftingTable().matches(&.{ null, 1, null, null }, 2).?.name);
     try std.testing.expect(table.craftingTable().matches(&.{ 2, null, null, null }, 2) == null);
-    try std.testing.expectError(error.InvalidRecipe, prepare(allocator, allocator, &tags, &.{ "minecraft:stone", "minecraft:dirt", "minecraft:diamond" }, .{}, &.{.{ .name = "test:invalid", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .item = "minecraft:stone" }}, .result = .{ .item = "minecraft:diamond", .count = 0 } } } }}));
+    try std.testing.expectError(error.InvalidRecipe, prepare(allocator, allocator, &tags, &.{ "minecraft:stone", "minecraft:dirt", "minecraft:diamond" }, grid, &.{.{ .name = "test:invalid", .type = "test:grid", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .item = "minecraft:stone" }}, .result = .{ .item = "minecraft:diamond", .count = 0 } } } }}));
 }

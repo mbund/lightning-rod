@@ -79,6 +79,8 @@ pub const Import = struct {
     options: Options,
     store: *lightning_rod.storage.Store,
     content: vanilla.definition_provider.Dependencies,
+    /// The recipe types, whose furnace recipes name what furnaces cook.
+    kinds: vanilla.RecipeKinds,
     worlds: *Worlds,
     chunks: *Chunks,
     /// Generates a column's sections and reads the block a block entity stands on.
@@ -113,6 +115,7 @@ pub const Import = struct {
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options, store: *lightning_rod.storage.Store, metrics: *lightning_rod.metrics.Registry) !Import {
         const content = try vanilla.prepareDefinitions(allocator);
+        const kinds = try vanilla.RecipeKinds.init(allocator, content);
         const workspace = try records.Workspaces.init(allocator, io, .{});
         const identity = try vanilla.RegistryIdentity.init(allocator, .{ .storage = try store.openSpace(vanilla.RegistryIdentity.id) });
         const worlds = try Worlds.init(allocator, .{}, .{ .storage = try store.openSpace(Worlds.id) });
@@ -134,6 +137,7 @@ pub const Import = struct {
             .options = options,
             .store = store,
             .content = content,
+            .kinds = kinds,
             .workspace = workspace,
             .worlds = worlds,
             .inventories = ownership,

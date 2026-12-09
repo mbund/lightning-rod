@@ -20,6 +20,7 @@ const protocols = @import("minecraft_packets").protocols;
 const chunks = @import("chunks");
 const packets = @import("minecraft_packets");
 const RecipeBookRegistry = @import("vanilla_crafting").recipe_book_registry.RecipeBookRegistry;
+const Crafting = @import("vanilla_crafting").crafting_registry.Crafting;
 const ItemContent = @import("vanilla_items").item_content.ItemContent;
 const InventoryFixture = @import("inventory_test_fixture.zig").InventoryFixture;
 const book_packets = @import("vanilla_crafting").recipe_book_packets;
@@ -150,7 +151,7 @@ test "recipe unlocks settings and revocation persist by name across recipe inser
         });
         if (pass == 1) {
             const previous_count = book.identities.len;
-            _ = try provider.register(fixture.definitions, allocator, .{ .recipes = &.{.{ .name = "aaa:first", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .item = "minecraft:stone" }}, .result = .{ .item = "minecraft:diamond" } } } }} }, null);
+            _ = try provider.register(fixture.definitions, allocator, .{ .recipes = &.{.{ .name = "aaa:first", .type = "minecraft:crafting_shapeless", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .item = "minecraft:stone" }}, .result = .{ .item = "minecraft:diamond" } } } }} }, null);
             try std.testing.expectEqual(previous_count + 1, book.identities.len);
             try std.testing.expectEqual(fixture.players.records.len * book.identities.len, book.flags.len);
         }
@@ -259,6 +260,7 @@ test "recipe placement conserves stacks across grid sizes capacity and NBT restr
     custom_table.alternatives = &.{@intCast(game_data.registry.itemId("minecraft:paper").?)};
     const custom: recipes.BookEntry = .{
         .name = "test:charged",
+        .station = @intCast(game_data.registry.itemId("minecraft:crafting_table").?),
         .ingredients = &.{.{ .ingredient = .{ .required = true, .offset = 0, .count = 1 }, .components = &component }},
         .result = .{ .kind = @intCast(game_data.registry.itemId("minecraft:diamond").?), .count = 1 },
     };
@@ -556,6 +558,8 @@ test "what players stand in unlocks recipes, where blocks are in memory, as they
     for (fixture.players.records[0..2]) |*player| player.world = world;
     try fixture.players.rebuildIndexes();
     const content = try RecipeBookRegistry.init(allocator, .{}, fixture.definitions.book.deps);
+    // The book lists what its recipe types give it.
+    _ = try Crafting.init(allocator, .{}, .{ .items = fixture.definitions.items, .recipes = fixture.definitions.recipes, .book = content });
     try content.addDefinitions(&.{
         .{ .name = "test:stone", .criteria = &.{.{ .name = "entered", .trigger = .{ .block = game_data.registry.block_state_to_block[game_data.registry.block_stone_default_state] } }}, .requirements = &.{&.{0}}, .recipes = &.{"minecraft:oak_planks"} },
         .{ .name = "test:honey", .criteria = &.{.{ .name = "entered", .trigger = .{ .block = game_data.registry.block_state_to_block[game_data.registry.block_honey_block_default_state] } }}, .requirements = &.{&.{0}}, .recipes = &.{"minecraft:iron_pickaxe"} },

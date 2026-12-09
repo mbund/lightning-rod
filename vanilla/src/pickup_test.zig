@@ -12,6 +12,7 @@ const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const ItemPickup = @import("vanilla_inventory").item_pickup.ItemPickup;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 
 const Snapshot = struct {
     slots: [2][37]?inventories.Stack = undefined,
@@ -43,6 +44,7 @@ test "pickup batches preserve player priority item order and partial collection"
                 .record_workspaces = workspaces,
             });
             const gameplay_definitions = try vanilla_content.prepare(allocator);
+            const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
             const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
             const bread = try items.define("minecraft:bread");
             const stone = try items.define("minecraft:stone");
@@ -87,8 +89,8 @@ test "pickup batches preserve player priority item order and partial collection"
             try players.initIndexes(allocator);
             try players.rebuildIndexes();
             const menu = try PlayerInventory.init(allocator, .{}, .{
-                .crafting = gameplay_definitions.crafting,
-                .furnaces = gameplay_definitions.furnaces,
+                .crafting = gameplay_definitions_kinds.crafting,
+                .furnaces = gameplay_definitions_kinds.furnaces,
                 .players = &players,
                 .player_states = &player_states,
                 .inventories = ownership,

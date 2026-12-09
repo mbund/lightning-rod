@@ -34,6 +34,7 @@ const sign_text = @import("vanilla_blocks").sign_text;
 const Campfires = @import("vanilla_containers").campfires.Campfires;
 const fluids = @import("vanilla_blocks").fluids;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 const selected_protocols = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
 
 const Fixture = struct {
@@ -79,6 +80,7 @@ const Fixture = struct {
             .stage = .ready,
         };
         const gameplay_definitions = try vanilla_content.prepare(allocator);
+        const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
         const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players });
         const player_states = try PlayerStates.init(allocator, .{}, .{
             .record_workspaces = workspaces,
@@ -98,8 +100,8 @@ const Fixture = struct {
         });
         const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
         const menus = try PlayerInventory.init(allocator, .{}, .{
-            .crafting = gameplay_definitions.crafting,
-            .furnaces = gameplay_definitions.furnaces,
+            .crafting = gameplay_definitions_kinds.crafting,
+            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = players,
             .player_states = player_states,
             .inventories = ownership,

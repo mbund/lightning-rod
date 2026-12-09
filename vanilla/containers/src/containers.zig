@@ -1,6 +1,7 @@
 const fuel = @import("vanilla_crafting").fuel;
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
+const CampfireRecipes = @import("campfire_recipes.zig").CampfireRecipes;
 const recipes = @import("vanilla_crafting").recipes;
 const recipe_placement = @import("vanilla_crafting").recipe_placement;
 const std = @import("std");
@@ -92,6 +93,7 @@ pub const Containers = struct {
     pub const Dependencies = struct {
         definitions: *Blocks,
         furnaces: *Furnaces,
+        campfire_recipes: *CampfireRecipes,
         experience: *Experience,
         metrics: *metrics.Registry,
         players: *Players,
@@ -168,6 +170,8 @@ pub const Containers = struct {
     pub const Ticking = union(enum) { furnace: furnace.State, campfire: campfires.State };
 
     allocator: std.mem.Allocator,
+    /// The furnace item, which the book shows furnace recipes made at.
+    furnace_station: u32,
     content_memory: std.heap.ArenaAllocator,
     deps: Dependencies,
     /// Reads block sections from the simulation budget, at most 32 at once.
@@ -227,6 +231,7 @@ pub const Containers = struct {
         const self = try allocator.create(Containers);
         self.* = .{
             .allocator = allocator,
+            .furnace_station = @intCast(game_data.registry.itemId("minecraft:furnace") orelse return error.UnknownItem),
             .content_memory = .init(allocator),
             .deps = deps,
             .states = try .init(),
@@ -874,18 +879,18 @@ pub const Containers = struct {
         const view = &self.views[index];
         const player = self.deps.players.records[index];
         if (!view.opened or view.window != window or !try self.valid(index) or self.deps.player_states.of(&player).gamemode == .spectator or
-            (recipe.furnace and view.kind != .furnace) or (!recipe.furnace and view.kind != .crafting)) return .blocked;
+            (view.kind == .furnace and recipe.station != self.furnace_station) or (view.kind == .crafting and recipe.layout != .grid) or (view.kind != .furnace and view.kind != .crafting)) return .blocked;
         const count = view.container_slots + 38;
         var slots: [menu_click.maximum_slots]inventories.Slot = undefined;
         var contents: [menu_click.maximum_slots]inventories.Contents = undefined;
         var next: [menu_click.maximum_slots]?inventories.Stack = undefined;
         try self.load(index, slots[0..count], contents[0..count]);
         for (contents[0..count], next[0..count]) |value, *stack| stack.* = value.stack;
-        const grid: []const usize = if (recipe.furnace) &.{0} else &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
-        const result = try recipe_placement.place(self.deps.inventory.deps.items, table, recipe, next[0..count], grid, if (recipe.furnace) 1 else 3, view.container_slots, all);
+        const grid: []const usize = if (recipe.layout == .cooking) &.{0} else &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const result = try recipe_placement.place(self.deps.inventory.deps.items, table, recipe, next[0..count], grid, if (recipe.layout == .cooking) 1 else 3, view.container_slots, all);
         if (result == .blocked) return result;
         var wake = false;
-        if (recipe.furnace and next[0] != null and next[1] != null and !self.isLit(view.key)) {
+        if (recipe.layout == .cooking and next[0] != null and next[1] != null and !self.isLit(view.key)) {
             const input = try self.deps.inventory.deps.items.kind(next[0].?);
             wake = self.deps.furnaces.table.recipes[input] != null and (try self.fuelProperties(view.key, next[0..3].*)).ticks != 0;
             if (wake and !self.furnaceRoom()) return .blocked;
@@ -893,7 +898,7 @@ pub const Containers = struct {
         var edits: [menu_click.maximum_slots]inventories.Edit = undefined;
         var changed: usize = 0;
         for (slots[0..count], contents[0..count], next[0..count], 0..) |destination, value, stack, at| {
-            if ((!recipe.furnace and at == 0) or std.meta.eql(value.stack, stack)) continue;
+            if ((recipe.layout == .grid and at == 0) or std.meta.eql(value.stack, stack)) continue;
             edits[changed] = .{ .slot = destination, .revision = value.revision, .stack = stack };
             changed += 1;
         }

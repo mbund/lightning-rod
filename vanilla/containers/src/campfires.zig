@@ -161,7 +161,7 @@ pub fn advance(self: *containers.Containers, key: containers.Key, state: *State,
         progress.* += 1;
         if (progress.* < time) continue;
         // RecipeManager.CachedCheck.getRecipeFor, the food itself when nothing cooks it any more.
-        const cooked: inventories.Stack = if (self.deps.furnaces.table.campfire[try items.kind(food)]) |recipe| .{
+        const cooked: inventories.Stack = if (self.deps.campfire_recipes.table.recipes[try items.kind(food)]) |recipe| .{
             .item = recipe.item_id orelse try item_data.define(self.deps.inventories, recipe.output, recipe.components),
             .count = recipe.count,
         } else food;
@@ -237,7 +237,7 @@ pub const Campfires = struct {
         const food = request.held orelse return .pass;
         if (self.deps.player_states.of(request.player).gamemode == .spectator) return .pass;
         const owner = self.deps.containers.deps;
-        const recipe = owner.furnaces.table.campfire[try owner.inventory.deps.items.kind(food)] orelse return .pass;
+        const recipe = owner.campfire_recipes.table.recipes[try owner.inventory.deps.items.kind(food)] orelse return .pass;
         const key: containers.Key = .{ .world = request.player.world, .position = request.position };
         var at: [slots]inventories.Slot = undefined;
         var contents: [slots]inventories.Contents = undefined;

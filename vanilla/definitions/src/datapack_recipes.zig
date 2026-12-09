@@ -6,29 +6,15 @@ const Input = @import("vanilla_items").item_inputs.Input;
 const Result = recipes.Result;
 const Key = recipes.Key;
 const Book = recipes.Book;
-const Smelting = recipes.Smelting;
-pub fn unimplementedType(name: []const u8) bool {
-    const known = .{
-        "blasting",                       "crafting_decorated_pot",
-        "crafting_special_armordye",      "crafting_special_bannerduplicate",
-        "crafting_special_bookcloning",   "crafting_special_firework_rocket",
-        "crafting_special_firework_star", "crafting_special_firework_star_fade",
-        "crafting_special_mapcloning",    "crafting_special_mapextending",
-        "crafting_special_repairitem",    "crafting_special_shielddecoration",
-        "crafting_special_tippedarrow",   "crafting_transmute",
-        "smithing_transform",             "smithing_trim",
-        "smoking",                        "stonecutting",
-    };
-    inline for (known) |kind| if (std.mem.eql(u8, name, "minecraft:" ++ kind)) return true;
-    return false;
-}
-
+const Cooking = recipes.Cooking;
+/// A recipe by the schema its fields follow: a pattern with a key is shaped, ingredients shapeless, and one
+/// ingredient with a result is cooked. Its type, which plugins give meaning, is kept beside it, so
+/// none is named here. Null when it follows none.
 pub fn decode(allocator: std.mem.Allocator, json: std.json.Value, format: Format) !?Definition {
     if (json != .object) return error.InvalidRecipe;
-    const kind = try stringField(json, "type");
-    if (std.mem.eql(u8, kind, "minecraft:crafting_shaped")) {
+    _ = try stringField(json, "type");
+    if (json.object.get("key")) |keys_value| {
         const pattern_value = json.object.get("pattern") orelse return error.InvalidRecipe;
-        const keys_value = json.object.get("key") orelse return error.InvalidRecipe;
         if (pattern_value != .array or keys_value != .object) return error.InvalidRecipe;
         const pattern = try allocator.alloc([]const u8, pattern_value.array.items.len);
         for (pattern_value.array.items, pattern) |row, *value| {
@@ -44,20 +30,17 @@ pub fn decode(allocator: std.mem.Allocator, json: std.json.Value, format: Format
             keys[index] = .{ .symbol = symbol, .input = try decodeInput(allocator, entry.value_ptr.*, format) };
             index += 1;
         }
-        return .{ .shaped = .{ .book = try decodeBook(json, false), .pattern = pattern, .keys = keys, .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) } };
+        return .{ .shaped = .{ .book = try decodeBook(json), .pattern = pattern, .keys = keys, .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) } };
     }
-    if (std.mem.eql(u8, kind, "minecraft:crafting_shapeless")) {
-        const values = json.object.get("ingredients") orelse return error.InvalidRecipe;
+    if (json.object.get("ingredients")) |values| {
         if (values != .array) return error.InvalidRecipe;
         const inputs = try allocator.alloc(Input, values.array.items.len);
         for (values.array.items, inputs) |value, *input| input.* = try decodeInput(allocator, value, format);
-        return .{ .shapeless = .{ .book = try decodeBook(json, false), .ingredients = inputs, .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) } };
+        return .{ .shapeless = .{ .book = try decodeBook(json), .ingredients = inputs, .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) } };
     }
-    // AbstractCookingRecipe.Serializer, whose default time is 200 ticks for furnaces and 100 for
-    // campfires.
-    const cooking: ?u32 = if (std.mem.eql(u8, kind, "minecraft:smelting")) 200 else if (std.mem.eql(u8, kind, "minecraft:campfire_cooking")) 100 else null;
-    if (cooking) |default_ticks| {
-        var value: Smelting = .{ .ticks = default_ticks, .book = try decodeBook(json, true), .input = try decodeInput(allocator, json.object.get("ingredient") orelse return error.InvalidRecipe, format), .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) };
+    // AbstractCookingRecipe.Serializer's fields, whose default time is the type's.
+    if (json.object.get("ingredient") != null and json.object.get("result") != null) {
+        var value: Cooking = .{ .book = try decodeBook(json), .input = try decodeInput(allocator, json.object.get("ingredient") orelse return error.InvalidRecipe, format), .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) };
         if (json.object.get("cookingtime")) |ticks| {
             if (ticks != .integer or ticks.integer <= 0 or ticks.integer > std.math.maxInt(i32)) return error.InvalidRecipe;
             value.ticks = @intCast(ticks.integer);
@@ -67,7 +50,7 @@ pub fn decode(allocator: std.mem.Allocator, json: std.json.Value, format: Format
             .float => @floatCast(experience.float),
             else => return error.InvalidRecipe,
         };
-        return if (std.mem.eql(u8, kind, "minecraft:smelting")) .{ .smelting = value } else .{ .campfire_cooking = value };
+        return .{ .cooking = value };
     }
     return null;
 }
@@ -128,8 +111,9 @@ fn stringField(json: std.json.Value, key: []const u8) ![]const u8 {
     return value.string;
 }
 
-fn decodeBook(json: std.json.Value, furnace: bool) !Book {
-    var metadata: Book = .{ .category = if (furnace) .furnace_misc else .crafting_misc };
+/// The book fields, the category by name as the type gives it meaning.
+fn decodeBook(json: std.json.Value) !Book {
+    var metadata: Book = .{};
     if (json.object.get("group")) |group| {
         if (group != .string) return error.InvalidRecipe;
         metadata.group = group.string;
@@ -140,9 +124,7 @@ fn decodeBook(json: std.json.Value, furnace: bool) !Book {
     }
     if (json.object.get("category")) |category| {
         if (category != .string) return error.InvalidRecipe;
-        if (furnace) {
-            metadata.category = if (std.mem.eql(u8, category.string, "food")) .furnace_food else if (std.mem.eql(u8, category.string, "blocks")) .furnace_blocks else if (std.mem.eql(u8, category.string, "misc")) .furnace_misc else return error.InvalidRecipe;
-        } else metadata.category = if (std.mem.eql(u8, category.string, "building")) .crafting_building_blocks else if (std.mem.eql(u8, category.string, "redstone")) .crafting_redstone else if (std.mem.eql(u8, category.string, "equipment")) .crafting_equipment else if (std.mem.eql(u8, category.string, "misc")) .crafting_misc else return error.InvalidRecipe;
+        metadata.category = category.string;
     }
     return metadata;
 }

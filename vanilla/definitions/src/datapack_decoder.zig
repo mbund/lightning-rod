@@ -1,4 +1,3 @@
-const ItemProperties = @import("vanilla_items").item_registry.Properties;
 const std = @import("std");
 const datapacks = @import("datapacks");
 const game_data = @import("game_data");
@@ -100,19 +99,21 @@ pub fn decode(allocator: std.mem.Allocator, scratch: std.mem.Allocator, resource
         const resource = resources.entries[index];
         const name = try resourceName(allocator, resource.name, "recipe");
         const json = try parse(scratch, resource.bytes);
+        const kind = try text(json, "type");
         var definition = try recipe_decoder.decode(allocator, json, try Format.select(resource.format));
         if (definition == null) {
-            const kind = try text(json, "type");
             for (options.recipe_types) |implementation| if (std.mem.eql(u8, implementation.name, kind)) {
                 definition = .{ .algorithmic = try implementation.vtable.decode(implementation.context, allocator, scratch, json) };
                 break;
             };
             if (definition == null) {
-                if (options.baseline and recipe_decoder.unimplementedType(kind)) continue;
+                // The baseline keeps what follows a schema, whichever plugins take it, and passes by
+                // the rest, such as smithing, until a schema or custom type comes for it.
+                if (options.baseline) continue;
                 return error.UnsupportedRecipeType;
             }
         }
-        try recipe_definitions.append(scratch, .{ .name = name, .definition = definition.? });
+        try recipe_definitions.append(scratch, .{ .name = name, .type = try allocator.dupe(u8, kind), .definition = definition.? });
     }
     var loot_compiler: loot_decoder.Compiler = .{ .allocator = allocator, .temporary = scratch, .types = options.loot_types };
     for (resources.directory("loot_table")) |index| {
@@ -137,14 +138,8 @@ pub fn decode(allocator: std.mem.Allocator, scratch: std.mem.Allocator, resource
     result.recipes = try allocator.dupe(recipes.Entry, recipe_definitions.items);
     result.loot_tables = try allocator.dupe(loot.Definition, loot_definitions.items);
     if (resources.directory("advancement").len > 0) {
-        var supported: ?recipes.Prepared = null;
-        if (options.baseline) {
-            const item_tags = try tags.Tags.prepare(scratch, scratch, result.tags, "minecraft:item", game_data.registry.item_names);
-            const properties = try scratch.alloc(ItemProperties, game_data.registry.items.len);
-            @memset(properties, .{ .stack_size = 99 });
-            supported = try recipes.prepare(scratch, scratch, &item_tags, game_data.registry.item_names, .{ .properties = properties }, result.recipes);
-        }
-        result.recipe_unlocks = try unlock_decoder.decode(allocator, scratch, resources, .{ .baseline = options.baseline, .recipes = if (supported) |*table| table else null });
+        // The baseline keeps the advancements of the recipes it keeps.
+        result.recipe_unlocks = try unlock_decoder.decode(allocator, scratch, resources, .{ .baseline = options.baseline, .recipes = if (options.baseline) result.recipes else null });
     }
     return result;
 }

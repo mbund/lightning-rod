@@ -11,24 +11,27 @@ const Dimensions = @import("vanilla_content").dimensions.Dimensions;
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const Enchantments = @import("vanilla_items").enchantment_registry.EnchantmentRegistry;
 const Book = @import("vanilla_crafting").recipe_book_registry.RecipeBookRegistry;
+const Recipes = @import("vanilla_crafting").recipe_registry.Recipes;
 const Client = @import("vanilla_content").client_registries.ClientRegistries;
 const provider = @import("vanilla_definitions").definition_provider;
 const Vanilla = @import("vanilla_definitions").defaults.Vanilla;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 
 test "subsystem registries initialize without vanilla providers" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
     const allocator = memory.allocator();
     const items = try ItemRegistry.init(allocator, .{});
-    const crafting = try Crafting.init(allocator, .{}, .{ .items = items });
-    const furnaces = try Furnaces.init(allocator, .{}, .{ .items = items });
+    const recipes = try Recipes.init(allocator, .{});
+    const book = try Book.init(allocator, .{}, .{ .items = items });
+    const crafting = try Crafting.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book });
+    _ = try Furnaces.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book });
     _ = try Mining.init(allocator, .{}, .{ .items = items });
     _ = try Placement.init(allocator, .{});
     _ = try Loot.init(allocator, .{}, .{ .items = items });
     _ = try Dimensions.init(allocator, .{});
     _ = try Blocks.init(allocator, .{});
     _ = try Enchantments.init(allocator, .{});
-    const book = try Book.init(allocator, .{}, .{ .items = items, .crafting = crafting, .furnaces = furnaces });
     _ = try Client.init(allocator, .{});
     try std.testing.expectEqual(@as(usize, 0), crafting.table.book.len);
     try std.testing.expectEqual(@as(usize, 0), book.table.book.len);
@@ -39,9 +42,10 @@ test "vanilla provider configures independent registries" {
     defer memory.deinit();
     const allocator = memory.allocator();
     const deps = try provider.prepare(allocator);
+    const deps_kinds = try RecipeKinds.init(allocator, deps);
     _ = try Vanilla.init(allocator, deps);
-    try std.testing.expect(deps.crafting.table.book.len > 100);
-    try std.testing.expect(deps.furnaces.table.book.len > 10);
+    try std.testing.expect(deps_kinds.crafting.table.book.len > 100);
+    try std.testing.expect(deps_kinds.furnaces.table.book.len > 10);
     try std.testing.expect(deps.items.tags.find("minecraft:logs") != null);
 }
 
@@ -50,12 +54,14 @@ test "failed recipe registration preserves independently owned mechanics" {
     defer memory.deinit();
     const allocator = memory.allocator();
     const items = try ItemRegistry.init(allocator, .{});
-    const crafting = try Crafting.init(allocator, .{}, .{ .items = items });
-    const furnaces = try Furnaces.init(allocator, .{}, .{ .items = items });
+    const recipes = try Recipes.init(allocator, .{});
+    const book = try Book.init(allocator, .{}, .{ .items = items });
+    const crafting = try Crafting.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book });
+    const furnaces = try Furnaces.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book });
     try items.addDefinitions(.{ .items = &.{.{ .name = "minecraft:paper", .stack_size = 8 }} });
     try furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:paper" }, .ticks = 37 }});
     const before = crafting.table.book.ptr;
-    try std.testing.expectError(error.InvalidRecipeResult, crafting.addRecipes(&.{.{ .name = "test:oversized", .definition = .{ .shapeless = .{
+    try std.testing.expectError(error.InvalidRecipeResult, recipes.addRecipes(&.{.{ .name = "test:oversized", .type = "minecraft:crafting_shapeless", .definition = .{ .shapeless = .{
         .ingredients = &.{.{ .item = "minecraft:dirt" }},
         .result = .{ .item = "minecraft:paper", .count = 9 },
     } } }}));
@@ -101,15 +107,16 @@ test "fuel callbacks inherit declarative defaults and later declarative rules re
     defer memory.deinit();
     const allocator = memory.allocator();
     const deps = try provider.prepare(allocator);
+    const deps_kinds = try RecipeKinds.init(allocator, deps);
     _ = try Vanilla.init(allocator, deps);
     const coal: u32 = @intCast(game_data.registry.itemId("minecraft:coal").?);
     var owner: DefaultFuel = .{};
-    try deps.furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:coal" }, .callback = try fuel.Handler(DefaultFuel, DefaultFuel.Parameters, DefaultFuel.prepare).define(allocator, &owner, .{}) }});
-    try std.testing.expectEqual(@as(u32, 1600), deps.furnaces.table.fuels[coal].ticks);
-    try std.testing.expect(deps.furnaces.table.fuels[coal].callback != null);
-    try deps.furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:coal" }, .ticks = 7 }});
-    try std.testing.expectEqual(@as(u32, 7), deps.furnaces.table.fuels[coal].ticks);
-    try std.testing.expect(deps.furnaces.table.fuels[coal].callback == null);
-    try std.testing.expectError(error.InvalidFuelDefinition, deps.furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:coal" } }}));
-    try std.testing.expectEqual(@as(u32, 7), deps.furnaces.table.fuels[coal].ticks);
+    try deps_kinds.furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:coal" }, .callback = try fuel.Handler(DefaultFuel, DefaultFuel.Parameters, DefaultFuel.prepare).define(allocator, &owner, .{}) }});
+    try std.testing.expectEqual(@as(u32, 1600), deps_kinds.furnaces.table.fuels[coal].ticks);
+    try std.testing.expect(deps_kinds.furnaces.table.fuels[coal].callback != null);
+    try deps_kinds.furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:coal" }, .ticks = 7 }});
+    try std.testing.expectEqual(@as(u32, 7), deps_kinds.furnaces.table.fuels[coal].ticks);
+    try std.testing.expect(deps_kinds.furnaces.table.fuels[coal].callback == null);
+    try std.testing.expectError(error.InvalidFuelDefinition, deps_kinds.furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:coal" } }}));
+    try std.testing.expectEqual(@as(u32, 7), deps_kinds.furnaces.table.fuels[coal].ticks);
 }

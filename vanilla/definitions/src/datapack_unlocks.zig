@@ -8,12 +8,13 @@ const Criterion = unlocks.CriterionDefinition;
 const Predicate = unlocks.Predicate;
 const Inventory = unlocks.Inventory;
 const Range = unlocks.Range;
-pub const Options = struct { baseline: bool = false, recipes: ?*const recipes.Prepared = null };
+/// Recipes, when given, are those the rewards may name.
+pub const Options = struct { baseline: bool = false, recipes: ?[]const recipes.Entry = null };
 
 pub fn decode(allocator: std.mem.Allocator, temporary: std.mem.Allocator, resources: *const datapacks.Resources, options: Options) ![]const unlocks.Definition {
     const table = options.recipes;
     var names: std.StringHashMapUnmanaged(u32) = .empty;
-    if (table) |supported| for (supported.book, 0..) |entry, index| try names.put(temporary, entry.name, @intCast(index));
+    if (table) |supported| for (supported, 0..) |entry, index| try names.put(temporary, entry.name, @intCast(index));
     var declarations: std.ArrayList(unlocks.Definition) = .empty;
     for (resources.directory("advancement")) |resource_index| {
         const resource = resources.entries[resource_index];

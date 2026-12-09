@@ -2,6 +2,7 @@
 //! campfires, whose food is their inventory.
 const std = @import("std");
 
+pub const campfire_recipes = @import("campfire_recipes.zig");
 pub const campfires = @import("campfires.zig");
 pub const containers = @import("containers.zig");
 pub const furnace = @import("furnace.zig");

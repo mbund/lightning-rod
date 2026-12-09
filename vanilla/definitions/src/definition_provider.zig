@@ -11,8 +11,7 @@ const Blocks = @import("vanilla_content").blocks.Blocks;
 const Dimensions = @import("vanilla_content").dimensions.Dimensions;
 const EnchantmentRegistry = @import("vanilla_items").enchantment_registry.EnchantmentRegistry;
 const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
-const Crafting = @import("vanilla_crafting").crafting_registry.Crafting;
-const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
+const Recipes = @import("vanilla_crafting").recipe_registry.Recipes;
 const Loot = @import("vanilla_items").loot_registry.Loot;
 const MiningRegistry = @import("vanilla_blocks").mining_registry.MiningRegistry;
 const PlacementRegistry = @import("vanilla_blocks").placement_registry.PlacementRegistry;
@@ -24,8 +23,7 @@ pub const Dependencies = struct {
     dimensions: *Dimensions,
     enchantments: *EnchantmentRegistry,
     client: *ClientRegistries,
-    crafting: *Crafting,
-    furnaces: *Furnaces,
+    recipes: *Recipes,
     loot: *Loot,
     mining: *MiningRegistry,
     placement: *PlacementRegistry,
@@ -37,8 +35,7 @@ pub const Sources = struct {
     dimensions: registry.Registry(Dimensions).Source,
     enchantments: registry.Registry(EnchantmentRegistry).Source,
     client: registry.Registry(ClientRegistries).Source,
-    crafting: registry.Registry(Crafting).Source,
-    furnaces: registry.Registry(Furnaces).Source,
+    recipes: registry.Registry(Recipes).Source,
     loot: registry.Registry(Loot).Source,
     mining: registry.Registry(MiningRegistry).Source,
     placement: registry.Registry(PlacementRegistry).Source,
@@ -51,8 +48,7 @@ pub const Exclusions = struct {
     dimensions: []const registry.Registry(Dimensions).Exclusion = &.{},
     enchantments: []const registry.Registry(EnchantmentRegistry).Exclusion = &.{},
     client: []const registry.Registry(ClientRegistries).Exclusion = &.{},
-    crafting: []const registry.Registry(Crafting).Exclusion = &.{},
-    furnaces: []const registry.Registry(Furnaces).Exclusion = &.{},
+    recipes: []const registry.Registry(Recipes).Exclusion = &.{},
     loot: []const registry.Registry(Loot).Exclusion = &.{},
     mining: []const registry.Registry(MiningRegistry).Exclusion = &.{},
     placement: []const registry.Registry(PlacementRegistry).Exclusion = &.{},
@@ -84,11 +80,6 @@ pub fn register(deps: Dependencies, allocator: std.mem.Allocator, definitions: t
 }
 
 pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources, exclusions: Exclusions) !Sources {
-    var crafting_entries: std.ArrayList(recipes.Entry) = .empty;
-    var furnace_entries: std.ArrayList(recipes.Entry) = .empty;
-    for (definitions.recipes) |entry| {
-        if (entry.definition == .smelting or entry.definition == .campfire_cooking) try furnace_entries.append(allocator, entry) else try crafting_entries.append(allocator, entry);
-    }
     var items = try deps.items.registry.stageExcluded(if (previous) |value| value.items else null, .{ .items = definitions.items, .tags = try selectedTags(allocator, definitions.tags, "minecraft:item"), .remainders = definitions.remainders }, exclusions.items);
     errdefer items.cancel();
     var blocks = try deps.blocks.registry.stageExcluded(if (previous) |value| value.blocks else null, .{ .visibility = definitions.visibility, .states = definitions.block_states, .physics = definitions.physics, .lighting = definitions.lighting, .tags = try selectedTags(allocator, definitions.tags, "minecraft:block") }, exclusions.blocks);
@@ -99,10 +90,8 @@ pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, defini
     errdefer enchantments.cancel();
     var client = try deps.client.registry.stageExcluded(if (previous) |value| value.client else null, .{ .entries = try selectedEntries(allocator, definitions.registries, null), .tags = try selectedTags(allocator, definitions.tags, null), .presentations = definitions.client_registries }, exclusions.client);
     errdefer client.cancel();
-    var crafting = try deps.crafting.registry.stageExcluded(if (previous) |value| value.crafting else null, .{ .recipes = crafting_entries.items }, exclusions.crafting);
-    errdefer crafting.cancel();
-    var furnaces = try deps.furnaces.registry.stageExcluded(if (previous) |value| value.furnaces else null, .{ .recipes = furnace_entries.items, .fuels = definitions.fuels, .fuel_conversions = definitions.fuel_conversions }, exclusions.furnaces);
-    errdefer furnaces.cancel();
+    var recipe_entries = try deps.recipes.registry.stageExcluded(if (previous) |value| value.recipes else null, .{ .recipes = definitions.recipes }, exclusions.recipes);
+    errdefer recipe_entries.cancel();
     var loot = try deps.loot.registry.stageExcluded(if (previous) |value| value.loot else null, .{ .tables = definitions.loot_tables }, exclusions.loot);
     errdefer loot.cancel();
     var mining = try deps.mining.registry.stageExcluded(if (previous) |value| value.mining else null, .{ .blocks = definitions.mining }, exclusions.mining);
@@ -116,8 +105,7 @@ pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, defini
     try dimensions.commit();
     try enchantments.commit();
     try client.commit();
-    try crafting.commit();
-    try furnaces.commit();
+    try recipe_entries.commit();
     try loot.commit();
     try mining.commit();
     try placement.commit();
@@ -128,8 +116,7 @@ pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, defini
         .dimensions = dimensions.source,
         .enchantments = enchantments.source,
         .client = client.source,
-        .crafting = crafting.source,
-        .furnaces = furnaces.source,
+        .recipes = recipe_entries.source,
         .loot = loot.source,
         .mining = mining.source,
         .placement = placement.source,
@@ -143,8 +130,7 @@ pub fn configureProtocols(deps: Dependencies, comptime Catalog: type, allocator:
     try deps.dimensions.registry.validate();
     try deps.enchantments.registry.validate();
     try deps.client.registry.validate();
-    try deps.crafting.registry.validate();
-    try deps.furnaces.registry.validate();
+    try deps.recipes.registry.validate();
     try deps.loot.registry.validate();
     try deps.mining.registry.validate();
     try deps.placement.registry.validate();
@@ -171,20 +157,17 @@ pub fn from(comptime Simulation: type, simulation: *Simulation) Dependencies {
 
 pub fn prepare(allocator: std.mem.Allocator) !Dependencies {
     const items = try ItemRegistry.init(allocator, .{});
-    const crafting = try Crafting.init(allocator, .{}, .{ .items = items });
-    const furnaces = try Furnaces.init(allocator, .{}, .{ .items = items });
     return .{
         .items = items,
         .blocks = try Blocks.init(allocator, .{}),
         .dimensions = try Dimensions.init(allocator, .{}),
         .enchantments = try EnchantmentRegistry.init(allocator, .{}),
         .client = try ClientRegistries.init(allocator, .{}),
-        .crafting = crafting,
-        .furnaces = furnaces,
+        .recipes = try Recipes.init(allocator, .{}),
         .loot = try Loot.init(allocator, .{}, .{ .items = items }),
         .mining = try MiningRegistry.init(allocator, .{}, .{ .items = items }),
         .placement = try PlacementRegistry.init(allocator, .{}),
-        .book = try RecipeBookRegistry.init(allocator, .{}, .{ .items = items, .crafting = crafting, .furnaces = furnaces }),
+        .book = try RecipeBookRegistry.init(allocator, .{}, .{ .items = items }),
     };
 }
 
@@ -194,8 +177,7 @@ pub const Selections = lightning_rod.plugin.Compose(@Tuple(&.{
     lightning_rod.plugin.Selection(Dimensions),
     lightning_rod.plugin.Selection(EnchantmentRegistry),
     lightning_rod.plugin.Selection(ClientRegistries),
-    lightning_rod.plugin.Selection(Crafting),
-    lightning_rod.plugin.Selection(Furnaces),
+    lightning_rod.plugin.Selection(Recipes),
     lightning_rod.plugin.Selection(Loot),
     lightning_rod.plugin.Selection(MiningRegistry),
     lightning_rod.plugin.Selection(PlacementRegistry),
@@ -208,8 +190,7 @@ pub fn selections(prepared: Dependencies) Selections {
         lightning_rod.plugin.configured(Dimensions, .{ .prepared = prepared.dimensions }),
         lightning_rod.plugin.configured(EnchantmentRegistry, .{ .prepared = prepared.enchantments }),
         lightning_rod.plugin.configured(ClientRegistries, .{ .prepared = prepared.client }),
-        lightning_rod.plugin.configured(Crafting, .{ .prepared = prepared.crafting }),
-        lightning_rod.plugin.configured(Furnaces, .{ .prepared = prepared.furnaces }),
+        lightning_rod.plugin.configured(Recipes, .{ .prepared = prepared.recipes }),
         lightning_rod.plugin.configured(Loot, .{ .prepared = prepared.loot }),
         lightning_rod.plugin.configured(MiningRegistry, .{ .prepared = prepared.mining }),
         lightning_rod.plugin.configured(PlacementRegistry, .{ .prepared = prepared.placement }),

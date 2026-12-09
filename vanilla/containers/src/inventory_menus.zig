@@ -115,7 +115,7 @@ pub const InventoryMenus = struct {
         const index = handle.index;
         const player = self.deps.players.records[index];
         const state = &self.deps.inventory.states[index];
-        if (player.handle == null or !std.meta.eql(player.handle.?, handle) or player.stage != .ready or state.external or recipe.furnace) return .blocked;
+        if (player.handle == null or !std.meta.eql(player.handle.?, handle) or player.stage != .ready or state.external or recipe.layout != .grid) return .blocked;
         const gamemode = self.deps.player_states.of(&player).gamemode;
         if (gamemode == .spectator) return .blocked;
         var slots: [47]inventories.Slot = undefined;

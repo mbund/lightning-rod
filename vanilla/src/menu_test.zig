@@ -16,6 +16,9 @@ const protocols = @import("minecraft_packets").protocols;
 const game_data = @import("game_data");
 const provider = @import("vanilla_definitions").definition_provider;
 const Crafting = @import("vanilla_crafting").crafting_registry.Crafting;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
+const Recipes = @import("vanilla_crafting").recipe_registry.Recipes;
+const RecipeBookRegistry = @import("vanilla_crafting").recipe_book_registry.RecipeBookRegistry;
 const inventories = @import("inventories");
 const menu_click = @import("vanilla_inventory").menu_click;
 const InventoryFixture = @import("inventory_test_fixture.zig").InventoryFixture;
@@ -537,15 +540,15 @@ test "furnace recipe rewards survive reordered content and claim exactly once" {
         defer fixture.service.deinit();
         const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
         if (pass == 1) {
-            _ = try provider.register(fixture.definitions, arena.allocator(), .{ .recipes = &.{.{ .name = "aaa:inserted", .definition = .{ .smelting = .{ .input = .{ .item = "minecraft:dirt" }, .result = .{ .item = "minecraft:diamond" }, .experience = 100 } } }} }, null);
-            try std.testing.expectEqual(fixture.definitions.furnaces.table.cooking_names.len, containers.reward_ids.len);
-            try std.testing.expectEqual(saved_recipe + 1, fixture.definitions.furnaces.table.recipes[kind("minecraft:raw_iron")].?.index);
+            _ = try provider.register(fixture.definitions, arena.allocator(), .{ .recipes = &.{.{ .name = "aaa:inserted", .type = "minecraft:smelting", .definition = .{ .cooking = .{ .input = .{ .item = "minecraft:dirt" }, .result = .{ .item = "minecraft:diamond" }, .experience = 100 } } }} }, null);
+            try std.testing.expectEqual(fixture.kinds.furnaces.table.cooking_names.len, containers.reward_ids.len);
+            try std.testing.expectEqual(saved_recipe + 1, fixture.kinds.furnaces.table.recipes[kind("minecraft:raw_iron")].?.index);
         }
         const key: ContainerKey = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
         const state = containers.states.furnaces[0][0];
         if (pass == 0) {
             try containers.deps.chunks.setBlock(key.world, key.position, state);
-            const recipe = fixture.definitions.furnaces.table.recipes[kind("minecraft:raw_iron")].?;
+            const recipe = fixture.kinds.furnaces.table.recipes[kind("minecraft:raw_iron")].?;
             saved_recipe = recipe.index;
             for (0..7) |_| try containers.recordRecipe(key, recipe.index);
             try std.testing.expect(try fixture.ownership.set(Containers.slot(key.world, key.position, 2), 0, .{ .item = try fixture.items.define("minecraft:iron_ingot"), .count = 2 }));
@@ -583,8 +586,9 @@ test "baseline recipes include fuels remainders shaped mirrored and shapeless ma
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const content = try vanilla_content.prepare(arena.allocator());
-    const recipes = &content.crafting.table;
-    const furnace_recipes = &content.furnaces.table;
+    const kinds = try RecipeKinds.init(arena.allocator(), content);
+    const recipes = &kinds.crafting.table;
+    const furnace_recipes = &kinds.furnaces.table;
     try std.testing.expectEqual(@as(u32, 1600), furnace_recipes.fuels[kind("minecraft:coal")].ticks);
     try std.testing.expectEqual(@as(u32, 20000), furnace_recipes.fuels[kind("minecraft:lava_bucket")].ticks);
     try std.testing.expectEqual(kind("minecraft:bucket"), recipes.remainders[kind("minecraft:lava_bucket")].?);
@@ -713,7 +717,8 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
     try entity_columns.tick();
     return Containers.init(allocator, std.testing.io, .{}, .{
         .definitions = fixture.definitions.blocks,
-        .furnaces = fixture.definitions.furnaces,
+        .furnaces = fixture.kinds.furnaces,
+        .campfire_recipes = fixture.kinds.campfires,
         .experience = experience,
         .metrics = registry,
         .players = fixture.players,
@@ -1388,7 +1393,9 @@ test "algorithmic crafting derives NBT and commits effects only with the invento
     defer fixture.service.deinit();
     var owner: ChargedRecipe = .{};
     const implementation = try ChargedRecipe.Implementation.define(allocator, &owner, .{ .increment = 5 });
-    const content = try Crafting.init(allocator, .{ .definitions = .{ .recipes = &.{.{ .name = "test:charged", .definition = .{ .algorithmic = implementation } }} } }, .{ .items = fixture.definitions.items });
+    const charged = try Recipes.init(allocator, .{ .definitions = .{ .recipes = &.{.{ .name = "test:charged", .type = "test:charged", .definition = .{ .algorithmic = implementation } }} } });
+    const book = try RecipeBookRegistry.init(allocator, .{}, .{ .items = fixture.definitions.items });
+    const content = try Crafting.init(allocator, .{}, .{ .items = fixture.definitions.items, .recipes = charged, .book = book });
     fixture.player_states.records[0].gamemode = .survival;
     fixture.menu.states[0] = .{ .generation = 1, .life = fixture.players.records[0].life, .close = false, .gamemode = .survival };
     fixture.menu.recipes = &content.table;
@@ -1567,23 +1574,25 @@ test "component smelting preserves identity stack limits and blocked inventories
         };
         _ = try provider.register(fixture.definitions, allocator, .{ .recipes = &.{.{
             .name = "minecraft:iron_ingot_from_smelting_raw_iron",
-            .definition = .{ .smelting = .{
+            .type = "minecraft:smelting",
+            .definition = .{ .cooking = .{
                 .input = .{ .item = "minecraft:raw_iron" },
                 .result = .{ .item = "minecraft:iron_ingot", .count = 2, .components = &components },
                 .ticks = 3,
             } },
         }} }, null);
-        const installed = fixture.definitions.furnaces.table.recipes.ptr;
+        const installed = fixture.kinds.furnaces.table.recipes.ptr;
         try std.testing.expectError(error.InvalidRecipeResult, provider.register(fixture.definitions, allocator, .{ .recipes = &.{.{
             .name = "test:oversized_smelting",
-            .definition = .{ .smelting = .{
+            .type = "minecraft:smelting",
+            .definition = .{ .cooking = .{
                 .input = .{ .item = "minecraft:raw_iron" },
                 .result = .{ .item = "minecraft:iron_ingot", .count = 4, .components = &components },
             } },
         }} }, null));
-        try std.testing.expectEqual(installed, fixture.definitions.furnaces.table.recipes.ptr);
+        try std.testing.expectEqual(installed, fixture.kinds.furnaces.table.recipes.ptr);
         const containers = try blockContainers(allocator, &store, &registry, fixture);
-        const recipe = fixture.definitions.furnaces.table.recipes[kind("minecraft:raw_iron")].?;
+        const recipe = fixture.kinds.furnaces.table.recipes[kind("minecraft:raw_iron")].?;
         try std.testing.expectEqual(@as(u16, 3), recipe.stack_limit);
         // A custom result has its id from the store, as it is defined.
         try std.testing.expect(recipe.item_id == null);
@@ -1685,13 +1694,12 @@ test "furnace mechanics use configured fuels remainders and completion rules" {
             .{ .input = "minecraft:dirt", .fuel = "minecraft:glass_bottle", .result = "minecraft:emerald" },
             .{ .input = "minecraft:wet_sponge", .fuel = "minecraft:bucket", .result = null },
         };
+        try fixture.kinds.furnaces.addDefinitions(.{ .fuels = &.{.{ .input = .{ .item = "minecraft:charcoal" }, .ticks = cooking_ticks }}, .fuel_conversions = conversions[0..if (disable_conversion) 2 else 1] });
         _ = try provider.register(fixture.definitions, allocator, .{
-            .fuels = &.{.{ .input = .{ .item = "minecraft:charcoal" }, .ticks = cooking_ticks }},
             .remainders = &.{.{ .input = .{ .item = "minecraft:charcoal" }, .item = "minecraft:glass_bottle" }},
-            .fuel_conversions = conversions[0..if (disable_conversion) 2 else 1],
             .recipes = &.{
-                .{ .name = "aaa:dirt", .definition = .{ .smelting = .{ .input = .{ .item = "minecraft:dirt" }, .result = .{ .item = "minecraft:diamond" }, .ticks = cooking_ticks } } },
-                .{ .name = "aaa:sponge", .definition = .{ .smelting = .{ .input = .{ .item = "minecraft:wet_sponge" }, .result = .{ .item = "minecraft:sponge" }, .ticks = cooking_ticks } } },
+                .{ .name = "aaa:dirt", .type = "minecraft:smelting", .definition = .{ .cooking = .{ .input = .{ .item = "minecraft:dirt" }, .result = .{ .item = "minecraft:diamond" }, .ticks = cooking_ticks } } },
+                .{ .name = "aaa:sponge", .type = "minecraft:smelting", .definition = .{ .cooking = .{ .input = .{ .item = "minecraft:wet_sponge" }, .result = .{ .item = "minecraft:sponge" }, .ticks = cooking_ticks } } },
             },
         }, null);
         const containers = try blockContainers(allocator, &store, &registry, fixture);
@@ -1775,10 +1783,10 @@ test "fuel callbacks receive actor position and NBT and preserve plugin provenan
         defer fixture.service.deinit();
         var policy: ContextualFuel = .{};
         var label = "owned".*;
-        try fixture.definitions.furnaces.addDefinitions(.{
+        try fixture.kinds.furnaces.addDefinitions(.{
             .fuels = &.{.{ .input = .{ .item = "minecraft:paper" }, .callback = try fuel.Handler(ContextualFuel, ContextualFuel.Parameters, ContextualFuel.prepare).define(allocator, &policy, .{ .label = &label, .player = 1, .x = 2 }) }},
-            .recipes = &.{.{ .name = "test:fuel_input", .definition = .{ .smelting = .{ .input = .{ .item = "minecraft:dirt" }, .result = .{ .item = "minecraft:iron_ingot" }, .ticks = 2 } } }},
         });
+        try fixture.definitions.recipes.addRecipes(&.{.{ .name = "test:fuel_input", .type = "minecraft:smelting", .definition = .{ .cooking = .{ .input = .{ .item = "minecraft:dirt" }, .result = .{ .item = "minecraft:iron_ingot" }, .ticks = 2 } } }});
         @memset(&label, 'x');
         const containers = try blockContainers(allocator, &store, &registry, fixture);
         const player = &fixture.players.records[0];

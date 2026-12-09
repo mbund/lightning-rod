@@ -34,6 +34,7 @@ const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities
 const ItemReplication = @import("vanilla_inventory").item_replication.ItemReplication;
 const Tracking = @import("replication").tracking.Tracking;
 const InventoryMenus = @import("vanilla_containers").inventory_menus.InventoryMenus;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 
 const Sink = struct {
     pub fn notify(_: *Sink, _: std.Io) void {}
@@ -81,6 +82,7 @@ pub fn benchmark() !void {
             .record_workspaces = workspaces,
         });
         const gameplay_definitions = try vanilla_content.prepare(allocator);
+        const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
         const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
         _ = try ItemProperties.init(allocator, .{ .items = items });
         var name: [515]u8 = @splat('x');
@@ -104,8 +106,8 @@ pub fn benchmark() !void {
         try players.rebuildIndexes();
         const player_states = try survivalStates(allocator, &players_buffer);
         const menu = try PlayerInventory.init(allocator, .{}, .{
-            .crafting = gameplay_definitions.crafting,
-            .furnaces = gameplay_definitions.furnaces,
+            .crafting = gameplay_definitions_kinds.crafting,
+            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = &players,
             .player_states = player_states,
             .inventories = ownership,
@@ -363,6 +365,7 @@ pub fn benchmarkPickup() !void {
             .record_workspaces = workspaces,
         });
         const gameplay_definitions = try vanilla_content.prepare(allocator);
+        const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
         const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
         const stack: inventories.Stack = .{ .item = try items.define("minecraft:bread"), .count = 1 };
         var player_records: [1]Players.Player = .{.{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .stage = .ready, .loaded = true }};
@@ -371,8 +374,8 @@ pub fn benchmarkPickup() !void {
         try players.rebuildIndexes();
         const player_states = try survivalStates(allocator, &player_records);
         const menu = try PlayerInventory.init(allocator, .{}, .{
-            .crafting = gameplay_definitions.crafting,
-            .furnaces = gameplay_definitions.furnaces,
+            .crafting = gameplay_definitions_kinds.crafting,
+            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = &players,
             .player_states = player_states,
             .inventories = ownership,
@@ -714,6 +717,7 @@ pub fn benchmarkDrops() !void {
             .record_workspaces = workspaces,
         });
         const gameplay_definitions = try vanilla_content.prepare(allocator);
+        const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
         const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
         const stack: inventories.Stack = .{ .item = try items.define("minecraft:bread"), .count = 1 };
         const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = &registry, .storage = try store.openSpace("bodies"), .record_workspaces = workspaces });
@@ -735,8 +739,8 @@ pub fn benchmarkDrops() !void {
         try players.rebuildIndexes();
         const player_states = try survivalStates(allocator, &player_records);
         const menu = try PlayerInventory.init(allocator, .{}, .{
-            .crafting = gameplay_definitions.crafting,
-            .furnaces = gameplay_definitions.furnaces,
+            .crafting = gameplay_definitions_kinds.crafting,
+            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = &players,
             .player_states = player_states,
             .inventories = ownership,
@@ -1046,6 +1050,7 @@ pub fn benchmarkPickupAdmission() !void {
             .record_workspaces = workspaces,
         });
         const gameplay_definitions = try vanilla_content.prepare(allocator);
+        const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
         const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
         const stack: inventories.Stack = .{ .item = try items.define("minecraft:bread"), .count = 1 };
         var player_records: [32]Players.Player = undefined;
@@ -1055,8 +1060,8 @@ pub fn benchmarkPickupAdmission() !void {
         try players.rebuildIndexes();
         const player_states = try survivalStates(allocator, player_records[0..player_count]);
         const menu = try PlayerInventory.init(allocator, .{}, .{
-            .crafting = gameplay_definitions.crafting,
-            .furnaces = gameplay_definitions.furnaces,
+            .crafting = gameplay_definitions_kinds.crafting,
+            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = &players,
             .player_states = player_states,
             .inventories = ownership,

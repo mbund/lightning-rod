@@ -7,10 +7,13 @@ const Enchantments = @import("vanilla_items").enchantments.Enchantments;
 const item_data = @import("vanilla_items").item_data;
 
 const provider = @import("vanilla_definitions").definition_provider;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 test "vanilla content initializes from native definitions without a datapack loader" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const content = try vanilla_content.prepare(arena.allocator());
+    // The book holds what the recipe types give it.
+    _ = try RecipeKinds.init(arena.allocator(), content);
     try std.testing.expect(content.book.table.book.len > 100);
     try std.testing.expect(content.items.tags.find("minecraft:logs") != null);
     try std.testing.expectEqual(@as(u16, 24), (try content.dimensions.dimension("minecraft:overworld")).section_count);
@@ -24,16 +27,40 @@ test "vanilla campfires cook what their recipes name, in their time, and the cli
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const content = try vanilla_content.prepare(arena.allocator());
-    const table = &content.furnaces.table;
+    const kinds = try RecipeKinds.init(arena.allocator(), content);
+    const furnace = &kinds.furnaces.table;
+    const campfire = &kinds.campfires.table;
     const beef: u32 = @intCast(game_data.registry.itemId("minecraft:beef").?);
     const cooked: u32 = @intCast(game_data.registry.itemId("minecraft:cooked_beef").?);
     const cobblestone: u32 = @intCast(game_data.registry.itemId("minecraft:cobblestone").?);
-    try std.testing.expectEqual(cooked, table.campfire[beef].?.output);
-    try std.testing.expectEqual(@as(u32, 600), table.campfire[beef].?.ticks);
-    try std.testing.expectEqual(@as(u32, 200), table.recipes[beef].?.ticks);
+    try std.testing.expectEqual(cooked, campfire.recipes[beef].?.output);
+    try std.testing.expectEqual(@as(u32, 600), campfire.recipes[beef].?.ticks);
+    try std.testing.expectEqual(@as(u32, 200), furnace.recipes[beef].?.ticks);
     // Furnaces smelt stone, campfires only cook.
-    try std.testing.expect(table.recipes[cobblestone] != null and table.campfire[cobblestone] == null);
-    try std.testing.expectEqual(table.campfire.ptr, content.book.table.campfire.ptr);
+    try std.testing.expect(furnace.recipes[cobblestone] != null and campfire.recipes[cobblestone] == null);
+    // Each type tells clients what its blocks take.
+    const sets = content.book.table.property_sets;
+    try std.testing.expectEqual(@as(usize, 2), sets.len);
+    for (sets) |set| {
+        const takes_beef = std.mem.indexOfScalar(u32, set.items, beef) != null;
+        const takes_cobblestone = std.mem.indexOfScalar(u32, set.items, cobblestone) != null;
+        try std.testing.expect(takes_beef);
+        try std.testing.expectEqual(std.mem.eql(u8, set.name, "minecraft:furnace_input"), takes_cobblestone);
+    }
+    // The book lists it at a campfire, with the experience it shows, and an advancement unlocks it.
+    const book = content.book.table.book;
+    const listed = for (book, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.name, "minecraft:cooked_beef_from_campfire_cooking")) break index;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:campfire").?)), book[listed].station);
+    try std.testing.expectEqual(@as(@TypeOf(book[listed].category), .campfire), book[listed].category);
+    try std.testing.expectEqual(@as(@TypeOf(book[listed].layout), .cooking), book[listed].layout);
+    try std.testing.expectEqual(@as(f32, 0.35), book[listed].experience);
+    try std.testing.expectEqual(@as(u32, 600), book[listed].ticks);
+    const unlocked = for (content.book.unlocks.rules) |rule| {
+        if (std.mem.indexOfScalar(u32, rule.recipes, @intCast(listed)) != null) break true;
+    } else false;
+    try std.testing.expect(unlocked);
 }
 
 test "native contributions preserve source order and resolve current tag membership" {
@@ -41,9 +68,10 @@ test "native contributions preserve source order and resolve current tag members
     defer arena.deinit();
     const allocator = arena.allocator();
     const content = try vanilla_content.prepare(allocator);
+    const content_kinds = try RecipeKinds.init(allocator, content);
     const source = try provider.register(content, allocator, .{
         .tags = &.{.{ .registry = "minecraft:item", .name = "test:ingredients", .values = &.{.{ .id = "minecraft:paper" }} }},
-        .recipes = &.{.{ .name = "test:craft", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:ingredients" }}, .result = .{ .item = "minecraft:diamond" } } } }},
+        .recipes = &.{.{ .name = "test:craft", .type = "minecraft:crafting_shapeless", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:ingredients" }}, .result = .{ .item = "minecraft:diamond" } } } }},
     }, null);
     const paper: u32 = @intCast(game_data.registry.itemId("minecraft:paper").?);
     const emerald: u32 = @intCast(game_data.registry.itemId("minecraft:emerald").?);
@@ -51,13 +79,13 @@ test "native contributions preserve source order and resolve current tag members
     _ = try provider.register(content, allocator, .{ .tags = &.{.{ .registry = "minecraft:item", .name = "test:ingredients", .replace = true, .values = &.{.{ .id = "minecraft:emerald" }} }} }, null);
     _ = try provider.register(content, allocator, .{
         .tags = &.{.{ .registry = "minecraft:item", .name = "test:ingredients", .values = &.{.{ .id = "minecraft:diamond" }} }},
-        .recipes = &.{.{ .name = "test:craft", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:ingredients" }}, .result = .{ .item = "minecraft:diamond" } } } }},
+        .recipes = &.{.{ .name = "test:craft", .type = "minecraft:crafting_shapeless", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:ingredients" }}, .result = .{ .item = "minecraft:diamond" } } } }},
     }, source);
     const tag = content.items.tags.find("test:ingredients").?;
     try std.testing.expect(!content.items.tags.contains(tag, paper));
     try std.testing.expect(content.items.tags.contains(tag, emerald));
-    try std.testing.expect(content.crafting.table.matches(&.{ emerald, null, null, null }, 2) != null);
-    try std.testing.expect(content.crafting.table.matches(&.{ paper, null, null, null }, 2) == null);
+    try std.testing.expect(content_kinds.crafting.table.matches(&.{ emerald, null, null, null }, 2) != null);
+    try std.testing.expect(content_kinds.crafting.table.matches(&.{ paper, null, null, null }, 2) == null);
     try std.testing.expectError(error.InvalidDimension, provider.register(content, allocator, .{ .dimension_types = &.{.{ .name = "test:invalid", .definition = .{ .height = 17 } }} }, null));
     try std.testing.expect(content.items.tags.contains(content.items.tags.find("test:ingredients").?, emerald));
 }
@@ -186,42 +214,37 @@ test "mechanics begin without gameplay rules and accept ordinary native registra
     defer arena.deinit();
     const allocator = arena.allocator();
     const content = try provider.prepare(allocator);
+    const content_kinds = try RecipeKinds.init(allocator, content);
     try std.testing.expectEqual(@as(usize, 0), content.book.table.book.len);
-    try std.testing.expectEqual(@as(usize, 0), content.crafting.table.crafting.len);
-    try std.testing.expectEqual(@as(usize, 0), content.furnaces.table.fuel_conversions.len);
+    try std.testing.expectEqual(@as(usize, 0), content_kinds.crafting.table.crafting.len);
     try std.testing.expectEqual(@as(usize, 0), content.loot.tables.named.count());
-    for (content.furnaces.table.recipes) |recipe| try std.testing.expect(recipe == null);
-    for (content.furnaces.table.fuels) |fuel| {
-        try std.testing.expectEqual(@as(u32, 0), fuel.ticks);
-        try std.testing.expect(fuel.slot_limit == null);
-    }
+    for (content_kinds.furnaces.table.recipes) |recipe| try std.testing.expect(recipe == null);
     for (content.book.table.remainders) |remainder| try std.testing.expect(remainder == null);
     try std.testing.expectError(error.UnknownDimension, content.dimensions.dimension("minecraft:overworld"));
     _ = try provider.register(content, allocator, .{
         .tags = &.{.{ .registry = "minecraft:item", .name = "test:fuels", .values = &.{ .{ .id = "minecraft:paper" }, .{ .id = "minecraft:stick" } } }},
-        .fuels = &.{.{ .input = .{ .tag = "test:fuels" }, .ticks = 37 }},
         .remainders = &.{.{ .input = .{ .item = "minecraft:paper" }, .item = "minecraft:glass_bottle" }},
         .recipes = &.{
-            .{ .name = "test:craft", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .item = "minecraft:dirt" }}, .result = .{ .item = "minecraft:diamond" } } } },
-            .{ .name = "test:cook", .definition = .{ .smelting = .{ .input = .{ .item = "minecraft:stone" }, .result = .{ .item = "minecraft:emerald" }, .ticks = 7 } } },
+            .{ .name = "test:craft", .type = "minecraft:crafting_shapeless", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .item = "minecraft:dirt" }}, .result = .{ .item = "minecraft:diamond" } } } },
+            .{ .name = "test:cook", .type = "minecraft:smelting", .definition = .{ .cooking = .{ .input = .{ .item = "minecraft:stone" }, .result = .{ .item = "minecraft:emerald" }, .ticks = 7 } } },
         },
     }, null);
+    // Fuels are the furnace's own, vanilla's from the start, and changed through it.
+    try content_kinds.furnaces.addFuels(&.{.{ .input = .{ .tag = "test:fuels" }, .ticks = 37 }});
     const paper: u32 = @intCast(game_data.registry.itemId("minecraft:paper").?);
     const stick: u32 = @intCast(game_data.registry.itemId("minecraft:stick").?);
     const dirt: u32 = @intCast(game_data.registry.itemId("minecraft:dirt").?);
     const stone: u32 = @intCast(game_data.registry.itemId("minecraft:stone").?);
     const coal: u32 = @intCast(game_data.registry.itemId("minecraft:coal").?);
-    try std.testing.expectEqual(@as(u32, 37), content.furnaces.table.fuels[paper].ticks);
-    try std.testing.expectEqual(@as(u32, 37), content.furnaces.table.fuels[stick].ticks);
-    try std.testing.expectEqual(@as(u32, 0), content.furnaces.table.fuels[coal].ticks);
+    try std.testing.expectEqual(@as(u32, 37), content_kinds.furnaces.table.fuels[paper].ticks);
+    try std.testing.expectEqual(@as(u32, 37), content_kinds.furnaces.table.fuels[stick].ticks);
+    try std.testing.expectEqual(@as(u32, 1600), content_kinds.furnaces.table.fuels[coal].ticks);
     try std.testing.expectEqual(@as(?u32, @intCast(game_data.registry.itemId("minecraft:glass_bottle").?)), content.book.table.remainders[paper]);
-    try std.testing.expectEqualStrings("test:craft", content.crafting.table.matches(&.{ dirt, null, null, null }, 2).?.name);
-    try std.testing.expectEqual(@as(u32, 7), content.furnaces.table.recipes[stone].?.ticks);
-    _ = try provider.register(content, allocator, .{
-        .fuels = &.{.{ .input = .{ .item = "minecraft:paper" }, .ticks = 0 }},
-        .remainders = &.{.{ .input = .{ .item = "minecraft:paper" }, .item = null }},
-    }, null);
-    try std.testing.expectEqual(@as(u32, 0), content.furnaces.table.fuels[paper].ticks);
-    try std.testing.expectEqual(@as(u32, 37), content.furnaces.table.fuels[stick].ticks);
+    try std.testing.expectEqualStrings("test:craft", content_kinds.crafting.table.matches(&.{ dirt, null, null, null }, 2).?.name);
+    try std.testing.expectEqual(@as(u32, 7), content_kinds.furnaces.table.recipes[stone].?.ticks);
+    _ = try provider.register(content, allocator, .{ .remainders = &.{.{ .input = .{ .item = "minecraft:paper" }, .item = null }} }, null);
+    try content_kinds.furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:paper" }, .ticks = 0 }});
+    try std.testing.expectEqual(@as(u32, 0), content_kinds.furnaces.table.fuels[paper].ticks);
+    try std.testing.expectEqual(@as(u32, 37), content_kinds.furnaces.table.fuels[stick].ticks);
     try std.testing.expect(content.book.table.remainders[paper] == null);
 }

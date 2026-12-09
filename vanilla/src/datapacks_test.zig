@@ -9,6 +9,7 @@ const item_data = @import("vanilla_items").item_data;
 const loot = @import("vanilla_items").loot;
 const protocols = @import("minecraft_packets").protocols;
 const game_data = @import("game_data");
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 
 const Reward = struct {
     pub const id = "test:reward";
@@ -84,7 +85,7 @@ test "native gameplay registrations remain available when the datapack plugin is
     const table: loot.TableDefinition = .{ .pools = &.{.{ .entries = &.{.{ .kind = .{ .item = @intCast(game_data.registry.itemId("minecraft:diamond").?) } }} }} };
     _ = try provider.register(content, allocator, .{
         .tags = &.{.{ .registry = "minecraft:item", .name = "test:currency", .values = &.{.{ .id = "minecraft:emerald" }} }},
-        .recipes = &.{.{ .name = "test:reward", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:currency" }}, .result = .{ .item = "minecraft:diamond" } } } }},
+        .recipes = &.{.{ .name = "test:reward", .type = "minecraft:crafting_shapeless", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:currency" }}, .result = .{ .item = "minecraft:diamond" } } } }},
         .dimension_types = &.{.{ .name = "test:sky", .definition = .{ .height = 256, .logical_height = 256 } }},
         .loot_tables = &.{.{ .name = "test:reward", .table = table }},
     }, null);
@@ -136,6 +137,7 @@ test "mixed pack formats share native compilation and preserve layer formats aft
         try directory.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/data/test/dimension_type/sky_{d}.json", .{ root, format }), .data = "{\"min_y\":0,\"height\":256,\"logical_height\":256}" });
     }
     const content = try vanilla_content.prepare(allocator);
+    _ = try RecipeKinds.init(allocator, content);
     const packs = try Datapacks.init(allocator, io, .{}, content);
     // A later add re-decodes inherited files after releasing the previous loader arena.
     for ([_]u32{ 81, 48, 71 }) |format| {
@@ -222,13 +224,14 @@ test "pack filters suppress earlier native definitions and survive subsequent re
     defer arena.deinit();
     const allocator = arena.allocator();
     const content = try vanilla_content.prepare(allocator);
+    const content_kinds = try RecipeKinds.init(allocator, content);
     try content.items.addDefinitions(.{ .tags = &.{.{ .registry = "minecraft:item", .name = "test:hidden", .values = &.{.{ .id = "minecraft:paper" }} }} });
     try std.testing.expect(content.loot.tables.get("minecraft:blocks/stone") != null);
     try std.testing.expect(content.dimensions.get("minecraft:overworld_caves") != null);
     const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{directory.sub_path});
     const packs = try Datapacks.init(allocator, io, .{ .sources = &.{.{ .directory = path }} }, content);
     for (0..2) |_| {
-        for (content.crafting.table.book) |entry| try std.testing.expect(!std.mem.eql(u8, entry.name, "minecraft:oak_planks"));
+        for (content_kinds.crafting.table.book) |entry| try std.testing.expect(!std.mem.eql(u8, entry.name, "minecraft:oak_planks"));
         try std.testing.expect(content.loot.tables.get("minecraft:blocks/stone") == null);
         try std.testing.expect(content.items.tags.find("test:hidden") == null);
         try std.testing.expect(content.dimensions.get("minecraft:overworld_caves") == null);
@@ -238,12 +241,12 @@ test "pack filters suppress earlier native definitions and survive subsequent re
     var selected = try protocols.Default.init(allocator);
     try provider.configureProtocols(content, protocols.Default, allocator, &selected);
     for (&selected.values) |*version| try std.testing.expectError(error.UnknownRegistryEntry, version.registryId("minecraft:dimension_type", "minecraft:overworld_caves"));
-    try content.crafting.addRecipes(&.{.{ .name = "minecraft:oak_planks", .definition = .{ .shapeless = .{
+    try content.recipes.addRecipes(&.{.{ .name = "minecraft:oak_planks", .type = "minecraft:crafting_shapeless", .definition = .{ .shapeless = .{
         .ingredients = &.{.{ .item = "minecraft:paper" }},
         .result = .{ .item = "minecraft:diamond" },
     } } }});
     try packs.add(.{});
-    const result = for (content.crafting.table.book) |entry| {
+    const result = for (content_kinds.crafting.table.book) |entry| {
         if (std.mem.eql(u8, entry.name, "minecraft:oak_planks")) break entry.result;
     } else return error.MissingRecipe;
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:diamond").?)), result.kind);

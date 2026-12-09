@@ -22,9 +22,11 @@ const Input = @import("players").input.Input;
 const Items = @import("vanilla_items").items.Items;
 const EquipmentSlots = @import("vanilla_items").item_properties.EquipmentSlots;
 const PlayerTicks = @import("players").player_ticks.PlayerTicks;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 
 pub const InventoryFixture = struct {
     definitions: definition_provider.Dependencies,
+    kinds: RecipeKinds,
     service: *sessions.Service,
     input: *Input,
     players: *Players,
@@ -69,6 +71,7 @@ pub const InventoryFixture = struct {
         players.records[0] = .{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true };
         try players.rebuildIndexes();
         const gameplay_definitions = try vanilla_content.prepare(allocator);
+        const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
         const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players });
         const player_states = try PlayerStates.init(allocator, .{}, .{
             .record_workspaces = workspaces,
@@ -97,8 +100,8 @@ pub const InventoryFixture = struct {
             .worlds = dimensions,
         });
         const menu = try PlayerInventory.init(allocator, .{}, .{
-            .crafting = gameplay_definitions.crafting,
-            .furnaces = gameplay_definitions.furnaces,
+            .crafting = gameplay_definitions_kinds.crafting,
+            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = players,
             .player_states = player_states,
             .inventories = ownership,
@@ -120,9 +123,9 @@ pub const InventoryFixture = struct {
             .items = items,
             .player_ticks = turns,
         });
-                const menus = try InventoryMenus.init(allocator, .{ .containers = undefined, .inventory = menu, .input = input, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service, .player_ticks = turns });
+        const menus = try InventoryMenus.init(allocator, .{ .containers = undefined, .inventory = menu, .input = input, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .packets = encoding, .sessions = service, .player_ticks = turns });
         // Items kept near the player come back into memory, as the item tick would bring them.
         for (0..5) |x| for (0..5) |z| try bodies.columnsChanged(&.{.{ .world = world, .x = @as(i32, @intCast(x)) - 2, .z = @as(i32, @intCast(z)) - 2 }}, &.{});
-        return .{ .definitions = gameplay_definitions, .service = service, .input = input, .players = players, .player_states = player_states, .world_border = world_border, .ownership = ownership, .items = items, .menu = menu, .menus = menus, .creative = creative, .bodies = bodies, .dropped = dropped };
+        return .{ .definitions = gameplay_definitions, .kinds = gameplay_definitions_kinds, .service = service, .input = input, .players = players, .player_states = player_states, .world_border = world_border, .ownership = ownership, .items = items, .menu = menu, .menus = menus, .creative = creative, .bodies = bodies, .dropped = dropped };
     }
 };

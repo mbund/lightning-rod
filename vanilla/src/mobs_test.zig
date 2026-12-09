@@ -4,6 +4,7 @@ const game_data = @import("game_data");
 const defaults = @import("vanilla_definitions").defaults;
 const loot = @import("vanilla_items").loot;
 const mob_blocks = @import("vanilla_mobs").mob_blocks;
+const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 
 test "path types follow vanilla for every block state" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -26,13 +27,14 @@ test "cows drop beef and leather, cooked when they burn" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const deps = try defaults.prepare(arena.allocator());
+    const deps_kinds = try RecipeKinds.init(arena.allocator(), deps);
     const table = deps.loot.tables.get("minecraft:entities/cow") orelse return error.MissingCowLoot;
     const beef: u32 = @intCast(game_data.registry.itemId("minecraft:beef").?);
     const cooked: u32 = @intCast(game_data.registry.itemId("minecraft:cooked_beef").?);
     const leather: u32 = @intCast(game_data.registry.itemId("minecraft:leather").?);
     const Furnace = struct {
         fn smelt(context: *const anyopaque, kind: u32) ?loot.Smelted {
-            const furnaces: *const @TypeOf(deps.furnaces.*) = @ptrCast(@alignCast(context));
+            const furnaces: *const @TypeOf(deps_kinds.furnaces.*) = @ptrCast(@alignCast(context));
             const recipe = furnaces.table.recipes[kind] orelse return null;
             return .{ .kind = recipe.output, .count = recipe.count };
         }
@@ -48,7 +50,7 @@ test "cows drop beef and leather, cooked when they burn" {
             const drops = try table.evaluate(&.{
                 .items = deps.items,
                 .on_fire = burning,
-                .smelter = .{ .context = deps.furnaces, .smelt = Furnace.smelt },
+                .smelter = .{ .context = deps_kinds.furnaces, .smelt = Furnace.smelt },
                 .random = &prng,
                 .scratch = &scratch,
             }, &buffer);
@@ -285,23 +287,24 @@ test "lambs take what their parents' dyes craft, else either colour by the level
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const deps = try defaults.prepare(arena.allocator());
+    const deps_kinds = try RecipeKinds.init(arena.allocator(), deps);
     const sheep = @import("vanilla_sheep");
     const Color = sheep.Color;
     // The two-dye shapeless recipes of 1.21.8, either way round.
     const crafted = [_]struct { Color, Color, Color }{
-        .{ .blue, .red, .purple },        .{ .red, .white, .pink },        .{ .red, .yellow, .orange },
-        .{ .purple, .pink, .magenta },    .{ .green, .white, .lime },      .{ .gray, .white, .light_gray },
-        .{ .blue, .white, .light_blue },  .{ .black, .white, .gray },      .{ .blue, .green, .cyan },
+        .{ .blue, .red, .purple },       .{ .red, .white, .pink },   .{ .red, .yellow, .orange },
+        .{ .purple, .pink, .magenta },   .{ .green, .white, .lime }, .{ .gray, .white, .light_gray },
+        .{ .blue, .white, .light_blue }, .{ .black, .white, .gray }, .{ .blue, .green, .cyan },
     };
     var random = JavaRandom.init(11);
     for (0..16) |a| for (0..16) |b| {
-        const first: Color = @enumFromInt(a);
-        const second: Color = @enumFromInt(b);
+        const first: Color = @fromBackingInt(@intCast(a));
+        const second: Color = @fromBackingInt(@intCast(b));
         const expected: ?Color = for (crafted) |recipe| {
             if ((recipe[0] == first and recipe[1] == second) or (recipe[0] == second and recipe[1] == first)) break recipe[2];
         } else null;
         const before = random.state();
-        const mixed = sheep.mixedColor(&deps.crafting.table, first, second, &random);
+        const mixed = sheep.mixedColor(&deps_kinds.crafting.table, first, second, &random);
         if (expected) |color| {
             try std.testing.expectEqual(color, mixed);
             // A recipe draws nothing.

@@ -89,6 +89,9 @@ pub const definition_provider = @import("vanilla_definitions").definition_provid
 pub const Vanilla = @import("vanilla_definitions").defaults.Vanilla;
 pub const Crafting = @import("vanilla_crafting").crafting_registry.Crafting;
 pub const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
+pub const Recipes = @import("vanilla_crafting").recipe_registry.Recipes;
+pub const CampfireRecipes = @import("vanilla_containers").campfire_recipes.CampfireRecipes;
+pub const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
 pub const Loot = @import("vanilla_items").loot_registry.Loot;
 pub const Dimensions = @import("vanilla_content").dimensions.Dimensions;
 pub const Blocks = @import("vanilla_content").blocks.Blocks;
@@ -190,12 +193,15 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Dimensions, .{}),
     lightning_rod.plugin.configured(Enchantments.Registry, .{}),
     lightning_rod.plugin.configured(ClientRegistries, .{}),
+    lightning_rod.plugin.configured(Recipes, .{}),
+    lightning_rod.plugin.configured(RecipeBook.Registry, .{}),
+    // Recipe types, each compiling its own and giving the book its part.
     lightning_rod.plugin.configured(Crafting, .{}),
     lightning_rod.plugin.configured(Furnaces, .{}),
+    lightning_rod.plugin.configured(CampfireRecipes, .{}),
     lightning_rod.plugin.configured(Loot, .{}),
     lightning_rod.plugin.configured(Mining.Registry, .{}),
     lightning_rod.plugin.configured(Placement.Registry, .{}),
-    lightning_rod.plugin.configured(RecipeBook.Registry, .{}),
     lightning_rod.plugin.configured(Vanilla, .{}),
     lightning_rod.plugin.configured(RecordWorkspaces, .{}),
     lightning_rod.plugin.configured(sessions.World, .{}),

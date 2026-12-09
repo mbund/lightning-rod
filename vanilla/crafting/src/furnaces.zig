@@ -1,3 +1,6 @@
+//! Furnaces' recipes and fuel: smelting compiled from every recipe given, the book's part, and
+//! what burns and for how long.
+
 const smelting = @import("smelting.zig");
 const fuel = @import("fuel.zig");
 const Items = @import("vanilla_items").items.Items;
@@ -10,41 +13,90 @@ const game_data = @import("game_data");
 const registry = @import("vanilla_content").registry;
 const recipes = @import("recipes.zig");
 const ItemRegistry = @import("vanilla_items").item_registry.ItemRegistry;
+const Recipes = @import("recipe_registry.zig").Recipes;
+const RecipeBookRegistry = @import("recipe_book_registry.zig").RecipeBookRegistry;
+
+/// SmeltingRecipe, whose CookingBookCategory is food, blocks or misc, misc when none is given, and
+/// whose time is 200 ticks when none is given.
+const smelting_type: recipes.Type = .{
+    .name = "minecraft:smelting",
+    .categories = &.{
+        .{ .name = "misc", .category = .furnace_misc },
+        .{ .name = "food", .category = .furnace_food },
+        .{ .name = "blocks", .category = .furnace_blocks },
+    },
+    .ticks = 200,
+};
 
 pub const Furnaces = struct {
     pub const id = "minecraft:furnaces";
-    pub const Definitions = struct { recipes: []const recipes.Entry = &.{}, fuels: []const recipes.FuelDefinition = &.{}, fuel_conversions: []const recipes.FuelConversionDefinition = &.{} };
-    pub const Data = struct { table: recipes.FurnaceTable };
-    pub const Dependencies = struct { items: *ItemRegistry };
+    pub const Definitions = struct { fuels: []const recipes.FuelDefinition = &.{}, fuel_conversions: []const recipes.FuelConversionDefinition = &.{} };
+    pub const Data = struct { table: recipes.CookingTable, inputs: recipes.PropertySet };
+    pub const Dependencies = struct { items: *ItemRegistry, recipes: *Recipes, book: *RecipeBookRegistry };
     pub const Configuration = registry.Registry(Furnaces).Configuration;
     registry: registry.Registry(Furnaces),
     deps: Dependencies,
-    table: recipes.FurnaceTable,
+    table: recipes.CookingTable,
+    inputs: recipes.PropertySet,
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Furnaces {
         const self = try allocator.create(Furnaces);
         self.deps = deps;
-        try registry.Registry(Furnaces).init(self, allocator, configuration);
-        try deps.items.registry.onChange(self, refresh);
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        // Vanilla's fuels come first, so those given after them change them.
+        var configured = configuration;
+        if (configured.prepared == null) configured.definitions = try vanillaFuels(scratch.allocator(), configuration.definitions);
+        try registry.Registry(Furnaces).init(self, allocator, configured);
+        // Compiled again from what is staged, so a recipe this type refuses refuses the change.
+        try deps.items.registry.addFollower(self);
+        try deps.recipes.registry.addFollower(self);
+        try deps.book.addSource(.{ .context = self, .part = part });
+        try self.registry.addFollower(deps.book);
         return self;
     }
     pub fn addFuels(self: *Furnaces, entries: []const recipes.FuelDefinition) !void {
         try self.registry.add(.{ .fuels = entries });
     }
-    pub fn addRecipes(self: *Furnaces, entries: []const recipes.Entry) !void {
-        try self.registry.add(.{ .recipes = entries });
-    }
     pub fn addDefinitions(self: *Furnaces, definitions: Definitions) !void {
         try self.registry.add(definitions);
     }
-    fn refresh(self: *Furnaces) !void {
-        try self.registry.refresh();
+    fn part(context: *const anyopaque) RecipeBookRegistry.Part {
+        const self: *const Furnaces = @ptrCast(@alignCast(context));
+        return .{ .book = self.table.book, .alternatives = self.table.alternatives, .property_sets = (&self.inputs)[0..1] };
     }
     pub fn compile(self: *Furnaces, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
-        for (definitions.recipes) |entry| {
-            if (entry.definition != .smelting and entry.definition != .campfire_cooking) return error.InvalidSmeltingRecipe;
-        }
-        const table = try recipes.prepare(allocator, scratch, &self.deps.items.tags, game_data.registry.item_names, .{ .fuels = definitions.fuels, .fuel_conversions = definitions.fuel_conversions, .mode = .furnace, .properties = self.deps.items.properties, .item_remainders = self.deps.items.remainders }, definitions.recipes);
-        return .{ .table = table.furnaceTable() };
+        const table = try self.prepare(allocator, scratch, definitions, self.deps.recipes.entries);
+        // RecipePropertySet.FURNACE_INPUT: what clients let go in a furnace's input slot.
+        return .{ .table = table.cookingTable(), .inputs = try recipes.propertySet(allocator, "minecraft:furnace_input", table.recipes) };
+    }
+    fn prepare(self: *const Furnaces, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions, entries: []const recipes.Entry) !recipes.Prepared {
+        return recipes.prepare(allocator, scratch, &self.deps.items.tags, game_data.registry.item_names, .{
+            .types = &.{smelting_type},
+            .tables = .cooking,
+            .callbacks = true,
+            .station = @intCast(game_data.registry.itemId("minecraft:furnace").?),
+            .fuels = definitions.fuels,
+            .fuel_conversions = definitions.fuel_conversions,
+            .properties = self.deps.items.properties,
+            .item_remainders = self.deps.items.remainders,
+        }, entries);
+    }
+
+    /// AbstractFurnaceBlockEntity's fuels as the game data has them, then an empty bucket, which
+    /// burns for nothing but takes a wet sponge's water, then those given.
+    fn vanillaFuels(allocator: std.mem.Allocator, given: Definitions) !Definitions {
+        var fuels: std.ArrayList(recipes.FuelDefinition) = .empty;
+        var rules = game_data.fuels.rules();
+        while (try rules.next()) |rule| try fuels.append(allocator, .{
+            .input = if (rule.kind == .item) .{ .item = rule.name } else .{ .tag = rule.name },
+            .ticks = if (rule.kind == .remove) 0 else rule.ticks,
+        });
+        try fuels.append(allocator, .{ .input = .{ .item = "minecraft:bucket" }, .ticks = 0, .slot_limit = 1 });
+        try fuels.appendSlice(allocator, given.fuels);
+        var conversions: std.ArrayList(recipes.FuelConversionDefinition) = .empty;
+        try conversions.append(allocator, .{ .input = "minecraft:wet_sponge", .fuel = "minecraft:bucket", .result = "minecraft:water_bucket" });
+        try conversions.appendSlice(allocator, given.fuel_conversions);
+        return .{ .fuels = fuels.items, .fuel_conversions = conversions.items };
     }
     pub fn prepareSmelting(self: *const Furnaces, items: *Items, location: fuel.Location, stacks: [3]?inventories.Stack, scratch: *std.heap.FixedBufferAllocator) !smelting.Selection {
         const input = stacks[0] orelse return .{};

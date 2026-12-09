@@ -1,7 +1,6 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const datapacks = @import("datapacks");
-const recipes = @import("vanilla_crafting").recipes;
 const item_registry = @import("vanilla_items").item_registry;
 const decoder = @import("datapack_decoder.zig");
 const content = @import("content_types.zig");
@@ -28,20 +27,11 @@ pub fn prepare(allocator: std.mem.Allocator) !content.Definitions {
     try builder.archive("minecraft:vanilla", game_data.vanilla_pack);
     const resources = try builder.finish();
     var definitions = try decoder.decode(allocator, allocator, &resources, .{ .baseline = true });
-    var fuels: std.ArrayList(recipes.FuelDefinition) = .empty;
     var remainders: std.ArrayList(item_registry.RemainderDefinition) = .empty;
-    var rules = game_data.fuels.rules();
-    while (try rules.next()) |rule| try fuels.append(allocator, .{
-        .input = if (rule.kind == .item) .{ .item = rule.name } else .{ .tag = rule.name },
-        .ticks = if (rule.kind == .remove) 0 else rule.ticks,
-    });
     for (game_data.registry.item_names, 0..) |name, index| {
         if (game_data.fuels.remainder(@intCast(index))) |item| try remainders.append(allocator, .{ .input = .{ .item = name }, .item = game_data.registry.item_names[item] });
     }
-    try fuels.append(allocator, .{ .input = .{ .item = "minecraft:bucket" }, .ticks = 0, .slot_limit = 1 });
-    definitions.fuels = fuels.items;
     definitions.remainders = remainders.items;
-    definitions.fuel_conversions = &.{.{ .input = "minecraft:wet_sponge", .fuel = "minecraft:bucket", .result = "minecraft:water_bucket" }};
     return definitions;
 }
 
