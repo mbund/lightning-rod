@@ -843,9 +843,9 @@ test "a player falling through an opened section holds every section around its 
     } else return error.SectionBelowNeverHidden;
 
     // The section under its feet opens all at once, and it falls as vanilla's gravity takes it.
-    var edits: [4096]chunks.BlockEdit = undefined;
-    for (&edits, 0..) |*edit, index| edit.* = .{ .index = @intCast(index), .state = 0 };
-    try terrain.setBlocks(.{ .world = world, .x = 0, .y = 4, .z = 0 }, &edits);
+    const edits = try allocator.create([4096]chunks.BlockEdit);
+    for (edits, 0..) |*edit, index| edit.* = .{ .index = @intCast(index), .state = 0 };
+    try terrain.setBlocks(.{ .world = world, .x = 0, .y = 4, .z = 0 }, edits);
     var velocity: f64 = 0;
     while (player_records[0].position.y > 40) {
         player_records[0].position.y += velocity;
