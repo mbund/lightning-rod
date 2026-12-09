@@ -1,0 +1,3 @@
+.{ .client = "FireFixture", .scenarios = .{.{
+    .name = "fire",
+}} }
