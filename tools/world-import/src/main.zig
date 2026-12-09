@@ -10,7 +10,7 @@ const help =
     \\
     \\Imports generated terrain and biomes in the Overworld, Nether, and End, player state
     \\and inventories, recipe books, chests, furnaces, campfires, signs, dropped items,
-    \\XP orbs, cows, sheep, skeletons, world time, and weather.
+    \\XP orbs, cows, sheep, skeletons, pending fluid ticks, world time, and weather.
     \\The source must be offline. It is never modified.
     \\
     \\  --skip-unsupported  Skip unsupported entities, containers, and item components.
@@ -22,7 +22,7 @@ const help =
     \\  --prewarm-existing DATABASE
     \\                     Build those caches for an already imported database, then exit.
     \\
-    \\Scheduled ticks, POIs, non-recipe advancements, statistics,
+    \\POIs, non-recipe advancements, statistics,
     \\and other game rules are not represented by the current native world format.
     \\Datapacks and world generator settings must be configured on the target server.
     \\Unexplored terrain uses the server's configured world generator.
@@ -146,7 +146,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: world_import.Optio
             .spawn = try importer.spawn.get(importer.worlds.find("minecraft:overworld").?.id),
             .skipped = std.json.Value{ .object = skipped },
             .player_mappings = options.players,
-            .not_represented = "Scheduled ticks, POIs, non-recipe advancements, statistics, other game rules, datapacks, and generator settings",
+            .not_represented = "POIs, non-recipe advancements, statistics, other game rules, datapacks, and generator settings",
         }, .{ .whitespace = .indent_2 });
         defer allocator.free(report);
         var directory = try cwd.openDir(io, pending, .{ .iterate = true });
@@ -156,7 +156,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: world_import.Optio
         try file.writePositionalAll(io, report, 0);
         try file.sync(io);
         try syncDirectory(io, directory);
-        std.log.info("imported columns={d} players={d} chests={d} furnaces={d} campfires={d} signs={d} dropped_items={d} experience_orbs={d} mobs={d}", .{ importer.counts.columns, importer.counts.players, importer.counts.chests, importer.counts.furnaces, importer.counts.campfires, importer.counts.signs, importer.counts.items, importer.counts.orbs, importer.counts.mobs });
+        std.log.info("imported columns={d} players={d} chests={d} furnaces={d} campfires={d} signs={d} dropped_items={d} experience_orbs={d} mobs={d} scheduled_ticks={d}", .{ importer.counts.columns, importer.counts.players, importer.counts.chests, importer.counts.furnaces, importer.counts.campfires, importer.counts.signs, importer.counts.items, importer.counts.orbs, importer.counts.mobs, importer.counts.ticks });
     }
     try cwd.renamePreserve(pending, cwd, options.output, io);
     const parent = std.fs.path.dirname(options.output) orelse ".";

@@ -53,6 +53,17 @@ fn region(directory: std.Io.Dir, io: std.Io, name: []const u8, x: i32, z: i32, b
 
 const Column = enum { chest, furnace, campfire, sign };
 
+fn pendingTick(writer: *nbt.Writer, id: []const u8, at: [3]i32, delay: i32, priority: i32) !void {
+    try writer.beginCompoundElement();
+    try writer.putString("i", id);
+    try writer.putInt("x", at[0]);
+    try writer.putInt("y", at[1]);
+    try writer.putInt("z", at[2]);
+    try writer.putInt("t", delay);
+    try writer.putInt("p", priority);
+    try writer.endCompound();
+}
+
 fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, kind: Column) !void {
     const furnace = kind == .furnace;
     const campfire = kind == .campfire;
@@ -72,6 +83,17 @@ fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, kind: Column) !v
     try writer.putString("Status", "minecraft:full");
     // Time players spent near it, which the furnace chunk has none of.
     if (kind == .chest) try writer.putLong("InhabitedTime", 4200);
+    // Ticks pending when it was saved: leaves that were to decay, water still flowing in, and
+    // lava overdue.
+    if (furnace) {
+        try writer.beginNamedList("block_ticks", .compound, 1);
+        try pendingTick(&writer, "minecraft:oak_leaves", .{ -29, 70, -12 }, 1, 0);
+        try writer.endList();
+        try writer.beginNamedList("fluid_ticks", .compound, 2);
+        try pendingTick(&writer, "minecraft:water", .{ -30, 64, -10 }, 3, 0);
+        try pendingTick(&writer, "minecraft:flowing_lava", .{ -31, 63, -2 }, -2, 1);
+        try writer.endList();
+    }
     try writer.beginNamedList("sections", .compound, 1);
     try writer.beginCompoundElement();
     try writer.putByte("Y", 4);
@@ -546,6 +568,25 @@ test "Java world import reopens terrain players containers items and orbs throug
         try std.testing.expectEqual(@as(u128, 2000 + index), std.mem.readInt(u128, record[2..18], .little));
         try std.testing.expectEqual(kin, record[136]);
     }
+    // The furnace column's pending ticks, blocks then fluids, the overdue one due at once, and their
+    // kinds by name in the order first met.
+    const tick_table = records.Table.init(try store.openSpace(vanilla.Ticks.id), native.workspace.resources);
+    var tick_key: [12]u8 = undefined;
+    std.mem.writeInt(u32, tick_key[0..4], world, .big);
+    std.mem.writeInt(i32, tick_key[4..8], -2, .big);
+    std.mem.writeInt(i32, tick_key[8..12], -1, .big);
+    var tick_record: [17 + 3 * 24]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, tick_record.len), try tick_table.get(&tick_key, &tick_record));
+    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, tick_record[13..17], .little));
+    for ([_]u64{ 1, 3, 0 }, [_]u16{ 0, 1, 2 }, 0..) |trigger, kind, index| {
+        const entry = tick_record[17 + index * 24 ..][0..24];
+        try std.testing.expectEqual(kind, std.mem.readInt(u16, entry[5..7], .little));
+        try std.testing.expectEqual(trigger, std.mem.readInt(u64, entry[8..16], .little));
+    }
+    try std.testing.expectEqual(@as(u8, 1), tick_record[17 + 2 * 24 + 7]);
+    var names: [64]u8 = undefined;
+    const names_length = (try tick_table.get("kinds", &names)).?;
+    try std.testing.expectEqualSlices(u8, "\x10minecraft:leaves\x0fminecraft:water\x16minecraft:flowing_lava", names[0..names_length]);
     const bow = (try native.inventories.get(.{ .owner = 2002, .index = 0 })).stack.?;
     try std.testing.expectEqual(inventories.Item.plain(@intCast(game_data.registry.itemId("minecraft:bow").?)), bow.item);
 }

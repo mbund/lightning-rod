@@ -17,6 +17,7 @@ const fields = @import("nbt.zig");
 const item_import = @import("items.zig");
 const player_import = @import("players.zig");
 const entity_import = @import("entities.zig");
+const tick_import = @import("scheduled.zig");
 const block_import = @import("blocks.zig");
 const delivery = @import("delivery.zig");
 const delivery_cache = @import("terrain").delivery_cache;
@@ -60,6 +61,7 @@ pub const Counts = struct {
     items: usize = 0,
     orbs: usize = 0,
     mobs: usize = 0,
+    ticks: usize = 0,
     incomplete_chunks: usize = 0,
     lit_columns: usize = 0,
     deferred_lighting: usize = 0,
@@ -93,6 +95,7 @@ pub const Import = struct {
     dropped: records.Table,
     orbs: records.Table,
     mobs: records.Table,
+    ticks: vanilla.Ticks.Import,
     recipes: records.Table,
     recipe_names: std.StringHashMap(usize),
     recipe_identities: [][32]u8,
@@ -148,6 +151,7 @@ pub const Import = struct {
             .dropped = records.Table.init(try store.openSpace(vanilla.ItemEntities.id), workspace.resources),
             .orbs = records.Table.init(try store.openSpace(vanilla.Experience.id), workspace.resources),
             .mobs = records.Table.init(try store.openSpace(vanilla.Mobs.id), workspace.resources),
+            .ticks = try .init(allocator, records.Table.init(try store.openSpace(vanilla.Ticks.id), workspace.resources)),
             .recipes = records.Table.init(try store.openSpace(vanilla.RecipeBook.id), workspace.resources),
             .recipe_names = recipe_names,
             .recipe_identities = recipe_identities,
@@ -215,6 +219,7 @@ pub const Import = struct {
         try self.checkDimensions();
         if (self.counts.columns == 0) return error.NoTerrainFound;
         try player_import.all(self);
+        try self.ticks.finish();
         try self.save();
         if (self.options.lighting) try self.bakeLighting();
     }
@@ -487,6 +492,7 @@ pub const Import = struct {
         }
         try source.importSections(self.reader, world.dimension.section_count);
         try block_import.column(self, scratch, doc, world.id);
+        try tick_import.column(self, scratch, doc, world.id, x, z);
         // SerializableChunkData reads a missing InhabitedTime as none.
         const inhabited = try fields.optionalInt(doc, doc.root_node(), "InhabitedTime", 0);
         if (inhabited != 0) try self.inhabited.append(self.allocator, .{ .column = .{ .world = world.id, .x = x, .z = z }, .ticks = inhabited });
