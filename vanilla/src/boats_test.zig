@@ -94,7 +94,7 @@ const Quiet = struct {
     terrain: *Terrain,
 
     fn around(self: *Quiet) boat_module.Around {
-        return .{ .context = self, .slot = body.no_slot, .hurt = hurt, .sound = sound, .destroy_block = change, .break_block = breakBlock, .lower_cauldron = change, .eject = eject, .level_random = &self.level_random };
+        return .{ .context = self, .slot = body.no_slot, .hurt = hurt, .sound = sound, .destroy_block = change, .break_block = breakBlock, .lower_cauldron = change, .eject = eject, .level_random = &self.level_random, .rain = null };
     }
     fn breakBlock(context: *anyopaque, _: u32, position: [3]i32) anyerror!void {
         const self: *Quiet = @ptrCast(@alignCast(context));

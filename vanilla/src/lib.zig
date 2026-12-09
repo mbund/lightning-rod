@@ -259,6 +259,9 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(BlockActions, BlockActions.Configuration{}),
     lightning_rod.plugin.configured(PlayerInventory, PlayerInventory.Configuration{}),
     lightning_rod.plugin.configured(HeldItems, .{}),
+    lightning_rod.plugin.configured(Lighting, Lighting.Configuration{}),
+    // Whether it rains on a place, which puts out what burns and which fire and mobs ask.
+    lightning_rod.plugin.configured(Rain, Rain.Configuration{}),
     lightning_rod.plugin.configured(Experience, .{}),
     // What blocks drop as they break, every way they break.
     lightning_rod.plugin.configured(BlockLoot, BlockLoot.Configuration{}),
@@ -270,7 +273,6 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(ItemPickup, ItemPickup.Configuration{}),
     lightning_rod.plugin.configured(ItemTick, ItemTick.Configuration{}),
     lightning_rod.plugin.configured(Flat, Flat.Configuration{}),
-    lightning_rod.plugin.configured(Lighting, Lighting.Configuration{}),
     lightning_rod.plugin.configured(Streaming, Streaming.Configuration{}),
     lightning_rod.plugin.configured(Tracking, Tracking.Configuration{}),
     lightning_rod.plugin.configured(Replication, Replication.Configuration{}),
@@ -292,8 +294,6 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Doors, Doors.Configuration{}),
     lightning_rod.plugin.configured(Mining, Mining.Configuration{}),
     lightning_rod.plugin.configured(Placement, Placement.Configuration{}),
-    // Whether it rains on a place, which fire and mobs ask.
-    lightning_rod.plugin.configured(Rain, Rain.Configuration{}),
     lightning_rod.plugin.configured(Growth, Growth.Configuration{}),
     lightning_rod.plugin.configured(Fire, Fire.Configuration{}),
     lightning_rod.plugin.configured(Fluids, Fluids.Configuration{}),

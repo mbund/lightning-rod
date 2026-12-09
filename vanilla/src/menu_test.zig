@@ -693,6 +693,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .entities = fixture.bodies,
         .physics = physics,
         .block_edits = try test_levels.blockEdits(allocator, physics, fixture.players),
+        .rain = try test_levels.dryRain(allocator),
         .inventories = fixture.ownership,
         .inventory = fixture.menu,
         .storage = try store.openSpace("experience"),

@@ -548,6 +548,7 @@ pub const Tnt = struct {
             .random = &primed.random,
             .level_random = self.deps.mobs.levelRandom(),
             .mob_griefing = self.deps.mobs.mobGriefing(),
+            .rain = self.deps.mobs.deps.rain,
             .alive = EffectsAnswers.alive,
             .fire_immune = EffectsAnswers.fireImmune,
             .on_position = EffectsAnswers.onPosition,

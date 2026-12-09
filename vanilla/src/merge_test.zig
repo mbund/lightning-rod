@@ -82,7 +82,7 @@ test "resident merge candidates filter metadata and conserve item ownership with
         try players.rebuildIndexes();
         const domains = try Domains.init(allocator, .{}, .{ .players = &players });
         const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
-        const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players) });
+        const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players), .rain = try test_levels.dryRain(allocator) });
         const slots = ownership.cache.metrics.acquired.value();
         {
             domains.tick();
@@ -228,7 +228,7 @@ test "items burn in lava and fire unless they resist it, and blocks hold, lift a
     try players.rebuildIndexes();
     const domains = try Domains.init(allocator, .{}, .{ .players = &players });
     const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
-    const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players) });
+    const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players), .rain = try test_levels.dryRain(allocator) });
 
     {
         domains.tick();

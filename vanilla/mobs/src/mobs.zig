@@ -1545,19 +1545,11 @@ pub const Mobs = struct {
     }
 
     // What monsters ask of the light and the sky.
-    /// Level.isRainingAt, as the mob reads the world.
-    pub fn rainingAt(self: *Mobs, world: u32, position: [3]i32) !bool {
-        const reader = self.level(world);
-        return self.deps.rain.at(&reader, position);
-    }
-
     /// Entity.isInWaterOrRain.
     pub fn inWaterOrRain(self: *Mobs, mob: Mob) !bool {
         if (mob.entity.touching_water) return true;
-        const at = mob.blockPosition();
-        if (try self.rainingAt(mob.motion.world, at)) return true;
-        const top = mth.floor(mob.motion.position[1] + living.height(self, mob));
-        return self.rainingAt(mob.motion.world, .{ at[0], top, at[2] });
+        const reader = self.level(mob.motion.world);
+        return @import("vanilla_bodies").block_effects.inRain(self.deps.rain, &reader, mob.motion.position, living.height(self, mob));
     }
 
     /// Level.isBrightOutside: never where the dimension keeps its own time, else while the sky

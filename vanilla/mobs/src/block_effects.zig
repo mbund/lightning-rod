@@ -57,6 +57,7 @@ fn hostOf(context: *const Context, level: *const bodies.body.Level) Host {
         .random = &context.mob.idle.random,
         .level_random = context.mobs.levelRandom(),
         .mob_griefing = context.mobs.mobGriefing(),
+        .rain = context.mobs.deps.rain,
         .alive = alive,
         .fire_immune = fireImmune,
         .on_position = onPosition,

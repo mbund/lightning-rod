@@ -10,6 +10,8 @@ const Blocks = @import("vanilla_content").blocks.Blocks;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
 const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
+const Rain = @import("vanilla_bodies").rain.Rain;
+const Weather = @import("vanilla_world").weather.Weather;
 const Domains = @import("domains").domains.Domains;
 const Players = @import("players").players.Players;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -56,4 +58,13 @@ pub fn testWorlds(allocator: std.mem.Allocator, space: storage.Space) !*worlds.W
 pub fn blockEdits(allocator: std.mem.Allocator, physics: *ItemPhysics, players: *Players) !*BlockEdits {
     const levels = physics.deps.levels;
     return BlockEdits.init(allocator, .{ .world_blocks = levels.deps.world_blocks, .players = players, .levels = levels });
+}
+
+/// Rain that never falls, for fixtures with no weather: dry, it reads nothing but the weather.
+pub fn dryRain(allocator: std.mem.Allocator) !*Rain {
+    const weather = try allocator.create(Weather);
+    weather.* = .{ .weather_cycle = false, .random = .init(0) };
+    const rain = try allocator.create(Rain);
+    rain.* = .{ .config = .{}, .deps = .{ .weather = weather, .lighting = undefined, .client = undefined }, .climate = .init() };
+    return rain;
 }

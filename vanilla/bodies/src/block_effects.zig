@@ -10,6 +10,7 @@ const game_data = @import("game_data");
 const mth = @import("mth.zig");
 const body = @import("body.zig");
 const mob_blocks = @import("mob_blocks.zig");
+const Rain = @import("rain.zig").Rain;
 const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 
 const Box = body.Box;
@@ -72,6 +73,8 @@ pub fn Host(comptime Context: type) type {
         level_random: *JavaRandom,
         /// The mobGriefing game rule.
         mob_griefing: bool,
+        /// What rain falls on goes out: none where the level has no weather.
+        rain: ?*Rain,
         /// Entity.isAlive: what has died meets no more blocks this tick.
         alive: *const fn (Context) bool,
         fire_immune: *const fn (Context) anyerror!bool,
@@ -220,6 +223,13 @@ pub fn onFire(comptime Context: type, host: *const Host(Context), fire_ticks: i3
     return fire_ticks > 0 and !try host.fire_immune(host.context);
 }
 
+/// Entity.isInRain: rain on the block it is in or on the one at the top of its box.
+pub fn inRain(rain: *Rain, level: *const body.Level, position: [3]f64, height: f64) !bool {
+    const at: [3]i32 = .{ mth.floor(position[0]), mth.floor(position[1]), mth.floor(position[2]) };
+    if (try rain.at(level, at)) return true;
+    return rain.at(level, .{ at[0], mth.floor(position[1] + height), at[2] });
+}
+
 /// Entity.onAboveBubbleColumn as Entity has it: up or down at the column's top, and the
 /// particles' draws from the level's random.
 pub fn aboveBubbleColumn(level_random: *JavaRandom, velocity: *[3]f64, drag: bool) void {
@@ -290,6 +300,10 @@ fn Walk(comptime Context: type) type {
                 if (!host.alive(host.context)) break;
                 try run(host, subject, action);
             }
+            // Entity.isInRain, then clearFire, which leaves nothing to do on what is not burning.
+            if (subject.fire_ticks.* != 0) if (host.rain) |rain| {
+                if (try inRain(rain, host.level, subject.position, subject.height)) subject.fire_ticks.* = 0;
+            };
             if ((burning and !try onFire(Context, host, subject.fire_ticks.*)) or (freezing and subject.ticks_frozen.* <= 0)) {
                 // Entity.playEntityOnFireExtinguishedSound.
                 const pitch = 1.6 + (host.random.nextFloat() - host.random.nextFloat()) * 0.4;

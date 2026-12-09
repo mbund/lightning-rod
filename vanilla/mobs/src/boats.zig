@@ -618,6 +618,7 @@ pub const Boats = struct {
             .eject = ejectTicking,
             .level_random = self.deps.mobs.levelRandom(),
             .mob_griefing = self.deps.mobs.mobGriefing(),
+            .rain = self.deps.mobs.deps.rain,
             .ultrawarm = self.deps.mobs.ultrawarm(world),
         };
     }

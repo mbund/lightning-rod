@@ -17,15 +17,17 @@ const Level = bodies.body.Level;
 pub const OrbHazards = struct {
     scratch: effects.Scratch = .{},
     block_edits: *BlockEdits,
+    rain: *bodies.rain.Rain,
     sounds: world_effects.Effects,
     /// Entity.random for the sounds orbs make, which vanilla seeds anew for each entity.
     random: JavaRandom,
     level_random: JavaRandom,
     sound_seeds: std.Random.DefaultPrng,
 
-    pub fn init(allocator: std.mem.Allocator, players: *Players, block_edits: *BlockEdits) !OrbHazards {
+    pub fn init(allocator: std.mem.Allocator, players: *Players, block_edits: *BlockEdits, rain: *bodies.rain.Rain) !OrbHazards {
         return .{
             .block_edits = block_edits,
+            .rain = rain,
             .sounds = try .init(allocator, players),
             // Vanilla seeds these anew for each entity and level; any seed draws alike.
             .random = .init(0x6f7262),
@@ -75,6 +77,7 @@ pub const Hook = struct {
             .level_random = &self.hazards.level_random,
             // The mobGriefing game rule, which this server keeps at vanilla's default.
             .mob_griefing = true,
+            .rain = self.hazards.rain,
             .alive = alive,
             .fire_immune = fireImmune,
             .on_position = onPosition,

@@ -100,6 +100,8 @@ pub const Around = struct {
     eject: *const fn (context: *anyopaque) anyerror!void,
     level_random: *JavaRandom,
     mob_griefing: bool = true,
+    /// What puts a burning boat out: none where the level has no weather.
+    rain: ?*bodies.rain.Rain,
     /// Whether the dimension is ultrawarm, where lava pushes harder.
     ultrawarm: bool = false,
 };
@@ -509,6 +511,7 @@ fn effectsHost(context: *const EffectsContext, scratch: *Scratch) EffectsHost {
         .random = &context.held.random,
         .level_random = context.around.level_random,
         .mob_griefing = context.around.mob_griefing,
+        .rain = context.around.rain,
         .alive = EffectsAnswers.alive,
         .fire_immune = EffectsAnswers.fireImmune,
         .on_position = EffectsAnswers.onPosition,

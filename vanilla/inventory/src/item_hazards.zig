@@ -70,6 +70,7 @@ pub const Hazards = struct {
         inventories: *inventories.Inventories,
         levels: *Levels,
         block_edits: *BlockEdits,
+        rain: *bodies.rain.Rain,
     };
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !Hazards {
@@ -194,6 +195,7 @@ fn hostOf(context: *const Context, level: *const bodies.body.Level) Host {
         .level_random = &context.hazards.level_random,
         // The mobGriefing game rule, which this server keeps at vanilla's default.
         .mob_griefing = true,
+        .rain = context.hazards.deps.rain,
         .alive = Answers.alive,
         .fire_immune = Answers.fireImmune,
         .on_position = Answers.onPosition,

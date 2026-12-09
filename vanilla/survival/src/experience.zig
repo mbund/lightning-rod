@@ -15,6 +15,7 @@ const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
 const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
+const Rain = @import("vanilla_bodies").rain.Rain;
 const orb_hazards = @import("orb_hazards.zig");
 const OrbHazards = orb_hazards.OrbHazards;
 const Level = @import("vanilla_bodies").body.Level;
@@ -45,6 +46,7 @@ pub const Experience = struct {
         storage: storage.Space,
         record_workspaces: *records.Workspaces,
         block_edits: *BlockEdits,
+        rain: *Rain,
     };
 
     /// What holds an orb back on its next move: the blocks whose makeStuckInBlock reaches it.
@@ -210,7 +212,7 @@ pub const Experience = struct {
             .retired = try allocator.alloc(entities.Id, bound),
             .replicated = try .init(allocator, deps.entities.directory.capacity()),
             .impulsed = try .init(allocator, deps.entities.directory.capacity()),
-            .hazards = try .init(allocator, deps.players, deps.block_edits),
+            .hazards = try .init(allocator, deps.players, deps.block_edits, deps.rain),
         };
         @memset(self.deaths, .{});
         @memset(self.sounds, .{});
