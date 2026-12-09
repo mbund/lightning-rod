@@ -10,12 +10,10 @@ const chunks = @import("chunks");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
-const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
-const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
+const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const Items = @import("vanilla_items").items.Items;
 const item_actions = @import("vanilla_items").item_actions;
 const ItemActions = item_actions.ItemActions;
-const Durability = @import("vanilla_items").item_properties.Durability;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Effects = @import("vanilla_world").world_effects.Effects;
 const state_names = @import("vanilla_content").state_names;
@@ -72,13 +70,11 @@ pub const ToolActions = struct {
     pub const Dependencies = struct {
         actions: *ItemActions,
         players: *Players,
-        player_states: *PlayerStates,
-        menus: *PlayerInventory,
+        held_items: *HeldItems,
         inventories: *inventories.Inventories,
         items: *Items,
         chunks: *chunks.Chunks,
         world_blocks: *WorldBlocks,
-        durability: *Durability,
         dropped: *ItemEntities,
     };
     /// More than every vanilla change, which number some hundreds.
@@ -87,7 +83,6 @@ pub const ToolActions = struct {
     deps: Dependencies,
     effects: Effects,
     random: std.Random.DefaultPrng,
-    scratch: std.heap.FixedBufferAllocator,
     /// What each tool does to each state it changes, built once: the changes, and where each is.
     changes: Lookup([3]u8),
     change_values: []Change,
@@ -105,7 +100,6 @@ pub const ToolActions = struct {
             .deps = deps,
             .effects = try .init(allocator, deps.players),
             .random = .init(configuration.seed),
-            .scratch = .init(try allocator.alloc(u8, 1024)),
             .changes = try .init(allocator, changes_max),
             .change_values = try allocator.alloc(Change, changes_max),
             .carved = .{ try state("minecraft:carved_pumpkin[facing=north]"), try state("minecraft:carved_pumpkin[facing=south]"), try state("minecraft:carved_pumpkin[facing=west]"), try state("minecraft:carved_pumpkin[facing=east]") },
@@ -209,7 +203,7 @@ pub const ToolActions = struct {
         if ((tool == .shovel or tool == .hoe) and hit.face == 0 and change.kind != .till_rooted) return .pass;
         if ((change.kind == .flatten or change.kind == .till) and !try self.airAbove(player.world, position)) return .pass;
         try self.apply(slot, position, change, @intCast(hit.face));
-        try self.wear(context, 1);
+        try self.deps.held_items.wear(context, 1);
         return .applied;
     }
 
@@ -301,7 +295,7 @@ pub const ToolActions = struct {
         const at: [3]f64 = .{ @as(f64, @floatFromInt(position.x)) + 0.5 + step[0] * 0.65, @as(f64, @floatFromInt(position.y)) + 0.1, @as(f64, @floatFromInt(position.z)) + 0.5 + step[1] * 0.65 };
         const velocity: [3]f64 = .{ 0.05 * step[0] + random.float(f64) * 0.02, 0.05, 0.05 * step[1] + random.float(f64) * 0.02 };
         try self.drop(player.world, at, velocity, self.pumpkin_seeds, 4);
-        try self.wear(context, 1);
+        try self.deps.held_items.wear(context, 1);
         return .applied;
     }
 
@@ -326,23 +320,6 @@ pub const ToolActions = struct {
         const stack: inventories.Stack = .{ .item = try self.deps.items.define(registry.item_names[kind]), .count = count };
         var spawned: [1]@import("entities").Id = undefined;
         try self.deps.dropped.createMany(&.{.{ .world = world, .position = at, .velocity = velocity, .stack = stack }}, &spawned);
-    }
-
-    /// ItemStack.hurtAndBreak on the tool, except in creative.
-    fn wear(self: *ToolActions, context: *const item_actions.Context, amount: i32) !void {
-        const player = context.player;
-        if (self.deps.player_states.of(player).gamemode == .creative) return;
-        const slot = player.handle.?.index;
-        const index: u16 = if (context.hand == .off) 45 else 36 + @as(u16, self.deps.player_states.of(player).selected_slot);
-        const at: inventories.Slot = .{ .owner = player.uuid, .index = index };
-        const held = try self.deps.inventories.get(at);
-        const stack = held.stack orelse return;
-        self.scratch.reset();
-        const worn = try self.deps.durability.wear(stack, .{ .amount = amount, .slot = if (context.hand == .off) 1 else 0, .actor = player, .random = self.random.random(), .scratch = &self.scratch });
-        if (std.meta.eql(worn, held.stack)) return;
-        const committed = try self.deps.inventories.set(at, held.revision, worn);
-        assert(committed);
-        self.deps.menus.changed(slot);
     }
 };
 

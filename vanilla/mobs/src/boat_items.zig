@@ -3,13 +3,12 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
-const inventories = @import("inventories");
 const entities = @import("entities");
 const ItemActions = @import("vanilla_items").item_actions.ItemActions;
 const item_actions = @import("vanilla_items").item_actions;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
-const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
+const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const Player = @import("players").player_state.Player;
 const bodies = @import("vanilla_bodies");
 const boat_module = @import("boat.zig");
@@ -18,7 +17,6 @@ const Boats = @import("boats.zig").Boats;
 const mth = bodies.mth;
 const body = bodies.body;
 const clip = bodies.clip;
-const assert = std.debug.assert;
 
 pub const BoatItems = struct {
     pub const id = "minecraft:boat_items";
@@ -28,8 +26,7 @@ pub const BoatItems = struct {
         boats: *Boats,
         player_states: *PlayerStates,
         attributes: *EquipmentAttributes,
-        inventories: *inventories.Inventories,
-        menus: *PlayerInventory,
+        held_items: *HeldItems,
     };
 
     deps: Dependencies,
@@ -70,20 +67,8 @@ pub const BoatItems = struct {
         const placed = boat_module.boxAt(hit.location);
         if (!try boats.clear(player.world, placed, hit.location[1], body.no_slot)) return .denied;
         _ = try boats.spawn(.{ .model = model, .world = player.world, .position = hit.location, .yaw = player.rotation.yaw });
-        if (!creative) try self.consume(context);
+        try self.deps.held_items.consume(context);
         return .applied;
-    }
-
-    /// The boat is used up, but in creative.
-    fn consume(self: *BoatItems, context: *const item_actions.Context) !void {
-        const player = context.player;
-        const state = self.deps.player_states.of(player);
-        const slot: inventories.Slot = .{ .owner = player.uuid, .index = if (context.hand == .off) 45 else 36 + @as(u16, state.selected_slot) };
-        const held = try self.deps.inventories.get(slot);
-        const stack = held.stack orelse return;
-        const committed = try self.deps.inventories.set(slot, held.revision, if (stack.count > 1) .{ .item = stack.item, .count = stack.count - 1 } else null);
-        assert(committed);
-        self.deps.menus.changed(player.handle.?.index);
     }
 };
 

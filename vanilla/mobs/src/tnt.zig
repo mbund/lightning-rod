@@ -9,7 +9,6 @@ const chunks = @import("chunks");
 const entities = @import("entities");
 const records = @import("records");
 const storage = @import("storage");
-const inventories = @import("inventories");
 const lightning_rod = @import("lightning_rod");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const reactions = @import("world_blocks").reactions;
@@ -17,10 +16,9 @@ const Players = @import("players").players.Players;
 const Chat = @import("chat").chat.Chat;
 const text_component = @import("chat").component;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
-const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const item_actions = @import("vanilla_items").item_actions;
 const ItemActions = item_actions.ItemActions;
-const Durability = @import("vanilla_items").item_properties.Durability;
+const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const state_names = @import("vanilla_content").state_names;
 const explosions_module = @import("vanilla_blocks").explosions;
 const bodies = @import("vanilla_bodies");
@@ -173,9 +171,7 @@ pub const Tnt = struct {
         fire: *Fire,
         world_blocks: *WorldBlocks,
         actions: *ItemActions,
-        durability: *Durability,
-        menus: *PlayerInventory,
-        inventories: *inventories.Inventories,
+        held_items: *HeldItems,
         storage: storage.Space,
         chat: *Chat,
         record_workspaces: *records.Workspaces,
@@ -205,8 +201,6 @@ pub const Tnt = struct {
     air_state: u16,
     flint_and_steel: u32,
     fire_charge: u32,
-    item_scratch: std.heap.FixedBufferAllocator,
-    wear_random: std.Random.DefaultPrng,
 
     pub const allocate = init;
 
@@ -232,8 +226,6 @@ pub const Tnt = struct {
             .air_state = state_names.id("minecraft:air") orelse return error.UnknownBlockState,
             .flint_and_steel = @intCast(registry.itemId("minecraft:flint_and_steel") orelse return error.UnknownItem),
             .fire_charge = @intCast(registry.itemId("minecraft:fire_charge") orelse return error.UnknownItem),
-            .item_scratch = .init(try allocator.alloc(u8, 1024)),
-            .wear_random = .init(config.seed ^ 0x77656172),
         };
         for (self.signals, 0..) |*signal, state| signal.* = signalOf(registry.block_state_names[state]);
         // EntityType.TNT's clientTrackingRange of 10 chunks.
@@ -427,45 +419,8 @@ pub const Tnt = struct {
             return .pass;
         }
         try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = self.air_state }}, .{});
-        if (kind == self.flint_and_steel) try self.wear(context) else try self.consume(context);
+        if (kind == self.flint_and_steel) try self.deps.held_items.wear(context, 1) else try self.deps.held_items.consume(context);
         return .applied;
-    }
-
-    fn heldSlot(self: *Tnt, context: *const item_actions.Context) inventories.Slot {
-        const player = context.player;
-        const index: u16 = if (context.hand == .off) 45 else 36 + @as(u16, self.deps.player_states.of(player).selected_slot);
-        return .{ .owner = player.uuid, .index = index };
-    }
-
-    /// ItemStack.hurtAndBreak by one, but in creative.
-    fn wear(self: *Tnt, context: *const item_actions.Context) !void {
-        const player = context.player;
-        if (self.deps.player_states.of(player).gamemode == .creative) return;
-        const at = self.heldSlot(context);
-        const held = try self.deps.inventories.get(at);
-        const stack = held.stack orelse return;
-        self.item_scratch.reset();
-        const worn = try self.deps.durability.wear(stack, .{ .amount = 1, .slot = if (context.hand == .off) 1 else 0, .actor = player, .random = self.wear_random.random(), .scratch = &self.item_scratch });
-        if (std.meta.eql(worn, held.stack)) return;
-        const committed = try self.deps.inventories.set(at, held.revision, worn);
-        assert(committed);
-        self.deps.menus.changed(player.handle.?.index);
-    }
-
-    /// ItemStack.consume of one, but for who has infinite materials.
-    fn consume(self: *Tnt, context: *const item_actions.Context) !void {
-        const player = context.player;
-        if (self.deps.player_states.of(player).gamemode == .creative) return;
-        const at = self.heldSlot(context);
-        const held = try self.deps.inventories.get(at);
-        var stack = held.stack orelse return;
-        const left: ?inventories.Stack = if (stack.count <= 1) null else left: {
-            stack.count -= 1;
-            break :left stack;
-        };
-        const committed = try self.deps.inventories.set(at, held.revision, left);
-        assert(committed);
-        self.deps.menus.changed(player.handle.?.index);
     }
 
     // Ticking.

@@ -3,17 +3,14 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
-const inventories = @import("inventories");
 const ItemActions = @import("vanilla_items").item_actions.ItemActions;
 const item_actions = @import("vanilla_items").item_actions;
-const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
-const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
+const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 
-const assert = std.debug.assert;
 
 pub const SpawnEggs = struct {
     pub const id = "minecraft:spawn_eggs";
@@ -21,9 +18,7 @@ pub const SpawnEggs = struct {
     pub const Dependencies = struct {
         actions: *ItemActions,
         mobs: *Mobs,
-        player_states: *PlayerStates,
-        inventories: *inventories.Inventories,
-        menus: *PlayerInventory,
+        held_items: *HeldItems,
     };
 
     deps: Dependencies,
@@ -68,7 +63,7 @@ pub const SpawnEggs = struct {
         const mob = (try mobs.get(entity)).?;
         mobs.ambientSound(mob);
         mobs.ambientSound(mob);
-        try self.consume(context);
+        try self.deps.held_items.consume(context);
         return .applied;
     }
 
@@ -80,18 +75,5 @@ pub const SpawnEggs = struct {
         if (invert) query.min[1] -= 1;
         const distance = try body.collideVertical(level, query, .{ .empty = true }, start, if (invert) -2.0 else -1.0);
         return 1.0 + distance;
-    }
-
-    /// The egg is used up, but in creative, where ServerPlayerGameMode restores the count.
-    fn consume(self: *SpawnEggs, context: *const item_actions.Context) !void {
-        const player = context.player;
-        const state = self.deps.player_states.of(player);
-        if (state.gamemode == .creative) return;
-        const slot: inventories.Slot = .{ .owner = player.uuid, .index = if (context.hand == .off) 45 else 36 + @as(u16, state.selected_slot) };
-        const held = try self.deps.inventories.get(slot);
-        const stack = held.stack orelse return;
-        const committed = try self.deps.inventories.set(slot, held.revision, if (stack.count > 1) .{ .item = stack.item, .count = stack.count - 1 } else null);
-        assert(committed);
-        self.deps.menus.changed(player.handle.?.index);
     }
 };

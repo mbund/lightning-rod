@@ -79,6 +79,7 @@ pub const StatusEffects = @import("vanilla_survival").status_effects.StatusEffec
 pub const EffectCommands = @import("vanilla_survival").effect_commands.EffectCommands;
 pub const DamageTypes = @import("vanilla_survival").damage_types.DamageTypes;
 pub const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
+pub const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 pub const definitions = @import("vanilla_definitions").defaults.definitions;
 pub const prepareDefinitions = @import("vanilla_definitions").defaults.prepare;
 pub const definition_provider = @import("vanilla_definitions").definition_provider;
@@ -256,6 +257,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(ItemMerging, ItemMerging.Configuration{}),
     lightning_rod.plugin.configured(BlockActions, BlockActions.Configuration{}),
     lightning_rod.plugin.configured(PlayerInventory, PlayerInventory.Configuration{}),
+    lightning_rod.plugin.configured(HeldItems, .{}),
     lightning_rod.plugin.configured(Experience, .{}),
     // What blocks drop as they break, every way they break.
     lightning_rod.plugin.configured(BlockLoot, BlockLoot.Configuration{}),
