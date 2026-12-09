@@ -121,6 +121,8 @@ const Tables = struct {
     waterlog: []const u16,
     /// The same state dry, for waterlogged states.
     dry: []const u16,
+    /// The sound a lit state makes when water fills it and puts it out, CampfireBlock.placeLiquid.
+    doused: []const ?[]const u8,
     shape: []const Shape,
     /// Where each state's rectangles on each face lie in `rectangles`.
     faces: []const [6][2]u32,
@@ -176,11 +178,14 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
     const waterlogged = try allocator.alloc(bool, count);
     const waterlog = try allocator.alloc(u16, count);
     const dry = try allocator.alloc(u16, count);
+    const doused = try allocator.alloc(?[]const u8, count);
+    @memset(doused, null);
     for (dry, 0..) |*state, index| state.* = @intCast(index);
     const shape = try allocator.alloc(Shape, count);
     const faces = try allocator.alloc([6][2]u32, count);
     var rectangles: std.ArrayListUnmanaged(Rectangle) = .empty;
-    var scratch: [256]u8 = undefined;
+    // A name with water let in, then with its fire put out.
+    var scratch: [512]u8 = undefined;
     for (registry.block_state_names, 0..) |name, index| {
         const state: u16 = @intCast(index);
         const facts = physics.get(state);
@@ -208,9 +213,16 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
         waterlog[index] = state;
         if (logged) |value| if (std.mem.eql(u8, value, "false")) {
             const begin = std.mem.indexOf(u8, name, "waterlogged=false").?;
-            const renamed = try std.fmt.bufPrint(&scratch, "{s}waterlogged=true{s}", .{ name[0..begin], name[begin + "waterlogged=false".len ..] });
+            var renamed = try std.fmt.bufPrint(scratch[0..256], "{s}waterlogged=true{s}", .{ name[0..begin], name[begin + "waterlogged=false".len ..] });
+            // Water puts out what burns in it: campfires and candles are filled unlit.
+            const lit = if (property(name, "lit")) |burning| std.mem.eql(u8, burning, "true") else false;
+            if (lit) {
+                const at = std.mem.indexOf(u8, renamed, "lit=true").?;
+                renamed = try std.fmt.bufPrint(scratch[256..], "{s}lit=false{s}", .{ renamed[0..at], renamed[at + "lit=true".len ..] });
+                if (std.mem.eql(u8, block, "minecraft:campfire") or std.mem.eql(u8, block, "minecraft:soul_campfire")) doused[index] = "minecraft:block.fire.extinguish";
+            }
             waterlog[index] = state_names.id(renamed) orelse return error.UnknownBlockState;
-            dry[waterlog[index]] = state;
+            if (!lit) dry[waterlog[index]] = state;
         };
         // Collision boxes, without the offset some plants take from their position.
         const boxes = physics.spawnCollision(state, 0, 64, 0);
@@ -264,6 +276,7 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
         .waterlogged = waterlogged,
         .waterlog = waterlog,
         .dry = dry,
+        .doused = doused,
         .shape = shape,
         .faces = faces,
         .rectangles = try rectangles.toOwnedSlice(allocator),
@@ -432,6 +445,8 @@ pub const Fluids = struct {
     /// By block, membership of the sign tag.
     signs: []bool,
     effects: Effects,
+    /// Level.threadSafeRandom, which seeds the sounds fluids make.
+    sound_seeds: std.Random.DefaultPrng = .init(0x666c756964),
     /// The kind of fluid whose tick is running, while one is.
     flowing_kind: Kind = .empty,
     ultrawarm_world: u32 = std.math.maxInt(u32),
@@ -739,6 +754,8 @@ pub const Fluids = struct {
     /// Waterloggable.tryFillWithFluid: still water fills a dry waterloggable block and ticks there.
     pub fn fill(self: *Fluids, world: u32, position: chunks.Position, state: u16, fluid: Fluid) !bool {
         if (tables.fillable[state] != .waterloggable or tables.waterlogged[state] or fluid.kind != .water or !fluid.still()) return false;
+        // CampfireBlock.placeLiquid: a lit campfire hisses before the water is let in.
+        if (tables.doused[state]) |sound| self.effects.blockSound(world, position, sound, .blocks, 1, 1, @bitCast(self.sound_seeds.next()), null);
         try self.set(world, position, tables.waterlog[state]);
         try self.schedule(world, position, .{ .kind = .water, .still = true }, 5);
         return true;
@@ -769,7 +786,6 @@ pub const Fluids = struct {
     fn extinguished(self: *Fluids, world: u32, position: chunks.Position) !void {
         self.effects.worldEvent(world, position, 1501, 0);
     }
-
 };
 
 fn offset(position: chunks.Position, direction: Direction) chunks.Position {

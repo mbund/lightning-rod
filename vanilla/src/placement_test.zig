@@ -27,6 +27,8 @@ const Streaming = @import("terrain").streaming.Streaming;
 const Lighting = @import("terrain").lighting.Lighting;
 const Doors = @import("vanilla_blocks").doors.Doors;
 const Cake = @import("vanilla_blocks").cake.Cake;
+const Campfires = @import("vanilla_blocks").campfires.Campfires;
+const fluids = @import("vanilla_blocks").fluids;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const selected_protocols = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
 
@@ -120,6 +122,7 @@ const Fixture = struct {
         const blocks = try @import("terrain").block_changes.BlockChanges.init(allocator, .{ .world_blocks = loaded, .streaming = streaming, .players = players, .sessions = service, .packets = encoding });
         _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
         _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states });
+        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states });
         _ = try Placement.init(allocator, .{
             .item_actions = try ItemActions.init(allocator, .{}, .{ .player_states = player_states, .items = items }),
             .definitions = gameplay_definitions.placement,
@@ -307,4 +310,54 @@ test "cake is bitten from the main hand by who can eat, and goes with its last b
     try fixture.world_blocks.set(world, &.{.{ .position = at, .state = cake }}, .{});
     try fixture.world_blocks.set(world, &.{.{ .position = below, .state = 0 }}, .{});
     try std.testing.expectEqual(@as(u16, 0), (try fixture.world_blocks.read(1, world, .{at}))[0]);
+}
+
+test "campfires face the placer, signal over hay, and are placed out in water" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/campfires", .{temporary.sub_path});
+    var store = try storage.Store.init(allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(allocator, std.testing.io, .{});
+    defer registry.deinit();
+    var fixture = try Fixture.init(allocator, &store, &registry);
+    defer fixture.deinit();
+    const player = &fixture.players.records[0];
+    fixture.players.records[1].handle = null;
+    const campfire = try fixture.items.define("minecraft:campfire");
+    const soul_campfire = try fixture.items.define("minecraft:soul_campfire");
+    const at: chunks.Position = .{ .x = 1, .y = 65, .z = 1 };
+    const name = struct {
+        fn of(state: u16) []const u8 {
+            return game_data.registry.blockStateName(state).?;
+        }
+    }.of;
+
+    // Direction.fromYRot: south at no turn, then west, north and east a quarter turn apart.
+    for ([_]f32{ 0, 90, 180, -90 }, [_][]const u8{ "south", "west", "north", "east" }) |yaw, facing| {
+        player.rotation.yaw = yaw;
+        var expected: [96]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "minecraft:campfire[facing={s},lit=true,signal_fire=false,waterlogged=false]", .{facing}), name(try fixture.place(at, campfire)));
+    }
+    player.rotation.yaw = 0;
+    try std.testing.expectEqualStrings("minecraft:soul_campfire[facing=south,lit=true,signal_fire=false,waterlogged=false]", name(try fixture.place(at, soul_campfire)));
+
+    // The signal fire follows a hay bale coming and going below.
+    const world = player.world;
+    const below: chunks.Position = .{ .x = at.x, .y = at.y - 1, .z = at.z };
+    const hay: u16 = @intCast(game_data.registry.blockStateId("minecraft:hay_block[axis=y]").?);
+    try fixture.world_blocks.set(world, &.{.{ .position = below, .state = hay }}, .{});
+    try std.testing.expectEqualStrings("minecraft:soul_campfire[facing=south,lit=true,signal_fire=true,waterlogged=false]", name((try fixture.world_blocks.read(1, world, .{at}))[0]));
+    try fixture.world_blocks.set(world, &.{.{ .position = below, .state = game_data.registry.block_stone_default_state }}, .{});
+    try std.testing.expectEqualStrings("minecraft:soul_campfire[facing=south,lit=true,signal_fire=false,waterlogged=false]", name((try fixture.world_blocks.read(1, world, .{at}))[0]));
+
+    // Still water lets itself in and puts the fire out, whether placed into or filling it.
+    const lit: u16 = @intCast(game_data.registry.blockStateId("minecraft:campfire[facing=east,lit=true,signal_fire=true,waterlogged=false]").?);
+    const water: u16 = @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?);
+    try std.testing.expectEqualStrings("minecraft:campfire[facing=east,lit=false,signal_fire=true,waterlogged=true]", name(fluids.placedIn(lit, water)));
+    const candle: u16 = @intCast(game_data.registry.blockStateId("minecraft:candle[candles=2,lit=true,waterlogged=false]").?);
+    try std.testing.expectEqualStrings("minecraft:candle[candles=2,lit=false,waterlogged=true]", name(fluids.placedIn(candle, water)));
 }
