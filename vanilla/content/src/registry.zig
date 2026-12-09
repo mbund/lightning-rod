@@ -8,8 +8,11 @@ pub fn Registry(comptime Owner: type) type {
         const Definitions = Owner.Definitions;
         const Data = Owner.Data;
         pub const Configuration = struct { prepared: ?*const Owner = null, definitions: Definitions = .{} };
+        /// The definitions an exclusion takes from. A registry with none of its own, which compiles
+        /// what others hold, has nothing to exclude.
+        const ExcludedField = if (@typeInfo(Definitions).@"struct".field_names.len == 0) enum { none } else std.meta.FieldEnum(Definitions);
         pub const Exclusion = struct {
-            field: std.meta.FieldEnum(Definitions),
+            field: ExcludedField,
             name: []const u8,
             registry: []const u8 = "",
         };
@@ -41,6 +44,17 @@ pub fn Registry(comptime Owner: type) type {
             vtable: *const VTable,
             const VTable = struct { invoke: *const fn (*anyopaque) anyerror!void };
         };
+        /// A registry compiled from this one's data, staged, committed and cancelled with it.
+        const Follower = struct {
+            next: ?*Follower = null,
+            context: *anyopaque,
+            vtable: *const VTable,
+            const VTable = struct {
+                stage: *const fn (*anyopaque) anyerror!void,
+                commit: *const fn (*anyopaque) anyerror!void,
+                cancel: *const fn (*anyopaque) void,
+            };
+        };
         owner: *Owner,
         allocator: std.mem.Allocator,
         version: *Version,
@@ -48,6 +62,12 @@ pub fn Registry(comptime Owner: type) type {
         last: ?*Listener = null,
         first_check: ?*Listener = null,
         last_check: ?*Listener = null,
+        first_follower: ?*Follower = null,
+        last_follower: ?*Follower = null,
+        /// The published version, while a round is staged.
+        before: *Version = undefined,
+        holds: u32 = 0,
+        round: u32 = 0,
         staged: bool = false,
         failed: bool = false,
         publishing: bool = false,
@@ -153,35 +173,22 @@ pub fn Registry(comptime Owner: type) type {
         };
         pub const Change = struct {
             registry: *Self,
-            previous: *Version,
+            round: u32,
             source: Source,
             finished: bool = false,
 
+            /// Cancels the whole round this change is part of, and those of its followers. A
+            /// change in a round already cancelled has nothing left to undo.
             pub fn cancel(self: *Change) void {
                 if (self.finished) return;
-                const registry = self.registry;
-                assert(registry.staged and !registry.publishing);
-                const next = registry.version;
-                registry.version = self.previous;
-                registry.install(self.previous.data);
-                registry.staged = false;
-                next.memory.deinit();
-                registry.allocator.destroy(next);
                 self.finished = true;
+                if (self.registry.staged and self.registry.round == self.round) self.registry.cancelRound();
             }
 
             pub fn commit(self: *Change) !void {
-                assert(!self.finished);
-                const registry = self.registry;
-                assert(registry.staged and !registry.failed and !registry.publishing);
-                registry.staged = false;
-                registry.publishing = true;
-                defer registry.publishing = false;
+                assert(!self.finished and self.registry.staged and self.registry.round == self.round);
                 self.finished = true;
-                errdefer registry.failed = true;
-                var listener = registry.first;
-                while (listener) |entry| : (listener = entry.next) try entry.vtable.invoke(entry.context);
-                release(self.previous);
+                try self.registry.commitHold();
             }
         };
 
@@ -190,15 +197,76 @@ pub fn Registry(comptime Owner: type) type {
         }
 
         pub fn stageExcluded(self: *Self, source: ?Source, definitions: Definitions, exclusions: []const Exclusion) !Change {
-            assert(!self.staged and !self.publishing and !self.failed);
             if (source) |handle| assert(handle.registry == self and handle.index < self.version.sources.len);
             const index = if (source) |handle| handle.index else self.version.sources.len;
-            const next = try self.build(if (source) |_| index else null, .{ .definitions = definitions, .exclusions = exclusions }, true);
-            const previous = self.version;
+            try self.hold(if (source) |_| index else null, .{ .definitions = definitions, .exclusions = exclusions });
+            return .{ .registry = self, .round = self.round, .source = .{ .registry = self, .index = index } };
+        }
+
+        /// Stages a version and holds it until a commit for each stage. A registry staged again
+        /// before its round is committed, by a source or as a follower, compiles once more from
+        /// what is staged, and the round publishes at its last commit. A failure cancels the round.
+        fn hold(self: *Self, replace: ?usize, contribution: Contribution) !void {
+            assert(!self.publishing and !self.failed);
+            const first = !self.staged;
+            const next = self.build(replace, contribution, true) catch |err| {
+                if (!first) self.cancelRound();
+                return err;
+            };
+            const current = self.version;
+            if (first) {
+                self.before = current;
+                self.round +%= 1;
+                self.staged = true;
+            } else destroy(current);
             self.version = next;
             self.install(next.data);
-            self.staged = true;
-            return .{ .registry = self, .previous = previous, .source = .{ .registry = self, .index = index } };
+            self.holds += 1;
+            var follower = self.first_follower;
+            while (follower) |entry| : (follower = entry.next) entry.vtable.stage(entry.context) catch |err| {
+                self.cancelRound();
+                return err;
+            };
+        }
+
+        fn restage(self: *Self) !void {
+            try self.hold(0, self.version.sources[0]);
+        }
+
+        fn commitHold(self: *Self) !void {
+            assert(self.staged and self.holds > 0 and !self.failed and !self.publishing);
+            errdefer self.failed = true;
+            self.holds -= 1;
+            if (self.holds == 0) {
+                self.staged = false;
+                self.publishing = true;
+                defer self.publishing = false;
+                var listener = self.first;
+                while (listener) |entry| : (listener = entry.next) try entry.vtable.invoke(entry.context);
+                release(self.before);
+            }
+            var follower = self.first_follower;
+            while (follower) |entry| : (follower = entry.next) try entry.vtable.commit(entry.context);
+        }
+
+        fn cancelRound(self: *Self) void {
+            if (!self.staged) return;
+            assert(!self.publishing);
+            destroy(self.version);
+            self.version = self.before;
+            self.install(self.before.data);
+            self.staged = false;
+            self.holds = 0;
+            self.round +%= 1;
+            var follower = self.first_follower;
+            while (follower) |entry| : (follower = entry.next) entry.vtable.cancel(entry.context);
+        }
+
+        /// A version built for a round, and never shared.
+        fn destroy(version: *Version) void {
+            assert(version.users.load(.monotonic) == 1);
+            version.memory.deinit();
+            version.backing.destroy(version);
         }
 
         /// Initialization only. Definitions are owned and handler owners are borrowed.
@@ -222,6 +290,31 @@ pub fn Registry(comptime Owner: type) type {
 
         pub fn onChange(self: *Self, owner: anytype, comptime callback: anytype) !void {
             try self.listen(owner, callback, false);
+        }
+        /// Makes a registry whose compile reads this one's data follow it: it compiles again
+        /// whenever this one stages, so it sees what is staged, and a failure there fails the stage.
+        /// It commits and cancels with this one.
+        pub fn addFollower(self: *Self, follower: anytype) !void {
+            assert(!self.staged and !self.publishing and !self.failed);
+            const Adapter = struct {
+                const vtable: Follower.VTable = .{ .stage = stageFollower, .commit = commitFollower, .cancel = cancelFollower };
+                fn stageFollower(raw: *anyopaque) !void {
+                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
+                    try typed.registry.restage();
+                }
+                fn commitFollower(raw: *anyopaque) !void {
+                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
+                    try typed.registry.commitHold();
+                }
+                fn cancelFollower(raw: *anyopaque) void {
+                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
+                    typed.registry.cancelRound();
+                }
+            };
+            const entry = try self.allocator.create(Follower);
+            entry.* = .{ .context = follower, .vtable = &Adapter.vtable };
+            if (self.last_follower) |previous| previous.next = entry else self.first_follower = entry;
+            self.last_follower = entry;
         }
         pub fn checkWith(self: *Self, owner: anytype, comptime callback: anytype) !void {
             try self.listen(owner, callback, true);
@@ -260,4 +353,84 @@ pub fn Registry(comptime Owner: type) type {
             }
         }
     };
+}
+
+const Leader = struct {
+    pub const Definitions = struct { values: []const u32 = &.{} };
+    pub const Data = struct { sum: u32 };
+    registry: Registry(Leader),
+    sum: u32 = 0,
+    pub fn compile(_: *Leader, _: std.mem.Allocator, _: std.mem.Allocator, definitions: Definitions) !Data {
+        var sum: u32 = 0;
+        for (definitions.values) |value| sum += value;
+        return .{ .sum = sum };
+    }
+};
+
+/// Doubles what its leader holds, and refuses a sum past its limit.
+const Double = struct {
+    pub const Definitions = struct {};
+    pub const Data = struct { doubled: u32 };
+    registry: Registry(Double),
+    leader: *const Leader,
+    doubled: u32 = 0,
+    compiles: u32 = 0,
+    published: u32 = 0,
+    pub fn compile(self: *Double, _: std.mem.Allocator, _: std.mem.Allocator, _: Definitions) !Data {
+        self.compiles += 1;
+        if (self.leader.sum > 10) return error.TooLarge;
+        return .{ .doubled = self.leader.sum * 2 };
+    }
+    fn publish(self: *Double) !void {
+        self.published += 1;
+    }
+};
+
+test "followers compile what is staged and commit, cancel and fail with their leader" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var leader: Leader = .{ .registry = undefined };
+    try Registry(Leader).init(&leader, allocator, .{});
+    var double: Double = .{ .registry = undefined, .leader = &leader };
+    try Registry(Double).init(&double, allocator, .{});
+    try double.registry.onChange(&double, Double.publish);
+    try leader.registry.addFollower(&double);
+
+    // A follower sees the staged data at once, and publishes with the commit.
+    var change = try leader.registry.stage(null, .{ .values = &.{ 1, 2 } });
+    try std.testing.expectEqual(@as(u32, 6), double.doubled);
+    try std.testing.expectEqual(@as(u32, 0), double.published);
+    try change.commit();
+    try std.testing.expectEqual(@as(u32, 1), double.published);
+    try std.testing.expect(!double.registry.staged);
+
+    // Staged again by its own source in the same round, it compiles from what is staged and
+    // publishes once, at the last commit.
+    var again = try leader.registry.stage(null, .{ .values = &.{4} });
+    var own = try double.registry.stage(null, .{});
+    try std.testing.expectEqual(@as(u32, 14), double.doubled);
+    try again.commit();
+    try std.testing.expectEqual(@as(u32, 1), double.published);
+    try own.commit();
+    try std.testing.expectEqual(@as(u32, 2), double.published);
+
+    // Cancelling the leader cancels the follower, and later cancels in the round do nothing.
+    var cancelled = try leader.registry.stage(null, .{ .values = &.{1} });
+    var follower_change = try double.registry.stage(null, .{});
+    try std.testing.expectEqual(@as(u32, 16), double.doubled);
+    cancelled.cancel();
+    follower_change.cancel();
+    try std.testing.expectEqual(@as(u32, 14), double.doubled);
+    try std.testing.expectEqual(@as(u32, 7), leader.sum);
+    try std.testing.expect(!leader.registry.staged and !double.registry.staged);
+
+    // A follower's refusal refuses the leader's stage, and both keep what was published.
+    const compiles = double.compiles;
+    try std.testing.expectError(error.TooLarge, leader.registry.stage(null, .{ .values = &.{9} }));
+    try std.testing.expectEqual(compiles + 1, double.compiles);
+    try std.testing.expectEqual(@as(u32, 7), leader.sum);
+    try std.testing.expectEqual(@as(u32, 14), double.doubled);
+    try std.testing.expect(!leader.registry.staged and !double.registry.staged);
+    try std.testing.expectEqual(@as(u32, 2), double.published);
 }
