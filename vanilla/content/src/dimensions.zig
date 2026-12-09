@@ -9,7 +9,16 @@ const nbt = @import("native_nbt.zig");
 pub const Dimensions = struct {
     pub const id = "minecraft:dimensions";
     pub const Definitions = struct { dimensions: []const types.DimensionType = &.{}, tags: []const types.Tag = &.{} };
-    pub const Entry = struct { dimension: Worlds.Dimension, ultrawarm: bool, ceiling: bool = false, coordinate_scale: f64 = 1, fixed_time: bool = false, ambient_light: f32 = 0 };
+    pub const Entry = struct {
+        dimension: Worlds.Dimension,
+        ultrawarm: bool,
+        ceiling: bool = false,
+        coordinate_scale: f64 = 1,
+        fixed_time: bool = false,
+        ambient_light: f32 = 0,
+        /// The block tag fire burns on forever, DimensionType.infiniburn, without its `#`.
+        infiniburn: []const u8 = "minecraft:infiniburn_overworld",
+    };
     pub const Data = struct { entries: []const ?Entry, client: Registries };
     pub const Configuration = registry.Registry(Dimensions).Configuration;
     registry: registry.Registry(Dimensions),
@@ -40,6 +49,7 @@ pub const Dimensions = struct {
             .ambient_light = entry.definition.ambient_light,
             .ceiling = entry.definition.has_ceiling,
             .coordinate_scale = entry.definition.coordinate_scale,
+            .infiniburn = try allocator.dupe(u8, entry.definition.infiniburn[1..]),
         };
         return .{ .entries = entries, .client = client };
     }
