@@ -361,7 +361,7 @@ pub const Fire = struct {
         // ServerLevel.tickBlock: only what is still fire ticks as fire.
         const state = try self.get(world, position);
         if (!self.states.isFire(state)) return;
-        const random = &self.deps.levels.random;
+        const random = self.deps.levels.random;
         try self.schedule(world, position);
         if (!self.burns(world, position)) return;
         // A fire that cannot stay goes out, and the tick goes on as vanilla's does.
@@ -457,7 +457,7 @@ pub const Fire = struct {
     /// burns, or on what burns beside it.
     fn lavaTick(self: *Fire, world: u32, position: chunks.Position) !void {
         if (!self.burns(world, position)) return;
-        const random = &self.deps.levels.random;
+        const random = self.deps.levels.random;
         const rises = random.nextIntBounded(3);
         if (rises > 0) {
             var at = position;
@@ -505,7 +505,7 @@ pub const Fire = struct {
 
     /// FireBlock.checkBurnOut: what burns beside a fire may catch, or burn away.
     fn checkBurnOut(self: *Fire, world: u32, position: chunks.Position, bound: i32, age: i32) !void {
-        const random = &self.deps.levels.random;
+        const random = self.deps.levels.random;
         const state = try self.get(world, position);
         if (random.nextIntBounded(bound) >= odds(state).burn) return;
         if (random.nextIntBounded(age + 10) < 5 and !try self.rainingAt(world, position)) {

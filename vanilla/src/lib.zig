@@ -59,6 +59,7 @@ pub const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 pub const Spawn = @import("vanilla_world").spawn.Spawn;
 pub const Time = @import("vanilla_world").time.Time;
 pub const TimeCommands = @import("vanilla_world").time_commands.TimeCommands;
+pub const LevelRandom = @import("vanilla_world").level_random.LevelRandom;
 pub const Weather = @import("vanilla_world").weather.Weather;
 pub const world_border = @import("vanilla_world").world_border;
 pub const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
@@ -214,6 +215,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Visibility, Visibility.Configuration{}),
     lightning_rod.plugin.configured(Bossbars, Bossbars.Configuration{}),
     lightning_rod.plugin.configured(Time, Time.Configuration{}),
+    lightning_rod.plugin.configured(LevelRandom, LevelRandom.Configuration{}),
     lightning_rod.plugin.configured(Weather, Weather.Configuration{}),
     lightning_rod.plugin.configured(Environment, Environment.Configuration{}),
     lightning_rod.plugin.configured(Difficulty, Difficulty.Configuration{}),

@@ -335,7 +335,7 @@ pub const Growth = struct {
         const light = sample[0] orelse return;
         const brightness = @max(light.block, light.sky -| self.skyDarken());
         if (brightness < 9) return;
-        const random = &self.deps.levels.random;
+        const random = self.deps.levels.random;
         for (0..4) |_| {
             const target = offset(position, random.nextIntBounded(3) - 1, random.nextIntBounded(5) - 3, random.nextIntBounded(3) - 1);
             if (!self.inside(world, target)) continue;

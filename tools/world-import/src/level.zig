@@ -37,7 +37,6 @@ pub fn read(owner: *world_import.Import, doc: nbt.Document, data: nbt.Node) !voi
     if (clear < 0 or rain < 0 or thunder < 0) return error.InvalidWeather;
     var weather: vanilla.Weather = .{
         .weather_cycle = try rule(doc, data, "doWeatherCycle"),
-        .random = .init(0),
         .clear_ticks = std.math.cast(i32, clear) orelse return error.InvalidWeather,
         .rain_ticks = std.math.cast(i32, rain) orelse return error.InvalidWeather,
         .thunder_ticks = std.math.cast(i32, thunder) orelse return error.InvalidWeather,

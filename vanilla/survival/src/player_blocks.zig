@@ -130,7 +130,7 @@ pub const PlayerBlocks = struct {
             .level = &level,
             .scratch = &self.scratch,
             .random = &self.random,
-            .level_random = &self.deps.levels.random,
+            .level_random = self.deps.levels.random,
             // What a player does there is not held back by the mobGriefing rule: turtle eggs and
             // powder snow ask for a player or the rule.
             .mob_griefing = true,

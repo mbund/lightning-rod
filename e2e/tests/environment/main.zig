@@ -34,7 +34,6 @@ const Probe = struct {
     const Snapshot = extern struct {
         game_time: i64,
         day_time: i64,
-        random: [4]u64,
         rain: f32,
         thunder: f32,
         clear_ticks: i32,
@@ -129,7 +128,6 @@ const Probe = struct {
         return .{
             .game_time = time.game_time,
             .day_time = time.day_time,
-            .random = weather.random.s,
             .rain = weather.rain_level,
             .thunder = weather.thunder_level,
             .clear_ticks = weather.clear_ticks,

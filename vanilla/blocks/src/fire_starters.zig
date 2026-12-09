@@ -141,7 +141,7 @@ pub const FireStarters = struct {
     /// Flint and steel strikes for all but its user, whose client plays it already. A fire charge
     /// sounds for everyone, its pitch of two draws.
     fn sound(self: *FireStarters, world: u32, position: chunks.Position, flint: bool, player: *const Players.Player) void {
-        const random = &self.deps.levels.random;
+        const random = self.deps.levels.random;
         const seed: i64 = @bitCast(self.sound_seeds.next());
         if (flint) {
             const pitch = random.nextFloat() * 0.4 + 0.8;

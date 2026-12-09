@@ -10,6 +10,7 @@ pub const spawn = @import("spawn.zig");
 pub const teleport_commands = @import("teleport_commands.zig");
 pub const time = @import("time.zig");
 pub const time_commands = @import("time_commands.zig");
+pub const level_random = @import("level_random.zig");
 pub const weather = @import("weather.zig");
 pub const world_border = @import("world_border.zig");
 pub const world_border_commands = @import("world_border_commands.zig");

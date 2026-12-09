@@ -6,12 +6,13 @@ const wire_26_1 = @import("wire_26_1");
 const Players = @import("players").players.Players;
 const Time = @import("time.zig").Time;
 const Weather = @import("weather.zig").Weather;
+const LevelRandom = @import("level_random.zig").LevelRandom;
 
 /// Runs before block and entity simulation. State plugins remain usable without networking.
 pub const Environment = struct {
     pub const id = "minecraft:environment";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { players: *Players, time: *Time, weather: *Weather };
+    pub const Dependencies = struct { players: *Players, time: *Time, weather: *Weather, level_random: *LevelRandom };
 
     const View = struct {
         generation: u32 = 0,
@@ -88,6 +89,7 @@ pub const Environment = struct {
 
         // ServerLevel advances thunder before rain. Timer expiry toggles the state before resampling next tick.
         if (weather.weather_cycle) {
+            const random = &self.deps.level_random.random;
             if (weather.clear_ticks > 0) {
                 weather.clear_ticks -= 1;
                 weather.thunder_ticks = if (weather.thundering) 0 else 1;
@@ -100,18 +102,18 @@ pub const Environment = struct {
                     if (weather.thunder_ticks == 0) weather.thundering = !weather.thundering;
                 } else {
                     weather.thunder_ticks = if (weather.thundering)
-                        weather.random.random().intRangeAtMost(i32, 3600, 15600)
+                        Weather.thunder_duration.sample(random)
                     else
-                        weather.random.random().intRangeAtMost(i32, 12000, 180000);
+                        Weather.thunder_delay.sample(random);
                 }
                 if (weather.rain_ticks > 0) {
                     weather.rain_ticks -= 1;
                     if (weather.rain_ticks == 0) weather.raining = !weather.raining;
                 } else {
                     weather.rain_ticks = if (weather.raining)
-                        weather.random.random().intRangeAtMost(i32, 12000, 24000)
+                        Weather.rain_duration.sample(random)
                     else
-                        weather.random.random().intRangeAtMost(i32, 12000, 180000);
+                        Weather.rain_delay.sample(random);
                 }
             }
         }

@@ -946,7 +946,7 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         const state = (try blocks.deps.world_blocks.read(1, first.world, .{first.position}))[0];
         try std.testing.expectEqual(second.position, blocks.states.partner(state, first.position).?);
         try std.testing.expect(try fixture.ownership.set(Containers.slot(first.world, first.position, 0), 0, bread));
-        var replay = blocks.deps.levels.random;
+        var replay = blocks.deps.levels.random.*;
         try mine(blocks, &fixture.players.records[0], first.position, state);
         try std.testing.expect((try fixture.ownership.get(Containers.slot(first.world, first.position, 0))).stack == null);
         try std.testing.expectEqual(@as(u64, 0), (try fixture.ownership.get(Containers.slot(first.world, first.position, 1))).revision);
@@ -967,7 +967,7 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         for (1..Containers.chest_slots) |_| for (0..3) |_| {
             _ = replay.nextDouble();
         };
-        try std.testing.expectEqual(replay, blocks.deps.levels.random);
+        try std.testing.expectEqual(replay, blocks.deps.levels.random.*);
         try std.testing.expectEqual(where, body.position);
         try std.testing.expectEqual(thrown, body.velocity);
         const last: ContainerKey = .{ .world = first.world, .position = .{ .x = 5, .y = 1, .z = 0 } };

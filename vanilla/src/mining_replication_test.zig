@@ -564,7 +564,8 @@ pub fn verifyExperience() !void {
         try std.testing.expectEqual(case.maximum, reward.maximum());
         // Only the level's random and the mining definitions are read in sampling.
         var levels: Levels = undefined;
-        levels.random = .init(19);
+        var level_random: JavaRandom = .init(19);
+        levels.random = &level_random;
         var loot: BlockLoot = undefined;
         loot.deps.mining = definitions.mining;
         loot.deps.levels = &levels;

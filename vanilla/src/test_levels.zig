@@ -2,6 +2,7 @@
 //! around the middle of its world, read as every body reads them.
 
 const std = @import("std");
+const LevelRandom = @import("vanilla_world").level_random.LevelRandom;
 const game_data = @import("game_data");
 const chunks = @import("chunks");
 const worlds = @import("worlds");
@@ -18,7 +19,7 @@ const WorldBlocks = @import("world_blocks").WorldBlocks;
 
 pub fn itemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*ItemPhysics {
     const loaded = try worldBlocks(allocator, terrain, dimensions);
-    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks });
+    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks, .level_random = try LevelRandom.init(allocator, .{}) });
     try bringIn(loaded, dimensions.entries[0].id, 0);
     return ItemPhysics.init(allocator, .{ .blocks = blocks, .levels = levels });
 }
@@ -63,7 +64,7 @@ pub fn blockEdits(allocator: std.mem.Allocator, physics: *ItemPhysics, players: 
 /// Rain that never falls, for fixtures with no weather: dry, it reads nothing but the weather.
 pub fn dryRain(allocator: std.mem.Allocator) !*Rain {
     const weather = try allocator.create(Weather);
-    weather.* = .{ .weather_cycle = false, .random = .init(0) };
+    weather.* = .{ .weather_cycle = false };
     const rain = try allocator.create(Rain);
     rain.* = .{ .config = .{}, .deps = .{ .weather = weather, .lighting = undefined, .client = undefined }, .climate = .init() };
     return rain;

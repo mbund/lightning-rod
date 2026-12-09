@@ -28,7 +28,8 @@ test "every client is told of its environment at once" {
     try players.rebuildIndexes();
     const time = try vanilla.Time.allocate(allocator, .{});
     const weather = try vanilla.Weather.allocate(allocator, .{ .weather_cycle = false });
-    const environment = try vanilla.Environment.init(allocator, .{ .players = &players, .time = time, .weather = weather });
+    const level_random = try vanilla.LevelRandom.init(allocator, .{});
+    const environment = try vanilla.Environment.init(allocator, .{ .players = &players, .time = time, .weather = weather, .level_random = level_random });
     const Drain = struct {
         fn run(endpoint: *sessions.Service, expected: []const sessions.Handle) !usize {
             var count: usize = 0;
@@ -42,7 +43,7 @@ test "every client is told of its environment at once" {
     try environment.tick();
     const healthy = try Drain.run(service, &.{ records[0].handle.?, records[1].handle.? });
     try std.testing.expectEqual(@as(usize, 6), healthy);
-    const later_environment = try vanilla.Environment.init(allocator, .{ .players = &players, .time = time, .weather = weather });
+    const later_environment = try vanilla.Environment.init(allocator, .{ .players = &players, .time = time, .weather = weather, .level_random = level_random });
     // Both hear of it as it begins, and of what it sends every client as time goes on.
     const both = [_]sessions.Handle{ records[0].handle.?, records[1].handle.? };
     var sent: usize = 0;

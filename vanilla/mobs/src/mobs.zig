@@ -458,7 +458,7 @@ pub const Mobs = struct {
     }
 
     pub fn levelRandom(self: *Mobs) *JavaRandom {
-        return &self.deps.levels.random;
+        return self.deps.levels.random;
     }
 
     /// The mobGriefing game rule, which this server keeps at vanilla's default.
@@ -1830,7 +1830,7 @@ pub const Mobs = struct {
             .smelter = .{ .context = self, .smelt = smelt },
             .enchantment_tags = .{ .context = self, .contains = enchantmentInTag },
             .entity_facts = self.factsOf(mob),
-            .random = &self.deps.levels.random,
+            .random = self.deps.levels.random,
             .scratch = &self.loot_scratch,
         };
         const drops = table.evaluate(&context, &buffer) catch |err| switch (err) {

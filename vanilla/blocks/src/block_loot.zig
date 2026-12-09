@@ -117,7 +117,7 @@ pub const BlockLoot = struct {
             .neighbors = neighbors[0..found.offsets.len],
             .entity = broken.entity,
             .explosion_radius = broken.explosion_radius,
-            .random = &self.deps.levels.random,
+            .random = self.deps.levels.random,
             .scratch = &self.scratch,
         };
         var buffer: [loot.maximum_drops]loot.Drop = undefined;
@@ -142,7 +142,7 @@ pub const BlockLoot = struct {
     pub fn pop(self: *BlockLoot, world: u32, pops: []const Pop) !void {
         var spawns: [64]ItemEntities.Spawn = undefined;
         var made: [64]entities.Id = undefined;
-        const random = &self.deps.levels.random;
+        const random = self.deps.levels.random;
         // EntityType.ITEM's height, a float, halved as a double.
         const half_item: f64 = @as(f32, 0.25) / 2.0;
         var at: usize = 0;

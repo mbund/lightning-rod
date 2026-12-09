@@ -859,7 +859,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     const box_period: usize = if (box_water) 20 else 200;
     var box_tick: usize = 0;
     if (box) |tnt_box| {
-        if (options.tnt_trace) |seed| simulation.get(vanilla.Levels).random = .init(seed);
+        if (options.tnt_trace) |seed| simulation.get(vanilla.Levels).random.* = .init(seed);
         try tnt_box.build(simulation, spawn_world, box_water);
         for (0..if (box_water and options.tnt_trace == null) 100 else 0) |tick| {
             if (box_tick % box_period == 0) try tnt_box.feed(simulation, spawn_world, box_water, box_count);

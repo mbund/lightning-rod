@@ -454,7 +454,7 @@ pub const Containers = struct {
         assert(count <= chest_slots);
         var contents: [chest_slots]inventories.Contents = undefined;
         try self.empty(owner, contents[0..count]);
-        const random = &self.deps.levels.random;
+        const random = self.deps.levels.random;
         // EntityType.ITEM's width.
         const width: f64 = @as(f32, 0.25);
         var spawns: [64]ItemEntities.Spawn = undefined;
