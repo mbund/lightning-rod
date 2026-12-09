@@ -1,0 +1,5 @@
+.{ .client = "BlockEntityDataFixture", .scenarios = .{.{
+    .name = "block-entity-data-multi",
+    .peers = .{ "alice", "bob" },
+    .mixed_versions = true,
+}} }
