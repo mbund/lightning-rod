@@ -37,6 +37,9 @@ const Ticks = @import("ticks").ticks.Ticks;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 const Candles = @import("vanilla_blocks").candles.Candles;
+const Cake = @import("vanilla_blocks").cake.Cake;
+const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
+const Durability = @import("vanilla_items").item_properties.Durability;
 const Containers = @import("vanilla_containers").containers.Containers;
 const ContainerKey = @import("vanilla_containers").containers.Key;
 const furnace = @import("vanilla_containers").furnace;
@@ -1964,4 +1967,118 @@ test "a candle that loses its support drops what stood in it and leaves the wate
     const stack = (try fixture.ownership.get(ItemEntities.slot(body))).stack.?;
     try std.testing.expectEqual(@as(u16, 3), stack.count);
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:blue_candle").?)), try fixture.items.kind(stack));
+}
+
+test "a candle on an uneaten cake makes a candle cake, put out by hand on its candle, dropping it when bitten or off its floor" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/candle-cakes", .{directory.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
+    const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
+    defer fixture.service.deinit();
+    const containers = try blockContainers(allocator, &store, &registry, fixture);
+    const world_blocks = containers.deps.world_blocks;
+    const actions = containers.deps.actions;
+    const loot = try BlockLoot.init(allocator, .{}, .{
+        .loot = fixture.definitions.loot,
+        .mining = fixture.definitions.mining,
+        .levels = containers.deps.levels,
+        .world_blocks = world_blocks,
+        .inventories = fixture.ownership,
+        .items = fixture.items,
+        .dropped = fixture.dropped,
+        .experience = containers.deps.experience,
+    });
+    _ = try Cake.init(allocator, .{
+        .player_states = fixture.player_states,
+        .actions = actions,
+        .world_blocks = world_blocks,
+        .players = fixture.players,
+        .items = fixture.items,
+        .loot = loot,
+        .held_items = try HeldItems.init(allocator, .{}, .{
+            .player_states = fixture.player_states,
+            .inventories = fixture.ownership,
+            .durability = try Durability.init(allocator, .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments }),
+            .menus = fixture.menu,
+            .levels = containers.deps.levels,
+        }),
+    });
+    // Candles and cakes are heard and seen.
+    for (fixture.players.records) |*record| record.protocol = selected[0].number;
+    const player = &fixture.players.records[0];
+    const world = player.world;
+    const state = fixture.player_states.of(player);
+    state.gamemode = .survival;
+    state.food.level = 10;
+    const at: chunks.Position = .{ .x = 0, .y = 9, .z = 0 };
+    const below: chunks.Position = .{ .x = 0, .y = 8, .z = 0 };
+    try containers.deps.chunks.setBlock(world, below, game_data.registry.block_stone_default_state);
+    const id = struct {
+        fn of(name: []const u8) u16 {
+            return @intCast(game_data.registry.blockStateId(name).?);
+        }
+    }.of;
+    const Use = struct {
+        actions: *BlockActions,
+        world_blocks: @TypeOf(world_blocks),
+        player: @TypeOf(player),
+
+        /// The player uses the block at `at` with a hand, at a height in it, holding `held`, and
+        /// the block there after.
+        fn on(self: @This(), position: chunks.Position, hand: i32, height: f32, held: ?inventories.Stack) !u16 {
+            const before = (try self.world_blocks.read(1, self.player.world, .{position}))[0];
+            _ = try self.actions.apply(.{ .action = .use, .player = self.player, .position = position, .state = before, .held = held, .hit = .{
+                .hand = hand,
+                .position = .{ .x = position.x, .y = position.y, .z = position.z },
+                .face = 1,
+                .cursor = .{ 0.5, height, 0.5 },
+                .inside = false,
+                .border = false,
+                .sequence = 0,
+            } });
+            return (try self.world_blocks.read(1, self.player.world, .{position}))[0];
+        }
+    };
+    const use: Use = .{ .actions = actions, .world_blocks = world_blocks, .player = player };
+    const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
+    try std.testing.expect(try fixture.ownership.set(slot, (try fixture.ownership.get(slot)).revision, .{ .item = try fixture.items.define("minecraft:red_candle"), .count = 2 }));
+
+    // A bitten cake takes no candle: the main hand gives way to a bite.
+    try containers.deps.chunks.setBlock(world, at, id("minecraft:cake[bites=1]"));
+    try std.testing.expectEqual(id("minecraft:cake[bites=2]"), try use.on(at, 0, 0.5, (try fixture.ownership.get(slot)).stack));
+    try std.testing.expectEqual(@as(u16, 2), ((try fixture.ownership.get(slot)).stack).?.count);
+    // An uneaten one does, and the candle in hand is used up.
+    try containers.deps.chunks.setBlock(world, at, id("minecraft:cake[bites=0]"));
+    try std.testing.expectEqual(id("minecraft:red_candle_cake[lit=false]"), try use.on(at, 0, 0.5, (try fixture.ownership.get(slot)).stack));
+    try std.testing.expectEqual(@as(u16, 1), ((try fixture.ownership.get(slot)).stack).?.count);
+
+    // A fire starter is left to its own use.
+    try world_blocks.set(world, &.{.{ .position = at, .state = id("minecraft:red_candle_cake[lit=true]") }}, .{});
+    const flint: inventories.Stack = .{ .item = try fixture.items.define("minecraft:flint_and_steel"), .count = 1 };
+    try std.testing.expectEqual(id("minecraft:red_candle_cake[lit=true]"), try use.on(at, 0, 0.7, flint));
+    // An empty hand on the candle puts it out. Below the candle, it bites, and the candle drops.
+    try std.testing.expectEqual(id("minecraft:red_candle_cake[lit=false]"), try use.on(at, 1, 0.7, null));
+    try std.testing.expectEqual(@as(usize, 0), fixture.dropped.count());
+    try std.testing.expectEqual(id("minecraft:cake[bites=1]"), try use.on(at, 0, 0.3, null));
+    try std.testing.expectEqual(@as(i32, 14), state.food.level);
+    try std.testing.expectEqual(@as(usize, 1), fixture.dropped.count());
+
+    // Off its floor, a candle cake goes and drops its candle, a cake only goes.
+    try world_blocks.set(world, &.{.{ .position = at, .state = id("minecraft:candle_cake[lit=false]") }}, .{});
+    try world_blocks.set(world, &.{.{ .position = below, .state = 0 }}, .{});
+    try std.testing.expectEqual(@as(u16, 0), (try world_blocks.read(1, world, .{at}))[0]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.dropped.count());
+    try world_blocks.set(world, &.{ .{ .position = below, .state = game_data.registry.block_stone_default_state }, .{ .position = at, .state = id("minecraft:cake[bites=0]") } }, .{});
+    try world_blocks.set(world, &.{.{ .position = below, .state = 0 }}, .{});
+    try std.testing.expectEqual(@as(u16, 0), (try world_blocks.read(1, world, .{at}))[0]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.dropped.count());
 }

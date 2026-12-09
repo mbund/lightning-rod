@@ -122,7 +122,8 @@ const Fixture = struct {
         const loaded = try test_levels.worldBlocks(allocator, terrain, dimensions);
         const blocks = try @import("terrain").block_changes.BlockChanges.init(allocator, .{ .world_blocks = loaded, .streaming = streaming, .players = players, .sessions = service, .packets = encoding });
         _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
-        _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states });
+        // Without held items or loot: candles on cakes and what cakes drop are in menu_test.
+        _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .items = items, .held_items = undefined, .loot = undefined });
         _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states });
         // Without loot: a candle that loses its support drops what it holds, which menu_test checks.
         _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
@@ -265,7 +266,7 @@ test "block and door placement retain collision boundaries across chunk edges" {
     };
 }
 
-test "cake is bitten from the main hand by who can eat, and goes with its last bite or its floor" {
+test "cake is bitten from the main hand by who can eat, and goes with its last bite" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -308,11 +309,6 @@ test "cake is bitten from the main hand by who can eat, and goes with its last b
     for (3..7) |bites| try std.testing.expectEqual(cake + @as(u16, @intCast(bites)), try fixture.use(at, 0));
     // The seventh bite leaves the plate empty.
     try std.testing.expectEqual(@as(u16, 0), try fixture.use(at, 0));
-
-    // A cake whose floor goes, goes too.
-    try fixture.world_blocks.set(world, &.{.{ .position = at, .state = cake }}, .{});
-    try fixture.world_blocks.set(world, &.{.{ .position = below, .state = 0 }}, .{});
-    try std.testing.expectEqual(@as(u16, 0), (try fixture.world_blocks.read(1, world, .{at}))[0]);
 }
 
 test "campfires face the placer, signal over hay, and are placed out in water" {

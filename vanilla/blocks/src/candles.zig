@@ -27,7 +27,7 @@ pub const Candles = struct {
 
     /// The plain candle, then the sixteen dyed ones in the registry's order.
     pub const colours = 17;
-    const colour_names = [colours][]const u8{ "", "white_", "orange_", "magenta_", "light_blue_", "yellow_", "lime_", "pink_", "gray_", "light_gray_", "cyan_", "purple_", "blue_", "brown_", "green_", "red_", "black_" };
+    pub const colour_names = [colours][]const u8{ "", "white_", "orange_", "magenta_", "light_blue_", "yellow_", "lime_", "pink_", "gray_", "light_gray_", "cyan_", "purple_", "blue_", "brown_", "green_", "red_", "black_" };
     /// Each colour's states: candles 1 to 4, then lit and waterlogged, each true before false.
     const per_colour = 16;
     pub const Properties = struct { colour: u5, candles: u3, lit: bool, waterlogged: bool };
