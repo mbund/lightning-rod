@@ -8,6 +8,7 @@ const Players = @import("players").players.Players;
 const Worlds = @import("worlds").Worlds;
 const module = @import("world_blocks.zig");
 const WorldBlocks = module.WorldBlocks;
+const Flags = @import("reactions.zig").Flags;
 
 const testing = std.testing;
 const states = 4096;
@@ -184,7 +185,21 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
                         edit.* = .{ .position = .{ .x = position.x + random.intRangeAtMost(i32, -1, 1), .y = @min(31, position.y + random.intRangeAtMost(i32, 0, 1)), .z = position.z }, .state = random.uintLessThan(u16, 3500) };
                         try edited.put(allocator, .{ .world = world, .x = edit.position.x, .y = edit.position.y, .z = edit.position.z }, edit.state);
                     }
-                    try fixture.blocks.set(world, edits[0..count], .quiet);
+                    // Some unseen by clients, as Block.UPDATE_CLIENTS left out, which the list carries.
+                    var flags: Flags = .quiet;
+                    flags.clients = random.boolean();
+                    const before = fixture.blocks.changes.end;
+                    const own_before = listener.own.items.len;
+                    try fixture.blocks.set(world, edits[0..count], flags);
+                    // The follower sets its own blocks as it is told, seen by clients. What has no
+                    // memory goes to the store, whose sends are its own.
+                    var unlike: usize = 0;
+                    for (before..fixture.blocks.changes.end) |at| {
+                        const change = fixture.blocks.changes.at(at).*;
+                        if (fixture.blocks.place(change.world, change.x >> 4, change.y >> 4, change.z >> 4) == null) continue;
+                        unlike += @intFromBool(change.clients != flags.clients);
+                    }
+                    try testing.expect(unlike <= listener.own.items.len - own_before);
                     // All was told of as the set returned.
                     try testing.expectEqual(fixture.blocks.changes.end, fixture.blocks.told.at);
                 }

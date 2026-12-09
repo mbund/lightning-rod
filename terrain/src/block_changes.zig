@@ -113,6 +113,8 @@ pub const BlockChanges = struct {
             const changes = self.deps.world_blocks.changes.next(&self.cursor);
             if (changes.len == 0) break;
             for (changes) |change| {
+                // A set that does not update clients is sent by nothing here.
+                if (!change.clients) continue;
                 const position = change.position();
                 const section = chunks.sectionAt(change.world, position);
                 try self.mark(section, chunks.localIndex(position));

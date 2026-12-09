@@ -35,6 +35,9 @@ pub const Change = extern struct {
     world: u16,
     old: u16,
     new: u16,
+    /// Whether clients are sent it, as Block.UPDATE_CLIENTS: a set without it changes the block
+    /// unseen, until something else sends it.
+    clients: bool = true,
 
     pub fn position(self: Change) chunks.Position {
         return .{ .x = self.x, .y = self.y, .z = self.z };
@@ -336,7 +339,7 @@ pub const WorldBlocks = struct {
         if (self.depth == depth_max) return error.ReactionsTooDeep;
         self.depth += 1;
         defer self.depth -= 1;
-        try self.put(world, position, old, state);
+        try self.put(world, position, old, state, flags.clients);
         // LevelChunk.setBlockState: the block entity's side effects, then affectNeighborsAfterRemoval.
         if (!self.sameBlock(old, state)) {
             try self.handlers.tell(.block_entity_removed, .{ .world = world, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
@@ -435,11 +438,11 @@ pub const WorldBlocks = struct {
     }
 
     /// Writes a block where it lies, or in the store where nothing is in memory.
-    fn put(self: *WorldBlocks, world: u32, position: chunks.Position, old: u16, state: u16) !void {
+    fn put(self: *WorldBlocks, world: u32, position: chunks.Position, old: u16, state: u16, clients: bool) !void {
         const at = self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) orelse return self.deps.chunks.setBlock(world, position, state);
         const was = try self.sections.set(at.row, at.section, chunks.localIndex(position), state);
         assert(was == old);
-        (try self.changes.add()).* = .{ .x = position.x, .z = position.z, .y = @intCast(position.y), .world = @intCast(world), .old = old, .new = state };
+        (try self.changes.add()).* = .{ .x = position.x, .z = position.z, .y = @intCast(position.y), .world = @intCast(world), .old = old, .new = state, .clients = clients };
         // A path found again is found against the world as of its edit: what is told at once is bounded.
         if (self.changes.end - self.told.at >= write_max) try self.catchUp();
     }
