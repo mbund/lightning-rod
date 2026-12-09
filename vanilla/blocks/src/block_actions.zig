@@ -2,6 +2,7 @@ const std = @import("std");
 const chunks = @import("chunks");
 const minecraft = @import("minecraft_model");
 const Players = @import("players").players.Players;
+const inventories = @import("inventories");
 
 pub const BlockActions = struct {
     pub const id = "minecraft:block_actions";
@@ -14,6 +15,8 @@ pub const BlockActions = struct {
         position: chunks.Position,
         state: u16,
         hit: ?minecraft.Place = null,
+        /// What the hand that used the block holds, for a use: what useItemOn is given.
+        held: ?inventories.Stack = null,
     };
 
     pub const Result = enum { pass, applied, denied };

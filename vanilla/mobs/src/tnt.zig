@@ -431,7 +431,7 @@ pub const Tnt = struct {
             return .pass;
         }
         try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = self.air_state }}, .{});
-        if (kind == self.flint_and_steel) try self.deps.held_items.wear(context, 1) else try self.deps.held_items.consume(context);
+        if (kind == self.flint_and_steel) try self.deps.held_items.wear(context.player, context.hand, 1) else try self.deps.held_items.consume(context.player, context.hand);
         return .applied;
     }
 

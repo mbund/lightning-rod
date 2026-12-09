@@ -203,7 +203,7 @@ pub const ToolActions = struct {
         if ((tool == .shovel or tool == .hoe) and hit.face == 0 and change.kind != .till_rooted) return .pass;
         if ((change.kind == .flatten or change.kind == .till) and !try self.airAbove(player.world, position)) return .pass;
         try self.apply(slot, position, change, @intCast(hit.face));
-        try self.deps.held_items.wear(context, 1);
+        try self.deps.held_items.wear(context.player, context.hand, 1);
         return .applied;
     }
 
@@ -295,7 +295,7 @@ pub const ToolActions = struct {
         const at: [3]f64 = .{ @as(f64, @floatFromInt(position.x)) + 0.5 + step[0] * 0.65, @as(f64, @floatFromInt(position.y)) + 0.1, @as(f64, @floatFromInt(position.z)) + 0.5 + step[1] * 0.65 };
         const velocity: [3]f64 = .{ 0.05 * step[0] + random.float(f64) * 0.02, 0.05, 0.05 * step[1] + random.float(f64) * 0.02 };
         try self.drop(player.world, at, velocity, self.pumpkin_seeds, 4);
-        try self.deps.held_items.wear(context, 1);
+        try self.deps.held_items.wear(context.player, context.hand, 1);
         return .applied;
     }
 

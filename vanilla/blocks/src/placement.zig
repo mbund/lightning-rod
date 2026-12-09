@@ -103,6 +103,7 @@ pub const Placement = struct {
                 .position = clicked,
                 .state = (try self.deps.world_blocks.read(1, player.world, .{clicked}))[0],
                 .hit = place,
+                .held = held.stack,
             });
             if (used != .pass) {
                 if (used == .denied) try self.deps.blocks.correct(player.world, clicked);

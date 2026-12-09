@@ -134,7 +134,7 @@ pub const FireStarters = struct {
             self.sound(world, target, flint, player);
             try self.deps.world_blocks.set(world, &.{.{ .position = target, .state = try self.deps.fire.stateAt(world, target) }}, flags);
         }
-        if (flint) try self.deps.held_items.wear(context, 1) else try self.deps.held_items.consume(context);
+        if (flint) try self.deps.held_items.wear(context.player, context.hand, 1) else try self.deps.held_items.consume(context.player, context.hand);
         return .applied;
     }
 

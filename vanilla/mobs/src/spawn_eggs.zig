@@ -63,7 +63,7 @@ pub const SpawnEggs = struct {
         const mob = (try mobs.get(entity)).?;
         mobs.ambientSound(mob);
         mobs.ambientSound(mob);
-        try self.deps.held_items.consume(context);
+        try self.deps.held_items.consume(context.player, context.hand);
         return .applied;
     }
 

@@ -67,7 +67,7 @@ pub const BoatItems = struct {
         const placed = boat_module.boxAt(hit.location);
         if (!try boats.clear(player.world, placed, hit.location[1], body.no_slot)) return .denied;
         _ = try boats.spawn(.{ .model = model, .world = player.world, .position = hit.location, .yaw = player.rotation.yaw });
-        try self.deps.held_items.consume(context);
+        try self.deps.held_items.consume(context.player, context.hand);
         return .applied;
     }
 };

@@ -9,11 +9,12 @@ const behavior = @import("vanilla_content").behavior;
 
 /// The first non-pass result consumes the action. Passing handlers leave gameplay unchanged.
 pub const Result = enum { pass, applied, denied };
+pub const Hand = enum { main, off };
 pub const Context = struct {
     player: *const Player,
     item: item_data.View,
     stack: inventories.Stack,
-    hand: enum { main, off },
+    hand: Hand,
     hit: ?minecraft.Place,
     scratch: *std.heap.FixedBufferAllocator,
 };
