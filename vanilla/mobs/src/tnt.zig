@@ -30,6 +30,7 @@ const living = @import("living.zig");
 const mob_combat = @import("mob_combat.zig");
 
 const Explosions = explosions_module.Explosions;
+const Fire = @import("vanilla_blocks").fire.Fire;
 const body = bodies.body;
 const entity_move = bodies.entity_move;
 const fluids = bodies.fluids;
@@ -169,6 +170,7 @@ pub const Tnt = struct {
         mobs: *Mobs,
         boats: *Boats,
         explosions: *Explosions,
+        fire: *Fire,
         world_blocks: *WorldBlocks,
         actions: *ItemActions,
         durability: *Durability,
@@ -248,6 +250,7 @@ pub const Tnt = struct {
         const tnt_states = [_]u16{ self.tnt_state, state_names.id("minecraft:tnt[unstable=true]") orelse return error.UnknownBlockState };
         // TntBlock.dropFromExplosion: none, it primes instead.
         try deps.explosions.onExploded(&tnt_states, .{ .context = self, .run = wasExploded }, false);
+        try deps.fire.onCaughtFire(&tnt_states, .{ .context = self, .run = caughtFire });
         try deps.world_blocks.on(.placed, &tnt_states, .init(Tnt, self, placed));
         try deps.world_blocks.on(.neighbour, &tnt_states, .init(Tnt, self, neighbourChanged));
         try deps.actions.on(item_actions.Binding.bind(Tnt, self, use));
@@ -399,6 +402,12 @@ pub const Tnt = struct {
         if (!self.config.tnt_explodes) return;
         const at: [3]f64 = .{ @as(f64, @floatFromInt(position.x)) + 0.5, @floatFromInt(position.y), @as(f64, @floatFromInt(position.z)) + 0.5 };
         _ = try self.spawnShort(.{ .world = world, .position = at, .owner = owner });
+    }
+
+    /// TntBlock.prime from FireBlock.checkBurnOut: the fire took the block already, and nobody lit it.
+    fn caughtFire(context: *anyopaque, world: u32, position: chunks.Position) anyerror!void {
+        const self: *Tnt = @ptrCast(@alignCast(context));
+        _ = try self.prime(world, position, null);
     }
 
     /// TntBlock.useItemOn: flint and steel or a fire charge lights it, wearing the one or using up

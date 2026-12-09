@@ -39,6 +39,8 @@ const Chunks = chunks.Chunks;
 
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
+const Effects = @import("vanilla_world").world_effects.Effects;
+const state_names = @import("vanilla_content").state_names;
 
 const assert = std.debug.assert;
 
@@ -123,6 +125,9 @@ pub const Mining = struct {
     scratch: bit_sets.Matrix,
     targets: []sessions.Service.Target,
     deliveries: []sessions.Service.Delivery,
+    effects: Effects,
+    /// Fire and soul fire, which BaseFireBlock breaks with a sound for all and no particles.
+    fires: [2]u16,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Mining {
         return allocate(allocator, configuration, deps);
@@ -159,6 +164,8 @@ pub const Mining = struct {
             .pair_checks = try deps.metrics.counter(.{ .name = "mining.replication.pairs", .description = "Pending mining recipient states examined" }),
             .audience_checks = try deps.metrics.counter(.{ .name = "mining.replication.audience", .description = "Spatial candidates examined for mining audience changes" }),
             .loot_scratch = .init(try allocator.alloc(u8, configuration.loot_scratch_bytes)),
+            .effects = try .init(allocator, deps.players),
+            .fires = .{ state_names.block("minecraft:fire") orelse return error.UnknownBlock, state_names.block("minecraft:soul_fire") orelse return error.UnknownBlock },
         };
         try deps.players.observeDig(self, onDig);
         inline for (packets.protocols.implementations) |Version| {
@@ -325,6 +332,9 @@ pub const Mining = struct {
         // ServerPlayerGameMode.destroyBlock: Level.removeBlock, so what the block
         // held drops first, then the tool wears, then Block.playerDestroy with the
         // tool as it was: hunger, the loot thrown, then the experience.
+        const fire = std.mem.indexOfScalar(u16, &self.fires, game_data.registry.block_state_to_block[block]) != null;
+        // BaseFireBlock.playerWillDestroy: the fire goes out with a sound everyone near hears.
+        if (fire) self.effects.worldEvent(player.world, position, 1009, 0);
         self.loot_scratch.reset();
         const removed = try self.deps.actions.apply(.{
             .action = .remove,
@@ -384,6 +394,8 @@ pub const Mining = struct {
             self.deps.menus.changed(index);
         }
 
+        // BaseFireBlock.spawnDestroyParticles: fire breaks without them.
+        if (fire) return;
         var candidates = players.nearby(player.world, player.position, players.config.render_distance);
         const targets = self.targets;
         const deliveries = self.deliveries;
