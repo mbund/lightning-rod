@@ -29,10 +29,11 @@ pub const WorldBorderCommands = struct {
     const None = struct {};
 
     deps: Dependencies,
+    feedback: commands.feedback.Feedback,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*WorldBorderCommands {
         const self = try allocator.create(WorldBorderCommands);
-        self.* = .{ .deps = deps };
+        self.* = .{ .deps = deps, .feedback = try .init(allocator, .{ .commands = deps.commands, .players = deps.players, .chat = deps.chat }) };
         const root = try deps.commands.literal(.{ .name = "worldborder", .description = "Manage the world border", .permission = &permission });
         _ = try root.add(self, commands.leaf(WorldBorderCommands, Size, .{
             .name = "add",
@@ -123,7 +124,7 @@ pub const WorldBorderCommands = struct {
             border.setSize(size);
             break :message try std.fmt.bufPrint(&buffer, "Set the world border to {d:.1} block(s) wide", .{size});
         };
-        try self.feedback(context, message);
+        try self.feedback.success(context, &permission, message);
     }
 
     fn center(self: *WorldBorderCommands, context: commands.Context, args: Center) !void {
@@ -135,7 +136,7 @@ pub const WorldBorderCommands = struct {
         if (@abs(x) > world_border.max_radius or @abs(z) > world_border.max_radius) return context.reply("World border cannot be further out than 2.9999984E7 blocks");
         border.setCenter(x, z);
         var buffer: [128]u8 = undefined;
-        try self.feedback(context, try std.fmt.bufPrint(&buffer, "Set the center of the world border to {d:.2}, {d:.2}", .{ x, z }));
+        try self.feedback.success(context, &permission, try std.fmt.bufPrint(&buffer, "Set the center of the world border to {d:.2}, {d:.2}", .{ x, z }));
     }
 
     fn damageAmount(self: *WorldBorderCommands, context: commands.Context, args: Amount) !void {
@@ -144,7 +145,7 @@ pub const WorldBorderCommands = struct {
         if (border.damage_per_block == args.damagePerBlock) return context.reply("Nothing changed. The world border damage is already that amount");
         border.setDamagePerBlock(args.damagePerBlock);
         var buffer: [128]u8 = undefined;
-        try self.feedback(context, try std.fmt.bufPrint(&buffer, "Set the world border damage to {d:.2} per block each second", .{args.damagePerBlock}));
+        try self.feedback.success(context, &permission, try std.fmt.bufPrint(&buffer, "Set the world border damage to {d:.2} per block each second", .{args.damagePerBlock}));
     }
 
     fn damageBuffer(self: *WorldBorderCommands, context: commands.Context, args: Buffer) !void {
@@ -153,7 +154,7 @@ pub const WorldBorderCommands = struct {
         if (border.safe_zone == args.distance) return context.reply("Nothing changed. The world border damage buffer is already that distance");
         border.setSafeZone(args.distance);
         var buffer: [128]u8 = undefined;
-        try self.feedback(context, try std.fmt.bufPrint(&buffer, "Set the world border damage buffer to {d:.2} block(s)", .{args.distance}));
+        try self.feedback.success(context, &permission, try std.fmt.bufPrint(&buffer, "Set the world border damage buffer to {d:.2} block(s)", .{args.distance}));
     }
 
     fn warningDistance(self: *WorldBorderCommands, context: commands.Context, args: Distance) !void {
@@ -161,7 +162,7 @@ pub const WorldBorderCommands = struct {
         if (border.warning_blocks == args.distance) return context.reply("Nothing changed. The world border warning is already that distance");
         border.setWarningBlocks(args.distance);
         var buffer: [128]u8 = undefined;
-        try self.feedback(context, try std.fmt.bufPrint(&buffer, "Set the world border warning distance to {d} block(s)", .{args.distance}));
+        try self.feedback.success(context, &permission, try std.fmt.bufPrint(&buffer, "Set the world border warning distance to {d} block(s)", .{args.distance}));
     }
 
     fn warningTime(self: *WorldBorderCommands, context: commands.Context, args: Time) !void {
@@ -169,7 +170,7 @@ pub const WorldBorderCommands = struct {
         if (border.warning_time == args.time) return context.reply("Nothing changed. The world border warning is already that amount of time");
         border.setWarningTime(args.time);
         var buffer: [128]u8 = undefined;
-        try self.feedback(context, try std.fmt.bufPrint(&buffer, "Set the world border warning time to {d} second(s)", .{args.time}));
+        try self.feedback.success(context, &permission, try std.fmt.bufPrint(&buffer, "Set the world border warning time to {d} second(s)", .{args.time}));
     }
 
     /// Only the sender hears the width.
@@ -179,17 +180,6 @@ pub const WorldBorderCommands = struct {
     }
 
     /// To the sender, and to every other player allowed the command, as operators hear it.
-    fn feedback(self: *WorldBorderCommands, context: commands.Context, message: []const u8) !void {
-        context.reply(message);
-        const sender = self.deps.players.find(context.sender) orelse return;
-        var notification: [224]u8 = undefined;
-        const broadcast = try std.fmt.bufPrint(&notification, "[{s}: {s}]", .{ sender.name[0..sender.name_len], message });
-        for (self.deps.players.records) |player| {
-            if (!player.inPlay() or player.uuid == context.sender or !self.deps.commands.permits(player.uuid, &permission)) continue;
-            self.deps.chat.system(player.handle.?, broadcast);
-        }
-    }
-
     fn parseX(self: *WorldBorderCommands, context: commands.Context, text: []const u8) commands.ParseError!f64 {
         return self.coordinate(context, text, 0);
     }

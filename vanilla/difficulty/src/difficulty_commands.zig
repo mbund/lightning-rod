@@ -24,12 +24,11 @@ pub const DifficultyCommands = struct {
     const Arguments = struct { difficulty: ?Level };
 
     deps: Dependencies,
-    /// Room to tell the other operators what changed.
-    notification: [128]u8 = undefined,
+    feedback: commands.feedback.Feedback,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*DifficultyCommands {
         const self = try allocator.create(DifficultyCommands);
-        self.* = .{ .deps = deps };
+        self.* = .{ .deps = deps, .feedback = try .init(allocator, .{ .commands = deps.commands, .players = deps.players, .chat = deps.chat }) };
         _ = try deps.commands.register(self, commands.leaf(DifficultyCommands, Arguments, .{
             .name = "difficulty",
             .description = "Set or query the difficulty",
@@ -47,13 +46,7 @@ pub const DifficultyCommands = struct {
         if (level == difficulty.level) return context.reply(try std.fmt.bufPrint(&buffer, "The difficulty did not change; it is already set to {s}", .{level.display()}));
         difficulty.set(level);
         const message = try std.fmt.bufPrint(&buffer, "The difficulty has been set to {s}", .{level.display()});
-        context.reply(message);
-        const sender = self.deps.players.find(context.sender) orelse return;
-        const broadcast = try std.fmt.bufPrint(&self.notification, "[{s}: {s}]", .{ sender.name[0..sender.name_len], message });
-        for (self.deps.players.records) |player| {
-            if (!player.inPlay() or player.uuid == context.sender or !self.deps.commands.permits(player.uuid, &permission)) continue;
-            self.deps.chat.system(player.handle.?, broadcast);
-        }
+        try self.feedback.success(context, &permission, message);
     }
 };
 

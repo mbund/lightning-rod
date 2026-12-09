@@ -27,7 +27,7 @@ pub const GamemodeCommands = struct {
     };
 
     deps: Dependencies,
-    command: u16 = 0,
+    feedback: commands.feedback.Feedback,
     random: Random,
     selected: []*Players.Player,
 
@@ -39,15 +39,19 @@ pub const GamemodeCommands = struct {
 
     pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*GamemodeCommands {
         const self = try allocator.create(GamemodeCommands);
-        self.* = .{ .deps = deps, .random = .{ .source = .init(configuration.seed) }, .selected = try allocator.alloc(*Players.Player, deps.players.records.len) };
-        const command = try deps.commands.register(self, commands.leaf(GamemodeCommands, Arguments, .{
+        self.* = .{
+            .deps = deps,
+            .random = .{ .source = .init(configuration.seed) },
+            .selected = try allocator.alloc(*Players.Player, deps.players.records.len),
+            .feedback = try .init(allocator, .{ .commands = deps.commands, .players = deps.players, .chat = deps.chat }),
+        };
+        _ = try deps.commands.register(self, commands.leaf(GamemodeCommands, Arguments, .{
             .name = "gamemode",
             .description = "Change your game mode or another player's game mode",
             .permission = &permission,
             .handler = execute,
             .arguments = .{ .gamemode = .{}, .target = .{ .kind = .players, .suggest = suggest } },
         }));
-        self.command = command.index;
         return self;
     }
 
@@ -132,14 +136,7 @@ pub const GamemodeCommands = struct {
                 try std.fmt.bufPrint(&text, "Set own game mode to {s}", .{name})
             else
                 try std.fmt.bufPrint(&text, "Set {s}'s game mode to {s}", .{ player.name[0..player.name_len], name });
-            context.reply(feedback);
-            var notification: [160]u8 = undefined;
-            const message = try std.fmt.bufPrint(&notification, "[{s}: {s}]", .{ sender.name[0..sender.name_len], feedback });
-            for (players.records) |observer| {
-                const handle = observer.handle orelse continue;
-                if (observer.uuid == sender.uuid or !observer.inPlay() or !self.deps.commands.allowed(observer.uuid, self.command)) continue;
-                self.deps.chat.system(handle, message);
-            }
+            try self.feedback.success(context, &permission, feedback);
         }
     }
 

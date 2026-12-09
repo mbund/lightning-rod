@@ -20,10 +20,11 @@ pub const TimeCommands = struct {
     const presets = .{ .day = 1000, .noon = 6000, .night = 13000, .midnight = 18000 };
 
     deps: Dependencies,
+    feedback: commands.feedback.Feedback,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*TimeCommands {
         const self = try allocator.create(TimeCommands);
-        self.* = .{ .deps = deps };
+        self.* = .{ .deps = deps, .feedback = try .init(allocator, .{ .commands = deps.commands, .players = deps.players, .chat = deps.chat }) };
         const root = try deps.commands.literal(.{ .name = "time", .description = "Set and query world time", .permission = &permission });
         _ = try root.add(self, commands.leaf(TimeCommands, Amount, .{
             .name = "set",
@@ -48,12 +49,12 @@ pub const TimeCommands = struct {
 
     fn set(self: *TimeCommands, context: commands.Context, args: Amount) !void {
         self.deps.time.set(args.time);
-        try self.feedback(context, args.time);
+        try self.announce(context, args.time);
     }
 
     fn add(self: *TimeCommands, context: commands.Context, args: Amount) !void {
         self.deps.time.set(self.deps.time.day_time +% args.time);
-        try self.feedback(context, @rem(self.deps.time.day_time, 24000));
+        try self.announce(context, @rem(self.deps.time.day_time, 24000));
     }
 
     fn query(self: *TimeCommands, context: commands.Context, args: Query) !void {
@@ -67,17 +68,9 @@ pub const TimeCommands = struct {
         context.reply(try std.fmt.bufPrint(&buffer, "The time is {d}", .{value}));
     }
 
-    fn feedback(self: *TimeCommands, context: commands.Context, value: i64) !void {
+    fn announce(self: *TimeCommands, context: commands.Context, value: i64) !void {
         var buffer: [64]u8 = undefined;
-        const message = try std.fmt.bufPrint(&buffer, "Set the time to {d}", .{value});
-        context.reply(message);
-        const sender = self.deps.players.find(context.sender) orelse return;
-        var notification: [128]u8 = undefined;
-        const broadcast = try std.fmt.bufPrint(&notification, "[{s}: {s}]", .{ sender.name[0..sender.name_len], message });
-        for (self.deps.players.records) |player| {
-            if (!player.inPlay() or player.uuid == context.sender or !self.deps.commands.permits(player.uuid, &permission)) continue;
-            self.deps.chat.system(player.handle.?, broadcast);
-        }
+        try self.feedback.success(context, &permission, try std.fmt.bufPrint(&buffer, "Set the time to {d}", .{value}));
     }
 
     fn parseSet(self: *TimeCommands, context: commands.Context, text: []const u8) commands.ParseError!i32 {

@@ -2,6 +2,7 @@ const std = @import("std");
 pub const wire = @import("wire.zig");
 pub const chat_commands = @import("chat_commands.zig");
 pub const dispatch = @import("dispatch.zig");
+pub const feedback = @import("feedback.zig");
 pub const operators = @import("operators.zig");
 pub const reload_commands = @import("reload_commands.zig");
 
