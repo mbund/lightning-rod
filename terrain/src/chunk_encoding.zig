@@ -140,6 +140,8 @@ pub const Workspace = struct {
     blocks: *const BlockProperties,
     mappings: []Mapping,
     current_mapping: ?*Mapping = null,
+    /// What clients are sent of the block entities of the column last prepared.
+    data: BlockEntityData = .{},
 
     pub fn init(allocator: std.mem.Allocator, packet_bytes: usize, protocols: []const sessions.Protocol, blocks: *const BlockProperties) !*Workspace {
         assert(packet_bytes > 0 and packet_bytes < 1 << 21);
@@ -180,6 +182,7 @@ pub const Workspace = struct {
         self.baked_generation = self.preparation;
         const sections = self.representation(chunk);
         try self.prepareSections(sections);
+        try self.readBlockEntityData(chunk, sections);
         return .{ .packet = .{ .chunk = chunk, .sections = sections, .maximum_size = self.maximumSize(chunk, sections.len), .preparation = self.preparation }, .owner = cache, .generation = cache.generation };
     }
 
@@ -225,7 +228,112 @@ pub const Workspace = struct {
         return .{ .chunk = chunk, .sections = sections, .maximum_size = self.maximumSize(chunk, sections.len), .preparation = self.preparation };
     }
 
+    /// Startup only: the store block entity data is read from as columns are prepared. Without one,
+    /// every block entity is sent empty.
+    pub fn readDataFrom(self: *Workspace, allocator: std.mem.Allocator, source: *chunks.Chunks) !void {
+        assert(self.data.source == null);
+        if (self.blocks.data_max == 0) return;
+        self.data = .{
+            .source = source,
+            // A column whose data a packet cannot hold cannot be sent at all.
+            .bytes = try allocator.alloc(u8, sessions.packet_bytes_max),
+            .spans = try allocator.alloc(BlockEntityData.Span, section_views.maximum_sections * 4096),
+        };
+    }
+
+    /// The column's block entities the packet lists, in its order, each with its state.
+    const EntityIterator = struct {
+        workspace: *Workspace,
+        chunk: Chunk,
+        sections: []const section_views.Section,
+        remaining: u32,
+        index: usize = 0,
+        at: usize = 0,
+
+        const Entity = struct { cell: u16, base: i32, state: u16 };
+
+        fn init(workspace: *Workspace, chunk: Chunk, sections: []const section_views.Section) EntityIterator {
+            const all: u32 = @truncate((@as(u64, 1) << @intCast(sections.len)) - 1);
+            return .{ .workspace = workspace, .chunk = chunk, .sections = sections, .remaining = chunk.disclosure & ~chunk.frontier & all };
+        }
+
+        fn next(self: *EntityIterator) ?Entity {
+            while (self.remaining != 0) {
+                const index = @ctz(self.remaining);
+                const summary = self.workspace.summaryAt(index);
+                const count: usize = summary.state.block_entities;
+                if (self.at < count) {
+                    const base = (self.chunk.minimum_section + @as(i32, @intCast(index))) * 16;
+                    defer self.at += 1;
+                    if (summary.baked) |baked| return .{
+                        .cell = std.mem.readInt(u16, baked.entities[self.at * 4 ..][0..2], .little),
+                        .state = std.mem.readInt(u16, baked.entities[self.at * 4 + 2 ..][0..2], .little),
+                        .base = base,
+                    };
+                    // A section filled with one state that carries a block entity.
+                    return .{ .cell = @intCast(self.at), .state = self.sections[index].view.uniform, .base = base };
+                }
+                self.remaining &= self.remaining - 1;
+                self.at = 0;
+            }
+            return null;
+        }
+    };
+
+    /// Reads what clients are sent of the block entities the packet lists, so it writes them as
+    /// they were when the column was prepared and reads nothing more as it is written.
+    fn readBlockEntityData(self: *Workspace, chunk: Chunk, sections: []const section_views.Section) !void {
+        const data = &self.data;
+        data.count = 0;
+        data.used = 0;
+        data.extra = 0;
+        data.overflowed = false;
+        const source = data.source orelse return;
+        var positions: [chunks.Chunks.block_entity_batch_max]chunks.Position = undefined;
+        var pending: usize = 0;
+        var entities: EntityIterator = .init(self, chunk, sections);
+        while (entities.next()) |entity| {
+            if (!self.blocks.carriesData(entity.state)) continue;
+            positions[pending] = .{ .x = chunk.x * 16 + entity.cell % 16, .y = entity.base + entity.cell / 256, .z = chunk.z * 16 + entity.cell / 16 % 16 };
+            pending += 1;
+            if (pending == positions.len) {
+                try self.readData(source, chunk.world, &positions);
+                pending = 0;
+            }
+        }
+        if (pending != 0) try self.readData(source, chunk.world, positions[0..pending]);
+    }
+
+    fn readData(self: *Workspace, source: *chunks.Chunks, world: u32, positions: []const chunks.Position) !void {
+        const data = &self.data;
+        if (data.overflowed) return;
+        var values: [chunks.Chunks.block_entity_batch_max]?[]const u8 = undefined;
+        var complete: [chunks.Chunks.block_entity_batch_max]bool = undefined;
+        var output: records.PackedRead = .{ .bytes = data.bytes[data.used..], .values = values[0..positions.len], .complete = complete[0..positions.len] };
+        source.blockEntities(world, positions, &output) catch |err| switch (err) {
+            error.BufferTooSmall => {
+                data.overflowed = true;
+                return;
+            },
+            else => return err,
+        };
+        for (values[0..positions.len], complete[0..positions.len]) |value, whole| {
+            if (!whole) {
+                data.overflowed = true;
+                return;
+            }
+            const bytes = value orelse &.{};
+            data.spans[data.count] = .{ .offset = @intCast(if (bytes.len == 0) 0 else bytes.ptr - data.bytes.ptr), .length = @intCast(bytes.len) };
+            data.count += 1;
+            // In place of the empty compound written for one without.
+            data.extra += bytes.len -| empty_compound.len;
+        }
+        data.used += output.used;
+    }
+
     fn maximumSize(self: *const Workspace, chunk: Chunk, section_count: usize) usize {
+        // More than a packet holds: too large to send, as such a column is in vanilla.
+        if (self.data.overflowed) return std.math.maxInt(usize);
         var light = chunk.light;
         light.disclosure &= chunk.disclosure;
         var length: usize = 5 + 8 + 2 * (5 + 5 + chunks.Prepared.Heightmap.wordCount(section_count) * 8) + 3 + 5 + light.encodedSize();
@@ -239,6 +347,7 @@ pub const Workspace = struct {
             length += 1 + 5 + 64 * 4;
             length += @as(usize, summary.block_entities) * (1 + 2 + 5 + 2);
         }
+        length += self.data.extra;
         return length;
     }
 
@@ -1045,43 +1154,51 @@ fn writeSections(stream: *deflate.fragments.Stream, registry: packets.Registry, 
     }
 }
 
-/// The block entities of the disclosed sections, from their summaries.
+/// The block entities of the disclosed sections, from their summaries, each with what clients are
+/// sent of it as it was read when the column was prepared.
 fn writeSectionEntities(writer: *std.Io.Writer, prepared: *const Prepared, protocol: *const sessions.Protocol, mapping: *Workspace.Mapping) !void {
     const chunk = prepared.chunk;
     const workspace = chunk.workspace;
-    const all: u32 = @truncate((@as(u64, 1) << @intCast(prepared.sections.len)) - 1);
-    const selection = chunk.disclosure & ~chunk.frontier & all;
     var count: i32 = 0;
-    var remaining = selection;
-    while (remaining != 0) : (remaining &= remaining - 1) count += workspace.summaryAt(@ctz(remaining)).state.block_entities;
+    var counting: Workspace.EntityIterator = .init(workspace, chunk, prepared.sections);
+    while (counting.next()) |_| count += 1;
     try varint(writer, count);
-    remaining = selection;
-    while (remaining != 0) : (remaining &= remaining - 1) {
-        const index = @ctz(remaining);
-        const summary = workspace.summaryAt(index);
-        if (summary.state.block_entities == 0) continue;
-        const base = (chunk.minimum_section + @as(i32, @intCast(index))) * 16;
-        if (summary.baked) |baked| {
-            for (0..baked.entities.len / 4) |entity| {
-                const cell = std.mem.readInt(u16, baked.entities[entity * 4 ..][0..2], .little);
-                const state = std.mem.readInt(u16, baked.entities[entity * 4 + 2 ..][0..2], .little);
-                try writeEntity(writer, cell, base, try mapping.blockEntity(protocol, workspace.blocks, state));
-            }
-        } else {
-            // A section filled with one state that carries a block entity.
-            const state = prepared.sections[index].view.uniform;
-            const kind = try mapping.blockEntity(protocol, workspace.blocks, state);
-            for (0..4096) |cell| try writeEntity(writer, @intCast(cell), base, kind);
+    const data = &workspace.data;
+    var read: usize = 0;
+    var entities: Workspace.EntityIterator = .init(workspace, chunk, prepared.sections);
+    while (entities.next()) |entity| {
+        var tag: []const u8 = &empty_compound;
+        if (data.source != null and workspace.blocks.carriesData(entity.state)) {
+            const span = data.spans[read];
+            read += 1;
+            if (span.length != 0) tag = data.bytes[span.offset..][0..span.length];
         }
+        try writer.writeByte(@intCast(((entity.cell % 16) << 4) | ((entity.cell / 16) % 16)));
+        try writer.writeInt(i16, @intCast(entity.base + @as(i32, entity.cell / 256)), .big);
+        try varint(writer, try mapping.blockEntity(protocol, workspace.blocks, entity.state));
+        try writer.writeAll(tag);
     }
+    assert(read == data.count);
 }
 
-fn writeEntity(writer: *std.Io.Writer, cell: u16, base: i32, kind: i32) !void {
-    try writer.writeByte(@intCast(((cell % 16) << 4) | ((cell / 16) % 16)));
-    try writer.writeInt(i16, @intCast(base + @as(i32, cell / 256)), .big);
-    try varint(writer, kind);
-    try writer.writeAll(&.{ 10, 0 });
-}
+const empty_compound = [_]u8{ 10, 0 };
+
+/// What clients are sent of the block entities of the column last prepared, read from the store as
+/// it was prepared: for each that carries data, in the order the packet lists them, where its bytes
+/// are, none for one without.
+const BlockEntityData = struct {
+    const Span = struct { offset: u32, length: u32 };
+
+    source: ?*chunks.Chunks = null,
+    bytes: []u8 = &.{},
+    used: usize = 0,
+    spans: []Span = &.{},
+    count: usize = 0,
+    /// Bytes past the empty compounds they are in place of.
+    extra: usize = 0,
+    /// More than a packet holds: the column cannot be sent.
+    overflowed: bool = false,
+};
 
 /// A baked section as every protocol sends it: the header coded as it is written, then the
 /// words as the frame holds them. Only a direct section writes words of its own, since they
@@ -2417,4 +2534,92 @@ test "runs of alike sections compress once and decode to the run" {
     }
     const long: [17]u8 = @splat(1);
     try std.testing.expectEqual(null, runs.get(&baker, &long, 2));
+}
+
+test "deliveries carry the block entity data stored as the column was prepared, exactly as large as it" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_bytes: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/data", .{directory.sub_path});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry_metrics = try metrics.Registry.init(allocator, io, .{ .enabled = false });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    defer store.deinit();
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 2 }, .{ .metrics = &registry_metrics, .storage = try store.openSpace(chunks.Chunks.id), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    var selected = try protocol_set.Default.init(allocator);
+    defer selected.deinit(allocator);
+    // Chests carry data here.
+    const blocks = try testBlocks(allocator);
+    const types = [_]BlockProperties.EntityType{ .{ .name = "minecraft:chest", .data_max = 64 }, .{ .name = "minecraft:furnace" } };
+    blocks.* = .init(blocks.light, blocks.entities, &types);
+    const plain = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
+    const carrying = try Workspace.init(allocator, 1 << 20, &selected.values, blocks);
+    try carrying.readDataFrom(allocator, terrain);
+    var catalog = try Workspace.initDeliveryCatalog(allocator, &selected.values);
+    const cache = try delivery_cache.Workspace.init(allocator);
+    var requests: [protocol_set.implementations.len]delivery_cache.Request = undefined;
+    for (selected.values, &requests) |definition, *request| request.* = .{ .column = .{ .world = 2, .x = -2, .z = 3 }, .protocol = definition.number };
+    _ = try cache.begin(&catalog, &requests);
+    defer cache.cancel();
+    const baker = try chunks.Prepared.Baker.init(allocator);
+    const chest: u16 = @intCast(game_data.registry.block_chest_default_state);
+    const materials = [_]u16{ @intCast(game_data.registry.block_stone_default_state), @intCast(game_data.registry.block_water_default_state), chest };
+    for (&baker.states, 0..) |*state, index| state.* = materials[index % materials.len];
+    const plains: u16 = @intCast(game_data.registry.biomeId("minecraft:plains").?);
+    var frame_writer = try chunks.Light.Workspace.init(allocator);
+    defer frame_writer.deinit();
+    frame_writer.begin(.{ .rules = @splat(5), .minimum = -4, .count = 2, .skylight = true, .coverage = 3, .revisions = @splat(0), .biomes = .{ 0, 0, 0, 0, 3, 0, 0, 0, 0 }, .uniform = 2 });
+    frame_writer.biome(&@as([64]u16, @splat(plains)));
+    frame_writer.biome(&@as([64]u16, @splat(plains)));
+    const baked = try baker.encode(carrying.properties, frame_writer.terrainSection());
+    frame_writer.commitTerrain(baked.section.len);
+    _ = frame_writer.terrainSection();
+    frame_writer.commitUniformTerrain(0);
+    try frame_writer.heightmap(&@as([256]u16, @splat(16)));
+    for (0..8) |index| {
+        @memset(frame_writer.section(), if (index < 4) 0 else 255);
+        try frame_writer.commitSection();
+    }
+    const view = try frame_writer.decode(try frame_writer.finish());
+    // Two of the chests, the first and one past a read batch, have data: a compound with a marker.
+    const cells = [_]u16{ 2, 2 + 3 * 300 };
+    const tags = [_][]const u8{ &.{ 10, 1, 0, 1, 'a', 7, 0 }, &.{ 10, 3, 0, 1, 'b', 0, 1, 'Z', 0 } };
+    for (cells, tags) |cell_value, tag| {
+        const cell: i32 = cell_value;
+        const position: chunks.Position = .{ .x = -2 * 16 + @rem(cell, 16), .y = -4 * 16 + @divTrunc(cell, 256), .z = 3 * 16 + @rem(@divTrunc(cell, 16), 16) };
+        try terrain.setBlockEntities(2, &.{.{ .position = position, .state = chest, .bytes = tag }});
+    }
+    const reference_bytes = try allocator.alloc(u8, 1 << 20);
+    const output = try allocator.alloc(u8, 1 << 20);
+    const inflated = try allocator.alloc(u8, 1 << 20);
+    const expected = try allocator.alloc(u8, 1 << 20);
+    var decoder = try deflate.Decoder.init(allocator);
+    defer decoder.deinit();
+    const Version = protocol_set.implementations[0];
+    const definition = &selected.values[0];
+    const registry = packets.Registry.forVersion(Version);
+    var chunk: Chunk = .{ .world = 2, .x = -2, .z = 3, .minimum_section = -4, .sections = .{ .baked = .{ .view = &view } }, .biome = plains, .workspace = plain, .light = .{ .source = .{ .stored = &view }, .count = 4, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 3 } };
+    const without = try plain.prepareDelivery(cache, chunk);
+    const reference = try decoder.decode(try sessions.packet_api.encode(Version, write_delivery, reference_bytes, .{ registry, &without, definition }), expected);
+    chunk.workspace = carrying;
+    const prepared = try carrying.prepareDelivery(cache, chunk);
+    try std.testing.expectEqual(@as(usize, 4096 / 3), carrying.data.count);
+    try std.testing.expectEqual(without.maximumSize() + tags[0].len - 2 + tags[1].len - 2, prepared.maximumSize());
+    const packet = try decoder.decode(try sessions.packet_api.encode(Version, write_delivery, output, .{ registry, &prepared, definition }), inflated);
+    try std.testing.expectEqual(reference.len + tags[0].len - 2 + tags[1].len - 2, packet.len);
+    for (tags) |tag| try std.testing.expect(std.mem.indexOf(u8, packet, tag) != null);
+    // Written again, as for a player of another protocol, it is the same.
+    const again = try decoder.decode(try sessions.packet_api.encode(Version, write_delivery, output, .{ registry, &prepared, definition }), inflated);
+    try std.testing.expectEqual(packet.len, again.len);
+
+    // A column whose data no packet holds cannot be sent at all.
+    var huge: [64]u8 = @splat(1);
+    huge[0] = 10;
+    carrying.data.bytes = carrying.data.bytes[0..70];
+    try terrain.setBlockEntities(2, &.{.{ .position = .{ .x = -2 * 16 + 5, .y = -4 * 16, .z = 3 * 16 }, .state = chest, .bytes = &huge }});
+    const refused = try carrying.prepareDelivery(cache, chunk);
+    try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), refused.maximumSize());
 }

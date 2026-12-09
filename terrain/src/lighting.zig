@@ -680,7 +680,7 @@ pub const Lighting = struct {
             .hull = hull,
             .tiles = undefined,
             .config = config,
-            .rules = rulesHash(registry),
+            .rules = undefined,
             .stored_workspace = try chunks.Light.Workspace.init(allocator),
             .tile_workspace = try chunks.Light.Workspace.init(allocator),
             .terrain_baker = try chunks.Prepared.Baker.init(allocator),
@@ -693,6 +693,7 @@ pub const Lighting = struct {
             .stored_misses = try deps.metrics.counter(.{ .name = "lighting.stored.misses", .description = "Chunk deliveries requiring lighting reconstruction" }),
             .kept_frames = try deps.metrics.counter(.{ .name = "lighting.tile.kept", .description = "Frames kept for the columns of prepared tiles" }),
         };
+        self.rules = rulesHash(registry, self.terrain_properties);
         self.tiles = try Workspace.init(allocator, client, registry);
         self.fallback_watch = self.stored_watch;
         for (&self.prepared) |*entry| entry.* = .{
@@ -712,7 +713,7 @@ pub const Lighting = struct {
     }
 
     fn definitionsChanged(self: *Lighting) void {
-        self.rules = rulesHash(self.deps.blocks.light);
+        self.rules = rulesHash(self.deps.blocks.light, self.terrain_properties);
         self.stored_region = null;
         self.stored_view = null;
         for (&self.prepared) |*entry| entry.region = null;
@@ -727,7 +728,7 @@ pub const Lighting = struct {
         memory.sink = sink;
     }
 
-    fn rulesHash(registry: lighting.Registry) [32]u8 {
+    fn rulesHash(registry: lighting.Registry, terrain_properties: []const u8) [32]u8 {
         var hash = std.crypto.hash.Blake3.init(.{});
         var version: [20]u8 = undefined;
         std.mem.writeInt(u32, version[0..4], chunks.Light.algorithm_version, .little);
@@ -743,6 +744,8 @@ pub const Lighting = struct {
             hash.update(&bytes);
         }
         hash.update(registry.occlusion);
+        // Frames list the block entities of their states, and keep what is solid.
+        hash.update(terrain_properties);
         // Frames hold terrain with hidden blocks replaced.
         hash.update("lightning_rod:hull:1");
         var result: [32]u8 = undefined;

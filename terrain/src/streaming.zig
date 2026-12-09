@@ -1133,6 +1133,7 @@ pub const Streaming = struct {
         @memset(self.visibility.streams, .{});
         @memset(self.sources, .{});
         @memset(self.visibility.sent, 0);
+        try self.encoding.readDataFrom(allocator, deps.chunks);
         try deps.chunks.observe(chunks.Observer.init(self, blocksChanged));
         @memset(self.light_fresh, false);
         @memset(self.urgent_waits, null);
