@@ -16,6 +16,18 @@ const BlockActions = @import("block_actions.zig").BlockActions;
 const BlockLoot = @import("block_loot.zig").BlockLoot;
 const placement = @import("placement.zig");
 const fluids = @import("fluids.zig");
+const sign_text = @import("sign_text.zig");
+const nbt = @import("nbt");
+const sessions = @import("sessions");
+const commands = @import("commands");
+const inventories = @import("inventories");
+const wire_1_21_5 = @import("wire_1_21_5");
+const wire_26_3 = @import("wire_26_3");
+const Input = @import("players").input.Input;
+const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
+const Items = @import("vanilla_items").items.Items;
+const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
+const BlockChanges = @import("terrain").block_changes.BlockChanges;
 
 const assert = std.debug.assert;
 
@@ -44,11 +56,11 @@ pub const Direction = enum(u3) {
     east,
 
     pub fn opposite(self: Direction) Direction {
-        return @enumFromInt(@intFromEnum(self) ^ 1);
+        return @fromBackingInt(@intCast(@backingInt(self) ^ 1));
     }
 
     pub fn horizontal(self: Direction) bool {
-        return @intFromEnum(self) >= 2;
+        return @backingInt(self) >= 2;
     }
 
     pub fn axis(self: Direction) u2 {
@@ -135,7 +147,7 @@ pub const Info = packed struct(u16) {
 
     pub fn facing(self: Info) Direction {
         assert(self.kind == .wall or self.kind == .wall_hanging);
-        return @enumFromInt(self.turn);
+        return @fromBackingInt(@intCast(self.turn));
     }
 };
 
@@ -173,10 +185,10 @@ pub const Layout = struct {
             for (horizontals) |direction| for (0..2) |water| {
                 const wall = try lookup(&buffer, "minecraft:{s}_wall_sign[facing={s},waterlogged={}]", .{ wood, direction.name(), water != 0 });
                 const hanging = try lookup(&buffer, "minecraft:{s}_wall_hanging_sign[facing={s},waterlogged={}]", .{ wood, direction.name(), water != 0 });
-                self.wall[w][@intFromEnum(direction)][water] = wall;
-                self.wall_hanging[w][@intFromEnum(direction)][water] = hanging;
-                states[count] = .{ .state = wall, .info = .{ .wood = @intCast(w), .kind = .wall, .turn = @intFromEnum(direction), .attached = false, .waterlogged = water != 0 } };
-                states[count + 1] = .{ .state = hanging, .info = .{ .wood = @intCast(w), .kind = .wall_hanging, .turn = @intFromEnum(direction), .attached = false, .waterlogged = water != 0 } };
+                self.wall[w][@backingInt(direction)][water] = wall;
+                self.wall_hanging[w][@backingInt(direction)][water] = hanging;
+                states[count] = .{ .state = wall, .info = .{ .wood = @intCast(w), .kind = .wall, .turn = @backingInt(direction), .attached = false, .waterlogged = water != 0 } };
+                states[count + 1] = .{ .state = hanging, .info = .{ .wood = @intCast(w), .kind = .wall_hanging, .turn = @backingInt(direction), .attached = false, .waterlogged = water != 0 } };
                 count += 2;
             };
         }
@@ -347,13 +359,40 @@ pub const Signs = struct {
         players: *Players,
         player_states: *PlayerStates,
         loot: *BlockLoot,
+        input: *Input,
+        blocks: *BlockChanges,
+        held_items: *HeldItems,
+        items: *Items,
+        attributes: *EquipmentAttributes,
+        commands: *commands.Commands,
     };
+
+    /// SignBlockEntity.playerWhoMayEdit, kept by player: a vanilla client edits one sign at a
+    /// time, and sends its text when the editor closes.
+    const Editor = struct { generation: u32, world: u32, position: chunks.Position };
+
+    /// What a sign item, honeycomb, ink or dye does to a sign: SignApplicator.
+    const Applicator = union(enum) { dye: sign_text.Color, glow, ink, wax };
 
     deps: Dependencies,
     layout: Layout,
     effects: Effects,
     air: u16,
     water: u16,
+    /// Level.threadSafeRandom, which seeds the sounds signs make.
+    sound_seeds: std.Random.DefaultPrng,
+    editors: []?Editor,
+    /// How many editors are open, so that no tick looks at them while none are.
+    open: usize = 0,
+    /// The dyes in DyeColor order, then glow ink, ink and honeycomb.
+    applicators: [16 + 3]u32,
+    hanging_items: [woods.len]u32,
+    /// Scratch for one sign at a time: what it holds, its lines as typed, and what it is sent as.
+    frames: []nbt.Frame,
+    stored: []u8,
+    lines: *[4][sign_text.line_max]u8,
+    encoded: *[sign_text.data_max]u8,
+    stripped: *[sign_text.typed_max * 3]u8,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Signs {
         const self = try allocator.create(Signs);
@@ -363,7 +402,26 @@ pub const Signs = struct {
             .effects = try .init(allocator, deps.players),
             .air = @intCast(game_data.registry.blockStateId("minecraft:air").?),
             .water = @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?),
+            .sound_seeds = .init(0x7369676e),
+            .editors = try allocator.alloc(?Editor, deps.players.records.len),
+            .applicators = undefined,
+            .hanging_items = undefined,
+            .frames = try allocator.alloc(nbt.Frame, sign_text.frames_max),
+            .stored = try allocator.alloc(u8, sign_text.data_max),
+            .lines = try allocator.create([4][sign_text.line_max]u8),
+            .encoded = try allocator.create([sign_text.data_max]u8),
+            .stripped = try allocator.create([sign_text.typed_max * 3]u8),
         };
+        @memset(self.editors, null);
+        var name: [64]u8 = undefined;
+        for (self.applicators[0..16], 0..) |*item, colour| {
+            const dye = try std.fmt.bufPrint(&name, "minecraft:{s}_dye", .{@tagName(@as(sign_text.Color, @fromBackingInt(@intCast(colour))))});
+            item.* = @intCast(game_data.registry.itemId(dye) orelse return error.UnknownItem);
+        }
+        for (self.applicators[16..], [_][]const u8{ "minecraft:glow_ink_sac", "minecraft:ink_sac", "minecraft:honeycomb" }) |*item, applicator|
+            item.* = @intCast(game_data.registry.itemId(applicator) orelse return error.UnknownItem);
+        for (&self.hanging_items, woods) |*item, wood|
+            item.* = @intCast(game_data.registry.itemId(try std.fmt.bufPrint(&name, "minecraft:{s}_hanging_sign", .{wood})) orelse return error.UnknownItem);
         var runs: [8][2]u16 = undefined;
         for (self.layout.runs(&runs)) |run| {
             try deps.actions.register(BlockActions.Handler.init(self, run[0], run[1], apply));
@@ -373,14 +431,290 @@ pub const Signs = struct {
                 try deps.world_blocks.on(.shape, &.{@intCast(state)}, .init(Signs, self, shape));
             }
         }
+        try deps.input.on(.sign_update, self, .{ onUpdate, onUpdateSlot });
         return self;
     }
 
     fn apply(self: *Signs, request: BlockActions.Request) !BlockActions.Result {
         return switch (request.action) {
             .place => self.place(request),
-            .use, .remove => .pass,
+            .use => self.use(request),
+            .remove => .pass,
         };
+    }
+
+    /// SignBlockEntity.tick: an editor goes when its player is gone from the sign's world, or
+    /// too far to reach it, Player.canInteractWithBlock with four blocks more.
+    pub fn tick(self: *Signs) !void {
+        if (self.open == 0) return;
+        for (self.editors, 0..) |slot, index| {
+            const editor = slot orelse continue;
+            const player = &self.deps.players.records[index];
+            if (!present(player, editor) or !try self.reaches(player, editor.position, 4)) self.close(index);
+        }
+    }
+
+    fn close(self: *Signs, index: usize) void {
+        assert(self.editors[index] != null);
+        self.editors[index] = null;
+        self.open -= 1;
+    }
+
+    fn present(player: *const Players.Player, editor: Editor) bool {
+        const handle = player.handle orelse return false;
+        return handle.generation == editor.generation and player.inPlay() and player.world == editor.world;
+    }
+
+    /// Player.canInteractWithBlock: the block's box nearer the eyes than the reach and `more`.
+    fn reaches(self: *Signs, player: *const Players.Player, position: chunks.Position, more: f64) !bool {
+        const creative = self.deps.player_states.of(player).gamemode == .creative;
+        // Player.blockInteractionRange, with creative's half block more.
+        const reach = try self.deps.attributes.value(player.handle.?.index, "minecraft:block_interaction_range") + @as(f64, if (creative) 0.5 else 0) + more;
+        const eye: [3]f64 = .{ player.position.x, player.position.y + @as(f64, @as(f32, if (player.flags.sneaking) 1.27 else 1.62)), player.position.z };
+        const low: [3]f64 = .{ @floatFromInt(position.x), @floatFromInt(position.y), @floatFromInt(position.z) };
+        var distance: f64 = 0;
+        for (eye, low) |at, start| {
+            const outside = @max(start - at, at - (start + 1), 0);
+            distance += outside * outside;
+        }
+        return distance < reach * reach;
+    }
+
+    /// Whether another player may edit the sign: otherPlayerIsEditingSign.
+    fn otherEditing(self: *Signs, player: *const Players.Player, position: chunks.Position) bool {
+        for (self.editors, 0..) |slot, index| {
+            const editor = slot orelse continue;
+            if (index == player.handle.?.index) continue;
+            if (editor.world == player.world and std.meta.eql(editor.position, position)) return true;
+        }
+        return false;
+    }
+
+    /// SignBlock.openTextEdit: the player may edit the sign, which no other may then, and is sent
+    /// the block before the editor opens on it.
+    fn openEditor(self: *Signs, player: *const Players.Player, position: chunks.Position, front: bool) !void {
+        const handle = player.handle.?;
+        for (self.editors, 0..) |slot, index| if (slot) |editor| {
+            if (editor.world == player.world and std.meta.eql(editor.position, position)) self.close(index);
+        };
+        if (self.editors[handle.index] == null) self.open += 1;
+        self.editors[handle.index] = .{ .generation = handle.generation, .world = player.world, .position = position };
+        try self.deps.blocks.sendNow(&.{.{ .player = player, .position = position }});
+        self.deps.players.deps.packets.sendPacket(.{ writeOpenEditor, writeOpenEditorSlot }, player.protocol, handle, .{ position, front }, 16) catch |err| switch (err) {
+            error.Closed => return,
+            else => return err,
+        };
+    }
+
+    fn writeOpenEditor(packet: wire_1_21_5.play.toClient.packet_open_sign_editor.Writer, position: chunks.Position, front: bool) ![]u8 {
+        return (try (try packet.pos(.{ .x = position.x, .y = @intCast(position.y), .z = position.z })).isFrontText(front)).finish();
+    }
+
+    /// From 26.3 the side is a SignTextSlot: back 0, front 1.
+    fn writeOpenEditorSlot(packet: wire_26_3.play.toClient.packet_open_sign_editor.Writer, position: chunks.Position, front: bool) ![]u8 {
+        return (try (try packet.pos(.{ .x = position.x, .y = @intCast(position.y), .z = position.z })).slot(@intFromBool(front))).finish();
+    }
+
+    /// The sign at a position as it was last sent clients, blank where it was never written.
+    /// Its lines borrow the plugin's scratch until the next read.
+    fn readSign(self: *Signs, world: u32, position: chunks.Position) !sign_text.Sign {
+        var values: [1]?[]const u8 = undefined;
+        var complete: [1]bool = undefined;
+        var output: chunks.Chunks.DataRead = .{ .bytes = self.stored, .values = &values, .complete = &complete };
+        try self.deps.world_blocks.data(world, &.{position}, &output);
+        assert(complete[0]);
+        return sign_text.Sign.decode(values[0] orelse return .{}, self.frames);
+    }
+
+    fn writeSign(self: *Signs, world: u32, position: chunks.Position, sign: *const sign_text.Sign) !void {
+        const bytes = try sign.encode(self.encoded);
+        try self.deps.world_blocks.setData(world, &.{.{ .position = position, .bytes = bytes }});
+    }
+
+    /// SignBlockEntity.isFacingFrontText: the player on the side the sign faces, by the centre of
+    /// its hitbox.
+    fn facesFront(value: Info, position: chunks.Position, player: *const Players.Player) bool {
+        const centre: [2]f64 = if (value.kind == .wall) centre: {
+            const step_of = value.facing().step();
+            break :centre .{ 0.5 - 0.4375 * @as(f64, @floatFromInt(step_of[0])), 0.5 - 0.4375 * @as(f64, @floatFromInt(step_of[2])) };
+        } else .{ 0.5, 0.5 };
+        const dx = player.position.x - (@as(f64, @floatFromInt(position.x)) + centre[0]);
+        const dz = player.position.z - (@as(f64, @floatFromInt(position.z)) + centre[1]);
+        const angle = @as(f32, @floatCast(mth.atan2(dz, dx) * 57.2957763671875)) - 90;
+        return @abs(mth.degreesDifference(yawOf(value), angle)) <= 90;
+    }
+
+    /// SignBlock.getYRotationDegrees.
+    fn yawOf(value: Info) f32 {
+        return switch (value.kind) {
+            .standing, .ceiling => rotation: {
+                const degrees = @as(f32, @floatFromInt(value.turn)) * 22.5;
+                break :rotation if (degrees >= 180) degrees - 360 else degrees;
+            },
+            .wall, .wall_hanging => @as(f32, @floatFromInt(value.facing().horizontalIndex())) * 90,
+        };
+    }
+
+    fn applicatorOf(self: *Signs, held: ?inventories.Stack) !?Applicator {
+        const stack = held orelse return null;
+        const kind = try self.deps.items.kind(stack);
+        for (self.applicators, 0..) |item, index| if (item == kind) return switch (index) {
+            0...15 => .{ .dye = @fromBackingInt(@intCast(index)) },
+            16 => .glow,
+            17 => .ink,
+            18 => .wax,
+            else => unreachable,
+        };
+        return null;
+    }
+
+    fn holdsHangingSign(self: *Signs, held: ?inventories.Stack) !bool {
+        const stack = held orelse return false;
+        const kind = try self.deps.items.kind(stack);
+        return std.mem.indexOfScalar(u32, &self.hanging_items, kind) != null;
+    }
+
+    /// SignBlock.useItemOn, then useWithoutItem for the main hand, which ServerPlayerGameMode
+    /// tries when the item gives way.
+    fn use(self: *Signs, request: BlockActions.Request) !BlockActions.Result {
+        const hit = request.hit orelse return .pass;
+        const player = request.player;
+        const gamemode = self.deps.player_states.of(player).gamemode;
+        // A spectator opens what has a menu, and a sign has none.
+        if (gamemode == .spectator) return .pass;
+        const may_build = gamemode == .survival or gamemode == .creative;
+        const world = player.world;
+        const position = request.position;
+        const value = self.layout.info(request.state).?;
+        var sign = try self.readSign(world, position);
+        const front = facesFront(value, position, player);
+        // CeilingHangingSignBlock and WallHangingSignBlock: a hanging sign held under one, or to
+        // its side, hangs from it, unless the sign runs commands.
+        if (value.kind.hanging() and try self.holdsHangingSign(request.held)) {
+            const face: Direction = @fromBackingInt(@intCast(@as(u3, @intCast(hit.face))));
+            const chains = if (value.kind == .ceiling) face == .down else face.axis() != value.facing().axis();
+            if (chains and !(sign.waxed and sign.side(front).runsCommands())) return .pass;
+        }
+        if (try self.applicatorOf(request.held)) |applied| if (may_build and !sign.waxed and !self.otherEditing(player, position)) {
+            if (try self.applyTo(&sign, front, applied, world, position)) {
+                _ = try self.runCommands(&sign, front, player);
+                try self.deps.held_items.consume(player, if (hit.hand == 0) .main else .off);
+                return .applied;
+            }
+        };
+        if (hit.hand != 0) return .pass;
+        const ran = try self.runCommands(&sign, front, player);
+        if (sign.waxed) {
+            const sound = if (value.kind.hanging()) "minecraft:block.hanging_sign.waxed_interact_fail" else "minecraft:block.sign.waxed_interact_fail";
+            self.effects.blockSound(world, position, sound, .blocks, 1, 1, @bitCast(self.sound_seeds.next()), null);
+            return .applied;
+        }
+        if (ran) return .applied;
+        if (!self.otherEditing(player, position) and may_build and sign.side(front).editable()) {
+            try self.openEditor(player, position, front);
+            return .applied;
+        }
+        return .pass;
+    }
+
+    /// SignApplicator.canApplyToSign and tryApplyToSign: whether the sign changed, as it is then
+    /// stored and heard.
+    fn applyTo(self: *Signs, sign: *sign_text.Sign, front: bool, applied: Applicator, world: u32, position: chunks.Position) !bool {
+        const side = sign.side(front);
+        // Honeycomb waxes a blank sign, and the others want something written.
+        if (applied != .wax and !side.hasMessage()) return false;
+        const sound: ?[]const u8 = switch (applied) {
+            .dye => |colour| dye: {
+                if (side.color == colour) return false;
+                side.color = colour;
+                break :dye "minecraft:item.dye.use";
+            },
+            .glow => glow: {
+                if (side.glowing) return false;
+                side.glowing = true;
+                break :glow "minecraft:item.glow_ink_sac.use";
+            },
+            .ink => ink: {
+                if (!side.glowing) return false;
+                side.glowing = false;
+                break :ink "minecraft:item.ink_sac.use";
+            },
+            .wax => wax: {
+                if (sign.waxed) return false;
+                sign.waxed = true;
+                break :wax null;
+            },
+        };
+        try self.writeSign(world, position, sign);
+        if (sound) |name| {
+            self.effects.blockSound(world, position, name, .blocks, 1, 1, @bitCast(self.sound_seeds.next()), null);
+        } else {
+            self.effects.worldEvent(world, position, 3003, 0);
+        }
+        return true;
+    }
+
+    /// SignBlockEntity.executeClickCommandsIfPresent: each line's command, as the player sent it,
+    /// with what it answers heard by no one. Whether any ran.
+    fn runCommands(self: *Signs, sign: *const sign_text.Sign, front: bool, player: *const Players.Player) !bool {
+        const side = if (front) &sign.front else &sign.back;
+        var ran = false;
+        for (side.lines) |line| {
+            const command = try line.clickCommand(self.frames) orelse continue;
+            // Commands.performPrefixedCommand.
+            const input = if (std.mem.startsWith(u8, command, "/")) command[1..] else command;
+            try self.deps.commands.execute(.{ .sender = player.uuid, .output = commands.Reply.init(self, discard) }, input);
+            ran = true;
+        }
+        return ran;
+    }
+
+    fn discard(_: *Signs, _: []const u8) void {}
+
+    /// ServerGamePacketListenerImpl.handleSignUpdate and SignBlockEntity.updateSignText: the
+    /// player the sign waits on writes each line as a literal in the style the line had, its
+    /// formatting codes stripped.
+    fn onUpdate(self: *Signs, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_sign_update.Reader) !void {
+        const location, const a = body.pos() catch return error.InvalidPacket;
+        const front, const b = a.isFrontText() catch return error.InvalidPacket;
+        const first, const c = b.lines() catch return error.InvalidPacket;
+        const second, const d = c.lines2() catch return error.InvalidPacket;
+        const third, const e = d.lines3() catch return error.InvalidPacket;
+        const fourth, const done = e.lines4() catch return error.InvalidPacket;
+        done.finish() catch return error.InvalidPacket;
+        try self.update(handle, .{ .x = location.x, .y = location.y, .z = location.z }, front, .{ first, second, third, fourth });
+    }
+
+    /// From 26.3 the side comes last, a SignTextSlot, whose ids past the two read as the back.
+    fn onUpdateSlot(self: *Signs, handle: sessions.Handle, body: wire_26_3.play.toServer.packet_sign_update.Reader) !void {
+        const location, const a = body.pos() catch return error.InvalidPacket;
+        const first, const b = a.lines() catch return error.InvalidPacket;
+        const second, const c = b.lines2() catch return error.InvalidPacket;
+        const third, const d = c.lines3() catch return error.InvalidPacket;
+        const fourth, const e = d.lines4() catch return error.InvalidPacket;
+        const slot, const done = e.slot() catch return error.InvalidPacket;
+        done.finish() catch return error.InvalidPacket;
+        try self.update(handle, .{ .x = location.x, .y = location.y, .z = location.z }, slot == 1, .{ first, second, third, fourth });
+    }
+
+    fn update(self: *Signs, handle: sessions.Handle, position: chunks.Position, front: bool, typed: [4][]const u8) !void {
+        // FriendlyByteBuf.readUtf(384).
+        for (typed) |line| if (!sign_text.typed(line)) return error.InvalidPacket;
+        const player = &self.deps.players.records[handle.index];
+        if (!player.inPlay()) return;
+        // Only the sign the player may edit, which the tick keeps within reach, and so loaded:
+        // Level.hasChunkAt holds.
+        const editor = self.editors[handle.index] orelse return;
+        if (editor.world != player.world or !std.meta.eql(editor.position, position)) return;
+        if (self.layout.info((try self.deps.world_blocks.read(1, player.world, .{position}))[0]) == null) return;
+        var sign = try self.readSign(player.world, position);
+        if (sign.waxed) return;
+        const side = sign.side(front);
+        for (&side.lines, typed, self.lines) |*line, text, *output| {
+            line.* = try sign_text.literal(line.*, sign_text.stripFormatting(text, self.stripped), output, self.frames);
+        }
+        self.close(handle.index);
+        try self.writeSign(player.world, position, &sign);
     }
 
     fn read(self: *Signs, world: u32, position: chunks.Position, direction: Direction) !u16 {
@@ -424,7 +758,7 @@ pub const Signs = struct {
         const world = request.player.world;
         const position = request.position;
         const rotation = request.player.rotation;
-        const face: Direction = @enumFromInt(@as(u3, @intCast(hit.face)));
+        const face: Direction = @fromBackingInt(@intCast(@as(u3, @intCast(hit.face))));
         const replace_clicked = position.x == hit.position.x and position.y == hit.position.y and position.z == hit.position.z;
         const directions = nearestLooking(rotation.yaw, rotation.pitch, face, replace_clicked);
         const hanging = item_info.kind == .ceiling;
@@ -441,6 +775,8 @@ pub const Signs = struct {
         const state = self.layout.stateOf(chosen);
         if (placement.obstructed(self.deps.players, self.deps.player_states, world, position, state)) return .denied;
         try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = state }}, .{});
+        // SignItem.updateCustomBlockEntityTag: the one who placed it writes its front.
+        try self.openEditor(request.player, position, true);
         return .applied;
     }
 
@@ -452,7 +788,7 @@ pub const Signs = struct {
             if (hanging and direction.axis() == face.axis()) continue;
             var candidate = base;
             candidate.kind = if (hanging) .wall_hanging else .wall;
-            candidate.turn = @intFromEnum(direction.opposite());
+            candidate.turn = @backingInt(direction.opposite());
             if (!try self.survives(world, position, candidate)) continue;
             if (hanging and !try self.hangsFromWall(world, position, candidate)) continue;
             return candidate;
@@ -494,7 +830,7 @@ pub const Signs = struct {
             .ceiling => .up,
             .wall_hanging => unreachable,
         };
-        if (@intFromEnum(reaction.direction) != @intFromEnum(holding)) return;
+        if (@backingInt(reaction.direction) != @backingInt(holding)) return;
         if (try self.survives(reaction.world, reaction.position, value)) return;
         self.effects.worldEvent(reaction.world, reaction.position, 2001, reaction.state);
         if (!reaction.flags.suppress_drops) try self.deps.loot.dropResources(&.{.{ .world = reaction.world, .position = reaction.position, .state = reaction.state, .entity = false }});

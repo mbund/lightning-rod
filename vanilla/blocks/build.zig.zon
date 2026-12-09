@@ -5,6 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .chunks = .{ .path = "../../chunks" },
+        .commands = .{ .path = "../../commands" },
         .domains = .{ .path = "../../domains" },
         .entities = .{ .path = "../../entities" },
         .game_data = .{ .path = "../../game_data" },
@@ -13,6 +14,7 @@
         .metrics = .{ .path = "../../metrics" },
         .minecraft_model = .{ .path = "../../minecraft_model" },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },
+        .nbt = .{ .path = "../../nbt" },
         .players = .{ .path = "../../players" },
         .random_ticks = .{ .path = "../../random_ticks" },
         .protocol_1_21_5 = .{ .path = "../../protocol_versions/v1_21_5" },

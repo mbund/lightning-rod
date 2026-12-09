@@ -408,6 +408,13 @@ pub const WorldBlocks = struct {
         if (self.depth == 0 and self.held == 0) try self.catchUp();
     }
 
+    /// Reads what block entities of a world were last set to send clients, in order, as
+    /// `chunks.Chunks.blockEntities` does: null where a block holds none.
+    pub fn data(self: *WorldBlocks, world: u32, positions: []const chunks.Position, output: *chunks.Chunks.DataRead) !void {
+        try self.flushRemovals();
+        try self.deps.chunks.blockEntities(world, positions, output);
+    }
+
     fn removeData(self: *WorldBlocks, world: u32, position: chunks.Position, state: u16) !void {
         if (self.removal_count == self.removals.len) try self.flushRemovals();
         self.removals[self.removal_count] = .{ .world = world, .position = position, .state = state };

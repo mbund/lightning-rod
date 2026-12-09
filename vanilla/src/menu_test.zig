@@ -38,6 +38,8 @@ const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 const Candles = @import("vanilla_blocks").candles.Candles;
 const Signs = @import("vanilla_blocks").signs.Signs;
+const sign_text = @import("vanilla_blocks").sign_text;
+const commands = @import("commands");
 const Cake = @import("vanilla_blocks").cake.Cake;
 const Campfires = @import("vanilla_containers").campfires.Campfires;
 const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
@@ -1997,7 +1999,8 @@ test "signs that lose their hold drop themselves and leave their water, and wall
         .dropped = fixture.dropped,
         .experience = containers.deps.experience,
     });
-    _ = try Signs.init(arena.allocator(), .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot });
+    // Without input, block changes, held items, attributes or commands: no sign here is used.
+    _ = try Signs.init(arena.allocator(), .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot, .input = fixture.input, .blocks = undefined, .held_items = undefined, .items = fixture.items, .attributes = undefined, .commands = undefined });
     for (fixture.players.records) |*record| record.protocol = selected[0].number;
     const world = fixture.players.records[0].world;
     const terrain = containers.deps.chunks;
@@ -2273,4 +2276,143 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     try std.testing.expect(!containers.isLit(key));
     // Its data goes with it.
     try std.testing.expect(try tag(containers.deps.chunks, key, &tag_bytes) == null);
+}
+
+test "dye and ink change the side a player faces when it says something, honeycomb waxes any, and a sign runs its commands when used" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/sign-applicators", .{directory.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
+    const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
+    defer fixture.service.deinit();
+    const containers = try blockContainers(allocator, &store, &registry, fixture);
+    const world_blocks = containers.deps.world_blocks;
+    const Clicks = struct {
+        count: usize = 0,
+        const None = struct {};
+        fn ping(self: *@This(), _: commands.Context, _: None) !void {
+            self.count += 1;
+        }
+    };
+    var clicks: Clicks = .{};
+    const tree = try commands.Commands.init(allocator, .{ .maximum_nodes = 8 });
+    _ = try tree.register(&clicks, commands.leaf(Clicks, Clicks.None, .{ .name = "ping", .description = "Counts the clicks", .handler = Clicks.ping, .arguments = .{} }));
+    // Without block changes: no editor opens here, which placement_test checks.
+    _ = try Signs.init(allocator, .{
+        .actions = containers.deps.actions,
+        .world_blocks = world_blocks,
+        .players = fixture.players,
+        .player_states = fixture.player_states,
+        .loot = undefined,
+        .input = fixture.input,
+        .blocks = undefined,
+        .held_items = try HeldItems.init(allocator, .{}, .{
+            .player_states = fixture.player_states,
+            .inventories = fixture.ownership,
+            .durability = try Durability.init(allocator, .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments }),
+            .menus = fixture.menu,
+            .levels = containers.deps.levels,
+        }),
+        .items = fixture.items,
+        .attributes = undefined,
+        .commands = tree,
+    });
+    for (fixture.players.records) |*record| record.protocol = selected[0].number;
+    fixture.service.credit[0].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
+    const player = &fixture.players.records[0];
+    const world = player.world;
+    fixture.player_states.of(player).gamemode = .survival;
+    // South of a sign that faces south: its front.
+    const at: chunks.Position = .{ .x = 1, .y = 9, .z = 1 };
+    player.position = .{ .x = 1.5, .y = 9, .z = 3.5 };
+    try fixture.players.rebuildIndexes();
+    try containers.deps.chunks.setBlock(world, .{ .x = at.x, .y = at.y - 1, .z = at.z }, game_data.registry.block_stone_default_state);
+    try containers.deps.chunks.setBlock(world, at, @intCast(game_data.registry.blockStateId("minecraft:oak_sign[rotation=0,waterlogged=false]").?));
+    const frames = try allocator.alloc(sign_text.Frame, sign_text.frames_max);
+    // "hi", then {text:"go",click_event:{action:"run_command",command:"/ping"}}.
+    var written: sign_text.Sign = .{};
+    written.front.lines[0] = try sign_text.Line.analyze(.string, "\x00\x02hi", frames);
+    written.front.lines[1] = try sign_text.Line.analyze(.compound, .{ 8, 0, 4 } ++ "text" ++ .{ 0, 2 } ++ "go" ++ .{ 10, 0, 11 } ++ "click_event" ++ .{ 8, 0, 6 } ++ "action" ++ .{ 0, 11 } ++ "run_command" ++ .{ 8, 0, 7 } ++ "command" ++ .{ 0, 5 } ++ "/ping" ++ .{ 0, 0 }, frames);
+    const encoded = try allocator.create([sign_text.data_max]u8);
+    try world_blocks.setData(world, &.{.{ .position = at, .bytes = try written.encode(encoded) }});
+    const stored = try allocator.alloc(u8, sign_text.data_max);
+    const read = struct {
+        fn sign(source: *chunks.Chunks, in: u32, place: chunks.Position, bytes: []u8, scratch: []sign_text.Frame) !sign_text.Sign {
+            var values: [1]?[]const u8 = undefined;
+            var complete: [1]bool = undefined;
+            var output: records.PackedRead = .{ .bytes = bytes, .values = &values, .complete = &complete };
+            try source.blockEntities(in, &.{place}, &output);
+            return sign_text.Sign.decode(values[0].?, scratch);
+        }
+    }.sign;
+    const use: BlockUse = .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .player = player };
+    const hand: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
+    const offhand: inventories.Slot = .{ .owner = player.uuid, .index = 45 };
+    const hold = struct {
+        fn stack(ownership: *inventories.Inventories, slot: inventories.Slot, value: ?inventories.Stack) !?inventories.Stack {
+            try std.testing.expect(try ownership.set(slot, (try ownership.get(slot)).revision, value));
+            return value;
+        }
+    }.stack;
+    const red = try fixture.items.define("minecraft:red_dye");
+
+    // A dye colours the front, which runs its command.
+    try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, try hold(fixture.ownership, hand, .{ .item = red, .count = 2 })));
+    try std.testing.expectEqual(sign_text.Color.red, (try read(containers.deps.chunks, world, at, stored, frames)).front.color);
+    try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(hand)).stack.?.count);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+    // The same colour changes nothing, and the hand gives way to the use without it.
+    try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, (try fixture.ownership.get(hand)).stack));
+    try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(hand)).stack.?.count);
+    try std.testing.expectEqual(@as(usize, 2), clicks.count);
+    // Glow ink lights the text, and ink puts it out.
+    _ = try use.apply(at, 0, 0.5, try hold(fixture.ownership, hand, .{ .item = try fixture.items.define("minecraft:glow_ink_sac"), .count = 1 }));
+    try std.testing.expect((try read(containers.deps.chunks, world, at, stored, frames)).front.glowing);
+    try std.testing.expect((try fixture.ownership.get(hand)).stack == null);
+    _ = try use.apply(at, 0, 0.5, try hold(fixture.ownership, hand, .{ .item = try fixture.items.define("minecraft:ink_sac"), .count = 1 }));
+    try std.testing.expect(!(try read(containers.deps.chunks, world, at, stored, frames)).front.glowing);
+
+    // From behind, the blank back takes no dye, and the off hand does not give way.
+    player.position = .{ .x = 1.5, .y = 9, .z = -0.5 };
+    try fixture.players.rebuildIndexes();
+    try std.testing.expectEqual(BlockActions.Result.pass, try use.apply(at, 1, 0.5, try hold(fixture.ownership, offhand, .{ .item = red, .count = 1 })));
+    try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(offhand)).stack.?.count);
+    // Honeycomb waxes it, blank side and all.
+    try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 1, 0.5, try hold(fixture.ownership, offhand, .{ .item = try fixture.items.define("minecraft:honeycomb"), .count = 1 })));
+    var sign = try read(containers.deps.chunks, world, at, stored, frames);
+    try std.testing.expect(sign.waxed and sign.front.color == .red);
+    try std.testing.expectEqual(@as(usize, 4), clicks.count);
+
+    // Waxed, the front runs its command and takes no dye, and the sign sounds its refusal.
+    player.position = .{ .x = 1.5, .y = 9, .z = 3.5 };
+    try fixture.players.rebuildIndexes();
+    const blue = try fixture.items.define("minecraft:blue_dye");
+    try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, try hold(fixture.ownership, hand, .{ .item = blue, .count = 1 })));
+    sign = try read(containers.deps.chunks, world, at, stored, frames);
+    try std.testing.expectEqual(sign_text.Color.red, sign.front.color);
+    try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(hand)).stack.?.count);
+    try std.testing.expectEqual(@as(usize, 5), clicks.count);
+
+    // What was heard: three applications, the wax and one refusal.
+    const Protocol = protocols.implementations[0].Protocol;
+    var sounds: usize = 0;
+    var waxings: usize = 0;
+    while (fixture.service.take()) |packet| {
+        const header = try Protocol.play.toClient.readHeader(packet.bytes);
+        if (header.id == Protocol.play.toClient.packetId(.sound)) sounds += 1;
+        if (header.id == Protocol.play.toClient.packetId(.level_event)) {
+            const event, _ = try Protocol.play.toClient.packet_level_event.read(header.body).type();
+            if (event == 3003) waxings += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), sounds);
+    try std.testing.expectEqual(@as(usize, 1), waxings);
 }

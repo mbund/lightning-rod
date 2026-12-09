@@ -101,6 +101,21 @@ pub const BlockChanges = struct {
         try self.mark(chunks.sectionAt(world, position), chunks.localIndex(position));
     }
 
+    pub const Now = struct { player: *const Players.Player, position: chunks.Position };
+
+    /// ServerPlayer.openTextEdit's ClientboundBlockUpdatePacket: each player is sent a block of
+    /// their world as it is, now, ahead of what opens on it.
+    pub fn sendNow(self: *BlockChanges, sends: []const Now) !void {
+        for (sends) |send_now| {
+            const handle = send_now.player.handle orelse continue;
+            const state = (try self.deps.world_blocks.read(1, send_now.player.world, .{send_now.position}))[0];
+            self.deps.packets.sendPacket(writeBlock, send_now.player.protocol, handle, .{ send_now.position, state }, 32) catch |err| switch (err) {
+                error.Closed => continue,
+                else => return err,
+            };
+        }
+    }
+
     fn mark(self: *BlockChanges, section: chunks.Section, cell: u12) !void {
         const changed = try self.entry(section);
         changed.mask[cell / 64] |= @as(u64, 1) << @intCast(cell % 64);

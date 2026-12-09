@@ -673,6 +673,8 @@ pub const Chunks = struct {
     /// What clients are sent of a block entity, a null removing it.
     pub const BlockEntityWrite = struct { position: Position, state: u16, bytes: ?[]const u8 };
     pub const block_entity_batch_max = records.Table.read_batch_size;
+    /// Where `blockEntities` reads to.
+    pub const DataRead = records.PackedRead;
 
     /// Writes what clients are sent of block entities of a world, in order, and tells observers
     /// of each cell as an edit to the state it holds, so whoever sends changes sends it again.
@@ -701,7 +703,7 @@ pub const Chunks = struct {
     /// Reads what clients are sent of block entities of a world into one buffer, as
     /// `records.Table.getPacked` does: null where there is none, not complete where others took
     /// the room, and an error where one is larger than the buffer.
-    pub fn blockEntities(self: *Chunks, world: World, positions: []const Position, output: *records.PackedRead) !void {
+    pub fn blockEntities(self: *Chunks, world: World, positions: []const Position, output: *DataRead) !void {
         assert(positions.len <= block_entity_batch_max);
         var keys: [block_entity_batch_max][ChunkStore.block_entity_key_bytes]u8 = undefined;
         var slices: [block_entity_batch_max][]const u8 = undefined;

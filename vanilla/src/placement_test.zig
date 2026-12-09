@@ -29,6 +29,8 @@ const Doors = @import("vanilla_blocks").doors.Doors;
 const Cake = @import("vanilla_blocks").cake.Cake;
 const Candles = @import("vanilla_blocks").candles.Candles;
 const Signs = @import("vanilla_blocks").signs.Signs;
+const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
+const sign_text = @import("vanilla_blocks").sign_text;
 const Campfires = @import("vanilla_containers").campfires.Campfires;
 const fluids = @import("vanilla_blocks").fluids;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -47,6 +49,7 @@ const Fixture = struct {
     items: *Items,
     other_world: u32,
     world_blocks: *WorldBlocks,
+    signs: *Signs,
 
     fn init(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry) !Fixture {
         const io = std.testing.io;
@@ -129,8 +132,21 @@ const Fixture = struct {
         _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .containers = undefined, .held_items = undefined });
         // Without loot: a candle that loses its support drops what it holds, which menu_test checks.
         _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
-        // Without loot: a sign that loses its hold drops itself, which menu_test checks.
-        _ = try Signs.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
+        // Without loot, held items or commands: what signs drop, and what dyes, ink and wax do to
+        // them, are in menu_test.
+        const signs = try Signs.init(allocator, .{
+            .actions = actions,
+            .world_blocks = loaded,
+            .players = players,
+            .player_states = player_states,
+            .loot = undefined,
+            .input = input,
+            .blocks = blocks,
+            .held_items = undefined,
+            .items = items,
+            .attributes = try EquipmentAttributes.init(allocator, .{}, .{ .players = players, .player_states = player_states, .items = items, .enchantments = gameplay_definitions.enchantments, .client = gameplay_definitions.client }),
+            .commands = undefined,
+        });
         _ = try Placement.init(allocator, .{
             .item_actions = try ItemActions.init(allocator, .{}, .{ .player_states = player_states, .items = items }),
             .definitions = gameplay_definitions.placement,
@@ -147,7 +163,7 @@ const Fixture = struct {
             .blocks = blocks,
             .actions = actions,
         });
-        return .{ .service = service, .input = input, .players = players, .player_states = player_states, .terrain = terrain, .reader = try terrain.client(.{ .name = "test", .sections = 8 }), .streaming = streaming, .inventories = ownership, .items = items, .other_world = other_world, .world_blocks = loaded };
+        return .{ .service = service, .input = input, .players = players, .player_states = player_states, .terrain = terrain, .reader = try terrain.client(.{ .name = "test", .sections = 8 }), .streaming = streaming, .inventories = ownership, .items = items, .other_world = other_world, .world_blocks = loaded, .signs = signs };
     }
 
     fn deinit(self: *Fixture) void {
@@ -202,6 +218,46 @@ const Fixture = struct {
         self.service.input_events = &events;
         defer self.service.input_events = &.{};
         try self.input.tick(std.testing.failing_allocator);
+    }
+
+    /// The player sends a sign the four lines of one side.
+    fn signUpdate(self: *Fixture, position: chunks.Position, front: bool, lines: [4][]const u8) !void {
+        const player = &self.players.records[0];
+        var buffer: [4096]u8 = undefined;
+        const packet = try protocols.implementations[0].Protocol.play.toServer.write(&buffer).sign_update();
+        const sided = try (try packet.pos(.{ .x = position.x, .y = @intCast(position.y), .z = position.z })).isFrontText(front);
+        const bytes = (try (try (try (try sided.lines(lines[0])).lines2(lines[1])).lines3(lines[2])).lines4(lines[3])).finish();
+        const incoming = [_][]const u8{bytes};
+        const events = [_]sessions.Event{.{ .input = .{ .handle = player.handle.?, .protocol = protocols.implementations[0].protocol_number, .packets = .{ .packets = &incoming } } }};
+        self.service.input_events = &events;
+        defer self.service.input_events = &.{};
+        try self.input.tick(std.testing.failing_allocator);
+    }
+
+    const Opened = struct { chunks.Position, bool };
+
+    /// The editors the first player was told to open since the last look, each only after the
+    /// block it opens on: where, and on which side.
+    fn editorsOpened(self: *Fixture, output: []Opened) !usize {
+        const Protocol = protocols.implementations[0].Protocol;
+        var count: usize = 0;
+        var updated: ?chunks.Position = null;
+        while (self.service.take()) |packet| {
+            const header = try Protocol.play.toClient.readHeader(packet.bytes);
+            if (header.id == Protocol.play.toClient.packetId(.block_update)) {
+                const position, _ = try Protocol.play.toClient.packet_block_update.read(header.body).pos();
+                updated = .{ .x = position.x, .y = position.y, .z = position.z };
+            } else if (header.id == Protocol.play.toClient.packetId(.open_sign_editor)) {
+                const position, const rest = try Protocol.play.toClient.packet_open_sign_editor.read(header.body).pos();
+                const front, const done = try rest.isFrontText();
+                try done.finish();
+                const at: chunks.Position = .{ .x = position.x, .y = position.y, .z = position.z };
+                try std.testing.expectEqual(@as(?chunks.Position, at), updated);
+                output[count] = .{ at, front };
+                count += 1;
+            }
+        }
+        return count;
     }
 
     /// The player uses the top of the block at a position with a hand, and the block there after.
@@ -510,4 +566,80 @@ test "signs stand, hang or go on a wall by where the player looks, and not where
         try fixture.placeAgainst(case.clicked, case.face, case.item);
         try std.testing.expectEqualStrings(case.expected, game_data.registry.blockStateName((try fixture.world_blocks.read(1, world, .{at}))[0]).?);
     }
+}
+
+test "a sign placed opens its front to the one who placed it, takes their text in the style each line had, and waits on them while near" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/sign-editing", .{temporary.sub_path});
+    var store = try storage.Store.init(allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(allocator, std.testing.io, .{});
+    defer registry.deinit();
+    var fixture = try Fixture.init(allocator, &store, &registry);
+    defer fixture.deinit();
+    const player = &fixture.players.records[0];
+    fixture.players.records[1].handle = null;
+    player.protocol = protocols.implementations[0].protocol_number;
+    fixture.service.credit[0].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
+    const world = player.world;
+    const at: chunks.Position = .{ .x = 1, .y = 65, .z = 1 };
+    const below: chunks.Position = .{ .x = 1, .y = 64, .z = 1 };
+    try fixture.world_blocks.set(world, &.{.{ .position = below, .state = @intCast(game_data.registry.block_stone_default_state) }}, .{});
+    // South of the sign, looking north: it stands facing the player.
+    player.position = .{ .x = 1.5, .y = 65, .z = 3.5 };
+    player.rotation = .{ .yaw = 180, .pitch = 0 };
+    try fixture.players.rebuildIndexes();
+    var opened: [4]Fixture.Opened = undefined;
+    _ = try fixture.editorsOpened(&opened);
+    try fixture.placeAgainst(below, 1, try fixture.items.define("minecraft:oak_sign"));
+    try std.testing.expectEqualStrings("minecraft:oak_sign[rotation=0,waterlogged=false]", game_data.registry.blockStateName((try fixture.world_blocks.read(1, world, .{at}))[0]).?);
+    try std.testing.expectEqual(@as(usize, 1), try fixture.editorsOpened(&opened));
+    try std.testing.expectEqual(Fixture.Opened{ at, true }, opened[0]);
+
+    const frames = try allocator.alloc(sign_text.Frame, sign_text.frames_max);
+    const stored = try allocator.alloc(u8, sign_text.data_max);
+    const read = struct {
+        fn sign(blocks: *WorldBlocks, in: u32, place: chunks.Position, bytes: []u8, scratch: []sign_text.Frame) !sign_text.Sign {
+            var values: [1]?[]const u8 = undefined;
+            var complete: [1]bool = undefined;
+            var packed_read: chunks.Chunks.DataRead = .{ .bytes = bytes, .values = &values, .complete = &complete };
+            try blocks.data(in, &.{place}, &packed_read);
+            return sign_text.Sign.decode(values[0].?, scratch);
+        }
+    }.sign;
+    // Formatting codes go, and what is no code stays.
+    try fixture.signUpdate(at, true, .{ "\u{a7}chello", "wor\u{a7}xld", "", "" });
+    var sign = try read(fixture.world_blocks, world, at, stored, frames);
+    try std.testing.expectEqualSlices(u8, "\x00\x05hello", sign.front.lines[0].payload);
+    try std.testing.expectEqualSlices(u8, "\x00\x08wor\u{a7}xld", sign.front.lines[1].payload);
+    try std.testing.expect(!sign.back.hasMessage());
+    // The editor closed with the text, and the sign takes no more of it.
+    try fixture.signUpdate(at, true, .{ "again", "", "", "" });
+    sign = try read(fixture.world_blocks, world, at, stored, frames);
+    try std.testing.expectEqualSlices(u8, "\x00\x05hello", sign.front.lines[0].payload);
+
+    // From behind, a use opens the back.
+    player.position = .{ .x = 1.5, .y = 65, .z = -0.5 };
+    try fixture.players.rebuildIndexes();
+    _ = try fixture.use(at, 0);
+    try std.testing.expectEqual(@as(usize, 1), try fixture.editorsOpened(&opened));
+    try std.testing.expectEqual(Fixture.Opened{ at, false }, opened[0]);
+    // Too far to reach it with four blocks more, the sign stops waiting.
+    player.position = .{ .x = 1.5, .y = 65, .z = -9.5 };
+    try fixture.signs.tick();
+    try fixture.signUpdate(at, false, .{ "late", "", "", "" });
+    try std.testing.expect(!(try read(fixture.world_blocks, world, at, stored, frames)).back.hasMessage());
+    // Near enough, eight blocks from its box, it waits.
+    player.position = .{ .x = 1.5, .y = 65, .z = -0.5 };
+    _ = try fixture.use(at, 0);
+    player.position = .{ .x = 1.5, .y = 65, .z = -7 };
+    try fixture.signs.tick();
+    try fixture.signUpdate(at, false, .{ "", "back", "", "" });
+    sign = try read(fixture.world_blocks, world, at, stored, frames);
+    try std.testing.expectEqualSlices(u8, "\x00\x04back", sign.back.lines[1].payload);
+    try std.testing.expectEqualSlices(u8, "\x00\x05hello", sign.front.lines[0].payload);
 }
