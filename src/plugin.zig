@@ -328,7 +328,9 @@ pub fn InsertAfter(comptime Selections: type, comptime Anchor: type, comptime In
 }
 
 fn indexOfPlugin(comptime Selections: type, comptime Plugin: type) ?usize {
-    inline for (comptime tupleTypes(Selections), 0..) |field, index| {
+    const fields = comptime tupleTypes(Selections);
+    @setEvalBranchQuota(1_000 + fields.len * 32);
+    inline for (fields, 0..) |field, index| {
         if (comptime selectedPlugin(field) == Plugin) return index;
     }
 
