@@ -42,9 +42,13 @@ const explosions_module = @import("vanilla_blocks").explosions;
 const entity_effects = @import("vanilla_world").entity_effects;
 const body = @import("vanilla_bodies").body;
 const mth = @import("vanilla_bodies").mth;
+const block_effects = @import("vanilla_bodies").block_effects;
+const JavaRandom = @import("vanilla_bodies").java_random.JavaRandom;
 const living = @import("living.zig");
 const boat_module = @import("boat.zig");
 const Mobs = @import("mobs.zig").Mobs;
+const Tnt = @import("tnt.zig").Tnt;
+const FireStarters = @import("vanilla_blocks").fire_starters.FireStarters;
 const playerBox = @import("mobs.zig").playerBox;
 const Domains = @import("domains").domains.Domains;
 const DomainColumn = @import("domains").domains.Column;
@@ -63,6 +67,8 @@ const Mob = @import("mob.zig").Mob;
 /// trident's loyalty and glint.
 pub const Data = struct {
     critical: bool,
+    /// Entity.isOnFire, which clients show.
+    burning: bool = false,
     pierce: u8,
     in_ground: bool,
     trident: ?struct { loyalty: u8, foil: bool } = null,
@@ -242,6 +248,9 @@ const Held = struct {
     quick: bool = false,
     /// Taking its turn in the tick order, so awake there, whatever it was.
     walked: bool = false,
+    /// Its path this tick passes near a block that may act on it: Entity.applyEffectsFromBlocks
+    /// reads them, and a path that passes none is not walked for them.
+    affected: bool = false,
 };
 
 /// A moving projectile of a batch by the section it is in.
@@ -313,6 +322,8 @@ pub const Projectiles = struct {
         storage: storage.Space,
         domains: *Domains,
         explosions: *explosions_module.Explosions,
+        tnt: *Tnt,
+        fire_starters: *FireStarters,
     };
     /// ServerEntity's update interval for arrows.
     pub const update_interval = 20;
@@ -437,6 +448,11 @@ pub const Projectiles = struct {
     effects: world_effects.Effects,
     random: std.Random.DefaultPrng,
     scratch: std.heap.FixedBufferAllocator,
+    /// Block effects work in it.
+    effects_work: block_effects.Scratch = .{},
+    /// Entity.random, which block effects draw from: one for all projectiles, as the rest of
+    /// their draws are.
+    effects_random: JavaRandom = .init(0x70726f6a),
     entity_types: [3]u32,
     player_type: u32,
     tnt_type: u32,
@@ -1066,6 +1082,7 @@ pub const Projectiles = struct {
             return;
         };
         if (self.count == self.ticking + self.sleeping or self.failure != null) return;
+        const marks = self.deps.mobs.level(section.world).blocks.marks;
         for (edits) |edit| {
             const index: i32 = edit.index;
             const at: [3]i32 = .{ section.x * 16 + (index & 15), section.y * 16 + (index >> 8), section.z * 16 + ((index >> 4) & 15) };
@@ -1073,6 +1090,33 @@ pub const Projectiles = struct {
                 self.failure = err;
                 return;
             };
+            // A fluid or a block that acts on what is inside it, come near a parked one.
+            if (marks[edit.state] & block_effects.acting != 0) self.wakeAround(section.world, at) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    }
+
+    /// Stuck projectiles whose rest a block at `at` may act on: block effects look a block past a
+    /// box that reaches a block past the cell it rests in, beside the one it is stuck in.
+    fn wakeAround(self: *Projectiles, world_id: u32, at: [3]i32) !void {
+        const reach = 3;
+        const shift = store.cell_shift;
+        var cell_x = (at[0] - reach) >> shift;
+        while (cell_x <= (at[0] + reach) >> shift) : (cell_x += 1) {
+            var cell_z = (at[2] - reach) >> shift;
+            while (cell_z <= (at[2] + reach) >> shift) : (cell_z += 1) {
+                if (self.cellEmpty(world_id, cell_x, cell_z)) continue;
+                var x = @max(at[0] - reach, cell_x << shift);
+                while (x <= @min(at[0] + reach, (cell_x << shift) + (1 << shift) - 1)) : (x += 1) {
+                    var z = @max(at[2] - reach, cell_z << shift);
+                    while (z <= @min(at[2] + reach, (cell_z << shift) + (1 << shift) - 1)) : (z += 1) {
+                        var y = at[1] - reach;
+                        while (y <= at[1] + reach) : (y += 1) try self.wakeAt(world_id, .{ x, y, z });
+                    }
+                }
+            }
         }
     }
 
@@ -1225,7 +1269,7 @@ pub const Projectiles = struct {
                 self.drop(projectile.id, held.bytes);
                 continue;
             }
-            if (projectile.in_ground and projectile.kind != .trident and !projectile.parked) {
+            if (projectile.in_ground and projectile.kind != .trident and !projectile.parked and !projectile.loose and try self.restsQuiet(projectile)) {
                 projectile.parked = true;
                 projectile.despawn_at = projectile.landed_at + 1200;
             }
@@ -1385,7 +1429,15 @@ pub const Projectiles = struct {
                 projectile.loose = false;
                 if (!projectile.in_ground) continue;
                 const now = try self.blockAt(projectile.world, .{ @floatFromInt(projectile.stuck[0]), @floatFromInt(projectile.stuck[1]), @floatFromInt(projectile.stuck[2]) });
-                if (now == projectile.stuck_state) continue;
+                if (now == projectile.stuck_state) {
+                    // Something that acts on it came near: it rests awake, as far into its
+                    // minute as the ticks it spent parked.
+                    if (!projectile.parked or try self.restsQuiet(projectile)) continue;
+                    projectile.parked = false;
+                    projectile.life = @intCast(self.now - 1 - projectile.landed_at);
+                    projectile.in_ground_time = projectile.life;
+                    continue;
+                }
                 projectile.parked = false;
                 self.fall(projectile);
             }
@@ -1397,6 +1449,8 @@ pub const Projectiles = struct {
     fn step(self: *Projectiles, held: *Held) !void {
         const projectile = held.projectile;
         if (projectile.shake > 0) projectile.shake -= 1;
+        // AbstractArrow.tick: water or rain puts it out.
+        if (projectile.fire_ticks != 0 and (projectile.in_water or try self.inRain(projectile))) clearFire(projectile);
         if (projectile.kind == .trident and projectile.in_ground_time > 4) projectile.dealt_damage = true;
         // ThrownTrident.tick: a loyal one returns once it dealt damage, while its owner is in its
         // world; with none, it is an arrow like any other.
@@ -1410,7 +1464,7 @@ pub const Projectiles = struct {
             // move is the motion the tick began with.
             const motion = self.motions[self.indexOf(held)];
             turn(projectile, motion, false);
-            try self.move(projectile, self.traces[self.indexOf(held)], motion);
+            try self.move(projectile, self.traces[self.indexOf(held)], motion, held.affected);
             if (projectile.removed) return;
             if (!projectile.in_water) scale(&projectile.velocity, air_drag);
             if (!projectile.in_ground) projectile.velocity[1] -= gravity;
@@ -1422,7 +1476,10 @@ pub const Projectiles = struct {
     /// Entity.baseTick after the move: the fire burns down, and what fell past the bottom of the
     /// world goes.
     fn baseTick(self: *Projectiles, projectile: *Projectile) !void {
-        if (projectile.fire_ticks > 0) projectile.fire_ticks -= 1;
+        if (projectile.fire_ticks > 0) {
+            projectile.fire_ticks -= 1;
+            if (projectile.fire_ticks == 0) projectile.data_changed = true;
+        }
         if (projectile.position[1] < @as(f64, @floatFromInt((try self.heightOf(projectile.world)).minimum - 64))) projectile.removed = true;
     }
 
@@ -2046,6 +2103,7 @@ pub const Projectiles = struct {
         var count: usize = 0;
         for (self.held[0..self.held_count], 0..) |*held, index| {
             self.traces[index] = null;
+            held.affected = false;
             const projectile = held.projectile;
             if (held.quick or !moves(projectile)) continue;
             // The move is the motion the tick begins with; water slows only the next.
@@ -2057,6 +2115,7 @@ pub const Projectiles = struct {
                 if (self.age(projectile) > 1) projectile.in_water = false;
                 continue;
             }
+            held.affected = true;
             const at = projectile.position;
             const section: [3]i64 = .{ @divFloor(mth.floor(at[0]), 16), @divFloor(mth.floor(at[1]), 16), @divFloor(mth.floor(at[2]), 16) };
             self.order[count] = .{ .index = @intCast(index), .key = @as(u64, projectile.world) << 60 ^ @as(u64, @bitCast(section[0] & 0xfffff)) << 40 ^ @as(u64, @bitCast(section[2] & 0xfffff)) << 20 ^ @as(u64, @bitCast(section[1] & 0xfffff)) };
@@ -2069,7 +2128,7 @@ pub const Projectiles = struct {
             if (self.age(projectile) > 1) projectile.in_water = self.watery.isSet(try self.blockAt(projectile.world, projectile.position));
             const v = self.motions[entry.index];
             if (projectile.in_water) {
-                projectile.fire_ticks = 0;
+                clearFire(projectile);
                 scale(&projectile.velocity, waterDrag(projectile));
             }
             const from = projectile.position;
@@ -2081,16 +2140,124 @@ pub const Projectiles = struct {
     /// A stuck trident counts its time in the ground, and falls if its block went.
     fn rest(self: *Projectiles, projectile: *Projectile) !void {
         projectile.in_ground_time += 1;
-        if (projectile.loose) {
+        const fell = fell: {
+            if (!projectile.loose) break :fell false;
             projectile.loose = false;
             const now = try self.blockAt(projectile.world, .{ @floatFromInt(projectile.stuck[0]), @floatFromInt(projectile.stuck[1]), @floatFromInt(projectile.stuck[2]) });
-            if (now != projectile.stuck_state) return self.fall(projectile);
-        }
+            if (now == projectile.stuck_state) break :fell false;
+            self.fall(projectile);
+            break :fell true;
+        };
         // tickDespawn: a minute in the ground, unless a loyal trident waits for its owner.
-        if (projectile.pickup == .allowed and projectile.loyalty > 0) return;
-        projectile.life += 1;
-        if (projectile.life >= 1200) projectile.removed = true;
+        if (!fell and !(projectile.pickup == .allowed and projectile.loyalty > 0)) {
+            projectile.life += 1;
+            if (projectile.life >= 1200) projectile.removed = true;
+        }
+        // Entity.applyEffectsFromBlocks where it rests, while it is alive, which changes nothing
+        // on what does not burn where nothing acts.
+        if (projectile.removed or try self.restsQuiet(projectile)) return;
+        try self.blockEffects(projectile, projectile.position, projectile.position);
     }
+
+    /// Not burning, where no fluid or block acts on it: its rest changes nothing of it but its
+    /// despawn count, so it may park.
+    fn restsQuiet(self: *Projectiles, projectile: *const Projectile) !bool {
+        if (projectile.fire_ticks != 0) return false;
+        const level = self.deps.mobs.level(projectile.world);
+        return block_effects.quietAt(&level, projectile.position, half_width * 2, height);
+    }
+
+    /// Entity.clearFire, which clients see.
+    fn clearFire(projectile: *Projectile) void {
+        if (projectile.fire_ticks > 0) projectile.data_changed = true;
+        projectile.fire_ticks = 0;
+    }
+
+    /// Entity.isInRain.
+    fn inRain(self: *Projectiles, projectile: *const Projectile) !bool {
+        const level = self.deps.mobs.level(projectile.world);
+        return block_effects.inRain(self.deps.mobs.deps.rain, &level, projectile.position, height);
+    }
+
+    /// Entity.applyEffectsFromBlocks over a stretch of its move: fire and lava set it alight, water
+    /// puts it out, bubble columns push it.
+    fn blockEffects(self: *Projectiles, projectile: *Projectile, from: [3]f64, to: [3]f64) !void {
+        const level = self.deps.mobs.level(projectile.world);
+        const context: EffectsContext = .{ .projectiles = self, .level = &level, .projectile = projectile };
+        const host: block_effects.Host(*const EffectsContext) = .{
+            .context = &context,
+            .level = &level,
+            .scratch = &self.effects_work,
+            .random = &self.effects_random,
+            .level_random = self.deps.mobs.levelRandom(),
+            .mob_griefing = self.deps.mobs.mobGriefing(),
+            .rain = self.deps.mobs.deps.rain,
+            .alive = EffectsAnswers.alive,
+            .fire_immune = EffectsAnswers.fireImmune,
+            .on_position = EffectsAnswers.onPosition,
+            .hurt = EffectsAnswers.hurt,
+            .play_sound = EffectsAnswers.playSound,
+            .destroy_block = EffectsAnswers.destroyBlock,
+            .lower_cauldron = EffectsAnswers.lowerCauldron,
+        };
+        // What an arrow never reads: how far it fell, how stuck and frozen it is.
+        var fall_distance: f64 = 0;
+        var stuck: [3]f64 = @splat(0);
+        var ticks_frozen: i32 = 0;
+        var in_powder_snow = false;
+        const before = projectile.fire_ticks;
+        _ = try block_effects.apply(*const EffectsContext, &host, .{
+            .world = projectile.world,
+            .position = to,
+            .old_position = from,
+            .on_ground = false,
+            .removed = projectile.removed,
+            .width = half_width * 2,
+            .height = height,
+            .velocity = &projectile.velocity,
+            .fall_distance = &fall_distance,
+            .stuck = &stuck,
+            .fire_ticks = &projectile.fire_ticks,
+            .ticks_frozen = &ticks_frozen,
+            .in_powder_snow = &in_powder_snow,
+        }, &.{.{ .from = from, .to = to, .original = null }});
+        // Entity.setSharedFlagOnFire: clients see it burn or go out.
+        if ((before > 0) != (projectile.fire_ticks > 0)) projectile.data_changed = true;
+    }
+
+    const EffectsContext = struct { projectiles: *Projectiles, level: *const body.Level, projectile: *Projectile };
+
+    const EffectsAnswers = struct {
+        fn alive(at: *const EffectsContext) bool {
+            return !at.projectile.removed;
+        }
+        fn fireImmune(_: *const EffectsContext) anyerror!bool {
+            return false;
+        }
+        /// Never asked: a projectile is never on the ground.
+        fn onPosition(at: *const EffectsContext, _: f32) anyerror![3]i32 {
+            const position = at.projectile.position;
+            return .{ mth.floor(position[0]), mth.floor(position[1]), mth.floor(position[2]) };
+        }
+        /// AbstractArrow.hurtServer: what blocks deal does not hurt it.
+        fn hurt(_: *const EffectsContext, _: block_effects.Damage, _: f32) anyerror!bool {
+            return false;
+        }
+        fn playSound(at: *const EffectsContext, made: block_effects.Sound, volume: f32, pitch: f32) void {
+            const name = switch (made) {
+                .generic_burn => "minecraft:entity.generic.burn",
+                .generic_extinguish_fire => "minecraft:entity.generic.extinguish_fire",
+                .honey_block_slide => "minecraft:block.honey_block.slide",
+            };
+            at.projectiles.sound(at.projectile, name, volume, pitch);
+        }
+        fn destroyBlock(at: *const EffectsContext, position: [3]i32) anyerror!void {
+            return at.projectiles.deps.mobs.deps.block_edits.destroyBlock(at.level.world, position);
+        }
+        fn lowerCauldron(at: *const EffectsContext, position: [3]i32) anyerror!void {
+            return at.projectiles.deps.mobs.deps.block_edits.lowerCauldron(at.level.world, position);
+        }
+    };
 
     /// AbstractArrow.startFalling.
     fn fall(self: *Projectiles, projectile: *Projectile) void {
@@ -2104,7 +2271,7 @@ pub const Projectiles = struct {
 
     /// stepMoveAndHit: the nearest block in the path, and before it the nearest living thing,
     /// which a piercing arrow passes through to the next.
-    fn move(self: *Projectiles, projectile: *Projectile, traced: ?Traced, v: [3]f64) !void {
+    fn move(self: *Projectiles, projectile: *Projectile, traced: ?Traced, v: [3]f64, affected: bool) !void {
         const from = projectile.position;
         var block = traced;
         var end: [3]f64 = if (block) |hit| hit.location else .{ from[0] + v[0], from[1] + v[1], from[2] + v[2] };
@@ -2122,13 +2289,20 @@ pub const Projectiles = struct {
         while (passes < 8) : (passes += 1) {
             const target = (try self.findTarget(projectile, start, end)) orelse break;
             projectile.position = target.at;
+            if (affected or projectile.fire_ticks != 0) try self.blockEffects(projectile, start, target.at);
             const went_through = try self.hitTarget(projectile, target.target);
             projectile.impulse = true;
             if (projectile.removed or !went_through) return;
             start = target.at;
         }
         projectile.position = end;
-        if (block) |hit| self.land(projectile, hit);
+        if (affected or projectile.fire_ticks != 0) try self.blockEffects(projectile, start, end);
+        if (block) |hit| {
+            const changed = try self.hitBlock(projectile, hit);
+            self.land(projectile, hit);
+            // AbstractArrow.lastState is what it hit: a block its hit changed drops it next tick.
+            if (changed) projectile.loose = true;
+        }
         // ProjectileDeflection.SIMPLE: back it comes at half the speed, turned about.
         if (against_border) {
             for (&projectile.velocity) |*axis| axis.* *= -0.5;
@@ -2164,6 +2338,38 @@ pub const Projectiles = struct {
             .arrow => "minecraft:entity.arrow.hit",
             .crossbow => "minecraft:item.crossbow.hit",
         };
+    }
+
+    /// BlockBehaviour.onProjectileHit, which a burning projectile sets off: TNT primes, an unlit
+    /// campfire, candle or candle cake lights. Whether the block it hit changed.
+    fn hitBlock(self: *Projectiles, projectile: *const Projectile, hit: Traced) !bool {
+        if (projectile.fire_ticks <= 0) return false;
+        const position: chunks.Position = .{ .x = hit.cell[0], .y = hit.cell[1], .z = hit.cell[2] };
+        if (self.deps.tnt.isBlock(hit.state)) {
+            if (!self.mayInteract(projectile)) return false;
+            try self.deps.tnt.projectileHit(projectile.world, position, self.ownerUuid(projectile));
+        } else if (self.deps.fire_starters.litState(hit.state)) |lit| {
+            // CampfireBlock asks whether it may act there, candles do not.
+            if (self.deps.fire_starters.isCampfire(hit.state) and !self.mayInteract(projectile)) return false;
+            // AbstractCandleBlock.setLit and CampfireBlock: flags 11.
+            try self.deps.mobs.deps.world_blocks.set(projectile.world, &.{.{ .position = position, .state = lit }}, .{ .immediate = true });
+        } else return false;
+        return try self.blockAt(projectile.world, .{ @floatFromInt(hit.cell[0]), @floatFromInt(hit.cell[1]), @floatFromInt(hit.cell[2]) }) != hit.state;
+    }
+
+    /// Projectile.mayInteract: a player's always may here, a mob's as the mobGriefing rule says,
+    /// and one with no owner may.
+    fn mayInteract(self: *Projectiles, projectile: *const Projectile) bool {
+        if (projectile.owner_mob == 0) return true;
+        if (self.mobOwner(projectile) == null) return true;
+        return self.deps.mobs.mobGriefing();
+    }
+
+    /// Projectile.getOwner as a living entity's uuid, while it is there.
+    fn ownerUuid(self: *Projectiles, projectile: *const Projectile) ?u128 {
+        if (projectile.owner_mob != 0) return if (self.mobOwner(projectile)) |mob| mob.entity.uuid else null;
+        if (!self.ownerPresent(projectile)) return null;
+        return self.deps.players.records[projectile.owner].uuid;
     }
 
     /// AbstractArrow.onHitBlock: it backs out of the face a little and stays.
@@ -2863,6 +3069,7 @@ pub const Projectiles = struct {
         return .{
             .critical = projectile.critical,
             .pierce = projectile.pierce,
+            .burning = projectile.fire_ticks > 0,
             .in_ground = projectile.in_ground,
             .trident = if (projectile.kind == .trident) .{ .loyalty = projectile.loyalty, .foil = projectile.foil } else null,
         };

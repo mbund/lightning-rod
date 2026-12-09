@@ -230,6 +230,21 @@ pub fn onFire(comptime Context: type, host: *const Host(Context), fire_ticks: i3
     return fire_ticks > 0 and !try host.fire_immune(host.context);
 }
 
+/// What block effects look for: fluids and the blocks that act on what is inside them.
+pub const acting = mob_blocks.mark_fluid | mob_blocks.mark_inside;
+
+/// Whether a body resting where it is meets nothing: no fluid and no block that acts on what is
+/// inside it, within a block of its box. Such a body's effects change nothing but what burns.
+pub fn quietAt(level: *const body.Level, position: [3]f64, width: f32, height: f32) !bool {
+    return quietWithin(level, position, position, width / 2.0, height);
+}
+
+fn quietWithin(level: *const body.Level, low: [3]f64, high: [3]f64, half: f64, tall: f64) !bool {
+    const first: [3]i32 = .{ mth.floor(low[0] - half) - 1, mth.floor(low[1]) - 1, mth.floor(low[2] - half) - 1 };
+    const last: [3]i32 = .{ mth.floor(high[0] + half) + 1, mth.floor(high[1] + tall) + 1, mth.floor(high[2] + half) + 1 };
+    return level.without(acting, first, last);
+}
+
 /// Entity.isInRain: rain on the block it is in or on the one at the top of its box.
 pub fn inRain(rain: *Rain, level: *const body.Level, position: [3]f64, height: f64) !bool {
     const at: [3]i32 = .{ mth.floor(position[0]), mth.floor(position[1]), mth.floor(position[2]) };
@@ -363,9 +378,7 @@ fn Walk(comptime Context: type) type {
                 low[axis] = @min(low[axis], point[axis]);
                 high[axis] = @max(high[axis], point[axis]);
             };
-            const first: [3]i32 = .{ mth.floor(low[0] - half) - 1, mth.floor(low[1]) - 1, mth.floor(low[2] - half) - 1 };
-            const last: [3]i32 = .{ mth.floor(high[0] + half) + 1, mth.floor(high[1] + tall) + 1, mth.floor(high[2] + half) + 1 };
-            return try host.level.without(mob_blocks.mark_fluid | mob_blocks.mark_inside, first, last);
+            return quietWithin(host.level, low, high, half, tall);
         }
 
         /// Entity.checkInsideBlocks over the tick's movements: each may take sixteen steps, split

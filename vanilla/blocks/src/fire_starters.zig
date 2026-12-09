@@ -55,6 +55,8 @@ pub const FireStarters = struct {
     fire_charge: u32,
     /// By state: the same block lit, or none for what cannot be lit.
     lit: []u16,
+    /// By block: the campfires tag.
+    campfires: []bool,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*FireStarters {
         const self = try allocator.create(FireStarters);
@@ -65,6 +67,7 @@ pub const FireStarters = struct {
             .flint_and_steel = @intCast(registry.itemId("minecraft:flint_and_steel") orelse return error.UnknownItem),
             .fire_charge = @intCast(registry.itemId("minecraft:fire_charge") orelse return error.UnknownItem),
             .lit = try allocator.alloc(u16, registry.block_state_names.len),
+            .campfires = try allocator.alloc(bool, registry.blocks.len),
         };
         try self.readTags();
         try deps.block_definitions.registry.onChange(self, readTags);
@@ -75,6 +78,7 @@ pub const FireStarters = struct {
     /// The tags come with the definitions, which a datapack may change.
     fn readTags(self: *FireStarters) !void {
         @memset(self.lit, none);
+        @memset(self.campfires, false);
         const blocks = self.deps.block_definitions.client.get("minecraft:block") orelse return;
         var renamed: [112]u8 = undefined;
         for (lightable) |kind| {
@@ -82,6 +86,7 @@ pub const FireStarters = struct {
             for (blocks.tags.members(found)) |member| {
                 if (member >= blocks.entries.len) continue;
                 const block = state_names.block(blocks.entries[member].name) orelse continue;
+                if (std.mem.eql(u8, kind.tag, "minecraft:campfires")) self.campfires[block] = true;
                 const info = registry.blocks[block];
                 for (@as(usize, @intCast(info.min_state))..@as(usize, @intCast(info.max_state)) + 1) |state| {
                     const name = registry.block_state_names[state];
@@ -100,6 +105,11 @@ pub const FireStarters = struct {
     pub fn litState(self: *const FireStarters, state: u16) ?u16 {
         const lit = self.lit[state];
         return if (lit == none) null else lit;
+    }
+
+    /// Whether a state is of a campfire.
+    pub fn isCampfire(self: *const FireStarters, state: u16) bool {
+        return self.campfires[registry.block_state_to_block[state]];
     }
 
     fn use(self: *FireStarters, context: *const item_actions.Context) !item_actions.Result {

@@ -396,6 +396,18 @@ pub const Tnt = struct {
         _ = try self.spawnShort(.{ .world = world, .position = at, .owner = owner });
     }
 
+    /// Whether a state is a TNT block.
+    pub fn isBlock(self: *const Tnt, state: u16) bool {
+        return state == self.tnt_state or std.mem.startsWith(u8, registry.block_state_names[state], "minecraft:tnt[");
+    }
+
+    /// TntBlock.onProjectileHit, for a burning projectile that may act there: lit by whoever shot
+    /// it, the block goes.
+    pub fn projectileHit(self: *Tnt, world: u32, position: chunks.Position, owner: ?u128) !void {
+        if (!try self.prime(world, position, owner)) return;
+        try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = self.air_state }}, .{});
+    }
+
     /// TntBlock.prime from FireBlock.checkBurnOut: the fire took the block already, and nobody lit it.
     fn caughtFire(context: *anyopaque, world: u32, position: chunks.Position) anyerror!void {
         const self: *Tnt = @ptrCast(@alignCast(context));
@@ -412,7 +424,7 @@ pub const Tnt = struct {
         if (player.flags.sneaking) return .pass;
         const position: chunks.Position = .{ .x = hit.position.x, .y = hit.position.y, .z = hit.position.z };
         const state = (try self.deps.world_blocks.read(1, player.world, .{position}))[0];
-        if (state != self.tnt_state and !std.mem.startsWith(u8, registry.block_state_names[state], "minecraft:tnt[")) return .pass;
+        if (!self.isBlock(state)) return .pass;
         if (!try self.prime(player.world, position, player.uuid)) {
             var message: [64]u8 = undefined;
             self.deps.chat.overlayComponent(player.handle.?, try text_component.translatable(&message, "block.minecraft.tnt.disabled", null));
@@ -608,7 +620,6 @@ pub const Tnt = struct {
             return at.tnt.deps.mobs.deps.block_edits.lowerCauldron(at.level.world, position);
         }
     };
-
 
     // What explosions do to TNT, mobs and boats.
 

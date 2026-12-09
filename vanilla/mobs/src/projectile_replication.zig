@@ -17,6 +17,7 @@ const entity_sync = replication.entity_sync;
 /// AbstractArrow's entity data: its flags, how many it pierces, whether it is stuck, and a
 /// trident's loyalty and glint.
 const ArrowData = struct {
+    burning: bool = false,
     critical: bool = false,
     pierce: u8 = 0,
     in_ground: bool = false,
@@ -90,6 +91,7 @@ pub const ProjectileReplication = struct {
                 // Its path met a mob or a player, which a client steps it against its own copy of.
                 .uncertain = projectiles.uncertain.contains(slot),
                 .data = .{
+                    .burning = seen.data.burning,
                     .critical = seen.data.critical,
                     .pierce = seen.data.pierce,
                     .in_ground = seen.data.in_ground,
@@ -106,6 +108,7 @@ pub const ProjectileReplication = struct {
     }
 
     fn writeData(_: *ProjectileReplication, entries: *entity_sync.Entries, data: ArrowData, changes: Sync.DataChanges) !void {
+        if (changes.contains(.burning)) try entries.putByte(0, if (data.burning) 1 else 0);
         if (changes.contains(.critical)) try entries.putByte(8, @intFromBool(data.critical));
         if (changes.contains(.pierce)) try entries.putByte(9, @intCast(data.pierce));
         if (changes.contains(.in_ground)) try entries.putBoolean(10, data.in_ground);
