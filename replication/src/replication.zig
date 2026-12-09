@@ -424,6 +424,8 @@ pub const Replication = struct {
                 motion.* = .{};
             }
             if (!std.meta.eql(next.flags, subject.flags)) flags_changed.insert(index);
+            // ServerEntity.sendDirtyEntityData tells the player its own flags too, which say it burns.
+            if (player.handle != null and player.playing() and !std.meta.eql(next.flags.flags, subject.flags.flags)) _ = self.sendOwnFlags(index, next.flags.flags);
             subject.* = next;
         }
         self.ticks += 1;
@@ -923,6 +925,18 @@ pub const Replication = struct {
 
     /// Tells a player's own client what its status effects show of it, which its observers hear
     /// with its flags. False when the client could not take it.
+    /// A player's own Entity.DATA_SHARED_FLAGS_ID, which the broadcasts of its flags pass by.
+    fn sendOwnFlags(self: *Replication, slot: usize, flags: minecraft.EntityFlags) bool {
+        const player = &self.deps.players.records[slot];
+        return self.deps.players.sendPacket(writeOwnFlags, player.protocol, player.handle.?, .{ @as(i32, @intCast(slot + 1)), flags });
+    }
+
+    fn writeOwnFlags(packet: wire_1_21_5.play.toClient.packet_set_entity_data.Writer, entity_id: i32, flags: minecraft.EntityFlags) ![]u8 {
+        var entries = try (try packet.id(entity_id)).packedItems(1);
+        try entries.advance(try packets.nested(.{writeFlagEntry}).write((try entries.next()).?, flags));
+        return (try entries.finish()).finish();
+    }
+
     pub fn sendOwnLook(self: *Replication, slot: usize) bool {
         const player = &self.deps.players.records[slot];
         return self.deps.players.sendPacket(writeOwnLook, player.protocol, player.handle.?, .{ @as(i32, @intCast(slot + 1)), &player.effect_look });

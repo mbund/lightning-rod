@@ -82,7 +82,7 @@ const Fixture = struct {
     /// Whether a client has room for output.
     fn open(self: *Fixture, index: usize) void {
         const generation: u64 = if (self.players.records[index].handle) |handle| handle.generation else 1;
-        self.service.credit[index].store(generation << 32 | sessions.Service.active , .release);
+        self.service.credit[index].store(generation << 32 | sessions.Service.active, .release);
     }
 
     fn step(self: *Fixture) !void {
@@ -259,4 +259,23 @@ test "a turn and a walk reach every observer whole" {
     // 90 degrees as an angle byte.
     try std.testing.expectEqual(@as(i8, 64), seen.value.yaw);
     try std.testing.expectEqual(@as(?i8, 64), seen.value.head);
+}
+
+test "a player that starts burning is told so as well as those who see it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture: Fixture = undefined;
+    try fixture.init(arena.allocator(), 2);
+    try fixture.step();
+    try fixture.step();
+    fixture.log.clear();
+    fixture.players.records[0].flags.burning = true;
+    try fixture.step();
+    const data = Client.packetId(.set_entity_data);
+    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(0, data));
+    try std.testing.expectEqual(@as(usize, 1), fixture.log.count(1, data));
+    // Nothing changed, nothing is sent again.
+    fixture.log.clear();
+    try fixture.step();
+    try std.testing.expectEqual(@as(usize, 0), fixture.log.count(0, data));
 }
