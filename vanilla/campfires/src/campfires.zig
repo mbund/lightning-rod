@@ -21,7 +21,7 @@ const storage = @import("storage");
 const records = @import("records");
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const CampfireRecipes = @import("campfire_recipes.zig").CampfireRecipes;
-const containers = @import("containers.zig");
+const containers = @import("vanilla_containers").containers;
 const Containers = containers.Containers;
 const Key = containers.Key;
 

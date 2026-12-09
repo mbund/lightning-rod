@@ -44,17 +44,17 @@ const Signs = @import("vanilla_blocks").signs.Signs;
 const sign_text = @import("vanilla_blocks").sign_text;
 const commands = @import("commands");
 const Cake = @import("vanilla_blocks").cake.Cake;
-const Campfires = @import("vanilla_containers").campfires.Campfires;
+const Campfires = @import("vanilla_campfires").campfires.Campfires;
 const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const Durability = @import("vanilla_items").item_properties.Durability;
 const Containers = @import("vanilla_containers").containers.Containers;
-const Chests = @import("vanilla_containers").chests.Chests;
-const FurnaceBlocks = @import("vanilla_containers").furnace.FurnaceBlocks;
-const CraftingTables = @import("vanilla_containers").crafting_tables.CraftingTables;
+const Chests = @import("vanilla_chests").chests.Chests;
+const FurnaceBlocks = @import("vanilla_furnaces").furnace_blocks.FurnaceBlocks;
+const CraftingTables = @import("vanilla_crafting_tables").crafting_tables.CraftingTables;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const ContainerKey = @import("vanilla_containers").containers.Key;
-const furnace = @import("vanilla_containers").furnace;
+const furnace = @import("vanilla_furnaces").furnace_blocks;
 const conservation = @import("menu_conservation_test.zig");
 
 test {

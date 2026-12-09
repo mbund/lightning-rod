@@ -23,7 +23,7 @@ const Items = @import("vanilla_items").items.Items;
 const EquipmentSlots = @import("vanilla_items").item_properties.EquipmentSlots;
 const PlayerTicks = @import("players").player_ticks.PlayerTicks;
 const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
-const FurnaceMenu = @import("vanilla_containers").furnace.Menu;
+const FurnaceMenu = @import("vanilla_furnaces").furnace_blocks.Menu;
 
 pub const InventoryFixture = struct {
     definitions: definition_provider.Dependencies,

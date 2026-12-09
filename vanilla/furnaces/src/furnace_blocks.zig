@@ -20,9 +20,9 @@ const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const placement = @import("vanilla_blocks").placement;
 const blocks = @import("vanilla_content").container_blocks;
 const fuel = @import("vanilla_crafting").fuel;
-const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
+const Furnaces = @import("furnaces.zig").Furnaces;
 const Experience = @import("vanilla_survival").experience.Experience;
-const containers = @import("containers.zig");
+const containers = @import("vanilla_containers").containers;
 const Containers = containers.Containers;
 const Key = containers.Key;
 

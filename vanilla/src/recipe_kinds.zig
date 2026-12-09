@@ -4,8 +4,8 @@
 const std = @import("std");
 const provider = @import("vanilla_definitions").definition_provider;
 const Crafting = @import("vanilla_crafting").crafting_registry.Crafting;
-const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
-const CampfireRecipes = @import("vanilla_containers").campfire_recipes.CampfireRecipes;
+const Furnaces = @import("vanilla_furnaces").furnaces.Furnaces;
+const CampfireRecipes = @import("vanilla_campfires").campfire_recipes.CampfireRecipes;
 
 pub const RecipeKinds = struct {
     crafting: *Crafting,

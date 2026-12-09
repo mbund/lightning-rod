@@ -8,7 +8,7 @@ const reactions = @import("world_blocks").reactions;
 const menu_click = @import("vanilla_inventory").menu_click;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
-const containers = @import("containers.zig");
+const containers = @import("vanilla_containers").containers;
 const Containers = containers.Containers;
 const Key = containers.Key;
 

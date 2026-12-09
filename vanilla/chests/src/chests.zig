@@ -15,7 +15,7 @@ const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const placement = @import("vanilla_blocks").placement;
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const blocks = @import("vanilla_content").container_blocks;
-const containers = @import("containers.zig");
+const containers = @import("vanilla_containers").containers;
 const Containers = containers.Containers;
 const Key = containers.Key;
 

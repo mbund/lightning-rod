@@ -11,7 +11,6 @@ const body = @import("vanilla_bodies").body;
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 
-
 pub const SpawnEggs = struct {
     pub const id = "minecraft:spawn_eggs";
     pub const Configuration = struct {};

@@ -1,20 +1,20 @@
 //! Furnaces' recipes and fuel: smelting compiled from every recipe given, the book's part, and
 //! what burns and for how long.
 
-const smelting = @import("smelting.zig");
-const fuel = @import("fuel.zig");
+const smelting = @import("vanilla_crafting").smelting;
+const fuel = @import("vanilla_crafting").fuel;
 const Items = @import("vanilla_items").items.Items;
 const inventories = @import("inventories");
 const item_data = @import("vanilla_items").item_data;
-const crafting = @import("crafting.zig");
+const crafting = @import("vanilla_crafting").crafting;
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const registry = @import("vanilla_content").registry;
-const recipes = @import("recipes.zig");
+const recipes = @import("vanilla_crafting").recipes;
 const ItemRegistry = @import("vanilla_items").item_registry.ItemRegistry;
-const Recipes = @import("recipe_registry.zig").Recipes;
-const RecipeBookRegistry = @import("recipe_book_registry.zig").RecipeBookRegistry;
+const Recipes = @import("vanilla_crafting").recipe_registry.Recipes;
+const RecipeBookRegistry = @import("vanilla_crafting").recipe_book_registry.RecipeBookRegistry;
 
 /// SmeltingRecipe, whose CookingBookCategory is food, blocks or misc, misc when none is given, and
 /// whose time is 200 ticks when none is given.
