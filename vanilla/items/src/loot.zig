@@ -632,7 +632,8 @@ pub const Tables = struct {
             const state_name = game_data.registry.blockStateName(@intCast(block.default_state)).?;
             const name = state_name[0 .. std.mem.indexOfScalar(u8, state_name, '[') orelse state_name.len];
             const colon = std.mem.indexOfScalar(u8, name, ':').?;
-            const location = try std.fmt.allocPrint(temporary, "{s}:blocks/{s}", .{ name[0..colon], name[colon + 1 ..] });
+            const path = try standingVariant(temporary, name[colon + 1 ..]);
+            const location = try std.fmt.allocPrint(temporary, "{s}:blocks/{s}", .{ name[0..colon], path });
             table.* = compiler.tables.get(location) orelse null;
         }
         var named: std.StringHashMapUnmanaged(*const Table) = .empty;
@@ -642,6 +643,32 @@ pub const Tables = struct {
         return .{ .blocks = blocks, .named = named };
     }
 };
+
+/// The block whose loot table a block drops by: a wall variant, as BlockBehaviour.Properties.wallVariant
+/// and dropsLike make it, drops what the block that stands does. Every block named with `wall_`
+/// before another word is one: wall torches, signs, hanging signs, banners, heads and coral fans.
+fn standingVariant(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, path, "wall_")) return path["wall_".len..];
+    const at = std.mem.indexOf(u8, path, "_wall_") orelse return path;
+    return std.mem.concat(allocator, u8, &.{ path[0..at], path[at + "_wall".len ..] });
+}
+
+test "wall variants drop by the block that stands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "wall_torch", "torch" },
+        .{ "soul_wall_torch", "soul_torch" },
+        .{ "oak_wall_sign", "oak_sign" },
+        .{ "dark_oak_wall_hanging_sign", "dark_oak_hanging_sign" },
+        .{ "white_wall_banner", "white_banner" },
+        .{ "wither_skeleton_wall_skull", "wither_skeleton_skull" },
+        .{ "dead_tube_coral_wall_fan", "dead_tube_coral_fan" },
+        .{ "cobblestone_wall", "cobblestone_wall" },
+        .{ "stone", "stone" },
+    }) |pair| try std.testing.expectEqualStrings(pair[1], try standingVariant(allocator, pair[0]));
+}
 
 const Preparation = struct {
     allocator: std.mem.Allocator,
