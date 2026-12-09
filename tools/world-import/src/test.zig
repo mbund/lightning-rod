@@ -51,28 +51,44 @@ fn region(directory: std.Io.Dir, io: std.Io, name: []const u8, x: i32, z: i32, b
     try file.writePositionalAll(io, bytes, size + 5);
 }
 
-fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, furnace: bool) !void {
+const Column = enum { chest, furnace, campfire };
+
+fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, kind: Column) !void {
+    const furnace = kind == .furnace;
+    const campfire = kind == .campfire;
     var bytes: [8192]u8 = undefined;
     var frames: [32]nbt.WriteFrame = undefined;
     var writer = nbt.Writer.init(&bytes, &frames);
-    const x: i32 = if (furnace) -2 else -1;
+    const x: i32 = switch (kind) {
+        .chest => -1,
+        .furnace => -2,
+        .campfire => -3,
+    };
     try writer.beginNamedCompound("");
     try writer.putInt("DataVersion", 4440);
     try writer.putInt("xPos", x);
     try writer.putInt("zPos", -1);
     try writer.putString("Status", "minecraft:full");
     // Time players spent near it, which the furnace chunk has none of.
-    if (!furnace) try writer.putLong("InhabitedTime", 4200);
+    if (kind == .chest) try writer.putLong("InhabitedTime", 4200);
     try writer.beginNamedList("sections", .compound, 1);
     try writer.beginCompoundElement();
     try writer.putByte("Y", 4);
     try writer.beginNamedCompound("block_states");
     try writer.beginNamedList("palette", .compound, 1);
     try writer.beginCompoundElement();
-    try writer.putString("Name", if (furnace) "minecraft:furnace" else "minecraft:chest");
+    try writer.putString("Name", switch (kind) {
+        .chest => "minecraft:chest",
+        .furnace => "minecraft:furnace",
+        .campfire => "minecraft:soul_campfire",
+    });
     try writer.beginNamedCompound("Properties");
     try writer.putString("facing", "north");
-    if (furnace) try writer.putString("lit", "true") else {
+    if (campfire) {
+        try writer.putString("lit", "true");
+        try writer.putString("signal_fire", "false");
+        try writer.putString("waterlogged", "false");
+    } else if (furnace) try writer.putString("lit", "true") else {
         try writer.putString("waterlogged", "false");
         try writer.putString("type", "single");
     }
@@ -92,13 +108,21 @@ fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, furnace: bool) !
     try writer.endList();
     try writer.beginNamedList("block_entities", .compound, 1);
     try writer.beginCompoundElement();
-    try writer.putString("id", if (furnace) "minecraft:furnace" else "minecraft:chest");
+    try writer.putString("id", switch (kind) {
+        .chest => "minecraft:chest",
+        .furnace => "minecraft:furnace",
+        .campfire => "minecraft:campfire",
+    });
     try writer.putInt("x", x * 16);
     try writer.putInt("y", 64);
     try writer.putInt("z", -16);
     try writer.beginNamedList("Items", .compound, 1);
     try writer.beginCompoundElement();
-    try item(&writer, 0, if (furnace) "minecraft:iron_ore" else "minecraft:bread", 3);
+    try item(&writer, if (campfire) 2 else 0, switch (kind) {
+        .chest => "minecraft:bread",
+        .furnace => "minecraft:iron_ore",
+        .campfire => "minecraft:mutton",
+    }, if (campfire) 1 else 3);
     try writer.endCompound();
     try writer.endList();
     if (furnace) {
@@ -109,6 +133,11 @@ fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, furnace: bool) !
         try writer.beginNamedCompound("RecipesUsed");
         try writer.putInt("minecraft:iron_ingot_from_smelting_iron_ore", 2);
         try writer.endCompound();
+    }
+    if (campfire) {
+        // The third slot holds the food, the first counted down after its own was cooked.
+        try writer.putIntArray("CookingTimes", &.{ 600, 0, 250, 0 });
+        try writer.putIntArray("CookingTotalTimes", &.{ 600, 0, 600, 0 });
     }
     try writer.endCompound();
     try writer.endList();
@@ -267,12 +296,13 @@ fn fixture(directory: std.Io.Dir, io: std.Io, unsupported: bool) !void {
     try directory.createDirPath(io, "source/entities");
     try directory.createDirPath(io, "source/playerdata");
     try directory.writeFile(io, .{ .sub_path = "source/entities/r.0.0.mca", .data = &.{} });
-    try terrain(directory, io, "source/region/r.-1.-1.mca", false);
-    try terrain(directory, io, "source/region/r.-1.-1.mca", true);
+    try terrain(directory, io, "source/region/r.-1.-1.mca", .chest);
+    try terrain(directory, io, "source/region/r.-1.-1.mca", .furnace);
+    try terrain(directory, io, "source/region/r.-1.-1.mca", .campfire);
     try directory.createDirPath(io, "source/DIM-1/region");
     try directory.createDirPath(io, "source/DIM1/region");
-    try terrain(directory, io, "source/DIM-1/region/r.-1.-1.mca", false);
-    try terrain(directory, io, "source/DIM1/region/r.-1.-1.mca", false);
+    try terrain(directory, io, "source/DIM-1/region/r.-1.-1.mca", .chest);
+    try terrain(directory, io, "source/DIM1/region/r.-1.-1.mca", .chest);
     try player(directory, io, false);
     try directory.createDirPath(io, "source/advancements");
     try directory.writeFile(io, .{
@@ -397,6 +427,13 @@ test "Java world import reopens terrain players containers items and orbs throug
     const state = try vanilla.furnace_state.State.decode(&furnace);
     try std.testing.expectEqual(@as(u32, 50), state.cook);
     try std.testing.expectEqual(@as(u32, 80), state.burn_left);
+    // The campfire keeps its food where it lay and what it had counted, the empty slots nothing.
+    const campfire_key: vanilla.container_storage.Key = .{ .world = world, .position = .{ .x = -48, .y = 64, .z = -16 } };
+    var campfire: [vanilla.campfire_state.encoded_bytes]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, campfire.len), try native.containers.states.get(&campfire_key.encode(), &campfire));
+    try std.testing.expectEqualDeep(vanilla.campfire_state.State{ .progress = .{ 0, 0, 250, 0 }, .time = .{ 0, 0, 600, 0 } }, try vanilla.campfire_state.State.decode(&campfire));
+    const food = (try native.inventories.get(.{ .owner = campfire_key.owner(), .index = 2 })).stack.?;
+    try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:mutton").?)), try native.items.kind(food));
     const dropped = try vanilla.ItemEntities.init(allocator, io, .{}, .{ .record_workspaces = native.workspace, .metrics = &metrics, .entities = native.entities, .inventories = native.inventories, .items = native.items, .worlds = native.worlds, .storage = try store.openSpace(vanilla.ItemEntities.id) });
     // The imported item comes into memory with its column, as near a player.
     try native.entities.columnsChanged(&.{.{ .world = world, .x = -1, .z = -1 }}, &.{});

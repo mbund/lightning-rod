@@ -166,6 +166,7 @@ pub const BlockEvents = @import("vanilla_blocks").block_events.BlockEvents;
 pub const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 pub const container_storage = @import("vanilla_containers").containers;
 pub const furnace_state = @import("vanilla_containers").furnace;
+pub const campfire_state = @import("vanilla_containers").campfires;
 pub const content_components = @import("vanilla_definitions").content_components;
 pub const Containers = @import("vanilla_containers").containers.Containers;
 pub const FurnaceTicks = @import("vanilla_containers").containers.FurnaceTicks;

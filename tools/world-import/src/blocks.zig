@@ -15,7 +15,8 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         const name = try (try fields.field(doc, node, "id")).string();
         const chest = std.mem.eql(u8, name, "minecraft:chest");
         const furnace = std.mem.eql(u8, name, "minecraft:furnace");
-        if (!chest and !furnace) {
+        const campfire = std.mem.eql(u8, name, "minecraft:campfire");
+        if (!chest and !furnace and !campfire) {
             try owner.unsupported("block entity", name);
             continue;
         }
@@ -29,6 +30,13 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         const section = @divFloor(key.position.y, 16);
         if (section < dimension.minimum_section or section >= dimension.minimum_section + dimension.section_count) return error.BlockEntityOutsideDimension;
         const block = try owner.reader.getBlock(world, key.position);
+        if (campfire) {
+            if (owner.campfire_layout.kindOf(block) == null) return error.BlockEntityMismatch;
+            if (node.childNamed(doc.nodes, "Items")) |inventory| try items.inventory(owner, scratch, doc, inventory, key.owner(), false, vanilla.campfire_state.slots);
+            try importCampfire(owner, doc, node, key);
+            owner.counts.campfires += 1;
+            continue;
+        }
         const expected: usize = @intCast(if (chest) game_data.registry.block_chest_default_state else game_data.registry.block_furnace_default_state);
         if (game_data.registry.block_state_to_block[block] != game_data.registry.block_state_to_block[expected]) return error.BlockEntityMismatch;
         for ([_][]const u8{ "LootTable", "CustomName", "Lock", "lock" }) |unsupported| if (node.childNamed(doc.nodes, unsupported) != null) try owner.unsupported("container field", unsupported);
@@ -100,4 +108,38 @@ fn importFurnace(owner: *world_import.Import, scratch: std.mem.Allocator, doc: n
             try owner.containers.rewards.put(&reward_key, &reward);
         }
     }
+}
+
+/// CampfireBlockEntity.loadAdditional: each slot's progress and cooking time, as many as the arrays
+/// give and 0 for the rest. Only a campfire holding food has a record, as only it ticks.
+fn importCampfire(owner: *world_import.Import, doc: nbt.Document, node: nbt.Node, key: vanilla.container_storage.Key) !void {
+    const Campfire = vanilla.campfire_state;
+    var slots: [Campfire.slots]inventories.Slot = undefined;
+    var contents: [Campfire.slots]inventories.Contents = undefined;
+    for (&slots, 0..) |*slot, index| slot.* = .{ .owner = key.owner(), .index = @intCast(index) };
+    try owner.inventories.getMany(&slots, &contents);
+    var state: Campfire.State = .{};
+    var food = false;
+    for ([_][]const u8{ "CookingTimes", "CookingTotalTimes" }, [_]*[Campfire.slots]u32{ &state.progress, &state.time }) |field, values| {
+        const array = (node.childNamed(doc.nodes, field) orelse continue).intArray() catch return error.InvalidCampfire;
+        for (values[0..@min(Campfire.slots, array.len())], 0..) |*value, index| value.* = std.math.cast(u32, array.get(index)) orelse return error.InvalidCampfire;
+    }
+    for (contents, &state.progress, &state.time) |content, *progress, *time| {
+        if (content.stack == null) {
+            // What an empty slot counted is never seen: food put in starts it again.
+            progress.* = 0;
+            time.* = 0;
+            continue;
+        }
+        food = true;
+        // cookTick drops food as its progress reaches its time, so only edited data has more.
+        if (time.* == 0 or progress.* >= time.*) {
+            try owner.unsupported("campfire", "food past its cooking time");
+            time.* = @max(time.*, 1);
+            progress.* = time.* - 1;
+        }
+    }
+    if (!food) return;
+    var bytes: [Campfire.encoded_bytes]u8 = undefined;
+    try owner.containers.states.put(&key.encode(), state.encode(&bytes));
 }
