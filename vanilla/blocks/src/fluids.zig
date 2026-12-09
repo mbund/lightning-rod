@@ -185,7 +185,8 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
     const faces = try allocator.alloc([6][2]u32, count);
     var rectangles: std.ArrayListUnmanaged(Rectangle) = .empty;
     // A name with water let in, then with its fire put out.
-    var scratch: [512]u8 = undefined;
+    const scratch = try allocator.alloc(u8, 512);
+    defer allocator.free(scratch);
     for (registry.block_state_names, 0..) |name, index| {
         const state: u16 = @intCast(index);
         const facts = physics.get(state);

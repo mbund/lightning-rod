@@ -332,8 +332,8 @@ pub fn bottomFull(state: u16) bool {
     }
     if (count == 0) return false;
     const edges = 2 + count * 2;
-    std.mem.sort(f64, xs[0..edges], {}, std.sort.asc(f64));
-    std.mem.sort(f64, zs[0..edges], {}, std.sort.asc(f64));
+    std.sort.insertion(f64, xs[0..edges], {}, std.sort.asc(f64));
+    std.sort.insertion(f64, zs[0..edges], {}, std.sort.asc(f64));
     // Each cell between neighbouring edges is covered by some box.
     for (0..edges - 1) |i| {
         if (xs[i + 1] - xs[i] < 1e-7) continue;

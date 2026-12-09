@@ -101,11 +101,10 @@ test "a batch reads what each block entity stored, in order, across reads the bu
     const storage = @import("storage");
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
-    var path_bytes: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/data", .{directory.sub_path});
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/data", .{directory.sub_path});
     var registry_metrics = try metrics.Registry.init(allocator, io, .{ .enabled = false });
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
     defer store.deinit();
