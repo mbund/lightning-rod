@@ -9,6 +9,8 @@ const Worlds = @import("worlds").Worlds;
 const module = @import("world_blocks.zig");
 const WorldBlocks = module.WorldBlocks;
 const Flags = @import("reactions.zig").Flags;
+const lighting = @import("lighting");
+const BlockProperties = @import("block_properties").BlockProperties;
 
 const testing = std.testing;
 const states = 4096;
@@ -315,4 +317,74 @@ test "with no memory left columns wait, and come once others go" {
     }
     for (fixture.blocks.rows) |row| try testing.expect(row.state == .absent or row.state == .there);
     try testing.expect(fixture.domains.ticks(.{ .world = 1, .x = 0, .z = 0 }));
+}
+
+test "block entity data goes to the store in order, is a change where blocks are in memory, and goes with its block" {
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    var fixture: Fixture = undefined;
+    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/data", .{directory.sub_path}), 8 * 1024 * 1024);
+    defer fixture.deinit();
+    // Block 5 carries a block entity with data, block 6 one without.
+    const dark: [states]lighting.Properties = @splat(.{ .opacity = 15, .emission = 0, .faces = @splat(0) });
+    var entities: [states]?u8 = @splat(null);
+    for ([_]u16{ 10, 11 }) |state| entities[state] = 0;
+    for ([_]u16{ 12, 13 }) |state| entities[state] = 1;
+    var properties: BlockProperties = .init(.{ .states = &dark, .faces = 1, .occlusion = &.{0} }, &entities, &.{ .{ .name = "test:sign", .data_max = 8 }, .{ .name = "test:chest" } });
+    fixture.blocks.deps.blocks = &properties;
+    try testing.expect(fixture.blocks.carriesData(11) and !fixture.blocks.carriesData(12) and !fixture.blocks.carriesData(0));
+
+    fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
+    var turns: usize = 0;
+    while (!fixture.blocks.holds(.{ .world = 0, .x = 0, .z = 0 })) : (turns += 1) {
+        try testing.expect(turns < 1000);
+        try fixture.step();
+        try fixture.terrainTurn();
+    }
+    const near: chunks.Position = .{ .x = 1, .y = 2, .z = 3 };
+    const far: chunks.Position = .{ .x = 200, .y = 2, .z = 3 };
+    try testing.expect(fixture.blocks.get(0, far) == null);
+    try fixture.blocks.set(0, &.{ .{ .position = near, .state = 10 }, .{ .position = far, .state = 10 } }, .quiet);
+
+    const before = fixture.blocks.changes.end;
+    try fixture.blocks.setData(0, &.{ .{ .position = near, .bytes = "first" }, .{ .position = far, .bytes = "far" }, .{ .position = near, .bytes = "abc" } });
+    // What is in memory changed to what it was, twice, and clients are sent it.
+    try testing.expectEqual(before + 2, fixture.blocks.changes.end);
+    for (before..fixture.blocks.changes.end) |at| {
+        const change = fixture.blocks.changes.at(at).*;
+        try testing.expectEqual(near, change.position());
+        try testing.expect(change.old == 10 and change.new == 10 and change.clients);
+    }
+    try expectData(&fixture, &.{ near, far }, &.{ "abc", "far" });
+    try testing.expectError(error.BlockEntityDataTooLarge, fixture.blocks.setData(0, &.{.{ .position = near, .bytes = "123456789" }}));
+
+    // Another state of its block keeps it, another block takes it, in memory or not.
+    try fixture.blocks.set(0, &.{.{ .position = near, .state = 11 }}, .quiet);
+    try expectData(&fixture, &.{ near, far }, &.{ "abc", "far" });
+    try fixture.blocks.set(0, &.{ .{ .position = near, .state = 12 }, .{ .position = far, .state = 0 } }, .quiet);
+    try expectData(&fixture, &.{ near, far }, &.{ null, null });
+    // A block entity without data has none, and nothing has none of its own.
+    try testing.expectError(error.BlockEntityDataTooLarge, fixture.blocks.setData(0, &.{.{ .position = near, .bytes = "x" }}));
+    try testing.expectError(error.NoBlockEntity, fixture.blocks.setData(0, &.{.{ .position = far, .bytes = "x" }}));
+
+    // Explosions set block after block held: what went goes once the run is done.
+    try fixture.blocks.set(0, &.{.{ .position = near, .state = 10 }}, .quiet);
+    try fixture.blocks.setData(0, &.{.{ .position = near, .bytes = "held" }});
+    fixture.blocks.hold();
+    try fixture.blocks.set(0, &.{.{ .position = near, .state = 0 }}, .quiet);
+    try expectData(&fixture, &.{near}, &.{"held"});
+    try fixture.blocks.release();
+    try expectData(&fixture, &.{near}, &.{null});
+}
+
+fn expectData(fixture: *Fixture, positions: []const chunks.Position, expected: []const ?[]const u8) !void {
+    var bytes: [64]u8 = undefined;
+    var values: [4]?[]const u8 = undefined;
+    var complete: [4]bool = undefined;
+    var output: records.PackedRead = .{ .bytes = &bytes, .values = values[0..positions.len], .complete = complete[0..positions.len] };
+    try fixture.terrain.blockEntities(0, positions, &output);
+    for (expected, values[0..positions.len]) |want, got| {
+        if (want) |text| try testing.expectEqualStrings(text, got.?) else try testing.expectEqual(@as(?[]const u8, null), got);
+    }
 }

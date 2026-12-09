@@ -17,6 +17,7 @@ const reactions = @import("reactions.zig");
 const block_events = @import("block_events.zig");
 const domains_module = @import("domains").domains;
 const Worlds = @import("worlds").Worlds;
+const BlockProperties = @import("block_properties").BlockProperties;
 
 const assert = std.debug.assert;
 const Domains = domains_module.Domains;
@@ -89,6 +90,9 @@ pub const WorldBlocks = struct {
         chunks: *chunks.Chunks,
         domains: *Domains,
         worlds: *Worlds,
+        /// Which states carry block entities that send clients data of themselves. Without it no
+        /// state does.
+        blocks: ?*BlockProperties = null,
     };
 
     const sections_max = loader_module.sections_max;
@@ -151,12 +155,18 @@ pub const WorldBlocks = struct {
     depth: usize = 0,
     /// Runs of sets whose followers are told once the run is done.
     held: usize = 0,
+    /// Block entities whose blocks went, whose data goes from the store once the set is done.
+    removals: [chunks.Chunks.block_entity_batch_max]Removal = undefined,
+    removal_count: usize = 0,
+    /// Writing block entity data, of which the store tells this.
+    storing: bool = false,
 
     const no_biomes = std.math.maxInt(u32);
     const followers_max = 8;
     const batch_max = 4096;
     const write_max = 4096;
     const Changed = struct { section: chunks.Section, cell: u12 };
+    const Removal = struct { world: u32, position: chunks.Position, state: u16 };
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*WorldBlocks {
         if (configuration.memory / Pages.page_bytes < 2 * column_pages or configuration.blocks_of.len == 0 or configuration.updates == 0) return error.InvalidConfiguration;
@@ -342,6 +352,8 @@ pub const WorldBlocks = struct {
         try self.put(world, position, old, state, flags.clients);
         // LevelChunk.setBlockState: the block entity's side effects, then affectNeighborsAfterRemoval.
         if (!self.sameBlock(old, state)) {
+            // Its block entity goes, and what clients were sent of it with it.
+            if (self.carriesData(old)) try self.removeData(world, position, state);
             try self.handlers.tell(.block_entity_removed, .{ .world = world, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
             if (flags.neighbours or flags.moved) try self.handlers.tell(.removed, .{ .world = world, .position = position, .state = old, .other = state, .flags = flags, .limit = limit });
         }
@@ -356,6 +368,77 @@ pub const WorldBlocks = struct {
             onward.suppress_drops = false;
             for (reactions.shape_order) |direction| try self.updateShape(world, direction.from(position), direction.opposite(), state, onward, limit - 1);
         }
+    }
+
+    /// What clients are sent of a block entity, as BlockEntity.getUpdateTag makes it: network NBT,
+    /// none for nothing.
+    pub const Data = struct { position: chunks.Position, bytes: ?[]const u8 };
+
+    /// Whether a state carries a block entity that sends clients data of itself.
+    pub fn carriesData(self: *const WorldBlocks, state: u16) bool {
+        const blocks = self.deps.blocks orelse return false;
+        return blocks.carriesData(state);
+    }
+
+    /// Sets what clients are sent of block entities, in order, as BlockEntity.setChanged and
+    /// markUpdated do: each block keeps its state, whoever follows changes hears of it as a change,
+    /// and clients are sent it again with what it carries. The store holds it from here, where
+    /// `chunks.Chunks.blockEntities` reads it.
+    pub fn setData(self: *WorldBlocks, world: u32, entries: []const Data) !void {
+        try self.flushRemovals();
+        const blocks = self.deps.blocks orelse return error.NoBlockEntityData;
+        var start: usize = 0;
+        while (start < entries.len) {
+            const batch = entries[start..@min(start + chunks.Chunks.block_entity_batch_max, entries.len)];
+            var writes: [chunks.Chunks.block_entity_batch_max]chunks.Chunks.BlockEntityWrite = undefined;
+            for (batch, writes[0..batch.len]) |entry, *stored| {
+                const state = (try self.read(1, world, .{entry.position}))[0];
+                const entity = blocks.entityType(state) orelse return error.NoBlockEntity;
+                if (entry.bytes) |bytes| if (bytes.len > entity.data_max) return error.BlockEntityDataTooLarge;
+                stored.* = .{ .position = entry.position, .state = state, .bytes = entry.bytes };
+            }
+            try self.storeData(world, writes[0..batch.len]);
+            for (writes[0..batch.len]) |stored| {
+                const position = stored.position;
+                if (self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) == null) continue;
+                (try self.changes.add()).* = .{ .x = position.x, .z = position.z, .y = @intCast(position.y), .world = @intCast(world), .old = stored.state, .new = stored.state };
+            }
+            start += batch.len;
+        }
+        if (self.depth == 0 and self.held == 0) try self.catchUp();
+    }
+
+    fn removeData(self: *WorldBlocks, world: u32, position: chunks.Position, state: u16) !void {
+        if (self.removal_count == self.removals.len) try self.flushRemovals();
+        self.removals[self.removal_count] = .{ .world = world, .position = position, .state = state };
+        self.removal_count += 1;
+    }
+
+    /// Removes from the store the data of block entities whose blocks went, in order, a world's
+    /// together, each told with the state its cell holds now.
+    fn flushRemovals(self: *WorldBlocks) !void {
+        var writes: [chunks.Chunks.block_entity_batch_max]chunks.Chunks.BlockEntityWrite = undefined;
+        var at: usize = 0;
+        while (at < self.removal_count) {
+            const world = self.removals[at].world;
+            var count: usize = 0;
+            while (at < self.removal_count and self.removals[at].world == world) : (at += 1) {
+                const removal = self.removals[at];
+                writes[count] = .{ .position = removal.position, .state = self.get(world, removal.position) orelse removal.state, .bytes = null };
+                count += 1;
+            }
+            try self.storeData(world, writes[0..count]);
+        }
+        self.removal_count = 0;
+    }
+
+    /// Writes block entity data to the store, which tells this of the cells as edits to the states
+    /// they hold: nothing to do here.
+    fn storeData(self: *WorldBlocks, world: u32, writes: []const chunks.Chunks.BlockEntityWrite) !void {
+        assert(!self.storing);
+        self.storing = true;
+        defer self.storing = false;
+        try self.deps.chunks.setBlockEntities(world, writes);
     }
 
     fn sameBlock(self: *const WorldBlocks, a: u16, b: u16) bool {
@@ -450,6 +533,7 @@ pub const WorldBlocks = struct {
     /// Followers hear of what they have not yet, as of what was set past this in the store, which is
     /// told of nowhere else. For those that are about to act on what they follow.
     pub fn catchUp(self: *WorldBlocks) !void {
+        try self.flushRemovals();
         // What followers change is told once they are done with what they are told now.
         if (self.telling) return;
         self.telling = true;
@@ -484,6 +568,7 @@ pub const WorldBlocks = struct {
     /// together.
     pub fn write(self: *WorldBlocks) !void {
         if (self.writing) return;
+        try self.flushRemovals();
         self.writing = true;
         defer self.writing = false;
         while (self.written.at < self.changes.end) {
@@ -648,7 +733,7 @@ pub const WorldBlocks = struct {
 
     /// Blocks changed in the store, not by way of memory: where none is, and in what sets them directly.
     fn changed(self: *WorldBlocks, section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
-        if (self.failure != null or self.writing) return;
+        if (self.failure != null or self.writing or self.storing) return;
         self.changedOutside(section, edits, previous) catch |err| {
             self.failure = err;
         };
