@@ -84,6 +84,8 @@ final class PhysicsSnapshot {
                 for (int i = 0; i < faces.length; i++) if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, faces[i])) sturdy |= 1 << i;
                 // Block.canSupportCenter from above: candles, lanterns and the like stand on it.
                 if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.UP, SupportType.CENTER)) sturdy |= 1 << 6;
+                // And from below: ceiling hanging signs hang from it.
+                if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.DOWN, SupportType.CENTER)) sturdy |= 1 << 7;
                 output.writeByte(sturdy);
                 for (int shape : collisions.get(stateIndex)) {
                     if (shape > 65535) throw new IllegalStateException("Too many spawn collision shapes");

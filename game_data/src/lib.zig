@@ -54,5 +54,11 @@ test "a top holds what stands on its center where vanilla's center support says 
     try std.testing.expect(!physics.get(testState("minecraft:oak_slab[type=bottom,waterlogged=false]")).center_support);
     try std.testing.expect(!physics.get(testState("minecraft:air")).center_support);
     try std.testing.expect(!physics.get(testState("minecraft:oak_sapling[stage=0]")).center_support);
+    // From below: a top slab's bottom is too high, a bottom slab's holds, and so does a fence post.
+    try std.testing.expect(physics.get(testState("minecraft:stone")).center_support_below);
+    try std.testing.expect(physics.get(testState("minecraft:oak_slab[type=bottom,waterlogged=false]")).center_support_below);
+    try std.testing.expect(!physics.get(testState("minecraft:oak_slab[type=top,waterlogged=false]")).center_support_below);
+    try std.testing.expect(physics.get(testState("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]")).center_support_below);
+    try std.testing.expect(!physics.get(testState("minecraft:air")).center_support_below);
     try std.testing.expectEqual(@as(u8, 0), physics.get(testState("minecraft:stone")).sturdy & 0xc0);
 }
