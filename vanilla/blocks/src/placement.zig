@@ -182,22 +182,7 @@ pub const Placement = struct {
         }) else .pass;
 
         if (custom == .denied) allowed = false;
-        var candidates = players.nearby(player.world, .{
-            .x = @as(f64, @floatFromInt(position.x)) + 0.5,
-            .y = @floatFromInt(position.y),
-            .z = @as(f64, @floatFromInt(position.z)) + 0.5,
-        }, 1);
-        if (custom == .pass) while (candidates.next()) |other_index| {
-            const other = players.records[other_index];
-            if (!other.inWorld() or other.world != player.world or self.deps.player_states.of(&other).gamemode == .spectator) continue;
-
-            const x: f64 = @floatFromInt(position.x);
-            const y: f64 = @floatFromInt(position.y);
-            const z: f64 = @floatFromInt(position.z);
-
-            if (other.position.x + 0.3 > x and other.position.x - 0.3 < x + 1 and other.position.y + 1.8 > y and other.position.y < y + 1 and other.position.z + 0.3 > z and other.position.z - 0.3 < z + 1)
-                allowed = false;
-        };
+        if (custom == .pass and allowed and obstructed(players, self.deps.player_states, player.world, pos, block)) allowed = false;
 
         if (!allowed) {
             try self.deps.blocks.correct(player.world, pos);
@@ -214,3 +199,23 @@ pub const Placement = struct {
         }
     }
 };
+
+/// BlockItem.canPlace's Level.isUnobstructed: whether a player other than a spectator stands
+/// inside the collision boxes the state would have at a position.
+pub fn obstructed(players: *Players, player_states: *PlayerStates, world: u32, position: chunks.Position, state: u16) bool {
+    const x: f64 = @floatFromInt(position.x);
+    const y: f64 = @floatFromInt(position.y);
+    const z: f64 = @floatFromInt(position.z);
+    const shape = game_data.registry.collision_shapes[game_data.registry.block_state_collision_shape[state]];
+    var nearby = players.nearby(world, .{ .x = x + 0.5, .y = y, .z = z + 0.5 }, 1);
+    while (nearby.next()) |index| {
+        const player = players.records[index];
+        if (!player.inWorld() or player.world != world or player_states.of(&player).gamemode == .spectator) continue;
+        for (game_data.registry.collision_boxes[shape.offset..][0..shape.count]) |box| {
+            if (player.position.x + 0.3 > x + @as(f64, @floatFromInt(box.min_x)) / 64 and player.position.x - 0.3 < x + @as(f64, @floatFromInt(box.max_x)) / 64 and
+                player.position.y + 1.8 > y + @as(f64, @floatFromInt(box.min_y)) / 64 and player.position.y < y + @as(f64, @floatFromInt(box.max_y)) / 64 and
+                player.position.z + 0.3 > z + @as(f64, @floatFromInt(box.min_z)) / 64 and player.position.z - 0.3 < z + @as(f64, @floatFromInt(box.max_z)) / 64) return true;
+        }
+    }
+    return false;
+}

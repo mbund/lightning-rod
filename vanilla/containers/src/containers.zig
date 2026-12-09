@@ -23,6 +23,7 @@ const Players = @import("players").players.Players;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
+const placement = @import("vanilla_blocks").placement;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const menu_click = @import("vanilla_inventory").menu_click;
 const blocks = @import("vanilla_content").container_blocks;
@@ -604,20 +605,7 @@ pub const Containers = struct {
                         break;
                     }
                 }
-                const shape = game_data.registry.collision_shapes[game_data.registry.block_state_collision_shape[state]];
-                var nearby = self.deps.players.nearby(key.world, .{ .x = @as(f64, @floatFromInt(key.position.x)) + 0.5, .y = @floatFromInt(key.position.y), .z = @as(f64, @floatFromInt(key.position.z)) + 0.5 }, 1);
-                while (nearby.next()) |index| {
-                    const player = self.deps.players.records[index];
-                    if (!player.inWorld() or self.deps.player_states.of(&player).gamemode == .spectator) continue;
-                    for (game_data.registry.collision_boxes[shape.offset..][0..shape.count]) |box| {
-                        const x: f64 = @floatFromInt(key.position.x);
-                        const y: f64 = @floatFromInt(key.position.y);
-                        const z: f64 = @floatFromInt(key.position.z);
-                        if (player.position.x + 0.3 > x + @as(f64, @floatFromInt(box.min_x)) / 64 and player.position.x - 0.3 < x + @as(f64, @floatFromInt(box.max_x)) / 64 and
-                            player.position.y + 1.8 > y + @as(f64, @floatFromInt(box.min_y)) / 64 and player.position.y < y + @as(f64, @floatFromInt(box.max_y)) / 64 and
-                            player.position.z + 0.3 > z + @as(f64, @floatFromInt(box.min_z)) / 64 and player.position.z - 0.3 < z + @as(f64, @floatFromInt(box.max_z)) / 64) return .denied;
-                    }
-                }
+                if (placement.obstructed(self.deps.players, self.deps.player_states, key.world, key.position, state)) return .denied;
                 try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
                 return .applied;
             },
