@@ -21,6 +21,7 @@ const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const Domains = @import("domains").domains.Domains;
 const world_effects = @import("vanilla_blocks").world_effects;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
+const Rain = @import("vanilla_blocks").rain.Rain;
 const body = @import("vanilla_bodies").body;
 const EntityCollisions = @import("vanilla_bodies").entity_collisions.EntityCollisions;
 const Levels = @import("vanilla_bodies").levels.Levels;
@@ -40,7 +41,6 @@ const herd_state = @import("herd.zig");
 const mob_extras = @import("extras.zig");
 const goals = @import("goals.zig");
 const senses = @import("senses.zig");
-const climate = @import("climate.zig");
 const mob_combat = @import("mob_combat.zig");
 const mob_effects = @import("mob_effects.zig");
 const survival_effects = @import("vanilla_survival").effects;
@@ -121,9 +121,6 @@ pub const Mobs = struct {
     pub const id = "minecraft:mobs";
 
     pub const Configuration = struct {
-        /// Level.getSeaLevel: the world source's, the flat generator's by default, which height lowers
-        /// the temperature above.
-        sea_level: i32 = -63,
         /// Events held for the replication between its ticks; past them, it sends them early.
         events: usize = 1024,
         /// Windows of blocks around awake mobs kept across ticks, by slot: a mob still in the
@@ -155,6 +152,7 @@ pub const Mobs = struct {
         lighting: *Lighting,
         time: *Time,
         weather: *Weather,
+        rain: *Rain,
         difficulty: *Difficulty,
         local_difficulty: *LocalDifficulty,
         items: *Items,
@@ -306,9 +304,6 @@ pub const Mobs = struct {
     scratch: struct { count: u16 = 0, target: [3]i32 = .{ 0, 0, 0 }, reached: bool = false } = .{},
     /// By species, its food item tag, read when definitions change.
     food_tags: [max_species]?content_tags.Tags.Id = @splat(null),
-    /// Biomes' climates, by biome id, and the noise their temperatures follow.
-    climates: [game_data.registry.biome_names.len]climate.Biome = @splat(.{}),
-    climate: climate.Climate,
     /// The dirt trampled farmland turns to.
     dirt_state: u16,
     /// Loot tables draw from their own random, as each vanilla table has its own sequence.
@@ -354,7 +349,6 @@ pub const Mobs = struct {
             .present = try allocator.alloc(herd_state.Audience.Player, deps.players.records.len),
             .holders = undefined,
             .dirt_state = @intCast(game_data.registry.blockStateId("minecraft:dirt").?),
-            .climate = .init(),
             .attack_scratch = .init(try allocator.alloc(u8, 16 * 1024)),
             .attack_random = .init(config.seed ^ 0x61747461636b),
             .overlay = try .init(allocator, &deps.world_blocks.pool),
@@ -1371,7 +1365,6 @@ pub const Mobs = struct {
         const tags = &self.deps.items.deps.definitions.tags;
         for (self.allSpecies(), 0..) |known, index| self.food_tags[index] = tags.find(known.definition.food_tag);
         try self.readEffectTags();
-        try self.readClimates();
     }
 
     /// The entity type tags effects read, by species: EntityTypeTags.INVERTED_HEALING_AND_HARM and
@@ -1552,43 +1545,10 @@ pub const Mobs = struct {
     }
 
     // What monsters ask of the light and the sky.
-    /// Each biome's climate, as the biome registry says: whether it rains there at all, how warm,
-    /// and whether a frozen ocean's noise cools it.
-    fn readClimates(self: *Mobs) !void {
-        @memset(&self.climates, .{});
-        const biomes = self.deps.client.client.get("minecraft:worldgen/biome") orelse return;
-        for (biomes.entries) |entry| {
-            const biome = game_data.registry.biomeId(entry.name) orelse continue;
-            const compound = try custom_data.Compound.init(entry.nbt);
-            var made: climate.Biome = .{};
-            if (try compound.get("has_precipitation")) |field| if (field.tag == 1 and field.payload.len == 1) {
-                made.has_precipitation = field.payload[0] != 0;
-            };
-            if (try compound.get("temperature")) |field| if (field.tag == 5 and field.payload.len == 4) {
-                made.temperature = @bitCast(std.mem.readInt(u32, field.payload[0..4], .big));
-            };
-            var name: [16]u8 = undefined;
-            var fixed = std.heap.FixedBufferAllocator.init(&name);
-            if (compound.getString("temperature_modifier", fixed.allocator()) catch null) |modifier| made.frozen = std.mem.eql(u8, modifier, "frozen");
-            self.climates[@intCast(biome)] = made;
-        }
-    }
-
-    /// Level.isRainingAt: wet weather, open sky with nothing that blocks motion or holds fluid
-    /// above, as the motion blocking heightmap stands, and a biome where it rains, not snows.
+    /// Level.isRainingAt, as the mob reads the world.
     pub fn rainingAt(self: *Mobs, world: u32, position: [3]i32) !bool {
-        if (!(self.deps.weather.rain_level > 0.2)) return false;
-        if (!try self.canSeeSky(world, position)) return false;
         const reader = self.level(world);
-        const dimension = self.deps.worlds.get(world).?.dimension;
-        const top = (dimension.minimum_section + @as(i32, dimension.section_count)) * 16;
-        var y = position[1];
-        while (y < top) : (y += 1) {
-            const above = try reader.fluid(position[0], y, position[2]);
-            if (above.blocks_motion or above.fluid != .none) return false;
-        }
-        const biome = (try reader.biome(position)) orelse return false;
-        return self.climate.precipitation(self.climates[biome], position, self.config.sea_level) == .rain;
+        return self.deps.rain.at(&reader, position);
     }
 
     /// Entity.isInWaterOrRain.
@@ -1608,10 +1568,7 @@ pub const Mobs = struct {
 
     /// BlockAndTintGetter.canSeeSky: the full sky light.
     pub fn canSeeSky(self: *Mobs, world: u32, position: [3]i32) !bool {
-        var sample: [1]?LightSample = undefined;
-        try self.deps.lighting.sampleMany(world, &.{.{ .x = position[0], .y = position[1], .z = position[2] }}, &sample);
-        const light = sample[0] orelse return false;
-        return light.sky >= 15;
+        return self.deps.rain.canSeeSky(world, position);
     }
 
     /// LevelReader.getLightLevelDependentMagicValue.

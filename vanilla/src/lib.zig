@@ -125,6 +125,7 @@ pub const ItemReplication = @import("vanilla_inventory").item_replication.ItemRe
 pub const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 pub const Mining = @import("vanilla_blocks").mining.Mining;
 pub const Growth = @import("vanilla_blocks").growth.Growth;
+pub const Rain = @import("vanilla_blocks").rain.Rain;
 pub const Fluids = @import("vanilla_blocks").fluids.Fluids;
 pub const Buckets = @import("vanilla_blocks").buckets.Buckets;
 pub const ToolActions = @import("vanilla_blocks").tool_actions.ToolActions;
@@ -287,6 +288,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Doors, Doors.Configuration{}),
     lightning_rod.plugin.configured(Mining, Mining.Configuration{}),
     lightning_rod.plugin.configured(Placement, Placement.Configuration{}),
+    // Whether it rains on a place, which fire and mobs ask.
+    lightning_rod.plugin.configured(Rain, Rain.Configuration{}),
     lightning_rod.plugin.configured(Growth, Growth.Configuration{}),
     lightning_rod.plugin.configured(Fluids, Fluids.Configuration{}),
     lightning_rod.plugin.configured(Buckets, Buckets.Configuration{}),

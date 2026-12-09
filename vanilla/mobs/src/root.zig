@@ -37,7 +37,6 @@ pub const targets = @import("targets.zig");
 pub const hostile = @import("hostile.zig");
 pub const mob_equipment = @import("mob_equipment.zig");
 pub const mob_combat = @import("mob_combat.zig");
-pub const climate = @import("climate.zig");
 pub const tnt = @import("tnt.zig");
 pub const tnt_replication = @import("tnt_replication.zig");
 
