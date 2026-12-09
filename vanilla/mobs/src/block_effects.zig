@@ -65,7 +65,7 @@ fn hostOf(context: *const Context, level: *const bodies.body.Level) Host {
         .play_sound = playSound,
         .destroy_block = destroyBlock,
         .lower_cauldron = lowerCauldron,
-        .living = .{ .crack_turtle_egg = crackTurtleEgg, .entity_event = entityEvent },
+        .living = .{ .crack_turtle_egg = crackTurtleEgg, .entity_event = entityEvent, .burning_time = burningTime },
     };
 }
 
@@ -104,9 +104,13 @@ fn lowerCauldron(context: *const Context, position: [3]i32) anyerror!void {
 }
 
 fn crackTurtleEgg(context: *const Context, position: [3]i32, state: u16) anyerror!void {
-    return context.mobs.crackTurtleEgg(context.mob.motion.world, position, state);
+    return context.mobs.deps.block_edits.crackTurtleEgg(context.mob.motion.world, position, state);
 }
 
 fn entityEvent(context: *const Context, event: u8) void {
     context.mobs.entityEvent(context.mob, event);
+}
+
+fn burningTime(context: *const Context) anyerror!f64 {
+    return context.mobs.traits(context.mob.entity.species).attribute(.burning_time);
 }

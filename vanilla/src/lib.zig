@@ -69,6 +69,7 @@ pub const TeleportCommands = @import("vanilla_world").teleport_commands.Teleport
 pub const GamemodeCommands = @import("vanilla_player").gamemode_commands.GamemodeCommands;
 pub const JoinLeaveMessages = @import("vanilla_player").join_leave_messages.JoinLeaveMessages;
 pub const FallDamage = @import("vanilla_survival").fall_damage.FallDamage;
+pub const PlayerBlocks = @import("vanilla_survival").player_blocks.PlayerBlocks;
 pub const ItemCooldowns = @import("vanilla_items").item_cooldowns.ItemCooldowns;
 pub const ItemUsing = @import("vanilla_items").item_using.ItemUsing;
 pub const PlayerDamage = @import("vanilla_survival").player_damage.PlayerDamage;
@@ -279,6 +280,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(DamageTypes, .{}),
     lightning_rod.plugin.configured(PlayerDamage, .{}),
     lightning_rod.plugin.configured(FallDamage, .{}),
+    // What blocks do to players, after Entity.baseTick has burned them.
+    lightning_rod.plugin.configured(PlayerBlocks, PlayerBlocks.Configuration{}),
     lightning_rod.plugin.configured(PlayerDeath, .{}),
     // LivingEntity.tickEffects in baseTick, before the item in use and hunger.
     lightning_rod.plugin.configured(StatusEffects, .{}),

@@ -36,6 +36,14 @@ pub fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage
     const turns = try allocator.create(PlayerTicks);
     turns.* = .{ .deps = .{ .players = fixture.players }, .joined = &.{}, .taken = &.{} };
     const cooldowns = try ItemCooldowns.init(allocator, .{}, .{ .players = fixture.players, .player_ticks = turns });
+    // Levels over the fixture's world with no column loaded, so the air goes all the way down.
+    const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 64, .cache_groups = 2 }, .{
+        .metrics = context.metrics,
+        .storage = try context.store.openSpace(chunks.Chunks.id),
+        .record_workspaces = fixture.players.deps.record_workspaces,
+    });
+    const dimensions = fixture.players.deps.worlds;
+    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = try test_levels.worldBlocks(allocator, terrain, dimensions), .worlds = dimensions, .block_definitions = try vanilla_content.blocks(allocator) });
     return PlayerDamage.init(allocator, .{}, .{
         .players = fixture.players,
         .player_states = fixture.player_states,
@@ -53,6 +61,7 @@ pub fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage
         .cooldowns = cooldowns,
         .difficulty = try Difficulty.allocate(allocator, .{}, .{ .players = fixture.players, .storage = undefined }),
         .player_ticks = turns,
+        .levels = levels,
     });
 }
 
@@ -104,7 +113,6 @@ pub const Test = struct {
     }
 };
 
-
 /// What eating and effects need beside PlayerDamage: status effects, falls, levels over the
 /// fixture's world with no column loaded, so the air goes all the way down, and replication.
 pub const Survival = struct {
@@ -118,13 +126,7 @@ pub fn survival(context: *Test, allocator: std.mem.Allocator, damage: *PlayerDam
     const fixture = context.fixture;
     const players = fixture.players;
     const workspaces = players.deps.record_workspaces;
-    const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 64, .cache_groups = 2 }, .{
-        .metrics = context.metrics,
-        .storage = try context.store.openSpace(chunks.Chunks.id),
-        .record_workspaces = workspaces,
-    });
-    const dimensions = players.deps.worlds;
-    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = try test_levels.worldBlocks(allocator, terrain, dimensions), .worlds = dimensions, .block_definitions = try vanilla_content.blocks(allocator) });
+    const levels = damage.deps.levels;
     const replication = damage.deps.replication;
     const falls = try FallDamage.init(allocator, .{ .players = players, .player_states = fixture.player_states, .attributes = damage.deps.attributes, .damage = damage });
     const status_effects = try StatusEffects.init(allocator, .{}, .{

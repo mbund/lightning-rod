@@ -99,6 +99,13 @@ pub fn Host(comptime Context: type) type {
             crack_turtle_egg: *const fn (Context, [3]i32, state: u16) anyerror!void,
             /// Level.broadcastEntityEvent.
             entity_event: *const fn (Context, event: u8) void,
+            /// The burning_time attribute, which LivingEntity.igniteForTicks scales fire by.
+            burning_time: *const fn (Context) anyerror!f64,
+            /// Entity.isSteppingCarefully: a sneaking player spares magma and turtle eggs.
+            stepping_carefully: bool = false,
+            /// A ServerPlayer: BaseFireBlock.fireIgnite adds to its fire, and Player.getFireImmuneTicks
+            /// keeps it a second from catching.
+            player: bool = false,
         };
     };
 }
@@ -310,8 +317,9 @@ fn Walk(comptime Context: type) type {
                 host.play_sound(host.context, .generic_extinguish_fire, 0.7, pitch);
             }
             const ignited = subject.fire_ticks.* > fire_before;
-            // Entity.getFireImmuneTicks, which is none.
-            if (!try onFire(Context, host, subject.fire_ticks.*) and !ignited) subject.fire_ticks.* = 0;
+            // Entity.getFireImmuneTicks: none, but a player's second.
+            const immune: i32 = if (host.living) |only| if (only.player) 20 else 0 else 0;
+            if (!try onFire(Context, host, subject.fire_ticks.*) and !ignited) subject.fire_ticks.* = -immune;
             return acted or collector.acted;
         }
 
@@ -324,7 +332,7 @@ fn Walk(comptime Context: type) type {
             const living = host.living != null;
             switch (kind) {
                 // MagmaBlock: living bodies that do not step carefully, which mobs never do.
-                .magma_block => if (living) {
+                .magma_block => if (living and !host.living.?.stepping_carefully) {
                     _ = try host.hurt(host.context, .hot_floor, 1.0);
                 },
                 // SlimeBlock: slow on it unless falling or rising fast.
@@ -338,7 +346,7 @@ fn Walk(comptime Context: type) type {
                 },
                 // TurtleEggBlock: one step of a living body in a hundred cracks an egg, where
                 // mobs may grief.
-                .turtle_egg => if (host.living) |only| if (host.mob_griefing and host.level_random.nextIntBounded(100) == 0) try only.crack_turtle_egg(host.context, at, state),
+                .turtle_egg => if (host.living) |only| if (!only.stepping_carefully and host.mob_griefing and host.level_random.nextIntBounded(100) == 0) try only.crack_turtle_egg(host.context, at, state),
                 else => {},
             }
             return kind == .slime_block or (living and (kind == .magma_block or kind == .turtle_egg));
@@ -665,6 +673,14 @@ fn Walk(comptime Context: type) type {
             if (host.level_random.nextIntBounded(5) == 0) only.entity_event(host.context, 53);
         }
 
+        /// Entity.igniteForTicks, scaled for living bodies by burning_time as
+        /// LivingEntity.igniteForTicks does.
+        fn ignite(host: H, subject: Subject, base: i32) !void {
+            const ticks = if (host.living) |only| std.math.lossyCast(i32, @ceil(@as(f64, @floatFromInt(base)) * try only.burning_time(host.context))) else base;
+            if (subject.fire_ticks.* < ticks) subject.fire_ticks.* = ticks;
+            subject.ticks_frozen.* = 0;
+        }
+
         fn run(host: H, subject: Subject, action: Action) !void {
             switch (action) {
                 .effect => |effect| switch (effect) {
@@ -674,11 +690,15 @@ fn Walk(comptime Context: type) type {
                     },
                     // BaseFireBlock.fireIgnite.
                     .fire_ignite => if (!try host.fire_immune(host.context)) {
-                        if (subject.fire_ticks.* < 0) subject.fire_ticks.* += 1;
-                        if (subject.fire_ticks.* >= 0) ignite(subject, 160);
+                        if (subject.fire_ticks.* < 0) {
+                            subject.fire_ticks.* += 1;
+                        } else if (host.living) |only| if (only.player) {
+                            subject.fire_ticks.* += 1 + host.level_random.nextIntBounded(2);
+                        };
+                        if (subject.fire_ticks.* >= 0) try ignite(host, subject, 160);
                     },
                     // Entity.lavaIgnite.
-                    .lava_ignite => if (!try host.fire_immune(host.context)) ignite(subject, 300),
+                    .lava_ignite => if (!try host.fire_immune(host.context)) try ignite(host, subject, 300),
                     .extinguish => subject.fire_ticks.* = 0,
                 },
                 .fire_hurt => |amount| _ = try host.hurt(host.context, .in_fire, amount),
@@ -712,12 +732,6 @@ fn collidedMovingFrom(subject: Subject, from: [3]f64, to: [3]f64, boxes: []const
 fn makeStuck(subject: Subject, multiplier: [3]f64) void {
     subject.fall_distance.* = 0;
     subject.stuck.* = multiplier;
-}
-
-/// Entity.igniteForTicks.
-fn ignite(subject: Subject, ticks: i32) void {
-    if (subject.fire_ticks.* < ticks) subject.fire_ticks.* = ticks;
-    subject.ticks_frozen.* = 0;
 }
 
 /// AABB.clip for a unit cell: where the segment enters it, if it does.

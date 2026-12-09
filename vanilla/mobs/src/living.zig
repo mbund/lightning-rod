@@ -177,7 +177,7 @@ fn fallOn(mobs: *Mobs, mob: Mob, state: u16, position: [3]i32, distance: f64) !v
         },
         .turtle_egg => {
             // TurtleEggBlock.fallOn: one fall in three cracks an egg, drawn only where mobs may grief.
-            if (mobs.mobGriefing() and mobs.levelRandom().nextIntBounded(3) == 0) try mobs.crackTurtleEgg(mob.motion.world, position, state);
+            if (mobs.mobGriefing() and mobs.levelRandom().nextIntBounded(3) == 0) try mobs.deps.block_edits.crackTurtleEgg(mob.motion.world, position, state);
             return try causeFallDamage(mobs, mob, distance, 1, .fall);
         },
         .pointed_dripstone => {

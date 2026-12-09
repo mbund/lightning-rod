@@ -13,10 +13,14 @@ const Visibility = @import("replication").visibility.Visibility;
 const effects = @import("vanilla_survival").effects;
 const item_data = @import("vanilla_items").item_data;
 const encoding = @import("protocol_support");
+const chunks = @import("chunks");
+const PlayerBlocks = @import("vanilla_survival").player_blocks.PlayerBlocks;
+const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
+const test_levels = @import("test_levels.zig");
 
 /// Takes the connection turn of player 0, every handler kept in order.
 fn connectionTurn(turns: *PlayerTicks) !void {
-    const phase = @intFromEnum(@import("players").player_ticks.Phase.connection);
+    const phase = @backingInt(@import("players").player_ticks.Phase.connection);
     for (turns.handlers[phase][0..turns.counts[phase]]) |handler| try handler.run(handler.context, &.{0});
 }
 
@@ -279,4 +283,69 @@ test "death throws the inventory around the body and destroys what is cursed to 
     try std.testing.expect(try damage.hurt(0, .{ .type = .fall, .fall_distance = 30 }, 40));
     try std.testing.expectEqual(before + 3, fixture.dropped.count());
     try std.testing.expectEqual(@as(u16, 5), (try stackIn(&context, 36)).?.count);
+}
+
+test "fire lights a player after its second of grace, water puts it out, and clients see it a tick later" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var context = try Test.init(allocator);
+    defer context.deinit();
+    const damage = try damage_fixture.playerDamage(&context, allocator);
+    const survival = try damage_fixture.survival(&context, allocator, damage);
+    const players = context.fixture.players;
+    const levels = survival.levels;
+    const turns = damage.deps.player_ticks;
+    const Source = struct {
+        fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
+            for (batch.requests) |*request| request.result = chunks.uniform(0, request.output);
+        }
+    };
+    var source: Source = .{};
+    levels.deps.chunks.setSource(chunks.Source.init(&source, Source.read));
+    _ = try PlayerBlocks.init(allocator, .{}, .{
+        .players = players,
+        .player_states = context.fixture.player_states,
+        .player_ticks = turns,
+        .damage = damage,
+        .fall = survival.falls,
+        .attributes = damage.deps.attributes,
+        .levels = levels,
+        .rain = try test_levels.dryRain(allocator),
+        .block_edits = try BlockEdits.init(allocator, .{ .world_blocks = levels.deps.world_blocks, .players = players, .levels = levels }),
+    });
+    const player = &players.records[0];
+    player.position = .{ .x = 0.5, .y = 64, .z = 0.5 };
+    player.protocol = protocols.implementations[0].protocol_number;
+    context.fixture.player_states.records[0].gamemode = .survival;
+    const fire = damage.fireTicks(0);
+    // Fire four blocks east, water eight, then the column comes into memory.
+    try levels.deps.chunks.setBlock(player.world, .{ .x = 4, .y = 64, .z = 0 }, blockState("minecraft:fire[age=0,east=false,north=false,south=false,up=false,west=false]"));
+    try levels.deps.chunks.setBlock(player.world, .{ .x = 8, .y = 64, .z = 0 }, blockState("minecraft:water[level=0]"));
+    try test_levels.bringIn(levels.deps.world_blocks, player.world, 0);
+    // A tick out of fire leaves a player a second from catching.
+    try connectionTurn(turns);
+    try std.testing.expectEqual(@as(i32, -20), fire.*);
+    player.position.x = 4.5;
+    for (0..19) |_| try connectionTurn(turns);
+    try std.testing.expectEqual(@as(i32, -1), fire.*);
+    try std.testing.expect(!player.flags.burning);
+    // At none it catches, a tick or two on as a ServerPlayer, for eight seconds.
+    try connectionTurn(turns);
+    try std.testing.expectEqual(@as(i32, 160), fire.*);
+    try std.testing.expect(!player.flags.burning);
+    try connectionTurn(turns);
+    try std.testing.expect(player.flags.burning);
+    try std.testing.expect(fire.* == 160 or fire.* == 161);
+    // Water puts it out at once, and it rests a second from catching again.
+    player.position.x = 8.5;
+    try connectionTurn(turns);
+    try std.testing.expectEqual(@as(i32, -20), fire.*);
+    try std.testing.expect(player.flags.burning);
+    try connectionTurn(turns);
+    try std.testing.expect(!player.flags.burning);
+}
+
+fn blockState(name: []const u8) u16 {
+    return @intCast(game_data.registry.blockStateId(name).?);
 }

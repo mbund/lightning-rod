@@ -26,7 +26,6 @@ const body = @import("vanilla_bodies").body;
 const EntityCollisions = @import("vanilla_bodies").entity_collisions.EntityCollisions;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
-const PlayerRecord = @import("players").player_state.Player;
 const living = @import("living.zig");
 const mth = @import("vanilla_bodies").mth;
 const content_tags = @import("vanilla_content").content_tags;
@@ -88,7 +87,6 @@ pub const Sound = enum {
     generic_eat,
     honey_block_slide,
     amethyst_block_chime,
-    turtle_egg_break,
 
     pub fn name(self: Sound) []const u8 {
         return switch (self) {
@@ -101,7 +99,6 @@ pub const Sound = enum {
             .generic_eat => "minecraft:entity.generic.eat",
             .honey_block_slide => "minecraft:block.honey_block.slide",
             .amethyst_block_chime => "minecraft:block.amethyst_block.chime",
-            .turtle_egg_break => "minecraft:entity.turtle.egg_break",
         };
     }
 
@@ -2099,18 +2096,6 @@ pub const Mobs = struct {
         try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = self.dirt_state }}, .{});
     }
 
-    /// TurtleEggBlock.decreaseEggs: the crack sound, then one egg fewer, or none left.
-    pub fn crackTurtleEgg(self: *Mobs, world: u32, position: [3]i32, state: u16) !void {
-        const pitch = 0.9 + self.deps.levels.random.nextFloat() * 0.2;
-        self.blockSound(world, centerOf(position), .turtle_egg_break, 0.7, pitch);
-        const name = game_data.registry.blockStateName(state).?;
-        const eggs = propertyValue(name, "eggs") orelse return;
-        if (eggs.len != 1 or eggs[0] <= '1') return self.deps.block_edits.destroyBlock(world, position);
-        const fewer = withProperty(state, "eggs", &.{eggs[0] - 1}) orelse return;
-        try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = position[0], .y = position[1], .z = position[2] }, .state = fewer }}, .{ .neighbours = false });
-        self.effects.worldEvent(world, .{ .x = position[0], .y = position[1], .z = position[2] }, 2001, state);
-    }
-
     /// Level.destroyBlock with drops, as a boat breaks a lily pad: the block's break effect, what
     /// its loot table drops with no tool, each as Block.popResource drops it from the level's
     /// random, then what fluid the block held, or air.
@@ -2560,46 +2545,8 @@ const search_nodes = 16384;
 /// Nodes one path may hold: the most a search can visit, plus its start.
 const path_capacity = 320;
 
-fn centerOf(position: [3]i32) [3]f64 {
-    return .{ @as(f64, @floatFromInt(position[0])) + 0.5, @as(f64, @floatFromInt(position[1])) + 0.5, @as(f64, @floatFromInt(position[2])) + 0.5 };
-}
-
-fn propertyValue(name: []const u8, key: []const u8) ?[]const u8 {
-    const begin = std.mem.indexOfScalar(u8, name, '[') orelse return null;
-    var properties = std.mem.splitScalar(u8, name[begin + 1 .. name.len - 1], ',');
-    while (properties.next()) |entry| {
-        const separator = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
-        if (std.mem.eql(u8, entry[0..separator], key)) return entry[separator + 1 ..];
-    }
-    return null;
-}
-
-/// The state with one property changed, found by name, for the rare edits mobs make.
-fn withProperty(state: u16, key: []const u8, value: []const u8) ?u16 {
-    const name = game_data.registry.blockStateName(state).?;
-    var buffer: [256]u8 = undefined;
-    const begin = std.mem.indexOfScalar(u8, name, '[') orelse return null;
-    var writer = std.Io.Writer.fixed(&buffer);
-    writer.writeAll(name[0 .. begin + 1]) catch return null;
-    var properties = std.mem.splitScalar(u8, name[begin + 1 .. name.len - 1], ',');
-    var first = true;
-    while (properties.next()) |entry| {
-        const separator = std.mem.indexOfScalar(u8, entry, '=') orelse return null;
-        if (!first) writer.writeByte(',') catch return null;
-        first = false;
-        if (std.mem.eql(u8, entry[0..separator], key)) {
-            writer.print("{s}={s}", .{ key, value }) catch return null;
-        } else writer.writeAll(entry) catch return null;
-    }
-    writer.writeByte(']') catch return null;
-    const found = game_data.registry.blockStateId(writer.buffered()) orelse return null;
-    return @intCast(found);
-}
-
 /// A player's box, standing or sneaking, as its pose makes it.
-pub fn playerBox(player: *const PlayerRecord) body.Box {
-    return body.makeBox(.{ player.position.x, player.position.y, player.position.z }, 0.6, if (player.flags.sneaking) 1.5 else 1.8);
-}
+pub const playerBox = body.playerBox;
 
 test "a mob record changed in its random state alone says the same, in anything else not" {
     var state: MobState = .{

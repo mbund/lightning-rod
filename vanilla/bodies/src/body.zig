@@ -53,6 +53,11 @@ pub const Box = struct {
     }
 };
 
+/// A player's box, standing or sneaking, as its pose makes it.
+pub fn playerBox(player: *const @import("players").player_state.Player) Box {
+    return makeBox(.{ player.position.x, player.position.y, player.position.z }, 0.6, if (player.flags.sneaking) 1.5 else 1.8);
+}
+
 /// EntityDimensions.makeBoundingBox, which halves the width as a float.
 pub fn makeBox(position: [3]f64, width: f32, height: f32) Box {
     const half: f64 = width / 2.0;

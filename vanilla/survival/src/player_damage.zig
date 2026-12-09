@@ -28,6 +28,9 @@ const item_using = @import("vanilla_items").item_using;
 const ItemUsing = item_using.ItemUsing;
 const ItemCooldowns = @import("vanilla_items").item_cooldowns.ItemCooldowns;
 const mth = @import("vanilla_bodies").mth;
+const body = @import("vanilla_bodies").body;
+const fluids = @import("vanilla_bodies").fluids;
+const Levels = @import("vanilla_bodies").levels.Levels;
 const damage_types = @import("damage_types.zig");
 const component = @import("chat").component;
 
@@ -64,6 +67,7 @@ pub const PlayerDamage = struct {
         cooldowns: *ItemCooldowns,
         difficulty: *Difficulty,
         player_ticks: *player_ticks.PlayerTicks,
+        levels: *Levels,
     };
 
     /// What hurts a player.
@@ -596,13 +600,24 @@ pub const PlayerDamage = struct {
         if (state.health <= 0) return;
         const base: f64 = @floatFromInt(@as(i32, @intFromFloat(@floor(seconds * 20.0))));
         const ticks = std.math.lossyCast(i32, @ceil(base * try self.deps.attributes.value(slot, "minecraft:burning_time")));
-        const living = self.livingOf(slot);
-        if (living.fire_ticks >= ticks) return;
-        living.fire_ticks = ticks;
-        if (!player.flags.burning) {
-            player.flags.burning = true;
-            player.revision += 1;
-        }
+        if (self.livingOf(slot).fire_ticks >= ticks) return;
+        self.setFire(slot, ticks);
+    }
+
+    /// Level.broadcastEntityEvent for a player: those who see it, and itself.
+    pub fn entityEvent(self: *PlayerDamage, slot: usize, event: u8) void {
+        self.entity.send(self.deps.replication.viewers(slot), slot, .{ .status = .{ .id = entity_effects.playerId(slot), .status = event } });
+    }
+
+    /// Entity.remainingFireTicks of the player in a slot, which block effects change.
+    pub fn fireTicks(self: *PlayerDamage, slot: usize) *i32 {
+        return &self.livingOf(slot).fire_ticks;
+    }
+
+    /// Player.setRemainingFireTicks: a player that cannot be hurt burns a tick at most.
+    pub fn setFire(self: *PlayerDamage, slot: usize, ticks: i32) void {
+        const gamemode = self.deps.player_states.of(&self.deps.players.records[slot]).gamemode;
+        self.livingOf(slot).fire_ticks = if (gamemode == .creative or gamemode == .spectator) @min(1, ticks) else ticks;
     }
 
     /// Ticks invulnerability down, burns, hurts players outside the world border, and sends what
@@ -617,6 +632,11 @@ pub const PlayerDamage = struct {
             if (living.credit_player_ticks > 0) living.credit_player_ticks -= 1 else living.credit_player = null;
             if (living.credit_mob_ticks > 0) living.credit_mob_ticks -= 1 else living.credit_mob = null;
             if (living.fire_ticks > 0) try self.burn(slot);
+            // Entity.baseTick tells clients whether it burns.
+            if (player.flags.burning != (living.fire_ticks > 0)) {
+                player.flags.burning = living.fire_ticks > 0;
+                player.revision += 1;
+            }
             try self.borderDamage(slot);
             self.flush(slot, living);
         }
@@ -642,20 +662,19 @@ pub const PlayerDamage = struct {
         living.died = false;
     }
 
-    /// Entity.baseTick's fire: a point of damage each second, out in water or rain.
+    /// Entity.baseTick's fire: a point of damage each second, but in lava, which hurts on its own.
     fn burn(self: *PlayerDamage, slot: usize) !void {
-        const player = &self.deps.players.records[slot];
         const living = self.livingOf(slot);
-        const gamemode = self.deps.player_states.of(player).gamemode;
-        if (gamemode == .creative or gamemode == .spectator) living.fire_ticks = 0;
-        if (living.fire_ticks > 0) {
-            if (@rem(living.fire_ticks, 20) == 0) _ = try self.hurt(slot, .{ .type = .on_fire }, 1);
-            living.fire_ticks -= 1;
-        }
-        if (living.fire_ticks <= 0 and player.flags.burning) {
-            player.flags.burning = false;
-            player.revision += 1;
-        }
+        if (@rem(living.fire_ticks, 20) == 0 and !try self.inLava(slot)) _ = try self.hurt(slot, .{ .type = .on_fire }, 1);
+        self.setFire(slot, living.fire_ticks - 1);
+    }
+
+    /// Entity.isInLava: lava reaches into the player's box.
+    fn inLava(self: *PlayerDamage, slot: usize) !bool {
+        const player = &self.deps.players.records[slot];
+        const level = self.deps.levels.level(player.world);
+        var unused: [3]f64 = @splat(0);
+        return (try fluids.heightAndPush(&level, body.playerBox(player), &unused, .lava, 0)).height > 0;
     }
 
     /// LivingEntity.baseTick: a living player outside the world border and its buffer is hurt
