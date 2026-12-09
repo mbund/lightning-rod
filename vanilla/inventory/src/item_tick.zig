@@ -104,7 +104,7 @@ pub const ItemTick = struct {
 
     /// ServerExplosion.hurtEntities for the item in a slot: ItemEntity.hurtServer, which may
     /// destroy it, then Entity.push, which its clients are sent as an impulse.
-    pub fn explode(self: *ItemTick, at: u32, damage: hazards_module.Damage, amount: f32, push: [3]f64) !void {
+    pub fn explode(self: *ItemTick, at: u32, damage: @import("vanilla_bodies").damage_types.DamageType, amount: f32, push: [3]f64) !void {
         const dropped = self.deps.dropped;
         const entity = dropped.deps.entities.directory.entry(at).id;
         const view = try dropped.readAt(at);

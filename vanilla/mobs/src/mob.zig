@@ -19,7 +19,7 @@ pub const Movement = @import("vanilla_bodies").block_effects.Movement;
 
 /// Damage types mobs take, by what vanilla names them. The panic_causes tag decides which make
 /// a cow panic, and the registry decides the rest.
-pub const DamageType = @import("vanilla_survival").damage_types.DamageType;
+pub const DamageType = @import("vanilla_bodies").damage_types.DamageType;
 
 pub const Damage = struct {
     type: DamageType,

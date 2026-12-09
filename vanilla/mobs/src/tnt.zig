@@ -601,7 +601,7 @@ pub const Tnt = struct {
             return body.onPos(at.level, at.primed.supporting, at.position, depth);
         }
         /// PrimedTnt.hurtServer: nothing hurts it.
-        fn hurt(_: *const EffectsContext, _: block_effects.Damage, _: f32) anyerror!bool {
+        fn hurt(_: *const EffectsContext, _: bodies.damage_types.DamageType, _: f32) anyerror!bool {
             return false;
         }
         fn playSound(at: *const EffectsContext, sound: block_effects.Sound, volume: f32, pitch: f32) void {

@@ -2240,7 +2240,7 @@ pub const Projectiles = struct {
             return .{ mth.floor(position[0]), mth.floor(position[1]), mth.floor(position[2]) };
         }
         /// AbstractArrow.hurtServer: what blocks deal does not hurt it.
-        fn hurt(_: *const EffectsContext, _: block_effects.Damage, _: f32) anyerror!bool {
+        fn hurt(_: *const EffectsContext, _: @import("vanilla_bodies").damage_types.DamageType, _: f32) anyerror!bool {
             return false;
         }
         fn playSound(at: *const EffectsContext, made: block_effects.Sound, volume: f32, pitch: f32) void {

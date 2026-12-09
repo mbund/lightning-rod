@@ -43,6 +43,28 @@ pub const DamageType = enum(u8) {
 /// DeathMessageType: how a death by the type is told.
 pub const DeathMessage = enum { default, fall_variants, intentional_game_design };
 
+/// DamageEffects: what a hurt of the type sounds like.
+pub const Effects = enum {
+    hurt,
+    thorns,
+    drowning,
+    burning,
+    poking,
+    freezing,
+
+    /// DamageEffects.sound, which Player.getHurtSound plays.
+    pub fn sound(self: Effects) []const u8 {
+        return switch (self) {
+            .hurt => "minecraft:entity.player.hurt",
+            .thorns => "minecraft:enchant.thorns.hit",
+            .drowning => "minecraft:entity.player.hurt_drown",
+            .burning => "minecraft:entity.player.hurt_on_fire",
+            .poking => "minecraft:entity.player.hurt_sweet_berry_bush",
+            .freezing => "minecraft:entity.player.hurt_freeze",
+        };
+    }
+};
+
 /// What the registry entry of a damage type says of deaths and hunger.
 pub const Entry = struct {
     /// DamageType.exhaustion: what a hurt of it costs in hunger.
@@ -51,6 +73,7 @@ pub const Entry = struct {
     message: [message_max]u8 = undefined,
     message_len: u8 = 0,
     death_message: DeathMessage = .default,
+    effects: Effects = .hurt,
 
     pub const message_max = 48;
 
@@ -179,6 +202,9 @@ fn readEntry(nbt: []const u8) !Entry {
     entry.message_len = @intCast(message.len);
     if (try compound.getString("death_message_type", fixed.allocator())) |kind| {
         entry.death_message = std.meta.stringToEnum(DeathMessage, kind) orelse return error.InvalidDamageType;
+    }
+    if (try compound.getString("effects", fixed.allocator())) |kind| {
+        entry.effects = std.meta.stringToEnum(Effects, kind) orelse return error.InvalidDamageType;
     }
     return entry;
 }

@@ -24,8 +24,8 @@ const effects = bodies.block_effects;
 const JavaRandom = bodies.java_random.JavaRandom;
 const assert = std.debug.assert;
 
-/// The damage that reaches items, by what vanilla names it.
-pub const Damage = enum { cactus, in_fire, campfire, sweet_berry_bush, lava, hot_floor, on_fire, explosion, player_explosion };
+const DamageType = bodies.damage_types.DamageType;
+const DamageTypes = bodies.damage_types.DamageTypes;
 
 /// A dropped item through its tick: its body and what of its metadata hazards change.
 pub const Subject = struct {
@@ -113,7 +113,7 @@ pub const Hazards = struct {
 
     /// ItemEntity.hurtServer: whether it hurt. An item gone or resisting the damage is not
     /// hurt, and one with no health left is destroyed.
-    pub fn hurt(self: *Hazards, subject: *Subject, damage: Damage, amount: f32) !bool {
+    pub fn hurt(self: *Hazards, subject: *Subject, damage: DamageType, amount: f32) !bool {
         if (subject.removed) return false;
         if (self.inTag(damage, "minecraft:is_fire") and try self.fireImmune(subject)) return false;
         if (try self.resists(subject, damage)) return false;
@@ -125,7 +125,7 @@ pub const Hazards = struct {
 
     /// ItemStack.takesDamageFrom, inverted: whether the stack's damage_resistant tag, its
     /// own or else its kind's, holds the damage type.
-    fn resists(self: *Hazards, subject: *Subject, damage: Damage) !bool {
+    fn resists(self: *Hazards, subject: *Subject, damage: DamageType) !bool {
         if (subject.stack == null) subject.stack = (try self.deps.inventories.get(subject.slot)).stack orelse return error.Corrupt;
         const prepared = try self.deps.items.acquire(subject.stack.?);
         defer prepared.release();
@@ -140,12 +140,10 @@ pub const Hazards = struct {
     }
 
     /// Whether a damage type tag of the registry players were sent holds the damage type.
-    fn inTag(self: *Hazards, damage: Damage, tag: []const u8) bool {
+    fn inTag(self: *Hazards, damage: DamageType, tag: []const u8) bool {
         const registry = self.deps.client.client.get("minecraft:damage_type") orelse return false;
         const found = registry.tags.find(tag) orelse return false;
-        const type_id = switch (damage) {
-            inline else => |kind| registry.id("minecraft:" ++ @tagName(kind)),
-        } orelse return false;
+        const type_id = registry.id(DamageTypes.name(damage)) orelse return false;
         return registry.tags.contains(found, type_id);
     }
 
@@ -234,11 +232,8 @@ const Answers = struct {
     fn onPosition(context: *const Context, depth: f32) anyerror![3]i32 {
         return bodies.body.onPos(context.level, context.subject.supporting, context.subject.position, depth);
     }
-    fn hurt(context: *const Context, damage: effects.Damage, amount: f32) anyerror!bool {
-        const kind: Damage = switch (damage) {
-            inline else => |tag| @field(Damage, @tagName(tag)),
-        };
-        return context.hazards.hurt(context.subject, kind, amount);
+    fn hurt(context: *const Context, damage: DamageType, amount: f32) anyerror!bool {
+        return context.hazards.hurt(context.subject, damage, amount);
     }
     fn playSound(context: *const Context, sound: effects.Sound, volume: f32, pitch: f32) void {
         const subject = context.subject;

@@ -12,6 +12,7 @@ const body = @import("body.zig");
 const mob_blocks = @import("mob_blocks.zig");
 const Rain = @import("rain.zig").Rain;
 const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
+const DamageType = @import("damage_types.zig").DamageType;
 
 const Box = body.Box;
 const assert = std.debug.assert;
@@ -81,7 +82,7 @@ pub fn Host(comptime Context: type) type {
         /// Entity.getOnPos at the depth asked.
         on_position: *const fn (Context, depth: f32) anyerror![3]i32,
         /// Entity.hurtServer: whether it hurt.
-        hurt: *const fn (Context, Damage, amount: f32) anyerror!bool,
+        hurt: *const fn (Context, DamageType, amount: f32) anyerror!bool,
         play_sound: *const fn (Context, Sound, volume: f32, pitch: f32) void,
         /// Level.destroyBlock without drops.
         destroy_block: *const fn (Context, [3]i32) anyerror!void,
@@ -114,9 +115,6 @@ pub fn Host(comptime Context: type) type {
 /// Entity.Movement: where a move went from and to, and what Entity.move was asked to move by,
 /// which orders the axes the walk goes along one at a time. Merged and implied ones have none.
 pub const Movement = struct { from: [3]f64, to: [3]f64, original: ?[3]f64 };
-
-/// The damage blocks deal, by what vanilla names it.
-pub const Damage = enum { cactus, in_fire, campfire, sweet_berry_bush, lava, hot_floor };
 
 /// The sounds block effects make.
 pub const Sound = enum { generic_burn, generic_extinguish_fire, honey_block_slide };

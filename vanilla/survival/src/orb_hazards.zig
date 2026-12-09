@@ -122,7 +122,7 @@ fn onPosition(context: *const Context, depth: f32) anyerror![3]i32 {
 }
 
 /// ExperienceOrb.hurtServer: health lost, the orb gone at none once its tick ends.
-fn hurt(context: *const Context, _: effects.Damage, amount: f32) anyerror!bool {
+fn hurt(context: *const Context, _: bodies.damage_types.DamageType, amount: f32) anyerror!bool {
     const subject = context.subject;
     if (subject.health <= 0) return false;
     subject.health = @intFromFloat(@max(@as(f32, std.math.minInt(i16)), @as(f32, @floatFromInt(subject.health)) - amount));

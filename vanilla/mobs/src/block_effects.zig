@@ -81,11 +81,8 @@ fn onPosition(context: *const Context, depth: f32) anyerror![3]i32 {
     return living_body.onPosition(context.mobs, context.mob, depth);
 }
 
-fn hurt(context: *const Context, damage: generic.Damage, amount: f32) anyerror!bool {
-    const kind: mob_state.DamageType = switch (damage) {
-        inline else => |tag| @field(mob_state.DamageType, @tagName(tag)),
-    };
-    return context.mobs.hurt(context.mob, .{ .type = kind }, amount);
+fn hurt(context: *const Context, damage: mob_state.DamageType, amount: f32) anyerror!bool {
+    return context.mobs.hurt(context.mob, .{ .type = damage }, amount);
 }
 
 fn playSound(context: *const Context, sound: generic.Sound, volume: f32, pitch: f32) void {

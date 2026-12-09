@@ -5,7 +5,6 @@ pub const armor = @import("armor.zig");
 pub const experience = @import("experience.zig");
 pub const orb_hazards = @import("orb_hazards.zig");
 pub const experience_replication = @import("experience_replication.zig");
-pub const damage_types = @import("damage_types.zig");
 pub const fall_damage = @import("fall_damage.zig");
 pub const player_damage = @import("player_damage.zig");
 pub const player_blocks = @import("player_blocks.zig");

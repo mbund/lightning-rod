@@ -8,6 +8,7 @@ pub const java_random = @import("vanilla_content").java_random;
 pub const mob_blocks = @import("mob_blocks.zig");
 pub const shape_classes = @import("shape_classes.zig");
 pub const body = @import("body.zig");
+pub const damage_types = @import("damage_types.zig");
 pub const block_effects = @import("block_effects.zig");
 pub const fluids = @import("fluids.zig");
 pub const clip = @import("clip.zig");

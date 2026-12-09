@@ -31,7 +31,7 @@ const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
 const fluids = @import("vanilla_bodies").fluids;
 const Levels = @import("vanilla_bodies").levels.Levels;
-const damage_types = @import("damage_types.zig");
+const damage_types = @import("vanilla_bodies").damage_types;
 const component = @import("chat").component;
 
 const DamageType = damage_types.DamageType;
@@ -255,7 +255,8 @@ pub const PlayerDamage = struct {
         if (state.health <= 0) {
             try self.die(slot);
         } else if (full and value > 0) {
-            self.queueSound(slot, hurtSound(source.type), 1, self.voicePitch());
+            // Player.getHurtSound: the sound of the damage type's effects.
+            self.queueSound(slot, self.deps.damage_types.entryOf(source.type).effects.sound(), 1, self.voicePitch());
         }
         return blocked <= 0 or value > 0;
     }
@@ -714,16 +715,4 @@ const Sound = struct { name: []const u8, volume: f32, pitch: f32, seed: i64 };
 fn resistsFire(kind: u32) bool {
     const tag = game_data.physics.itemResistance(kind) orelse return false;
     return std.mem.eql(u8, tag, "minecraft:is_fire");
-}
-
-/// Player.getHurtSound: the sound of the damage type's effects.
-fn hurtSound(damage_type: DamageType) []const u8 {
-    return switch (damage_type) {
-        .on_fire, .in_fire, .lava, .hot_floor, .campfire => "minecraft:entity.player.hurt_on_fire",
-        .drown => "minecraft:entity.player.hurt_drown",
-        .sweet_berry_bush => "minecraft:entity.player.hurt_sweet_berry_bush",
-        .freeze => "minecraft:entity.player.hurt_freeze",
-        .thorns => "minecraft:enchant.thorns.hit",
-        else => "minecraft:entity.player.hurt",
-    };
 }

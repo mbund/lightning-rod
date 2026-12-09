@@ -17,6 +17,7 @@ const PlayerDamage = @import("player_damage.zig").PlayerDamage;
 const FallDamage = @import("fall_damage.zig").FallDamage;
 
 const block_effects = bodies.block_effects;
+const DamageType = bodies.damage_types.DamageType;
 const body = bodies.body;
 const JavaRandom = bodies.java_random.JavaRandom;
 const Levels = bodies.levels.Levels;
@@ -211,16 +212,8 @@ pub const PlayerBlocks = struct {
             return body.onPos(context.level, found, at, depth);
         }
 
-        fn hurt(context: *const Context, damage: block_effects.Damage, amount: f32) anyerror!bool {
-            const kind: @import("damage_types.zig").DamageType = switch (damage) {
-                .cactus => .cactus,
-                .in_fire => .in_fire,
-                .campfire => .campfire,
-                .sweet_berry_bush => .sweet_berry_bush,
-                .lava => .lava,
-                .hot_floor => .hot_floor,
-            };
-            return context.blocks.deps.damage.hurt(context.slot, .{ .type = kind }, amount);
+        fn hurt(context: *const Context, damage: DamageType, amount: f32) anyerror!bool {
+            return context.blocks.deps.damage.hurt(context.slot, .{ .type = damage }, amount);
         }
 
         /// Entity.playSound: everyone near hears it, the player too.

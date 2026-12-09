@@ -23,7 +23,7 @@ const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities
 const ItemTick = @import("vanilla_inventory").item_tick.ItemTick;
 const Experience = @import("vanilla_survival").experience.Experience;
 const PlayerDamage = @import("vanilla_survival").player_damage.PlayerDamage;
-const DamageType = @import("vanilla_survival").damage_types.DamageType;
+const DamageType = @import("vanilla_bodies").damage_types.DamageType;
 const world_effects = @import("vanilla_world").world_effects;
 const entity_effects = @import("vanilla_world").entity_effects;
 const BlockLoot = @import("block_loot.zig").BlockLoot;
@@ -753,7 +753,7 @@ pub const Explosions = struct {
 
     fn hitItem(context: *anyopaque, slot: u32, hit: Hit) anyerror!?[3]f64 {
         const self: *Explosions = @ptrCast(@alignCast(context));
-        const damage: @import("vanilla_inventory").item_hazards.Damage = if (hit.damage.type == .player_explosion) .player_explosion else .explosion;
+        const damage: @import("vanilla_bodies").damage_types.DamageType = if (hit.damage.type == .player_explosion) .player_explosion else .explosion;
         const push: [3]f64 = .{ hit.direction[0] * hit.strength, hit.direction[1] * hit.strength, hit.direction[2] * hit.strength };
         try self.deps.item_tick.explode(slot, damage, hit.amount, push);
         return null;

@@ -535,7 +535,7 @@ const EffectsAnswers = struct {
         return body.onPos(context.level, context.held.supporting, context.position, depth);
     }
     /// What kind of damage it is counts for nothing to a boat.
-    fn hurt(context: *const EffectsContext, _: block_effects.Damage, amount: f32) anyerror!bool {
+    fn hurt(context: *const EffectsContext, _: bodies.damage_types.DamageType, amount: f32) anyerror!bool {
         return context.around.hurt(context.around.context, amount);
     }
     fn playSound(context: *const EffectsContext, sound: block_effects.Sound, volume: f32, pitch: f32) void {
