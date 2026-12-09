@@ -23,6 +23,8 @@ pub const Chat = struct {
         length: usize = 0,
         recipients: []sessions.Service.Target,
         count: usize = 0,
+        /// Shown above the hotbar rather than in the chat, Player.displayClientMessage's overlay.
+        overlay: bool = false,
     };
 
     deps: Dependencies,
@@ -60,12 +62,12 @@ pub const Chat = struct {
     pub fn flush(self: *Chat) !void {
         while (self.read != self.write) : (self.read += 1) {
             const message = &self.messages[self.read % self.messages.len];
-            try self.deps.packets.fanout(writeChat, message.recipients[0..message.count], .{message.bytes[0..message.length]}, message.length + 8, self.delivered[0..message.count]);
+            try self.deps.packets.fanout(writeChat, message.recipients[0..message.count], .{ message.bytes[0..message.length], message.overlay }, message.length + 8, self.delivered[0..message.count]);
         }
     }
 
-    fn writeChat(packet: wire_1_21_5.play.toClient.packet_system_chat.Writer, content: []const u8) ![]u8 {
-        return (try (try packet.content(content)).overlay(false)).finish();
+    fn writeChat(packet: wire_1_21_5.play.toClient.packet_system_chat.Writer, content: []const u8, overlay: bool) ![]u8 {
+        return (try (try packet.content(content)).overlay(overlay)).finish();
     }
 
     /// Queues one shared message. Returns false when the bounded queue is full.
@@ -89,6 +91,7 @@ pub const Chat = struct {
         @memcpy(message.bytes[0..nbt.len], nbt);
         message.length = nbt.len;
         message.count = 0;
+        message.overlay = false;
 
         const records = self.deps.players.records;
         if (records.len == 0) return true;
@@ -123,6 +126,15 @@ pub const Chat = struct {
 
     /// A system message of any text component, given as its network NBT.
     pub fn systemComponent(self: *Chat, handle: sessions.Handle, nbt: []const u8) void {
+        self.queueComponent(handle, nbt, false);
+    }
+
+    /// A message above the hotbar of any text component, given as its network NBT.
+    pub fn overlayComponent(self: *Chat, handle: sessions.Handle, nbt: []const u8) void {
+        self.queueComponent(handle, nbt, true);
+    }
+
+    fn queueComponent(self: *Chat, handle: sessions.Handle, nbt: []const u8, overlay: bool) void {
         std.debug.assert(nbt.len <= @typeInfo(@FieldType(Message, "bytes")).array.len);
         if (self.write - self.read == self.messages.len) {
             self.deps.sessions.disconnect(handle);
@@ -134,6 +146,7 @@ pub const Chat = struct {
         const message = &self.messages[self.write % self.messages.len];
         message.recipients[0] = .{ .handle = handle, .protocol = player.protocol };
         message.count = 1;
+        message.overlay = overlay;
         @memcpy(message.bytes[0..nbt.len], nbt);
         message.length = nbt.len;
         self.write += 1;
@@ -148,6 +161,7 @@ pub const Chat = struct {
 
         const message = &self.messages[self.write % self.messages.len];
         message.count = 0;
+        message.overlay = false;
         for (handles) |handle| {
             if (handle.index >= self.deps.players.records.len) continue;
             const player = self.deps.players.records[handle.index];
