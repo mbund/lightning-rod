@@ -10,6 +10,7 @@
         .lightning_rod = .{ .path = "../.." },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },
         .players = .{ .path = "../../players" },
+        .terrain = .{ .path = "../../terrain" },
         .protocols = .{ .path = "../../protocols", .lazy = true },
         .vanilla_content = .{ .path = "../content" },
         .vanilla_world = .{ .path = "../world" },

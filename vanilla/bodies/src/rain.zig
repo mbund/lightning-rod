@@ -9,7 +9,7 @@ const LightSample = @import("terrain").lighting.Sample;
 const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 const custom_data = @import("vanilla_content").custom_data;
 const Weather = @import("vanilla_world").weather.Weather;
-const body = @import("vanilla_bodies").body;
+const body = @import("body.zig");
 const climate = @import("climate.zig");
 
 pub const Rain = struct {

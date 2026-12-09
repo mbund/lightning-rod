@@ -15,6 +15,8 @@ pub const entity_move = @import("entity_move.zig");
 pub const entity_collisions = @import("entity_collisions.zig");
 pub const levels = @import("levels.zig");
 pub const block_edits = @import("block_edits.zig");
+pub const climate = @import("climate.zig");
+pub const rain = @import("rain.zig");
 
 test {
     std.testing.refAllDecls(@This());

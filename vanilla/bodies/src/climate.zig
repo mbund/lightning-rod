@@ -3,7 +3,7 @@
 //! The noise is vanilla's PerlinSimplexNoise over SimplexNoise, seeded as Biome seeds it.
 
 const std = @import("std");
-const JavaRandom = @import("vanilla_bodies").java_random.JavaRandom;
+const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 
 /// SimplexNoise, in two dimensions, as PerlinSimplexNoise reads it.
 const Simplex = struct {

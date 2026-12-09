@@ -18,7 +18,7 @@ const Dimensions = @import("vanilla_content").dimensions.Dimensions;
 const state_names = @import("vanilla_content").state_names;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const difficulty = @import("vanilla_difficulty");
-const Rain = @import("rain.zig").Rain;
+const Rain = @import("vanilla_bodies").rain.Rain;
 
 const assert = std.debug.assert;
 const registry = game_data.registry;
