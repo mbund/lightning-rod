@@ -2436,7 +2436,138 @@ pub const Mobs = struct {
         }
         try batch.flush();
     }
+
+    /// A mob a world import brings, as vanilla saved it: what a record keeps of one, but its
+    /// effects. Its held stacks go in the inventories under its uuid, a slot each by
+    /// EquipmentSlot's ordinal, as the import puts them.
+    pub const Imported = struct {
+        entity: u64,
+        entity_type: u32,
+        uuid: u128,
+        world: u32,
+        position: [3]f64,
+        velocity: [3]f64,
+        yaw: f32,
+        pitch: f32,
+        fall_distance: f64,
+        fire_ticks: i16,
+        air_supply: i16,
+        on_ground: bool,
+        health: f32,
+        hurt_time: i16,
+        death_time: i16,
+        age: i32,
+        forced_age: i32,
+        in_love: i32,
+        love_cause: ?u128,
+        persistence_required: bool,
+        left_handed: bool,
+        no_ai: bool,
+        follow_range_bonus: f64,
+        kin: mob_state.Kin,
+        held: u6,
+        guaranteed: u6,
+        never_drops: u6,
+        can_pick_up_loot: bool,
+    };
+
+    /// Imported mobs' records under the columns they stand in, as `save` writes them, each with
+    /// an entity random of its own, as vanilla gives a mob it loads a new one.
+    pub fn storeImported(table: records.Table, imported: []const Imported) !void {
+        var batch: entities.durable.Batch(encoded_size) = .{ .table = table };
+        for (imported) |mob| {
+            const state = importedState(mob);
+            const record = encode(&state, mob.entity_type);
+            try batch.put(entities.durable.key(record_prefix, entities.space.columnOf(mob.world, mob.position), mob.entity), &record);
+        }
+        try batch.flush();
+    }
+
+    fn importedState(mob: Imported) MobState {
+        assert(mob.entity_type <= std.math.maxInt(u16));
+        const breeding: ?mob_state.Breeding = if (mob.in_love != 0 or mob.love_cause != null) .{ .in_love = mob.in_love, .love_cause = mob.love_cause } else null;
+        var kinds: [6]u16 = @splat(0);
+        for (&kinds, 0..) |*kind, at| {
+            if (mob.held & (@as(u6, 1) << @intCast(at)) != 0) kind.* = std.math.maxInt(u16);
+        }
+        return .{
+            .entity = .{ .id = mob.entity, .uuid = mob.uuid, .species = @fromBackingInt(0), .fire_ticks = mob.fire_ticks },
+            .idle = .{ .random = entityRandom((Configuration{}).seed, mob.entity), .head_yaw = mob.yaw, .body_yaw = mob.yaw, .age = mob.age },
+            .motion = .{
+                .world = mob.world,
+                .position = mob.position,
+                .old_position = mob.position,
+                .velocity = mob.velocity,
+                .yaw = mob.yaw,
+                .pitch = mob.pitch,
+                .old_yaw = mob.yaw,
+                .old_pitch = mob.pitch,
+                .fall_distance = mob.fall_distance,
+                .on_ground = mob.on_ground,
+            },
+            .living = .{
+                .air_supply = mob.air_supply,
+                .health = mob.health,
+                .hurt_time = mob.hurt_time,
+                .death_time = mob.death_time,
+                .follow_range_bonus = mob.follow_range_bonus,
+            },
+            .control = .{ .persistence_required = mob.persistence_required, .left_handed = mob.left_handed, .no_ai = mob.no_ai },
+            .rare = .{ .ageing = if (mob.forced_age != 0) .{ .forced_age = mob.forced_age } else null, .breeding = breeding },
+            .kin = mob.kin,
+            .gear = .{ .kinds = kinds, .guaranteed = mob.guaranteed, .never_drops = mob.never_drops, .can_pick_up_loot = mob.can_pick_up_loot },
+        };
+    }
 };
+
+test "imported mobs are recorded as saved ones are" {
+    const sheep_type: u32 = @intCast(game_data.registry.entityId("minecraft:sheep").?);
+    const imported: Mobs.Imported = .{
+        .entity = 9,
+        .entity_type = sheep_type,
+        .uuid = 0xabcd,
+        .world = 2,
+        .position = .{ -3.5, 70, 12.25 },
+        .velocity = .{ 0, -0.0784, 0 },
+        .yaw = -45,
+        .pitch = 10,
+        .fall_distance = 0.5,
+        .fire_ticks = -1,
+        .air_supply = 300,
+        .on_ground = true,
+        .health = 6,
+        .hurt_time = 0,
+        .death_time = 0,
+        .age = -1200,
+        .forced_age = 60,
+        .in_love = 0,
+        .love_cause = null,
+        .persistence_required = true,
+        .left_handed = true,
+        .no_ai = false,
+        .follow_range_bonus = 0.03,
+        .kin = .{ .bytes = .{ 0x14, 0, 0, 0 } },
+        .held = 0b100001,
+        .guaranteed = 0b000001,
+        .never_drops = 0b100000,
+        .can_pick_up_loot = true,
+    };
+    const bytes = Mobs.encode(&Mobs.importedState(imported), sheep_type);
+    const saved = try Mobs.decode(9, &bytes);
+    try std.testing.expectEqual(sheep_type, saved.entity_type);
+    try std.testing.expectEqual(@as(u128, 0xabcd), saved.state.entity.uuid);
+    try std.testing.expectEqual(imported.position, saved.state.motion.position);
+    try std.testing.expectEqual(@as(i32, -1200), saved.state.idle.age);
+    try std.testing.expectEqual(@as(i32, 60), saved.state.rare.ageing.?.forced_age);
+    try std.testing.expect(saved.state.rare.breeding == null);
+    try std.testing.expect(saved.state.control.persistence_required and saved.state.control.left_handed);
+    try std.testing.expectEqual(imported.kin, saved.state.kin);
+    try std.testing.expectEqual(@as(u6, 0b100001), saved.state.gear.held());
+    try std.testing.expectEqual(@as(u6, 0b100000), saved.state.gear.never_drops);
+    try std.testing.expect(saved.state.gear.can_pick_up_loot);
+    // Each gets a random of its own, by its entity id.
+    try std.testing.expectEqual(Mobs.entityRandom((Mobs.Configuration{}).seed, 9).state(), saved.state.idle.random.state());
+}
 
 test "mob records round trip" {
     var random = JavaRandom.init(7);
