@@ -434,6 +434,14 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expectEqualDeep(vanilla.campfire_state.State{ .progress = .{ 0, 0, 250, 0 }, .time = .{ 0, 0, 600, 0 } }, try vanilla.campfire_state.State.decode(&campfire));
     const food = (try native.inventories.get(.{ .owner = campfire_key.owner(), .index = 2 })).stack.?;
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:mutton").?)), try native.items.kind(food));
+    // Clients see it lying there.
+    var tag_bytes: [vanilla.campfire_state.data_max]u8 = undefined;
+    var tag_values: [1]?[]const u8 = undefined;
+    var tag_complete: [1]bool = undefined;
+    var tag_read: records.PackedRead = .{ .bytes = &tag_bytes, .values = &tag_values, .complete = &tag_complete };
+    try native.chunks.blockEntities(world, &.{campfire_key.position}, &tag_read);
+    const mutton = .{ 10, 9, 0, 5 } ++ "Items" ++ .{ 10, 0, 0, 0, 1 } ++ .{ 1, 0, 4 } ++ "Slot" ++ .{2} ++ .{ 8, 0, 2 } ++ "id" ++ .{ 0, 16 } ++ "minecraft:mutton" ++ .{ 3, 0, 5 } ++ "count" ++ .{ 0, 0, 0, 1, 0, 0 };
+    try std.testing.expectEqualSlices(u8, mutton, tag_values[0].?);
     const dropped = try vanilla.ItemEntities.init(allocator, io, .{}, .{ .record_workspaces = native.workspace, .metrics = &metrics, .entities = native.entities, .inventories = native.inventories, .items = native.items, .worlds = native.worlds, .storage = try store.openSpace(vanilla.ItemEntities.id) });
     // The imported item comes into memory with its column, as near a player.
     try native.entities.columnsChanged(&.{.{ .world = world, .x = -1, .z = -1 }}, &.{});

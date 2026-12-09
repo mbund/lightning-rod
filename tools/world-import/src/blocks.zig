@@ -33,7 +33,7 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         if (campfire) {
             if (owner.campfire_layout.kindOf(block) == null) return error.BlockEntityMismatch;
             if (node.childNamed(doc.nodes, "Items")) |inventory| try items.inventory(owner, scratch, doc, inventory, key.owner(), false, vanilla.campfire_state.slots);
-            try importCampfire(owner, doc, node, key);
+            try importCampfire(owner, doc, node, key, block);
             owner.counts.campfires += 1;
             continue;
         }
@@ -112,7 +112,7 @@ fn importFurnace(owner: *world_import.Import, scratch: std.mem.Allocator, doc: n
 
 /// CampfireBlockEntity.loadAdditional: each slot's progress and cooking time, as many as the arrays
 /// give and 0 for the rest. Only a campfire holding food has a record, as only it ticks.
-fn importCampfire(owner: *world_import.Import, doc: nbt.Document, node: nbt.Node, key: vanilla.container_storage.Key) !void {
+fn importCampfire(owner: *world_import.Import, doc: nbt.Document, node: nbt.Node, key: vanilla.container_storage.Key, block: u16) !void {
     const Campfire = vanilla.campfire_state;
     var slots: [Campfire.slots]inventories.Slot = undefined;
     var contents: [Campfire.slots]inventories.Contents = undefined;
@@ -140,6 +140,12 @@ fn importCampfire(owner: *world_import.Import, doc: nbt.Document, node: nbt.Node
         }
     }
     if (!food) return;
+    // Clients see the food as the server would tell them: an empty campfire sends `{}`, which
+    // they read as its empty list.
+    var stacks: [Campfire.slots]?inventories.Stack = undefined;
+    for (&stacks, contents) |*stack, content| stack.* = content.stack;
+    var tag: [Campfire.data_max]u8 = undefined;
+    try owner.chunks.setBlockEntities(key.world, &.{.{ .position = key.position, .state = block, .bytes = try Campfire.updateTag(&tag, owner.items, stacks) }});
     var bytes: [Campfire.encoded_bytes]u8 = undefined;
     try owner.containers.states.put(&key.encode(), state.encode(&bytes));
 }
