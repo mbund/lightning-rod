@@ -7,20 +7,27 @@ pub const ManagedChild = struct {
 
     fn waitUntil(self: *ManagedChild, io: std.Io, deadline: i96) !std.process.Child.Term {
         while (true) {
-            var info: std.os.linux.siginfo_t = std.mem.zeroes(std.os.linux.siginfo_t);
-            switch (std.os.linux.errno(std.os.linux.waitid(.PID, self.group, &info, std.os.linux.W.EXITED | std.os.linux.W.NOHANG | std.os.linux.W.NOWAIT, null))) {
-                .SUCCESS => if (info.code != 0) {
-                    // Kill descendants while the zombie still reserves this process-group ID.
-                    std.posix.kill(-self.group, .KILL) catch {};
-                    const term = try self.child.wait(io);
-                    self.termination = term;
-                    return term;
-                },
-                .INTR => continue,
-                else => return error.ChildWaitFailed,
+            if (try self.exited()) {
+                // Kill descendants while the zombie still reserves this process-group ID.
+                std.posix.kill(-self.group, .KILL) catch {};
+                const term = try self.child.wait(io);
+                self.termination = term;
+                return term;
             }
             if (std.Io.Clock.now(.awake, io).nanoseconds >= deadline) return error.ChildShutdownTimeout;
             try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+        }
+    }
+
+    /// Whether the child has exited, leaving it to be reaped by shutdown or stop.
+    pub fn exited(self: *ManagedChild) !bool {
+        while (true) {
+            var info: std.os.linux.siginfo_t = std.mem.zeroes(std.os.linux.siginfo_t);
+            switch (std.os.linux.errno(std.os.linux.waitid(.PID, self.group, &info, std.os.linux.W.EXITED | std.os.linux.W.NOHANG | std.os.linux.W.NOWAIT, null))) {
+                .SUCCESS => return info.code != 0,
+                .INTR => continue,
+                else => return error.ChildWaitFailed,
+            }
         }
     }
 
@@ -73,6 +80,18 @@ test "failed shutdown and timeout cannot become passing scenarios" {
     var stalled = try spawnTest(io, "trap '' TERM; printf r; while :; do sleep 1; done");
     defer stalled.stop(io);
     try std.testing.expectError(error.ChildShutdownTimeout, stalled.shutdown(io, false, .fromMilliseconds(30)));
+}
+
+test "an exited child is seen and left to be reaped" {
+    const io = std.testing.io;
+    var child = try spawnTest(io, "printf r; while :; do sleep 1; done");
+    defer child.stop(io);
+    try std.testing.expect(!try child.exited());
+    try std.posix.kill(-child.group, .KILL);
+    while (!try child.exited()) try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    try std.testing.expect(child.child.id != null);
+    child.stop(io);
+    try std.testing.expect(child.child.id == null and child.termination.? == .signal);
 }
 
 test "intentional crashes require SIGKILL" {

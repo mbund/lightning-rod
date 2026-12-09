@@ -228,7 +228,7 @@ fn runScenario(init: std.process.Init, arguments: Arguments, test_case: manifest
         xvfb.stop(init.io);
         process_groups[1].store(0, .release);
     }
-    const display = try waitForDisplay(init, artifacts);
+    const display = try waitForDisplay(init, artifacts, &xvfb);
     const peers = test_case.peers;
     var clients: [manifest.maximum_peers]ManagedChild = undefined;
     var count: usize = 0;
@@ -319,10 +319,11 @@ fn spawnDisplay(init: std.process.Init, artifacts: []const u8) !ManagedChild {
     return .{ .child = child, .group = child.id orelse return error.ProcessIdUnavailable };
 }
 
-fn waitForDisplay(init: std.process.Init, artifacts: []const u8) ![]const u8 {
+/// Xvfb writes its display number once it serves, or exits. Waiting for either needs no deadline:
+/// a display that never comes is a hang the job's own timeout ends.
+fn waitForDisplay(init: std.process.Init, artifacts: []const u8, xvfb: *ManagedChild) ![]const u8 {
     const path = try std.fs.path.join(init.arena.allocator(), &.{ artifacts, "display.number" });
-    const until = std.Io.Clock.now(.awake, init.io).nanoseconds + 10 * std.time.ns_per_s;
-    while (std.Io.Clock.now(.awake, init.io).nanoseconds < until) {
+    while (true) {
         if (interrupted.load(.acquire)) return error.Interrupted;
         const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(32));
         defer init.gpa.free(bytes);
@@ -330,9 +331,9 @@ fn waitForDisplay(init: std.process.Init, artifacts: []const u8) ![]const u8 {
             const number = try std.fmt.parseInt(u16, bytes[0..end], 10);
             return std.fmt.allocPrint(init.arena.allocator(), ":{d}", .{number});
         }
+        if (try xvfb.exited()) return error.DisplayExited;
         try std.Io.sleep(init.io, .fromMilliseconds(10), .awake);
     }
-    return error.DisplayStartupTimeout;
 }
 
 fn spawnClient(init: std.process.Init, arguments: Arguments, artifacts: []const u8, scenario: []const u8, peer: []const u8, peers: []const []const u8, connect_tick: usize, address: []const u8, client_version: []const u8, display: []const u8, extra_properties: []const []const u8, online: bool) !ManagedChild {
