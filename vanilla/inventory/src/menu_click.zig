@@ -1,4 +1,3 @@
-const fuel = @import("vanilla_crafting").fuel;
 const crafting = @import("vanilla_crafting").crafting;
 const std = @import("std");
 const inventories = @import("inventories");
@@ -6,22 +5,50 @@ const minecraft = @import("minecraft_model");
 const PlayerInventory = @import("player_inventory.zig").PlayerInventory;
 
 pub const maximum_slots = 92;
-pub const Kind = enum { player, chest, furnace, crafting };
 pub const Drag = struct { slots: u128 = 0, button: ?i8 = null };
 pub const Result = struct { drops: [10]inventories.Stack = undefined, count: usize = 0, craft_batch: ?PlayerInventory.CraftBatch = null };
+/// Slots from `begin` up to `end`.
+pub const Range = struct { begin: usize, end: usize };
+
+/// What a menu's own slots do, which its kind gives: AbstractContainerMenu's subclasses.
+pub const Rules = struct {
+    /// InventoryMenu: the player's own, with armour that may refuse to come off.
+    player: bool = false,
+    /// A crafting grid's width: its result in slot 0, then its inputs. 0 for none.
+    grid: u8 = 0,
+    /// A slot only taken from, as a furnace's result.
+    output: ?usize = null,
+    context: *const anyopaque = undefined,
+    /// Slot.getMaxStackSize(stack) of a container slot, null where it is the stack's own limit.
+    limit: ?*const fn (context: *const anyopaque, menu: Menu, at: usize, stack: inventories.Stack) anyerror!?u16 = null,
+    /// quickMoveStack from the player's slots: the container slots a stack goes to first, null to
+    /// move it between the inventory and the hotbar.
+    quick_move: ?*const fn (context: *const anyopaque, menu: Menu, stack: inventories.Stack) anyerror!?Range = null,
+};
+
+/// InventoryMenu.
+pub const player_rules: Rules = .{ .player = true, .grid = 2 };
+/// CraftingMenu.
+pub const crafting_rules: Rules = .{ .grid = 3 };
+/// ChestMenu, and every container of rows: what is shift-clicked in goes into the container.
+pub const container_rules: Rules = .{ .quick_move = intoContainer };
+
+fn intoContainer(_: *const anyopaque, menu: Menu, _: inventories.Stack) !?Range {
+    return .{ .begin = 0, .end = menu.container_slots };
+}
 
 pub const Menu = struct {
     inventory: *PlayerInventory,
     player: u128,
     location: crafting.Location,
-    kind: Kind,
+    rules: Rules,
     container_slots: usize,
     stacks: []?inventories.Stack,
     drag: *Drag,
     creative: bool,
 
     pub fn visible(self: Menu) usize {
-        return if (self.kind == .player) 46 else self.container_slots + 36;
+        return if (self.rules.player) 46 else self.container_slots + 36;
     }
 
     pub fn cursor(self: Menu) usize {
@@ -29,48 +56,26 @@ pub const Menu = struct {
     }
 
     fn hotbar(self: Menu) usize {
-        return if (self.kind == .player) 36 else self.container_slots + 27;
+        return if (self.rules.player) 36 else self.container_slots + 27;
     }
 
     fn offhand(self: Menu) usize {
-        return if (self.kind == .player) 45 else self.visible() + 1;
+        return if (self.rules.player) 45 else self.visible() + 1;
     }
 
     fn output(self: Menu) ?usize {
-        return switch (self.kind) {
-            .player, .crafting => 0,
-            .furnace => 2,
-            .chest => null,
-        };
-    }
-
-    fn fuelProperties(self: Menu, stack: inventories.Stack) !fuel.Properties {
-        std.debug.assert(self.kind == .furnace and self.location == .block);
-        self.inventory.scratch.reset();
-        return self.inventory.deps.furnaces.fuelProperties(self.inventory.deps.items, .{
-            .phase = .admission,
-            .player = self.player,
-            .location = .{ .world = self.location.block.world, .position = self.location.block.position },
-            .stacks = .{ self.stacks[0], stack, self.stacks[2] },
-            .previous = self.stacks[1],
-        }, &self.inventory.scratch);
+        return if (self.rules.grid != 0) 0 else self.rules.output;
     }
 
     fn limit(self: Menu, at: usize, stack: inventories.Stack) !u16 {
         if (self.output() == at) return 0;
-        if (self.kind == .player) return self.inventory.slotLimit(at, stack);
-        if (self.kind == .furnace and at < 2) {
-            if (at == 1) {
-                const properties = try self.fuelProperties(stack);
-                if (properties.slot_limit) |maximum| return @min(maximum, try self.inventory.deps.items.stackLimit(stack));
-                if (properties.ticks == 0) return 0;
-            }
-        }
+        if (self.rules.player) return self.inventory.slotLimit(at, stack);
+        if (at < self.container_slots) if (self.rules.limit) |rule| if (try rule(self.rules.context, self, at, stack)) |maximum| return maximum;
         return self.inventory.deps.items.stackLimit(stack);
     }
 
     fn canTake(self: Menu, at: usize) !bool {
-        if (self.creative or self.kind != .player or at < 5 or at > 8) return true;
+        if (self.creative or !self.rules.player or at < 5 or at > 8) return true;
         const stack = self.stacks[at] orelse return true;
         return self.inventory.deps.equipment.removable(stack, @intCast(at - 3));
     }
@@ -96,16 +101,16 @@ pub const Menu = struct {
     }
 
     fn grid(self: Menu) []?inventories.Stack {
-        return self.stacks[1..if (self.kind == .player) 5 else 10];
+        return self.stacks[1..][0 .. @as(usize, self.rules.grid) * self.rules.grid];
     }
 
     fn recipe(self: Menu) !?PlayerInventory.PreparedCraft {
-        std.debug.assert((self.kind == .player) == (self.location == .player));
-        return self.inventory.prepareCraft(self.player, self.location, self.grid(), if (self.kind == .player) 2 else 3);
+        std.debug.assert(self.rules.grid != 0 and self.rules.player == (self.location == .player));
+        return self.inventory.prepareCraft(self.player, self.location, self.grid(), self.rules.grid);
     }
 
     pub fn refresh(self: Menu) !void {
-        if (self.kind != .player and self.kind != .crafting) return;
+        if (self.rules.grid == 0) return;
         self.stacks[0] = if (try self.recipe()) |craft| craft.result else null;
     }
 
@@ -134,7 +139,7 @@ pub const Menu = struct {
             const maximum = try self.inventory.deps.items.stackLimit(output_stack);
             if (click.mode == 1) {
                 var capacity: usize = 0;
-                const begin: usize = if (self.kind == .player) 9 else self.container_slots;
+                const begin: usize = if (self.rules.player) 9 else self.container_slots;
                 for (self.stacks[begin .. self.hotbar() + 9]) |stack| {
                     if (stack == null) capacity += maximum else if (inventories.Stack.sameItem(stack.?, output_stack)) {
                         capacity += maximum -| stack.?.count;
@@ -176,7 +181,7 @@ pub const Menu = struct {
                     } else {
                         const original = self.stacks[0];
                         self.stacks[0] = returned;
-                        try self.transfer(0, if (self.kind == .player) 9 else self.container_slots, self.hotbar() + 9, false);
+                        try self.transfer(0, if (self.rules.player) 9 else self.container_slots, self.hotbar() + 9, false);
                         if (self.stacks[0]) |overflow| {
                             std.debug.assert(result.count < result.drops.len);
                             result.drops[result.count] = overflow;
@@ -203,14 +208,11 @@ pub const Menu = struct {
     pub fn apply(self: Menu, click: minecraft.InventoryClick) !Result {
         self.inventory.beginCraft();
         defer self.inventory.endCraft();
-        std.debug.assert(self.stacks.len == self.visible() + (if (self.kind == .player) @as(usize, 1) else 2));
+        std.debug.assert(self.stacks.len == self.visible() + (if (self.rules.player) @as(usize, 1) else 2));
         std.debug.assert(self.stacks.len <= maximum_slots);
-        std.debug.assert(switch (self.kind) {
-            .player => self.container_slots == 0,
-            .chest => self.container_slots > 0 and self.container_slots <= 54,
-            .furnace => self.container_slots == 3,
-            .crafting => self.container_slots == 10,
-        });
+        std.debug.assert(self.rules.player == (self.container_slots == 0));
+        if (self.rules.output) |at| std.debug.assert(at < self.container_slots);
+        if (self.rules.grid != 0) std.debug.assert(self.container_slots == 0 or self.container_slots == 1 + @as(usize, self.rules.grid) * self.rules.grid);
         var result: Result = .{};
         const carried = self.cursor();
         if (click.mode == 5) {
@@ -262,12 +264,12 @@ pub const Menu = struct {
         if (click.slot < 0 or click.slot >= self.visible()) return result;
         const at: usize = @intCast(click.slot);
         if (click.mode != 3 and !try self.canTake(at)) return result;
-        if ((self.kind == .player or self.kind == .crafting) and at == 0) return self.takeCraft(click);
+        if (self.rules.grid != 0 and at == 0) return self.takeCraft(click);
         switch (click.mode) {
             0 => {
                 if (click.button != 0 and click.button != 1) return result;
                 if (self.stacks[carried]) |held| {
-                    if (self.kind == .furnace and at == 2) {
+                    if (self.rules.output == at) {
                         const target = self.stacks[at] orelse return result;
                         if (!inventories.Stack.sameItem(held, target)) return result;
                         const amount = @min(target.count, (try self.inventory.deps.items.stackLimit(held)) -| held.count);
@@ -296,7 +298,7 @@ pub const Menu = struct {
             },
             1 => {
                 const source = self.stacks[at] orelse return result;
-                if (self.kind == .player) {
+                if (self.rules.player) {
                     const equipment = try self.inventory.deps.equipment.slot(source);
                     const armor: ?usize = if (equipment >= 2 and equipment <= 5) 10 - @as(usize, equipment) else if (equipment == 1) 45 else null;
                     if (at >= 9 and armor != null and self.stacks[armor.?] == null) try self.transfer(at, armor.?, armor.? + 1, false);
@@ -304,20 +306,10 @@ pub const Menu = struct {
                 } else if (at < self.container_slots) {
                     try self.transfer(at, self.container_slots, self.visible(), true);
                 } else {
-                    if (self.kind == .furnace) {
-                        const kind = try self.inventory.deps.items.kind(source);
-                        if (self.inventory.deps.furnaces.table.recipes[kind] != null) {
-                            try self.transfer(at, 0, 1, false);
-                            return result;
-                        }
-                        if ((try self.fuelProperties(source)).ticks != 0) {
-                            try self.transfer(at, 1, 2, false);
-                            return result;
-                        }
-                    } else if (self.kind == .chest) {
-                        try self.transfer(at, 0, self.container_slots, false);
+                    if (self.rules.quick_move) |rule| if (try rule(self.rules.context, self, source)) |range| {
+                        try self.transfer(at, range.begin, range.end, false);
                         return result;
-                    }
+                    };
                     try self.transfer(at, if (at < self.hotbar()) self.hotbar() else self.container_slots, if (at < self.hotbar()) self.visible() else self.hotbar(), false);
                 }
             },
@@ -335,7 +327,7 @@ pub const Menu = struct {
                         if (displaced) |stack| {
                             const original = self.stacks[carried];
                             self.stacks[carried] = stack;
-                            try self.transfer(carried, if (self.kind == .player) 9 else self.container_slots, self.hotbar() + 9, false);
+                            try self.transfer(carried, if (self.rules.player) 9 else self.container_slots, self.hotbar() + 9, false);
                             if (self.stacks[carried]) |remaining| {
                                 result.drops[0] = remaining;
                                 result.count = 1;

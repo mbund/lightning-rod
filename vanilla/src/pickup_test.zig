@@ -90,7 +90,6 @@ test "pickup batches preserve player priority item order and partial collection"
             try players.rebuildIndexes();
             const menu = try PlayerInventory.init(allocator, .{}, .{
                 .crafting = gameplay_definitions_kinds.crafting,
-                .furnaces = gameplay_definitions_kinds.furnaces,
                 .players = &players,
                 .player_states = &player_states,
                 .inventories = ownership,

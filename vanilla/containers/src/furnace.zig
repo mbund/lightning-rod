@@ -4,6 +4,9 @@ const item_data = @import("vanilla_items").item_data;
 const containers = @import("containers.zig");
 const campfires = @import("campfires.zig");
 const Edit = @import("world_blocks").Edit;
+const menu_click = @import("vanilla_inventory").menu_click;
+const fuel = @import("vanilla_crafting").fuel;
+const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
 
 /// A lit furnace's record: format byte 3, its counters, its source item and its recipe.
 pub const encoded_bytes = 61;
@@ -237,11 +240,11 @@ fn advance(self: *containers.Containers, key: containers.Key, state: *State, con
             }
             const previous_count = if (next[2]) |present| present.count else @as(u16, 0);
             next[2] = .{ .item = output.item, .count = output.count + previous_count };
-            if (next[1]) |fuel| for (0..self.deps.furnaces.table.fuel_conversions.len) |offset| {
+            if (next[1]) |held_fuel| for (0..self.deps.furnaces.table.fuel_conversions.len) |offset| {
                 const rules = self.deps.furnaces.table.fuel_conversions;
                 const rule = rules[rules.len - offset - 1];
                 if (rule.input != kind.?) continue;
-                if (rule.fuel != try self.deps.inventory.deps.items.kind(fuel)) continue;
+                if (rule.fuel != try self.deps.inventory.deps.items.kind(held_fuel)) continue;
                 if (rule.result) |replacement| next[1] = .{ .item = try self.deps.inventory.deps.items.defineKind(replacement), .count = 1 };
                 break;
             };
@@ -258,3 +261,43 @@ test "furnace persistence preserves every counter and rejects invalid state" {
     bytes[0] = 0xff;
     try std.testing.expectError(error.CorruptFurnace, State.decode(&bytes));
 }
+
+/// AbstractFurnaceMenu: the result only taken, the fuel slot holding what burns, as much of it as
+/// its fuel allows, and what is shift-clicked in going where it cooks or burns.
+pub const Menu = struct {
+    furnaces: *const Furnaces,
+
+    pub fn rules(self: *const Menu) menu_click.Rules {
+        return .{ .output = 2, .context = self, .limit = limit, .quick_move = quickMove };
+    }
+
+    fn fuelProperties(self: *const Menu, menu: menu_click.Menu, stack: inventories.Stack) !fuel.Properties {
+        std.debug.assert(menu.location == .block);
+        menu.inventory.scratch.reset();
+        return self.furnaces.fuelProperties(menu.inventory.deps.items, .{
+            .phase = .admission,
+            .player = menu.player,
+            .location = .{ .world = menu.location.block.world, .position = menu.location.block.position },
+            .stacks = .{ menu.stacks[0], stack, menu.stacks[2] },
+            .previous = menu.stacks[1],
+        }, &menu.inventory.scratch);
+    }
+
+    /// FurnaceFuelSlot.getMaxStackSize: a bucket alone, nothing that does not burn.
+    fn limit(context: *const anyopaque, menu: menu_click.Menu, at: usize, stack: inventories.Stack) !?u16 {
+        if (at != 1) return null;
+        const self: *const Menu = @ptrCast(@alignCast(context));
+        const properties = try self.fuelProperties(menu, stack);
+        if (properties.slot_limit) |maximum| return @min(maximum, try menu.inventory.deps.items.stackLimit(stack));
+        if (properties.ticks == 0) return 0;
+        return null;
+    }
+
+    /// AbstractFurnaceMenu.quickMoveStack: what cooks to the input, what burns to the fuel.
+    fn quickMove(context: *const anyopaque, menu: menu_click.Menu, stack: inventories.Stack) !?menu_click.Range {
+        const self: *const Menu = @ptrCast(@alignCast(context));
+        if (self.furnaces.table.recipes[try menu.inventory.deps.items.kind(stack)] != null) return .{ .begin = 0, .end = 1 };
+        if ((try self.fuelProperties(menu, stack)).ticks != 0) return .{ .begin = 1, .end = 2 };
+        return null;
+    }
+};

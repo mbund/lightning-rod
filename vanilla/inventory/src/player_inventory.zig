@@ -1,4 +1,3 @@
-const fuel = @import("vanilla_crafting").fuel;
 const recipes = @import("vanilla_crafting").recipes;
 const crafting = @import("vanilla_crafting").crafting;
 const std = @import("std");
@@ -15,7 +14,6 @@ const Players = @import("players").players.Players;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Items = @import("vanilla_items").items.Items;
 const Crafting = @import("vanilla_crafting").crafting_registry.Crafting;
-const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
 const EquipmentSlots = @import("vanilla_items").item_properties.EquipmentSlots;
 const sessions = @import("sessions");
 const item_packets = @import("vanilla_items").item_packets;
@@ -29,7 +27,6 @@ pub const PlayerInventory = struct {
 
     pub const Dependencies = struct {
         crafting: *Crafting,
-        furnaces: *Furnaces,
         players: *Players,
         player_states: *PlayerStates,
         inventories: *inventories.Inventories,
@@ -142,23 +139,19 @@ pub const PlayerInventory = struct {
         };
         try self.definitionsChanged();
         try deps.crafting.registry.onChange(self, definitionsChanged);
-        try deps.furnaces.registry.onChange(self, definitionsChanged);
         return self;
     }
 
     fn definitionsChanged(self: *PlayerInventory) !void {
-        for (self.deps.furnaces.table.fuels) |properties| {
-            if (properties.callback != null and self.deps.inventories.items.entries.len < fuel.minimum_cache_items) return error.InventoryCacheTooSmall;
-        }
         for (self.deps.crafting.table.crafting) |recipe| try validateResult(self.deps.items, self.deps.inventories, .{ .kind = recipe.output, .count = recipe.amount, .components = recipe.components });
-        for (self.deps.furnaces.table.recipes) |entry| if (entry) |recipe| try validateResult(self.deps.items, self.deps.inventories, .{ .kind = recipe.output, .count = recipe.count, .components = recipe.components });
         for (self.deps.crafting.table.algorithms) |algorithm| {
             if (algorithm.binding.maximum_inputs > 9 or algorithm.binding.minimum_inputs > algorithm.binding.maximum_inputs) return error.InvalidRecipeInputs;
             if (self.deps.inventories.items.entries.len <= algorithm.binding.maximum_inputs) return error.InventoryCacheTooSmall;
         }
     }
 
-    fn validateResult(items: *Items, store: *const inventories.Inventories, draft: crafting.Draft) !void {
+    /// A recipe result a container makes: one the store can hold, and a count its item allows.
+    pub fn validateResult(items: *Items, store: *const inventories.Inventories, draft: crafting.Draft) !void {
         if (draft.count == 0 or draft.components.len > item_data.maximum_components) return error.InvalidRecipeResult;
         if (draft.count > try items.maximumDefinition(draft.kind, draft.components)) return error.InvalidRecipeResult;
         for (draft.components, 0..) |component, index| {

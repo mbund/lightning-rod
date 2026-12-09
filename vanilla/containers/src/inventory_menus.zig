@@ -125,7 +125,7 @@ pub const InventoryMenus = struct {
         for (contents, &next) |value, *stack| stack.* = value.stack;
         const result = try recipe_placement.place(self.deps.items, table, recipe, &next, &.{ 1, 2, 3, 4 }, 2, 9, all);
         if (result == .blocked) return result;
-        const menu: menu_click.Menu = .{ .inventory = self.deps.inventory, .player = player.uuid, .location = .{ .player = .{ .world = player.world, .position = player.position } }, .kind = .player, .container_slots = 0, .stacks = &next, .drag = &state.drag, .creative = gamemode == .creative };
+        const menu: menu_click.Menu = .{ .inventory = self.deps.inventory, .player = player.uuid, .location = .{ .player = .{ .world = player.world, .position = player.position } }, .rules = menu_click.player_rules, .container_slots = 0, .stacks = &next, .drag = &state.drag, .creative = gamemode == .creative };
         try menu.refresh();
         if (!try self.deps.inventory.apply(index, &slots, &contents, &next, &.{})) return .blocked;
         self.deps.inventory.changed(index);
@@ -172,7 +172,7 @@ pub const InventoryMenus = struct {
                 .inventory_click => |click| {
                     if (click.mode != 5) state.dirty = all_slots;
                     if (click.window_id != 0 or status.gamemode == .spectator) break :action;
-                    const view: menu_click.Menu = .{ .inventory = menu, .player = player.uuid, .location = .{ .player = .{ .world = player.world, .position = player.position } }, .kind = .player, .container_slots = 0, .stacks = &next, .drag = &state.drag, .creative = false };
+                    const view: menu_click.Menu = .{ .inventory = menu, .player = player.uuid, .location = .{ .player = .{ .world = player.world, .position = player.position } }, .rules = menu_click.player_rules, .container_slots = 0, .stacks = &next, .drag = &state.drag, .creative = false };
                     const result = try view.apply(click);
                     craft_batch = result.craft_batch;
                     @memcpy(drops[0..result.count], result.drops[0..result.count]);

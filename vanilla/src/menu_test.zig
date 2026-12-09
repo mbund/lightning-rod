@@ -641,7 +641,7 @@ test "crafting consumes inputs once and cursor ownership survives durable restar
             var next: [47]?inventories.Stack = undefined;
             for (contents, &next) |value, *stack| stack.* = value.stack;
             var drag: menu_click.Drag = .{};
-            const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.player), .kind = .player, .container_slots = 0, .stacks = &next, .drag = &drag, .creative = false };
+            const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.player), .rules = fixture.rules(.player), .container_slots = 0, .stacks = &next, .drag = &drag, .creative = false };
             const result = try menu.apply(.{ .window_id = 0, .state_id = 0, .slot = 0, .button = 0, .mode = 0 });
             try std.testing.expectEqual(@as(u16, 1), next[1].?.count);
             try std.testing.expectEqual(@as(u16, 4), next[46].?.count);
@@ -884,7 +884,7 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
     {
         var next: [41]?inventories.Stack = @splat(null);
         var drag: menu_click.Drag = .{};
-        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.furnace), .kind = .furnace, .container_slots = 3, .stacks = &next, .drag = &drag, .creative = false };
+        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.furnace), .rules = fixture.rules(.furnace), .container_slots = 3, .stacks = &next, .drag = &drag, .creative = false };
         next[39] = bread;
         _ = try menu.apply(.{ .window_id = 1, .state_id = 0, .slot = 1, .button = 0, .mode = 0 });
         try std.testing.expect(next[1] == null);
@@ -902,7 +902,7 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
     {
         var next: [48]?inventories.Stack = @splat(null);
         var drag: menu_click.Drag = .{};
-        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.crafting), .kind = .crafting, .container_slots = 10, .stacks = &next, .drag = &drag, .creative = false };
+        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.crafting), .rules = fixture.rules(.crafting), .container_slots = 10, .stacks = &next, .drag = &drag, .creative = false };
         const milk: inventories.Stack = .{ .item = try fixture.items.define("minecraft:milk_bucket"), .count = 1 };
         const sugar: inventories.Stack = .{ .item = try fixture.items.define("minecraft:sugar"), .count = 1 };
         const wheat: inventories.Stack = .{ .item = try fixture.items.define("minecraft:wheat"), .count = 1 };
@@ -924,7 +924,7 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
     {
         var next: [47]?inventories.Stack = @splat(null);
         var drag: menu_click.Drag = .{};
-        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.player), .kind = .player, .container_slots = 0, .stacks = &next, .drag = &drag, .creative = false };
+        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.player), .rules = fixture.rules(.player), .container_slots = 0, .stacks = &next, .drag = &drag, .creative = false };
         const planks = try fixture.items.define("minecraft:oak_planks");
         next[1] = .{ .item = try fixture.items.define("minecraft:oak_log"), .count = 1 };
         for (next[9..45]) |*stack| stack.* = .{ .item = planks, .count = 64 };
@@ -1409,7 +1409,7 @@ test "algorithmic crafting derives NBT and commits effects only with the invento
     bounded.fail_index = bounded.alloc_index;
     const allowed_player: u128 = 0x123456789abcdef0_fedcba9876543210;
     owner.allowed_player = allowed_player;
-    for ([_]menu_click.Kind{ .player, .crafting }) |menu_kind| {
+    for ([_]InventoryFixture.MenuKind{ .player, .crafting }) |menu_kind| {
         var next: [48]?inventories.Stack = @splat(null);
         next[1] = .{ .item = item, .count = 3 };
         var drag: menu_click.Drag = .{};
@@ -1417,7 +1417,7 @@ test "algorithmic crafting derives NBT and commits effects only with the invento
             .inventory = fixture.menu,
             .player = allowed_player + 1,
             .location = fixture.location(menu_kind),
-            .kind = menu_kind,
+            .rules = fixture.rules(menu_kind),
             .container_slots = if (menu_kind == .player) 0 else 10,
             .stacks = next[0..if (menu_kind == .player) 47 else 48],
             .drag = &drag,
@@ -1448,7 +1448,7 @@ test "algorithmic crafting derives NBT and commits effects only with the invento
     var next: [47]?inventories.Stack = undefined;
     for (&next, contents) |*stack, value| stack.* = value.stack;
     var drag: menu_click.Drag = .{};
-    const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.player), .kind = .player, .container_slots = 0, .stacks = &next, .drag = &drag, .creative = false };
+    const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.player), .rules = fixture.rules(.player), .container_slots = 0, .stacks = &next, .drag = &drag, .creative = false };
     const result = try menu.apply(.{ .window_id = 0, .state_id = 0, .slot = 0, .button = 0, .mode = 1 });
     try std.testing.expectEqual(@as(u16, 1), next[1].?.count);
     const output = next[44].?;
@@ -1809,7 +1809,7 @@ test "fuel callbacks receive actor position and NBT and preserve plugin provenan
                     .inventory = fixture.menu,
                     .player = if (attempt == 1) 2 else 1,
                     .location = .{ .block = .{ .world = key.world, .position = .{ .x = if (attempt == 3) 3 else 2, .y = 1, .z = 0 } } },
-                    .kind = .furnace,
+                    .rules = fixture.rules(.furnace),
                     .container_slots = 3,
                     .stacks = &stacks,
                     .drag = &drag,

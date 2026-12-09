@@ -75,7 +75,7 @@ test "efficiency and curse behavior follow equipment slots and inventory ownersh
     const helmet = try context.item("minecraft:iron_helmet", &.{.{ .name = "minecraft:binding_curse", .level = 1 }});
     var stacks: [47]?inventories.Stack = @splat(null);
     var drag: menu_click.Drag = .{};
-    var menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = 1, .location = .{ .player = .{ .world = 1, .position = .{ .x = 0, .y = 0, .z = 0 } } }, .kind = .player, .container_slots = 0, .stacks = &stacks, .drag = &drag, .creative = false };
+    var menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = 1, .location = .{ .player = .{ .world = 1, .position = .{ .x = 0, .y = 0, .z = 0 } } }, .rules = menu_click.player_rules, .container_slots = 0, .stacks = &stacks, .drag = &drag, .creative = false };
     for ([_]i32{ 0, 1, 2, 4 }) |mode| {
         stacks = @splat(null);
         stacks[5] = helmet;

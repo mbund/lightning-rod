@@ -36,7 +36,7 @@ test "adversarial clicks conserve items across every survival menu layout" {
     defer fixture.service.deinit();
     const items: [2]inventories.Item = .{ try fixture.items.define("minecraft:bread"), try fixture.items.define("minecraft:cooked_beef") };
     bounded.fail_index = bounded.alloc_index;
-    const layouts = [_]struct { kind: menu_click.Kind, slots: usize }{
+    const layouts = [_]struct { kind: InventoryFixture.MenuKind, slots: usize }{
         .{ .kind = .player, .slots = 0 },
         .{ .kind = .chest, .slots = 27 },
         .{ .kind = .chest, .slots = 54 },
@@ -49,7 +49,7 @@ test "adversarial clicks conserve items across every survival menu layout" {
         var next: [menu_click.maximum_slots]?inventories.Stack = @splat(null);
         var drag: menu_click.Drag = .{};
         const length = if (layout.kind == .player) 47 else layout.slots + 38;
-        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(layout.kind), .kind = layout.kind, .container_slots = layout.slots, .stacks = next[0..length], .drag = &drag, .creative = false };
+        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(layout.kind), .rules = fixture.rules(layout.kind), .container_slots = layout.slots, .stacks = next[0..length], .drag = &drag, .creative = false };
         for (menu.stacks, 0..) |*stack, index| {
             if (layout.kind == .player and index < 9) continue;
             if (layout.kind == .crafting and index == 0) continue;
@@ -102,11 +102,11 @@ test "crafting output clicks conserve ingredients including overflow drops" {
     defer fixture.service.deinit();
     const items: [2]inventories.Item = .{ try fixture.items.define("minecraft:oak_log"), try fixture.items.define("minecraft:oak_planks") };
     bounded.fail_index = bounded.alloc_index;
-    for ([_]menu_click.Kind{ .player, .crafting }) |kind| for (0..64) |seed| {
+    for ([_]InventoryFixture.MenuKind{ .player, .crafting }) |kind| for (0..64) |seed| {
         var random = std.Random.DefaultPrng.init(seed);
         var next: [48]?inventories.Stack = @splat(null);
         var drag: menu_click.Drag = .{};
-        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(kind), .kind = kind, .container_slots = if (kind == .player) 0 else 10, .stacks = next[0..if (kind == .player) 47 else 48], .drag = &drag, .creative = false };
+        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(kind), .rules = fixture.rules(kind), .container_slots = if (kind == .player) 0 else 10, .stacks = next[0..if (kind == .player) 47 else 48], .drag = &drag, .creative = false };
         next[1] = .{ .item = items[0], .count = @intCast(seed + 1) };
         const begin: usize = if (kind == .player) 9 else 10;
         for (menu.stacks[begin..]) |*stack| if (random.random().boolean()) {

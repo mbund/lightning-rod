@@ -195,6 +195,7 @@ pub const Containers = struct {
     chest_tick: ticks.Kind = undefined,
     campfire_layout: campfires.Layout,
     observer: *inventories.Inventories.Observer,
+    furnace_menu: furnace.Menu,
 
     fn fuelProperties(self: *Containers, key: Key, stacks: [3]?inventories.Stack) !fuel.Properties {
         self.deps.inventory.scratch.reset();
@@ -206,6 +207,10 @@ pub const Containers = struct {
     }
 
     fn definitionsChanged(self: *Containers) !void {
+        for (self.deps.furnaces.table.fuels) |properties| {
+            if (properties.callback != null and self.deps.inventories.items.entries.len < fuel.minimum_cache_items) return error.InventoryCacheTooSmall;
+        }
+        for (self.deps.furnaces.table.recipes) |entry| if (entry) |recipe| try PlayerInventory.validateResult(self.deps.inventory.deps.items, self.deps.inventories, .{ .kind = recipe.output, .count = recipe.count, .components = recipe.components });
         var memory = std.heap.ArenaAllocator.init(self.allocator);
         errdefer memory.deinit();
         const allocator = memory.allocator();
@@ -254,6 +259,7 @@ pub const Containers = struct {
             .opened = try lightning_rod.system.IndexSet.init(allocator, deps.players.records.len),
             .watches = try allocator.alloc(Watch, try std.math.mul(usize, deps.players.records.len, 3)),
             .observer = try deps.inventories.observe(allocator, try std.math.mul(usize, deps.players.records.len, 3)),
+            .furnace_menu = .{ .furnaces = deps.furnaces },
         };
         try self.definitionsChanged();
         try deps.furnaces.registry.onChange(self, definitionsChanged);
@@ -782,7 +788,7 @@ pub const Containers = struct {
             var next: [menu_click.maximum_slots]?inventories.Stack = undefined;
             for (contents, next[0..contents.len]) |value, *stack| stack.* = value.stack;
             var drag: menu_click.Drag = .{};
-            const menu: menu_click.Menu = .{ .inventory = self.deps.inventory, .player = player.uuid, .location = .{ .block = .{ .world = view.key.world, .position = .{ .x = view.key.position.x, .y = view.key.position.y, .z = view.key.position.z } } }, .kind = .crafting, .container_slots = 10, .stacks = next[0..contents.len], .drag = &drag, .creative = self.deps.player_states.of(&player).gamemode == .creative };
+            const menu: menu_click.Menu = .{ .inventory = self.deps.inventory, .player = player.uuid, .location = .{ .block = .{ .world = view.key.world, .position = .{ .x = view.key.position.x, .y = view.key.position.y, .z = view.key.position.z } } }, .rules = menu_click.crafting_rules, .container_slots = 10, .stacks = next[0..contents.len], .drag = &drag, .creative = self.deps.player_states.of(&player).gamemode == .creative };
             try menu.refresh();
             contents[0].stack = next[0];
         }
@@ -809,10 +815,10 @@ pub const Containers = struct {
         try self.load(index, slots[0..count], contents[0..count]);
         for (contents[0..count], next[0..count]) |value, *stack| stack.* = value.stack;
         const previous = view.drag;
-        const menu: menu_click.Menu = .{ .inventory = self.deps.inventory, .player = player.uuid, .location = .{ .block = .{ .world = view.key.world, .position = .{ .x = view.key.position.x, .y = view.key.position.y, .z = view.key.position.z } } }, .kind = switch (view.kind) {
-            .chest => .chest,
-            .furnace => .furnace,
-            .crafting => .crafting,
+        const menu: menu_click.Menu = .{ .inventory = self.deps.inventory, .player = player.uuid, .location = .{ .block = .{ .world = view.key.world, .position = .{ .x = view.key.position.x, .y = view.key.position.y, .z = view.key.position.z } } }, .rules = switch (view.kind) {
+            .chest => menu_click.container_rules,
+            .furnace => self.furnace_menu.rules(),
+            .crafting => menu_click.crafting_rules,
         }, .container_slots = view.container_slots, .stacks = next[0..count], .drag = &view.drag, .creative = status.gamemode == .creative };
         const result = try menu.apply(action);
         try menu.refresh();

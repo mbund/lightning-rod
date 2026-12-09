@@ -116,7 +116,7 @@ const Fixture = struct {
             .metrics = registry,
             .record_workspaces = workspaces,
         });
-        const menus = try PlayerInventory.init(allocator, .{}, .{ .crafting = gameplay_definitions_kinds.crafting, .furnaces = gameplay_definitions_kinds.furnaces, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .equipment = try EquipmentSlots.init(allocator, .{ .items = items, .enchantments = gameplay_definitions.enchantments }), .dropped = dropped });
+        const menus = try PlayerInventory.init(allocator, .{}, .{ .crafting = gameplay_definitions_kinds.crafting, .players = players, .player_states = player_states, .inventories = ownership, .items = items, .equipment = try EquipmentSlots.init(allocator, .{ .items = items, .enchantments = gameplay_definitions.enchantments }), .dropped = dropped });
         const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .cache_sections = 256, .cache_groups = 8 }, .{ .metrics = registry, .storage = try store.openSpace("chunks"), .record_workspaces = workspaces });
         const light = try Lighting.init(allocator, .{ .chunk_sections = 24 }, .{ .metrics = registry, .blocks = &gameplay_definitions.blocks.published, .chunks = terrain, .worlds = dimensions });
         const streaming = try Streaming.init(allocator, std.testing.io, .{ .chunk_sections = 24, .occlusion = false }, .{ .metrics = registry, .players = players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .lighting = light, .blocks = &gameplay_definitions.blocks.published });

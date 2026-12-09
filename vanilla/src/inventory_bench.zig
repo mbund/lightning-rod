@@ -107,7 +107,6 @@ pub fn benchmark() !void {
         const player_states = try survivalStates(allocator, &players_buffer);
         const menu = try PlayerInventory.init(allocator, .{}, .{
             .crafting = gameplay_definitions_kinds.crafting,
-            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = &players,
             .player_states = player_states,
             .inventories = ownership,
@@ -375,7 +374,6 @@ pub fn benchmarkPickup() !void {
         const player_states = try survivalStates(allocator, &player_records);
         const menu = try PlayerInventory.init(allocator, .{}, .{
             .crafting = gameplay_definitions_kinds.crafting,
-            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = &players,
             .player_states = player_states,
             .inventories = ownership,
@@ -740,7 +738,6 @@ pub fn benchmarkDrops() !void {
         const player_states = try survivalStates(allocator, &player_records);
         const menu = try PlayerInventory.init(allocator, .{}, .{
             .crafting = gameplay_definitions_kinds.crafting,
-            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = &players,
             .player_states = player_states,
             .inventories = ownership,
@@ -1061,7 +1058,6 @@ pub fn benchmarkPickupAdmission() !void {
         const player_states = try survivalStates(allocator, player_records[0..player_count]);
         const menu = try PlayerInventory.init(allocator, .{}, .{
             .crafting = gameplay_definitions_kinds.crafting,
-            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = &players,
             .player_states = player_states,
             .inventories = ownership,

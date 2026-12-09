@@ -101,7 +101,6 @@ const Fixture = struct {
         const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
         const menus = try PlayerInventory.init(allocator, .{}, .{
             .crafting = gameplay_definitions_kinds.crafting,
-            .furnaces = gameplay_definitions_kinds.furnaces,
             .players = players,
             .player_states = player_states,
             .inventories = ownership,
