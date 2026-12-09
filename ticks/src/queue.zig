@@ -57,7 +57,7 @@ pub const Pending = struct { event: Event, trigger: u64, order: u64 };
 pub const Queue = struct {
     const none = std.math.maxInt(u32);
     /// Sixteen million places a tick, for two thousand years of ticks.
-    const order_bits = 24;
+    pub const order_bits = 24;
 
     const Slot = struct {
         trigger: u64,
@@ -103,7 +103,12 @@ pub const Queue = struct {
     /// The most events a pool holds: each has at least its slot and its place in it, so no column
     /// has more, whatever else they share it with.
     pub fn most(pool: *const Pages.Pool) usize {
-        return pool.pageCount() * Pages.page_bytes / (@sizeOf(Slot) + @sizeOf(u64) + @sizeOf(u32));
+        return mostIn(pool.pageCount() * Pages.page_bytes);
+    }
+
+    /// The most ticks pages of `bytes` hold.
+    pub fn mostIn(bytes: usize) usize {
+        return bytes / Pages.page_bytes * Pages.page_bytes / (@sizeOf(Slot) + @sizeOf(u64) + @sizeOf(u32));
     }
 
     pub fn init(allocator: std.mem.Allocator, pool: *Pages.Pool, rows: usize) !Queue {

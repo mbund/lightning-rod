@@ -456,21 +456,94 @@ pub const Ticks = struct {
         const key = columnKey(column);
         if (held.len == 0) return self.table().put(&key, null);
         try self.saveClock();
-        self.record[0] = record_version;
-        std.mem.writeInt(u64, self.record[1..9], left, .little);
-        std.mem.writeInt(u32, self.record[9..13], self.run, .little);
-        std.mem.writeInt(u32, self.record[13..17], @intCast(held.len), .little);
+        encodeHeader(self.record[0..header_bytes], left, self.run, held.len);
         for (held, 0..) |item, index| {
-            const entry = self.record[header_bytes + index * entry_bytes ..][0..entry_bytes];
-            entry[0] = @intCast((item.event.position.x & 15) | ((item.event.position.z & 15) << 4));
-            std.mem.writeInt(i32, entry[1..5], item.event.position.y, .little);
-            std.mem.writeInt(u16, entry[5..7], self.kinds[item.event.kind].saved.?, .little);
-            entry[7] = @bitCast(@backingInt(item.event.priority));
-            std.mem.writeInt(u64, entry[8..16], item.trigger, .little);
-            std.mem.writeInt(u64, entry[16..24], item.order, .little);
+            encodeEntry(self.record[header_bytes + index * entry_bytes ..][0..entry_bytes], item.event.position, self.kinds[item.event.kind].saved.?, item.event.priority, item.trigger, item.order);
         }
         try self.table().put(&key, self.record[0 .. header_bytes + held.len * entry_bytes]);
     }
+
+    fn encodeHeader(header: *[header_bytes]u8, left: u64, run: u32, count: usize) void {
+        header[0] = record_version;
+        std.mem.writeInt(u64, header[1..9], left, .little);
+        std.mem.writeInt(u32, header[9..13], run, .little);
+        std.mem.writeInt(u32, header[13..17], @intCast(count), .little);
+    }
+
+    fn encodeEntry(entry: *[entry_bytes]u8, position: Position, saved_kind: u16, priority: Priority, trigger: u64, order: u64) void {
+        entry[0] = @intCast((position.x & 15) | ((position.z & 15) << 4));
+        std.mem.writeInt(i32, entry[1..5], position.y, .little);
+        std.mem.writeInt(u16, entry[5..7], saved_kind, .little);
+        entry[7] = @bitCast(@backingInt(priority));
+        std.mem.writeInt(u64, entry[8..16], trigger, .little);
+        std.mem.writeInt(u64, entry[16..24], order, .little);
+    }
+
+    /// Ticks a world import brings from vanilla's chunks, written as a column leaving memory
+    /// writes its own: unloaded at tick zero, so each is due its delay after its column first
+    /// loads, with its kind by name. They run in the order the import lists them among those due
+    /// together.
+    pub const Import = struct {
+        table: records.Table,
+        /// The most ticks a column of a server with the default memory reads back.
+        most: usize,
+        record: []u8,
+        names: [names_max]u8 = undefined,
+        names_length: usize = 0,
+        name_count: u16 = 0,
+        order: u64 = 0,
+
+        pub const Tick = struct {
+            /// The registered name of its kind, vanilla's block or fluid name.
+            name: []const u8,
+            position: Position,
+            /// Game ticks until it is due, overdue when below zero.
+            delay: i64,
+            priority: Priority,
+        };
+
+        pub fn init(allocator: std.mem.Allocator, table_: records.Table) !Import {
+            const most = queue.Queue.mostIn((Configuration{}).memory);
+            return .{ .table = table_, .most = most, .record = try allocator.alloc(u8, header_bytes + most * entry_bytes) };
+        }
+
+        /// A column's ticks, as vanilla listed them.
+        pub fn column(self: *Import, at: Column, listed: []const Tick) !void {
+            if (listed.len == 0) return;
+            if (listed.len > self.most) return error.TickCapacity;
+            encodeHeader(self.record[0..header_bytes], 0, 0, listed.len);
+            for (listed, 0..) |each, index| {
+                if (!std.meta.eql(Column.of(at.world, each.position), at) or each.position.y < -4096 or each.position.y >= 4096) return error.InvalidTick;
+                // Places of tick zero, before any a server takes.
+                if (self.order == 1 << queue.Queue.order_bits) return error.TickCapacity;
+                encodeEntry(self.record[header_bytes + index * entry_bytes ..][0..entry_bytes], each.position, try self.nameIndex(each.name), each.priority, @intCast(@max(each.delay, 0)), self.order);
+                self.order += 1;
+            }
+            try self.table.put(&columnKey(at), self.record[0 .. header_bytes + listed.len * entry_bytes]);
+        }
+
+        /// The names of the kinds written, once every column is.
+        pub fn finish(self: *Import) !void {
+            if (self.name_count > 0) try self.table.put(kinds_key, self.names[0..self.names_length]);
+        }
+
+        fn nameIndex(self: *Import, name: []const u8) !u16 {
+            if (name.len == 0 or name.len > 64) return error.InvalidName;
+            var at: usize = 0;
+            var index: u16 = 0;
+            while (at < self.names_length) : (index += 1) {
+                const size = self.names[at];
+                if (std.mem.eql(u8, self.names[at + 1 ..][0..size], name)) return index;
+                at += 1 + size;
+            }
+            if (self.names_length + 1 + name.len > self.names.len or self.name_count == (Configuration{}).kinds) return error.KindCapacity;
+            self.names[self.names_length] = @intCast(name.len);
+            @memcpy(self.names[self.names_length + 1 ..][0..name.len], name);
+            self.names_length += 1 + name.len;
+            self.name_count += 1;
+            return index;
+        }
+    };
 
     fn awayKey(column: Column) u96 {
         return @as(u96, column.world) << 64 | @as(u96, @as(u32, @bitCast(column.x))) << 32 | @as(u32, @bitCast(column.z));

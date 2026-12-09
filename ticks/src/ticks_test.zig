@@ -273,3 +273,37 @@ test "delays run on while a column is in view and stand still while it is not, a
     try std.testing.expect(ran_total > 500 and overdue > 100 and stood > 10_000);
 }
 
+test "imported ticks run their delays from when their column first loads, in the order listed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    const options: storage.Store.Options = .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/ticks-import", .{directory.sub_path}) };
+    {
+        var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
+        defer store.deinit();
+        const workspaces = try records.Workspaces.init(arena.allocator(), store.io, .{});
+        var import = try Ticks.Import.init(arena.allocator(), records.Table.init(try store.openSpace(Ticks.id), workspaces.resources));
+        // A kind no plugin registers is dropped as the column loads. An overdue tick runs at once.
+        try import.column(.{ .world = 0, .x = 0, .z = 0 }, &.{
+            .{ .name = "test:mark", .position = .{ .x = 1, .y = 70, .z = 3 }, .delay = 3, .priority = .normal },
+            .{ .name = "test:gone", .position = .{ .x = 4, .y = 70, .z = 3 }, .delay = 1, .priority = .normal },
+            .{ .name = "test:mark", .position = .{ .x = 2, .y = 70, .z = 3 }, .delay = 3, .priority = .high },
+            .{ .name = "test:mark", .position = .{ .x = 3, .y = 70, .z = 3 }, .delay = -5, .priority = .normal },
+        });
+        try std.testing.expectError(error.InvalidTick, import.column(.{ .world = 0, .x = 1, .z = 0 }, &.{.{ .name = "test:mark", .position = .{ .x = 1, .y = 70, .z = 3 }, .delay = 0, .priority = .normal }}));
+        try import.finish();
+        try store.waitDurable(try store.commit(1));
+    }
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
+    defer store.deinit();
+    var world: World = undefined;
+    try world.init(arena.allocator(), &store);
+    for (0..8) |_| try world.step();
+    try std.testing.expectEqual(@as(usize, 3), world.recorder.count);
+    try std.testing.expectEqual([3]i32{ 3, 2, 1 }, .{ world.recorder.runs[0].x, world.recorder.runs[1].x, world.recorder.runs[2].x });
+    // Delays count from the tick the column loaded on, which the overdue one runs the tick after.
+    try std.testing.expectEqual(world.recorder.runs[0].tick + 2, world.recorder.runs[1].tick);
+    try std.testing.expectEqual(world.recorder.runs[1].tick, world.recorder.runs[2].tick);
+}
