@@ -26,6 +26,8 @@ const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Streaming = @import("terrain").streaming.Streaming;
 const Lighting = @import("terrain").lighting.Lighting;
 const Doors = @import("vanilla_blocks").doors.Doors;
+const Cake = @import("vanilla_blocks").cake.Cake;
+const WorldBlocks = @import("world_blocks").WorldBlocks;
 const selected_protocols = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
 
 const Fixture = struct {
@@ -40,6 +42,7 @@ const Fixture = struct {
     inventories: *inventories.Inventories,
     items: *Items,
     other_world: u32,
+    world_blocks: *WorldBlocks,
 
     fn init(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry) !Fixture {
         const io = std.testing.io;
@@ -116,6 +119,7 @@ const Fixture = struct {
         const loaded = try test_levels.worldBlocks(allocator, terrain, dimensions);
         const blocks = try @import("terrain").block_changes.BlockChanges.init(allocator, .{ .world_blocks = loaded, .streaming = streaming, .players = players, .sessions = service, .packets = encoding });
         _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
+        _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states });
         _ = try Placement.init(allocator, .{
             .item_actions = try ItemActions.init(allocator, .{}, .{ .player_states = player_states, .items = items }),
             .definitions = gameplay_definitions.placement,
@@ -132,7 +136,7 @@ const Fixture = struct {
             .blocks = blocks,
             .actions = actions,
         });
-        return .{ .service = service, .input = input, .players = players, .player_states = player_states, .terrain = terrain, .reader = try terrain.client(.{ .name = "test", .sections = 8 }), .streaming = streaming, .inventories = ownership, .items = items, .other_world = other_world };
+        return .{ .service = service, .input = input, .players = players, .player_states = player_states, .terrain = terrain, .reader = try terrain.client(.{ .name = "test", .sections = 8 }), .streaming = streaming, .inventories = ownership, .items = items, .other_world = other_world, .world_blocks = loaded };
     }
 
     fn deinit(self: *Fixture) void {
@@ -168,6 +172,22 @@ const Fixture = struct {
         defer self.service.input_events = &.{};
         try self.input.tick(std.testing.failing_allocator);
         return self.reader.getBlock(player.world, position);
+    }
+
+    /// The player uses the top of the block at a position with a hand, and the block there after.
+    fn use(self: *Fixture, position: chunks.Position, hand: i32) !u16 {
+        const player = &self.players.records[0];
+        var buffer: [128]u8 = undefined;
+        const packet = try protocols.implementations[0].Protocol.play.toServer.write(&buffer).use_item_on();
+        const location = try (try packet.hand(hand)).blockPos(.{ .x = position.x, .y = @intCast(position.y), .z = position.z });
+        const point = try (try (try (try location.direction(1)).x(0.5)).y(0.5)).z(0.5);
+        const bytes = (try (try (try point.inside(false)).worldBorderHit(false)).sequence(0)).finish();
+        const incoming = [_][]const u8{bytes};
+        const events = [_]sessions.Event{.{ .input = .{ .handle = player.handle.?, .protocol = protocols.implementations[0].protocol_number, .packets = .{ .packets = &incoming } } }};
+        self.service.input_events = &events;
+        defer self.service.input_events = &.{};
+        try self.input.tick(std.testing.failing_allocator);
+        return (try self.world_blocks.read(1, player.world, .{position}))[0];
     }
 };
 
@@ -237,4 +257,54 @@ test "block and door placement retain collision boundaries across chunk edges" {
             try std.testing.expectEqual(!case.blocked and kind == 1, upper != 0);
         }
     };
+}
+
+test "cake is bitten from the main hand by who can eat, and goes with its last bite or its floor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/cake", .{temporary.sub_path});
+    var store = try storage.Store.init(allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(allocator, std.testing.io, .{});
+    defer registry.deinit();
+    var fixture = try Fixture.init(allocator, &store, &registry);
+    defer fixture.deinit();
+    const player = &fixture.players.records[0];
+    const world = player.world;
+    try test_levels.bringIn(fixture.world_blocks, world, 0);
+    for (fixture.players.records) |*record| record.protocol = protocols.implementations[0].protocol_number;
+    const cake: u16 = @intCast(game_data.registry.blockStateId("minecraft:cake[bites=0]").?);
+    const stone = game_data.registry.block_stone_default_state;
+    const at: chunks.Position = .{ .x = 3, .y = 65, .z = 3 };
+    const below: chunks.Position = .{ .x = 3, .y = 64, .z = 3 };
+    try fixture.world_blocks.set(world, &.{ .{ .position = below, .state = stone }, .{ .position = at, .state = cake } }, .{});
+    player.position = .{ .x = 1.5, .y = 65, .z = 3.5 };
+    try fixture.players.rebuildIndexes();
+    const state = fixture.player_states.of(player);
+    state.gamemode = .survival;
+
+    // FoodData.eat(2, 0.1): two food, and saturation of 2 * 0.1 * 2.
+    state.food.level = 10;
+    state.food.saturation = 0;
+    try std.testing.expectEqual(cake + 1, try fixture.use(at, 0));
+    try std.testing.expectEqual(@as(i32, 12), state.food.level);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), state.food.saturation, 0.0001);
+    // The off hand never gets the empty hand's turn.
+    try std.testing.expectEqual(cake + 1, try fixture.use(at, 1));
+    // Full and in survival, nothing is eaten. In creative it is.
+    state.food.level = 20;
+    try std.testing.expectEqual(cake + 1, try fixture.use(at, 0));
+    state.gamemode = .creative;
+    try std.testing.expectEqual(cake + 2, try fixture.use(at, 0));
+    for (3..7) |bites| try std.testing.expectEqual(cake + @as(u16, @intCast(bites)), try fixture.use(at, 0));
+    // The seventh bite leaves the plate empty.
+    try std.testing.expectEqual(@as(u16, 0), try fixture.use(at, 0));
+
+    // A cake whose floor goes, goes too.
+    try fixture.world_blocks.set(world, &.{.{ .position = at, .state = cake }}, .{});
+    try fixture.world_blocks.set(world, &.{.{ .position = below, .state = 0 }}, .{});
+    try std.testing.expectEqual(@as(u16, 0), (try fixture.world_blocks.read(1, world, .{at}))[0]);
 }

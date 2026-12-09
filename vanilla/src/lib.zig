@@ -170,6 +170,7 @@ pub const content_components = @import("vanilla_definitions").content_components
 pub const Containers = @import("vanilla_containers").containers.Containers;
 pub const FurnaceTicks = @import("vanilla_containers").containers.FurnaceTicks;
 pub const Doors = @import("vanilla_blocks").doors.Doors;
+pub const Cake = @import("vanilla_blocks").cake.Cake;
 pub const Equipment = @import("vanilla_equipment").equipment.Equipment;
 pub const item = @import("vanilla_item_entities").item;
 pub const Flat = @import("vanilla_world").flat.Flat;
@@ -299,6 +300,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(BlockChanges, .{}),
     lightning_rod.plugin.configured(ItemUse, .{}),
     lightning_rod.plugin.configured(Doors, Doors.Configuration{}),
+    lightning_rod.plugin.configured(Cake, Cake.Configuration{}),
     lightning_rod.plugin.configured(Mining, Mining.Configuration{}),
     lightning_rod.plugin.configured(Placement, Placement.Configuration{}),
     lightning_rod.plugin.configured(Growth, Growth.Configuration{}),
