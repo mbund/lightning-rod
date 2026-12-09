@@ -128,6 +128,7 @@ pub const Mining = @import("vanilla_blocks").mining.Mining;
 pub const Growth = @import("vanilla_blocks").growth.Growth;
 pub const Rain = @import("vanilla_blocks").rain.Rain;
 pub const Fire = @import("vanilla_blocks").fire.Fire;
+pub const FireStarters = @import("vanilla_blocks").fire_starters.FireStarters;
 pub const Fluids = @import("vanilla_blocks").fluids.Fluids;
 pub const Buckets = @import("vanilla_blocks").buckets.Buckets;
 pub const ToolActions = @import("vanilla_blocks").tool_actions.ToolActions;
@@ -308,6 +309,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Boats, .{}),
     lightning_rod.plugin.configured(BoatItems, .{}),
     lightning_rod.plugin.configured(Tnt, .{}),
+    // After the blocks they are used on, whose own use comes first.
+    lightning_rod.plugin.configured(FireStarters, FireStarters.Configuration{}),
     lightning_rod.plugin.configured(SpawnEggs, SpawnEggs.Configuration{}),
     lightning_rod.plugin.configured(Melee, .{}),
     lightning_rod.plugin.configured(Projectiles, .{}),
