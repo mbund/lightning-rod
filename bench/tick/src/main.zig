@@ -196,6 +196,10 @@ const Options = struct {
     /// Prints the TNT box's state after each measured tick, as lr.Trace prints vanilla's, the
     /// level's random seeded first: water runs no ticks before measuring.
     tnt_trace: ?i64 = null,
+    /// A room of oak planks with wool pillars in the TNT box's place, lit in its middle, and its
+    /// cells printed after each measured tick as lr.Trace prints vanilla's, the level's random
+    /// seeded first.
+    fire_trace: ?i64 = null,
     /// The fuse the stacked TNT is lit with.
     tnt_fuse: i16 = 1,
     /// Arrows thrown up over the stack each TNT interval, for its blast to push as an arrow
@@ -409,6 +413,65 @@ const TntBox = struct {
             @floatFromInt(low[1] + @divFloor(@max(whole, 1) - 1, 2)),
             @as(f64, @floatFromInt(low[2] + @divFloor(self.side, 2))) + 0.5,
         } });
+    }
+};
+
+/// A room in the water TNT box's place: a floor of oak planks, white wool pillars three high on
+/// every fourth cell, and fire lit in the middle as /setblock lights it, all inside obsidian. Each
+/// tick it prints the level's random, the fires and the cells that changed, as lr.Trace does.
+const FireRoom = struct {
+    const box: TntBox = .{ .low = .{ 17, 66, 0 }, .size = .{ 16, 6, 16 } };
+    const cells: usize = 16 * 6 * 16;
+    const lit: [3]i32 = .{ 25, 67, 8 };
+
+    codes: [cells]u16 = @splat(0),
+
+    fn build(simulation: *Simulation, world: u32) !FireRoom {
+        try box.build(simulation, world, false);
+        const low = box.low;
+        try TntBox.fill(simulation, world, low, .{ low[0] + 15, low[1], low[2] + 15 }, @intCast(game_data.registry.blockStateId("minecraft:oak_planks").?));
+        const wool: u16 = @intCast(game_data.registry.blockStateId("minecraft:white_wool").?);
+        var x: i32 = 2;
+        while (x < 16) : (x += 4) {
+            var z: i32 = 2;
+            while (z < 16) : (z += 4) try TntBox.fill(simulation, world, .{ low[0] + x, low[1] + 1, low[2] + z }, .{ low[0] + x, low[1] + 3, low[2] + z }, wool);
+        }
+        const fire = simulation.get(vanilla.Fire);
+        try simulation.get(vanilla.WorldBlocks).set(world, &.{.{ .position = .{ .x = lit[0], .y = lit[1], .z = lit[2] }, .state = fire.states.of(0, .{}) }}, .{});
+        return .{};
+    }
+
+    /// A cell as both traces write it: air 0, what is not fire 1, fire 2 with its age times 32
+    /// and its faces north 1, east 2, south 4, west 8 and up 16 added.
+    fn code(fire: *const vanilla.Fire, state: u16) u16 {
+        if (state == game_data.registry.block_air_default_state) return 0;
+        if (!fire.states.isFire(state)) return 1;
+        const faces = fire.states.faces[state - fire.states.first];
+        return 2 + @as(u16, fire.states.age(state)) * 32 + @as(u16, @intFromBool(faces.north)) + @as(u16, @intFromBool(faces.east)) * 2 +
+            @as(u16, @intFromBool(faces.south)) * 4 + @as(u16, @intFromBool(faces.west)) * 8 + @as(u16, @intFromBool(faces.up)) * 16;
+    }
+
+    fn trace(self: *FireRoom, simulation: *Simulation, world: u32, writer: *std.Io.Writer, tick: usize) !void {
+        const fire = simulation.get(vanilla.Fire);
+        const blocks = simulation.get(vanilla.WorldBlocks);
+        var fires: usize = 0;
+        var changed: [cells]u16 = undefined;
+        var changes: usize = 0;
+        for (&self.codes, 0..) |*cell, index| {
+            const x: i32 = @intCast(index % 16);
+            const z: i32 = @intCast(index / 16 % 16);
+            const y: i32 = @intCast(index / 256);
+            const now = code(fire, blocks.get(world, .{ .x = box.low[0] + x, .y = box.low[1] + y, .z = box.low[2] + z }) orelse return error.RoomNotHeld);
+            fires += @intFromBool(now >= 2);
+            if (now == cell.*) continue;
+            cell.* = now;
+            changed[changes] = @intCast(index);
+            changes += 1;
+        }
+        try writer.print("trace tick={d} random={x} fires={d}\n", .{ tick, simulation.get(vanilla.Levels).random.state(), fires });
+        for (changed[0..changes]) |index| {
+            try writer.print(" {d} {d} {d} {d}\n", .{ box.low[0] + @as(i32, @intCast(index % 16)), box.low[1] + @as(i32, @intCast(index / 256)), box.low[2] + @as(i32, @intCast(index / 16 % 16)), self.codes[index] });
+        }
     }
 };
 
@@ -867,6 +930,11 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
         }
     }
+    var fire_room: ?FireRoom = null;
+    if (options.fire_trace) |seed| {
+        simulation.get(vanilla.Levels).random.* = .init(seed);
+        fire_room = try FireRoom.build(simulation, spawn_world);
+    }
     const fence: u16 = @intCast(game_data.registry.blockStateId("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]").?);
     const air: u16 = @intCast(game_data.registry.blockStateId("minecraft:air").?);
     var edits: usize = 0;
@@ -965,6 +1033,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             max_tick = @max(max_tick, tick_time - before_tick);
             if (options.tick_times) try writer.print("tick_time tick={d} us={d:.1}\n", .{ tick, @as(f64, @floatFromInt(tick_time - before_tick)) / 1000 });
             if (options.tnt_trace != null) try traceTnt(simulation, allocator, spawn_world, box.?, writer, tick);
+            if (fire_room) |*room| try room.trace(simulation, spawn_world, writer, tick);
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
             };
@@ -1255,6 +1324,8 @@ pub fn main(init: std.process.Init) !void {
             options.tnt_chain = try std.fmt.parseInt(usize, argument[12..], 10);
         } else if (std.mem.startsWith(u8, argument, "--tnt-trace=")) {
             options.tnt_trace = try std.fmt.parseInt(i64, argument[12..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--fire-trace=")) {
+            options.fire_trace = try std.fmt.parseInt(i64, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--tnt-fuse=")) {
             options.tnt_fuse = try std.fmt.parseInt(i16, argument[11..], 10);
         } else if (std.mem.startsWith(u8, argument, "--cannon-arrows=")) {
