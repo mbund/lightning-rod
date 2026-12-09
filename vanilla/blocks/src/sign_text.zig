@@ -89,6 +89,12 @@ pub const Line = struct {
                 return line;
             },
             .compound => {},
+            // A list is a component and its siblings, which this takes as no plain text.
+            .list => {
+                line.plain = false;
+                line.shows = true;
+                return line;
+            },
             else => return error.UnsupportedSignLine,
         }
         line.plain = if (try entry(payload, "type", frames)) |kind| std.mem.eql(u8, stringOf(kind) orelse @as([]const u8, ""), "text") else try entry(payload, "text", frames) != null;
@@ -278,6 +284,16 @@ pub const Sign = struct {
             }
         }
         return sign;
+    }
+
+    /// Whether it holds what a sign never written does, which needs no record.
+    pub fn blank(self: *const Sign) bool {
+        if (self.waxed) return false;
+        for ([_]*const Side{ &self.front, &self.back }) |each| {
+            if (each.color != .black or each.glowing) return false;
+            for (each.lines) |line| if (line.tag != .string or line.payload.len != 2) return false;
+        }
+        return true;
     }
 
     /// Whether every line fits its bound, so that it can be kept.

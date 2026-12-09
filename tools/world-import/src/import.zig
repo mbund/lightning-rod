@@ -56,6 +56,7 @@ pub const Counts = struct {
     chests: usize = 0,
     furnaces: usize = 0,
     campfires: usize = 0,
+    signs: usize = 0,
     items: usize = 0,
     orbs: usize = 0,
     incomplete_chunks: usize = 0,

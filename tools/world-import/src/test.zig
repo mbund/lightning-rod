@@ -51,7 +51,7 @@ fn region(directory: std.Io.Dir, io: std.Io, name: []const u8, x: i32, z: i32, b
     try file.writePositionalAll(io, bytes, size + 5);
 }
 
-const Column = enum { chest, furnace, campfire };
+const Column = enum { chest, furnace, campfire, sign };
 
 fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, kind: Column) !void {
     const furnace = kind == .furnace;
@@ -63,6 +63,7 @@ fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, kind: Column) !v
         .chest => -1,
         .furnace => -2,
         .campfire => -3,
+        .sign => -4,
     };
     try writer.beginNamedCompound("");
     try writer.putInt("DataVersion", 4440);
@@ -81,10 +82,14 @@ fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, kind: Column) !v
         .chest => "minecraft:chest",
         .furnace => "minecraft:furnace",
         .campfire => "minecraft:soul_campfire",
+        .sign => "minecraft:oak_sign",
     });
     try writer.beginNamedCompound("Properties");
-    try writer.putString("facing", "north");
-    if (campfire) {
+    if (kind != .sign) try writer.putString("facing", "north");
+    if (kind == .sign) {
+        try writer.putString("rotation", "4");
+        try writer.putString("waterlogged", "false");
+    } else if (campfire) {
         try writer.putString("lit", "true");
         try writer.putString("signal_fire", "false");
         try writer.putString("waterlogged", "false");
@@ -112,19 +117,45 @@ fn terrain(directory: std.Io.Dir, io: std.Io, path: []const u8, kind: Column) !v
         .chest => "minecraft:chest",
         .furnace => "minecraft:furnace",
         .campfire => "minecraft:campfire",
+        .sign => "minecraft:sign",
     });
     try writer.putInt("x", x * 16);
     try writer.putInt("y", 64);
     try writer.putInt("z", -16);
-    try writer.beginNamedList("Items", .compound, 1);
-    try writer.beginCompoundElement();
-    try item(&writer, if (campfire) 2 else 0, switch (kind) {
-        .chest => "minecraft:bread",
-        .furnace => "minecraft:iron_ore",
-        .campfire => "minecraft:mutton",
-    }, if (campfire) 1 else 3);
-    try writer.endCompound();
-    try writer.endList();
+    if (kind == .sign) {
+        // A string and a styled line, which vanilla saves as a list of compounds, the string
+        // wrapped.
+        try writer.beginNamedCompound("front_text");
+        try writer.beginNamedList("messages", .compound, 4);
+        try writer.beginCompoundElement();
+        try writer.putString("", "hi");
+        try writer.endCompound();
+        try writer.beginCompoundElement();
+        try writer.putString("text", "go");
+        try writer.putString("color", "red");
+        try writer.endCompound();
+        for (0..2) |_| {
+            try writer.beginCompoundElement();
+            try writer.putString("", "");
+            try writer.endCompound();
+        }
+        try writer.endList();
+        try writer.putString("color", "blue");
+        try writer.putByte("has_glowing_text", 1);
+        try writer.endCompound();
+        try writer.putByte("is_waxed", 1);
+    } else {
+        try writer.beginNamedList("Items", .compound, 1);
+        try writer.beginCompoundElement();
+        try item(&writer, if (campfire) 2 else 0, switch (kind) {
+            .chest => "minecraft:bread",
+            .furnace => "minecraft:iron_ore",
+            .campfire => "minecraft:mutton",
+            .sign => unreachable,
+        }, if (campfire) 1 else 3);
+        try writer.endCompound();
+        try writer.endList();
+    }
     if (furnace) {
         try writer.putShort("lit_time_remaining", 80);
         try writer.putShort("lit_total_time", 1600);
@@ -299,6 +330,7 @@ fn fixture(directory: std.Io.Dir, io: std.Io, unsupported: bool) !void {
     try terrain(directory, io, "source/region/r.-1.-1.mca", .chest);
     try terrain(directory, io, "source/region/r.-1.-1.mca", .furnace);
     try terrain(directory, io, "source/region/r.-1.-1.mca", .campfire);
+    try terrain(directory, io, "source/region/r.-1.-1.mca", .sign);
     try directory.createDirPath(io, "source/DIM-1/region");
     try directory.createDirPath(io, "source/DIM1/region");
     try terrain(directory, io, "source/DIM-1/region/r.-1.-1.mca", .chest);
@@ -415,7 +447,7 @@ test "Java world import reopens terrain players containers items and orbs throug
     defer boots.release();
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:diamond_boots").?)), boots.view.kind);
     // Damage is the stack's, not the definition's.
-    try std.testing.expectEqual(@as(inventories.Damage, @enumFromInt(7)), contents[1].stack.?.item.damage);
+    try std.testing.expectEqual(@as(inventories.Damage, @fromBackingInt(@intCast(7))), contents[1].stack.?.item.damage);
     try std.testing.expect(boots.view.value(.damage) == null);
     try std.testing.expectEqual(@as(u32, 1), try vanilla.Enchantments.level(boots.view, "minecraft:mending"));
     const custom = try vanilla.custom_data.Compound.init(boots.view.value(.custom_data).?);
@@ -442,6 +474,14 @@ test "Java world import reopens terrain players containers items and orbs throug
     try native.chunks.blockEntities(world, &.{campfire_key.position}, &tag_read);
     const mutton = .{ 10, 9, 0, 5 } ++ "Items" ++ .{ 10, 0, 0, 0, 1 } ++ .{ 1, 0, 4 } ++ "Slot" ++ .{2} ++ .{ 8, 0, 2 } ++ "id" ++ .{ 0, 16 } ++ "minecraft:mutton" ++ .{ 3, 0, 5 } ++ "count" ++ .{ 0, 0, 0, 1, 0, 0 };
     try std.testing.expectEqualSlices(u8, mutton, tag_values[0].?);
+    // The sign is sent as written, its plain line unwrapped, and its back blank.
+    const sign_bytes = try allocator.alloc(u8, vanilla.sign_text.data_max);
+    var sign_read: records.PackedRead = .{ .bytes = sign_bytes, .values = &tag_values, .complete = &tag_complete };
+    try native.chunks.blockEntities(world, &.{.{ .x = -64, .y = 64, .z = -16 }}, &sign_read);
+    const sign = try vanilla.sign_text.Sign.decode(tag_values[0].?, try allocator.alloc(vanilla.sign_text.Frame, vanilla.sign_text.frames_max));
+    try std.testing.expectEqualSlices(u8, "\x00\x02hi", sign.front.lines[0].payload);
+    try std.testing.expectEqualSlices(u8, .{ 8, 0, 4 } ++ "text" ++ .{ 0, 2 } ++ "go" ++ .{ 8, 0, 5 } ++ "color" ++ .{ 0, 3 } ++ "red" ++ .{0}, sign.front.lines[1].payload);
+    try std.testing.expect(sign.waxed and sign.front.glowing and sign.front.color == .blue and !sign.back.hasMessage());
     const dropped = try vanilla.ItemEntities.init(allocator, io, .{}, .{ .record_workspaces = native.workspace, .metrics = &metrics, .entities = native.entities, .inventories = native.inventories, .items = native.items, .worlds = native.worlds, .storage = try store.openSpace(vanilla.ItemEntities.id) });
     // The imported item comes into memory with its column, as near a player.
     try native.entities.columnsChanged(&.{.{ .world = world, .x = -1, .z = -1 }}, &.{});

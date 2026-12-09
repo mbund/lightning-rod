@@ -10,13 +10,17 @@ const world_import = @import("import.zig");
 pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.Document, world: u32) !void {
     const list = doc.childNamed("block_entities") orelse return;
     _ = try list.expectTag(.list);
+    // Made for the first sign of the column, and used by each.
+    var sign_buffers: ?SignBuffers = null;
     var iterator = list.childIterator(doc.nodes);
     while (iterator.next()) |node| {
         const name = try (try fields.field(doc, node, "id")).string();
         const chest = std.mem.eql(u8, name, "minecraft:chest");
         const furnace = std.mem.eql(u8, name, "minecraft:furnace");
         const campfire = std.mem.eql(u8, name, "minecraft:campfire");
-        if (!chest and !furnace and !campfire) {
+        const sign = std.mem.eql(u8, name, "minecraft:sign");
+        const hanging_sign = std.mem.eql(u8, name, "minecraft:hanging_sign");
+        if (!chest and !furnace and !campfire and !sign and !hanging_sign) {
             try owner.unsupported("block entity", name);
             continue;
         }
@@ -30,6 +34,14 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         const section = @divFloor(key.position.y, 16);
         if (section < dimension.minimum_section or section >= dimension.minimum_section + dimension.section_count) return error.BlockEntityOutsideDimension;
         const block = try owner.reader.getBlock(world, key.position);
+        if (sign or hanging_sign) {
+            // The kinds of entity_types: a sign, or a hanging one.
+            if (vanilla.container_blocks.entityType(block) != @as(u8, if (sign) 3 else 4)) return error.BlockEntityMismatch;
+            if (sign_buffers == null) sign_buffers = .{ .frames = try scratch.alloc(vanilla.sign_text.Frame, vanilla.sign_text.frames_max), .encoded = try scratch.create([vanilla.sign_text.data_max]u8) };
+            try importSign(owner, &sign_buffers.?, doc, node, key, block);
+            owner.counts.signs += 1;
+            continue;
+        }
         if (campfire) {
             if (owner.campfire_layout.kindOf(block) == null) return error.BlockEntityMismatch;
             if (node.childNamed(doc.nodes, "Items")) |inventory| try items.inventory(owner, scratch, doc, inventory, key.owner(), false, vanilla.campfire_state.slots);
@@ -148,4 +160,25 @@ fn importCampfire(owner: *world_import.Import, doc: nbt.Document, node: nbt.Node
     try owner.chunks.setBlockEntities(key.world, &.{.{ .position = key.position, .state = block, .bytes = try Campfire.updateTag(&tag, owner.items, stacks) }});
     var bytes: [Campfire.encoded_bytes]u8 = undefined;
     try owner.containers.states.put(&key.encode(), state.encode(&bytes));
+}
+
+/// SignBlockEntity.loadAdditional: both sides and the wax, as clients are sent them. A side that
+/// cannot be read is blank there too. A sign as blank as one never written has no record.
+const SignBuffers = struct { frames: []vanilla.sign_text.Frame, encoded: *[vanilla.sign_text.data_max]u8 };
+
+fn importSign(owner: *world_import.Import, buffers: *SignBuffers, doc: nbt.Document, node: nbt.Node, key: vanilla.container_storage.Key, block: u16) !void {
+    const sign_text = vanilla.sign_text;
+    for ([_][]const u8{ "front_text", "back_text" }) |name| if (node.childNamed(doc.nodes, name)) |side| {
+        // Kept only where a text filter ran, which no server here has.
+        if (side.childNamed(doc.nodes, "filtered_messages") != null) try owner.unsupported("sign field", "filtered_messages");
+    };
+    var sign = try sign_text.Sign.decodeCompound(node.payload, buffers.frames);
+    for ([_]*sign_text.Side{ &sign.front, &sign.back }) |side| for (&side.lines) |*line| {
+        if (line.elementBytes() <= sign_text.line_max) continue;
+        // Larger than a player can write, which only commands make.
+        try owner.unsupported("sign", "line larger than a player can write");
+        line.* = .empty;
+    };
+    if (sign.blank()) return;
+    try owner.chunks.setBlockEntities(key.world, &.{.{ .position = key.position, .state = block, .bytes = try sign.encode(buffers.encoded) }});
 }

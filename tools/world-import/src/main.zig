@@ -9,8 +9,8 @@ const help =
     \\Usage: world-import --input JAVA_WORLD --output NEW_DIRECTORY [options]
     \\
     \\Imports generated terrain and biomes in the Overworld, Nether, and End, player state
-    \\and inventories, recipe books, chests, furnaces, campfires, dropped items, XP orbs,
-    \\world time, and weather.
+    \\and inventories, recipe books, chests, furnaces, campfires, signs, dropped items,
+    \\XP orbs, world time, and weather.
     \\The source must be offline. It is never modified.
     \\
     \\  --skip-unsupported  Skip unsupported entities, containers, and item components.
@@ -156,7 +156,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: world_import.Optio
         try file.writePositionalAll(io, report, 0);
         try file.sync(io);
         try syncDirectory(io, directory);
-        std.log.info("imported columns={d} players={d} chests={d} furnaces={d} campfires={d} dropped_items={d} experience_orbs={d}", .{ importer.counts.columns, importer.counts.players, importer.counts.chests, importer.counts.furnaces, importer.counts.campfires, importer.counts.items, importer.counts.orbs });
+        std.log.info("imported columns={d} players={d} chests={d} furnaces={d} campfires={d} signs={d} dropped_items={d} experience_orbs={d}", .{ importer.counts.columns, importer.counts.players, importer.counts.chests, importer.counts.furnaces, importer.counts.campfires, importer.counts.signs, importer.counts.items, importer.counts.orbs });
     }
     try cwd.renamePreserve(pending, cwd, options.output, io);
     const parent = std.fs.path.dirname(options.output) orelse ".";
