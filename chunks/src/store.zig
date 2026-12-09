@@ -18,7 +18,7 @@ const Projection = enum { encoded, decoded, classification };
 const Properties = struct { table: []const u8 = &.{}, selected: u8 = 1, reads: []const Store.ClassificationRead = &.{} };
 const overlay_bytes = 1 + patch.maximum;
 const section_bytes = encoding.maximum_decoded_bytes;
-const format_magic = "LRCHNK05";
+const format_magic = "LRCHNK06";
 const derived_magic = "LRDER006";
 /// No cache generation reaches this value, so a store holding it has no roots yet.
 const derived_detached = std.math.maxInt(u32);
@@ -29,6 +29,7 @@ const overlay_root_offset = 16;
 const group_side_offset = 24;
 const revision_root_offset = 32;
 const classification_root_offset = 40;
+const block_entity_root_offset = 48;
 /// Where the derived root page keeps the digest of the table its fragments were coded with.
 const derived_table_offset = 64;
 const revision_batch_max = records.Table.write_batch_size;
@@ -121,6 +122,8 @@ pub const Store = struct {
     overlays: records.Table,
     lights: records.Table,
     revisions: records.Table,
+    /// What clients are sent of block entities, by position: see `blockEntityKey`.
+    block_entities: records.Table,
     derived: *storage.DiskCache,
     derived_mutex: std.Io.Mutex = .init,
     /// The cache generation that holds this store's roots. Changes only while derived_tables
@@ -198,6 +201,7 @@ pub const Store = struct {
         self.bases.backend.table.directory = root;
         self.overlays.directory = root;
         self.revisions.directory = root;
+        self.block_entities.directory = root;
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, space: storage.Space, capacity: usize, registry: *metrics.Registry, table_resources: *records.Resources, options: Options) !Store {
@@ -282,6 +286,7 @@ pub const Store = struct {
             .window = window,
             .overlays = .{ .space = space, .root_offset = overlay_root_offset, .resources = table_resources },
             .revisions = .{ .space = space, .root_offset = revision_root_offset, .resources = table_resources },
+            .block_entities = .{ .space = space, .root_offset = block_entity_root_offset, .resources = table_resources },
             .derived = derived,
             .derived_identity = source_identity,
             .derived_resets = try registry.counter(.{ .name = "chunks.disk_cache.resets", .description = "Times the derived chunk cache was emptied after damage and kept in use" }),
@@ -2244,6 +2249,35 @@ pub const Store = struct {
         try self.overlays.putBatch(removals);
         self.merged.add(1);
         return 1;
+    }
+
+    pub const block_entity_key_bytes = 17;
+
+    /// A block entity's key: its column first, so a column's lie together, then its height and
+    /// place in the layer.
+    pub fn blockEntityKey(world: u32, x: i32, y: i32, z: i32) [block_entity_key_bytes]u8 {
+        var key: [block_entity_key_bytes]u8 = undefined;
+        std.mem.writeInt(u32, key[0..4], world, .big);
+        std.mem.writeInt(i32, key[4..8], x >> 4, .big);
+        std.mem.writeInt(i32, key[8..12], z >> 4, .big);
+        std.mem.writeInt(i32, key[12..16], y, .big);
+        key[16] = @intCast((z & 15) << 4 | (x & 15));
+        return key;
+    }
+
+    /// Writes what clients are sent of block entities, a null value removing it, in order.
+    pub fn putBlockEntities(self: *Store, writes: []const records.Write) !void {
+        self.table_lock.lockUncancelable(self.io);
+        defer self.table_lock.unlock(self.io);
+        try self.block_entities.putBatch(writes);
+    }
+
+    /// Reads what clients are sent of block entities into one buffer: a value is null where
+    /// there is none, and not complete where the buffer had no room left for it.
+    pub fn blockEntities(self: *Store, keys: []const []const u8, output: *records.PackedRead) !void {
+        self.table_lock.lockSharedUncancelable(self.io);
+        defer self.table_lock.unlockShared(self.io);
+        try self.block_entities.getPacked(keys, output);
     }
 
     pub fn flush(self: *Store) !void {

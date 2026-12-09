@@ -670,6 +670,48 @@ pub const Chunks = struct {
         return self.cache.backend.store.putLight(column, revisions, frame);
     }
 
+    /// What clients are sent of a block entity, a null removing it.
+    pub const BlockEntityWrite = struct { position: Position, state: u16, bytes: ?[]const u8 };
+    pub const block_entity_batch_max = records.Table.read_batch_size;
+
+    /// Writes what clients are sent of block entities of a world, in order, and tells observers
+    /// of each cell as an edit to the state it holds, so whoever sends changes sends it again.
+    pub fn setBlockEntities(self: *Chunks, world: World, writes: []const BlockEntityWrite) !void {
+        assert(!self.notifying);
+        var start: usize = 0;
+        while (start < writes.len) {
+            const batch = writes[start..@min(start + block_entity_batch_max, writes.len)];
+            var keys: [block_entity_batch_max][ChunkStore.block_entity_key_bytes]u8 = undefined;
+            var stored: [block_entity_batch_max]records.Write = undefined;
+            for (batch, keys[0..batch.len], stored[0..batch.len]) |write, *key, *entry| {
+                key.* = ChunkStore.blockEntityKey(world, write.position.x, write.position.y, write.position.z);
+                entry.* = .{ .key = key, .value = write.bytes };
+            }
+            try self.cache.backend.store.putBlockEntities(stored[0..batch.len]);
+            self.notifying = true;
+            defer self.notifying = false;
+            for (batch) |write| {
+                const edit: BlockEdit = .{ .index = localIndex(write.position), .state = write.state };
+                for (self.observers[0..self.observer_count]) |observer| observer.changed(sectionAt(world, write.position), &.{edit}, &.{write.state});
+            }
+            start += batch.len;
+        }
+    }
+
+    /// Reads what clients are sent of block entities of a world into one buffer, as
+    /// `records.Table.getPacked` does: null where there is none, not complete where others took
+    /// the room, and an error where one is larger than the buffer.
+    pub fn blockEntities(self: *Chunks, world: World, positions: []const Position, output: *records.PackedRead) !void {
+        assert(positions.len <= block_entity_batch_max);
+        var keys: [block_entity_batch_max][ChunkStore.block_entity_key_bytes]u8 = undefined;
+        var slices: [block_entity_batch_max][]const u8 = undefined;
+        for (positions, keys[0..positions.len], slices[0..positions.len]) |position, *key, *slice| {
+            key.* = ChunkStore.blockEntityKey(world, position.x, position.y, position.z);
+            slice.* = key;
+        }
+        try self.cache.backend.store.blockEntities(slices[0..positions.len], output);
+    }
+
     /// Only the chunk owner may use the encoder. The workspace must not outlive these chunks.
     /// Stores a block. Nothing is told of it: in a world that ticks, blocks are set with WorldBlocks.set.
     pub fn setBlock(self: *Chunks, world: World, pos: Position, state: u16) !void {

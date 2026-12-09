@@ -1387,3 +1387,86 @@ test {
     _ = chunks.Light;
 }
 
+
+test "block entity data is written in order, tells observers of its cells, and outlives a reopen" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_bytes: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/block-entities", .{directory.sub_path});
+    const sign: chunks.Position = .{ .x = -1, .y = -64, .z = 17 };
+    const campfire: chunks.Position = .{ .x = 15, .y = 319, .z = -16 };
+    const empty: chunks.Position = .{ .x = 0, .y = 0, .z = 0 };
+    // Larger than a page, so it is kept apart from the table's nodes.
+    var large: [10_000]u8 = undefined;
+    for (&large, 0..) |*byte, index| byte.* = @truncate(index * 7);
+    const Told = struct {
+        cells: [8]struct { section: chunks.Section, index: u12, state: u16 } = undefined,
+        count: usize = 0,
+
+        fn changed(self: *@This(), section: chunks.Section, edits: []const chunks.BlockEdit, previous: []const u16) void {
+            for (edits, previous) |edit, before| {
+                std.debug.assert(edit.state == before);
+                self.cells[self.count] = .{ .section = section, .index = edit.index, .state = edit.state };
+                self.count += 1;
+            }
+        }
+    };
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 96 });
+        defer registry.deinit();
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .metrics = &registry });
+        defer store.deinit();
+        const space = try store.transaction().openSpace(chunks.Chunks.id);
+        const world = try chunks.Chunks.init(arena.allocator(), io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 2 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}) });
+        var told: Told = .{};
+        try world.observe(.init(&told, Told.changed));
+        try world.setBlockEntities(3, &.{
+            .{ .position = sign, .state = 7, .bytes = "first" },
+            .{ .position = campfire, .state = 9, .bytes = &large },
+            .{ .position = sign, .state = 7, .bytes = &.{ 10, 0 } },
+        });
+        try std.testing.expectEqual(@as(usize, 3), told.count);
+        try std.testing.expectEqual(chunks.sectionAt(3, sign), told.cells[0].section);
+        try std.testing.expectEqual(chunks.localIndex(sign), told.cells[0].index);
+        try std.testing.expectEqual(@as(u16, 9), told.cells[1].state);
+        try world.setBlockEntities(3, &.{.{ .position = campfire, .state = 0, .bytes = null }});
+        try world.setBlockEntities(3, &.{.{ .position = campfire, .state = 9, .bytes = &large }});
+        try world.checkpoint(space);
+        _ = try store.commit(1);
+        try store.waitDurable(store.lastCommit());
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 96 });
+    defer registry.deinit();
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .metrics = &registry });
+    defer store.deinit();
+    const tx = store.transaction();
+    defer tx.fail();
+    const space = try tx.openSpace(chunks.Chunks.id);
+    const world = try chunks.Chunks.init(arena.allocator(), io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 2 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}) });
+    var bytes: [12_000]u8 = undefined;
+    var values: [4]?[]const u8 = undefined;
+    var complete: [4]bool = undefined;
+    var output: records.PackedRead = .{ .bytes = &bytes, .values = &values, .complete = &complete };
+    try world.blockEntities(3, &.{ sign, campfire, empty, sign }, &output);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0 }, values[0].?);
+    try std.testing.expectEqualSlices(u8, &large, values[1].?);
+    try std.testing.expectEqual(@as(?[]const u8, null), values[2]);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0 }, values[3].?);
+    // Another world's are its own.
+    var other: records.PackedRead = .{ .bytes = &bytes, .values = values[0..1], .complete = complete[0..1] };
+    try world.blockEntities(4, &.{sign}, &other);
+    try std.testing.expectEqual(@as(?[]const u8, null), values[0]);
+    // What has no room left after others is not complete, and one larger than the buffer is an error.
+    var small: [10_001]u8 = undefined;
+    var short: records.PackedRead = .{ .bytes = &small, .values = values[0..2], .complete = complete[0..2] };
+    try world.blockEntities(3, &.{ sign, campfire }, &short);
+    try std.testing.expect(complete[0] and !complete[1]);
+    var tiny: [100]u8 = undefined;
+    var too_small: records.PackedRead = .{ .bytes = &tiny, .values = values[0..1], .complete = complete[0..1] };
+    try std.testing.expectError(error.BufferTooSmall, world.blockEntities(3, &.{campfire}, &too_small));
+}
