@@ -10,8 +10,10 @@ const reactions = @import("world_blocks").reactions;
 const chunks = @import("chunks");
 const game_data = @import("game_data");
 const ticks = @import("ticks").ticks;
+const random_ticks = @import("random_ticks").random_ticks;
 const Worlds = @import("worlds").Worlds;
 const Blocks = @import("vanilla_content").blocks.Blocks;
+const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 const Dimensions = @import("vanilla_content").dimensions.Dimensions;
 const state_names = @import("vanilla_content").state_names;
 const Levels = @import("vanilla_bodies").levels.Levels;
@@ -144,12 +146,14 @@ pub const Fire = struct {
         world_blocks: *WorldBlocks,
         ticks: *ticks.Ticks,
         block_definitions: *Blocks,
+        client: *ClientRegistries,
         dimensions: *Dimensions,
         worlds: *Worlds,
         levels: *Levels,
         rain: *Rain,
         difficulty: *difficulty.Difficulty,
         local_difficulty: *difficulty.LocalDifficulty,
+        random_ticks: *random_ticks.RandomTicks.Registry,
     };
 
     /// A world's infiniburn tag, by block.
@@ -187,6 +191,8 @@ pub const Fire = struct {
         @memset(self.caught, null);
         try self.readTags();
         try deps.block_definitions.registry.onChange(self, readTags);
+        try self.readBiomeTags();
+        try deps.client.registry.onChange(self, readBiomeTags);
         try deps.dimensions.registry.onChange(self, forgetInfiniburn);
         self.fire_tick = try deps.ticks.register("minecraft:fire", .block, .init(Fire, self, tick));
         for (self.states.first..@as(usize, self.states.last) + 1) |value| {
@@ -196,6 +202,11 @@ pub const Fire = struct {
         }
         try deps.world_blocks.on(.placed, &.{self.states.soul_fire}, .init(Fire, self, soulFirePlaced));
         try deps.world_blocks.on(.shape, &.{self.states.soul_fire}, .init(Fire, self, soulFireShape));
+        const lava = try deps.random_ticks.addSet();
+        for (0..registry.block_state_names.len) |index| {
+            if (deps.block_definitions.get(@intCast(index)).fluid == .lava) deps.random_ticks.include(lava, @intCast(index));
+        }
+        try deps.random_ticks.register(.{ .selected = lava }, .init(Fire, self, lavaRandomTick));
         return self;
     }
 
@@ -210,7 +221,6 @@ pub const Fire = struct {
     /// Tags come with the definitions, which a datapack may change.
     fn readTags(self: *Fire) !void {
         @memset(self.soul_base, false);
-        @memset(&self.burnout, false);
         self.infiniburn_count = 0;
         if (self.deps.block_definitions.client.get("minecraft:block")) |blocks| {
             if (blocks.tags.find("minecraft:soul_fire_base_blocks")) |found| for (blocks.tags.members(found)) |member| {
@@ -218,7 +228,12 @@ pub const Fire = struct {
                 self.soul_base[state_names.block(blocks.entries[member].name) orelse continue] = true;
             };
         }
-        if (self.deps.block_definitions.client.get("minecraft:worldgen/biome")) |biomes| {
+    }
+
+    /// Biome tags come with the registries clients are sent.
+    fn readBiomeTags(self: *Fire) !void {
+        @memset(&self.burnout, false);
+        if (self.deps.client.client.get("minecraft:worldgen/biome")) |biomes| {
             if (biomes.tags.find("minecraft:increased_fire_burnout")) |found| for (biomes.tags.members(found)) |member| {
                 if (member >= biomes.entries.len) continue;
                 self.burnout[@intCast(registry.biomeId(biomes.entries[member].name) orelse continue)] = true;
@@ -348,9 +363,7 @@ pub const Fire = struct {
         if (!self.states.isFire(state)) return;
         const random = &self.deps.levels.random;
         try self.schedule(world, position);
-        if (!self.config.do_fire_tick) return;
-        if (!self.config.allow_fire_ticks_away_from_player and
-            !self.deps.local_difficulty.playerNearForSpawning(.{ .world = world, .x = position.x >> 4, .z = position.z >> 4 })) return;
+        if (!self.burns(world, position)) return;
         // A fire that cannot stay goes out, and the tick goes on as vanilla's does.
         if (!try self.fireSurvives(world, position)) try self.remove(world, position);
         const below = try self.get(world, offset(position, directions[0]));
@@ -412,6 +425,78 @@ pub const Fire = struct {
                 }
             }
         }
+    }
+
+    /// The fire tick gamerules: whether fire and lava set things alight here.
+    fn burns(self: *Fire, world: u32, position: chunks.Position) bool {
+        if (!self.config.do_fire_tick) return false;
+        return self.config.allow_fire_ticks_away_from_player or
+            self.deps.local_difficulty.playerNearForSpawning(.{ .world = world, .x = position.x >> 4, .z = position.z >> 4 });
+    }
+
+    /// Level.isLoaded: in the world's height, in a column whose blocks are in memory.
+    fn loaded(self: *Fire, world: u32, position: chunks.Position) bool {
+        return self.deps.world_blocks.inside(world, position) and
+            self.deps.world_blocks.holds(.{ .world = world, .x = position.x >> 4, .z = position.z >> 4 });
+    }
+
+    /// LavaFluid.isFlammable: lava lights what is lit by it, and nothing it cannot see.
+    fn lavaLights(self: *Fire, world: u32, position: chunks.Position) !bool {
+        if (self.deps.world_blocks.inside(world, position) and !self.loaded(world, position)) return false;
+        return self.deps.block_definitions.get(try self.get(world, position)).ignited_by_lava;
+    }
+
+    /// A hit on lava ticks it twice, as LiquidBlock.randomTick and then as the lava's own
+    /// FluidState.randomTick, which ServerLevel.tickChunk both runs.
+    fn lavaRandomTick(self: *Fire, hit: random_ticks.Hit) !void {
+        try self.lavaTick(hit.world, hit.position);
+        try self.lavaTick(hit.world, hit.position);
+    }
+
+    /// LavaFluid.randomTick: lava sets fire in the air above it where something beside that
+    /// burns, or on what burns beside it.
+    fn lavaTick(self: *Fire, world: u32, position: chunks.Position) !void {
+        if (!self.burns(world, position)) return;
+        const random = &self.deps.levels.random;
+        const rises = random.nextIntBounded(3);
+        if (rises > 0) {
+            var at = position;
+            for (0..@intCast(rises)) |_| {
+                const x = random.nextIntBounded(3) - 1;
+                const z = random.nextIntBounded(3) - 1;
+                at = offset(at, .{ x, 1, z });
+                if (!self.loaded(world, at)) return;
+                const state = try self.get(world, at);
+                const physics = self.deps.block_definitions.get(state);
+                if (physics.air) {
+                    // LavaFluid.hasFlammableNeighbours.
+                    for (directions) |direction| {
+                        if (!try self.lavaLights(world, offset(at, direction))) continue;
+                        try self.set(world, at, try self.stateAt(world, at));
+                        return;
+                    }
+                } else if (physics.blocks_motion) return;
+            }
+            return;
+        }
+        for (0..3) |_| {
+            const x = random.nextIntBounded(3) - 1;
+            const z = random.nextIntBounded(3) - 1;
+            const beside = offset(position, .{ x, 0, z });
+            if (!self.loaded(world, beside)) return;
+            const above = offset(beside, directions[1]);
+            if (self.deps.block_definitions.get(try self.get(world, above)).air and try self.lavaLights(world, beside)) {
+                try self.set(world, above, try self.stateAt(world, above));
+            }
+        }
+    }
+
+    /// BaseFireBlock.canBePlacedAt, but for nether portals: air that the fire it would take can
+    /// stay in.
+    pub fn canBePlacedAt(self: *Fire, world: u32, position: chunks.Position) !bool {
+        if (!self.deps.block_definitions.get(try self.get(world, position)).air) return false;
+        if (try self.stateAt(world, position) == self.states.soul_fire) return self.soulFireSurvives(world, position);
+        return self.fireSurvives(world, position);
     }
 
     fn validLocationAt(self: *Fire, world: u32, position: chunks.Position) !bool {
