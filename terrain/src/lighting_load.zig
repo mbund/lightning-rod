@@ -782,6 +782,92 @@ test "a column within reach goes out with the true blocks the hull would hide" {
     try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.block_stone_default_state)), states[Scene.buried_ore + 1]);
 }
 
+test "a player falling through an opened section holds every section around its eyes" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
+    defer registry.deinit();
+    var path: [256]u8 = undefined;
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/falling-near", .{directory.sub_path}) });
+    defer store.deinit();
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
+    const minimum = -4;
+    const world = try dimensions.create(.{ .name = "test:falling", .dimension = .{ .name = "test:dimension", .minimum_section = minimum, .section_count = 24, .skylight = true } });
+    var catalog = try protocols.Default.init(allocator);
+    defer catalog.deinit(allocator);
+    var sink: Sink = .{};
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .pages = 16, .page_bytes = 64 * 1024, .protocols = &catalog.values });
+    defer {
+        if (service.tick_active) service.endTick(false);
+        var remaining = service.outputBatch();
+        while (remaining.next()) |_| {}
+        service.deinit();
+    }
+    // Standing on section 4, all stone but for its ore, so the sections under it are hidden.
+    var player_records: [1]Players.Player = .{.{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 80, .z = 8.5 }, .protocol = catalog.values[0].number }};
+    service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+    var players: Players = .{ .deps = undefined, .config = .{ .maximum = 1, .render_distance = 2 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try players.initIndexes(allocator);
+    try players.rebuildIndexes();
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    var source: Scene = .{ .buried = true };
+    terrain.setSource(chunks.Source.init(&source, Scene.read));
+    const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
+    const block_properties = try test_blocks.vanilla(allocator);
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
+    defer service.unsubscribeOutput(streaming.changed);
+    defer terrain.unsubscribeReady(streaming.changed);
+    const blocks = try BlockSynchronization.init(allocator, io, .{ .metrics = &registry, .chunks = terrain, .players = &players, .streaming = streaming, .sessions = service, .packets = encoding, .worlds = dimensions }, .{});
+    var background: Terrain = .{ .chunks = terrain, .streaming = streaming, .blocks = blocks, .io = io };
+    background.start();
+    defer background.stop();
+    const below = 3 - minimum;
+    for (0..4096) |_| {
+        service.beginTick();
+        streaming.endTick(true);
+        blocks.endTick(true);
+        service.endTick(true);
+        while (try terrain.generation.processOne(io)) {}
+        try terrain.poll();
+        try background.poll();
+        var taken = service.outputBatch();
+        while (taken.next()) |packet| streaming.clientsTook(packet);
+        const held = streaming.heldColumn(0, Streaming.View.capture(player_records[0]), .{ .x = 0, .z = 0 }) orelse continue;
+        // Settled: its visibility solved, every column it is owed sent and nothing left to make.
+        const settled = streaming.sources[0].known and streaming.geometry.ready(0) and streaming.producing == null and !streaming.pending;
+        if (settled and held.ready and held.occluded & (@as(u32, 1) << below) != 0) break;
+    } else return error.SectionBelowNeverHidden;
+
+    // The section under its feet opens all at once, and it falls as vanilla's gravity takes it.
+    var edits: [4096]chunks.BlockEdit = undefined;
+    for (&edits, 0..) |*edit, index| edit.* = .{ .index = @intCast(index), .state = 0 };
+    try terrain.setBlocks(.{ .world = world, .x = 0, .y = 4, .z = 0 }, &edits);
+    var velocity: f64 = 0;
+    while (player_records[0].position.y > 40) {
+        player_records[0].position.y += velocity;
+        velocity = (velocity - 0.08) * 0.98;
+        try players.rebuildIndexes();
+        service.beginTick();
+        streaming.endTick(true);
+        blocks.endTick(true);
+        service.endTick(true);
+        while (try terrain.generation.processOne(io)) {}
+        try terrain.poll();
+        try background.poll();
+        var taken = service.outputBatch();
+        while (taken.next()) |packet| streaming.clientsTook(packet);
+        const view = Streaming.View.capture(player_records[0]);
+        const eye = view.eyeSection().y - minimum;
+        const near = @as(u32, 0b111) << @intCast(eye - 1);
+        const held = streaming.heldColumn(0, view, .{ .x = 0, .z = 0 }) orelse return error.ColumnNotHeld;
+        if (held.occluded & near != 0) return error.FellIntoHiddenSection;
+    }
+}
+
 test "streaming movement preserves planned owners while delivery catches up" {
     const render_distance = 4;
     const columns = (render_distance * 2 + 1) * (render_distance * 2 + 1);

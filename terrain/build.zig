@@ -88,6 +88,9 @@ pub fn build(b: *std.Build) void {
     const truth_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"a column within reach"} }));
     b.step("test-streaming-truth", "Verify a column within reach carries its true blocks").dependOn(&truth_tests.step);
     test_step.dependOn(&truth_tests.step);
+    const falling_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"a player falling through"} }));
+    b.step("test-streaming-falling", "Verify a falling player holds every section around its eyes").dependOn(&falling_tests.step);
+    test_step.dependOn(&falling_tests.step);
     const streaming_run = std.Build.Step.Run.create(b, "imported world streaming");
     b.step("build-streaming", "Compile the imported world streaming benchmark").dependOn(&streaming_bench.step);
     streaming_run.addArtifactArg(streaming_bench);
