@@ -1133,6 +1133,8 @@ pub const Streaming = struct {
         @memset(self.visibility.streams, .{});
         @memset(self.sources, .{});
         @memset(self.visibility.sent, 0);
+        // What each block entity type sends is fixed from here: the reads are sized by it.
+        deps.blocks.seal();
         try self.encoding.readDataFrom(allocator, deps.chunks);
         try deps.chunks.observe(chunks.Observer.init(self, blocksChanged));
         @memset(self.light_fresh, false);

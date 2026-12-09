@@ -41,6 +41,7 @@ const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 const Candles = @import("vanilla_blocks").candles.Candles;
 const Signs = @import("vanilla_blocks").signs.Signs;
+const SignEntities = @import("vanilla_blocks").signs.SignEntities;
 const sign_text = @import("vanilla_blocks").sign_text;
 const commands = @import("commands");
 const Cake = @import("vanilla_blocks").cake.Cake;
@@ -2060,6 +2061,7 @@ test "signs that lose their hold drop themselves and leave their water, and wall
         .experience = containers.experience,
     });
     // Without input, block changes, held items, attributes or commands: no sign here is used.
+    _ = try SignEntities.init(arena.allocator(), .{ .blocks = fixture.definitions.blocks });
     _ = try Signs.init(arena.allocator(), .{ .actions = containers.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot, .input = fixture.input, .blocks = undefined, .held_items = undefined, .items = fixture.items, .attributes = undefined, .commands = undefined });
     for (fixture.players.records) |*record| record.protocol = selected[0].number;
     const world = fixture.players.records[0].world;
@@ -2250,6 +2252,7 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
         .player_states = fixture.player_states,
         .containers = containers.base,
         .campfire_recipes = fixture.kinds.campfires,
+        .blocks = fixture.definitions.blocks,
         .inventory = fixture.menu,
         .inventories = fixture.ownership,
         .storage = try store.openSpace(Campfires.id),
@@ -2371,6 +2374,7 @@ test "dye and ink change the side a player faces when it says something, honeyco
     const tree = try commands.Commands.init(allocator, .{ .maximum_nodes = 8 });
     _ = try tree.register(&clicks, commands.leaf(Clicks, Clicks.None, .{ .name = "ping", .description = "Counts the clicks", .handler = Clicks.ping, .arguments = .{} }));
     // Without block changes: no editor opens here, which placement_test checks.
+    _ = try SignEntities.init(allocator, .{ .blocks = fixture.definitions.blocks });
     _ = try Signs.init(allocator, .{
         .actions = containers.actions,
         .world_blocks = world_blocks,

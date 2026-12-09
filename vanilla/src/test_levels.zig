@@ -18,21 +18,20 @@ const Players = @import("players").players.Players;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 
 pub fn itemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*ItemPhysics {
-    const loaded = try worldBlocks(allocator, terrain, dimensions);
+    const loaded = try worldBlocks(allocator, blocks, terrain, dimensions);
     const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks, .level_random = try LevelRandom.init(allocator, .{}) });
     try bringIn(loaded, dimensions.entries[0].id, 0);
     return ItemPhysics.init(allocator, .{ .blocks = blocks, .levels = levels });
 }
 
-pub fn worldBlocks(allocator: std.mem.Allocator, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*WorldBlocks {
+/// Block entities keep what clients are sent of them, as the kinds registered on `blocks` bound it.
+pub fn worldBlocks(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*WorldBlocks {
     const players = try allocator.create(Players);
     players.* = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = try allocator.alloc(Players.Player, 1), .dig_handlers = &.{} };
     players.records[0] = .{};
     try players.initIndexes(allocator);
     const domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = players });
-    // Block entities keep what clients are sent of them, as vanilla's blocks say.
-    const definitions = try @import("vanilla_definitions").defaults.blocks(allocator);
-    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .blocks = &definitions.published });
+    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .blocks = &blocks.published });
 }
 
 /// The blocks around a column come into memory, the terrain thread's work done here.

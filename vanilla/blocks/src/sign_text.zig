@@ -5,16 +5,22 @@
 
 const std = @import("std");
 const nbt = @import("nbt");
-const container_blocks = @import("vanilla_content").container_blocks;
 const custom_data = @import("vanilla_content").custom_data;
 
 const assert = std.debug.assert;
 
-pub const data_max = container_blocks.sign_data_max;
-/// The most a line takes as an element of a list of compounds, wrapped if it is no compound.
-pub const line_max = container_blocks.sign_line_max;
 /// What a player types on a line: readUtf(384).
 pub const typed_max = 384;
+/// The most a line takes as an element of a list of compounds, wrapped if it is no compound: at
+/// most what a line a player can type takes as a string, three bytes a character, and the
+/// compound that wraps it in a list of mixed elements. Imported lines larger than that are made
+/// plain.
+pub const line_max = (2 + typed_max * 3) + (1 + 2 + 1);
+/// A side of a sign in its tag: its four messages, colour and glow, then its end. Filtered
+/// messages are never kept, as no text filter runs.
+const side_max = (3 + 8 + 1 + 4 + 4 * line_max) + (3 + 5 + 2 + "light_gray".len) + (3 + 16 + 1) + 1;
+/// The most SignBlockEntity.getUpdateTag takes: the root, both sides, whether it is waxed, the end.
+pub const data_max = 1 + (3 + "front_text".len + side_max) + (3 + "back_text".len + side_max) + (3 + 8 + 1) + 1;
 const wrapper_bytes = 1 + 2 + 1;
 /// The frames skipping a tag in a sign takes, one for each level it nests: each level takes two
 /// bytes at the least.

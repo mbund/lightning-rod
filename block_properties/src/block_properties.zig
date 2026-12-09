@@ -10,9 +10,11 @@ pub const BlockProperties = struct {
     light: lighting.Registry,
     /// The block entity type each state carries, as an index into `entity_types`.
     entities: []const ?u8,
-    entity_types: []const EntityType,
+    entity_types: []EntityType,
     /// The most client data any type carries.
     data_max: u32,
+    /// Whether what each type sends clients is fixed: terrain sized what it reads by it.
+    sealed: bool = false,
     listeners: [listeners_max]Listener = undefined,
     listener_count: usize = 0,
 
@@ -24,13 +26,31 @@ pub const BlockProperties = struct {
     /// (BlockEntity.getUpdateTag), none for one that sends nothing.
     pub const EntityType = struct { name: []const u8, data_max: u32 = 0 };
 
-    pub fn init(light: lighting.Registry, entities: []const ?u8, entity_types: []const EntityType) BlockProperties {
+    pub fn init(light: lighting.Registry, entities: []const ?u8, entity_types: []EntityType) BlockProperties {
         assert(light.states.len == entities.len);
         assert(entity_types.len <= std.math.maxInt(u8));
         for (entities) |entity| if (entity) |index| assert(index < entity_types.len);
         var data_max: u32 = 0;
         for (entity_types) |entity_type| data_max = @max(data_max, entity_type.data_max);
         return .{ .light = light, .entities = entities, .entity_types = entity_types, .data_max = data_max };
+    }
+
+    /// The most a type sends clients of itself, as the kind that writes it bounds it. Kinds
+    /// register before terrain sizes what it reads, which seals them.
+    pub fn registerData(self: *BlockProperties, name: []const u8, data_max: u32) error{ UnknownBlockEntityType, DuplicateBlockEntityData, BlockEntityDataSealed, InvalidBlockEntityData }!void {
+        if (self.sealed) return error.BlockEntityDataSealed;
+        if (data_max == 0) return error.InvalidBlockEntityData;
+        const entry = for (self.entity_types) |*entity_type| {
+            if (std.mem.eql(u8, entity_type.name, name)) break entity_type;
+        } else return error.UnknownBlockEntityType;
+        if (entry.data_max != 0) return error.DuplicateBlockEntityData;
+        entry.data_max = data_max;
+        self.data_max = @max(self.data_max, data_max);
+    }
+
+    /// What each type sends clients is fixed from here on, as terrain sizes what it reads by it.
+    pub fn seal(self: *BlockProperties) void {
+        self.sealed = true;
     }
 
     pub fn stateCount(self: *const BlockProperties) usize {
@@ -81,7 +101,14 @@ test "listeners hear changed light in order and entity names follow their states
     var bright = dark;
     bright[1].emission = 15;
     const entities = [_]?u8{ null, 1, 0 };
-    var properties: BlockProperties = .init(.{ .states = &dark, .faces = 1, .occlusion = &.{0} }, &entities, &.{ .{ .name = "test:chest" }, .{ .name = "test:furnace", .data_max = 9 } });
+    var types = [_]BlockProperties.EntityType{ .{ .name = "test:chest" }, .{ .name = "test:furnace" } };
+    var properties: BlockProperties = .init(.{ .states = &dark, .faces = 1, .occlusion = &.{0} }, &entities, &types);
+    try std.testing.expectEqual(@as(u32, 0), properties.data_max);
+    try std.testing.expectError(error.UnknownBlockEntityType, properties.registerData("test:sign", 9));
+    try properties.registerData("test:furnace", 9);
+    try std.testing.expectError(error.DuplicateBlockEntityData, properties.registerData("test:furnace", 4));
+    properties.seal();
+    try std.testing.expectError(error.BlockEntityDataSealed, properties.registerData("test:chest", 9));
     try std.testing.expectEqual(@as(u32, 9), properties.data_max);
     try std.testing.expect(properties.carriesData(1) and !properties.carriesData(2) and !properties.carriesData(0));
     try std.testing.expectEqual(@as(usize, 3), properties.stateCount());

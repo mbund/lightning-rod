@@ -232,6 +232,8 @@ pub const Workspace = struct {
     /// every block entity is sent empty.
     pub fn readDataFrom(self: *Workspace, allocator: std.mem.Allocator, source: *chunks.Chunks) !void {
         assert(self.data.source == null);
+        // Sized by what each type sends, which must not grow after.
+        assert(self.blocks.sealed);
         if (self.blocks.data_max == 0) return;
         self.data = .{
             .source = source,
@@ -1517,7 +1519,7 @@ fn testBlocks(allocator: std.mem.Allocator) !*BlockProperties {
         entity.* = if (block == chest) 0 else if (block == furnace) 1 else null;
     }
     const blocks = try allocator.create(BlockProperties);
-    blocks.* = .init(.{ .states = light, .faces = 1, .occlusion = &.{0} }, entities, &.{ .{ .name = "minecraft:chest" }, .{ .name = "minecraft:furnace" } });
+    blocks.* = .init(.{ .states = light, .faces = 1, .occlusion = &.{0} }, entities, try allocator.dupe(BlockProperties.EntityType, &.{ .{ .name = "minecraft:chest" }, .{ .name = "minecraft:furnace" } }));
     return blocks;
 }
 
@@ -2552,8 +2554,9 @@ test "deliveries carry the block entity data stored as the column was prepared, 
     defer selected.deinit(allocator);
     // Chests carry data here.
     const blocks = try testBlocks(allocator);
-    const types = [_]BlockProperties.EntityType{ .{ .name = "minecraft:chest", .data_max = 64 }, .{ .name = "minecraft:furnace" } };
+    var types = [_]BlockProperties.EntityType{ .{ .name = "minecraft:chest", .data_max = 64 }, .{ .name = "minecraft:furnace" } };
     blocks.* = .init(blocks.light, blocks.entities, &types);
+    blocks.seal();
     const plain = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
     const carrying = try Workspace.init(allocator, 1 << 20, &selected.values, blocks);
     try carrying.readDataFrom(allocator, terrain);

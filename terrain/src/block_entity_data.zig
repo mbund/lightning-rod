@@ -29,9 +29,10 @@ pub const Reader = struct {
     taken: usize = 0,
     read_end: usize = 0,
 
-    /// Null where no block entity sends clients data.
-    pub fn init(allocator: std.mem.Allocator, blocks: ?*const BlockProperties) !?Reader {
+    /// Null where no block entity sends clients data. What each type sends is fixed from here on.
+    pub fn init(allocator: std.mem.Allocator, blocks: ?*BlockProperties) !?Reader {
         const properties = blocks orelse return null;
+        properties.seal();
         if (properties.data_max == 0) return null;
         return .{
             .blocks = properties,
@@ -113,8 +114,8 @@ test "a batch reads what each block entity stored, in order, across reads the bu
     const lighting = @import("lighting");
     const light: [3]lighting.Properties = @splat(.{ .opacity = 15, .emission = 0, .faces = @splat(0) });
     const entities = [_]?u8{ null, 0, 1 };
-    const types = [_]BlockProperties.EntityType{ .{ .name = "test:chest", .data_max = 8 }, .{ .name = "test:furnace" } };
-    const blocks: BlockProperties = .init(.{ .states = &light, .faces = 1, .occlusion = &.{0} }, &entities, &types);
+    var types = [_]BlockProperties.EntityType{ .{ .name = "test:chest", .data_max = 8 }, .{ .name = "test:furnace" } };
+    var blocks: BlockProperties = .init(.{ .states = &light, .faces = 1, .occlusion = &.{0} }, &entities, &types);
     try std.testing.expect(try Reader.init(allocator, null) == null);
     var reader = (try Reader.init(allocator, &blocks)).?;
     try std.testing.expect(reader.carries(1) and !reader.carries(2) and !reader.carries(0));

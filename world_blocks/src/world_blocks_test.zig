@@ -331,7 +331,8 @@ test "block entity data goes to the store in order, is a change where blocks are
     var entities: [states]?u8 = @splat(null);
     for ([_]u16{ 10, 11 }) |state| entities[state] = 0;
     for ([_]u16{ 12, 13 }) |state| entities[state] = 1;
-    var properties: BlockProperties = .init(.{ .states = &dark, .faces = 1, .occlusion = &.{0} }, &entities, &.{ .{ .name = "test:sign", .data_max = 8 }, .{ .name = "test:chest" } });
+    var types = [_]BlockProperties.EntityType{ .{ .name = "test:sign", .data_max = 8 }, .{ .name = "test:chest" } };
+    var properties: BlockProperties = .init(.{ .states = &dark, .faces = 1, .occlusion = &.{0} }, &entities, &types);
     fixture.blocks.deps.blocks = &properties;
     try testing.expect(fixture.blocks.carriesData(11) and !fixture.blocks.carriesData(12) and !fixture.blocks.carriesData(0));
 

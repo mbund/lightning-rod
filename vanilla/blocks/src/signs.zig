@@ -28,6 +28,7 @@ const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const Items = @import("vanilla_items").items.Items;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
 const BlockChanges = @import("terrain").block_changes.BlockChanges;
+const Blocks = @import("vanilla_content").blocks.Blocks;
 
 const assert = std.debug.assert;
 
@@ -349,6 +350,21 @@ pub fn bottomFull(state: u16) bool {
     }
     return true;
 }
+
+/// What signs send clients of themselves, at most: registered before terrain sizes what it reads,
+/// which is earlier than the sign plugin itself can come, as it sends through block changes.
+pub const SignEntities = struct {
+    pub const id = "minecraft:sign_entities";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct { blocks: *Blocks };
+
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*SignEntities {
+        const self = try allocator.create(SignEntities);
+        self.* = .{};
+        for ([_][]const u8{ "minecraft:sign", "minecraft:hanging_sign" }) |name| try deps.blocks.registerEntityData(name, sign_text.data_max);
+        return self;
+    }
+};
 
 pub const Signs = struct {
     pub const id = "minecraft:signs";

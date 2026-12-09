@@ -20,6 +20,7 @@ const placement = @import("vanilla_blocks").placement;
 const storage = @import("storage");
 const records = @import("records");
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
+const Blocks = @import("vanilla_content").blocks.Blocks;
 const CampfireRecipes = @import("campfire_recipes.zig").CampfireRecipes;
 const containers = @import("vanilla_containers").containers;
 const Containers = containers.Containers;
@@ -111,8 +112,18 @@ pub const State = struct {
     }
 };
 
-/// The most CampfireBlockEntity.getUpdateTag takes.
-pub const data_max = @import("vanilla_content").container_blocks.campfire_data_max;
+/// The longest item name, which a slot's id is at most.
+const item_name_max = longest: {
+    @setEvalBranchQuota(1 << 20);
+    var length: usize = 0;
+    for (game_data.registry.item_names) |name| length = @max(length, name.len);
+    break :longest length;
+};
+/// A campfire slot in its tag: its Slot byte, id string and count int, then its end.
+const slot_data_max = (3 + 4 + 1) + (3 + 2 + 2 + item_name_max) + (3 + 5 + 4) + 1;
+/// The most CampfireBlockEntity.getUpdateTag takes: the root, the Items list with all four slots,
+/// the end.
+pub const data_max = 1 + (3 + 5 + 1 + 4) + slots * slot_data_max + 1;
 
 /// CampfireBlockEntity.getUpdateTag: ContainerHelper.saveAllItems keeping the list when empty, each
 /// food with its slot, id and count, as clients are told what lies on the campfire. Components are
@@ -182,6 +193,7 @@ pub const Campfires = struct {
         players: *Players,
         player_states: *PlayerStates,
         containers: *Containers,
+        blocks: *Blocks,
         campfire_recipes: *CampfireRecipes,
         inventory: *PlayerInventory,
         inventories: *inventories.Inventories,
@@ -206,6 +218,7 @@ pub const Campfires = struct {
             .hay_block = game_data.registry.block_state_to_block[@intCast(game_data.registry.blockStateId("minecraft:hay_block[axis=y]").?)],
             .table = .{ .space = deps.storage, .root_offset = 8, .resources = deps.record_workspaces.resources },
         };
+        try deps.blocks.registerEntityData("minecraft:campfire", data_max);
         self.kind = try deps.containers.register(.{
             .name = id,
             .context = self,

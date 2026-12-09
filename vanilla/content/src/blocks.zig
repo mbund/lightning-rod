@@ -4,7 +4,6 @@ const game_data = @import("game_data");
 const lightning_rod = @import("lightning_rod");
 const lighting = @import("lighting");
 const BlockProperties = @import("block_properties").BlockProperties;
-const container_blocks = @import("container_blocks.zig");
 const registry = @import("registry.zig");
 const Tag = @import("content_tags.zig").Definition;
 const Registries = @import("content_registries.zig").Registries;
@@ -27,12 +26,22 @@ pub const Blocks = struct {
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*Blocks {
         const self = try allocator.create(Blocks);
         try registry.Registry(Blocks).init(self, allocator, configuration);
+        // The block entity each state carries is the game's. Kinds that send clients data of
+        // theirs register how much (`registerEntityData`).
         const entities = try allocator.alloc(?u8, self.light.states.len);
-        for (entities, 0..) |*entity, state| entity.* = container_blocks.entityType(@intCast(state));
-        self.published = .init(self.light, entities, &container_blocks.entity_types);
+        for (entities, 0..) |*entity, state| entity.* = game_data.physics.blockEntityType(@intCast(state));
+        const types = try allocator.alloc(BlockProperties.EntityType, game_data.physics.block_entity_types.len);
+        for (types, game_data.physics.block_entity_types) |*entity_type, name| entity_type.* = .{ .name = name };
+        self.published = .init(self.light, entities, types);
         try self.registry.onChange(self, publish);
         return self;
     }
+    /// The most a block entity type sends clients of itself, as the kind that writes it bounds it.
+    /// Kinds register before terrain sizes what it reads.
+    pub fn registerEntityData(self: *Blocks, name: []const u8, data_max: u32) !void {
+        try self.published.registerData(name, data_max);
+    }
+
     pub fn provide(self: *Blocks, comptime T: type) T {
         if (T == *BlockProperties) return &self.published;
         @compileError("Blocks provides no " ++ @typeName(T));

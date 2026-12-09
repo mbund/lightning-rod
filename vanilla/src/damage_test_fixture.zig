@@ -44,7 +44,7 @@ pub fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage
         .record_workspaces = fixture.players.deps.record_workspaces,
     });
     const dimensions = fixture.players.deps.worlds;
-    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = try test_levels.worldBlocks(allocator, terrain, dimensions), .worlds = dimensions, .block_definitions = try vanilla_content.blocks(allocator), .level_random = try LevelRandom.init(allocator, .{}) });
+    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = try test_levels.worldBlocks(allocator, try @import("vanilla_definitions").defaults.blocks(allocator), terrain, dimensions), .worlds = dimensions, .block_definitions = try vanilla_content.blocks(allocator), .level_random = try LevelRandom.init(allocator, .{}) });
     return PlayerDamage.init(allocator, .{}, .{
         .players = fixture.players,
         .player_states = fixture.player_states,

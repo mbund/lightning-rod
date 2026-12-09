@@ -14,6 +14,6 @@ pub fn vanilla(allocator: std.mem.Allocator) !*BlockProperties {
         entity.* = if (block == chest) 0 else if (block == furnace) 1 else null;
     }
     const blocks = try allocator.create(BlockProperties);
-    blocks.* = .init(light, entities, &.{ .{ .name = "minecraft:chest" }, .{ .name = "minecraft:furnace" } });
+    blocks.* = .init(light, entities, try allocator.dupe(BlockProperties.EntityType, &.{ .{ .name = "minecraft:chest" }, .{ .name = "minecraft:furnace" } }));
     return blocks;
 }

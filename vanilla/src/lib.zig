@@ -185,6 +185,7 @@ pub const Cake = @import("vanilla_blocks").cake.Cake;
 pub const Campfires = @import("vanilla_campfires").campfires.Campfires;
 pub const Candles = @import("vanilla_blocks").candles.Candles;
 pub const Signs = @import("vanilla_blocks").signs.Signs;
+pub const SignEntities = @import("vanilla_blocks").signs.SignEntities;
 pub const Equipment = @import("vanilla_equipment").equipment.Equipment;
 pub const item = @import("vanilla_item_entities").item;
 pub const Flat = @import("vanilla_world").flat.Flat;
@@ -193,6 +194,8 @@ pub const RegistryIdentity = @import("vanilla_content").registry_identity.Regist
 const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Items.Registry, .{}),
     lightning_rod.plugin.configured(Blocks, .{}),
+    // What signs send clients, at most, before terrain sizes what it reads.
+    lightning_rod.plugin.configured(SignEntities, .{}),
     lightning_rod.plugin.configured(Dimensions, .{}),
     lightning_rod.plugin.configured(Enchantments.Registry, .{}),
     lightning_rod.plugin.configured(ClientRegistries, .{}),
@@ -293,6 +296,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Chests, .{}),
     lightning_rod.plugin.configured(FurnaceBlocks, FurnaceBlocks.Configuration{}),
     lightning_rod.plugin.configured(CraftingTables, .{}),
+    // Before terrain, which sizes what it reads by what campfires send.
+    lightning_rod.plugin.configured(Campfires, Campfires.Configuration{}),
     lightning_rod.plugin.configured(InventoryMenus, InventoryMenus.Configuration{}),
     lightning_rod.plugin.configured(RecipeBook, .{}),
     lightning_rod.plugin.configured(RecipeCommands, .{}),
@@ -322,7 +327,6 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(ItemUse, .{}),
     lightning_rod.plugin.configured(Doors, Doors.Configuration{}),
     lightning_rod.plugin.configured(Cake, Cake.Configuration{}),
-    lightning_rod.plugin.configured(Campfires, Campfires.Configuration{}),
     lightning_rod.plugin.configured(Candles, Candles.Configuration{}),
     lightning_rod.plugin.configured(Signs, Signs.Configuration{}),
     lightning_rod.plugin.configured(Mining, Mining.Configuration{}),

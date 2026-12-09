@@ -35,8 +35,8 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         if (section < dimension.minimum_section or section >= dimension.minimum_section + dimension.section_count) return error.BlockEntityOutsideDimension;
         const block = try owner.reader.getBlock(world, key.position);
         if (sign or hanging_sign) {
-            // The kinds of entity_types: a sign, or a hanging one.
-            if (vanilla.container_blocks.entityType(block) != @as(u8, if (sign) 3 else 4)) return error.BlockEntityMismatch;
+            const carried = game_data.physics.blockEntityType(block) orelse return error.BlockEntityMismatch;
+            if (!std.mem.eql(u8, game_data.physics.block_entity_types[carried], if (sign) "minecraft:sign" else "minecraft:hanging_sign")) return error.BlockEntityMismatch;
             if (sign_buffers == null) sign_buffers = .{ .frames = try scratch.alloc(vanilla.sign_text.Frame, vanilla.sign_text.frames_max), .encoded = try scratch.create([vanilla.sign_text.data_max]u8) };
             try importSign(owner, &sign_buffers.?, doc, node, key, block);
             owner.counts.signs += 1;

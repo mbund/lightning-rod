@@ -29,6 +29,7 @@ const Doors = @import("vanilla_blocks").doors.Doors;
 const Cake = @import("vanilla_blocks").cake.Cake;
 const Candles = @import("vanilla_blocks").candles.Candles;
 const Signs = @import("vanilla_blocks").signs.Signs;
+const SignEntities = @import("vanilla_blocks").signs.SignEntities;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
 const sign_text = @import("vanilla_blocks").sign_text;
 const Campfires = @import("vanilla_campfires").campfires.Campfires;
@@ -114,6 +115,12 @@ const Fixture = struct {
             .storage = try store.openSpace("chunks"),
             .record_workspaces = workspaces,
         });
+        const actions = try BlockActions.init(allocator, .{});
+        const loaded = try test_levels.worldBlocks(allocator, gameplay_definitions.blocks, terrain, dimensions);
+        // Without recipes, drops or held items: food on campfires is in menu_test.
+        const containers = try Containers.init(allocator, .{}, .{ .players = players, .domains = undefined, .player_states = player_states, .inventory = menus, .inventories = ownership, .world_blocks = loaded, .dropped = undefined, .levels = undefined, .sessions = service, .packets = encoding });
+        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .blocks = gameplay_definitions.blocks, .players = players, .player_states = player_states, .containers = containers, .campfire_recipes = undefined, .inventory = menus, .inventories = ownership, .held_items = undefined, .storage = try store.openSpace(Campfires.id), .record_workspaces = workspaces });
+        _ = try SignEntities.init(allocator, .{ .blocks = gameplay_definitions.blocks });
         const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = 24 }, .{
             .metrics = registry,
             .chunks = terrain,
@@ -124,15 +131,10 @@ const Fixture = struct {
             .blocks = &gameplay_definitions.blocks.published,
             .lighting = try Lighting.init(allocator, .{ .chunk_sections = 24 }, .{ .metrics = registry, .blocks = &gameplay_definitions.blocks.published, .chunks = terrain, .worlds = dimensions }),
         });
-        const actions = try BlockActions.init(allocator, .{});
-        const loaded = try test_levels.worldBlocks(allocator, terrain, dimensions);
         const blocks = try @import("terrain").block_changes.BlockChanges.init(allocator, .{ .world_blocks = loaded, .streaming = streaming, .players = players, .sessions = service, .packets = encoding });
         _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
         // Without held items or loot: candles on cakes and what cakes drop are in menu_test.
         _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .items = items, .held_items = undefined, .loot = undefined });
-        // Without recipes, drops or held items: food on campfires is in menu_test.
-        const containers = try Containers.init(allocator, .{}, .{ .players = players, .domains = undefined, .player_states = player_states, .inventory = menus, .inventories = ownership, .world_blocks = loaded, .dropped = undefined, .levels = undefined, .sessions = service, .packets = encoding });
-        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .containers = containers, .campfire_recipes = undefined, .inventory = menus, .inventories = ownership, .held_items = undefined, .storage = try store.openSpace(Campfires.id), .record_workspaces = workspaces });
         // Without loot: a candle that loses its support drops what it holds, which menu_test checks.
         _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
         // Without loot, held items or commands: what signs drop, and what dyes, ink and wax do to

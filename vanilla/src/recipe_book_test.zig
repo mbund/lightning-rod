@@ -637,7 +637,7 @@ fn chunksOf(allocator: std.mem.Allocator, store: *storage.Store, registry: *metr
 }
 
 fn blocksOf(allocator: std.mem.Allocator, terrain: *chunks.Chunks, store: *storage.Store) !*WorldBlocks {
-    return test_levels.worldBlocks(allocator, terrain, try test_levels.testWorlds(allocator, try store.openSpace("recipe_worlds")));
+    return test_levels.worldBlocks(allocator, try @import("vanilla_definitions").defaults.blocks(allocator), terrain, try test_levels.testWorlds(allocator, try store.openSpace("recipe_worlds")));
 }
 
 /// A tick, in which looking at what players stand in leases nothing.
