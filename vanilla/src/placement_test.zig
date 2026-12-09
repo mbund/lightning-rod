@@ -28,6 +28,7 @@ const Lighting = @import("terrain").lighting.Lighting;
 const Doors = @import("vanilla_blocks").doors.Doors;
 const Cake = @import("vanilla_blocks").cake.Cake;
 const Candles = @import("vanilla_blocks").candles.Candles;
+const Signs = @import("vanilla_blocks").signs.Signs;
 const Campfires = @import("vanilla_containers").campfires.Campfires;
 const fluids = @import("vanilla_blocks").fluids;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -128,6 +129,8 @@ const Fixture = struct {
         _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .containers = undefined, .held_items = undefined });
         // Without loot: a candle that loses its support drops what it holds, which menu_test checks.
         _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
+        // Without loot: a sign that loses its hold drops itself, which menu_test checks.
+        _ = try Signs.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
         _ = try Placement.init(allocator, .{
             .item_actions = try ItemActions.init(allocator, .{}, .{ .player_states = player_states, .items = items }),
             .definitions = gameplay_definitions.placement,
@@ -180,6 +183,25 @@ const Fixture = struct {
         defer self.service.input_events = &.{};
         try self.input.tick(std.testing.failing_allocator);
         return self.reader.getBlock(player.world, position);
+    }
+
+    /// The player uses a face of a block with a stack of an item in the main hand, what is around
+    /// left as the test set it.
+    fn placeAgainst(self: *Fixture, clicked: chunks.Position, face: i32, item: inventories.Item) !void {
+        const player = &self.players.records[0];
+        const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
+        const held = try self.inventories.get(slot);
+        try std.testing.expect(try self.inventories.set(slot, held.revision, .{ .item = item, .count = 64 }));
+        var buffer: [128]u8 = undefined;
+        const packet = try protocols.implementations[0].Protocol.play.toServer.write(&buffer).use_item_on();
+        const location = try (try packet.hand(0)).blockPos(.{ .x = clicked.x, .y = @intCast(clicked.y), .z = clicked.z });
+        const point = try (try (try (try location.direction(face)).x(0.5)).y(0.5)).z(0.5);
+        const bytes = (try (try (try point.inside(false)).worldBorderHit(false)).sequence(0)).finish();
+        const incoming = [_][]const u8{bytes};
+        const events = [_]sessions.Event{.{ .input = .{ .handle = player.handle.?, .protocol = protocols.implementations[0].protocol_number, .packets = .{ .packets = &incoming } } }};
+        self.service.input_events = &events;
+        defer self.service.input_events = &.{};
+        try self.input.tick(std.testing.failing_allocator);
     }
 
     /// The player uses the top of the block at a position with a hand, and the block there after.
@@ -430,4 +452,62 @@ test "candles stack to four unless sneaking, stand where a center holds them, an
     try fixture.terrain.setBlock(world, support, state("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]"));
     _ = try fixture.use(support, 0);
     try std.testing.expectEqualStrings("minecraft:candle[candles=1,lit=false,waterlogged=false]", name((try fixture.world_blocks.read(1, world, .{elsewhere}))[0]));
+}
+
+test "signs stand, hang or go on a wall by where the player looks, and not where nothing holds them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/signs", .{temporary.sub_path});
+    var store = try storage.Store.init(allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(allocator, std.testing.io, .{});
+    defer registry.deinit();
+    var fixture = try Fixture.init(allocator, &store, &registry);
+    defer fixture.deinit();
+    const player = &fixture.players.records[0];
+    fixture.players.records[1].handle = null;
+    const world = player.world;
+    const sign = try fixture.items.define("minecraft:oak_sign");
+    const hanging = try fixture.items.define("minecraft:oak_hanging_sign");
+    const id = struct {
+        fn of(name: []const u8) u16 {
+            return @intCast(game_data.registry.blockStateId(name).?);
+        }
+    }.of;
+    const at: chunks.Position = .{ .x = 1, .y = 65, .z = 1 };
+    const below: chunks.Position = .{ .x = 1, .y = 64, .z = 1 };
+    const above: chunks.Position = .{ .x = 1, .y = 66, .z = 1 };
+    const north: chunks.Position = .{ .x = 1, .y = 65, .z = 0 };
+    const west: chunks.Position = .{ .x = 0, .y = 65, .z = 1 };
+    const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
+    player.position = .{ .x = -0.5, .y = 65, .z = 1.5 };
+    player.rotation = .{ .yaw = 0, .pitch = 0 };
+    try fixture.players.rebuildIndexes();
+    const Case = struct { blocks: []const struct { chunks.Position, u16 }, clicked: chunks.Position, face: i32, item: inventories.Item, yaw: f32, expected: []const u8 };
+    const cases = [_]Case{
+        // Clicking the top of a solid block: it stands, turned to face the player.
+        .{ .blocks = &.{.{ below, stone }}, .clicked = below, .face = 1, .item = sign, .yaw = 0, .expected = "minecraft:oak_sign[rotation=8,waterlogged=false]" },
+        // Clicking the side of a solid block while looking at it: on the wall, facing away from it.
+        .{ .blocks = &.{.{ north, stone }}, .clicked = north, .face = 3, .item = sign, .yaw = 180, .expected = "minecraft:oak_wall_sign[facing=south,waterlogged=false]" },
+        // A carpet is no solid block, and there is no wall: nothing is placed.
+        .{ .blocks = &.{.{ below, id("minecraft:white_carpet") }}, .clicked = below, .face = 1, .item = sign, .yaw = 0, .expected = "minecraft:air" },
+        // Under a full bottom it hangs by its chains straight across the player's view.
+        .{ .blocks = &.{.{ above, stone }}, .clicked = above, .face = 0, .item = hanging, .yaw = 0, .expected = "minecraft:oak_hanging_sign[attached=false,rotation=8,waterlogged=false]" },
+        // Under a fence post, which is no full bottom, it hangs attached, turned to the player.
+        .{ .blocks = &.{.{ above, id("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]") }}, .clicked = above, .face = 0, .item = hanging, .yaw = 0, .expected = "minecraft:oak_hanging_sign[attached=true,rotation=8,waterlogged=false]" },
+        // Beside a full side, not along the clicked face: from the wall.
+        .{ .blocks = &.{.{ west, stone }}, .clicked = west, .face = 5, .item = hanging, .yaw = 0, .expected = "minecraft:oak_wall_hanging_sign[facing=north,waterlogged=false]" },
+    };
+    for (cases) |case| {
+        // What a sign stood on goes after the sign, so that none falls.
+        try fixture.world_blocks.set(world, &.{.{ .position = at, .state = 0 }}, .{});
+        for ([_]chunks.Position{ below, above, north, west }) |position| try fixture.world_blocks.set(world, &.{.{ .position = position, .state = 0 }}, .{});
+        for (case.blocks) |block| try fixture.world_blocks.set(world, &.{.{ .position = block[0], .state = block[1] }}, .{});
+        player.rotation.yaw = case.yaw;
+        try fixture.placeAgainst(case.clicked, case.face, case.item);
+        try std.testing.expectEqualStrings(case.expected, game_data.registry.blockStateName((try fixture.world_blocks.read(1, world, .{at}))[0]).?);
+    }
 }

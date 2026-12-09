@@ -37,6 +37,7 @@ const Ticks = @import("ticks").ticks.Ticks;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 const Candles = @import("vanilla_blocks").candles.Candles;
+const Signs = @import("vanilla_blocks").signs.Signs;
 const Cake = @import("vanilla_blocks").cake.Cake;
 const Campfires = @import("vanilla_containers").campfires.Campfires;
 const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
@@ -1968,6 +1969,77 @@ test "a candle that loses its support drops what stood in it and leaves the wate
     const stack = (try fixture.ownership.get(ItemEntities.slot(body))).stack.?;
     try std.testing.expectEqual(@as(u16, 3), stack.count);
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:blue_candle").?)), try fixture.items.kind(stack));
+}
+
+test "signs that lose their hold drop themselves and leave their water, and wall hanging signs never do" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/signs", .{directory.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
+    const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
+    defer fixture.service.deinit();
+    const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
+    const world_blocks = containers.deps.world_blocks;
+    const loot = try BlockLoot.init(arena.allocator(), .{}, .{
+        .loot = fixture.definitions.loot,
+        .mining = fixture.definitions.mining,
+        .levels = containers.deps.levels,
+        .world_blocks = world_blocks,
+        .inventories = fixture.ownership,
+        .items = fixture.items,
+        .dropped = fixture.dropped,
+        .experience = containers.deps.experience,
+    });
+    _ = try Signs.init(arena.allocator(), .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot });
+    for (fixture.players.records) |*record| record.protocol = selected[0].number;
+    const world = fixture.players.records[0].world;
+    const terrain = containers.deps.chunks;
+    const id = struct {
+        fn of(name: []const u8) u16 {
+            return @intCast(game_data.registry.blockStateId(name).?);
+        }
+    }.of;
+    const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
+    const Case = struct { sign: []const u8, holder: chunks.Position, left: []const u8, drops: usize };
+    const at: chunks.Position = .{ .x = 0, .y = 9, .z = 0 };
+    const cases = [_]Case{
+        .{ .sign = "minecraft:oak_sign[rotation=3,waterlogged=true]", .holder = .{ .x = 0, .y = 8, .z = 0 }, .left = "minecraft:water[level=0]", .drops = 1 },
+        // A wall sign facing south holds to the block north of it.
+        .{ .sign = "minecraft:birch_wall_sign[facing=south,waterlogged=false]", .holder = .{ .x = 0, .y = 9, .z = -1 }, .left = "minecraft:air", .drops = 2 },
+        .{ .sign = "minecraft:crimson_hanging_sign[attached=true,rotation=0,waterlogged=false]", .holder = .{ .x = 0, .y = 10, .z = 0 }, .left = "minecraft:air", .drops = 3 },
+        .{ .sign = "minecraft:oak_wall_hanging_sign[facing=north,waterlogged=false]", .holder = .{ .x = -1, .y = 9, .z = 0 }, .left = "minecraft:oak_wall_hanging_sign[facing=north,waterlogged=false]", .drops = 3 },
+    };
+    for (cases) |case| {
+        try terrain.setBlock(world, case.holder, stone);
+        try terrain.setBlock(world, at, id(case.sign));
+        try world_blocks.set(world, &.{.{ .position = case.holder, .state = 0 }}, .{});
+        try std.testing.expectEqualStrings(case.left, game_data.registry.blockStateName((try world_blocks.read(1, world, .{at}))[0]).?);
+        try std.testing.expectEqual(case.drops, fixture.dropped.count());
+    }
+    var rows = fixture.dropped.rows();
+    var names: [3][]const u8 = undefined;
+    for (&names) |*name| {
+        const row = (try rows.next()).?;
+        const body = (try fixture.dropped.deps.entities.getById(row.id)).?;
+        const stack = (try fixture.ownership.get(ItemEntities.slot(body))).stack.?;
+        name.* = game_data.registry.item_names[try fixture.items.kind(stack)];
+    }
+    // Wall signs drop the sign that placed them.
+    std.mem.sort([]const u8, &names, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    try std.testing.expectEqualStrings("minecraft:birch_sign", names[0]);
+    try std.testing.expectEqualStrings("minecraft:crimson_hanging_sign", names[1]);
+    try std.testing.expectEqualStrings("minecraft:oak_sign", names[2]);
 }
 
 test "a candle on an uneaten cake makes a candle cake, put out by hand on its candle, dropping it when bitten or off its floor" {

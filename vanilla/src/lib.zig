@@ -174,6 +174,7 @@ pub const Doors = @import("vanilla_blocks").doors.Doors;
 pub const Cake = @import("vanilla_blocks").cake.Cake;
 pub const Campfires = @import("vanilla_containers").campfires.Campfires;
 pub const Candles = @import("vanilla_blocks").candles.Candles;
+pub const Signs = @import("vanilla_blocks").signs.Signs;
 pub const Equipment = @import("vanilla_equipment").equipment.Equipment;
 pub const item = @import("vanilla_item_entities").item;
 pub const Flat = @import("vanilla_world").flat.Flat;
@@ -306,6 +307,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Cake, Cake.Configuration{}),
     lightning_rod.plugin.configured(Campfires, Campfires.Configuration{}),
     lightning_rod.plugin.configured(Candles, Candles.Configuration{}),
+    lightning_rod.plugin.configured(Signs, Signs.Configuration{}),
     lightning_rod.plugin.configured(Mining, Mining.Configuration{}),
     lightning_rod.plugin.configured(Placement, Placement.Configuration{}),
     lightning_rod.plugin.configured(Growth, Growth.Configuration{}),
