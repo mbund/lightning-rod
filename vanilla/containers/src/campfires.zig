@@ -4,7 +4,7 @@
 //!
 //! CampfireBlockEntity: four slots of food, each cooking for its recipe's time while the campfire
 //! burns and cooling two a tick while it is out, the cooked food dropped. Its slots are the
-//! block's inventory, and it ticks among the furnaces while it holds food (furnace.zig).
+//! block's inventory, and it ticks among the other block entities while it holds food.
 
 const std = @import("std");
 const game_data = @import("game_data");
@@ -17,7 +17,13 @@ const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const placement = @import("vanilla_blocks").placement;
+const storage = @import("storage");
+const records = @import("records");
+const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
+const CampfireRecipes = @import("campfire_recipes.zig").CampfireRecipes;
 const containers = @import("containers.zig");
+const Containers = containers.Containers;
+const Key = containers.Key;
 
 const assert = std.debug.assert;
 
@@ -143,18 +149,15 @@ fn tagName(writer: *std.Io.Writer, tag: u8, name: []const u8) !void {
 
 /// CampfireBlockEntity.cookTick while lit, else cooldownTick: the slots after, food that is done
 /// dropped as it finishes, slot by slot.
-pub fn advance(self: *containers.Containers, key: containers.Key, state: *State, lit: bool, contents: [slots]inventories.Contents) ![slots]?inventories.Stack {
-    var next: [slots]?inventories.Stack = undefined;
-    for (contents, &next) |value, *stack| stack.* = value.stack;
+fn advance(self: *Campfires, key: Key, state: *State, lit: bool, next: *[slots]?inventories.Stack) !void {
     if (!lit) {
         for (&state.progress, state.time) |*progress, time| if (progress.* > 0) {
             progress.* = @min(progress.* -| 2, time);
         };
-        return next;
+        return;
     }
-    const corner: [3]f64 = .{ @floatFromInt(key.position.x), @floatFromInt(key.position.y), @floatFromInt(key.position.z) };
     const items = self.deps.inventory.deps.items;
-    for (&next, &state.progress, state.time) |*stack, *progress, time| {
+    for (next, &state.progress, state.time) |*stack, *progress, time| {
         const food = stack.* orelse continue;
         // Food goes in with its recipe's time, never 0, and leaves once its progress reaches it.
         assert(time > 0 and progress.* < time);
@@ -165,10 +168,9 @@ pub fn advance(self: *containers.Containers, key: containers.Key, state: *State,
             .item = recipe.item_id orelse try item_data.define(self.deps.inventories, recipe.output, recipe.components),
             .count = recipe.count,
         } else food;
-        try self.dropStacks(key.world, corner, &.{cooked});
+        try self.deps.containers.dropStacks(key.world, key.corner(), &.{cooked});
         stack.* = null;
     }
-    return next;
 }
 
 pub const Campfires = struct {
@@ -179,22 +181,92 @@ pub const Campfires = struct {
         world_blocks: *WorldBlocks,
         players: *Players,
         player_states: *PlayerStates,
-        containers: *containers.Containers,
+        containers: *Containers,
+        campfire_recipes: *CampfireRecipes,
+        inventory: *PlayerInventory,
+        inventories: *inventories.Inventories,
         held_items: *HeldItems,
+        storage: storage.Space,
+        record_workspaces: *records.Workspaces,
     };
 
     deps: Dependencies,
+    kind: Containers.KindId,
     layout: Layout,
     hay_block: u16,
+    /// Campfires with food, by place.
+    table: records.Table,
 
-    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Campfires {
+    pub fn allocate(allocator: std.mem.Allocator, deps: Dependencies) !*Campfires {
         const self = try allocator.create(Campfires);
-        self.* = .{ .deps = deps, .layout = try .init(), .hay_block = game_data.registry.block_state_to_block[@intCast(game_data.registry.blockStateId("minecraft:hay_block[axis=y]").?)] };
+        self.* = .{
+            .deps = deps,
+            .kind = undefined,
+            .layout = try .init(),
+            .hay_block = game_data.registry.block_state_to_block[@intCast(game_data.registry.blockStateId("minecraft:hay_block[axis=y]").?)],
+            .table = .{ .space = deps.storage, .root_offset = 8, .resources = deps.record_workspaces.resources },
+        };
+        self.kind = try deps.containers.register(.{
+            .name = id,
+            .context = self,
+            .ticker = .{ .slots = slots, .accepts = accepts, .tick = tickOne, .changed = changed, .forget = forget },
+        });
         for (self.layout.first) |first| {
             try deps.actions.register(BlockActions.Handler.init(self, first, first + 31, apply));
-            for (first..first + 32) |state| try deps.world_blocks.on(.shape, &.{@intCast(state)}, .init(Campfires, self, shape));
+            for (first..first + 32) |state| {
+                try deps.world_blocks.on(.shape, &.{@intCast(state)}, .init(Campfires, self, shape));
+                try deps.world_blocks.on(.block_entity_removed, &.{@intCast(state)}, .init(Campfires, self, removed));
+            }
         }
         return self;
+    }
+
+    /// Campfires with food tick again where they were, in the order their records come back.
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Campfires {
+        const self = try allocate(allocator, deps);
+        self.table.directory = try directory(deps.storage);
+        var after: [16]u8 = undefined;
+        var cursor: records.ScanCursor = .{ .after = &after };
+        var keys: [16][16]u8 = undefined;
+        var values: [16][encoded_bytes]u8 = undefined;
+        var entries: [16]records.ScanEntry = undefined;
+        for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
+        while (true) {
+            const batch = try self.table.scan(&cursor, &entries);
+            for (entries[0..batch.count]) |entry| {
+                const key = try Key.decode(entry.key[0..entry.key_len]);
+                const state = try State.decode(entry.value[0..entry.value_len]);
+                assert(deps.containers.ticking(key) == null);
+                _ = try deps.containers.start(self.kind, key, std.mem.asBytes(&state)) orelse return error.CampfireMemory;
+            }
+            if (!batch.more) break;
+        }
+        return self;
+    }
+
+    /// The page holding the table's root, made on first use.
+    pub fn directory(space: storage.Space) !storage.PageId {
+        const magic = "LRCAMP01";
+        const root = try space.getRoot() orelse blk: {
+            var allocated: [1]storage.PageId = undefined;
+            try space.allocatePages(&allocated);
+            var page: storage.Page = @splat(0);
+            @memcpy(page[0..8], magic);
+            try space.writePages(&.{.{ .id = allocated[0], .source = &page }});
+            try space.setRoot(allocated[0]);
+            break :blk allocated[0];
+        };
+        var header: [8]u8 = undefined;
+        try space.readPages(&.{.{ .id = root, .destination = &header }});
+        if (!std.mem.eql(u8, &header, magic)) return error.CorruptCampfire;
+        return root;
+    }
+
+    /// A campfire's counters, if it holds food.
+    pub fn campfireState(self: *Campfires, key: Key) ?State {
+        const resident = self.deps.containers.ticking(key) orelse return null;
+        if (resident.kind != self.kind) return null;
+        return Containers.stateOf(State, &resident.state).*;
     }
 
     /// CampfireBlock.isSmokeSource.
@@ -236,29 +308,36 @@ pub const Campfires = struct {
         const hit = request.hit orelse return .pass;
         const food = request.held orelse return .pass;
         if (self.deps.player_states.of(request.player).gamemode == .spectator) return .pass;
-        const owner = self.deps.containers.deps;
-        const recipe = owner.campfire_recipes.table.recipes[try owner.inventory.deps.items.kind(food)] orelse return .pass;
-        const key: containers.Key = .{ .world = request.player.world, .position = request.position };
+        const items = self.deps.inventory.deps.items;
+        const recipe = self.deps.campfire_recipes.table.recipes[try items.kind(food)] orelse return .pass;
+        const key: Key = .{ .world = request.player.world, .position = request.position };
         var at: [slots]inventories.Slot = undefined;
         var contents: [slots]inventories.Contents = undefined;
         for (&at, 0..) |*slot, index| slot.* = .{ .owner = key.owner(), .index = @intCast(index) };
-        try owner.inventories.getMany(&at, &contents);
+        try self.deps.inventories.getMany(&at, &contents);
         const free = for (contents, 0..) |value, index| {
             if (value.stack == null) break index;
         } else return .applied;
-        const state = (try self.deps.containers.campfire(key)) orelse return .denied;
+        const empty: State = .{};
+        const resident = (try self.deps.containers.start(self.kind, key, std.mem.asBytes(&empty))) orelse return .denied;
+        const state = Containers.stateOf(State, &resident.state);
         state.time[free] = recipe.ticks;
         state.progress[free] = 0;
-        const committed = try owner.inventories.set(at[free], contents[free].revision, .{ .item = food.item, .count = 1 });
+        const committed = try self.deps.inventories.set(at[free], contents[free].revision, .{ .item = food.item, .count = 1 });
         assert(committed);
         // CampfireBlockEntity.markUpdated: clients see the food.
         var stacks: [slots]?inventories.Stack = undefined;
         for (&stacks, contents) |*stack, value| stack.* = value.stack;
         stacks[free] = .{ .item = food.item, .count = 1 };
-        var tag: [data_max]u8 = undefined;
-        try self.deps.world_blocks.setData(key.world, &.{.{ .position = key.position, .bytes = try updateTag(&tag, owner.inventory.deps.items, stacks) }});
+        try self.tell(key, &stacks);
         try self.deps.held_items.consume(request.player, if (hit.hand == 0) .main else .off);
         return .applied;
+    }
+
+    /// CampfireBlockEntity.sendBlockUpdated: what lies on it, as clients are told.
+    fn tell(self: *Campfires, key: Key, stacks: *const [slots]?inventories.Stack) !void {
+        var tag: [data_max]u8 = undefined;
+        try self.deps.world_blocks.setData(key.world, &.{.{ .position = key.position, .bytes = try updateTag(&tag, self.deps.inventory.deps.items, stacks.*) }});
     }
 
     /// CampfireBlock.updateShape: the signal fire follows the block below.
@@ -272,6 +351,63 @@ pub const Campfires = struct {
         var flags = reaction.flags;
         flags.suppress_drops = false;
         try self.deps.world_blocks.setLimited(reaction.world, &.{.{ .position = reaction.position, .state = self.layout.stateOf(self.layout.kindOf(reaction.state).?, properties) }}, flags, reaction.limit);
+    }
+
+    /// CampfireBlockEntity.preRemoveSideEffects drops its food, unless the set skips block
+    /// entities, and removeBlockEntity forgets the rest.
+    fn removed(self: *Campfires, reaction: reactions.Reaction) !void {
+        const key: Key = .{ .world = reaction.world, .position = reaction.position };
+        if (reaction.flags.skip_block_entity) {
+            var contents: [slots]inventories.Contents = undefined;
+            try self.deps.containers.empty(key.owner(), &contents);
+        } else try self.deps.containers.dropContents(key.world, key.corner(), key.owner(), slots);
+        try self.deps.containers.stop(key);
+    }
+
+    fn accepts(context: *anyopaque, state: u16) bool {
+        const self: *Campfires = @ptrCast(@alignCast(context));
+        return self.layout.kindOf(state) != null;
+    }
+
+    fn tickOne(context: *anyopaque, tick: *Containers.Tick) !bool {
+        const self: *Campfires = @ptrCast(@alignCast(context));
+        const next = tick.next[0..slots];
+        try advance(self, tick.key, Containers.stateOf(State, tick.state), self.layout.propertiesOf(tick.block).lit, next);
+        for (next) |stack| if (stack != null) return true;
+        return false;
+    }
+
+    /// Food that changed, as cookTick's sendBlockUpdated tells clients.
+    fn changed(context: *anyopaque, key: Key, stacks: []const ?inventories.Stack) !void {
+        const self: *Campfires = @ptrCast(@alignCast(context));
+        try self.tell(key, stacks[0..slots]);
+    }
+
+    fn forget(context: *anyopaque, key: Key) !void {
+        const self: *Campfires = @ptrCast(@alignCast(context));
+        var encoded = key.encode();
+        try self.table.put(&encoded, null);
+    }
+
+    pub fn checkpoint(self: *Campfires, _: storage.Space) !void {
+        var keys: [records.Table.write_batch_size][16]u8 = undefined;
+        var values: [records.Table.write_batch_size][encoded_bytes]u8 = undefined;
+        var writes: [records.Table.write_batch_size]records.Write = undefined;
+        var count: usize = 0;
+        errdefer self.deps.storage.fail();
+        const list = &self.deps.containers.active;
+        for (0..list.len) |index| {
+            const entry = list.at(index);
+            if (entry.gone or entry.kind != self.kind) continue;
+            keys[count] = entry.key.encode();
+            writes[count] = .{ .key = &keys[count], .value = Containers.stateOf(State, &entry.state).encode(&values[count]) };
+            count += 1;
+            if (count == writes.len) {
+                try self.table.putBatch(writes[0..count]);
+                count = 0;
+            }
+        }
+        if (count != 0) try self.table.putBatch(writes[0..count]);
     }
 };
 

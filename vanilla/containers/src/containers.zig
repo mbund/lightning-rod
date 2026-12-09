@@ -1,37 +1,24 @@
-const fuel = @import("vanilla_crafting").fuel;
-const Blocks = @import("vanilla_content").blocks.Blocks;
-const Furnaces = @import("vanilla_crafting").furnaces.Furnaces;
-const CampfireRecipes = @import("campfire_recipes.zig").CampfireRecipes;
+//! Containers: what block entities and entities hold, the menus players open on them, and the
+//! block entities that tick. It knows no kind. Each kind registers itself (chests, furnaces,
+//! crafting tables, campfires): the menu it opens, which follows its rules, and how it ticks. The
+//! kind places its blocks, opens its menus and reacts as its blocks go.
+const std = @import("std");
 const recipes = @import("vanilla_crafting").recipes;
 const recipe_placement = @import("vanilla_crafting").recipe_placement;
-const std = @import("std");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
-const Event = @import("world_blocks").block_events.Event;
-const reactions = @import("world_blocks").reactions;
-const ticks = @import("ticks").ticks;
 const lightning_rod = @import("lightning_rod");
-const storage = @import("storage");
-const records = @import("records");
 const chunks = @import("chunks");
 const inventories = @import("inventories");
 const sessions = @import("sessions");
 const packets = @import("minecraft_packets");
 const minecraft = @import("minecraft_model");
-const game_data = @import("game_data");
 const wire = @import("wire_1_21_5");
 const Domains = @import("domains").domains.Domains;
 const Players = @import("players").players.Players;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
-const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
-const placement = @import("vanilla_blocks").placement;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const menu_click = @import("vanilla_inventory").menu_click;
-const blocks = @import("vanilla_content").container_blocks;
-const furnace = @import("furnace.zig");
-const campfires = @import("campfires.zig");
-const metrics = @import("metrics");
-const Experience = @import("vanilla_survival").experience.Experience;
 const Levels = @import("vanilla_bodies").levels.Levels;
 
 const assert = std.debug.assert;
@@ -73,45 +60,117 @@ pub const Key = struct {
         uuid[8] = (uuid[8] & 63) | 0x80;
         return std.mem.readInt(u128, &uuid, .big);
     }
-};
 
-const chest_block = game_data.registry.block_state_to_block[game_data.registry.block_chest_default_state];
+    /// The block's lower corner.
+    pub fn corner(self: Key) [3]f64 {
+        return .{ @floatFromInt(self.position.x), @floatFromInt(self.position.y), @floatFromInt(self.position.z) };
+    }
+};
 
 pub const Containers = struct {
     pub const id = "minecraft:containers";
     pub const minimum_inventory_cache_slots = menu_click.maximum_slots;
-    /// Slots a chest holds, the most a container holds.
+    /// Slots a chest holds, the most one owner's part of a menu shows.
     pub const chest_slots = 27;
-    const furnace_slots = 3;
+    /// The most a ticking block entity keeps between ticks: a lit furnace's counters, recipe and
+    /// source. A kind's state is checked against it where the kind reads it.
+    pub const state_bytes = 64;
+    /// ContainerData values a menu shows: a furnace's four, the most of the kinds here.
+    pub const property_slots = 4;
+    /// Block entities ticked together, their slots read and written at once.
+    const batch_size = 32;
     pub const Configuration = struct {
-        /// Memory lit furnaces live in, an owner's budget (about 600 a page of 64 KB): past it a
-        /// furnace being lit waits, its menu refusing the move, until another goes out.
-        furnace_memory: usize = 4 * 1024 * 1024,
-        reward_records: usize = 64,
+        /// Memory ticking block entities live in, an owner's budget (about 600 a page of 64 KB):
+        /// past it one that would begin ticking waits, its menu refusing the move, until another
+        /// stops.
+        ticking_memory: usize = 4 * 1024 * 1024,
     };
     pub const Pages = lightning_rod.system.Pages(64 * 1024);
     pub const Dependencies = struct {
-        definitions: *Blocks,
-        furnaces: *Furnaces,
-        campfire_recipes: *CampfireRecipes,
-        experience: *Experience,
-        metrics: *metrics.Registry,
         players: *Players,
         domains: *Domains,
         player_states: *PlayerStates,
         inventory: *PlayerInventory,
         inventories: *inventories.Inventories,
-        chunks: *chunks.Chunks,
         world_blocks: *WorldBlocks,
-        ticks: *ticks.Ticks,
-        actions: *BlockActions,
         dropped: *ItemEntities,
         levels: *Levels,
         sessions: *sessions.Service,
         packets: *packets.Packets,
-        storage: storage.Space,
-        record_workspaces: *records.Workspaces,
     };
+
+    /// A registered kind, by the order kinds registered.
+    pub const KindId = u8;
+
+    /// A kind of container: the menu it opens, how it ticks, or both.
+    pub const Kind = struct {
+        name: []const u8,
+        context: *anyopaque,
+        menu: ?Menu = null,
+        ticker: ?Ticker = null,
+    };
+
+    /// An AbstractContainerMenu subclass: what its slots do and what a change to them sets off.
+    pub const Menu = struct {
+        rules: menu_click.Rules,
+        /// Where a container slot is in the store, null for the view's owners, 27 slots each.
+        slot: ?*const fn (context: *anyopaque, view: *const View, player: u128, at: usize) inventories.Slot = null,
+        /// ContainerData: what the screen shows besides its slots, as each value changes.
+        properties: ?*const fn (context: *anyopaque, key: Key) [property_slots]u32 = null,
+        /// A click's or a placed recipe's result, before it is kept: false refuses it, and it may
+        /// change what goes in.
+        prepare: ?*const fn (context: *anyopaque, change: *Change) anyerror!bool = null,
+        /// What follows a change that was kept.
+        commit: ?*const fn (context: *anyopaque, change: *const Change) anyerror!void = null,
+        opened: ?*const fn (context: *anyopaque, view: *const View) anyerror!void = null,
+        closed: ?*const fn (context: *anyopaque, view: *const View) anyerror!void = null,
+        /// What the recipe book places in it.
+        book: ?Book = null,
+    };
+
+    /// The recipes of a station, placed in the slots of its grid.
+    pub const Book = struct { station: u32, grid: []const usize, width: u8 };
+
+    /// A menu's slots as a click or a placed recipe leaves them.
+    pub const Change = struct {
+        view: *const View,
+        player: u128,
+        position: [3]f64,
+        before: []const inventories.Contents,
+        next: []?inventories.Stack,
+    };
+
+    /// A block entity that ticks: TickingBlockEntity.
+    pub const Ticker = struct {
+        /// The slots of its block's inventory a tick reads.
+        slots: u8,
+        /// Whether a state is still its block, else it stops.
+        accepts: *const fn (context: *anyopaque, state: u16) bool,
+        /// One tick: false once it has nothing left to do.
+        tick: *const fn (context: *anyopaque, tick: *Tick) anyerror!bool,
+        /// After its tick's slots are written, those of one whose slots changed.
+        changed: ?*const fn (context: *anyopaque, key: Key, stacks: []const ?inventories.Stack) anyerror!void = null,
+        /// It stopped ticking: its record goes.
+        forget: *const fn (context: *anyopaque, key: Key) anyerror!void,
+    };
+
+    /// One block entity's tick.
+    pub const Tick = struct {
+        key: Key,
+        block: u16,
+        state: *align(8) [state_bytes]u8,
+        contents: []const inventories.Contents,
+        next: []?inventories.Stack,
+        /// The state its block takes once the tick's slots are written.
+        block_after: ?u16 = null,
+    };
+
+    /// A ticking kind's state, as it keeps it.
+    pub fn stateOf(comptime State: type, bytes: *align(8) [state_bytes]u8) *State {
+        comptime assert(@sizeOf(State) <= state_bytes and @alignOf(State) <= 8);
+        return @ptrCast(bytes);
+    }
+
     /// A container an entity carries, as a chest boat's chest: whose slots it holds, what the
     /// menu is called, and whether a player may still use it, as ContainerEntity asks the entity.
     pub const EntityContainer = struct {
@@ -138,13 +197,30 @@ pub const Containers = struct {
         }
     };
 
+    /// A menu a kind opens for a player.
+    pub const Opening = struct {
+        kind: KindId,
+        key: Key,
+        /// The minecraft:menu entry the client draws.
+        screen: []const u8,
+        /// The translation key that titles it.
+        title: []const u8,
+        container_slots: u8,
+        /// Whose slots it shows, 27 each in order, none for slots of the player's own.
+        owners: []const u128 = &.{},
+        partner: ?chunks.Position = null,
+        entity: ?EntityContainer = null,
+    };
+
     pub const View = struct {
         generation: u32 = 0,
         life: u32 = 0,
         window: i32 = 0,
         revision: i32 = 0,
-        kind: blocks.Kind = .chest,
+        kind: KindId = 0,
         key: Key = undefined,
+        screen: []const u8 = "",
+        title: []const u8 = "",
         /// The entity whose container is open, when it is not a block's.
         entity: ?EntityContainer = null,
         partner: ?chunks.Position = null,
@@ -159,215 +235,127 @@ pub const Containers = struct {
         presentation: u64 = 0,
         preview: ?inventories.Stack = null,
         revisions: [menu_click.maximum_slots]u64 = @splat(std.math.maxInt(u64)),
-        properties: [4]i32 = @splat(-1),
+        properties: [property_slots]i32 = @splat(-1),
     };
     const Watch = struct { owner: u128 = 0, slots: [54]u16 = undefined, dirty: u64 = 0, users: usize = 0 };
 
-    /// A block entity with work to do: a lit furnace or a campfire with food, in the order they
-    /// began, as vanilla's block entity tickers are. One done stays where it is until the tick's
-    /// end closes the gap.
-    pub const Resident = struct { key: Key, state: Ticking, gone: bool = false };
-    pub const Ticking = union(enum) { furnace: furnace.State, campfire: campfires.State };
+    /// A block entity with work to do, in the order they began, as vanilla's block entity tickers
+    /// are. One done stays where it is until the tick's end closes the gap.
+    pub const Resident = struct { key: Key, kind: KindId, gone: bool = false, state: [state_bytes]u8 align(8) };
 
     allocator: std.mem.Allocator,
-    /// The furnace item, which the book shows furnace recipes made at.
-    furnace_station: u32,
-    content_memory: std.heap.ArenaAllocator,
     deps: Dependencies,
-    /// Reads block sections from the simulation budget, at most 32 at once.
-    states: blocks.States,
-    table: records.Table,
-    rewards: records.Cache,
-    reward_amounts: []i32,
-    reward_ids: [][32]u8,
-    /// The rewards by the id each name hashes to.
-    reward_index: lightning_rod.system.Lookup([32]u8) = .{},
-    reward_epoch: u64 = 0,
-    furnace_pool: Pages.Pool,
+    kinds: std.ArrayList(Kind) = .empty,
+    /// ChestMenu for what entities carry, a chest of 27 slots without a lid.
+    rows: KindId = undefined,
+    ticking_pool: Pages.Pool,
     active: Pages.Array(Resident),
-    /// Lit furnaces, not counting those gone out this tick.
+    /// Ticking block entities, not counting those stopped this tick.
     active_count: usize = 0,
-    /// Where each lit furnace is in `active`, by its place.
+    /// Where each ticking block entity is in `active`, by its place.
     active_index: lightning_rod.system.Sorted(Pages, u128, u32),
+    /// The most slots a ticking kind reads, and room for a batch of them.
+    tick_stride: usize = 0,
+    tick_slots: []inventories.Slot = &.{},
+    tick_contents: []inventories.Contents = &.{},
+    tick_next: []?inventories.Stack = &.{},
+    tick_edits: []inventories.Edit = &.{},
     views: []View,
     opened: lightning_rod.system.IndexSet,
     watches: []Watch,
-    chest_tick: ticks.Kind = undefined,
-    campfire_layout: campfires.Layout,
     observer: *inventories.Inventories.Observer,
-    furnace_menu: furnace.Menu,
 
-    fn fuelProperties(self: *Containers, key: Key, stacks: [3]?inventories.Stack) !fuel.Properties {
-        self.deps.inventory.scratch.reset();
-        return self.deps.furnaces.fuelProperties(self.deps.inventory.deps.items, .{
-            .phase = .burn,
-            .location = .{ .world = key.world, .position = .{ .x = key.position.x, .y = key.position.y, .z = key.position.z } },
-            .stacks = stacks,
-        }, &self.deps.inventory.scratch);
-    }
-
-    fn definitionsChanged(self: *Containers) !void {
-        for (self.deps.furnaces.table.fuels) |properties| {
-            if (properties.callback != null and self.deps.inventories.items.entries.len < fuel.minimum_cache_items) return error.InventoryCacheTooSmall;
-        }
-        for (self.deps.furnaces.table.recipes) |entry| if (entry) |recipe| try PlayerInventory.validateResult(self.deps.inventory.deps.items, self.deps.inventories, .{ .kind = recipe.output, .count = recipe.count, .components = recipe.components });
-        var memory = std.heap.ArenaAllocator.init(self.allocator);
-        errdefer memory.deinit();
-        const allocator = memory.allocator();
-        const amounts = try allocator.alloc(i32, self.deps.furnaces.table.cooking_names.len + 1);
-        const ids = try allocator.alloc([32]u8, self.deps.furnaces.table.cooking_names.len);
-        var index = try lightning_rod.system.Lookup([32]u8).init(allocator, ids.len);
-        for (self.deps.furnaces.table.cooking_names, ids, 0..) |name, *identity, at| {
-            std.crypto.hash.Blake3.hash(name, identity, .{});
-            index.put(identity.*, @intCast(at));
-        }
-        try index.seal();
-        self.content_memory.deinit();
-        self.content_memory = memory;
-        self.reward_amounts = amounts;
-        self.reward_ids = ids;
-        self.reward_index = index;
-    }
-
-    pub fn allocate(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Containers {
-        if (config.furnace_memory < 2 * Pages.page_bytes or config.reward_records == 0) return error.InvalidConfiguration;
+    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Containers {
+        if (config.ticking_memory < 2 * Pages.page_bytes) return error.InvalidConfiguration;
         assert(deps.inventories.cache.entries.len >= minimum_inventory_cache_slots);
         if (deps.inventories.cache.entries.len < minimum_inventory_cache_slots) return error.InventoryCacheTooSmall;
         const self = try allocator.create(Containers);
         self.* = .{
             .allocator = allocator,
-            .furnace_station = @intCast(game_data.registry.itemId("minecraft:furnace") orelse return error.UnknownItem),
-            .content_memory = .init(allocator),
             .deps = deps,
-            .states = try .init(),
-            .table = .{ .space = deps.storage, .root_offset = 8, .resources = deps.record_workspaces.resources },
-            .rewards = try records.Cache.init(allocator, io, .{ .space = deps.storage, .root_offset = 16, .resources = deps.record_workspaces.resources }, .{
-                .slots = config.reward_records,
-                .key_bytes = 48,
-                .value_bytes = 16,
-                .scan_batch = 16,
-                .metrics = deps.metrics,
-                .metrics_namespace = "containers.rewards",
-            }),
-            .reward_amounts = &.{},
-            .reward_ids = &.{},
-            .furnace_pool = undefined,
-            .campfire_layout = try .init(),
+            .ticking_pool = undefined,
             .active = undefined,
             .active_index = undefined,
             .views = try allocator.alloc(View, deps.players.records.len),
             .opened = try lightning_rod.system.IndexSet.init(allocator, deps.players.records.len),
             .watches = try allocator.alloc(Watch, try std.math.mul(usize, deps.players.records.len, 3)),
             .observer = try deps.inventories.observe(allocator, try std.math.mul(usize, deps.players.records.len, 3)),
-            .furnace_menu = .{ .furnaces = deps.furnaces },
         };
-        try self.definitionsChanged();
-        try deps.furnaces.registry.onChange(self, definitionsChanged);
         @memset(self.views, .{});
         @memset(self.watches, .{});
-        self.furnace_pool = try .init(allocator, config.furnace_memory);
-        self.active = try .init(allocator, &self.furnace_pool);
-        self.active_index = try .init(allocator, &self.furnace_pool);
-        self.chest_tick = try deps.ticks.register("minecraft:chest", .block, .init(Containers, self, recheckOpeners));
-        try deps.world_blocks.onEvent(chest_block, .init(Containers, self, lidMoved));
-        for ([_]u16{ self.states.chests[0][0][0], self.states.furnaces[0][0], self.states.crafting }) |state| {
-            const block = game_data.registry.blocks[game_data.registry.block_state_to_block[state]];
-            try deps.actions.register(BlockActions.Handler.init(self, @intCast(block.min_state), @intCast(block.max_state), applyBlock));
-        }
-        var chests: [self.states.chest_info.len]u16 = undefined;
-        for (&chests, 0..) |*state, at| state.* = self.states.chest_minimum + @as(u16, @intCast(at));
-        var furnaces: [self.states.furnace_info.len]u16 = undefined;
-        for (&furnaces, 0..) |*state, at| state.* = self.states.furnace_minimum + @as(u16, @intCast(at));
-        for ([_][]const u16{ &chests, &furnaces, &.{self.states.crafting} }) |states| try deps.world_blocks.on(.block_entity_removed, states, .init(Containers, self, blockEntityRemoved));
-        for (self.campfire_layout.first) |first| for (first..first + 32) |state| try deps.world_blocks.on(.block_entity_removed, &.{@intCast(state)}, .init(Containers, self, blockEntityRemoved));
-        try deps.world_blocks.on(.shape, &chests, .init(Containers, self, chestShape));
+        self.ticking_pool = try .init(allocator, config.ticking_memory);
+        self.active = try .init(allocator, &self.ticking_pool);
+        self.active_index = try .init(allocator, &self.ticking_pool);
+        self.rows = try self.register(.{ .name = "lightning-rod:entity_container", .context = self, .menu = .{ .rules = menu_click.container_rules } });
         return self;
     }
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*Containers {
-        const self = try allocate(allocator, io, config, deps);
-        const persisted = try Persistence.init(deps.storage, deps.record_workspaces);
-        self.table.directory = persisted.states.directory;
-        self.rewards.backend.directory = persisted.rewards.directory;
-        var after: [16]u8 = undefined;
-        var cursor: records.ScanCursor = .{ .after = &after };
-        var keys: [16][16]u8 = undefined;
-        var values: [16][furnace.encoded_bytes]u8 = undefined;
-        var entries: [16]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-        while (true) {
-            const batch = try self.table.scan(&cursor, &entries);
-            for (entries[0..batch.count]) |entry| {
-                const key = try Key.decode(entry.key[0..entry.key_len]);
-                const bytes = entry.value[0..entry.value_len];
-                const value: Ticking = if (bytes.len > 0 and bytes[0] == 4) .{ .campfire = try campfires.State.decode(bytes) } else .{ .furnace = try furnace.State.decode(bytes) };
-                assert(self.active_index.get(key.place()) == null);
-                if (!try self.admit(key, value)) return error.FurnaceMemory;
+    /// A kind's menu and ticker, from now on. Its id names it in what it opens and starts.
+    pub fn register(self: *Containers, kind: Kind) !KindId {
+        if (self.kinds.items.len > std.math.maxInt(KindId)) return error.TooManyContainerKinds;
+        for (self.kinds.items) |existing| if (std.mem.eql(u8, existing.name, kind.name)) return error.DuplicateContainerKind;
+        if (kind.ticker) |ticker| {
+            if (ticker.slots == 0 or ticker.slots > chest_slots) return error.InvalidContainerKind;
+            if (self.deps.inventories.cache.entries.len < ticker.slots) return error.InventoryCacheTooSmall;
+            if (ticker.slots > self.tick_stride) {
+                const length = batch_size * @as(usize, ticker.slots);
+                self.tick_slots = try self.allocator.realloc(self.tick_slots, length);
+                self.tick_contents = try self.allocator.realloc(self.tick_contents, length);
+                self.tick_next = try self.allocator.realloc(self.tick_next, length);
+                self.tick_edits = try self.allocator.realloc(self.tick_edits, length);
+                self.tick_stride = ticker.slots;
             }
-            if (!batch.more) break;
         }
-        return self;
+        try self.kinds.append(self.allocator, kind);
+        return @intCast(self.kinds.items.len - 1);
     }
 
     pub fn slot(world: u32, position: chunks.Position, index: u16) inventories.Slot {
-        assert(index < 27);
+        assert(index < chest_slots);
         return .{ .owner = (Key{ .world = world, .position = position }).owner(), .index = index };
     }
 
-    pub fn furnaceState(self: *const Containers, world: u32, position: chunks.Position) furnace.State {
-        const key: Key = .{ .world = world, .position = position };
-        const index = @constCast(&self.active_index).get(key.place()) orelse return .{};
-        return switch (self.active.at(index.*).state) {
-            .furnace => |state| state,
-            .campfire => .{},
-        };
+    /// Whether memory holds one more ticking block entity, its place and its entry in the index.
+    pub fn room(self: *const Containers) bool {
+        return self.ticking_pool.freeCount() >= 2;
     }
 
-    pub fn isLit(self: *Containers, key: Key) bool {
-        return self.active_index.get(key.place()) != null;
+    /// A block entity's state, as its kind keeps it, if it ticks.
+    pub fn ticking(self: *Containers, key: Key) ?*Resident {
+        const index = self.active_index.get(key.place()) orelse return null;
+        return self.active.at(index.*);
     }
 
-    /// Whether memory holds one more lit furnace, its place and its entry in the index.
-    fn furnaceRoom(self: *const Containers) bool {
-        return self.furnace_pool.freeCount() >= 2;
-    }
-
-    /// Lights a furnace at the end of the list, false when memory holds no more.
-    pub fn activate(self: *Containers, key: Key) !bool {
-        return self.admit(key, .{ .furnace = .{ .active = true } });
-    }
-
-    /// A campfire's counters, which tick from now on if they did not, null when memory holds no
-    /// more.
-    pub fn campfire(self: *Containers, key: Key) !?*campfires.State {
-        if (!try self.admit(key, .{ .campfire = .{} })) return null;
-        return &self.active.at(self.active_index.get(key.place()).?.*).state.campfire;
-    }
-
-    /// A block entity starts ticking at the end of the list, false when memory holds no more.
-    fn admit(self: *Containers, key: Key, state: Ticking) !bool {
-        if (self.active_index.get(key.place())) |index| {
-            assert(std.meta.activeTag(self.active.at(index.*).state) == std.meta.activeTag(state));
-            return true;
+    /// A block entity ticks from now on, at the end of the list, with `state`, unless it already
+    /// does. Null when memory holds no more.
+    pub fn start(self: *Containers, kind: KindId, key: Key, state: []const u8) !?*Resident {
+        assert(self.kinds.items[kind].ticker != null and state.len <= state_bytes);
+        if (self.ticking(key)) |resident| {
+            assert(resident.kind == kind);
+            return resident;
         }
-        if (!self.furnaceRoom()) return false;
-        const index = try self.active.append(.{ .key = key, .state = state });
+        if (!self.room()) return null;
+        var resident: Resident = .{ .key = key, .kind = kind, .state = @splat(0) };
+        @memcpy(resident.state[0..state.len], state);
+        const index = try self.active.append(resident);
         assert(try self.active_index.add(key.place(), @intCast(index)));
         self.active_count += 1;
-        return true;
+        return self.active.at(index);
     }
 
-    /// A furnace goes out, or a campfire runs out of food: its record goes, and its place in the list once the tick ends.
-    pub fn deactivate(self: *Containers, key: Key) !void {
+    /// A block entity stops ticking: its kind forgets its record, and its place in the list goes
+    /// once the tick ends.
+    pub fn stop(self: *Containers, key: Key) !void {
         const index = self.active_index.remove(key.place()) orelse return;
-        self.active.at(index).gone = true;
+        const resident = self.active.at(index);
+        resident.gone = true;
         self.active_count -= 1;
-        var encoded = key.encode();
-        try self.table.put(&encoded, null);
+        const kind = self.kinds.items[resident.kind];
+        try kind.ticker.?.forget(kind.context, key);
     }
 
-    /// Closes the gaps furnaces gone out left, the rest keeping their order.
-    pub fn compactFurnaces(self: *Containers) void {
+    /// Closes the gaps those stopped left, the rest keeping their order.
+    pub fn compact(self: *Containers) void {
         if (self.active_count == self.active.len) return;
         var kept: usize = 0;
         for (0..self.active.len) |index| {
@@ -383,105 +371,82 @@ pub const Containers = struct {
         self.active.shrink(kept);
     }
 
-    pub const Reward = struct {
-        amounts: []const i32,
-        random: std.Random.Xoshiro256,
-        epoch: u64,
-    };
-
-    pub fn recordRecipe(self: *Containers, key: Key, recipe: u32) !void {
-        try self.recordCooking(key, recipe, null);
-    }
-
-    pub fn recordCooking(self: *Containers, key: Key, recipe: u32, experience: ?f32) !void {
-        assert(recipe < self.reward_ids.len);
-        var encoded: [48]u8 = undefined;
-        @memcpy(encoded[0..16], &key.encode());
-        @memcpy(encoded[16..48], &self.reward_ids[recipe]);
-        const lease = try self.rewards.acquire(&encoded);
-        defer lease.release();
-        const previous = lease.read();
-        if (previous) |bytes| if (bytes.len != 16) return error.CorruptFurnace;
-        const count = if (previous) |bytes| std.mem.readInt(u32, bytes[0..4], .little) else 0;
-        const declared = if (previous) |bytes| std.mem.readInt(u32, bytes[4..8], .little) else 0;
-        const earned: f64 = if (previous) |bytes| @bitCast(std.mem.readInt(u64, bytes[8..16], .little)) else 0;
-        if (count >= std.math.maxInt(i32) or declared > count or !std.math.isFinite(earned) or earned < 0) return error.FurnaceRecipeCountExhausted;
-        if (experience) |value| if (!std.math.isFinite(value) or value < 0) return error.InvalidSmeltingPlan;
-        const total = earned + @as(f64, experience orelse 0);
-        if (!std.math.isFinite(total) or total >= 2147483648) return error.FurnaceExperienceOverflow;
-        const bytes = lease.edit();
-        std.mem.writeInt(u32, bytes[0..4], count + 1, .little);
-        std.mem.writeInt(u32, bytes[4..8], declared + @intFromBool(experience == null), .little);
-        std.mem.writeInt(u64, bytes[8..16], @bitCast(total), .little);
-        lease.commit(16);
-    }
-
-    fn reward(self: *Containers, key: Key) !Reward {
-        self.reward_epoch +%= 1;
-        @memset(self.reward_amounts, 0);
-        var plan: Reward = .{ .amounts = self.reward_amounts, .random = self.deps.experience.random.source, .epoch = self.reward_epoch };
-        const prefix = key.encode();
-        var after: [48]u8 = undefined;
-        @memcpy(after[0..16], &prefix);
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 16 };
-        var keys: [16][48]u8 = undefined;
-        var values: [16][16]u8 = undefined;
-        var entries: [16]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *name, *value| entry.* = .{ .key = name, .value = value };
-        scan: while (true) {
-            const batch = try self.rewards.scan(&cursor, &entries);
-            for (entries[0..batch.count]) |entry| {
-                if (entry.key_len != 48 or entry.value_len != 16) return error.CorruptFurnace;
-                if (!std.mem.eql(u8, entry.key[0..16], &prefix)) break :scan;
-                const selected: ?usize = if (self.reward_index.get(entry.key[16..48].*)) |at| at else null;
-                const index = selected orelse self.reward_ids.len;
-                const total_count = std.mem.readInt(u32, entry.value[0..4], .little);
-                const count = std.mem.readInt(u32, entry.value[4..8], .little);
-                const earned: f64 = @bitCast(std.mem.readInt(u64, entry.value[8..16], .little));
-                if (count > total_count or !std.math.isFinite(earned) or earned < 0) return error.CorruptFurnace;
-                const declared: f32 = if (selected) |at| @as(f32, @floatFromInt(count)) * self.deps.furnaces.table.cooking_experience[at] else 0;
-                const value = @as(f64, declared) + earned;
-                if (!std.math.isFinite(value) or value >= 2147483648) return error.FurnaceExperienceOverflow;
-                var amount: i32 = @intFromFloat(@floor(value));
-                const fraction = value - @floor(value);
-                if (fraction != 0 and plan.random.random().float(f64) < fraction) amount += 1;
-                self.reward_amounts[index] = std.math.add(i32, self.reward_amounts[index], amount) catch return error.FurnaceExperienceOverflow;
+    /// Those ticking, in order, each its kind's tick. Those begun as this runs wait for the next
+    /// tick, as vanilla's pending tickers do. Slots are read and written a batch at a time, and
+    /// a block a tick changes is set once the batch's slots are written.
+    pub fn tickBlockEntities(self: *Containers) !void {
+        if (self.tick_stride == 0) return;
+        const end = self.active.len;
+        var next_index: usize = 0;
+        while (next_index < end) {
+            var residents: [batch_size]usize = undefined;
+            var offsets: [batch_size + 1]usize = undefined;
+            var count: usize = 0;
+            offsets[0] = 0;
+            while (count < batch_size and next_index < end) : (next_index += 1) {
+                const resident = self.active.at(next_index);
+                if (resident.gone) continue;
+                const key = resident.key;
+                if (!self.deps.domains.ticksBlocks(.{ .world = key.world, .x = key.position.x >> 4, .z = key.position.z >> 4 })) continue;
+                const slots = self.kinds.items[resident.kind].ticker.?.slots;
+                residents[count] = next_index;
+                for (self.tick_slots[offsets[count]..][0..slots], 0..) |*at, index| at.* = .{ .owner = key.owner(), .index = @intCast(index) };
+                offsets[count + 1] = offsets[count] + slots;
+                count += 1;
+                if (offsets[count] + self.tick_stride > @min(self.tick_slots.len, self.deps.inventories.cache.entries.len)) {
+                    next_index += 1;
+                    break;
+                }
             }
-            if (!batch.more) break;
-        }
-        return plan;
-    }
-
-    fn claim(self: *Containers, key: Key, position: [3]f64, plan: Reward) !void {
-        assert(plan.epoch == self.reward_epoch and plan.amounts.ptr == self.reward_amounts.ptr);
-        assert(self.deps.experience.canAwardMany(plan.amounts));
-        errdefer self.deps.storage.fail();
-        try self.forgetRewards(key);
-        self.deps.experience.random.source = plan.random;
-        for (plan.amounts) |amount| if (amount > 0) try self.deps.experience.award(key.world, position, amount);
-    }
-
-    /// The recipes a furnace used, forgotten.
-    fn forgetRewards(self: *Containers, key: Key) !void {
-        const prefix = key.encode();
-        var after: [48]u8 = undefined;
-        @memcpy(after[0..16], &prefix);
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 16 };
-        var keys: [16][48]u8 = undefined;
-        var values: [16][16]u8 = undefined;
-        var entries: [16]records.ScanEntry = undefined;
-        for (&entries, &keys, &values) |*entry, *name, *value| entry.* = .{ .key = name, .value = value };
-        scan: while (true) {
-            const batch = try self.rewards.scan(&cursor, &entries);
-            for (entries[0..batch.count]) |entry| {
-                if (entry.key_len != 48 or entry.value_len != 16) return error.CorruptFurnace;
-                if (!std.mem.eql(u8, entry.key[0..16], &prefix)) break :scan;
-                const lease = try self.rewards.acquire(entry.key[0..entry.key_len]);
-                lease.remove();
-                lease.release();
+            if (count == 0) continue;
+            const read = offsets[count];
+            try self.deps.inventories.getMany(self.tick_slots[0..read], self.tick_contents[0..read]);
+            for (self.tick_contents[0..read], self.tick_next[0..read]) |value, *stack| stack.* = value.stack;
+            var blocks_after: [batch_size]?u16 = @splat(null);
+            var changed: [batch_size]bool = @splat(false);
+            // What a tick began is in the store whole or the store fails, as the slots it wrote are.
+            errdefer self.deps.inventories.deps.storage.fail();
+            var edited: usize = 0;
+            for (residents[0..count], 0..) |at_index, index| {
+                const resident = self.active.at(at_index);
+                const key = resident.key;
+                const kind = self.kinds.items[resident.kind];
+                const ticker = kind.ticker.?;
+                const block = (try self.deps.world_blocks.read(1, key.world, .{key.position}))[0];
+                if (!ticker.accepts(kind.context, block)) {
+                    try self.stop(key);
+                    continue;
+                }
+                const range = self.tick_slots[offsets[index]..offsets[index + 1]];
+                const contents = self.tick_contents[offsets[index]..offsets[index + 1]];
+                const next = self.tick_next[offsets[index]..offsets[index + 1]];
+                var ticked: Tick = .{ .key = key, .block = block, .state = &resident.state, .contents = contents, .next = next };
+                const going = try ticker.tick(kind.context, &ticked);
+                blocks_after[index] = ticked.block_after;
+                for (range, contents, next) |at, previous, stack| {
+                    if (std.meta.eql(previous.stack, stack)) continue;
+                    self.tick_edits[edited] = .{ .slot = at, .revision = previous.revision, .stack = stack };
+                    edited += 1;
+                    changed[index] = true;
+                }
+                if (!going) try self.stop(key);
             }
-            if (!batch.more) break;
+            if (edited != 0) {
+                const committed = try self.deps.inventories.editMany(self.tick_edits[0..edited]);
+                assert(committed);
+            }
+            for (residents[0..count], blocks_after[0..count]) |at_index, after| if (after) |state| {
+                const key = self.active.at(at_index).key;
+                try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
+            };
+            for (residents[0..count], 0..) |at_index, index| {
+                const resident = self.active.at(at_index);
+                if (!changed[index]) continue;
+                const kind = self.kinds.items[resident.kind];
+                if (kind.ticker.?.changed) |hook| try hook(kind.context, resident.key, self.tick_next[offsets[index]..offsets[index + 1]]);
+            }
         }
+        self.compact();
     }
 
     /// Containers.dropContents: the first `count` slots of `owner` dropped as Containers
@@ -528,7 +493,7 @@ pub const Containers = struct {
     }
 
     /// The first `contents.len` slots of `owner`, read into `contents`, then emptied.
-    fn empty(self: *Containers, owner: u128, contents: []inventories.Contents) !void {
+    pub fn empty(self: *Containers, owner: u128, contents: []inventories.Contents) !void {
         assert(contents.len <= chest_slots);
         var slots: [chest_slots]inventories.Slot = undefined;
         var edits: [chest_slots]inventories.Edit = undefined;
@@ -544,72 +509,15 @@ pub const Containers = struct {
         assert(committed);
     }
 
-    /// A container block's block entity goes, whatever took its place: BlockEntity
-    /// .preRemoveSideEffects drops a chest's or a furnace's contents, then a furnace's experience
-    /// at its centre, unless the set skips block entities, and removeBlockEntity forgets the rest.
-    /// Menus at it close, as their stillValid finds it gone, the crafting table's too.
-    fn blockEntityRemoved(self: *Containers, reaction: reactions.Reaction) !void {
-        const key: Key = .{ .world = reaction.world, .position = reaction.position };
-        // CampfireBlockEntity.preRemoveSideEffects drops its food.
-        if (self.campfire_layout.kindOf(reaction.state) != null) {
-            var contents: [campfires.slots]inventories.Contents = undefined;
-            if (reaction.flags.skip_block_entity) try self.empty(key.owner(), &contents) else {
-                try self.dropContents(key.world, .{ @floatFromInt(key.position.x), @floatFromInt(key.position.y), @floatFromInt(key.position.z) }, key.owner(), campfires.slots);
-            }
-            try self.deactivate(key);
-            return;
-        }
-        const kind = self.states.kind(reaction.state).?;
-        try self.closeAt(key);
-        if (kind == .crafting) return;
-        const count: usize = if (kind == .chest) chest_slots else furnace_slots;
-        const corner: [3]f64 = .{ @floatFromInt(key.position.x), @floatFromInt(key.position.y), @floatFromInt(key.position.z) };
-        if (reaction.flags.skip_block_entity) {
-            var contents: [chest_slots]inventories.Contents = undefined;
-            try self.empty(key.owner(), contents[0..count]);
-            if (kind == .furnace) try self.forgetRewards(key);
-        } else {
-            try self.dropContents(key.world, corner, key.owner(), count);
-            if (kind == .furnace) try self.claim(key, .{ corner[0] + 0.5, corner[1] + 0.5, corner[2] + 0.5 }, try self.reward(key));
-        }
-        if (kind == .furnace) try self.deactivate(key);
-    }
-
-    /// ChestBlock.updateShape: a single chest joins a neighbour that joined it, and one whose
-    /// partner is no longer a chest is single again.
-    fn chestShape(self: *Containers, reaction: reactions.Reaction) !void {
-        const state = reaction.state;
-        const neighbour = reaction.other;
-        const horizontal = reaction.direction != .up and reaction.direction != .down;
-        var changed = state;
-        if (self.states.kind(neighbour) == .chest and horizontal) {
-            const side = self.states.chestType(neighbour);
-            if (self.states.chestType(state) == .single and side != .single and self.states.facing(state) == self.states.facing(neighbour) and self.connectedDirection(neighbour) == reaction.direction.opposite()) {
-                changed = self.states.chest(state, if (side == .left) .right else .left);
-            }
-        } else if (self.connectedDirection(state) == reaction.direction) changed = self.states.chest(state, .single);
-        if (changed == state) return;
-        var flags = reaction.flags;
-        flags.suppress_drops = false;
-        try self.deps.world_blocks.setLimited(reaction.world, &.{.{ .position = reaction.position, .state = changed }}, flags, reaction.limit);
-    }
-
-    /// ChestBlock.getConnectedDirection: clockwise of its facing for the left half, else
-    /// counter-clockwise, a single chest's too.
-    fn connectedDirection(self: *const Containers, state: u16) reactions.Direction {
-        const clockwise = self.states.chestType(state) == .left;
-        return switch (self.states.facing(state)) {
-            .north => if (clockwise) .east else .west,
-            .east => if (clockwise) .south else .north,
-            .south => if (clockwise) .west else .east,
-            .west => if (clockwise) .north else .south,
-        };
-    }
-
     /// The watch of an owner, if one is used: the few there are, each looked at.
     pub fn watchOf(self: *const Containers, owner: u128) ?usize {
         for (self.watches, 0..) |entry, index| if (entry.users != 0 and entry.owner == owner) return index;
         return null;
+    }
+
+    /// How many menus show an owner's slots: ContainerOpenersCounter's count.
+    pub fn viewers(self: *const Containers, owner: u128) usize {
+        return if (self.watchOf(owner)) |watched| self.watches[watched].users else 0;
     }
 
     fn watch(self: *Containers, owner: u128, player: bool, count: usize) usize {
@@ -636,110 +544,55 @@ pub const Containers = struct {
         self.observer.unwatch(entry.owner);
     }
 
-    fn applyBlock(self: *Containers, request: BlockActions.Request) !BlockActions.Result {
-        const kind = self.states.kind(request.state).?;
-        const key: Key = .{ .world = request.player.world, .position = request.position };
-        switch (request.action) {
-            .place => {
-                if (kind == .crafting) return .pass;
-                const face = blocks.placedFacing(request.player.rotation.yaw);
-                var state = if (kind == .chest) self.states.chests[@backingInt(face)][0][0] else self.states.furnaces[@backingInt(face)][0];
-                if (kind == .chest and !request.player.flags.sneaking) {
-                    // ChestBlock.getStateForPlacement: a single chest facing the same way clockwise
-                    // makes this the left half, else one counter-clockwise the right. The partner
-                    // takes its side in ChestBlock.updateShape as the set tells it.
-                    const right = blocks.rightOf(face);
-                    for ([_]i32{ 1, -1 }) |sign| {
-                        const neighbor: chunks.Position = .{ .x = key.position.x + sign * right[0], .y = key.position.y, .z = key.position.z + sign * right[1] };
-                        const other = (try self.deps.world_blocks.read(1, key.world, .{neighbor}))[0];
-                        if (self.states.kind(other) != .chest or self.states.chestType(other) != .single or self.states.facing(other) != face) continue;
-                        state = self.states.chest(state, if (sign == 1) .left else .right);
-                        break;
-                    }
-                }
-                if (placement.obstructed(self.deps.players, self.deps.player_states, key.world, key.position, state)) return .denied;
-                try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
-                return .applied;
-            },
-            .use => {
-                if (kind == .chest) {
-                    var above = key.position;
-                    above.y += 1;
-                    if (self.blocksLid((try self.deps.world_blocks.read(1, key.world, .{above}))[0])) return .denied;
-                }
-                try self.open(request.player.handle.?.index, key, request.state);
-                return .applied;
-            },
-            // What it held drops as the block goes, in the reaction its removal tells.
-            .remove => return .pass,
-        }
-    }
-
-    fn blocksLid(self: *Containers, state: u16) bool {
-        if (self.deps.definitions.transparent[state]) return false;
-        const shape = game_data.registry.block_state_collision_shape[state];
-        const face = game_data.registry.collisionLightFace(shape, 2);
-        return std.mem.allEqual(u64, &face, std.math.maxInt(u64));
-    }
-
-    fn open(self: *Containers, index: usize, key: Key, state: u16) !void {
+    /// Player.openMenu: the player's menu closes and this one opens in its place.
+    pub fn open(self: *Containers, index: usize, opening: Opening) !void {
+        const kind = self.kinds.items[opening.kind];
+        assert(opening.owners.len <= 2 and (opening.owners.len == 0 or opening.container_slots <= opening.owners.len * chest_slots));
         if (self.opened.contains(index) and !try self.close(index, true)) return;
         try self.deps.inventory.closeMenu(index);
         if (self.deps.inventory.states[index].close) return;
         const player = self.deps.players.records[index];
         const view = &self.views[index];
         const window = @mod(view.window, 100) + 1;
-        view.* = .{ .generation = player.handle.?.generation, .life = player.life, .window = window, .key = key, .kind = self.states.kind(state).? };
-        view.container_slots = switch (view.kind) {
-            .chest => 27,
-            .furnace => 3,
-            .crafting => 10,
+        view.* = .{
+            .generation = player.handle.?.generation,
+            .life = player.life,
+            .window = window,
+            .kind = opening.kind,
+            .key = opening.key,
+            .screen = opening.screen,
+            .title = opening.title,
+            .entity = opening.entity,
+            .partner = opening.partner,
+            .container_slots = opening.container_slots,
         };
-        view.owners[0] = if (view.kind == .crafting) player.uuid else key.owner();
-        if (view.kind == .chest) if (self.states.partner(state, key.position)) |partner| {
-            const other = (try self.deps.world_blocks.read(1, key.world, .{partner}))[0];
-            if (self.states.kind(other) != .chest or self.states.facing(other) != self.states.facing(state)) return;
-            var above = partner;
-            above.y += 1;
-            if (self.blocksLid((try self.deps.world_blocks.read(1, key.world, .{above}))[0])) return;
-            const partner_owner = (Key{ .world = key.world, .position = partner }).owner();
-            view.owners = if (self.states.chestType(state) == .right) .{ key.owner(), partner_owner } else .{ partner_owner, key.owner() };
-            view.container_slots = 54;
-            view.partner = partner;
-        };
+        for (opening.owners, 0..) |owner, at| view.owners[at] = owner;
         view.watches[0] = self.watch(player.uuid, true, 0);
         view.watch_count = 1;
-        if (view.kind != .crafting) {
-            view.watches[1] = self.watch(view.owners[0], false, @min(view.container_slots, 27));
-            view.watch_count = 2;
-            if (view.container_slots == 54) {
-                view.watches[2] = self.watch(view.owners[1], false, 27);
-                view.watch_count = 3;
-            }
+        for (opening.owners, 0..) |owner, at| {
+            view.watches[view.watch_count] = self.watch(owner, false, @min(chest_slots, opening.container_slots - at * chest_slots));
+            view.watch_count += 1;
         }
         self.deps.inventory.states[index].external = true;
         self.opened.insert(index);
-        if (view.kind == .chest) try self.moveLids(view.*);
+        if (kind.menu.?.opened) |hook| try hook(kind.context, view);
     }
 
     /// Player.openMenu for a container an entity carries, a chest of 27 slots without a lid.
     pub fn openEntity(self: *Containers, index: usize, container: EntityContainer) !void {
-        if (self.opened.contains(index) and !try self.close(index, true)) return;
-        try self.deps.inventory.closeMenu(index);
-        if (self.deps.inventory.states[index].close) return;
-        const player = self.deps.players.records[index];
-        const view = &self.views[index];
-        const window = @mod(view.window, 100) + 1;
-        view.* = .{ .generation = player.handle.?.generation, .life = player.life, .window = window, .key = .{ .world = container.world, .position = .{ .x = 0, .y = 0, .z = 0 } }, .kind = .chest, .entity = container, .container_slots = 27 };
-        view.owners[0] = container.owner;
-        view.watches[0] = self.watch(player.uuid, true, 0);
-        view.watches[1] = self.watch(container.owner, false, 27);
-        view.watch_count = 2;
-        self.deps.inventory.states[index].external = true;
-        self.opened.insert(index);
+        try self.open(index, .{
+            .kind = self.rows,
+            .key = .{ .world = container.world, .position = .{ .x = 0, .y = 0, .z = 0 } },
+            .screen = "minecraft:generic_9x3",
+            .title = container.title,
+            .container_slots = chest_slots,
+            .owners = &.{container.owner},
+            .entity = container,
+        });
     }
 
-    fn closeAt(self: *Containers, key: Key) !void {
+    /// Menus at a block close, as their stillValid finds it gone.
+    pub fn closeAt(self: *Containers, key: Key) !void {
         var offset: usize = 0;
         while (offset < self.opened.values().len) {
             const index = self.opened.values()[offset];
@@ -761,7 +614,8 @@ pub const Containers = struct {
         for (view.watches[0..view.watch_count]) |watched| self.unwatch(watched);
         view.watch_count = 0;
         self.opened.remove(index);
-        if (view.kind == .chest and view.entity == null) try self.moveLids(view.*);
+        const kind = self.kinds.items[view.kind];
+        if (kind.menu.?.closed) |hook| try hook(kind.context, view);
         const state = &self.deps.inventory.states[index];
         if (state.generation == view.generation and state.life == view.life) {
             // Return cursor and crafting inputs after block drops have been allocated.
@@ -772,24 +626,44 @@ pub const Containers = struct {
         return true;
     }
 
-    fn load(self: *Containers, index: usize, slots: []inventories.Slot, contents: []inventories.Contents) !void {
-        const view = self.views[index];
+    fn rulesOf(self: *const Containers, view: *const View) menu_click.Rules {
+        return self.kinds.items[view.kind].menu.?.rules;
+    }
+
+    fn menuOf(self: *Containers, index: usize, stacks: []?inventories.Stack, drag: *menu_click.Drag) menu_click.Menu {
+        const view = &self.views[index];
         const player = self.deps.players.records[index];
+        return .{
+            .inventory = self.deps.inventory,
+            .player = player.uuid,
+            .location = .{ .block = .{ .world = view.key.world, .position = .{ .x = view.key.position.x, .y = view.key.position.y, .z = view.key.position.z } } },
+            .rules = self.rulesOf(view),
+            .container_slots = view.container_slots,
+            .stacks = stacks,
+            .drag = drag,
+            .creative = self.deps.player_states.of(&player).gamemode == .creative,
+        };
+    }
+
+    fn load(self: *Containers, index: usize, slots: []inventories.Slot, contents: []inventories.Contents) !void {
+        const view = &self.views[index];
+        const player = self.deps.players.records[index];
+        const kind = self.kinds.items[view.kind];
         assert(slots.len == view.container_slots + 38 and contents.len == slots.len);
         for (slots, 0..) |*destination, at| {
-            destination.* = if (at < view.container_slots) .{
-                .owner = if (view.kind == .crafting) player.uuid else view.owners[@intFromBool(at >= 27)],
-                .index = if (view.kind == .crafting) @intCast(if (at == 0) 0 else PlayerInventory.table_grid_first + at - 1) else @intCast(at % 27),
-            } else .{ .owner = player.uuid, .index = if (at == view.container_slots + 36) std.math.maxInt(u16) else if (at == view.container_slots + 37) 45 else @intCast(9 + at - view.container_slots) };
+            destination.* = if (at < view.container_slots)
+                if (kind.menu.?.slot) |place| place(kind.context, view, player.uuid, at) else .{ .owner = view.owners[at / chest_slots], .index = @intCast(at % chest_slots) }
+            else
+                .{ .owner = player.uuid, .index = if (at == view.container_slots + 36) std.math.maxInt(u16) else if (at == view.container_slots + 37) 45 else @intCast(9 + at - view.container_slots) };
         }
         try self.deps.inventories.getMany(slots, contents);
-        if (view.kind == .crafting) {
+        // A crafting grid's result is not kept: it is what the grid makes.
+        if (self.rulesOf(view).grid != 0) {
             assert(contents[0].stack == null);
             var next: [menu_click.maximum_slots]?inventories.Stack = undefined;
             for (contents, next[0..contents.len]) |value, *stack| stack.* = value.stack;
             var drag: menu_click.Drag = .{};
-            const menu: menu_click.Menu = .{ .inventory = self.deps.inventory, .player = player.uuid, .location = .{ .block = .{ .world = view.key.world, .position = .{ .x = view.key.position.x, .y = view.key.position.y, .z = view.key.position.z } } }, .rules = menu_click.crafting_rules, .container_slots = 10, .stacks = next[0..contents.len], .drag = &drag, .creative = self.deps.player_states.of(&player).gamemode == .creative };
-            try menu.refresh();
+            try self.menuOf(index, next[0..contents.len], &drag).refresh();
             contents[0].stack = next[0];
         }
     }
@@ -815,57 +689,27 @@ pub const Containers = struct {
         try self.load(index, slots[0..count], contents[0..count]);
         for (contents[0..count], next[0..count]) |value, *stack| stack.* = value.stack;
         const previous = view.drag;
-        const menu: menu_click.Menu = .{ .inventory = self.deps.inventory, .player = player.uuid, .location = .{ .block = .{ .world = view.key.world, .position = .{ .x = view.key.position.x, .y = view.key.position.y, .z = view.key.position.z } } }, .rules = switch (view.kind) {
-            .chest => menu_click.container_rules,
-            .furnace => self.furnace_menu.rules(),
-            .crafting => menu_click.crafting_rules,
-        }, .container_slots = view.container_slots, .stacks = next[0..count], .drag = &view.drag, .creative = status.gamemode == .creative };
+        const menu = self.menuOf(index, next[0..count], &view.drag);
         const result = try menu.apply(action);
         try menu.refresh();
         if (result.craft_batch) |batch| if (!self.deps.inventory.validateCraft(batch)) {
             view.drag = previous;
             return;
         };
-        if (view.kind == .furnace) if (next[1]) |stack| {
-            const old = contents[1].stack;
-            const inserted = old == null or !inventories.Stack.sameItem(old.?, stack) or stack.count > old.?.count;
-            if (inserted) {
-                self.deps.inventory.scratch.reset();
-                const prepared = try self.deps.furnaces.insertFuel(self.deps.inventory.deps.items, .{
-                    .phase = .insertion,
-                    .player = player.uuid,
-                    .location = .{ .world = view.key.world, .position = .{ .x = view.key.position.x, .y = view.key.position.y, .z = view.key.position.z } },
-                    .stacks = next[0..3].*,
-                    .previous = old,
-                }, &self.deps.inventory.scratch) orelse {
-                    view.drag = previous;
-                    return;
-                };
-                next[1] = prepared.remaining;
-            }
-        };
-        var wake = false;
-        if (view.kind == .furnace and !self.isLit(view.key) and next[0] != null and next[1] != null) {
-            const source_kind = try self.deps.inventory.deps.items.kind(next[0].?);
-            wake = self.deps.furnaces.table.recipes[source_kind] != null and (try self.fuelProperties(view.key, next[0..3].*)).ticks != 0;
-            if (wake and !self.furnaceRoom()) {
-                view.drag = previous;
-                return;
-            }
-        }
-        const output_taken = view.kind == .furnace and contents[2].stack != null and (next[2] == null or next[2].?.count < contents[2].stack.?.count);
-        const reward_plan: ?Reward = if (output_taken) try self.reward(view.key) else null;
-        if (reward_plan) |plan| if (!self.deps.experience.canAwardMany(plan.amounts)) {
+        const kind = self.kinds.items[view.kind];
+        var change: Change = .{ .view = view, .player = player.uuid, .position = .{ player.position.x, player.position.y, player.position.z }, .before = contents[0..count], .next = next[0..count] };
+        if (kind.menu.?.prepare) |hook| if (!try hook(kind.context, &change)) {
             view.drag = previous;
             return;
         };
-        errdefer self.deps.storage.fail();
+        errdefer self.deps.inventories.deps.storage.fail();
         const dropped = try self.deps.inventory.dropMany(player, result.drops[0..result.count]);
         assert(dropped);
+        const grid = menu.rules.grid != 0;
         var edits: [menu_click.maximum_slots]inventories.Edit = undefined;
         var edited: usize = 0;
         for (slots[0..count], contents[0..count], next[0..count], 0..) |destination, value, stack, at| {
-            if ((view.kind == .crafting and at == 0) or std.meta.eql(value.stack, stack)) continue;
+            if ((grid and at == 0) or std.meta.eql(value.stack, stack)) continue;
             edits[edited] = .{ .slot = destination, .revision = value.revision, .stack = stack };
             edited += 1;
         }
@@ -873,46 +717,37 @@ pub const Containers = struct {
         assert(committed);
         if (result.craft_batch) |batch| self.deps.inventory.completeCraft(batch);
         self.deps.inventory.changed(index);
-        if (reward_plan) |plan| try self.claim(view.key, .{ player.position.x, player.position.y, player.position.z }, plan);
-        if (wake) {
-            const activated = try self.activate(view.key);
-            assert(activated);
-        }
+        if (kind.menu.?.commit) |hook| try hook(kind.context, &change);
     }
 
     pub fn placeRecipe(self: *Containers, handle: sessions.Handle, window: i32, table: *const recipes.BookTable, recipe: *const recipes.BookEntry, all: bool) !recipe_placement.Result {
         const index = handle.index;
         const view = &self.views[index];
         const player = self.deps.players.records[index];
-        if (!view.opened or view.window != window or !try self.valid(index) or self.deps.player_states.of(&player).gamemode == .spectator or
-            (view.kind == .furnace and recipe.station != self.furnace_station) or (view.kind == .crafting and recipe.layout != .grid) or (view.kind != .furnace and view.kind != .crafting)) return .blocked;
+        if (!view.opened or view.window != window or !try self.valid(index) or self.deps.player_states.of(&player).gamemode == .spectator) return .blocked;
+        const kind = self.kinds.items[view.kind];
+        const book = kind.menu.?.book orelse return .blocked;
+        if (recipe.station != book.station) return .blocked;
         const count = view.container_slots + 38;
         var slots: [menu_click.maximum_slots]inventories.Slot = undefined;
         var contents: [menu_click.maximum_slots]inventories.Contents = undefined;
         var next: [menu_click.maximum_slots]?inventories.Stack = undefined;
         try self.load(index, slots[0..count], contents[0..count]);
         for (contents[0..count], next[0..count]) |value, *stack| stack.* = value.stack;
-        const grid: []const usize = if (recipe.layout == .cooking) &.{0} else &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
-        const result = try recipe_placement.place(self.deps.inventory.deps.items, table, recipe, next[0..count], grid, if (recipe.layout == .cooking) 1 else 3, view.container_slots, all);
+        const result = try recipe_placement.place(self.deps.inventory.deps.items, table, recipe, next[0..count], book.grid, book.width, view.container_slots, all);
         if (result == .blocked) return result;
-        var wake = false;
-        if (recipe.layout == .cooking and next[0] != null and next[1] != null and !self.isLit(view.key)) {
-            const input = try self.deps.inventory.deps.items.kind(next[0].?);
-            wake = self.deps.furnaces.table.recipes[input] != null and (try self.fuelProperties(view.key, next[0..3].*)).ticks != 0;
-            if (wake and !self.furnaceRoom()) return .blocked;
-        }
+        var change: Change = .{ .view = view, .player = player.uuid, .position = .{ player.position.x, player.position.y, player.position.z }, .before = contents[0..count], .next = next[0..count] };
+        if (kind.menu.?.prepare) |hook| if (!try hook(kind.context, &change)) return .blocked;
+        const grid = self.rulesOf(view).grid != 0;
         var edits: [menu_click.maximum_slots]inventories.Edit = undefined;
         var changed: usize = 0;
         for (slots[0..count], contents[0..count], next[0..count], 0..) |destination, value, stack, at| {
-            if ((recipe.layout == .grid and at == 0) or std.meta.eql(value.stack, stack)) continue;
+            if ((grid and at == 0) or std.meta.eql(value.stack, stack)) continue;
             edits[changed] = .{ .slot = destination, .revision = value.revision, .stack = stack };
             changed += 1;
         }
         if (!try self.deps.inventories.editMany(edits[0..changed])) return .blocked;
-        if (wake) {
-            const activated = try self.activate(view.key);
-            assert(activated);
-        }
+        if (kind.menu.?.commit) |hook| try hook(kind.context, &change);
         view.dirty = true;
         self.deps.inventory.changed(index);
         return result;
@@ -930,7 +765,8 @@ pub const Containers = struct {
         return dx * dx + dy * dy + dz * dz <= 64;
     }
 
-    /// Menus, as each player's turn has them. Furnaces tick in `FurnaceTicks`, after entities.
+    /// Menus, as each player's turn has them. Block entities tick in `BlockEntityTicks`, after
+    /// entities.
     pub fn tick(self: *Containers) !void {
         var offset: usize = 0;
         while (offset < self.opened.values().len) {
@@ -947,48 +783,13 @@ pub const Containers = struct {
         };
     }
 
-    /// ContainerOpenersCounter: a chest's lid follows how many look into it, each half's its own.
-    fn moveLids(self: *Containers, view: View) !void {
-        const keys = [_]Key{ view.key, .{ .world = view.key.world, .position = view.partner orelse view.key.position } };
-        for (keys[0..if (view.partner == null) @as(usize, 1) else 2]) |key| try self.moveLid(key);
-    }
-
-    fn moveLid(self: *Containers, key: Key) !void {
-        const count: usize = if (self.watchOf(key.owner())) |watched| self.watches[watched].users else 0;
-        try self.deps.world_blocks.addEvents(&.{.{ .world = key.world, .position = key.position, .block = chest_block, .a = 1, .b = @intCast(@min(count, 127)) }});
-        if (count > 0) try self.deps.ticks.schedule(.{ .world = key.world, .position = .{ .x = key.position.x, .y = key.position.y, .z = key.position.z }, .kind = self.chest_tick }, 5);
-    }
-
-    /// ContainerOpenersCounter.recheckOpeners: told again while anyone looks in, changed or not, so
-    /// the lid is right for whoever was sent the chest since.
-    fn recheckOpeners(self: *Containers, event: ticks.Event) !void {
-        const key: Key = .{ .world = event.world, .position = .{ .x = event.position.x, .y = event.position.y, .z = event.position.z } };
-        const state = (try self.deps.world_blocks.read(1, key.world, .{key.position}))[0];
-        if (game_data.registry.block_state_to_block[state] == chest_block) try self.moveLid(key);
-    }
-
-    /// ChestBlockEntity.triggerEvent.
-    fn lidMoved(_: *Containers, event: Event) !bool {
-        return event.a == 1;
-    }
-
     fn synchronize(self: *Containers, index: usize) !void {
         const view = &self.views[index];
         const player = self.deps.players.records[index];
         const handle = player.handle.?;
         if (!view.opened) {
             const definition = try self.deps.packets.definition(player.protocol);
-            const name: []const u8 = switch (view.kind) {
-                .chest => if (view.container_slots == 54) "minecraft:generic_9x6" else "minecraft:generic_9x3",
-                .furnace => "minecraft:furnace",
-                .crafting => "minecraft:crafting",
-            };
-            const title: []const u8 = switch (view.kind) {
-                .chest => if (view.entity) |held| held.title else if (view.container_slots == 54) "container.chestDouble" else "container.chest",
-                .furnace => "container.furnace",
-                .crafting => "container.crafting",
-            };
-            self.deps.packets.sendPacket(writeOpen, player.protocol, handle, .{ view.window, try definition.registryId("minecraft:menu", name), title }, 128) catch |err| switch (err) {
+            self.deps.packets.sendPacket(writeOpen, player.protocol, handle, .{ view.window, try definition.registryId("minecraft:menu", view.screen), view.title }, 128) catch |err| switch (err) {
                 error.Closed => {
                     view.dirty = true;
                     return;
@@ -999,6 +800,7 @@ pub const Containers = struct {
         }
         var dirty = view.dirty or view.initial or view.presentation != self.deps.inventory.deps.items.components.revision;
         for (view.watches[0..view.watch_count]) |watched| dirty = dirty or self.watches[watched].dirty != 0;
+        const grid = self.rulesOf(view).grid != 0;
         if (dirty) {
             errdefer view.dirty = true;
             const count = view.container_slots + 38;
@@ -1018,7 +820,7 @@ pub const Containers = struct {
                 for (contents[0 .. visible + 1], view.revisions[0 .. visible + 1]) |value, *seen| seen.* = value.revision;
             } else {
                 for (contents[0 .. visible + 1], 0..) |value, at| {
-                    const virtual = view.kind == .crafting and at == 0;
+                    const virtual = grid and at == 0;
                     if (virtual) {
                         if (std.meta.eql(view.preview, value.stack)) continue;
                     } else if (view.revisions[at] == value.revision) continue;
@@ -1051,10 +853,9 @@ pub const Containers = struct {
             view.initial = false;
             view.presentation = self.deps.inventory.deps.items.components.revision;
         }
-        if (view.kind == .furnace) {
-            const value = self.furnaceState(view.key.world, view.key.position);
-            const properties = [_]u32{ value.burn_left, value.burn_total, value.cook, value.duration };
-            for (properties, 0..) |property, at| {
+        const kind = self.kinds.items[view.kind];
+        if (kind.menu.?.properties) |properties| {
+            for (properties(kind.context, view.key), 0..) |property, at| {
                 const number: i32 = @intCast(@min(property, std.math.maxInt(i16)));
                 if (number == view.properties[at]) continue;
                 self.deps.packets.sendPacket(writeProperty, player.protocol, handle, .{ view.window, @as(i16, @intCast(at)), @as(i16, @intCast(number)) }, 32) catch |err| switch (err) {
@@ -1067,35 +868,6 @@ pub const Containers = struct {
                 view.properties[at] = number;
             }
         }
-    }
-
-    pub fn checkpoint(self: *Containers, _: storage.Space) !void {
-        comptime assert(campfires.encoded_bytes <= furnace.encoded_bytes);
-        try self.rewards.flush();
-        var keys: [records.Table.write_batch_size][16]u8 = undefined;
-        var values: [records.Table.write_batch_size][furnace.encoded_bytes]u8 = undefined;
-        var writes: [records.Table.write_batch_size]records.Write = undefined;
-        var count: usize = 0;
-        errdefer self.deps.storage.fail();
-        for (0..self.active.len) |index| {
-            const entry = self.active.at(index).*;
-            if (entry.gone) continue;
-            keys[count] = entry.key.encode();
-            const value: []const u8 = switch (entry.state) {
-                .furnace => |state| encoded: {
-                    state.encode(&values[count]);
-                    break :encoded values[count][0..furnace.encoded_bytes];
-                },
-                .campfire => |state| state.encode(&values[count]),
-            };
-            writes[count] = .{ .key = &keys[count], .value = value };
-            count += 1;
-            if (count == writes.len) {
-                try self.table.putBatch(writes[0..count]);
-                count = 0;
-            }
-        }
-        if (count != 0) try self.table.putBatch(writes[0..count]);
     }
 };
 
@@ -1118,45 +890,21 @@ fn writeProperty(packet: wire.play.toClient.packet_container_set_data.Writer, wi
     return (try (try (try packet.containerId(window)).id(property)).value(value)).finish();
 }
 
-pub const Persistence = struct {
-    states: records.Table,
-    rewards: records.Table,
-
-    pub fn init(space: storage.Space, workspaces: *records.Workspaces) !Persistence {
-        const root = try space.getRoot() orelse blk: {
-            var allocated: [1]storage.PageId = undefined;
-            try space.allocatePages(&allocated);
-            var page: storage.Page = @splat(0);
-            @memcpy(page[0..8], "LRCNTR03");
-            try space.writePages(&.{.{ .id = allocated[0], .source = &page }});
-            try space.setRoot(allocated[0]);
-            break :blk allocated[0];
-        };
-        var header: [8]u8 = undefined;
-        try space.readPages(&.{.{ .id = root, .destination = &header }});
-        if (!std.mem.eql(u8, &header, "LRCNTR03")) return error.CorruptFurnace;
-        return .{
-            .states = .{ .space = space, .directory = root, .root_offset = 8, .resources = workspaces.resources },
-            .rewards = .{ .space = space, .directory = root, .root_offset = 16, .resources = workspaces.resources },
-        };
-    }
-};
-
-/// Lit furnaces, as vanilla ticks block entities: after entities, in the order they were lit.
-pub const FurnaceTicks = struct {
-    pub const id = "minecraft:furnace_ticks";
+/// Ticking block entities, as vanilla ticks them: after entities, in the order they began.
+pub const BlockEntityTicks = struct {
+    pub const id = "minecraft:block_entity_ticks";
     pub const Configuration = struct {};
     pub const Dependencies = struct { containers: *Containers };
 
     containers: *Containers,
 
-    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*FurnaceTicks {
-        const self = try allocator.create(FurnaceTicks);
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*BlockEntityTicks {
+        const self = try allocator.create(BlockEntityTicks);
         self.* = .{ .containers = deps.containers };
         return self;
     }
 
-    pub fn tick(self: *FurnaceTicks) !void {
-        try furnace.tick(self.containers);
+    pub fn tick(self: *BlockEntityTicks) !void {
+        try self.containers.tickBlockEntities();
     }
 };

@@ -92,7 +92,8 @@ pub const Import = struct {
     workspace: *records.Workspaces,
     players: records.Table,
     player_states: records.Table,
-    containers: vanilla.container_storage.Persistence,
+    furnaces: vanilla.furnace_state.Persistence,
+    campfires: records.Table,
     campfire_layout: vanilla.campfire_state.Layout,
     dropped: records.Table,
     orbs: records.Table,
@@ -150,7 +151,11 @@ pub const Import = struct {
             .entities = try Entities.init(allocator, io, .{}, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(Entities.id) }),
             .players = records.Table.init(try store.openSpace(Players.id), workspace.resources),
             .player_states = records.Table.init(try store.openSpace(vanilla.PlayerStates.id), workspace.resources),
-            .containers = try vanilla.container_storage.Persistence.init(try store.openSpace(vanilla.Containers.id), workspace),
+            .furnaces = try vanilla.furnace_state.Persistence.init(try store.openSpace(vanilla.FurnaceBlocks.id), workspace),
+            .campfires = campfires: {
+                const space = try store.openSpace(vanilla.Campfires.id);
+                break :campfires .{ .space = space, .directory = try vanilla.Campfires.directory(space), .root_offset = 8, .resources = workspace.resources };
+            },
             .campfire_layout = try .init(),
             .dropped = records.Table.init(try store.openSpace(vanilla.ItemEntities.id), workspace.resources),
             .orbs = records.Table.init(try store.openSpace(vanilla.Experience.id), workspace.resources),

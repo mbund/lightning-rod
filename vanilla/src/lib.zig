@@ -176,7 +176,10 @@ pub const sign_text = @import("vanilla_blocks").sign_text;
 pub const container_blocks = @import("vanilla_content").container_blocks;
 pub const content_components = @import("vanilla_definitions").content_components;
 pub const Containers = @import("vanilla_containers").containers.Containers;
-pub const FurnaceTicks = @import("vanilla_containers").containers.FurnaceTicks;
+pub const BlockEntityTicks = @import("vanilla_containers").containers.BlockEntityTicks;
+pub const Chests = @import("vanilla_containers").chests.Chests;
+pub const FurnaceBlocks = @import("vanilla_containers").furnace.FurnaceBlocks;
+pub const CraftingTables = @import("vanilla_containers").crafting_tables.CraftingTables;
 pub const Doors = @import("vanilla_blocks").doors.Doors;
 pub const Cake = @import("vanilla_blocks").cake.Cake;
 pub const Campfires = @import("vanilla_containers").campfires.Campfires;
@@ -286,6 +289,10 @@ const defaults = lightning_rod.plugin.compose(.{
     // What blocks drop as they break, every way they break.
     lightning_rod.plugin.configured(BlockLoot, BlockLoot.Configuration{}),
     lightning_rod.plugin.configured(Containers, Containers.Configuration{}),
+    // The kinds of container, each registering its menu and how it ticks.
+    lightning_rod.plugin.configured(Chests, .{}),
+    lightning_rod.plugin.configured(FurnaceBlocks, FurnaceBlocks.Configuration{}),
+    lightning_rod.plugin.configured(CraftingTables, .{}),
     lightning_rod.plugin.configured(InventoryMenus, InventoryMenus.Configuration{}),
     lightning_rod.plugin.configured(RecipeBook, .{}),
     lightning_rod.plugin.configured(RecipeCommands, .{}),
@@ -344,7 +351,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(MobInteraction, MobInteraction.Configuration{}),
     lightning_rod.plugin.configured(EntityTicks, .{}),
     // Block entities after entities, as ServerLevel.tickBlockEntities follows them.
-    lightning_rod.plugin.configured(FurnaceTicks, .{}),
+    lightning_rod.plugin.configured(BlockEntityTicks, .{}),
     // Connections after the worlds, as MinecraftServer.tickChildren ticks them.
     lightning_rod.plugin.configured(ConnectionTicks, .{}),
     lightning_rod.plugin.configured(TrackingPass, .{}),

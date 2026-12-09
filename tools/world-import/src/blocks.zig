@@ -98,7 +98,7 @@ fn importFurnace(owner: *world_import.Import, scratch: std.mem.Allocator, doc: n
     }
     var bytes: [vanilla.furnace_state.encoded_bytes]u8 = undefined;
     state.encode(&bytes);
-    if (state.burn_left != 0 or state.cook != 0 or (selected.recipe != null and stacks[1] != null)) try owner.containers.states.put(&key.encode(), &bytes);
+    if (state.burn_left != 0 or state.cook != 0 or (selected.recipe != null and stacks[1] != null)) try owner.furnaces.states.put(&key.encode(), &bytes);
     if (node.childNamed(doc.nodes, "RecipesUsed")) |recipes| {
         var iterator = recipes.childIterator(doc.nodes);
         while (iterator.next()) |recipe| {
@@ -117,7 +117,7 @@ fn importFurnace(owner: *world_import.Import, scratch: std.mem.Allocator, doc: n
             var reward: [16]u8 = @splat(0);
             std.mem.writeInt(u32, reward[0..4], count, .little);
             std.mem.writeInt(u32, reward[4..8], count, .little);
-            try owner.containers.rewards.put(&reward_key, &reward);
+            try owner.furnaces.rewards.put(&reward_key, &reward);
         }
     }
 }
@@ -159,7 +159,7 @@ fn importCampfire(owner: *world_import.Import, doc: nbt.Document, node: nbt.Node
     var tag: [Campfire.data_max]u8 = undefined;
     try owner.chunks.setBlockEntities(key.world, &.{.{ .position = key.position, .state = block, .bytes = try Campfire.updateTag(&tag, owner.items, stacks) }});
     var bytes: [Campfire.encoded_bytes]u8 = undefined;
-    try owner.containers.states.put(&key.encode(), state.encode(&bytes));
+    try owner.campfires.put(&key.encode(), state.encode(&bytes));
 }
 
 /// SignBlockEntity.loadAdditional: both sides and the wax, as clients are sent them. A side that

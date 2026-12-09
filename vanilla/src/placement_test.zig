@@ -32,6 +32,7 @@ const Signs = @import("vanilla_blocks").signs.Signs;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
 const sign_text = @import("vanilla_blocks").sign_text;
 const Campfires = @import("vanilla_containers").campfires.Campfires;
+const Containers = @import("vanilla_containers").containers.Containers;
 const fluids = @import("vanilla_blocks").fluids;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
@@ -93,7 +94,7 @@ const Fixture = struct {
             .world_border = world_border,
         });
         for (player_states.records, 0..) |*state, index| state.* = .{ .uuid = index + 1 };
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = 64, .cache_items = 8, .max_item_bytes = 1024 }, .{
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = Containers.minimum_inventory_cache_slots, .cache_items = 8, .max_item_bytes = 1024 }, .{
             .metrics = registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
@@ -129,8 +130,9 @@ const Fixture = struct {
         _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
         // Without held items or loot: candles on cakes and what cakes drop are in menu_test.
         _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .items = items, .held_items = undefined, .loot = undefined });
-        // Without containers or held items: food on campfires is in menu_test.
-        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .containers = undefined, .held_items = undefined });
+        // Without recipes, drops or held items: food on campfires is in menu_test.
+        const containers = try Containers.init(allocator, .{}, .{ .players = players, .domains = undefined, .player_states = player_states, .inventory = menus, .inventories = ownership, .world_blocks = loaded, .dropped = undefined, .levels = undefined, .sessions = service, .packets = encoding });
+        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .containers = containers, .campfire_recipes = undefined, .inventory = menus, .inventories = ownership, .held_items = undefined, .storage = try store.openSpace(Campfires.id), .record_workspaces = workspaces });
         // Without loot: a candle that loses its support drops what it holds, which menu_test checks.
         _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
         // Without loot, held items or commands: what signs drop, and what dyes, ink and wax do to

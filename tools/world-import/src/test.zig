@@ -511,14 +511,14 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expectEqual(@as(i64, -9007199254740993), std.mem.readInt(i64, signed.payload[0..8], .big));
     const furnace_key: vanilla.container_storage.Key = .{ .world = world, .position = .{ .x = -32, .y = 64, .z = -16 } };
     var furnace: [vanilla.furnace_state.encoded_bytes]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, furnace.len), try native.containers.states.get(&furnace_key.encode(), &furnace));
+    try std.testing.expectEqual(@as(?usize, furnace.len), try native.furnaces.states.get(&furnace_key.encode(), &furnace));
     const state = try vanilla.furnace_state.State.decode(&furnace);
     try std.testing.expectEqual(@as(u32, 50), state.cook);
     try std.testing.expectEqual(@as(u32, 80), state.burn_left);
     // The campfire keeps its food where it lay and what it had counted, the empty slots nothing.
     const campfire_key: vanilla.container_storage.Key = .{ .world = world, .position = .{ .x = -48, .y = 64, .z = -16 } };
     var campfire: [vanilla.campfire_state.encoded_bytes]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, campfire.len), try native.containers.states.get(&campfire_key.encode(), &campfire));
+    try std.testing.expectEqual(@as(?usize, campfire.len), try native.campfires.get(&campfire_key.encode(), &campfire));
     try std.testing.expectEqualDeep(vanilla.campfire_state.State{ .progress = .{ 0, 0, 250, 0 }, .time = .{ 0, 0, 600, 0 } }, try vanilla.campfire_state.State.decode(&campfire));
     const food = (try native.inventories.get(.{ .owner = campfire_key.owner(), .index = 2 })).stack.?;
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.itemId("minecraft:mutton").?)), try native.items.kind(food));

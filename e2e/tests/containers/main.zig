@@ -42,6 +42,7 @@ const Probe = struct {
         items: *vanilla.Items,
         chunks: *Chunks,
         containers: *vanilla.Containers,
+        furnace_blocks: *vanilla.FurnaceBlocks,
         reload: *Reload,
         control: *e2e.Control,
     };
@@ -91,7 +92,7 @@ const Probe = struct {
 
     fn checkFuel(self: *Probe, player: *const Players.Player) !void {
         if (!self.config.fuel_callback) return;
-        const value = self.deps.containers.furnaceState(player.world, oven);
+        const value = self.deps.furnace_blocks.furnaceState(player.world, oven);
         if (value.burn_total != self.deps.furnaces.table.fuels[itemKind("minecraft:coal")].ticks * 2) return error.CustomFuelDuration;
         const stack = (try self.deps.inventories.get(vanilla.Containers.slot(player.world, oven, 1))).stack orelse return error.CustomFuelMissing;
         const pinned = try self.deps.items.acquire(stack);
@@ -111,7 +112,7 @@ const Probe = struct {
             self.ready[handle.index] = handle.generation;
             if (self.resumed) {
                 if (self.config.mode == .furnace) {
-                    const value = self.deps.containers.furnaceState(player.world, oven);
+                    const value = self.deps.furnace_blocks.furnaceState(player.world, oven);
                     if (value.burn_left == 0 or value.burn_left > value.burn_total) return error.FurnaceDidNotResume;
                     try self.checkFuel(&player);
                     const completed = std.mem.eql(u8, self.deps.reload.latest().?.token(), "e2e:furnace-taken");
@@ -131,15 +132,15 @@ const Probe = struct {
         } else if (std.mem.eql(u8, text, "placed")) {
             const at = if (self.config.mode == .chests) chest else oven;
             const state = try (try self.deps.chunks.simulation(1)).getBlock(player.world, at);
-            const kind = self.deps.containers.states.kind(state) orelse return error.ContainerNotPlaced;
+            const kind = self.deps.furnace_blocks.states.kind(state) orelse return error.ContainerNotPlaced;
             switch (self.config.mode) {
                 .chests => {
-                    if (kind != .chest or self.deps.containers.states.facing(state) != .north or self.deps.containers.states.chestType(state) == .single) return error.ChestOrientation;
-                    const partner = self.deps.containers.states.partner(state, at).?;
+                    if (kind != .chest or self.deps.furnace_blocks.states.facing(state) != .north or self.deps.furnace_blocks.states.chestType(state) == .single) return error.ChestOrientation;
+                    const partner = self.deps.furnace_blocks.states.partner(state, at).?;
                     const other = try (try self.deps.chunks.simulation(1)).getBlock(player.world, partner);
-                    if (!std.meta.eql(self.deps.containers.states.partner(other, partner).?, at)) return error.ChestPairing;
+                    if (!std.meta.eql(self.deps.furnace_blocks.states.partner(other, partner).?, at)) return error.ChestPairing;
                 },
-                .furnace => if (kind != .furnace or self.deps.containers.states.facing(state) != .east) return error.FurnaceOrientation,
+                .furnace => if (kind != .furnace or self.deps.furnace_blocks.states.facing(state) != .east) return error.FurnaceOrientation,
                 .crafting => if (kind != .crafting) return error.CraftingTableNotPlaced,
             }
             try self.deps.control.send(handle, "placed");
@@ -149,7 +150,7 @@ const Probe = struct {
             if (value.stack == null or value.stack.?.count != bread_count or try self.deps.items.kind(value.stack.?) != itemKind("minecraft:bread")) return error.ChestContentsIncorrect;
             if (std.mem.eql(u8, text, "deposited")) try self.deps.control.broadcast("deposited") else if (!self.resumed) try self.deps.reload.stage("e2e:chests") else try self.deps.control.send(handle, "verified");
         } else if (std.mem.eql(u8, text, "started")) {
-            const value = self.deps.containers.furnaceState(player.world, oven);
+            const value = self.deps.furnace_blocks.furnaceState(player.world, oven);
             const input = protocols.registry.itemId("minecraft:raw_iron").?;
             if (value.burn_left == 0 or value.duration != self.deps.furnaces.table.recipes[@intCast(input)].?.ticks or value.cook == 0) return error.FurnaceTiming;
             try self.checkFuel(&player);

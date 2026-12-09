@@ -48,6 +48,11 @@ const Campfires = @import("vanilla_containers").campfires.Campfires;
 const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const Durability = @import("vanilla_items").item_properties.Durability;
 const Containers = @import("vanilla_containers").containers.Containers;
+const Chests = @import("vanilla_containers").chests.Chests;
+const FurnaceBlocks = @import("vanilla_containers").furnace.FurnaceBlocks;
+const CraftingTables = @import("vanilla_containers").crafting_tables.CraftingTables;
+const WorldBlocks = @import("world_blocks").WorldBlocks;
+const Levels = @import("vanilla_bodies").levels.Levels;
 const ContainerKey = @import("vanilla_containers").containers.Key;
 const furnace = @import("vanilla_containers").furnace;
 const conservation = @import("menu_conservation_test.zig");
@@ -76,7 +81,7 @@ test "experience pickup consumes one merged count every two ticks and ignores sp
     const fixture = try InventoryFixture.init(bounded.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(bounded.allocator(), &store, &registry, fixture);
-    const experience = containers.deps.experience;
+    const experience = containers.experience;
     bounded.fail_index = bounded.alloc_index;
     fixture.players.records[0].position = .{ .x = 0.5, .y = 8, .z = 0.5 };
     fixture.player_states.records[0].gamemode = .spectator;
@@ -147,7 +152,7 @@ test "mending repairs only equipped damaged items and preserves vanilla odd dama
     const backpack: inventories.Slot = .{ .owner = 1, .index = 9 };
     try std.testing.expect(try fixture.ownership.set(hand, 0, .{ .item = item, .count = 1 }));
     try std.testing.expect(try fixture.ownership.set(backpack, 0, .{ .item = item, .count = 1 }));
-    try std.testing.expectEqual(@as(i32, 1), try containers.deps.experience.repair(0, 3));
+    try std.testing.expectEqual(@as(i32, 1), try containers.experience.repair(0, 3));
     const repaired = (try fixture.ownership.get(hand)).stack.?;
     const lease = try fixture.ownership.acquireItem(repaired.item.definition);
     try std.testing.expect((try item_data.View.parse(lease.read())).get(item_data.key(.damage)) == null);
@@ -155,17 +160,17 @@ test "mending repairs only equipped damaged items and preserves vanilla odd dama
     lease.release();
     try std.testing.expectEqual(try item_data.define(fixture.ownership, kind("minecraft:diamond_pickaxe"), &.{.{ .key = item_data.key(.enchantments), .value = enchanted }}), repaired.item);
     try std.testing.expectEqual(item, (try fixture.ownership.get(backpack)).stack.?.item);
-    try std.testing.expectEqual(@as(i32, 7), try containers.deps.experience.repair(0, 7));
+    try std.testing.expectEqual(@as(i32, 7), try containers.experience.repair(0, 7));
 
     const equipment = [_]u16{ 36, 45, 8, 7, 6, 5 };
     for (0..32) |seed| {
-        containers.deps.experience.random.source = .init(seed);
+        containers.experience.random.source = .init(seed);
         for (equipment) |index| {
             const slot: inventories.Slot = .{ .owner = 1, .index = index };
             const previous = try fixture.ownership.get(slot);
             try std.testing.expect(try fixture.ownership.set(slot, previous.revision, .{ .item = item, .count = 1 }));
         }
-        try std.testing.expectEqual(@as(i32, 2), try containers.deps.experience.repair(0, 14));
+        try std.testing.expectEqual(@as(i32, 2), try containers.experience.repair(0, 14));
         for (equipment) |index| {
             const stack = (try fixture.ownership.get(.{ .owner = 1, .index = index })).stack.?;
             try std.testing.expectEqual(repaired.item, stack.item);
@@ -189,7 +194,7 @@ test "competing experience collectors conserve every point under sustained bound
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
     const fixture = try InventoryFixture.init(bounded.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
-    const experience = (try blockContainers(bounded.allocator(), &store, &registry, fixture)).deps.experience;
+    const experience = (try blockContainers(bounded.allocator(), &store, &registry, fixture)).experience;
     fixture.players.records[1] = fixture.players.records[0];
     fixture.players.records[1].handle = .{ .index = 1, .generation = 1 };
     fixture.players.records[1].uuid = 2;
@@ -237,7 +242,7 @@ test "spawn time orb merging uses the vanilla signed entity group and resets age
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
     const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
-    const experience = (try blockContainers(arena.allocator(), &store, &registry, fixture)).deps.experience;
+    const experience = (try blockContainers(arena.allocator(), &store, &registry, fixture)).experience;
     const world = fixture.players.records[0].world;
     try experience.award(world, .{ 0.5, 8, 0.5 }, 3);
     const index = (try liveOrbs(experience))[0];
@@ -300,7 +305,7 @@ fn verifyAtomicExperience(mode: fault.Disk.Mode) !void {
         defer arena.deinit();
         const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
         defer fixture.service.deinit();
-        const experience = (try blockContainers(arena.allocator(), &store, &registry, fixture)).deps.experience;
+        const experience = (try blockContainers(arena.allocator(), &store, &registry, fixture)).experience;
         const player = &fixture.players.records[0];
         player.position = .{ .x = 0.5, .y = 8, .z = 0.5 };
         const state = &fixture.player_states.records[0];
@@ -367,7 +372,7 @@ test "experience metadata bodies and random state survive reopen and discard int
         const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
         defer fixture.service.deinit();
         const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
-        const experience = containers.deps.experience;
+        const experience = containers.experience;
         if (pass == 0) {
             try experience.award(fixture.players.records[0].world, .{ 8.5, 8, 0.5 }, 73);
             const index = (try liveOrbs(experience))[0];
@@ -411,7 +416,7 @@ test "orb merges preserve denomination counts and minimum age and expiry removes
     const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
-    const experience = containers.deps.experience;
+    const experience = containers.experience;
     fixture.players.records[0].position = .{ .x = 0, .y = 8, .z = 0 };
     fixture.player_states.records[0].gamemode = .spectator;
     try fixture.players.rebuildIndexes();
@@ -455,20 +460,20 @@ test "orb placement fluid currents block effects and fire follow vanilla physics
     const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
-    const experience = containers.deps.experience;
+    const experience = containers.experience;
     const world = fixture.players.records[0].world;
     fixture.player_states.records[0].gamemode = .spectator;
     // Near the orbs, it hears what they do.
     fixture.players.records[0].protocol = selected[0].number;
     fixture.players.records[0].position = .{ .x = 8, .y = 8, .z = 8 };
     try fixture.players.rebuildIndexes();
-    try containers.deps.chunks.setBlock(world, .{ .x = 0, .y = 8, .z = 0 }, @intCast(game_data.registry.blockStateId("minecraft:stone").?));
+    try containers.chunks.setBlock(world, .{ .x = 0, .y = 8, .z = 0 }, @intCast(game_data.registry.blockStateId("minecraft:stone").?));
     try experience.award(world, .{ 1.1, 8, 0.5 }, 1);
     const first = (try liveOrbs(experience))[0];
     try std.testing.expectEqual(@as(f64, 1.25), (try bodyOf(experience, first)).position[0]);
     try std.testing.expectEqual(@as(f64, 8), (try bodyOf(experience, first)).position[1]);
     const water: u16 = @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?);
-    try containers.deps.chunks.setBlock(world, .{ .x = 4, .y = 8, .z = 4 }, water);
+    try containers.chunks.setBlock(world, .{ .x = 4, .y = 8, .z = 4 }, water);
     try experience.award(world, .{ 4.5, 8, 4.5 }, 3);
     const second = (try liveOrbs(experience))[1];
     try setBody(experience, second, "velocity", .{ 0.1, 0, 0.1 });
@@ -477,15 +482,15 @@ test "orb placement fluid currents block effects and fire follow vanilla physics
     try std.testing.expectApproxEqAbs(@as(f64, 0.1) * @as(f64, @as(f32, 0.99)) * @as(f64, @as(f32, 0.98)), body.velocity[0], 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, @as(f32, 0.0005)) * @as(f64, @as(f32, 0.98)), body.velocity[1], 1e-12);
     const stone: u16 = @intCast(game_data.registry.blockStateId("minecraft:stone").?);
-    for ([_]chunks.Position{ .{ .x = 3, .y = 8, .z = 4 }, .{ .x = 4, .y = 8, .z = 3 }, .{ .x = 4, .y = 8, .z = 5 } }) |position| try containers.deps.chunks.setBlock(world, position, stone);
-    try containers.deps.chunks.setBlock(world, .{ .x = 5, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:water[level=4]").?));
+    for ([_]chunks.Position{ .{ .x = 3, .y = 8, .z = 4 }, .{ .x = 4, .y = 8, .z = 3 }, .{ .x = 4, .y = 8, .z = 5 } }) |position| try containers.chunks.setBlock(world, position, stone);
+    try containers.chunks.setBlock(world, .{ .x = 5, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:water[level=4]").?));
     try setBody(experience, second, "position", .{ 4.5, 8, 4.5 });
     try setBody(experience, second, "velocity", .{ 0, 0, 0 });
     try experience.deps.entities.tickAll();
     try std.testing.expectApproxEqAbs(@as(f64, 0.014) * @as(f64, @as(f32, 0.99)) * @as(f64, @as(f32, 0.98)), (try bodyOf(experience, second)).velocity[0], 1e-12);
     try std.testing.expectEqual(@as(f64, 0), (try bodyOf(experience, second)).velocity[2]);
     const lava: u16 = @intCast(game_data.registry.blockStateId("minecraft:lava[level=0]").?);
-    try containers.deps.chunks.setBlock(world, .{ .x = 10, .y = 8, .z = 4 }, lava);
+    try containers.chunks.setBlock(world, .{ .x = 10, .y = 8, .z = 4 }, lava);
     try experience.award(world, .{ 10.5, 8, 4.5 }, 7);
     const burning = (try liveOrbs(experience))[2];
     try setBody(experience, burning, "velocity", .{ 0, 0, 0 });
@@ -494,8 +499,8 @@ test "orb placement fluid currents block effects and fire follow vanilla physics
     try std.testing.expectEqual(@as(i16, 300), (try orbOf(experience, burning)).fire);
     try experience.deps.entities.tickAll();
     try std.testing.expect(!(try orbOf(experience, burning)).alive);
-    try containers.deps.chunks.setBlock(world, .{ .x = 12, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:bubble_column[drag=false]").?));
-    try containers.deps.chunks.setBlock(world, .{ .x = 14, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:cobweb").?));
+    try containers.chunks.setBlock(world, .{ .x = 12, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:bubble_column[drag=false]").?));
+    try containers.chunks.setBlock(world, .{ .x = 14, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:cobweb").?));
     const window = experience.deps.physics.level(world);
     var moving = (try bodyOf(experience, second));
     moving.position = .{ 12.5, 8, 4.5 };
@@ -513,7 +518,7 @@ test "orb placement fluid currents block effects and fire follow vanilla physics
     try std.testing.expectApproxEqAbs(@as(f64, 14.525), stuck.body.position[0], 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 8.4985), stuck.body.position[1], 1e-12);
     try std.testing.expectEqual(@as([3]f64, .{ 0, 0, 0 }), stuck.body.velocity);
-    try containers.deps.chunks.setBlock(world, .{ .x = 20, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:honey_block").?));
+    try containers.chunks.setBlock(world, .{ .x = 20, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:honey_block").?));
     moving.position = .{ 21.2, 8.5, 4.5 };
     moving.velocity = .{ 0, -0.3, 0.1 };
     subject.old_position = moving.position;
@@ -541,40 +546,40 @@ test "furnace recipe rewards survive reordered content and claim exactly once" {
         const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
         if (pass == 1) {
             _ = try provider.register(fixture.definitions, arena.allocator(), .{ .recipes = &.{.{ .name = "aaa:inserted", .type = "minecraft:smelting", .definition = .{ .cooking = .{ .input = .{ .item = "minecraft:dirt" }, .result = .{ .item = "minecraft:diamond" }, .experience = 100 } } }} }, null);
-            try std.testing.expectEqual(fixture.kinds.furnaces.table.cooking_names.len, containers.reward_ids.len);
+            try std.testing.expectEqual(fixture.kinds.furnaces.table.cooking_names.len, containers.furnaces.reward_ids.len);
             try std.testing.expectEqual(saved_recipe + 1, fixture.kinds.furnaces.table.recipes[kind("minecraft:raw_iron")].?.index);
         }
         const key: ContainerKey = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
-        const state = containers.states.furnaces[0][0];
+        const state = containers.furnaces.states.furnaces[0][0];
         if (pass == 0) {
-            try containers.deps.chunks.setBlock(key.world, key.position, state);
+            try containers.chunks.setBlock(key.world, key.position, state);
             const recipe = fixture.kinds.furnaces.table.recipes[kind("minecraft:raw_iron")].?;
             saved_recipe = recipe.index;
-            for (0..7) |_| try containers.recordRecipe(key, recipe.index);
+            for (0..7) |_| try containers.furnaces.recordRecipe(key, recipe.index);
             try std.testing.expect(try fixture.ownership.set(Containers.slot(key.world, key.position, 2), 0, .{ .item = try fixture.items.define("minecraft:iron_ingot"), .count = 2 }));
-            try containers.checkpoint(containers.deps.storage);
+            try containers.checkpoint();
             try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
-            try containers.deps.chunks.checkpoint(try store.openSpace("chunks"));
+            try containers.chunks.checkpoint(try store.openSpace("chunks"));
             try store.waitDurable(try store.commit(1));
         } else {
             const player = &fixture.players.records[0];
             player.protocol = selected[0].number;
             player.position = .{ .x = 2, .y = 1, .z = 3 };
-            try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .use, .player = player, .position = key.position, .state = state }));
-            const view = &containers.views[0];
+            try std.testing.expectEqual(BlockActions.Result.applied, try containers.actions.apply(.{ .action = .use, .player = player, .position = key.position, .state = state }));
+            const view = &containers.base.views[0];
             view.opened = true;
-            try containers.click(player.handle.?, .{ .window_id = view.window, .state_id = 0, .slot = 2, .button = 1, .mode = 0 });
+            try containers.base.click(player.handle.?, .{ .window_id = view.window, .state_id = 0, .slot = 2, .button = 1, .mode = 0 });
             try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(Containers.slot(key.world, key.position, 2))).stack.?.count);
             var total: i32 = 0;
-            for ((try liveOrbs(containers.deps.experience))) |index| {
-                const orb = (try orbOf(containers.deps.experience, index));
+            for ((try liveOrbs(containers.experience))) |index| {
+                const orb = (try orbOf(containers.experience, index));
                 total += orb.count * orb.value;
             }
             try std.testing.expect(total == 4 or total == 5);
-            try containers.click(player.handle.?, .{ .window_id = view.window, .state_id = 0, .slot = 2, .button = 0, .mode = 0 });
+            try containers.base.click(player.handle.?, .{ .window_id = view.window, .state_id = 0, .slot = 2, .button = 0, .mode = 0 });
             var after: i32 = 0;
-            for ((try liveOrbs(containers.deps.experience))) |index| {
-                const orb = (try orbOf(containers.deps.experience, index));
+            for ((try liveOrbs(containers.experience))) |index| {
+                const orb = (try orbOf(containers.experience, index));
                 after += orb.count * orb.value;
             }
             try std.testing.expectEqual(total, after);
@@ -688,7 +693,27 @@ test "default item identity matches the serialized definition" {
     try std.testing.expectEqual(item_data.defaultId(kind("minecraft:iron_ingot")), try fixture.items.defineKind(kind("minecraft:iron_ingot")));
 }
 
-fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, fixture: InventoryFixture) !*Containers {
+/// Containers with the kinds a world places: chests, furnaces and crafting tables, and what they
+/// stand on.
+const BlockScene = struct {
+    base: *Containers,
+    chests: *Chests,
+    furnaces: *FurnaceBlocks,
+    crafting_tables: *CraftingTables,
+    chunks: *chunks.Chunks,
+    experience: *Experience,
+    actions: *BlockActions,
+    world_blocks: *WorldBlocks,
+    levels: *Levels,
+    resources: *records.Workspaces,
+
+    /// What the furnaces keep: those lit and what they cooked.
+    fn checkpoint(self: *const BlockScene) !void {
+        try self.furnaces.checkpoint(self.furnaces.deps.storage);
+    }
+};
+
+fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, fixture: InventoryFixture) !*BlockScene {
     const resources = try records.Workspaces.init(allocator, std.testing.io, .{});
     const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 64, .cache_sections = 128, .cache_groups = 4 }, .{ .storage = try store.openSpace("chunks"), .metrics = registry, .record_workspaces = resources });
     const domains = try Domains.init(allocator, .{}, .{ .players = fixture.players });
@@ -715,28 +740,55 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
     // Orbs hear of the columns that load, and of those that tick, from the first tick on.
     domains.tick();
     try entity_columns.tick();
-    return Containers.init(allocator, std.testing.io, .{}, .{
-        .definitions = fixture.definitions.blocks,
-        .furnaces = fixture.kinds.furnaces,
-        .campfire_recipes = fixture.kinds.campfires,
-        .experience = experience,
-        .metrics = registry,
+    const world_blocks = physics.deps.levels.deps.world_blocks;
+    const actions = try BlockActions.init(allocator, .{});
+    const base = try Containers.init(allocator, .{}, .{
         .players = fixture.players,
+        .domains = domains,
         .player_states = fixture.player_states,
         .inventory = fixture.menu,
-        .domains = domains,
         .inventories = fixture.ownership,
-        .chunks = terrain,
-        .world_blocks = physics.deps.levels.deps.world_blocks,
-        .ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024 }, .{ .domains = domains, .record_workspaces = resources, .storage = try store.openSpace("ticks") }),
-        .actions = try BlockActions.init(allocator, .{}),
+        .world_blocks = world_blocks,
         .dropped = fixture.dropped,
         .levels = physics.deps.levels,
         .sessions = fixture.service,
         .packets = sender,
-        .storage = try store.openSpace("containers"),
-        .record_workspaces = resources,
     });
+    const scene = try allocator.create(BlockScene);
+    scene.* = .{
+        .base = base,
+        .chests = try Chests.init(allocator, .{
+            .containers = base,
+            .definitions = fixture.definitions.blocks,
+            .actions = actions,
+            .world_blocks = world_blocks,
+            .ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024 }, .{ .domains = domains, .record_workspaces = resources, .storage = try store.openSpace("ticks") }),
+            .players = fixture.players,
+            .player_states = fixture.player_states,
+        }),
+        .furnaces = try FurnaceBlocks.init(allocator, std.testing.io, .{}, .{
+            .containers = base,
+            .furnaces = fixture.kinds.furnaces,
+            .actions = actions,
+            .world_blocks = world_blocks,
+            .players = fixture.players,
+            .player_states = fixture.player_states,
+            .inventory = fixture.menu,
+            .inventories = fixture.ownership,
+            .experience = experience,
+            .metrics = registry,
+            .storage = try store.openSpace(FurnaceBlocks.id),
+            .record_workspaces = resources,
+        }),
+        .crafting_tables = try CraftingTables.init(allocator, .{ .containers = base, .actions = actions, .world_blocks = world_blocks }),
+        .chunks = terrain,
+        .experience = experience,
+        .actions = actions,
+        .world_blocks = world_blocks,
+        .levels = physics.deps.levels,
+        .resources = resources,
+    };
+    return scene;
 }
 
 test "lit furnaces past what a fixed list held all burn, and keep the order they were lit in" {
@@ -755,35 +807,35 @@ test "lit furnaces past what a fixed list held all burn, and keep the order they
     const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(allocator, &store, &registry, fixture);
-    const north = containers.states.furnaces[0];
+    const north = containers.furnaces.states.furnaces[0];
     const iron = try fixture.items.define("minecraft:raw_iron");
     const coal = try fixture.items.define("minecraft:coal");
     // More than the 256 a fixed list once held, all in the column the player ticks.
     var keys: [300]ContainerKey = undefined;
     for (&keys, 0..) |*key, index| {
         key.* = .{ .world = fixture.players.records[0].world, .position = .{ .x = @intCast(1 + index % 15), .y = @intCast(1 + index / 225), .z = @intCast(index / 15 % 15) } };
-        try containers.deps.chunks.setBlock(key.world, key.position, north[0]);
+        try containers.chunks.setBlock(key.world, key.position, north[0]);
         try std.testing.expect(try fixture.ownership.editMany(&.{
             .{ .slot = .{ .owner = key.owner(), .index = 0 }, .revision = 0, .stack = .{ .item = iron, .count = 2 } },
             .{ .slot = .{ .owner = key.owner(), .index = 1 }, .revision = 0, .stack = .{ .item = coal, .count = 1 } },
         }));
-        try std.testing.expect(try containers.activate(key.*));
+        try std.testing.expect(try containers.furnaces.activate(key.*));
     }
-    try furnace.tick(containers);
-    for (keys) |key| try std.testing.expectEqual(@as(u32, 1), containers.furnaceState(key.world, key.position).cook);
+    try containers.base.tickBlockEntities();
+    for (keys) |key| try std.testing.expectEqual(@as(u32, 1), containers.furnaces.furnaceState(key.world, key.position).cook);
     // Three go out: the rest keep their order, and one lit again comes last.
-    for ([_]usize{ 299, 10, 150 }) |gone| try containers.deactivate(keys[gone]);
-    containers.compactFurnaces();
-    try std.testing.expectEqual(@as(usize, 297), containers.active.len);
-    try std.testing.expect(try containers.activate(keys[10]));
+    for ([_]usize{ 299, 10, 150 }) |gone| try containers.base.stop(keys[gone]);
+    containers.base.compact();
+    try std.testing.expectEqual(@as(usize, 297), containers.base.active.len);
+    try std.testing.expect(try containers.furnaces.activate(keys[10]));
     var at: usize = 0;
     for (keys, 0..) |key, index| {
         if (index == 10 or index == 150 or index == 299) continue;
-        try std.testing.expectEqual(key, containers.active.at(at).key);
+        try std.testing.expectEqual(key, containers.base.active.at(at).key);
         at += 1;
     }
-    try std.testing.expectEqual(keys[10], containers.active.at(at).key);
-    try std.testing.expectEqual(@as(usize, 298), containers.active_count);
+    try std.testing.expectEqual(keys[10], containers.base.active.at(at).key);
+    try std.testing.expectEqual(@as(usize, 298), containers.base.active_count);
 }
 
 test "furnaces preserve exact cooking fuel and light transitions across durable restart" {
@@ -807,56 +859,56 @@ test "furnaces preserve exact cooking fuel and light transitions across durable 
         const containers = try blockContainers(bounded.allocator(), &store, &registry, fixture);
         bounded.fail_index = bounded.alloc_index;
         key = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
-        const north = containers.states.furnaces[0];
+        const north = containers.furnaces.states.furnaces[0];
         if (phase == 0) {
             const iron = try fixture.items.define("minecraft:raw_iron");
             const coal = try fixture.items.define("minecraft:coal");
             for (0..8) |index| {
                 const next: ContainerKey = .{ .world = key.world, .position = .{ .x = @intCast(index + 2), .y = 1, .z = 0 } };
-                try containers.deps.chunks.setBlock(next.world, next.position, north[0]);
+                try containers.chunks.setBlock(next.world, next.position, north[0]);
                 try std.testing.expect(try fixture.ownership.editMany(&.{
                     .{ .slot = .{ .owner = next.owner(), .index = 0 }, .revision = 0, .stack = .{ .item = iron, .count = 2 } },
                     .{ .slot = .{ .owner = next.owner(), .index = 1 }, .revision = 0, .stack = .{ .item = coal, .count = 1 } },
                 }));
-                try std.testing.expect(try containers.activate(next));
+                try std.testing.expect(try containers.furnaces.activate(next));
             }
-            for (0..73) |_| try furnace.tick(containers);
-            const value = containers.furnaceState(key.world, key.position);
+            for (0..73) |_| try containers.base.tickBlockEntities();
+            const value = containers.furnaces.furnaceState(key.world, key.position);
             try std.testing.expectEqual(@as(u32, 73), value.cook);
             try std.testing.expectEqual(@as(u32, 200), value.duration);
             expected_burn = value.burn_left;
-            try std.testing.expectEqual(north[1], (try containers.deps.world_blocks.read(1, key.world, .{key.position}))[0]);
+            try std.testing.expectEqual(north[1], (try containers.world_blocks.read(1, key.world, .{key.position}))[0]);
             var encoded = key.encode();
             var bytes: [furnace.encoded_bytes]u8 = undefined;
             var lengths: [1]?usize = undefined;
-            try containers.table.getBatch(&.{.{ .key = &encoded, .destination = &bytes }}, &lengths);
+            try containers.furnaces.table.getBatch(&.{.{ .key = &encoded, .destination = &bytes }}, &lengths);
             try std.testing.expect(lengths[0] == null);
-            try containers.checkpoint(containers.deps.storage);
+            try containers.checkpoint();
             try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
-            try containers.deps.chunks.checkpoint(try store.openSpace("chunks"));
+            try containers.chunks.checkpoint(try store.openSpace("chunks"));
             try store.waitDurable(try store.commit(1));
         } else if (phase == 1) {
-            try std.testing.expectEqual(@as(usize, 8), containers.active_count);
-            const restored = containers.furnaceState(key.world, key.position);
+            try std.testing.expectEqual(@as(usize, 8), containers.base.active_count);
+            const restored = containers.furnaces.furnaceState(key.world, key.position);
             try std.testing.expectEqual(@as(u32, 73), restored.cook);
             try std.testing.expectEqual(expected_burn, restored.burn_left);
-            for (0..127) |_| try furnace.tick(containers);
+            for (0..127) |_| try containers.base.tickBlockEntities();
             const output = (try fixture.ownership.get(.{ .owner = key.owner(), .index = 2 })).stack.?;
             try std.testing.expectEqual(kind("minecraft:iron_ingot"), try fixture.items.kind(output));
             try std.testing.expectEqual(@as(u16, 1), output.count);
             try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(.{ .owner = key.owner(), .index = 0 })).stack.?.count);
-            for (0..200) |_| try furnace.tick(containers);
+            for (0..200) |_| try containers.base.tickBlockEntities();
             try std.testing.expectEqual(@as(u16, 2), (try fixture.ownership.get(.{ .owner = key.owner(), .index = 2 })).stack.?.count);
             try std.testing.expect((try fixture.ownership.get(.{ .owner = key.owner(), .index = 0 })).stack == null);
-            for (0..1201) |_| try furnace.tick(containers);
-            try std.testing.expectEqual(@as(usize, 0), containers.active_count);
-            try std.testing.expectEqual(north[0], (try containers.deps.world_blocks.read(1, key.world, .{key.position}))[0]);
-            try containers.checkpoint(containers.deps.storage);
+            for (0..1201) |_| try containers.base.tickBlockEntities();
+            try std.testing.expectEqual(@as(usize, 0), containers.base.active_count);
+            try std.testing.expectEqual(north[0], (try containers.world_blocks.read(1, key.world, .{key.position}))[0]);
+            try containers.checkpoint();
             try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
-            try containers.deps.chunks.checkpoint(try store.openSpace("chunks"));
+            try containers.chunks.checkpoint(try store.openSpace("chunks"));
             try store.waitDurable(try store.commit(2));
         } else {
-            try std.testing.expectEqual(@as(usize, 0), containers.active_count);
+            try std.testing.expectEqual(@as(usize, 0), containers.base.active_count);
             try std.testing.expectEqual(@as(u16, 2), (try fixture.ownership.get(.{ .owner = key.owner(), .index = 2 })).stack.?.count);
         }
     }
@@ -955,17 +1007,17 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         const first: ContainerKey = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
         const second: ContainerKey = .{ .world = first.world, .position = .{ .x = 3, .y = 1, .z = 0 } };
         for ([_]ContainerKey{ first, second }) |key| {
-            try std.testing.expectEqual(BlockActions.Result.applied, try blocks.deps.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = key.position, .state = blocks.states.chests[0][0][0] }));
+            try std.testing.expectEqual(BlockActions.Result.applied, try blocks.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = key.position, .state = blocks.chests.states.chests[0][0][0] }));
         }
-        const state = (try blocks.deps.world_blocks.read(1, first.world, .{first.position}))[0];
-        try std.testing.expectEqual(second.position, blocks.states.partner(state, first.position).?);
+        const state = (try blocks.world_blocks.read(1, first.world, .{first.position}))[0];
+        try std.testing.expectEqual(second.position, blocks.chests.states.partner(state, first.position).?);
         try std.testing.expect(try fixture.ownership.set(Containers.slot(first.world, first.position, 0), 0, bread));
-        var replay = blocks.deps.levels.random.*;
+        var replay = blocks.levels.random.*;
         try mine(blocks, &fixture.players.records[0], first.position, state);
         try std.testing.expect((try fixture.ownership.get(Containers.slot(first.world, first.position, 0))).stack == null);
         try std.testing.expectEqual(@as(u64, 0), (try fixture.ownership.get(Containers.slot(first.world, first.position, 1))).revision);
-        try std.testing.expectEqual(@as(u16, 0), (try blocks.deps.world_blocks.read(1, first.world, .{first.position}))[0]);
-        try std.testing.expectEqual(blocks.states.chests[0][0][0], (try blocks.deps.world_blocks.read(1, second.world, .{second.position}))[0]);
+        try std.testing.expectEqual(@as(u16, 0), (try blocks.world_blocks.read(1, first.world, .{first.position}))[0]);
+        try std.testing.expectEqual(blocks.chests.states.chests[0][0][0], (try blocks.world_blocks.read(1, second.world, .{second.position}))[0]);
         var drops = fixture.dropped.rows();
         const drop = (try drops.next()).?;
         try std.testing.expect((try drops.next()) == null);
@@ -981,16 +1033,16 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         for (1..Containers.chest_slots) |_| for (0..3) |_| {
             _ = replay.nextDouble();
         };
-        try std.testing.expectEqual(replay, blocks.deps.levels.random.*);
+        try std.testing.expectEqual(replay, blocks.levels.random.*);
         try std.testing.expectEqual(where, body.position);
         try std.testing.expectEqual(thrown, body.velocity);
         const last: ContainerKey = .{ .world = first.world, .position = .{ .x = 5, .y = 1, .z = 0 } };
-        const placed = try blocks.deps.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = last.position, .state = blocks.states.chests[0][0][0] });
+        const placed = try blocks.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = last.position, .state = blocks.chests.states.chests[0][0][0] });
         try std.testing.expectEqual(BlockActions.Result.applied, placed);
         try std.testing.expect(try fixture.ownership.set(Containers.slot(last.world, last.position, 0), 0, bread));
         // However many drops follow, nothing is refused: the chest's bread drops with them.
         const before = fixture.dropped.count();
-        try mine(blocks, &fixture.players.records[0], last.position, blocks.states.chests[0][0][0]);
+        try mine(blocks, &fixture.players.records[0], last.position, blocks.chests.states.chests[0][0][0]);
         try std.testing.expect((try fixture.ownership.get(Containers.slot(last.world, last.position, 0))).stack == null);
         try std.testing.expectEqual(before + 1, fixture.dropped.count());
     }
@@ -1014,8 +1066,8 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
     const containers = try blockContainers(bounded.allocator(), &store, &registry, fixture);
     bounded.fail_index = bounded.alloc_index;
     const key: ContainerKey = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
-    const chest = containers.states.chests[0][0][0];
-    try containers.deps.chunks.setBlock(key.world, key.position, chest);
+    const chest = containers.chests.states.chests[0][0][0];
+    try containers.chunks.setBlock(key.world, key.position, chest);
     const bread: inventories.Stack = .{ .item = try fixture.items.define("minecraft:bread"), .count = 17 };
     const coal: inventories.Stack = .{ .item = try fixture.items.define("minecraft:coal"), .count = 6 };
     try std.testing.expect(try fixture.ownership.set(Containers.slot(key.world, key.position, 0), 0, bread));
@@ -1027,58 +1079,58 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
         state.gamemode = .survival;
         player.position = .{ .x = 2, .y = 1, .z = 3 };
         player.protocol = selected[0].number;
-        try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .use, .player = player, .position = key.position, .state = chest }));
-        containers.views[player.handle.?.index].opened = true;
+        try std.testing.expectEqual(BlockActions.Result.applied, try containers.actions.apply(.{ .action = .use, .player = player, .position = key.position, .state = chest }));
+        containers.base.views[player.handle.?.index].opened = true;
     }
     const alice = fixture.players.records[0].handle.?;
     const bob = fixture.players.records[1].handle.?;
-    const alice_window = containers.views[0].window;
-    const bob_window = containers.views[1].window;
+    const alice_window = containers.base.views[0].window;
+    const bob_window = containers.base.views[1].window;
     var watched: usize = 0;
-    for (containers.watches) |entry| watched += @intFromBool(entry.users != 0);
+    for (containers.base.watches) |entry| watched += @intFromBool(entry.users != 0);
     try std.testing.expectEqual(@as(usize, 3), watched);
-    const shared = containers.watchOf(key.owner()).?;
-    try std.testing.expectEqual(@as(usize, 2), containers.watches[shared].users);
+    const shared = containers.base.watchOf(key.owner()).?;
+    try std.testing.expectEqual(@as(usize, 2), containers.base.watches[shared].users);
     const coal_slot: inventories.Slot = .{ .owner = 1, .index = std.math.maxInt(u16) };
     const bread_slot: inventories.Slot = .{ .owner = 2, .index = std.math.maxInt(u16) };
     const stored = try fixture.ownership.get(coal_slot);
     try std.testing.expect(try fixture.ownership.set(coal_slot, stored.revision, coal));
-    try containers.click(alice, .{ .window_id = alice_window, .state_id = 0, .slot = -999, .button = 0, .mode = 5 });
-    try containers.click(alice, .{ .window_id = alice_window, .state_id = 0, .slot = 1, .button = 1, .mode = 5 });
-    try containers.click(bob, .{ .window_id = bob_window, .state_id = 0, .slot = 0, .button = 0, .mode = 0 });
-    try containers.click(bob, .{ .window_id = bob_window, .state_id = 0, .slot = 1, .button = 0, .mode = 0 });
-    try containers.click(alice, .{ .window_id = alice_window, .state_id = 0, .slot = -999, .button = 2, .mode = 5 });
+    try containers.base.click(alice, .{ .window_id = alice_window, .state_id = 0, .slot = -999, .button = 0, .mode = 5 });
+    try containers.base.click(alice, .{ .window_id = alice_window, .state_id = 0, .slot = 1, .button = 1, .mode = 5 });
+    try containers.base.click(bob, .{ .window_id = bob_window, .state_id = 0, .slot = 0, .button = 0, .mode = 0 });
+    try containers.base.click(bob, .{ .window_id = bob_window, .state_id = 0, .slot = 1, .button = 0, .mode = 0 });
+    try containers.base.click(alice, .{ .window_id = alice_window, .state_id = 0, .slot = -999, .button = 2, .mode = 5 });
     try std.testing.expectEqual(bread, (try fixture.ownership.get(Containers.slot(key.world, key.position, 1))).stack.?);
     try std.testing.expectEqual(coal, (try fixture.ownership.get(coal_slot)).stack.?);
-    try containers.click(bob, .{ .window_id = bob_window, .state_id = 0, .slot = 1, .button = 0, .mode = 0 });
-    try containers.click(alice, .{ .window_id = alice_window, .state_id = 0, .slot = 1, .button = 0, .mode = 1 });
+    try containers.base.click(bob, .{ .window_id = bob_window, .state_id = 0, .slot = 1, .button = 0, .mode = 0 });
+    try containers.base.click(alice, .{ .window_id = alice_window, .state_id = 0, .slot = 1, .button = 0, .mode = 1 });
     try std.testing.expectEqual(bread, (try fixture.ownership.get(bread_slot)).stack.?);
     try std.testing.expectEqual(coal, (try fixture.ownership.get(coal_slot)).stack.?);
-    try containers.closeWindow(.{ .index = 0, .generation = 2 }, alice_window);
-    try std.testing.expect(containers.opened.contains(0));
-    try containers.closeWindow(alice, alice_window);
-    try std.testing.expect(!containers.opened.contains(0));
-    try std.testing.expect(containers.opened.contains(1));
-    try std.testing.expectEqual(@as(usize, 1), containers.watches[shared].users);
+    try containers.base.closeWindow(.{ .index = 0, .generation = 2 }, alice_window);
+    try std.testing.expect(containers.base.opened.contains(0));
+    try containers.base.closeWindow(alice, alice_window);
+    try std.testing.expect(!containers.base.opened.contains(0));
+    try std.testing.expect(containers.base.opened.contains(1));
+    try std.testing.expectEqual(@as(usize, 1), containers.base.watches[shared].users);
     try std.testing.expectEqual(coal, (try fixture.ownership.get(coal_slot)).stack.?);
     try fixture.menu.closeMenu(0);
     try std.testing.expect((try fixture.ownership.get(coal_slot)).stack == null);
     try std.testing.expectEqual(coal, (try fixture.ownership.get(.{ .owner = 1, .index = 36 })).stack.?);
     try std.testing.expectEqual(bread, (try fixture.ownership.get(bread_slot)).stack.?);
-    try containers.closeWindow(bob, bob_window);
+    try containers.base.closeWindow(bob, bob_window);
     try fixture.menu.closeMenu(1);
     try std.testing.expect((try fixture.ownership.get(bread_slot)).stack == null);
     try std.testing.expectEqual(bread, (try fixture.ownership.get(.{ .owner = 2, .index = 36 })).stack.?);
-    for (containers.watches) |entry| try std.testing.expectEqual(@as(usize, 0), entry.users);
+    for (containers.base.watches) |entry| try std.testing.expectEqual(@as(usize, 0), entry.users);
 
-    try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .use, .player = &fixture.players.records[1], .position = key.position, .state = chest }));
+    try std.testing.expectEqual(BlockActions.Result.applied, try containers.actions.apply(.{ .action = .use, .player = &fixture.players.records[1], .position = key.position, .state = chest }));
     fixture.players.records[1].handle = null;
-    try containers.tick();
-    try std.testing.expect(!containers.opened.contains(1));
+    try containers.base.tick();
+    try std.testing.expect(!containers.base.opened.contains(1));
     try std.testing.expect(!fixture.menu.states[1].external);
-    for (containers.watches) |entry| try std.testing.expectEqual(@as(usize, 0), entry.users);
+    for (containers.base.watches) |entry| try std.testing.expectEqual(@as(usize, 0), entry.users);
 
-    try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .use, .player = &fixture.players.records[0], .position = key.position, .state = chest }));
+    try std.testing.expectEqual(BlockActions.Result.applied, try containers.actions.apply(.{ .action = .use, .player = &fixture.players.records[0], .position = key.position, .state = chest }));
     var edits: [37]inventories.Edit = undefined;
     for (&edits, 9..) |*edit, index| {
         const destination: inventories.Slot = .{ .owner = 1, .index = @intCast(index) };
@@ -1093,7 +1145,7 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
     try std.testing.expect(try fixture.ownership.set(destination, previous.revision, bread));
     const before = fixture.dropped.count();
     try mine(containers, &fixture.players.records[0], key.position, chest);
-    try std.testing.expect(!containers.opened.contains(0));
+    try std.testing.expect(!containers.base.opened.contains(0));
     try std.testing.expectEqual(before + 1, fixture.dropped.count());
     // With no room left in the inventory, closing drops what the cursor holds: nothing waits.
     const dropped_before = fixture.dropped.count();
@@ -1105,16 +1157,16 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
 
 /// A container mined as Mining breaks a block: its action passes, then the block goes, and what
 /// it held drops as it does.
-fn mine(containers: *Containers, player: *const @import("players").players.Players.Player, position: chunks.Position, state: u16) !void {
-    try std.testing.expectEqual(BlockActions.Result.pass, try containers.deps.actions.apply(.{ .action = .remove, .player = player, .position = position, .state = state }));
-    try containers.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = 0 }}, .{});
+fn mine(containers: *const BlockScene, player: *const @import("players").players.Players.Player, position: chunks.Position, state: u16) !void {
+    try std.testing.expectEqual(BlockActions.Result.pass, try containers.actions.apply(.{ .action = .remove, .player = player, .position = position, .state = state }));
+    try containers.world_blocks.set(player.world, &.{.{ .position = position, .state = 0 }}, .{});
 }
 
-fn checkpointMenus(fixture: InventoryFixture, containers: *Containers, store: *storage.Store) ![5]u64 {
+fn checkpointMenus(fixture: InventoryFixture, containers: *const BlockScene, store: *storage.Store) ![5]u64 {
     var ends: [5]u64 = undefined;
-    try containers.deps.chunks.checkpoint(try store.openSpace("chunks"));
+    try containers.chunks.checkpoint(try store.openSpace("chunks"));
     ends[0] = store.end;
-    try containers.checkpoint(containers.deps.storage);
+    try containers.checkpoint();
     ends[1] = store.end;
     try fixture.bodies.checkpoint(fixture.bodies.deps.storage);
     ends[2] = store.end;
@@ -1199,15 +1251,15 @@ test "interrupted container saves recover a complete ownership snapshot" {
             fixture.players.records[1].handle = .{ .index = 1, .generation = 1 };
             chest_key = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
             furnace_key = .{ .world = chest_key.world, .position = .{ .x = 4, .y = 1, .z = 0 } };
-            const chest = containers.states.chests[0][0][0];
-            try containers.deps.chunks.setBlock(chest_key.world, chest_key.position, chest);
-            try containers.deps.chunks.setBlock(furnace_key.world, furnace_key.position, containers.states.furnaces[0][0]);
+            const chest = containers.chests.states.chests[0][0][0];
+            try containers.chunks.setBlock(chest_key.world, chest_key.position, chest);
+            try containers.chunks.setBlock(furnace_key.world, furnace_key.position, containers.furnaces.states.furnaces[0][0]);
             for (fixture.players.records, fixture.player_states.records) |*player, *state| {
                 state.gamemode = .survival;
                 player.position = .{ .x = 2, .y = 1, .z = 3 };
                 player.protocol = selected[0].number;
-                try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .use, .player = player, .position = chest_key.position, .state = chest }));
-                containers.views[player.handle.?.index].opened = true;
+                try std.testing.expectEqual(BlockActions.Result.applied, try containers.actions.apply(.{ .action = .use, .player = player, .position = chest_key.position, .state = chest }));
+                containers.base.views[player.handle.?.index].opened = true;
             }
             const bread: inventories.Stack = .{ .item = try fixture.items.define(conserved_names[0]), .count = 17 };
             const coal: inventories.Stack = .{ .item = try fixture.items.define(conserved_names[1]), .count = 6 };
@@ -1225,22 +1277,22 @@ test "interrupted container saves recover a complete ownership snapshot" {
             var edits: [initial_slots.len]inventories.Edit = undefined;
             for (initial_slots, stacks, &edits) |slot, stack, *edit| edit.* = .{ .slot = slot, .revision = (try fixture.ownership.get(slot)).revision, .stack = stack };
             try std.testing.expect(try fixture.ownership.editMany(&edits));
-            try std.testing.expect(try containers.activate(furnace_key));
-            for (0..73) |_| try furnace.tick(containers);
-            saved_burn = containers.furnaceState(furnace_key.world, furnace_key.position).burn_left;
+            try std.testing.expect(try containers.furnaces.activate(furnace_key));
+            for (0..73) |_| try containers.base.tickBlockEntities();
+            saved_burn = containers.furnaces.furnaceState(furnace_key.world, furnace_key.position).burn_left;
             _ = try checkpointMenus(fixture, containers, &store);
             try store.waitDurable(try store.commit(1));
             cuts[0] = store.end;
             const bob = fixture.players.records[1].handle.?;
-            const window = containers.views[1].window;
-            try containers.click(bob, .{ .window_id = window, .state_id = 0, .slot = 0, .button = 0, .mode = 0 });
-            try containers.click(bob, .{ .window_id = window, .state_id = 0, .slot = -999, .button = 0, .mode = 0 });
-            try containers.closeWindow(bob, window);
-            try containers.closeWindow(fixture.players.records[0].handle.?, containers.views[0].window);
+            const window = containers.base.views[1].window;
+            try containers.base.click(bob, .{ .window_id = window, .state_id = 0, .slot = 0, .button = 0, .mode = 0 });
+            try containers.base.click(bob, .{ .window_id = window, .state_id = 0, .slot = -999, .button = 0, .mode = 0 });
+            try containers.base.closeWindow(bob, window);
+            try containers.base.closeWindow(fixture.players.records[0].handle.?, containers.base.views[0].window);
             try fixture.menu.closeMenu(0);
             try fixture.menu.closeMenu(1);
             try mine(containers, &fixture.players.records[0], chest_key.position, chest);
-            for (0..127) |_| try furnace.tick(containers);
+            for (0..127) |_| try containers.base.tickBlockEntities();
             const ends = try checkpointMenus(fixture, containers, &store);
             @memcpy(cuts[1..6], &ends);
             _ = try store.commit(2);
@@ -1277,9 +1329,9 @@ test "interrupted container saves recover a complete ownership snapshot" {
             try std.testing.expectEqual(@as(u64, if (complete) 2 else 1), store.lastTick());
             const totals = try countOwned(fixture, &.{ chest_key, furnace_key });
             try std.testing.expectEqualSlices(u64, &.{ 17, 6, 3, if (complete) 1 else 2, if (complete) 1 else 0 }, &totals);
-            try std.testing.expectEqual(complete, ((try containers.deps.world_blocks.read(1, chest_key.world, .{chest_key.position}))[0]) == 0);
+            try std.testing.expectEqual(complete, ((try containers.world_blocks.read(1, chest_key.world, .{chest_key.position}))[0]) == 0);
             try std.testing.expectEqual(@as(usize, if (complete) 1 else 0), fixture.dropped.count());
-            const counters = containers.furnaceState(furnace_key.world, furnace_key.position);
+            const counters = containers.furnaces.furnaceState(furnace_key.world, furnace_key.position);
             try std.testing.expectEqual(@as(u32, if (complete) 0 else 73), counters.cook);
             try std.testing.expectEqual(saved_burn - @as(u32, if (complete) 127 else 0), counters.burn_left);
             for (0..2) |player| {
@@ -1514,24 +1566,24 @@ test "recipe book placement validates real crafting table and furnace views befo
         const recipe = for (fixture.definitions.book.table.book) |*entry| {
             if (std.mem.eql(u8, name, entry.name)) break entry;
         } else unreachable;
-        containers.views[0] = .{
+        containers.base.views[0] = .{
             .opened = true,
             .generation = 1,
             .life = player.life,
             .key = key,
             .owners = .{ key.owner(), 0 },
-            .kind = if (station == 0) .crafting else .furnace,
+            .kind = if (station == 0) containers.crafting_tables.kind else containers.furnaces.kind,
             .container_slots = if (station == 0) 10 else 3,
             .window = 4,
         };
         bounded.fail_index = bounded.alloc_index;
-        try std.testing.expectEqual(recipe_placement.Result.blocked, try containers.placeRecipe(player.handle.?, 3, &fixture.definitions.book.table, recipe, true));
+        try std.testing.expectEqual(recipe_placement.Result.blocked, try containers.base.placeRecipe(player.handle.?, 3, &fixture.definitions.book.table, recipe, true));
         try std.testing.expectEqual(@as(u16, 12), (try fixture.ownership.get(source)).stack.?.count);
         player.position.x = 100;
-        try std.testing.expectEqual(recipe_placement.Result.blocked, try containers.placeRecipe(player.handle.?, 4, &fixture.definitions.book.table, recipe, true));
+        try std.testing.expectEqual(recipe_placement.Result.blocked, try containers.base.placeRecipe(player.handle.?, 4, &fixture.definitions.book.table, recipe, true));
         try std.testing.expectEqual(@as(u16, 12), (try fixture.ownership.get(source)).stack.?.count);
         player.position.x = 0.5;
-        try std.testing.expectEqual(recipe_placement.Result.placed, try containers.placeRecipe(player.handle.?, 4, &fixture.definitions.book.table, recipe, true));
+        try std.testing.expectEqual(recipe_placement.Result.placed, try containers.base.placeRecipe(player.handle.?, 4, &fixture.definitions.book.table, recipe, true));
         try std.testing.expect((try fixture.ownership.get(source)).stack == null);
         if (station == 0) {
             for ([_]u16{ 0, 1, 3, 4 }) |index| {
@@ -1544,7 +1596,7 @@ test "recipe book placement validates real crafting table and furnace views befo
             try std.testing.expectEqual(item, stack.item);
             try std.testing.expectEqual(@as(u16, 12), stack.count);
             try std.testing.expectEqual(@as(u16, 8), (try fixture.ownership.get(Containers.slot(key.world, key.position, 1))).stack.?.count);
-            try std.testing.expectEqual(@as(usize, 1), containers.active_count);
+            try std.testing.expectEqual(@as(usize, 1), containers.base.active_count);
         }
     }
 }
@@ -1621,22 +1673,22 @@ test "component smelting preserves identity stack limits and blocked inventories
             const inputs = [_]u16{ 3, 2, 1, 1, 1 };
             var edits: [15]inventories.Edit = undefined;
             for (keys, outputs, inputs, 0..) |key, output, input, index| {
-                try containers.deps.chunks.setBlock(key.world, key.position, containers.states.furnaces[0][0]);
+                try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.furnaces[0][0]);
                 edits[index * 3] = .{ .slot = Containers.slot(key.world, key.position, 0), .revision = 0, .stack = .{ .item = raw, .count = input } };
                 edits[index * 3 + 1] = .{ .slot = Containers.slot(key.world, key.position, 1), .revision = 0, .stack = .{ .item = coal, .count = 1 } };
                 edits[index * 3 + 2] = .{ .slot = Containers.slot(key.world, key.position, 2), .revision = 0, .stack = output };
             }
             try std.testing.expect(try fixture.ownership.editMany(&edits));
-            for (keys) |key| try std.testing.expect(try containers.activate(key));
+            for (keys) |key| try std.testing.expect(try containers.furnaces.activate(key));
         }
         bounded.fail_index = bounded.alloc_index;
         if (phase == 0) {
-            try furnace.tick(containers);
-            for (keys[0..2]) |key| try std.testing.expectEqual(@as(u32, 1), containers.furnaceState(key.world, key.position).cook);
+            try containers.base.tickBlockEntities();
+            for (keys[0..2]) |key| try std.testing.expectEqual(@as(u32, 1), containers.furnaces.furnaceState(key.world, key.position).cook);
         } else {
             if (phase == 1) {
-                for (keys[0..2]) |key| try std.testing.expectEqual(@as(u32, 1), containers.furnaceState(key.world, key.position).cook);
-                for (0..10) |_| try furnace.tick(containers);
+                for (keys[0..2]) |key| try std.testing.expectEqual(@as(u32, 1), containers.furnaces.furnaceState(key.world, key.position).cook);
+                for (0..10) |_| try containers.base.tickBlockEntities();
             }
             for (keys[0..2], 0..) |key, index| {
                 const output = (try fixture.ownership.get(Containers.slot(key.world, key.position, 2))).stack.?;
@@ -1661,12 +1713,12 @@ test "component smelting preserves identity stack limits and blocked inventories
                 const saved = try custom_data.Compound.init(prepared.view.value(.custom_data).?);
                 try std.testing.expectEqual(@as(?i32, 8), try saved.getInt("charge"));
             }
-            try std.testing.expectEqual(@as(u32, 0), containers.furnaceState(key.world, key.position).burn_left);
+            try std.testing.expectEqual(@as(u32, 0), containers.furnaces.furnaceState(key.world, key.position).burn_left);
         }
         if (phase < 2) {
-            try containers.checkpoint(containers.deps.storage);
+            try containers.checkpoint();
             try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
-            try containers.deps.chunks.checkpoint(try store.openSpace("chunks"));
+            try containers.chunks.checkpoint(try store.openSpace("chunks"));
             try store.waitDurable(try store.commit(phase + 1));
         }
     }
@@ -1711,21 +1763,21 @@ test "furnace mechanics use configured fuels remainders and completion rules" {
         const fuels = [_][]const u8{ "minecraft:charcoal", "minecraft:lava_bucket" };
         var edits: [4]inventories.Edit = undefined;
         for (keys, inputs, fuels, 0..) |key, input, fuel_name, index| {
-            try containers.deps.chunks.setBlock(key.world, key.position, containers.states.furnaces[0][0]);
+            try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.furnaces[0][0]);
             edits[index * 2] = .{ .slot = Containers.slot(key.world, key.position, 0), .revision = 0, .stack = .{ .item = try fixture.items.define(input), .count = if (index == 0) 2 else 1 } };
             edits[index * 2 + 1] = .{ .slot = Containers.slot(key.world, key.position, 1), .revision = 0, .stack = .{ .item = try fixture.items.define(fuel_name), .count = 1 } };
         }
         try std.testing.expect(try fixture.ownership.editMany(&edits));
-        for (keys) |key| try std.testing.expect(try containers.activate(key));
+        for (keys) |key| try std.testing.expect(try containers.furnaces.activate(key));
         bounded.fail_index = bounded.alloc_index;
-        for (0..cooking_ticks * 2) |_| try furnace.tick(containers);
+        for (0..cooking_ticks * 2) |_| try containers.base.tickBlockEntities();
         const custom_fuel = (try fixture.ownership.get(Containers.slot(keys[0].world, keys[0].position, 1))).stack.?;
         try std.testing.expectEqual(kind("minecraft:emerald"), try fixture.items.kind(custom_fuel));
         try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(Containers.slot(keys[0].world, keys[0].position, 0))).stack.?.count);
         const custom_output = (try fixture.ownership.get(Containers.slot(keys[0].world, keys[0].position, 2))).stack.?;
         try std.testing.expectEqual(kind("minecraft:diamond"), try fixture.items.kind(custom_output));
         try std.testing.expectEqual(@as(u16, 1), custom_output.count);
-        try std.testing.expectEqual(@as(u32, 0), containers.furnaceState(keys[0].world, keys[0].position).burn_left);
+        try std.testing.expectEqual(@as(u32, 0), containers.furnaces.furnaceState(keys[0].world, keys[0].position).burn_left);
         const sponge_fuel = (try fixture.ownership.get(Containers.slot(keys[1].world, keys[1].position, 1))).stack.?;
         try std.testing.expectEqual(if (disable_conversion) kind("minecraft:bucket") else kind("minecraft:water_bucket"), try fixture.items.kind(sponge_fuel));
         const sponge_output = (try fixture.ownership.get(Containers.slot(keys[1].world, keys[1].position, 2))).stack.?;
@@ -1824,24 +1876,24 @@ test "fuel callbacks receive actor position and NBT and preserve plugin provenan
                 };
                 try std.testing.expectEqual(@as(u16, @intFromBool(attempt != 0)), remaining);
             }
-            try containers.deps.chunks.setBlock(key.world, key.position, containers.states.furnaces[0][0]);
+            try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.furnaces[0][0]);
             try std.testing.expect(try fixture.ownership.set(.{ .owner = player.uuid, .index = 9 }, 0, .{ .item = item, .count = 1 }));
             try std.testing.expect(try fixture.ownership.set(Containers.slot(key.world, key.position, 0), 0, .{ .item = try fixture.items.define("minecraft:dirt"), .count = 2 }));
-            try std.testing.expectEqual(BlockActions.Result.applied, try containers.deps.actions.apply(.{ .action = .use, .player = player, .position = key.position, .state = containers.states.furnaces[0][0] }));
-            containers.views[0].opened = true;
-            try containers.click(player.handle.?, .{ .window_id = containers.views[0].window, .state_id = 0, .slot = 3, .button = 0, .mode = 1 });
+            try std.testing.expectEqual(BlockActions.Result.applied, try containers.actions.apply(.{ .action = .use, .player = player, .position = key.position, .state = containers.furnaces.states.furnaces[0][0] }));
+            containers.base.views[0].opened = true;
+            try containers.base.click(player.handle.?, .{ .window_id = containers.base.views[0].window, .state_id = 0, .slot = 3, .button = 0, .mode = 1 });
             try std.testing.expect((try fixture.ownership.get(.{ .owner = player.uuid, .index = 9 })).stack == null);
-            try std.testing.expectEqual(@as(usize, 1), containers.active_count);
+            try std.testing.expectEqual(@as(usize, 1), containers.base.active_count);
             const stamped = (try fixture.ownership.get(Containers.slot(key.world, key.position, 1))).stack.?;
             try std.testing.expect(stamped.item != item);
-            try containers.checkpoint(containers.deps.storage);
+            try containers.checkpoint();
             try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
-            try containers.deps.chunks.checkpoint(try store.openSpace("chunks"));
+            try containers.chunks.checkpoint(try store.openSpace("chunks"));
             try store.waitDurable(try store.commit(1));
         } else {
             player.uuid = 2;
-            for (0..2) |_| try furnace.tick(containers);
-            try std.testing.expectEqual(@as(u32, 2), containers.furnaceState(key.world, key.position).burn_total);
+            for (0..2) |_| try containers.base.tickBlockEntities();
+            try std.testing.expectEqual(@as(u32, 2), containers.furnaces.furnaceState(key.world, key.position).burn_total);
             const output = (try fixture.ownership.get(Containers.slot(key.world, key.position, 2))).stack.?;
             try std.testing.expectEqual(kind("minecraft:iron_ingot"), try fixture.items.kind(output));
             const transformed = (try fixture.ownership.get(Containers.slot(key.world, key.position, 1))).stack.?;
@@ -1872,8 +1924,8 @@ test "items drift with water currents and float in water and lava, as vanilla's 
     const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
-    const terrain = containers.deps.chunks;
-    const physics = containers.deps.experience.deps.physics;
+    const terrain = containers.chunks;
+    const physics = containers.experience.deps.physics;
     const world = fixture.players.records[0].world;
     const stone: u16 = @intCast(game_data.registry.blockStateId("minecraft:stone").?);
     // A source walled on three sides and flowing east into water four levels down.
@@ -1950,25 +2002,25 @@ test "a candle that loses its support drops what stood in it and leaves the wate
     const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
-    const world_blocks = containers.deps.world_blocks;
+    const world_blocks = containers.world_blocks;
     const loot = try BlockLoot.init(arena.allocator(), .{}, .{
         .loot = fixture.definitions.loot,
         .mining = fixture.definitions.mining,
-        .levels = containers.deps.levels,
+        .levels = containers.levels,
         .world_blocks = world_blocks,
         .inventories = fixture.ownership,
         .items = fixture.items,
         .dropped = fixture.dropped,
-        .experience = containers.deps.experience,
+        .experience = containers.experience,
     });
-    _ = try Candles.init(arena.allocator(), .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot });
+    _ = try Candles.init(arena.allocator(), .{ .actions = containers.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot });
     // The break is seen.
     for (fixture.players.records) |*record| record.protocol = selected[0].number;
     const world = fixture.players.records[0].world;
     const at: chunks.Position = .{ .x = 0, .y = 9, .z = 0 };
     const below: chunks.Position = .{ .x = 0, .y = 8, .z = 0 };
-    try containers.deps.chunks.setBlock(world, below, game_data.registry.block_stone_default_state);
-    try containers.deps.chunks.setBlock(world, at, @intCast(game_data.registry.blockStateId("minecraft:blue_candle[candles=3,lit=false,waterlogged=true]").?));
+    try containers.chunks.setBlock(world, below, game_data.registry.block_stone_default_state);
+    try containers.chunks.setBlock(world, at, @intCast(game_data.registry.blockStateId("minecraft:blue_candle[candles=3,lit=false,waterlogged=true]").?));
     try world_blocks.set(world, &.{.{ .position = below, .state = 0 }}, .{});
     try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?)), (try world_blocks.read(1, world, .{at}))[0]);
     const dropped = fixture.dropped;
@@ -1996,22 +2048,22 @@ test "signs that lose their hold drop themselves and leave their water, and wall
     const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(arena.allocator(), &store, &registry, fixture);
-    const world_blocks = containers.deps.world_blocks;
+    const world_blocks = containers.world_blocks;
     const loot = try BlockLoot.init(arena.allocator(), .{}, .{
         .loot = fixture.definitions.loot,
         .mining = fixture.definitions.mining,
-        .levels = containers.deps.levels,
+        .levels = containers.levels,
         .world_blocks = world_blocks,
         .inventories = fixture.ownership,
         .items = fixture.items,
         .dropped = fixture.dropped,
-        .experience = containers.deps.experience,
+        .experience = containers.experience,
     });
     // Without input, block changes, held items, attributes or commands: no sign here is used.
-    _ = try Signs.init(arena.allocator(), .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot, .input = fixture.input, .blocks = undefined, .held_items = undefined, .items = fixture.items, .attributes = undefined, .commands = undefined });
+    _ = try Signs.init(arena.allocator(), .{ .actions = containers.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot, .input = fixture.input, .blocks = undefined, .held_items = undefined, .items = fixture.items, .attributes = undefined, .commands = undefined });
     for (fixture.players.records) |*record| record.protocol = selected[0].number;
     const world = fixture.players.records[0].world;
-    const terrain = containers.deps.chunks;
+    const terrain = containers.chunks;
     const id = struct {
         fn of(name: []const u8) u16 {
             return @intCast(game_data.registry.blockStateId(name).?);
@@ -2069,17 +2121,17 @@ test "a candle on an uneaten cake makes a candle cake, put out by hand on its ca
     const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(allocator, &store, &registry, fixture);
-    const world_blocks = containers.deps.world_blocks;
-    const actions = containers.deps.actions;
+    const world_blocks = containers.world_blocks;
+    const actions = containers.actions;
     const loot = try BlockLoot.init(allocator, .{}, .{
         .loot = fixture.definitions.loot,
         .mining = fixture.definitions.mining,
-        .levels = containers.deps.levels,
+        .levels = containers.levels,
         .world_blocks = world_blocks,
         .inventories = fixture.ownership,
         .items = fixture.items,
         .dropped = fixture.dropped,
-        .experience = containers.deps.experience,
+        .experience = containers.experience,
     });
     _ = try Cake.init(allocator, .{
         .player_states = fixture.player_states,
@@ -2093,7 +2145,7 @@ test "a candle on an uneaten cake makes a candle cake, put out by hand on its ca
             .inventories = fixture.ownership,
             .durability = try Durability.init(allocator, .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments }),
             .menus = fixture.menu,
-            .levels = containers.deps.levels,
+            .levels = containers.levels,
         }),
     });
     // Candles and cakes are heard and seen.
@@ -2105,7 +2157,7 @@ test "a candle on an uneaten cake makes a candle cake, put out by hand on its ca
     state.food.level = 10;
     const at: chunks.Position = .{ .x = 0, .y = 9, .z = 0 };
     const below: chunks.Position = .{ .x = 0, .y = 8, .z = 0 };
-    try containers.deps.chunks.setBlock(world, below, game_data.registry.block_stone_default_state);
+    try containers.chunks.setBlock(world, below, game_data.registry.block_stone_default_state);
     const id = struct {
         fn of(name: []const u8) u16 {
             return @intCast(game_data.registry.blockStateId(name).?);
@@ -2116,11 +2168,11 @@ test "a candle on an uneaten cake makes a candle cake, put out by hand on its ca
     try std.testing.expect(try fixture.ownership.set(slot, (try fixture.ownership.get(slot)).revision, .{ .item = try fixture.items.define("minecraft:red_candle"), .count = 2 }));
 
     // A bitten cake takes no candle: the main hand gives way to a bite.
-    try containers.deps.chunks.setBlock(world, at, id("minecraft:cake[bites=1]"));
+    try containers.chunks.setBlock(world, at, id("minecraft:cake[bites=1]"));
     try std.testing.expectEqual(id("minecraft:cake[bites=2]"), try use.on(at, 0, 0.5, (try fixture.ownership.get(slot)).stack));
     try std.testing.expectEqual(@as(u16, 2), ((try fixture.ownership.get(slot)).stack).?.count);
     // An uneaten one does, and the candle in hand is used up.
-    try containers.deps.chunks.setBlock(world, at, id("minecraft:cake[bites=0]"));
+    try containers.chunks.setBlock(world, at, id("minecraft:cake[bites=0]"));
     try std.testing.expectEqual(id("minecraft:red_candle_cake[lit=false]"), try use.on(at, 0, 0.5, (try fixture.ownership.get(slot)).stack));
     try std.testing.expectEqual(@as(u16, 1), ((try fixture.ownership.get(slot)).stack).?.count);
 
@@ -2190,19 +2242,24 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(allocator, &store, &registry, fixture);
-    const world_blocks = containers.deps.world_blocks;
-    _ = try Campfires.init(allocator, .{
-        .actions = containers.deps.actions,
+    const world_blocks = containers.world_blocks;
+    const campfires = try Campfires.init(allocator, .{
+        .actions = containers.actions,
         .world_blocks = world_blocks,
         .players = fixture.players,
         .player_states = fixture.player_states,
-        .containers = containers,
+        .containers = containers.base,
+        .campfire_recipes = fixture.kinds.campfires,
+        .inventory = fixture.menu,
+        .inventories = fixture.ownership,
+        .storage = try store.openSpace(Campfires.id),
+        .record_workspaces = containers.resources,
         .held_items = try HeldItems.init(allocator, .{}, .{
             .player_states = fixture.player_states,
             .inventories = fixture.ownership,
             .durability = try Durability.init(allocator, .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments }),
             .menus = fixture.menu,
-            .levels = containers.deps.levels,
+            .levels = containers.levels,
         }),
     });
     for (fixture.players.records) |*record| record.protocol = selected[0].number;
@@ -2218,9 +2275,9 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     const out = id("minecraft:campfire[facing=north,lit=false,signal_fire=false,waterlogged=false]");
     const at: chunks.Position = .{ .x = 1, .y = 9, .z = 1 };
     const key: ContainerKey = .{ .world = world, .position = at };
-    try containers.deps.chunks.setBlock(world, .{ .x = at.x, .y = at.y - 1, .z = at.z }, game_data.registry.block_stone_default_state);
-    try containers.deps.chunks.setBlock(world, at, lit);
-    const use: BlockUse = .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .player = player };
+    try containers.chunks.setBlock(world, .{ .x = at.x, .y = at.y - 1, .z = at.z }, game_data.registry.block_stone_default_state);
+    try containers.chunks.setBlock(world, at, lit);
+    const use: BlockUse = .{ .actions = containers.actions, .world_blocks = world_blocks, .player = player };
     const hand: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
     const beef = try fixture.items.define("minecraft:beef");
     const cooked_beef: u32 = @intCast(game_data.registry.itemId("minecraft:cooked_beef").?);
@@ -2236,7 +2293,7 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     for (0..2) |_| try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, try held(fixture.ownership, hand)));
     try std.testing.expectEqual(@as(u16, 4), (try held(fixture.ownership, hand)).?.count);
     for (0..2) |slot| try std.testing.expectEqual(@as(?inventories.Stack, .{ .item = beef, .count = 1 }), try held(fixture.ownership, .{ .owner = key.owner(), .index = @intCast(slot) }));
-    try std.testing.expect(containers.isLit(key));
+    try std.testing.expect((campfires.campfireState(key) != null));
     // Clients are told what lies on it: CampfireBlockEntity.getUpdateTag.
     const tag = struct {
         fn of(source: *chunks.Chunks, place: ContainerKey, output: []u8) !?[]const u8 {
@@ -2250,17 +2307,17 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     var tag_bytes: [512]u8 = undefined;
     const beef_tag = .{ 8, 0, 2 } ++ "id" ++ .{ 0, 14 } ++ "minecraft:beef" ++ .{ 3, 0, 5 } ++ "count" ++ .{ 0, 0, 0, 1, 0 };
     const two_beef = .{ 10, 9, 0, 5 } ++ "Items" ++ .{ 10, 0, 0, 0, 2 } ++ .{ 1, 0, 4 } ++ "Slot" ++ .{0} ++ beef_tag ++ .{ 1, 0, 4 } ++ "Slot" ++ .{1} ++ beef_tag ++ .{0};
-    try std.testing.expectEqualSlices(u8, two_beef, (try tag(containers.deps.chunks, key, &tag_bytes)).?);
+    try std.testing.expectEqualSlices(u8, two_beef, (try tag(containers.chunks, key, &tag_bytes)).?);
 
     // Cooking takes the recipe's 600 ticks. Out, a slot cools two a tick, and lit again goes on.
-    for (0..100) |_| try furnace.tick(containers);
+    for (0..100) |_| try containers.base.tickBlockEntities();
     try world_blocks.set(world, &.{.{ .position = at, .state = out }}, .{});
-    for (0..10) |_| try furnace.tick(containers);
-    try std.testing.expectEqual(@as(u32, 80), (try containers.campfire(key)).?.progress[0]);
+    for (0..10) |_| try containers.base.tickBlockEntities();
+    try std.testing.expectEqual(@as(u32, 80), campfires.campfireState(key).?.progress[0]);
     try world_blocks.set(world, &.{.{ .position = at, .state = lit }}, .{});
-    for (0..519) |_| try furnace.tick(containers);
+    for (0..519) |_| try containers.base.tickBlockEntities();
     try std.testing.expectEqual(@as(usize, 0), fixture.dropped.count());
-    try furnace.tick(containers);
+    try containers.base.tickBlockEntities();
     try std.testing.expectEqual(@as(usize, 2), fixture.dropped.count());
     var rows = fixture.dropped.rows();
     while (try rows.next()) |row| {
@@ -2269,9 +2326,9 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
         try std.testing.expectEqual(cooked_beef, try fixture.items.kind(stack));
     }
     for (0..4) |slot| try std.testing.expect(try held(fixture.ownership, .{ .owner = key.owner(), .index = @intCast(slot) }) == null);
-    try std.testing.expect(!containers.isLit(key));
+    try std.testing.expect(!(campfires.campfireState(key) != null));
     // Cooked and dropped, the list is kept empty.
-    try std.testing.expectEqualSlices(u8, .{ 10, 9, 0, 5 } ++ "Items" ++ .{ 10, 0, 0, 0, 0, 0 }, (try tag(containers.deps.chunks, key, &tag_bytes)).?);
+    try std.testing.expectEqualSlices(u8, .{ 10, 9, 0, 5 } ++ "Items" ++ .{ 10, 0, 0, 0, 0, 0 }, (try tag(containers.chunks, key, &tag_bytes)).?);
 
     // Full, it takes the use and nothing more.
     try std.testing.expect(try fixture.ownership.set(hand, (try fixture.ownership.get(hand)).revision, .{ .item = beef, .count = 5 }));
@@ -2281,9 +2338,9 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     // Broken, it drops what it holds, and ticks no more.
     try world_blocks.set(world, &.{.{ .position = at, .state = 0 }}, .{});
     try std.testing.expectEqual(@as(usize, 6), fixture.dropped.count());
-    try std.testing.expect(!containers.isLit(key));
+    try std.testing.expect(!(campfires.campfireState(key) != null));
     // Its data goes with it.
-    try std.testing.expect(try tag(containers.deps.chunks, key, &tag_bytes) == null);
+    try std.testing.expect(try tag(containers.chunks, key, &tag_bytes) == null);
 }
 
 test "dye and ink change the side a player faces when it says something, honeycomb waxes any, and a sign runs its commands when used" {
@@ -2302,7 +2359,7 @@ test "dye and ink change the side a player faces when it says something, honeyco
     const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(allocator, &store, &registry, fixture);
-    const world_blocks = containers.deps.world_blocks;
+    const world_blocks = containers.world_blocks;
     const Clicks = struct {
         count: usize = 0,
         const None = struct {};
@@ -2315,7 +2372,7 @@ test "dye and ink change the side a player faces when it says something, honeyco
     _ = try tree.register(&clicks, commands.leaf(Clicks, Clicks.None, .{ .name = "ping", .description = "Counts the clicks", .handler = Clicks.ping, .arguments = .{} }));
     // Without block changes: no editor opens here, which placement_test checks.
     _ = try Signs.init(allocator, .{
-        .actions = containers.deps.actions,
+        .actions = containers.actions,
         .world_blocks = world_blocks,
         .players = fixture.players,
         .player_states = fixture.player_states,
@@ -2327,7 +2384,7 @@ test "dye and ink change the side a player faces when it says something, honeyco
             .inventories = fixture.ownership,
             .durability = try Durability.init(allocator, .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments }),
             .menus = fixture.menu,
-            .levels = containers.deps.levels,
+            .levels = containers.levels,
         }),
         .items = fixture.items,
         .attributes = undefined,
@@ -2342,8 +2399,8 @@ test "dye and ink change the side a player faces when it says something, honeyco
     const at: chunks.Position = .{ .x = 1, .y = 9, .z = 1 };
     player.position = .{ .x = 1.5, .y = 9, .z = 3.5 };
     try fixture.players.rebuildIndexes();
-    try containers.deps.chunks.setBlock(world, .{ .x = at.x, .y = at.y - 1, .z = at.z }, game_data.registry.block_stone_default_state);
-    try containers.deps.chunks.setBlock(world, at, @intCast(game_data.registry.blockStateId("minecraft:oak_sign[rotation=0,waterlogged=false]").?));
+    try containers.chunks.setBlock(world, .{ .x = at.x, .y = at.y - 1, .z = at.z }, game_data.registry.block_stone_default_state);
+    try containers.chunks.setBlock(world, at, @intCast(game_data.registry.blockStateId("minecraft:oak_sign[rotation=0,waterlogged=false]").?));
     const frames = try allocator.alloc(sign_text.Frame, sign_text.frames_max);
     // "hi", then {text:"go",click_event:{action:"run_command",command:"/ping"}}.
     var written: sign_text.Sign = .{};
@@ -2361,7 +2418,7 @@ test "dye and ink change the side a player faces when it says something, honeyco
             return sign_text.Sign.decode(values[0].?, scratch);
         }
     }.sign;
-    const use: BlockUse = .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .player = player };
+    const use: BlockUse = .{ .actions = containers.actions, .world_blocks = world_blocks, .player = player };
     const hand: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
     const offhand: inventories.Slot = .{ .owner = player.uuid, .index = 45 };
     const hold = struct {
@@ -2374,7 +2431,7 @@ test "dye and ink change the side a player faces when it says something, honeyco
 
     // A dye colours the front, which runs its command.
     try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, try hold(fixture.ownership, hand, .{ .item = red, .count = 2 })));
-    try std.testing.expectEqual(sign_text.Color.red, (try read(containers.deps.chunks, world, at, stored, frames)).front.color);
+    try std.testing.expectEqual(sign_text.Color.red, (try read(containers.chunks, world, at, stored, frames)).front.color);
     try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(hand)).stack.?.count);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
     // The same colour changes nothing, and the hand gives way to the use without it.
@@ -2383,10 +2440,10 @@ test "dye and ink change the side a player faces when it says something, honeyco
     try std.testing.expectEqual(@as(usize, 2), clicks.count);
     // Glow ink lights the text, and ink puts it out.
     _ = try use.apply(at, 0, 0.5, try hold(fixture.ownership, hand, .{ .item = try fixture.items.define("minecraft:glow_ink_sac"), .count = 1 }));
-    try std.testing.expect((try read(containers.deps.chunks, world, at, stored, frames)).front.glowing);
+    try std.testing.expect((try read(containers.chunks, world, at, stored, frames)).front.glowing);
     try std.testing.expect((try fixture.ownership.get(hand)).stack == null);
     _ = try use.apply(at, 0, 0.5, try hold(fixture.ownership, hand, .{ .item = try fixture.items.define("minecraft:ink_sac"), .count = 1 }));
-    try std.testing.expect(!(try read(containers.deps.chunks, world, at, stored, frames)).front.glowing);
+    try std.testing.expect(!(try read(containers.chunks, world, at, stored, frames)).front.glowing);
 
     // From behind, the blank back takes no dye, and the off hand does not give way.
     player.position = .{ .x = 1.5, .y = 9, .z = -0.5 };
@@ -2395,7 +2452,7 @@ test "dye and ink change the side a player faces when it says something, honeyco
     try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(offhand)).stack.?.count);
     // Honeycomb waxes it, blank side and all.
     try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 1, 0.5, try hold(fixture.ownership, offhand, .{ .item = try fixture.items.define("minecraft:honeycomb"), .count = 1 })));
-    var sign = try read(containers.deps.chunks, world, at, stored, frames);
+    var sign = try read(containers.chunks, world, at, stored, frames);
     try std.testing.expect(sign.waxed and sign.front.color == .red);
     try std.testing.expectEqual(@as(usize, 4), clicks.count);
 
@@ -2404,7 +2461,7 @@ test "dye and ink change the side a player faces when it says something, honeyco
     try fixture.players.rebuildIndexes();
     const blue = try fixture.items.define("minecraft:blue_dye");
     try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, try hold(fixture.ownership, hand, .{ .item = blue, .count = 1 })));
-    sign = try read(containers.deps.chunks, world, at, stored, frames);
+    sign = try read(containers.chunks, world, at, stored, frames);
     try std.testing.expectEqual(sign_text.Color.red, sign.front.color);
     try std.testing.expectEqual(@as(u16, 1), (try fixture.ownership.get(hand)).stack.?.count);
     try std.testing.expectEqual(@as(usize, 5), clicks.count);
