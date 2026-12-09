@@ -70,6 +70,9 @@ pub fn moonBrightness(day_time: i64) f32 {
 const reach_columns = 8;
 const reach_squared = 128.0 * 128.0;
 const circle_columns = (2 * reach_columns + 1) * (2 * reach_columns + 1);
+/// NaturalSpawner.INSCRIBED_SQUARE_SPAWN_DISTANCE_CHUNK, floor(8 / √2): any column this many or
+/// fewer from a player's own lies within its 128 blocks.
+const inscribed_square_columns = 5;
 
 pub const LocalDifficulty = struct {
     pub const id = "minecraft:local_difficulty";
@@ -167,6 +170,23 @@ pub const LocalDifficulty = struct {
             total +%= self.deps.time.game_time -% since;
         };
         return total;
+    }
+
+    /// ChunkMap.anyPlayerCloseEnoughForSpawning: a player who is no spectator within 128 blocks of
+    /// the column's middle, or a spectator in the square of columns every such player stands in
+    /// (NaturalSpawner.INSCRIBED_SQUARE_SPAWN_DISTANCE_CHUNK), as the distance manager counts
+    /// spectators there while they generate chunks, which they do by default.
+    pub fn playerNearForSpawning(self: *LocalDifficulty, column: Column) bool {
+        if (self.near.get(column)) |near| if (near.players != 0) return true;
+        const players = self.deps.players;
+        for (players.activeSlots()) |slot| {
+            const player = &players.records[slot];
+            if (!player.inWorld() or player.world != column.world or self.deps.player_states.of(player).gamemode != .spectator) continue;
+            const x = columnOf(player.position.x) - column.x;
+            const z = columnOf(player.position.z) - column.z;
+            if (@max(@abs(x), @abs(z)) <= inscribed_square_columns) return true;
+        }
+        return false;
     }
 
     fn mark(self: *LocalDifficulty, column: Column) void {
