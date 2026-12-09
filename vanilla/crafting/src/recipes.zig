@@ -100,10 +100,14 @@ pub const BookTable = struct {
     alternatives: []const u32,
     remainders: []const ?u32,
     cooking: []const ?Recipe,
+    /// By input item, what a campfire cooks it into.
+    campfire: []const ?Recipe = &.{},
 };
 pub const FurnaceTable = struct {
     variants: []const []const Recipe = &.{},
     recipes: []const ?Recipe,
+    /// By input item, CampfireCookingRecipe: no book entry and no experience.
+    campfire: []const ?Recipe = &.{},
     book: []const BookEntry,
     cooking_names: []const []const u8,
     cooking_experience: []const f32,
@@ -182,6 +186,7 @@ pub const CraftingTable = struct {
 pub const Prepared = struct {
     variants: []const []const Recipe = &.{},
     recipes: []const ?Recipe,
+    campfire: []const ?Recipe = &.{},
     book: []const BookEntry = &.{},
     cooking_names: []const []const u8 = &.{},
     cooking_experience: []const f32 = &.{},
@@ -196,7 +201,7 @@ pub const Prepared = struct {
         return .{ .book = self.book, .crafting = self.crafting, .algorithms = self.algorithms, .remainders = self.remainders, .alternatives = self.alternatives };
     }
     pub fn furnaceTable(self: *const Prepared) FurnaceTable {
-        return .{ .variants = self.variants, .book = self.book, .recipes = self.recipes, .cooking_names = self.cooking_names, .cooking_experience = self.cooking_experience, .fuels = self.fuels, .remainders = self.remainders, .fuel_conversions = self.fuel_conversions, .alternatives = self.alternatives };
+        return .{ .variants = self.variants, .book = self.book, .recipes = self.recipes, .campfire = self.campfire, .cooking_names = self.cooking_names, .cooking_experience = self.cooking_experience, .fuels = self.fuels, .remainders = self.remainders, .fuel_conversions = self.fuel_conversions, .alternatives = self.alternatives };
     }
 };
 
@@ -207,6 +212,8 @@ pub const Definition = union(enum) {
     shaped: Shaped,
     shapeless: Shapeless,
     smelting: Smelting,
+    /// The same fields as smelting: CampfireCookingRecipe is an AbstractCookingRecipe too.
+    campfire_cooking: Smelting,
 };
 const Input = item_inputs.Input;
 pub const Result = struct { item: []const u8, count: u16 = 1, components: []const Component = &.{} };
@@ -225,6 +232,7 @@ pub const Preparation = struct {
     tags: *const Tags,
     items: ids.Names = .empty,
     cooking: []?Recipe,
+    campfire: []?Recipe,
     variants: []std.ArrayList(Recipe),
     has_variants: bool = false,
     crafting: std.ArrayList(Craft) = .empty,
@@ -249,6 +257,7 @@ pub const Preparation = struct {
             .temporary = temporary,
             .tags = tags,
             .cooking = try allocator.alloc(?Recipe, if (rules.mode == .crafting) 0 else item_names.len),
+            .campfire = try allocator.alloc(?Recipe, if (rules.mode == .crafting) 0 else item_names.len),
             .variants = try temporary.alloc(std.ArrayList(Recipe), if (rules.mode == .crafting) 0 else item_names.len),
             .fuels = try allocator.alloc(Fuel, if (rules.mode == .crafting) 0 else item_names.len),
             .remainders = remainders,
@@ -256,6 +265,7 @@ pub const Preparation = struct {
             .fuel_conversions = try allocator.alloc(FuelConversion, rules.fuel_conversions.len),
         };
         @memset(self.cooking, null);
+        @memset(self.campfire, null);
         @memset(self.variants, .empty);
         @memset(self.fuels, .{});
         self.items = try ids.index(temporary, item_names);
@@ -409,6 +419,22 @@ pub const Preparation = struct {
                     if (self.cooking[input] == null or (self.cooking[input].?.callback != null and callback == null)) self.cooking[input] = recipe;
                 }
             },
+            .campfire_cooking => |cooking| {
+                // CampfireBlockEntity cooks with nothing but the recipe's result and time.
+                if (cooking.ticks == 0 or cooking.ticks > std.math.maxInt(i32) or cooking.callback != null) return error.InvalidRecipe;
+                const ingredient_value = try self.ingredient(cooking.input);
+                const output = try self.item(cooking.result.item);
+                const components = try self.copyComponents(cooking.result.components);
+                const stack_limit = try item_registry.maximum(self.properties, output, components);
+                const count = try validCount(cooking.result.count);
+                if (count > stack_limit) return error.InvalidRecipeResult;
+                _ = try item_data.encode(try self.temporary.alloc(u8, try item_data.encodedSize(components)), output, components);
+                const recipe: Recipe = .{ .components = components, .output = output, .item_id = if (components.len == 0) .plain(output) else null, .stack_limit = stack_limit, .count = count, .ticks = cooking.ticks, .experience = 0 };
+                // RecipeManager.getRecipeFor: the first by name that takes the input.
+                for (self.alternatives.items[ingredient_value.offset..][0..ingredient_value.count]) |input| {
+                    if (self.campfire[input] == null) self.campfire[input] = recipe;
+                }
+            },
         }
     }
 
@@ -475,6 +501,7 @@ pub const Preparation = struct {
             .book = try self.allocator.dupe(BookEntry, self.book.items),
             .algorithms = try self.allocator.dupe(Algorithm, self.algorithms.items),
             .recipes = self.cooking,
+            .campfire = self.campfire,
             .cooking_names = try self.allocator.dupe([]const u8, self.cooking_names.items),
             .cooking_experience = try self.allocator.dupe(f32, self.cooking_experience.items),
             .fuels = self.fuels,

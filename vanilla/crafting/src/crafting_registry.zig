@@ -32,7 +32,7 @@ pub const Crafting = struct {
     }
     pub fn compile(self: *Crafting, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
         for (definitions.recipes) |entry| {
-            if (entry.definition == .smelting) return error.InvalidCraftingRecipe;
+            if (entry.definition == .smelting or entry.definition == .campfire_cooking) return error.InvalidCraftingRecipe;
         }
         const table = try recipes.prepare(allocator, scratch, &self.deps.items.tags, game_data.registry.item_names, .{ .mode = .crafting, .properties = self.deps.items.properties, .item_remainders = self.deps.items.remainders }, definitions.recipes);
         for (table.book) |entry| {

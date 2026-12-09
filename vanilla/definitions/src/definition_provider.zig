@@ -87,7 +87,7 @@ pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, defini
     var crafting_entries: std.ArrayList(recipes.Entry) = .empty;
     var furnace_entries: std.ArrayList(recipes.Entry) = .empty;
     for (definitions.recipes) |entry| {
-        if (entry.definition == .smelting) try furnace_entries.append(allocator, entry) else try crafting_entries.append(allocator, entry);
+        if (entry.definition == .smelting or entry.definition == .campfire_cooking) try furnace_entries.append(allocator, entry) else try crafting_entries.append(allocator, entry);
     }
     var items = try deps.items.registry.stageExcluded(if (previous) |value| value.items else null, .{ .items = definitions.items, .tags = try selectedTags(allocator, definitions.tags, "minecraft:item"), .remainders = definitions.remainders }, exclusions.items);
     errdefer items.cancel();

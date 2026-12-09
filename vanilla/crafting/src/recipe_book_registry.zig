@@ -66,6 +66,7 @@ pub const RecipeBookRegistry = struct {
             .alternatives = alternatives,
             .remainders = self.deps.items.remainders,
             .cooking = furnaces.recipes,
+            .campfire = furnaces.campfire,
         };
         return .{ .table = table, .unlocks = try unlocks.Rules.prepare(allocator, scratch, definitions.unlocks, table.book, &self.deps.items.tags) };
     }

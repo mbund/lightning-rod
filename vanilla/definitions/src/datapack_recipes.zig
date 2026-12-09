@@ -9,13 +9,15 @@ const Book = recipes.Book;
 const Smelting = recipes.Smelting;
 pub fn unimplementedType(name: []const u8) bool {
     const known = .{
-        "blasting",                          "campfire_cooking",                 "crafting_decorated_pot",
-        "crafting_special_armordye",         "crafting_special_bannerduplicate", "crafting_special_bookcloning",
-        "crafting_special_firework_rocket",  "crafting_special_firework_star",   "crafting_special_firework_star_fade",
-        "crafting_special_mapcloning",       "crafting_special_mapextending",    "crafting_special_repairitem",
-        "crafting_special_shielddecoration", "crafting_special_tippedarrow",     "crafting_transmute",
-        "smithing_transform",                "smithing_trim",                    "smoking",
-        "stonecutting",
+        "blasting",                       "crafting_decorated_pot",
+        "crafting_special_armordye",      "crafting_special_bannerduplicate",
+        "crafting_special_bookcloning",   "crafting_special_firework_rocket",
+        "crafting_special_firework_star", "crafting_special_firework_star_fade",
+        "crafting_special_mapcloning",    "crafting_special_mapextending",
+        "crafting_special_repairitem",    "crafting_special_shielddecoration",
+        "crafting_special_tippedarrow",   "crafting_transmute",
+        "smithing_transform",             "smithing_trim",
+        "smoking",                        "stonecutting",
     };
     inline for (known) |kind| if (std.mem.eql(u8, name, "minecraft:" ++ kind)) return true;
     return false;
@@ -51,8 +53,11 @@ pub fn decode(allocator: std.mem.Allocator, json: std.json.Value, format: Format
         for (values.array.items, inputs) |value, *input| input.* = try decodeInput(allocator, value, format);
         return .{ .shapeless = .{ .book = try decodeBook(json, false), .ingredients = inputs, .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) } };
     }
-    if (std.mem.eql(u8, kind, "minecraft:smelting")) {
-        var value: Smelting = .{ .book = try decodeBook(json, true), .input = try decodeInput(allocator, json.object.get("ingredient") orelse return error.InvalidRecipe, format), .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) };
+    // AbstractCookingRecipe.Serializer, whose default time is 200 ticks for furnaces and 100 for
+    // campfires.
+    const cooking: ?u32 = if (std.mem.eql(u8, kind, "minecraft:smelting")) 200 else if (std.mem.eql(u8, kind, "minecraft:campfire_cooking")) 100 else null;
+    if (cooking) |default_ticks| {
+        var value: Smelting = .{ .ticks = default_ticks, .book = try decodeBook(json, true), .input = try decodeInput(allocator, json.object.get("ingredient") orelse return error.InvalidRecipe, format), .result = try decodeResult(allocator, json.object.get("result") orelse return error.InvalidRecipe, format) };
         if (json.object.get("cookingtime")) |ticks| {
             if (ticks != .integer or ticks.integer <= 0 or ticks.integer > std.math.maxInt(i32)) return error.InvalidRecipe;
             value.ticks = @intCast(ticks.integer);
@@ -62,7 +67,7 @@ pub fn decode(allocator: std.mem.Allocator, json: std.json.Value, format: Format
             .float => @floatCast(experience.float),
             else => return error.InvalidRecipe,
         };
-        return .{ .smelting = value };
+        return if (std.mem.eql(u8, kind, "minecraft:smelting")) .{ .smelting = value } else .{ .campfire_cooking = value };
     }
     return null;
 }

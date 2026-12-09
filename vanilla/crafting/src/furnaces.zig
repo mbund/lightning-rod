@@ -41,7 +41,7 @@ pub const Furnaces = struct {
     }
     pub fn compile(self: *Furnaces, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
         for (definitions.recipes) |entry| {
-            if (entry.definition != .smelting) return error.InvalidSmeltingRecipe;
+            if (entry.definition != .smelting and entry.definition != .campfire_cooking) return error.InvalidSmeltingRecipe;
         }
         const table = try recipes.prepare(allocator, scratch, &self.deps.items.tags, game_data.registry.item_names, .{ .fuels = definitions.fuels, .fuel_conversions = definitions.fuel_conversions, .mode = .furnace, .properties = self.deps.items.properties, .item_remainders = self.deps.items.remainders }, definitions.recipes);
         return .{ .table = table.furnaceTable() };

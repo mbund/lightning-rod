@@ -20,6 +20,22 @@ test "vanilla content initializes from native definitions without a datapack loa
     try std.testing.expect(content.book.unlocks.rules.len > 100);
 }
 
+test "vanilla campfires cook what their recipes name, in their time, and the client is told what they take" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const content = try vanilla_content.prepare(arena.allocator());
+    const table = &content.furnaces.table;
+    const beef: u32 = @intCast(game_data.registry.itemId("minecraft:beef").?);
+    const cooked: u32 = @intCast(game_data.registry.itemId("minecraft:cooked_beef").?);
+    const cobblestone: u32 = @intCast(game_data.registry.itemId("minecraft:cobblestone").?);
+    try std.testing.expectEqual(cooked, table.campfire[beef].?.output);
+    try std.testing.expectEqual(@as(u32, 600), table.campfire[beef].?.ticks);
+    try std.testing.expectEqual(@as(u32, 200), table.recipes[beef].?.ticks);
+    // Furnaces smelt stone, campfires only cook.
+    try std.testing.expect(table.recipes[cobblestone] != null and table.campfire[cobblestone] == null);
+    try std.testing.expectEqual(table.campfire.ptr, content.book.table.campfire.ptr);
+}
+
 test "native contributions preserve source order and resolve current tag membership" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -163,19 +163,19 @@ fn Codec(comptime Wire: type) type {
         fn slot(packet: Wire.SlotDisplay.Writer, args: SlotArgs) anyerror!Wire.SlotDisplay.Writer.Done {
             switch (args.slot.*) {
                 .empty => {
-                    var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.empty)))).data();
+                    var choice = try (try packet.type(@intCast(@backingInt(SlotTag.empty)))).data();
                     return choice.advance(try (try choice.begin()).case_empty());
                 },
                 .fuel => {
-                    var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.any_fuel)))).data();
+                    var choice = try (try packet.type(@intCast(@backingInt(SlotTag.any_fuel)))).data();
                     return choice.advance(try (try choice.begin()).case_any_fuel());
                 },
                 .item => |kind| {
-                    var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.item)))).data();
+                    var choice = try (try packet.type(@intCast(@backingInt(SlotTag.item)))).data();
                     return choice.advance(try (try choice.begin()).case_item(try args.registry.itemId(@intCast(kind))));
                 },
                 .stack => |value| {
-                    var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.item_stack)))).data();
+                    var choice = try (try packet.type(@intCast(@backingInt(SlotTag.item_stack)))).data();
                     var item = try (try choice.begin()).case_item_stack();
                     const writer = if (comptime std.mem.eql(u8, @TypeOf(try item.begin()).wire_type_name, "ItemStackTemplate")) item_packets.writeTemplate else item_packets.writeSlot;
                     const done = try writer(try item.begin(), .{
@@ -188,13 +188,13 @@ fn Codec(comptime Wire: type) type {
                     return choice.advance(try item.advance(done));
                 },
                 .composite => |values| {
-                    var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.composite)))).data();
+                    var choice = try (try packet.type(@intCast(@backingInt(SlotTag.composite)))).data();
                     var composite_field = try (try choice.begin()).case_composite();
                     const written = try writeComposite(try composite_field.begin(), .{ .values = values, .registry = args.registry, .context = args.context });
                     return choice.advance(try composite_field.advance(written));
                 },
                 .remainder => |value| {
-                    var choice = try (try packet.type(@intCast(@intFromEnum(SlotTag.with_remainder)))).data();
+                    var choice = try (try packet.type(@intCast(@backingInt(SlotTag.with_remainder)))).data();
                     var body = try (try choice.begin()).case_with_remainder();
                     const written = try writeRemainder(try body.begin(), .{ .input = value.input, .remainder = value.remainder, .registry = args.registry, .context = args.context });
                     return choice.advance(try body.advance(written));
@@ -229,7 +229,7 @@ fn Codec(comptime Wire: type) type {
             const recipe = args.context.table.book[args.id];
             const slots = args.context.displays[args.id];
             if (recipe.furnace) {
-                var choice = try (try packet.type(@intCast(@intFromEnum(RecipeTag.furnace)))).data();
+                var choice = try (try packet.type(@intCast(@backingInt(RecipeTag.furnace)))).data();
                 var body = try (try choice.begin()).case_furnace();
                 var input = try (try body.begin()).ingredient();
                 const fuel_start = try input.advance(try writeSlot(try input.begin(), .{ .slot = &slots.ingredients[0], .registry = args.registry, .context = args.context }));
@@ -243,7 +243,7 @@ fn Codec(comptime Wire: type) type {
                 return choice.advance(try body.advance(try (try end.duration(@intCast(recipe.ticks))).experience(recipe.experience)));
             }
             if (recipe.width == 0) {
-                var choice = try (try packet.type(@intCast(@intFromEnum(RecipeTag.crafting_shapeless)))).data();
+                var choice = try (try packet.type(@intCast(@backingInt(RecipeTag.crafting_shapeless)))).data();
                 var body = try (try choice.begin()).case_crafting_shapeless();
                 var ingredients = try (try body.begin()).ingredients(slots.ingredients.len);
                 for (slots.ingredients) |*value| {
@@ -255,7 +255,7 @@ fn Codec(comptime Wire: type) type {
                 var station = try station_start.craftingStation();
                 return choice.advance(try body.advance(try station.advance(try writeSlot(try station.begin(), .{ .slot = &slots.station, .registry = args.registry, .context = args.context }))));
             }
-            var choice = try (try packet.type(@intCast(@intFromEnum(RecipeTag.crafting_shaped)))).data();
+            var choice = try (try packet.type(@intCast(@backingInt(RecipeTag.crafting_shaped)))).data();
             var body = try (try choice.begin()).case_crafting_shaped();
             const shape = try (try (try body.begin()).width(recipe.width)).height(recipe.height);
             var ingredients = try shape.ingredients(slots.ingredients.len);
@@ -277,7 +277,7 @@ fn Codec(comptime Wire: type) type {
                 var display_child = try (try (try entries.next()).?.id(@intCast(id))).display();
                 const after_display = try display_child.advance(try writeDisplay(try display_child.begin(), .{ .id = id, .registry = registry, .context = context }));
                 const grouped = try after_display.group(recipe.group_id);
-                var requirements = try (try grouped.category(@intCast(@intFromEnum(recipe.category)))).craftingRequirements();
+                var requirements = try (try grouped.category(@intCast(@backingInt(recipe.category)))).craftingRequirements();
                 const optional = try requirements.begin();
                 var requirement_count: usize = 0;
                 for (recipe.ingredients) |ingredient| if (ingredient.ingredient.required or ingredient.ingredient.count != 0) {
@@ -311,17 +311,21 @@ fn Codec(comptime Wire: type) type {
         }
 
         pub fn properties(packet: Wire.play.toClient.packet_update_recipes.Writer, registry: packets.Registry, table: *const recipes.BookTable) ![]u8 {
-            var values = try packet.itemSets(1);
-            const entry = (try values.next()).?;
-            var count: usize = 0;
-            for (table.cooking, 0..) |recipe, id| if (recipe != null and registry.items[id] >= 0) {
-                count += 1;
-            };
-            var inputs = try (try entry.key("minecraft:furnace_input")).value(count);
-            for (table.cooking, 0..) |recipe, id| if (recipe != null and registry.items[id] >= 0) {
-                inputs = try inputs.element(registry.items[id]);
-            };
-            try values.advance(try inputs.finish());
+            // RecipePropertySet: what goes in a furnace, and what a campfire takes, which the client
+            // reads to put food on one rather than eat it.
+            var values = try packet.itemSets(2);
+            for ([_][]const u8{ "minecraft:furnace_input", "minecraft:campfire_input" }, [_][]const ?recipes.Recipe{ table.cooking, table.campfire }) |key, cooked| {
+                const entry = (try values.next()).?;
+                var count: usize = 0;
+                for (cooked, 0..) |recipe, id| if (recipe != null and registry.items[id] >= 0) {
+                    count += 1;
+                };
+                var inputs = try (try entry.key(key)).value(count);
+                for (cooked, 0..) |recipe, id| if (recipe != null and registry.items[id] >= 0) {
+                    inputs = try inputs.element(registry.items[id]);
+                };
+                try values.advance(try inputs.finish());
+            }
             return (try (try (try values.finish()).stonecutterRecipes(0)).finish()).finish();
         }
     };
