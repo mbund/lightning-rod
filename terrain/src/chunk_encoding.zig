@@ -52,7 +52,7 @@ pub const Workspace = struct {
             assert(self.number == protocol.number);
             const index = blocks.entities[state] orelse return error.UnsupportedBlockEntity;
             const cached = &self.block_entities[index];
-            if (cached.* < 0) cached.* = try protocol.registryId("minecraft:block_entity_type", blocks.entity_types[index]);
+            if (cached.* < 0) cached.* = try protocol.registryId("minecraft:block_entity_type", blocks.entity_types[index].name);
             return cached.*;
         }
     };
@@ -1400,7 +1400,7 @@ fn testBlocks(allocator: std.mem.Allocator) !*BlockProperties {
         entity.* = if (block == chest) 0 else if (block == furnace) 1 else null;
     }
     const blocks = try allocator.create(BlockProperties);
-    blocks.* = .init(.{ .states = light, .faces = 1, .occlusion = &.{0} }, entities, &.{ "minecraft:chest", "minecraft:furnace" });
+    blocks.* = .init(.{ .states = light, .faces = 1, .occlusion = &.{0} }, entities, &.{ .{ .name = "minecraft:chest" }, .{ .name = "minecraft:furnace" } });
     return blocks;
 }
 

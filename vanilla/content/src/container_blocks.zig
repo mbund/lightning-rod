@@ -1,6 +1,7 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const chunks = @import("chunks");
+const BlockProperties = @import("block_properties").BlockProperties;
 
 pub const Kind = enum { chest, furnace, crafting };
 pub const Facing = enum(u2) { north, south, west, east };
@@ -105,7 +106,7 @@ test "containers face the placing player in every quadrant" {
 }
 
 /// The block entity types containers carry, as the engine names them in chunk data.
-pub const entity_types = [_][]const u8{ "minecraft:chest", "minecraft:furnace" };
+pub const entity_types = [_]BlockProperties.EntityType{ .{ .name = "minecraft:chest" }, .{ .name = "minecraft:furnace" } };
 
 /// Which of `entity_types` a state carries.
 pub fn entityType(state: u16) ?u8 {

@@ -10,7 +10,9 @@ pub const BlockProperties = struct {
     light: lighting.Registry,
     /// The block entity type each state carries, as an index into `entity_types`.
     entities: []const ?u8,
-    entity_types: []const []const u8,
+    entity_types: []const EntityType,
+    /// The most client data any type carries.
+    data_max: u32,
     listeners: [listeners_max]Listener = undefined,
     listener_count: usize = 0,
 
@@ -18,22 +20,38 @@ pub const BlockProperties = struct {
     const listeners_max = 8;
     const Listener = struct { context: *anyopaque, changed: *const fn (*anyopaque) void };
 
-    pub fn init(light: lighting.Registry, entities: []const ?u8, entity_types: []const []const u8) BlockProperties {
+    /// A block entity type: its name, as clients know it, and the most it ever sends them of itself
+    /// (BlockEntity.getUpdateTag), none for one that sends nothing.
+    pub const EntityType = struct { name: []const u8, data_max: u32 = 0 };
+
+    pub fn init(light: lighting.Registry, entities: []const ?u8, entity_types: []const EntityType) BlockProperties {
         assert(light.states.len == entities.len);
         assert(entity_types.len <= std.math.maxInt(u8));
         for (entities) |entity| if (entity) |index| assert(index < entity_types.len);
-        return .{ .light = light, .entities = entities, .entity_types = entity_types };
+        var data_max: u32 = 0;
+        for (entity_types) |entity_type| data_max = @max(data_max, entity_type.data_max);
+        return .{ .light = light, .entities = entities, .entity_types = entity_types, .data_max = data_max };
     }
 
     pub fn stateCount(self: *const BlockProperties) usize {
         return self.entities.len;
     }
 
-    /// The name of the block entity type a state carries.
-    pub fn entityName(self: *const BlockProperties, state: u16) ?[]const u8 {
+    /// The block entity type a state carries.
+    pub fn entityType(self: *const BlockProperties, state: u16) ?EntityType {
         assert(state < self.entities.len);
         const index = self.entities[state] orelse return null;
         return self.entity_types[index];
+    }
+
+    /// The name of the block entity type a state carries.
+    pub fn entityName(self: *const BlockProperties, state: u16) ?[]const u8 {
+        return (self.entityType(state) orelse return null).name;
+    }
+
+    /// Whether a state carries a block entity that sends clients data of itself.
+    pub fn carriesData(self: *const BlockProperties, state: u16) bool {
+        return (self.entityType(state) orelse return false).data_max != 0;
     }
 
     /// Calls `changed` on `owner` after the light of states changes. Owners listen during
@@ -63,7 +81,9 @@ test "listeners hear changed light in order and entity names follow their states
     var bright = dark;
     bright[1].emission = 15;
     const entities = [_]?u8{ null, 1, 0 };
-    var properties: BlockProperties = .init(.{ .states = &dark, .faces = 1, .occlusion = &.{0} }, &entities, &.{ "test:chest", "test:furnace" });
+    var properties: BlockProperties = .init(.{ .states = &dark, .faces = 1, .occlusion = &.{0} }, &entities, &.{ .{ .name = "test:chest" }, .{ .name = "test:furnace", .data_max = 9 } });
+    try std.testing.expectEqual(@as(u32, 9), properties.data_max);
+    try std.testing.expect(properties.carriesData(1) and !properties.carriesData(2) and !properties.carriesData(0));
     try std.testing.expectEqual(@as(usize, 3), properties.stateCount());
     try std.testing.expectEqual(@as(?[]const u8, null), properties.entityName(0));
     try std.testing.expectEqualStrings("test:furnace", properties.entityName(1).?);
