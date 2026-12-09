@@ -81,18 +81,7 @@ pub const TimeCommands = struct {
     }
 
     fn parseTime(_: *TimeCommands, _: commands.Context, text: []const u8) commands.ParseError!i32 {
-        var end: usize = 0;
-        while (end < text.len and (std.ascii.isDigit(text[end]) or text[end] == '.' or text[end] == '-')) : (end += 1) {}
-        if (end == 0) return error.InvalidArgument;
-        const number = std.fmt.parseFloat(f32, text[0..end]) catch return error.InvalidArgument;
-        const unit = text[end..];
-        const multiplier: f32 = if (unit.len == 0 or std.mem.eql(u8, unit, "t")) 1 else if (std.mem.eql(u8, unit, "s")) 20 else if (std.mem.eql(u8, unit, "d")) 24000 else return error.InvalidArgument;
-        const ticks = number * multiplier;
-        // Java's Math.round(float) rounds ties toward positive infinity and saturates to i32.
-        const rounded = @floor(@as(f64, ticks) + 0.5);
-        if (rounded < 0) return error.InvalidArgument;
-        if (rounded >= std.math.maxInt(i32)) return std.math.maxInt(i32);
-        return @intFromFloat(rounded);
+        return parseTicks(text);
     }
 
     fn suggestSet(self: *TimeCommands, context: commands.CompletionContext, output: *commands.Suggestions) void {
@@ -103,13 +92,34 @@ pub const TimeCommands = struct {
     }
 
     fn suggestTime(_: *TimeCommands, context: commands.CompletionContext, output: *commands.Suggestions) void {
-        if (context.prefix.len == 0) return;
-        for (context.prefix) |byte| if (!std.ascii.isDigit(byte) and byte != '.' and byte != '-') return;
-        _ = std.fmt.parseFloat(f32, context.prefix) catch return;
-        var buffer: [commands.max_input + 1]u8 = undefined;
-        for ([_][]const u8{ "d", "s", "t" }) |suffix| {
-            const text = std.fmt.bufPrint(&buffer, "{s}{s}", .{ context.prefix, suffix }) catch return;
-            output.add(.{ .text = text }) catch return;
-        }
+        suggestTicks(context, output);
     }
 };
+
+/// TimeArgument: ticks (t), seconds (s) or days (d), rounded as Java's Math.round(float).
+pub fn parseTicks(text: []const u8) commands.ParseError!i32 {
+    var end: usize = 0;
+    while (end < text.len and (std.ascii.isDigit(text[end]) or text[end] == '.' or text[end] == '-')) : (end += 1) {}
+    if (end == 0) return error.InvalidArgument;
+    const number = std.fmt.parseFloat(f32, text[0..end]) catch return error.InvalidArgument;
+    const unit = text[end..];
+    const multiplier: f32 = if (unit.len == 0 or std.mem.eql(u8, unit, "t")) 1 else if (std.mem.eql(u8, unit, "s")) 20 else if (std.mem.eql(u8, unit, "d")) 24000 else return error.InvalidArgument;
+    const ticks = number * multiplier;
+    // Java's Math.round(float) rounds ties toward positive infinity and saturates to i32.
+    const rounded = @floor(@as(f64, ticks) + 0.5);
+    if (rounded < 0) return error.InvalidArgument;
+    if (rounded >= std.math.maxInt(i32)) return std.math.maxInt(i32);
+    return @intFromFloat(rounded);
+}
+
+/// The units a number being typed could take.
+pub fn suggestTicks(context: commands.CompletionContext, output: *commands.Suggestions) void {
+    if (context.prefix.len == 0) return;
+    for (context.prefix) |byte| if (!std.ascii.isDigit(byte) and byte != '.' and byte != '-') return;
+    _ = std.fmt.parseFloat(f32, context.prefix) catch return;
+    var buffer: [commands.max_input + 1]u8 = undefined;
+    for ([_][]const u8{ "d", "s", "t" }) |suffix| {
+        const text = std.fmt.bufPrint(&buffer, "{s}{s}", .{ context.prefix, suffix }) catch return;
+        output.add(.{ .text = text }) catch return;
+    }
+}
