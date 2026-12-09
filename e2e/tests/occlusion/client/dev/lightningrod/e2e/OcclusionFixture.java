@@ -124,11 +124,10 @@ final class OcclusionFixture extends Fixture {
                 client.send("lid_checked");
             }
             case "floor_opened" -> {
-                // Falling through the opened section, alice lands on the one under it: by then it is
-                // one of the sections around her, held whole, so she never falls into hidden space.
-                if (alice && game.player.getY() < -0.01) { client.fail("fell_into_concealed_section"); return; }
+                // Alice stays on the lid, the one block left, and sees the section under the opened one.
+                if (alice && game.player.getY() < 15.9) { client.fail("fell_from_lid"); return; }
                 if (!game.level.getBlockState(SEALED).is(Blocks.EMERALD_BLOCK)) return;
-                if (alice && !close(game.player.getY(), 0, 0.1)) return;
+                if (alice && !close(game.player.getY(), 16, 0.1)) return;
                 if (columnPackets.get() <= columnPacketsBeforeFloor) { client.fail("section_reveal_missing_palette_update"); return; }
                 if (concealedSectionBlockUpdates.get() != 0) { client.fail("section_reveal_used_individual_block_updates"); return; }
                 if (!concealed(game, DEEP)) { client.fail("deep_section_disclosed"); return; }

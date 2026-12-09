@@ -122,8 +122,11 @@ const Probe = struct {
             if (self.lid[index]) return error.DuplicateOcclusionObservation;
             self.lid[index] = true;
             if (!self.lid[0] or !self.lid[1]) return .handled;
-            var edits: [4096]BlockEdit = undefined;
-            for (&edits, 0..) |*edit, voxel| edit.* = .{ .index = @intCast(voxel), .state = 0 };
+            // All but the lid alice stands on: the section under it is seen through the opened one
+            // while she stays. How soon it arrives once she falls is a deadline the terrain test holds.
+            const lid = 15 * 256 + 4 * 16 + 4;
+            var edits: [4095]BlockEdit = undefined;
+            for (&edits, 0..) |*edit, voxel| edit.* = .{ .index = @intCast(if (voxel < lid) voxel else voxel + 1), .state = 0 };
             try self.deps.chunks.setBlocks(.{ .world = 0, .x = 1, .y = 0, .z = 1 }, &edits);
             self.phase = .floor_opened;
             try self.broadcast("floor_opened");
