@@ -28,7 +28,7 @@ const Lighting = @import("terrain").lighting.Lighting;
 const Doors = @import("vanilla_blocks").doors.Doors;
 const Cake = @import("vanilla_blocks").cake.Cake;
 const Candles = @import("vanilla_blocks").candles.Candles;
-const Campfires = @import("vanilla_blocks").campfires.Campfires;
+const Campfires = @import("vanilla_containers").campfires.Campfires;
 const fluids = @import("vanilla_blocks").fluids;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const selected_protocols = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
@@ -124,7 +124,8 @@ const Fixture = struct {
         _ = try Doors.init(allocator, .{ .actions = actions, .chunks = terrain, .world_blocks = loaded, .players = players, .player_states = player_states, .worlds = dimensions, .synchronization = blocks });
         // Without held items or loot: candles on cakes and what cakes drop are in menu_test.
         _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .items = items, .held_items = undefined, .loot = undefined });
-        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states });
+        // Without containers or held items: food on campfires is in menu_test.
+        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .containers = undefined, .held_items = undefined });
         // Without loot: a candle that loses its support drops what it holds, which menu_test checks.
         _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
         _ = try Placement.init(allocator, .{

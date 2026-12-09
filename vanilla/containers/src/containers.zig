@@ -28,6 +28,7 @@ const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities
 const menu_click = @import("vanilla_inventory").menu_click;
 const blocks = @import("vanilla_content").container_blocks;
 const furnace = @import("furnace.zig");
+const campfires = @import("campfires.zig");
 const metrics = @import("metrics");
 const Experience = @import("vanilla_survival").experience.Experience;
 const Levels = @import("vanilla_bodies").levels.Levels;
@@ -160,9 +161,11 @@ pub const Containers = struct {
     };
     const Watch = struct { owner: u128 = 0, slots: [54]u16 = undefined, dirty: u64 = 0, users: usize = 0 };
 
-    /// A lit furnace, in the order furnaces were lit, as vanilla's block entity tickers are.
-    /// One gone out stays where it is until the tick's end closes the gap.
-    pub const Resident = struct { key: Key, state: furnace.State, gone: bool = false };
+    /// A block entity with work to do: a lit furnace or a campfire with food, in the order they
+    /// began, as vanilla's block entity tickers are. One done stays where it is until the tick's
+    /// end closes the gap.
+    pub const Resident = struct { key: Key, state: Ticking, gone: bool = false };
+    pub const Ticking = union(enum) { furnace: furnace.State, campfire: campfires.State };
 
     allocator: std.mem.Allocator,
     content_memory: std.heap.ArenaAllocator,
@@ -186,6 +189,7 @@ pub const Containers = struct {
     opened: lightning_rod.system.IndexSet,
     watches: []Watch,
     chest_tick: ticks.Kind = undefined,
+    campfire_layout: campfires.Layout,
     observer: *inventories.Inventories.Observer,
 
     fn fuelProperties(self: *Containers, key: Key, stacks: [3]?inventories.Stack) !fuel.Properties {
@@ -238,6 +242,7 @@ pub const Containers = struct {
             .reward_amounts = &.{},
             .reward_ids = &.{},
             .furnace_pool = undefined,
+            .campfire_layout = try .init(),
             .active = undefined,
             .active_index = undefined,
             .views = try allocator.alloc(View, deps.players.records.len),
@@ -263,6 +268,7 @@ pub const Containers = struct {
         var furnaces: [self.states.furnace_info.len]u16 = undefined;
         for (&furnaces, 0..) |*state, at| state.* = self.states.furnace_minimum + @as(u16, @intCast(at));
         for ([_][]const u16{ &chests, &furnaces, &.{self.states.crafting} }) |states| try deps.world_blocks.on(.block_entity_removed, states, .init(Containers, self, blockEntityRemoved));
+        for (self.campfire_layout.first) |first| for (first..first + 32) |state| try deps.world_blocks.on(.block_entity_removed, &.{@intCast(state)}, .init(Containers, self, blockEntityRemoved));
         try deps.world_blocks.on(.shape, &chests, .init(Containers, self, chestShape));
         return self;
     }
@@ -282,10 +288,10 @@ pub const Containers = struct {
             const batch = try self.table.scan(&cursor, &entries);
             for (entries[0..batch.count]) |entry| {
                 const key = try Key.decode(entry.key[0..entry.key_len]);
-                const value = try furnace.State.decode(entry.value[0..entry.value_len]);
+                const bytes = entry.value[0..entry.value_len];
+                const value: Ticking = if (bytes.len > 0 and bytes[0] == 4) .{ .campfire = try campfires.State.decode(bytes) } else .{ .furnace = try furnace.State.decode(bytes) };
                 assert(self.active_index.get(key.place()) == null);
-                if (!try self.activate(key)) return error.FurnaceMemory;
-                self.active.at(self.active.len - 1).state = value;
+                if (!try self.admit(key, value)) return error.FurnaceMemory;
             }
             if (!batch.more) break;
         }
@@ -299,7 +305,11 @@ pub const Containers = struct {
 
     pub fn furnaceState(self: *const Containers, world: u32, position: chunks.Position) furnace.State {
         const key: Key = .{ .world = world, .position = position };
-        return if (@constCast(&self.active_index).get(key.place())) |index| self.active.at(index.*).state else .{};
+        const index = @constCast(&self.active_index).get(key.place()) orelse return .{};
+        return switch (self.active.at(index.*).state) {
+            .furnace => |state| state,
+            .campfire => .{},
+        };
     }
 
     pub fn isLit(self: *Containers, key: Key) bool {
@@ -313,15 +323,30 @@ pub const Containers = struct {
 
     /// Lights a furnace at the end of the list, false when memory holds no more.
     pub fn activate(self: *Containers, key: Key) !bool {
-        if (self.active_index.get(key.place()) != null) return true;
+        return self.admit(key, .{ .furnace = .{ .active = true } });
+    }
+
+    /// A campfire's counters, which tick from now on if they did not, null when memory holds no
+    /// more.
+    pub fn campfire(self: *Containers, key: Key) !?*campfires.State {
+        if (!try self.admit(key, .{ .campfire = .{} })) return null;
+        return &self.active.at(self.active_index.get(key.place()).?.*).state.campfire;
+    }
+
+    /// A block entity starts ticking at the end of the list, false when memory holds no more.
+    fn admit(self: *Containers, key: Key, state: Ticking) !bool {
+        if (self.active_index.get(key.place())) |index| {
+            assert(std.meta.activeTag(self.active.at(index.*).state) == std.meta.activeTag(state));
+            return true;
+        }
         if (!self.furnaceRoom()) return false;
-        const index = try self.active.append(.{ .key = key, .state = .{ .active = true } });
+        const index = try self.active.append(.{ .key = key, .state = state });
         assert(try self.active_index.add(key.place(), @intCast(index)));
         self.active_count += 1;
         return true;
     }
 
-    /// A furnace goes out: its record goes, and its place in the list once the tick ends.
+    /// A furnace goes out, or a campfire runs out of food: its record goes, and its place in the list once the tick ends.
     pub fn deactivate(self: *Containers, key: Key) !void {
         const index = self.active_index.remove(key.place()) orelse return;
         self.active.at(index).gone = true;
@@ -455,17 +480,24 @@ pub const Containers = struct {
         assert(count <= chest_slots);
         var contents: [chest_slots]inventories.Contents = undefined;
         try self.empty(owner, contents[0..count]);
+        var stacks: [chest_slots]?inventories.Stack = undefined;
+        for (contents[0..count], stacks[0..count]) |value, *stack| stack.* = value.stack;
+        try self.dropStacks(world, at, stacks[0..count]);
+    }
+
+    /// Containers.dropItemStack of each stack, in order, near the block `at` is in.
+    pub fn dropStacks(self: *Containers, world: u32, at: [3]f64, stacks: []const ?inventories.Stack) !void {
         const random = self.deps.levels.random;
         // EntityType.ITEM's width.
         const width: f64 = @as(f32, 0.25);
         var spawns: [64]ItemEntities.Spawn = undefined;
         var made: [64]u64 = undefined;
         var pieces: usize = 0;
-        for (contents[0..count]) |value| {
+        for (stacks) |held| {
             const x = @floor(at[0]) + random.nextDouble() * (1.0 - width) + width / 2.0;
             const y = @floor(at[1]) + random.nextDouble() * (1.0 - width);
             const z = @floor(at[2]) + random.nextDouble() * (1.0 - width) + width / 2.0;
-            var stack = value.stack orelse continue;
+            var stack = held orelse continue;
             while (stack.count > 0) {
                 const piece: u16 = @intCast(@min(stack.count, random.nextIntBounded(21) + 10));
                 stack.count -= piece;
@@ -506,8 +538,17 @@ pub const Containers = struct {
     /// at its centre, unless the set skips block entities, and removeBlockEntity forgets the rest.
     /// Menus at it close, as their stillValid finds it gone, the crafting table's too.
     fn blockEntityRemoved(self: *Containers, reaction: reactions.Reaction) !void {
-        const kind = self.states.kind(reaction.state).?;
         const key: Key = .{ .world = reaction.world, .position = reaction.position };
+        // CampfireBlockEntity.preRemoveSideEffects drops its food.
+        if (self.campfire_layout.kindOf(reaction.state) != null) {
+            var contents: [campfires.slots]inventories.Contents = undefined;
+            if (reaction.flags.skip_block_entity) try self.empty(key.owner(), &contents) else {
+                try self.dropContents(key.world, .{ @floatFromInt(key.position.x), @floatFromInt(key.position.y), @floatFromInt(key.position.z) }, key.owner(), campfires.slots);
+            }
+            try self.deactivate(key);
+            return;
+        }
+        const kind = self.states.kind(reaction.state).?;
         try self.closeAt(key);
         if (kind == .crafting) return;
         const count: usize = if (kind == .chest) chest_slots else furnace_slots;
@@ -1018,6 +1059,7 @@ pub const Containers = struct {
     }
 
     pub fn checkpoint(self: *Containers, _: storage.Space) !void {
+        comptime assert(campfires.encoded_bytes <= furnace.encoded_bytes);
         try self.rewards.flush();
         var keys: [records.Table.write_batch_size][16]u8 = undefined;
         var values: [records.Table.write_batch_size][furnace.encoded_bytes]u8 = undefined;
@@ -1028,8 +1070,14 @@ pub const Containers = struct {
             const entry = self.active.at(index).*;
             if (entry.gone) continue;
             keys[count] = entry.key.encode();
-            entry.state.encode(&values[count]);
-            writes[count] = .{ .key = &keys[count], .value = &values[count] };
+            const value: []const u8 = switch (entry.state) {
+                .furnace => |state| encoded: {
+                    state.encode(&values[count]);
+                    break :encoded values[count][0..furnace.encoded_bytes];
+                },
+                .campfire => |state| state.encode(&values[count]),
+            };
+            writes[count] = .{ .key = &keys[count], .value = value };
             count += 1;
             if (count == writes.len) {
                 try self.table.putBatch(writes[0..count]);

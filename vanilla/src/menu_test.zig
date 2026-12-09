@@ -38,6 +38,7 @@ const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 const Candles = @import("vanilla_blocks").candles.Candles;
 const Cake = @import("vanilla_blocks").cake.Cake;
+const Campfires = @import("vanilla_containers").campfires.Campfires;
 const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const Durability = @import("vanilla_items").item_properties.Durability;
 const Containers = @import("vanilla_containers").containers.Containers;
@@ -2027,28 +2028,7 @@ test "a candle on an uneaten cake makes a candle cake, put out by hand on its ca
             return @intCast(game_data.registry.blockStateId(name).?);
         }
     }.of;
-    const Use = struct {
-        actions: *BlockActions,
-        world_blocks: @TypeOf(world_blocks),
-        player: @TypeOf(player),
-
-        /// The player uses the block at `at` with a hand, at a height in it, holding `held`, and
-        /// the block there after.
-        fn on(self: @This(), position: chunks.Position, hand: i32, height: f32, held: ?inventories.Stack) !u16 {
-            const before = (try self.world_blocks.read(1, self.player.world, .{position}))[0];
-            _ = try self.actions.apply(.{ .action = .use, .player = self.player, .position = position, .state = before, .held = held, .hit = .{
-                .hand = hand,
-                .position = .{ .x = position.x, .y = position.y, .z = position.z },
-                .face = 1,
-                .cursor = .{ 0.5, height, 0.5 },
-                .inside = false,
-                .border = false,
-                .sequence = 0,
-            } });
-            return (try self.world_blocks.read(1, self.player.world, .{position}))[0];
-        }
-    };
-    const use: Use = .{ .actions = actions, .world_blocks = world_blocks, .player = player };
+    const use: BlockUse = .{ .actions = actions, .world_blocks = world_blocks, .player = player };
     const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
     try std.testing.expect(try fixture.ownership.set(slot, (try fixture.ownership.get(slot)).revision, .{ .item = try fixture.items.define("minecraft:red_candle"), .count = 2 }));
 
@@ -2081,4 +2061,126 @@ test "a candle on an uneaten cake makes a candle cake, put out by hand on its ca
     try world_blocks.set(world, &.{.{ .position = below, .state = 0 }}, .{});
     try std.testing.expectEqual(@as(u16, 0), (try world_blocks.read(1, world, .{at}))[0]);
     try std.testing.expectEqual(@as(usize, 2), fixture.dropped.count());
+}
+
+/// A player using a block from a hand, holding a stack, as BlockActions sees it.
+const BlockUse = struct {
+    actions: *BlockActions,
+    world_blocks: *@import("world_blocks").WorldBlocks,
+    player: *@import("players").players.Players.Player,
+
+    /// The player uses the block at `at` with a hand, at a height in it, holding `held`, and the
+    /// block there after.
+    fn on(self: BlockUse, position: chunks.Position, hand: i32, height: f32, held: ?inventories.Stack) !u16 {
+        _ = try self.apply(position, hand, height, held);
+        return (try self.world_blocks.read(1, self.player.world, .{position}))[0];
+    }
+
+    /// What the block made of the use.
+    fn apply(self: BlockUse, position: chunks.Position, hand: i32, height: f32, held: ?inventories.Stack) !BlockActions.Result {
+        const before = (try self.world_blocks.read(1, self.player.world, .{position}))[0];
+        return self.actions.apply(.{ .action = .use, .player = self.player, .position = position, .state = before, .held = held, .hit = .{
+            .hand = hand,
+            .position = .{ .x = position.x, .y = position.y, .z = position.z },
+            .face = 1,
+            .cursor = .{ 0.5, height, 0.5 },
+            .inside = false,
+            .border = false,
+            .sequence = 0,
+        } });
+    }
+};
+
+test "campfires take food into four slots, cook it while lit, cool while out, and drop it cooked or when they go" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/campfire-cooking", .{directory.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
+    const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
+    defer fixture.service.deinit();
+    const containers = try blockContainers(allocator, &store, &registry, fixture);
+    const world_blocks = containers.deps.world_blocks;
+    _ = try Campfires.init(allocator, .{
+        .actions = containers.deps.actions,
+        .world_blocks = world_blocks,
+        .players = fixture.players,
+        .player_states = fixture.player_states,
+        .containers = containers,
+        .held_items = try HeldItems.init(allocator, .{}, .{
+            .player_states = fixture.player_states,
+            .inventories = fixture.ownership,
+            .durability = try Durability.init(allocator, .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments }),
+            .menus = fixture.menu,
+            .levels = containers.deps.levels,
+        }),
+    });
+    for (fixture.players.records) |*record| record.protocol = selected[0].number;
+    const player = &fixture.players.records[0];
+    const world = player.world;
+    fixture.player_states.of(player).gamemode = .survival;
+    const id = struct {
+        fn of(name: []const u8) u16 {
+            return @intCast(game_data.registry.blockStateId(name).?);
+        }
+    }.of;
+    const lit = id("minecraft:campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]");
+    const out = id("minecraft:campfire[facing=north,lit=false,signal_fire=false,waterlogged=false]");
+    const at: chunks.Position = .{ .x = 1, .y = 9, .z = 1 };
+    const key: ContainerKey = .{ .world = world, .position = at };
+    try containers.deps.chunks.setBlock(world, .{ .x = at.x, .y = at.y - 1, .z = at.z }, game_data.registry.block_stone_default_state);
+    try containers.deps.chunks.setBlock(world, at, lit);
+    const use: BlockUse = .{ .actions = containers.deps.actions, .world_blocks = world_blocks, .player = player };
+    const hand: inventories.Slot = .{ .owner = player.uuid, .index = 36 };
+    const beef = try fixture.items.define("minecraft:beef");
+    const cooked_beef: u32 = @intCast(game_data.registry.itemId("minecraft:cooked_beef").?);
+    const held = struct {
+        fn stack(ownership: *inventories.Inventories, slot: inventories.Slot) !?inventories.Stack {
+            return (try ownership.get(slot)).stack;
+        }
+    }.stack;
+    try std.testing.expect(try fixture.ownership.set(hand, (try fixture.ownership.get(hand)).revision, .{ .item = beef, .count = 6 }));
+
+    // What no campfire recipe takes gives way, food goes in one at a time.
+    try std.testing.expectEqual(BlockActions.Result.pass, try use.apply(at, 0, 0.5, .{ .item = try fixture.items.define("minecraft:stone"), .count = 1 }));
+    for (0..2) |_| try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, try held(fixture.ownership, hand)));
+    try std.testing.expectEqual(@as(u16, 4), (try held(fixture.ownership, hand)).?.count);
+    for (0..2) |slot| try std.testing.expectEqual(@as(?inventories.Stack, .{ .item = beef, .count = 1 }), try held(fixture.ownership, .{ .owner = key.owner(), .index = @intCast(slot) }));
+    try std.testing.expect(containers.isLit(key));
+
+    // Cooking takes the recipe's 600 ticks. Out, a slot cools two a tick, and lit again goes on.
+    for (0..100) |_| try furnace.tick(containers);
+    try world_blocks.set(world, &.{.{ .position = at, .state = out }}, .{});
+    for (0..10) |_| try furnace.tick(containers);
+    try std.testing.expectEqual(@as(u32, 80), (try containers.campfire(key)).?.progress[0]);
+    try world_blocks.set(world, &.{.{ .position = at, .state = lit }}, .{});
+    for (0..519) |_| try furnace.tick(containers);
+    try std.testing.expectEqual(@as(usize, 0), fixture.dropped.count());
+    try furnace.tick(containers);
+    try std.testing.expectEqual(@as(usize, 2), fixture.dropped.count());
+    var rows = fixture.dropped.rows();
+    while (try rows.next()) |row| {
+        const body = (try fixture.dropped.deps.entities.getById(row.id)).?;
+        const stack = (try fixture.ownership.get(ItemEntities.slot(body))).stack.?;
+        try std.testing.expectEqual(cooked_beef, try fixture.items.kind(stack));
+    }
+    for (0..4) |slot| try std.testing.expect(try held(fixture.ownership, .{ .owner = key.owner(), .index = @intCast(slot) }) == null);
+    try std.testing.expect(!containers.isLit(key));
+
+    // Full, it takes the use and nothing more.
+    try std.testing.expect(try fixture.ownership.set(hand, (try fixture.ownership.get(hand)).revision, .{ .item = beef, .count = 5 }));
+    for (0..4) |_| try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, try held(fixture.ownership, hand)));
+    try std.testing.expectEqual(BlockActions.Result.applied, try use.apply(at, 0, 0.5, try held(fixture.ownership, hand)));
+    try std.testing.expectEqual(@as(u16, 1), (try held(fixture.ownership, hand)).?.count);
+    // Broken, it drops what it holds, and ticks no more.
+    try world_blocks.set(world, &.{.{ .position = at, .state = 0 }}, .{});
+    try std.testing.expectEqual(@as(usize, 6), fixture.dropped.count());
+    try std.testing.expect(!containers.isLit(key));
 }

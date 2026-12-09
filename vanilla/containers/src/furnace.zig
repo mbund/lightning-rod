@@ -2,6 +2,7 @@ const std = @import("std");
 const inventories = @import("inventories");
 const item_data = @import("vanilla_items").item_data;
 const containers = @import("containers.zig");
+const campfires = @import("campfires.zig");
 const Edit = @import("world_blocks").Edit;
 
 /// A lit furnace's record: format byte 3, its counters, its source item and its recipe.
@@ -51,11 +52,14 @@ pub const State = struct {
 };
 
 const batch_size = 32;
+/// Slots read for each block entity: a campfire's four, of which a furnace uses three.
+const stride = campfires.slots;
 
-/// Lit furnaces in the order they were lit, as vanilla's block entity tickers, each where blocks
-/// tick. Those lit as this runs wait for the next tick, as vanilla's pending tickers do.
+/// Lit furnaces and campfires with food, in the order they began, as vanilla's block entity
+/// tickers, each where blocks tick. Those begun as this runs wait for the next tick, as vanilla's
+/// pending tickers do.
 pub fn tick(self: *containers.Containers) !void {
-    const capacity = @min(batch_size, self.deps.inventories.cache.entries.len / 3);
+    const capacity = @min(batch_size, self.deps.inventories.cache.entries.len / stride);
     std.debug.assert(capacity > 0);
     const end = self.active.len;
     var next_index: usize = 0;
@@ -73,14 +77,14 @@ pub fn tick(self: *containers.Containers) !void {
         if (count == 0) continue;
         var block_states: [batch_size]u16 = undefined;
         for (keys[0..count], block_states[0..count]) |key, *state| state.* = (try self.deps.world_blocks.read(1, key.world, .{key.position}))[0];
-        var slots: [batch_size * 3]inventories.Slot = undefined;
-        var contents: [batch_size * 3]inventories.Contents = undefined;
+        var slots: [batch_size * stride]inventories.Slot = undefined;
+        var contents: [batch_size * stride]inventories.Contents = undefined;
         for (keys[0..count], 0..) |key, index| {
             const owner = key.owner();
-            for (slots[index * 3 ..][0..3], 0..) |*slot, at| slot.* = .{ .owner = owner, .index = @intCast(at) };
+            for (slots[index * stride ..][0..stride], 0..) |*slot, at| slot.* = .{ .owner = owner, .index = @intCast(at) };
         }
-        try self.deps.inventories.getMany(slots[0 .. count * 3], contents[0 .. count * 3]);
-        var edits: [batch_size * 3]inventories.Edit = undefined;
+        try self.deps.inventories.getMany(slots[0 .. count * stride], contents[0 .. count * stride]);
+        var edits: [batch_size * stride]inventories.Edit = undefined;
         var edited: usize = 0;
         var lit_worlds: [batch_size]u32 = undefined;
         var lit_edits: [batch_size]Edit = undefined;
@@ -89,29 +93,48 @@ pub fn tick(self: *containers.Containers) !void {
         for (0..count) |index| {
             const key = keys[index];
             const block = block_states[index];
-            if (self.states.kind(block) != .furnace) {
-                try self.deactivate(key);
-                continue;
-            }
             const resident = self.active.at(self.active_index.get(key.place()).?.*);
-            var state = resident.state;
-            const old = contents[index * 3 ..][0..3];
-            const next = try advance(self, key, &state, old.*);
-            for (slots[index * 3 ..][0..3], old, next) |slot, previous, stack| {
-                if (std.meta.eql(previous.stack, stack)) continue;
-                edits[edited] = .{ .slot = slot, .revision = previous.revision, .stack = stack };
-                edited += 1;
+            const old = contents[index * stride ..][0..stride];
+            switch (resident.state) {
+                .furnace => |*furnace| {
+                    if (self.states.kind(block) != .furnace) {
+                        try self.deactivate(key);
+                        continue;
+                    }
+                    var state = furnace.*;
+                    const next = try advance(self, key, &state, old[0..3].*);
+                    for (slots[index * stride ..][0..3], old[0..3], next) |slot, previous, stack| {
+                        if (std.meta.eql(previous.stack, stack)) continue;
+                        edits[edited] = .{ .slot = slot, .revision = previous.revision, .stack = stack };
+                        edited += 1;
+                    }
+                    const lit = state.burn_left > 0;
+                    const block_info = self.states.furnaceInfo(block);
+                    if (block_info.lit != lit) {
+                        const updated = self.states.furnaces[@backingInt(block_info.facing)][@intFromBool(lit)];
+                        lit_worlds[lit_count] = key.world;
+                        lit_edits[lit_count] = .{ .position = key.position, .state = updated };
+                        lit_count += 1;
+                    }
+                    state.active = lit or state.cook != 0;
+                    if (state.active) furnace.* = state else try self.deactivate(key);
+                },
+                .campfire => |*campfire| {
+                    if (self.campfire_layout.kindOf(block) == null) {
+                        try self.deactivate(key);
+                        continue;
+                    }
+                    const next = try campfires.advance(self, key, campfire, self.campfire_layout.propertiesOf(block).lit, old.*);
+                    var food = false;
+                    for (slots[index * stride ..][0..stride], old, next) |slot, previous, stack| {
+                        food = food or stack != null;
+                        if (std.meta.eql(previous.stack, stack)) continue;
+                        edits[edited] = .{ .slot = slot, .revision = previous.revision, .stack = stack };
+                        edited += 1;
+                    }
+                    if (!food) try self.deactivate(key);
+                },
             }
-            const lit = state.burn_left > 0;
-            const block_info = self.states.furnaceInfo(block);
-            if (block_info.lit != lit) {
-                const updated = self.states.furnaces[@backingInt(block_info.facing)][@intFromBool(lit)];
-                lit_worlds[lit_count] = key.world;
-                lit_edits[lit_count] = .{ .position = key.position, .state = updated };
-                lit_count += 1;
-            }
-            state.active = lit or state.cook != 0;
-            if (state.active) resident.state = state else try self.deactivate(key);
         }
         if (edited != 0) {
             const committed = try self.deps.inventories.editMany(edits[0..edited]);

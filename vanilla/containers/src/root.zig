@@ -1,6 +1,8 @@
-//! Containers and their menus: chests, furnaces, crafting tables and the recipe book.
+//! Containers and their menus: chests, furnaces, crafting tables and the recipe book, and
+//! campfires, whose food is their inventory.
 const std = @import("std");
 
+pub const campfires = @import("campfires.zig");
 pub const containers = @import("containers.zig");
 pub const furnace = @import("furnace.zig");
 pub const inventory_menus = @import("inventory_menus.zig");
