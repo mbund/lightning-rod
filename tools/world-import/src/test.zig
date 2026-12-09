@@ -291,7 +291,7 @@ fn entities(directory: std.Io.Dir, io: std.Io, unsupported: bool) !void {
     try writer.beginNamedCompound("");
     try writer.putInt("DataVersion", 4440);
     try writer.putIntArray("Position", &.{ -1, -1 });
-    try writer.beginNamedList("Entities", .compound, if (unsupported) 3 else 2);
+    try writer.beginNamedList("Entities", .compound, if (unsupported) 6 else 5);
     for (0..2) |index| {
         try writer.beginCompoundElement();
         try writer.putString("id", if (index == 0) "minecraft:item" else "minecraft:experience_orb");
@@ -309,6 +309,40 @@ fn entities(directory: std.Io.Dir, io: std.Io, unsupported: bool) !void {
         } else {
             try writer.putShort("Value", 7);
             try writer.putInt("Count", 2);
+        }
+        try writer.endCompound();
+    }
+    // A warm cow in love, a sheared red sheep, and a skeleton holding a bow it surely drops.
+    for ([_][]const u8{ "minecraft:cow", "minecraft:sheep", "minecraft:skeleton" }, 0..) |name, index| {
+        try writer.beginCompoundElement();
+        try writer.putString("id", name);
+        try uuid(&writer, "UUID", 2000 + index);
+        try vector(&writer, "Pos", .{ -14.5, 66, -13.5 });
+        try vector(&writer, "Motion", .{ 0, -0.0784, 0 });
+        try writer.putFloat("Health", 8);
+        try writer.putByte("OnGround", 1);
+        switch (index) {
+            0 => {
+                try writer.putString("variant", "minecraft:warm");
+                try writer.putInt("Age", -100);
+                try writer.putInt("InLove", 50);
+                try uuid(&writer, "LoveCause", player_uuid);
+            },
+            1 => {
+                try writer.putByte("Color", 14);
+                try writer.putByte("Sheared", 1);
+            },
+            else => {
+                try writer.putByte("PersistenceRequired", 1);
+                try writer.beginNamedCompound("equipment");
+                try writer.beginNamedCompound("mainhand");
+                try item(&writer, null, "minecraft:bow", 1);
+                try writer.endCompound();
+                try writer.endCompound();
+                try writer.beginNamedCompound("drop_chances");
+                try writer.putFloat("mainhand", 2);
+                try writer.endCompound();
+            },
         }
         try writer.endCompound();
     }
@@ -495,6 +529,25 @@ test "Java world import reopens terrain players containers items and orbs throug
     const body = try entity_store.decode(orb_bytes[0..entity_store.encoded_bytes]);
     try std.testing.expectEqual(@as(u128, 1001), body.uuid);
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.entityId("minecraft:experience_orb").?)), body.kind);
+    // The mobs are kept as the mobs' store keeps them, under their column: a record's uuid from
+    // its third byte and its first kin byte at 136.
+    const mob_table = records.Table.init(try store.openSpace(vanilla.Mobs.id), native.workspace.resources);
+    var warm: ?u8 = null;
+    for (game_data.registry.named_registries) |named| {
+        if (!std.mem.eql(u8, named.name, "minecraft:cow_variant")) continue;
+        for (named.entries, 0..) |entry, index| if (std.mem.eql(u8, entry, "minecraft:warm")) {
+            warm = @intCast(index);
+        };
+    }
+    for ([_]u8{ warm.?, 14 | vanilla.SheepWool.sheared_bit, 0 }, 0..) |kin, index| {
+        var record: [160]u8 = undefined;
+        const mob_key = entity_store.durable.key(3, .{ .world = world, .x = -1, .z = -1 }, 3 + index);
+        try std.testing.expectEqual(@as(?usize, record.len), try mob_table.get(&mob_key, &record));
+        try std.testing.expectEqual(@as(u128, 2000 + index), std.mem.readInt(u128, record[2..18], .little));
+        try std.testing.expectEqual(kin, record[136]);
+    }
+    const bow = (try native.inventories.get(.{ .owner = 2002, .index = 0 })).stack.?;
+    try std.testing.expectEqual(inventories.Item.plain(@intCast(game_data.registry.itemId("minecraft:bow").?)), bow.item);
 }
 
 test "unsupported world data fails atomically or is counted with explicit permission" {

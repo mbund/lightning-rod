@@ -29,6 +29,10 @@ pub fn optionalInt(doc: nbt.Document, node: nbt.Node, name: []const u8, default:
     return if (node.childNamed(doc.nodes, name)) |value| integer(value) else default;
 }
 
+pub fn optionalFloat(doc: nbt.Document, node: nbt.Node, name: []const u8, default: f64) !f64 {
+    return if (node.childNamed(doc.nodes, name)) |value| number(value) else default;
+}
+
 pub fn uuid(node: nbt.Node) !u128 {
     const array = try node.intArray();
     if (array.len() != 4) return error.InvalidUuid;

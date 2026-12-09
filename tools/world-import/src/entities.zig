@@ -6,16 +6,20 @@ const game_data = @import("game_data");
 const fields = @import("nbt.zig");
 const items = @import("items.zig");
 const world_import = @import("import.zig");
+const mobs = @import("mobs.zig");
 
 pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.Document, world: u32) !void {
     const list = doc.childNamed("Entities") orelse return error.MissingEntities;
     _ = try list.expectTag(.list);
+    // The column's mobs, stored together once it is read.
+    var imported: std.ArrayList(vanilla.Mobs.Imported) = .empty;
     var iterator = list.childIterator(doc.nodes);
     while (iterator.next()) |entity| {
         const name = try (try fields.field(doc, entity, "id")).string();
         const item = std.mem.eql(u8, name, "minecraft:item");
         const orb = std.mem.eql(u8, name, "minecraft:experience_orb");
-        if (!item and !orb) {
+        const mob = mobs.supported(name);
+        if (!item and !orb and !mob) {
             try owner.unsupported("entity", name);
             continue;
         }
@@ -40,6 +44,14 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         const entry = try owner.entity_ids.getOrPut(body.uuid);
         if (entry.found_existing) return error.DuplicateEntityUuid;
         if (entity.childNamed(doc.nodes, "Passengers")) |passengers| if (passengers.child_count != 0) try owner.unsupported("entity field", "Passengers");
+        if (mob) {
+            if (!entities.valid(body)) return error.InvalidMob;
+            var read = try mobs.read(owner, scratch, doc, entity, name, world, body);
+            read.entity = try owner.entities.reserveIds(1);
+            try imported.append(scratch, read);
+            owner.counts.mobs += 1;
+            continue;
+        }
         const ground = try fields.optionalInt(doc, entity, "OnGround", 0) != 0;
         const age = try fields.optionalInt(doc, entity, "Age", 0);
         const health = try fields.optionalInt(doc, entity, "Health", 5);
@@ -71,4 +83,5 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
         }
         if ((owner.counts.items + owner.counts.orbs) % 128 == 0) try owner.save();
     }
+    try vanilla.Mobs.storeImported(owner.mobs, imported.items);
 }
