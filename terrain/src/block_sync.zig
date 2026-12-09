@@ -11,6 +11,8 @@ const Streaming = @import("streaming.zig").Streaming;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const game_data = @import("game_data");
 const section_hull = @import("occlusion").section_hull;
+const block_entity_data = @import("block_entity_data.zig");
+const BlockProperties = @import("block_properties").BlockProperties;
 
 const assert = std.debug.assert;
 const all_blocks: [64]u64 = @splat(std.math.maxInt(u64));
@@ -35,6 +37,9 @@ pub const BlockSynchronization = struct {
         /// Blocks in memory, whose changes the tick sends to those whose view it had: see
         /// `block_changes`. Without it every change is sent from here.
         world_blocks: ?*WorldBlocks = null,
+        /// Which states carry block entities that send clients data of themselves. Without it none
+        /// is sent any.
+        blocks: ?*BlockProperties = null,
     };
 
     const Observer = struct {
@@ -272,6 +277,7 @@ pub const BlockSynchronization = struct {
     recipients: []sessions.Handle,
     /// Terrain is delivered with hidden blocks replaced: `section_hull` flags per block state.
     hull_table: section_hull.Table,
+    data: ?block_entity_data.Reader = null,
     selections: bit_sets.Matrix,
     remaining: []usize,
     covered: []u8,
@@ -351,6 +357,7 @@ pub const BlockSynchronization = struct {
             .recipients = try allocator.alloc(sessions.Handle, observers.len * 8),
             .hull_table = try section_hull.initTable(allocator),
         };
+        self.data = try .init(allocator, deps.blocks);
         try deps.chunks.observe(chunks.Observer.init(self, changed));
 
         return self;
@@ -914,6 +921,11 @@ pub const BlockSynchronization = struct {
         var sent: [8]usize = undefined;
         service.publishManyReady(send[0..send_count], sent[0..send_count]);
         for (send_indices[0..send_count], sent[0..send_count]) |index, count| admitted[index] = count;
+        // What clients are sent of the block entities among the blocks sent follows them.
+        if (self.data != null) for (plans[0..reserved], publications[0..reserved], admitted[0..reserved], leases[0..reserved], filtered[0..reserved]) |plan, publication, count, lease, *mask| {
+            if (count == 0 or plan.changed == 0) continue;
+            try self.sendData(plan.section, plan.protocol, publication.recipients[0..count], lease.view(), mask);
+        };
         const Retirement = struct { slot: usize, section: chunks.Section, bit: usize, delta_delivered: bool = false };
         var retirements: [8]Retirement = undefined;
         var retiring: usize = 0;
@@ -1054,6 +1066,46 @@ pub const BlockSynchronization = struct {
         var nonempty = self.observers[index].nonempty;
         nonempty.unsetAll();
         self.observers[index] = .{ .generation = generation, .life = life, .world = world, .pending_bits = pending, .full_bits = full, .change_bits = changes, .nonempty = nonempty };
+    }
+
+    /// After a section's update, what its recipients are sent of the block entities among the blocks
+    /// sent, each its own packet, in their order.
+    fn sendData(self: *BlockSynchronization, section: chunks.Section, protocol: i32, recipients: []sessions.Handle, view: chunks.View, mask: *const [64]u64) !void {
+        const data = &self.data.?;
+        data.begin(section.world);
+        for (mask, 0..) |word, index| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) {
+                const cell: u12 = @intCast(index * 64 + @ctz(bits));
+                const state = view.get(cell);
+                if (!data.carries(state)) continue;
+                data.add(.{ .x = section.x * 16 + @as(i32, cell % 16), .y = section.y * 16 + @as(i32, cell / 256), .z = section.z * 16 + @as(i32, cell / 16 % 16) }, state);
+                if (data.full()) try self.drainData(protocol, recipients, data);
+            }
+        }
+        try self.drainData(protocol, recipients, data);
+    }
+
+    fn drainData(self: *BlockSynchronization, protocol: i32, recipients: []sessions.Handle, data: *block_entity_data.Reader) !void {
+        const service = self.deps.sessions;
+        const definition = try self.deps.packets.definition(protocol);
+        while (try data.next(self.deps.chunks)) |entry| {
+            var output: [1]sessions.Service.Packet = undefined;
+            _ = service.reserveBatch(&.{32 + entry.tag.len}, &output) catch |err| switch (err) {
+                error.Closed => continue,
+                else => return err,
+            };
+            defer output[0].cancel();
+            output[0].epoch = self.epoch;
+            const kind = try definition.registryId("minecraft:block_entity_type", entry.name);
+            const bytes = try self.deps.packets.writePacket(writeData, protocol, output[0].bytes, .{ entry.position, kind, entry.tag });
+            var accepted: [1]usize = undefined;
+            service.publishManyReady(&.{.{ .packet = &output[0], .length = bytes.len, .recipients = recipients }}, &accepted);
+        }
+    }
+
+    fn writeData(packet: wire_1_21_5.play.toClient.packet_block_entity_data.Writer, position: chunks.Position, kind: i32, tag: []const u8) ![]u8 {
+        return (try (try (try packet.pos(.{ .x = position.x, .y = @intCast(position.y), .z = position.z })).type(kind)).tag(tag)).finish();
     }
 
     fn writeChanges(packet: wire_1_21_5.play.toClient.packet_section_blocks_update.Writer, registry: packets.Registry, section: chunks.Section, view: chunks.View, mask: *const [64]u64) ![]u8 {

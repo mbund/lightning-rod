@@ -17,6 +17,7 @@ const world_blocks_module = @import("world_blocks");
 const Players = @import("players").players.Players;
 const Streaming = @import("streaming.zig").Streaming;
 const block_sync = @import("block_sync.zig");
+const block_entity_data = @import("block_entity_data.zig");
 
 const assert = std.debug.assert;
 const WorldBlocks = world_blocks_module.WorldBlocks;
@@ -43,6 +44,9 @@ pub const BlockChanges = struct {
     acknowledgments: []Acknowledgment,
     targets: []sessions.Service.Target,
     delivered: []sessions.Service.Delivery,
+    /// Who of the targets uses one release, for block entity data whose type each numbers its own way.
+    release_targets: []sessions.Service.Target,
+    data: ?block_entity_data.Reader,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*BlockChanges {
         const self = try allocator.create(BlockChanges);
@@ -54,6 +58,8 @@ pub const BlockChanges = struct {
             .acknowledgments = try allocator.alloc(Acknowledgment, slots),
             .targets = try allocator.alloc(sessions.Service.Target, slots),
             .delivered = try allocator.alloc(sessions.Service.Delivery, slots),
+            .release_targets = try allocator.alloc(sessions.Service.Target, slots),
+            .data = try .init(allocator, deps.world_blocks.deps.blocks),
         };
         @memset(self.acknowledgments, .{});
         return self;
@@ -171,7 +177,53 @@ pub const BlockChanges = struct {
                 self.sections += 1;
                 try self.deps.packets.fanout(writeSection, targets, .{ section, view, mask }, 16 + 4096 * 4, delivered);
             }
+            try self.sendData(section, view, mask, targets);
         }
+    }
+
+    /// After a section's update, what clients are sent of the block entities among the blocks sent,
+    /// each its own packet, in their order: ChunkHolder.broadcastBlockEntityIfNeeded.
+    fn sendData(self: *BlockChanges, section: chunks.Section, view: world_blocks_module.world_blocks.View, mask: *const [64]u64, targets: []const sessions.Service.Target) !void {
+        const data = if (self.data) |*reader| reader else return;
+        data.begin(section.world);
+        for (mask, 0..) |word, index| {
+            var bits = word;
+            while (bits != 0) : (bits &= bits - 1) {
+                const cell: u12 = @intCast(index * 64 + @ctz(bits));
+                const state = view.get(cell);
+                if (!data.carries(state)) continue;
+                data.add(.{ .x = section.x * 16 + @as(i32, cell % 16), .y = section.y * 16 + @as(i32, cell / 256), .z = section.z * 16 + @as(i32, cell / 16 % 16) }, state);
+                if (data.full()) try self.drainData(data, targets);
+            }
+        }
+        try self.drainData(data, targets);
+    }
+
+    fn drainData(self: *BlockChanges, data: *block_entity_data.Reader, targets: []const sessions.Service.Target) !void {
+        while (try data.next(self.deps.world_blocks.deps.chunks)) |found| try self.sendOneData(found, targets);
+    }
+
+    /// One block entity's data to every target, a release's targets together: each numbers the
+    /// block entity types its own way.
+    fn sendOneData(self: *BlockChanges, data_entry: block_entity_data.Reader.Entry, targets: []const sessions.Service.Target) !void {
+        for (targets, 0..) |target, index| {
+            const first = for (targets[0..index]) |earlier| {
+                if (earlier.protocol == target.protocol) break false;
+            } else true;
+            if (!first) continue;
+            var count: usize = 0;
+            for (targets[index..]) |other| if (other.protocol == target.protocol) {
+                self.release_targets[count] = other;
+                count += 1;
+            };
+            const definition = try self.deps.packets.definition(target.protocol);
+            const kind = try definition.registryId("minecraft:block_entity_type", data_entry.name);
+            try self.deps.packets.fanout(writeData, self.release_targets[0..count], .{ data_entry.position, kind, data_entry.tag }, 32 + data_entry.tag.len, self.delivered[0..count]);
+        }
+    }
+
+    fn writeData(packet: wire_1_21_5.play.toClient.packet_block_entity_data.Writer, _: packets.Registry, position: chunks.Position, kind: i32, tag: []const u8) ![]u8 {
+        return (try (try (try packet.pos(.{ .x = position.x, .y = @intCast(position.y), .z = position.z })).type(kind)).tag(tag)).finish();
     }
 
     fn writeBlock(packet: wire_1_21_5.play.toClient.packet_block_update.Writer, registry: packets.Registry, position: chunks.Position, state: u16) ![]u8 {
