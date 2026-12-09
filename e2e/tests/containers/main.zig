@@ -43,6 +43,8 @@ const Probe = struct {
         chunks: *Chunks,
         containers: *vanilla.Containers,
         furnace_blocks: *vanilla.FurnaceBlocks,
+        chests: *vanilla.Chests,
+        crafting_tables: *vanilla.CraftingTables,
         reload: *Reload,
         control: *e2e.Control,
     };
@@ -132,16 +134,19 @@ const Probe = struct {
         } else if (std.mem.eql(u8, text, "placed")) {
             const at = if (self.config.mode == .chests) chest else oven;
             const state = try (try self.deps.chunks.simulation(1)).getBlock(player.world, at);
-            const kind = self.deps.furnace_blocks.states.kind(state) orelse return error.ContainerNotPlaced;
             switch (self.config.mode) {
                 .chests => {
-                    if (kind != .chest or self.deps.furnace_blocks.states.facing(state) != .north or self.deps.furnace_blocks.states.chestType(state) == .single) return error.ChestOrientation;
-                    const partner = self.deps.furnace_blocks.states.partner(state, at).?;
+                    const chests = &self.deps.chests.states;
+                    if (!chests.is(state) or chests.facing(state) != .north or chests.side(state) == .single) return error.ChestOrientation;
+                    const partner = chests.partner(state, at).?;
                     const other = try (try self.deps.chunks.simulation(1)).getBlock(player.world, partner);
-                    if (!std.meta.eql(self.deps.furnace_blocks.states.partner(other, partner).?, at)) return error.ChestPairing;
+                    if (!chests.is(other) or !std.meta.eql(chests.partner(other, partner).?, at)) return error.ChestPairing;
                 },
-                .furnace => if (kind != .furnace or self.deps.furnace_blocks.states.facing(state) != .east) return error.FurnaceOrientation,
-                .crafting => if (kind != .crafting) return error.CraftingTableNotPlaced,
+                .furnace => {
+                    const furnaces = &self.deps.furnace_blocks.states;
+                    if (!furnaces.is(state) or furnaces.infoOf(state).facing != .east) return error.FurnaceOrientation;
+                },
+                .crafting => if (state != self.deps.crafting_tables.state) return error.CraftingTableNotPlaced,
             }
             try self.deps.control.send(handle, "placed");
         } else if (std.mem.eql(u8, text, "deposited") or std.mem.eql(u8, text, "chest_checked")) {

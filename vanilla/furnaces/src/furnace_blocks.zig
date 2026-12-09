@@ -18,7 +18,8 @@ const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInve
 const menu_click = @import("vanilla_inventory").menu_click;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const placement = @import("vanilla_blocks").placement;
-const blocks = @import("vanilla_content").container_blocks;
+const FurnaceStates = @import("furnace_states.zig").FurnaceStates;
+const Direction = @import("vanilla_blocks").direction.Direction;
 const fuel = @import("vanilla_crafting").fuel;
 const Furnaces = @import("furnaces.zig").Furnaces;
 const Experience = @import("vanilla_survival").experience.Experience;
@@ -144,7 +145,7 @@ pub const FurnaceBlocks = struct {
 
     deps: Dependencies,
     kind: Containers.KindId,
-    states: blocks.States,
+    states: FurnaceStates,
     menu: Menu,
     /// The furnace item, which the book shows furnace recipes made at.
     station: u32,
@@ -197,10 +198,9 @@ pub const FurnaceBlocks = struct {
             },
             .ticker = .{ .slots = slots, .accepts = accepts, .tick = tickOne, .forget = forget },
         });
-        const block = game_data.registry.blocks[game_data.registry.block_state_to_block[self.states.furnaces[0][0]]];
-        try deps.actions.register(BlockActions.Handler.init(self, @intCast(block.min_state), @intCast(block.max_state), apply));
-        var furnaces: [self.states.furnace_info.len]u16 = undefined;
-        for (&furnaces, 0..) |*state, at| state.* = self.states.furnace_minimum + @as(u16, @intCast(at));
+        try deps.actions.register(BlockActions.Handler.init(self, self.states.minimum, @intCast(self.states.minimum + self.states.info.len - 1), apply));
+        var furnaces: [self.states.info.len]u16 = undefined;
+        for (&furnaces, 0..) |*state, at| state.* = self.states.minimum + @as(u16, @intCast(at));
         try deps.world_blocks.on(.block_entity_removed, &furnaces, .init(FurnaceBlocks, self, removed));
         return self;
     }
@@ -389,8 +389,8 @@ pub const FurnaceBlocks = struct {
         const key: Key = .{ .world = request.player.world, .position = request.position };
         switch (request.action) {
             .place => {
-                const face = blocks.placedFacing(request.player.rotation.yaw);
-                const state = self.states.furnaces[@backingInt(face)][0];
+                // AbstractFurnaceBlock.getStateForPlacement: facing the player.
+                const state = self.states.of(Direction.fromYaw(request.player.rotation.yaw).opposite(), false);
                 if (placement.obstructed(self.deps.players, self.deps.player_states, key.world, key.position, state)) return .denied;
                 try self.deps.world_blocks.set(key.world, &.{.{ .position = key.position, .state = state }}, .{});
                 return .applied;
@@ -484,7 +484,7 @@ pub const FurnaceBlocks = struct {
 
     fn accepts(context: *anyopaque, state: u16) bool {
         const self: *FurnaceBlocks = @ptrCast(@alignCast(context));
-        return self.states.kind(state) == .furnace;
+        return self.states.is(state);
     }
 
     fn forget(context: *anyopaque, key: Key) !void {
@@ -501,8 +501,8 @@ pub const FurnaceBlocks = struct {
         const next = try self.advance(tick.key, &state, tick.contents[0..slots].*);
         @memcpy(tick.next[0..slots], &next);
         const lit = state.burn_left > 0;
-        const info = self.states.furnaceInfo(tick.block);
-        if (info.lit != lit) tick.block_after = self.states.furnaces[@backingInt(info.facing)][@intFromBool(lit)];
+        const info = self.states.infoOf(tick.block);
+        if (info.lit != lit) tick.block_after = self.states.of(info.facing, lit);
         state.active = lit or state.cook != 0;
         furnace.* = state;
         return state.active;

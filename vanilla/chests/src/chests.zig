@@ -14,7 +14,8 @@ const menu_click = @import("vanilla_inventory").menu_click;
 const BlockActions = @import("vanilla_blocks").block_actions.BlockActions;
 const placement = @import("vanilla_blocks").placement;
 const Blocks = @import("vanilla_content").blocks.Blocks;
-const blocks = @import("vanilla_content").container_blocks;
+const ChestStates = @import("chest_states.zig").ChestStates;
+const Direction = @import("vanilla_blocks").direction.Direction;
 const containers = @import("vanilla_containers").containers;
 const Containers = containers.Containers;
 const Key = containers.Key;
@@ -36,7 +37,7 @@ pub const Chests = struct {
 
     deps: Dependencies,
     kind: Containers.KindId,
-    states: blocks.States,
+    states: ChestStates,
     tick_kind: ticks.Kind,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Chests {
@@ -51,8 +52,8 @@ pub const Chests = struct {
         try deps.world_blocks.onEvent(chest_block, .init(Chests, self, lidMoved));
         const block = game_data.registry.blocks[chest_block];
         try deps.actions.register(BlockActions.Handler.init(self, @intCast(block.min_state), @intCast(block.max_state), apply));
-        var chests: [self.states.chest_info.len]u16 = undefined;
-        for (&chests, 0..) |*state, at| state.* = self.states.chest_minimum + @as(u16, @intCast(at));
+        var chests: [self.states.info.len]u16 = undefined;
+        for (&chests, 0..) |*state, at| state.* = self.states.minimum + @as(u16, @intCast(at));
         try deps.world_blocks.on(.block_entity_removed, &chests, .init(Chests, self, removed));
         try deps.world_blocks.on(.shape, &chests, .init(Chests, self, shape));
         return self;
@@ -62,17 +63,18 @@ pub const Chests = struct {
         const key: Key = .{ .world = request.player.world, .position = request.position };
         switch (request.action) {
             .place => {
-                const face = blocks.placedFacing(request.player.rotation.yaw);
-                var state = self.states.chests[@backingInt(face)][0][0];
+                // ChestBlock.getStateForPlacement: facing the player.
+                const face = Direction.fromYaw(request.player.rotation.yaw).opposite();
+                var state = self.states.of(face);
                 if (!request.player.flags.sneaking) {
                     // ChestBlock.getStateForPlacement: a single chest facing the same way clockwise
                     // makes this the left half, else one counter-clockwise the right. The partner
                     // takes its side in ChestBlock.updateShape as the set tells it.
-                    const right = blocks.rightOf(face);
+                    const right = face.clockwise().step();
                     for ([_]i32{ 1, -1 }) |sign| {
-                        const neighbor: chunks.Position = .{ .x = key.position.x + sign * right[0], .y = key.position.y, .z = key.position.z + sign * right[1] };
+                        const neighbor: chunks.Position = .{ .x = key.position.x + sign * right[0], .y = key.position.y, .z = key.position.z + sign * right[2] };
                         const other = (try self.deps.world_blocks.read(1, key.world, .{neighbor}))[0];
-                        if (self.states.kind(other) != .chest or self.states.chestType(other) != .single or self.states.facing(other) != face) continue;
+                        if (!self.states.is(other) or self.states.side(other) != .single or self.states.facing(other) != face) continue;
                         state = self.states.chest(state, if (sign == 1) .left else .right);
                         break;
                     }
@@ -109,12 +111,12 @@ pub const Chests = struct {
             return;
         };
         const other = (try self.deps.world_blocks.read(1, key.world, .{partner}))[0];
-        if (self.states.kind(other) != .chest or self.states.facing(other) != self.states.facing(state)) return;
+        if (!self.states.is(other) or self.states.facing(other) != self.states.facing(state)) return;
         var above = partner;
         above.y += 1;
         if (self.blocksLid((try self.deps.world_blocks.read(1, key.world, .{above}))[0])) return;
         const partner_owner = (Key{ .world = key.world, .position = partner }).owner();
-        const owners: [2]u128 = if (self.states.chestType(state) == .right) .{ key.owner(), partner_owner } else .{ partner_owner, key.owner() };
+        const owners: [2]u128 = if (self.states.side(state) == .right) .{ key.owner(), partner_owner } else .{ partner_owner, key.owner() };
         try self.deps.containers.open(index, .{ .kind = self.kind, .key = key, .screen = "minecraft:generic_9x6", .title = "container.chestDouble", .container_slots = 2 * Containers.chest_slots, .owners = &owners, .partner = partner });
     }
 
@@ -136,9 +138,9 @@ pub const Chests = struct {
         const neighbour = reaction.other;
         const horizontal = reaction.direction != .up and reaction.direction != .down;
         var changed = state;
-        if (self.states.kind(neighbour) == .chest and horizontal) {
-            const side = self.states.chestType(neighbour);
-            if (self.states.chestType(state) == .single and side != .single and self.states.facing(state) == self.states.facing(neighbour) and self.connectedDirection(neighbour) == reaction.direction.opposite()) {
+        if (self.states.is(neighbour) and horizontal) {
+            const side = self.states.side(neighbour);
+            if (self.states.side(state) == .single and side != .single and self.states.facing(state) == self.states.facing(neighbour) and self.connectedDirection(neighbour) == reaction.direction.opposite()) {
                 changed = self.states.chest(state, if (side == .left) .right else .left);
             }
         } else if (self.connectedDirection(state) == reaction.direction) changed = self.states.chest(state, .single);
@@ -151,12 +153,13 @@ pub const Chests = struct {
     /// ChestBlock.getConnectedDirection: clockwise of its facing for the left half, else
     /// counter-clockwise, a single chest's too.
     fn connectedDirection(self: *const Chests, state: u16) reactions.Direction {
-        const clockwise = self.states.chestType(state) == .left;
+        const clockwise = self.states.side(state) == .left;
         return switch (self.states.facing(state)) {
             .north => if (clockwise) .east else .west,
             .east => if (clockwise) .south else .north,
             .south => if (clockwise) .west else .east,
             .west => if (clockwise) .north else .south,
+            .down, .up => unreachable,
         };
     }
 

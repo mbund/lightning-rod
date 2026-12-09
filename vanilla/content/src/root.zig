@@ -5,7 +5,6 @@ pub const behavior = @import("behavior.zig");
 pub const blocks = @import("blocks.zig");
 pub const border = @import("border.zig");
 pub const client_registries = @import("client_registries.zig");
-pub const container_blocks = @import("container_blocks.zig");
 pub const content_definitions = @import("content_definitions.zig");
 pub const content_ids = @import("content_ids.zig");
 pub const state_names = @import("state_names.zig");

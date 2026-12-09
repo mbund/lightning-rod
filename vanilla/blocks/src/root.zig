@@ -10,6 +10,7 @@ pub const cake = @import("cake.zig");
 pub const candles = @import("candles.zig");
 pub const signs = @import("signs.zig");
 pub const sign_text = @import("sign_text.zig");
+pub const direction = @import("direction.zig");
 pub const doors = @import("doors.zig");
 pub const explosions = @import("explosions.zig");
 pub const fire = @import("fire.zig");

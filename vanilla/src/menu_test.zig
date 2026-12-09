@@ -551,7 +551,7 @@ test "furnace recipe rewards survive reordered content and claim exactly once" {
             try std.testing.expectEqual(saved_recipe + 1, fixture.kinds.furnaces.table.recipes[kind("minecraft:raw_iron")].?.index);
         }
         const key: ContainerKey = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
-        const state = containers.furnaces.states.furnaces[0][0];
+        const state = containers.furnaces.states.of(.north, false);
         if (pass == 0) {
             try containers.chunks.setBlock(key.world, key.position, state);
             const recipe = fixture.kinds.furnaces.table.recipes[kind("minecraft:raw_iron")].?;
@@ -808,7 +808,7 @@ test "lit furnaces past what a fixed list held all burn, and keep the order they
     const fixture = try InventoryFixture.init(allocator, &store, &registry, &selected);
     defer fixture.service.deinit();
     const containers = try blockContainers(allocator, &store, &registry, fixture);
-    const north = containers.furnaces.states.furnaces[0];
+    const north: [2]u16 = .{ containers.furnaces.states.of(.north, false), containers.furnaces.states.of(.north, true) };
     const iron = try fixture.items.define("minecraft:raw_iron");
     const coal = try fixture.items.define("minecraft:coal");
     // More than the 256 a fixed list once held, all in the column the player ticks.
@@ -860,7 +860,7 @@ test "furnaces preserve exact cooking fuel and light transitions across durable 
         const containers = try blockContainers(bounded.allocator(), &store, &registry, fixture);
         bounded.fail_index = bounded.alloc_index;
         key = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
-        const north = containers.furnaces.states.furnaces[0];
+        const north: [2]u16 = .{ containers.furnaces.states.of(.north, false), containers.furnaces.states.of(.north, true) };
         if (phase == 0) {
             const iron = try fixture.items.define("minecraft:raw_iron");
             const coal = try fixture.items.define("minecraft:coal");
@@ -1008,7 +1008,7 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         const first: ContainerKey = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
         const second: ContainerKey = .{ .world = first.world, .position = .{ .x = 3, .y = 1, .z = 0 } };
         for ([_]ContainerKey{ first, second }) |key| {
-            try std.testing.expectEqual(BlockActions.Result.applied, try blocks.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = key.position, .state = blocks.chests.states.chests[0][0][0] }));
+            try std.testing.expectEqual(BlockActions.Result.applied, try blocks.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = key.position, .state = blocks.chests.states.of(.north) }));
         }
         const state = (try blocks.world_blocks.read(1, first.world, .{first.position}))[0];
         try std.testing.expectEqual(second.position, blocks.chests.states.partner(state, first.position).?);
@@ -1018,7 +1018,7 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         try std.testing.expect((try fixture.ownership.get(Containers.slot(first.world, first.position, 0))).stack == null);
         try std.testing.expectEqual(@as(u64, 0), (try fixture.ownership.get(Containers.slot(first.world, first.position, 1))).revision);
         try std.testing.expectEqual(@as(u16, 0), (try blocks.world_blocks.read(1, first.world, .{first.position}))[0]);
-        try std.testing.expectEqual(blocks.chests.states.chests[0][0][0], (try blocks.world_blocks.read(1, second.world, .{second.position}))[0]);
+        try std.testing.expectEqual(blocks.chests.states.of(.north), (try blocks.world_blocks.read(1, second.world, .{second.position}))[0]);
         var drops = fixture.dropped.rows();
         const drop = (try drops.next()).?;
         try std.testing.expect((try drops.next()) == null);
@@ -1038,12 +1038,12 @@ test "container clicks enforce output fuel stack and recipe remainder rules" {
         try std.testing.expectEqual(where, body.position);
         try std.testing.expectEqual(thrown, body.velocity);
         const last: ContainerKey = .{ .world = first.world, .position = .{ .x = 5, .y = 1, .z = 0 } };
-        const placed = try blocks.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = last.position, .state = blocks.chests.states.chests[0][0][0] });
+        const placed = try blocks.actions.apply(.{ .action = .place, .player = &fixture.players.records[0], .position = last.position, .state = blocks.chests.states.of(.north) });
         try std.testing.expectEqual(BlockActions.Result.applied, placed);
         try std.testing.expect(try fixture.ownership.set(Containers.slot(last.world, last.position, 0), 0, bread));
         // However many drops follow, nothing is refused: the chest's bread drops with them.
         const before = fixture.dropped.count();
-        try mine(blocks, &fixture.players.records[0], last.position, blocks.chests.states.chests[0][0][0]);
+        try mine(blocks, &fixture.players.records[0], last.position, blocks.chests.states.of(.north));
         try std.testing.expect((try fixture.ownership.get(Containers.slot(last.world, last.position, 0))).stack == null);
         try std.testing.expectEqual(before + 1, fixture.dropped.count());
     }
@@ -1067,7 +1067,7 @@ test "shared chest clicks revalidate drag slots and preserve independent cursors
     const containers = try blockContainers(bounded.allocator(), &store, &registry, fixture);
     bounded.fail_index = bounded.alloc_index;
     const key: ContainerKey = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
-    const chest = containers.chests.states.chests[0][0][0];
+    const chest = containers.chests.states.of(.north);
     try containers.chunks.setBlock(key.world, key.position, chest);
     const bread: inventories.Stack = .{ .item = try fixture.items.define("minecraft:bread"), .count = 17 };
     const coal: inventories.Stack = .{ .item = try fixture.items.define("minecraft:coal"), .count = 6 };
@@ -1252,9 +1252,9 @@ test "interrupted container saves recover a complete ownership snapshot" {
             fixture.players.records[1].handle = .{ .index = 1, .generation = 1 };
             chest_key = .{ .world = fixture.players.records[0].world, .position = .{ .x = 2, .y = 1, .z = 0 } };
             furnace_key = .{ .world = chest_key.world, .position = .{ .x = 4, .y = 1, .z = 0 } };
-            const chest = containers.chests.states.chests[0][0][0];
+            const chest = containers.chests.states.of(.north);
             try containers.chunks.setBlock(chest_key.world, chest_key.position, chest);
-            try containers.chunks.setBlock(furnace_key.world, furnace_key.position, containers.furnaces.states.furnaces[0][0]);
+            try containers.chunks.setBlock(furnace_key.world, furnace_key.position, containers.furnaces.states.of(.north, false));
             for (fixture.players.records, fixture.player_states.records) |*player, *state| {
                 state.gamemode = .survival;
                 player.position = .{ .x = 2, .y = 1, .z = 3 };
@@ -1674,7 +1674,7 @@ test "component smelting preserves identity stack limits and blocked inventories
             const inputs = [_]u16{ 3, 2, 1, 1, 1 };
             var edits: [15]inventories.Edit = undefined;
             for (keys, outputs, inputs, 0..) |key, output, input, index| {
-                try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.furnaces[0][0]);
+                try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.of(.north, false));
                 edits[index * 3] = .{ .slot = Containers.slot(key.world, key.position, 0), .revision = 0, .stack = .{ .item = raw, .count = input } };
                 edits[index * 3 + 1] = .{ .slot = Containers.slot(key.world, key.position, 1), .revision = 0, .stack = .{ .item = coal, .count = 1 } };
                 edits[index * 3 + 2] = .{ .slot = Containers.slot(key.world, key.position, 2), .revision = 0, .stack = output };
@@ -1764,7 +1764,7 @@ test "furnace mechanics use configured fuels remainders and completion rules" {
         const fuels = [_][]const u8{ "minecraft:charcoal", "minecraft:lava_bucket" };
         var edits: [4]inventories.Edit = undefined;
         for (keys, inputs, fuels, 0..) |key, input, fuel_name, index| {
-            try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.furnaces[0][0]);
+            try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.of(.north, false));
             edits[index * 2] = .{ .slot = Containers.slot(key.world, key.position, 0), .revision = 0, .stack = .{ .item = try fixture.items.define(input), .count = if (index == 0) 2 else 1 } };
             edits[index * 2 + 1] = .{ .slot = Containers.slot(key.world, key.position, 1), .revision = 0, .stack = .{ .item = try fixture.items.define(fuel_name), .count = 1 } };
         }
@@ -1877,10 +1877,10 @@ test "fuel callbacks receive actor position and NBT and preserve plugin provenan
                 };
                 try std.testing.expectEqual(@as(u16, @intFromBool(attempt != 0)), remaining);
             }
-            try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.furnaces[0][0]);
+            try containers.chunks.setBlock(key.world, key.position, containers.furnaces.states.of(.north, false));
             try std.testing.expect(try fixture.ownership.set(.{ .owner = player.uuid, .index = 9 }, 0, .{ .item = item, .count = 1 }));
             try std.testing.expect(try fixture.ownership.set(Containers.slot(key.world, key.position, 0), 0, .{ .item = try fixture.items.define("minecraft:dirt"), .count = 2 }));
-            try std.testing.expectEqual(BlockActions.Result.applied, try containers.actions.apply(.{ .action = .use, .player = player, .position = key.position, .state = containers.furnaces.states.furnaces[0][0] }));
+            try std.testing.expectEqual(BlockActions.Result.applied, try containers.actions.apply(.{ .action = .use, .player = player, .position = key.position, .state = containers.furnaces.states.of(.north, false) }));
             containers.base.views[0].opened = true;
             try containers.base.click(player.handle.?, .{ .window_id = containers.base.views[0].window, .state_id = 0, .slot = 3, .button = 0, .mode = 1 });
             try std.testing.expect((try fixture.ownership.get(.{ .owner = player.uuid, .index = 9 })).stack == null);

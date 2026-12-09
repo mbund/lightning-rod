@@ -173,7 +173,6 @@ pub const container_storage = @import("vanilla_containers").containers;
 pub const furnace_state = @import("vanilla_furnaces").furnace_blocks;
 pub const campfire_state = @import("vanilla_campfires").campfires;
 pub const sign_text = @import("vanilla_blocks").sign_text;
-pub const container_blocks = @import("vanilla_content").container_blocks;
 pub const content_components = @import("vanilla_definitions").content_components;
 pub const Containers = @import("vanilla_containers").containers.Containers;
 pub const BlockEntityTicks = @import("vanilla_containers").containers.BlockEntityTicks;
