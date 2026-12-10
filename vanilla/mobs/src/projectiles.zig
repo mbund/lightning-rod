@@ -537,7 +537,7 @@ pub const Projectiles = struct {
         @memset(self.seen, .{});
         self.kinds = .of(&self.entity_types);
         // Projectiles keep their own turns: frozen columns hold them, not the columns' ticking.
-        try deps.entities.declare(.{ .kinds = self.kinds, .turns = .own, .sleeps = true, .tracking_range = 4 * 16 });
+        try deps.entities.declare(.{ .kinds = self.kinds, .turns = .own, .sleeps = .own_wheel, .tracking_range = 4 * 16 });
         // What moves is what can come near a sleeper.
         deps.entities.places.space.keepMovers();
         // Projectiles take their turns in the one tick order, a batch at a time.

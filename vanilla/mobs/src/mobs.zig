@@ -381,7 +381,7 @@ pub const Mobs = struct {
         const one: entities.Kinds = .of(&.{kind});
         self.kinds.bits.set(kind);
         // Each species tracks at its own range, as EntityType clientTrackingRange says.
-        try self.deps.entities.declare(.{ .kinds = one, .tracking_range = @as(u32, made.tracking_range) * 16 });
+        try self.deps.entities.declare(.{ .kinds = one, .sleeps = .never, .tracking_range = @as(u32, made.tracking_range) * 16 });
         try self.deps.entities.addTable(kind, &self.rows.core);
         try self.deps.entities.addTickerKind(self, kind);
         // How mobs meet others, living bodies all: pushable, which vehicles collide with and what

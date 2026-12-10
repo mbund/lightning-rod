@@ -93,8 +93,6 @@ pub const ItemTick = struct {
             .random = .init(config.seed),
         };
         try deps.physics.deps.levels.deps.world_blocks.follow(.init(ItemTick, self, blocksChanged));
-        // A solid entity moving onto a sleeping item wakes it, to be pushed out as vanilla's would.
-        if (deps.physics.deps.levels.deps.collisions) |collisions| try collisions.registerRule(ItemEntities.kinds, .{ .context = self, .wake = wakeItem });
         try deps.entities.addTicker(self.ticker());
         return self;
     }
@@ -143,35 +141,13 @@ pub const ItemTick = struct {
         try dropped.moveAt(entity, at, body, pushed);
     }
 
-    /// Sleepers an edit could change wake on the next tick to look again: the block they rest on
-    /// may be gone, and they fall on their own tick of four.
+    /// Clients step their items before they hear of an edit: those whose step could read an
+    /// edited block are sent as they are.
     fn blocksChanged(self: *ItemTick, batch: Batch) !void {
         const section = batch.section;
         const edits = batch.edits;
         if (!entities.space.holdsEntities(section.x, section.y, section.z)) return;
         const dropped = self.deps.dropped;
-        // The sleepers of the sections about it, a section each way, that an edited block is near.
-        const low: [3]f64 = .{ @floatFromInt((section.x - 1) * 16), @floatFromInt((section.y - 1) * 16), @floatFromInt((section.z - 1) * 16) };
-        const high: [3]f64 = .{ std.math.nextAfter(f64, low[0] + 48, -std.math.inf(f64)), std.math.nextAfter(f64, low[1] + 48, -std.math.inf(f64)), std.math.nextAfter(f64, low[2] + 48, -std.math.inf(f64)) };
-        const Ask = struct {
-            tick: *ItemTick,
-            section: chunks.Section,
-            edits: []const chunks.BlockEdit,
-            pub fn visit(context: @This(), slot: u32) bool {
-                const owner = context.tick;
-                const entities_of = owner.deps.dropped.deps.entities;
-                // At rest it moves nowhere: only what it stands on, is in or is next to can change it.
-                const at = (entities_of.body(slot) orelse return true).position;
-                if (!editsReach(context.section, context.edits, at, @splat(0))) return true;
-                owner.deps.dropped.ask(entities_of.directory.entry(slot).id) catch |err| {
-                    owner.failure = err;
-                };
-                return true;
-            }
-        };
-        _ = dropped.places.space.eachDormant(section.world, .{ .low = low, .high = high }, ItemEntities.kinds, Ask{ .tick = self, .section = section, .edits = edits });
-        // Clients step their items before they hear of the edit: those whose step could read an
-        // edited block are sent as they are.
         const models = self.client_models orelse return;
         const near_low: [3]f64 = .{ @floatFromInt(section.x * 16 - 1), @floatFromInt(section.y * 16 - 1), @floatFromInt(section.z * 16 - 1) };
         const near: entities.space.Box = .{ .min = near_low, .max = .{ near_low[0] + 18, near_low[1] + 18, near_low[2] + 18 } };
@@ -212,13 +188,6 @@ pub const ItemTick = struct {
         return false;
     }
 
-    fn wakeItem(context: *anyopaque, slot: u32) void {
-        const self: *ItemTick = @ptrCast(@alignCast(context));
-        self.deps.dropped.ask(self.deps.entities.directory.entry(slot).id) catch |err| {
-            self.failure = err;
-        };
-    }
-
     /// Whether lava flows strongly in the world, as in the nether, which pushes items harder.
     fn ultrawarm(self: *ItemTick, world: u32) !bool {
         if (self.last_world != world) {
@@ -229,7 +198,7 @@ pub const ItemTick = struct {
         return self.last_ultrawarm;
     }
 
-    /// Before entities tick: sleepers due to look again wake to be met at their turns.
+    /// Before entities tick: the items' clock goes on, which their sleepers due are met by.
     pub fn prepareTick(self: *ItemTick) !void {
         const dropped = self.deps.dropped;
         if (self.failure) |err| return err;
@@ -238,7 +207,6 @@ pub const ItemTick = struct {
         // Items tick in the tick order: others reading one know from this whether it has had
         // this tick.
         dropped.clock = .{ .tick = self.now, .running = true };
-        try dropped.wakeDue(self.now);
     }
 
     /// Items next in the tick order.
@@ -257,11 +225,11 @@ pub const ItemTick = struct {
                 // Due a merge check that would merge nothing, its tick is what its replay
                 // does: it sleeps on.
                 const merging = ticks % 40 == 0 and try dropped.sleeperCouldMerge(entry.id);
-                if (!despawning and !merging and !sleep.asked) {
-                    try dropped.sleepOn(entry.id, now);
+                if (!despawning and !merging) {
+                    try dropped.sleepOn(entry.slot, now);
                     continue;
                 }
-                try dropped.wake(entry.id, std.math.maxInt(u64));
+                try dropped.wake(entry.slot);
             }
             try self.tickOne(entry.id, entry.slot, entry.sequence);
         }

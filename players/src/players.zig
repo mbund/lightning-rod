@@ -194,7 +194,7 @@ pub const Players = struct {
     /// How players are kept among entities: somewhere, not ticked there; their moves within a
     /// column told by the players themselves; never stored with columns.
     fn keepAmong(owned: *entities.Entities) !void {
-        try owned.declare(.{ .kinds = .of(&.{entity_kind}), .turns = .own, .log_moves = false, .stored = false, .near_index = true, .tracking_range = 32 * 16 });
+        try owned.declare(.{ .kinds = .of(&.{entity_kind}), .turns = .own, .log_moves = false, .stored = false, .near_index = true, .sleeps = .never, .tracking_range = 32 * 16 });
     }
 
     /// The players place themselves among these entities from now on: what tracks them reads

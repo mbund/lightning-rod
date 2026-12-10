@@ -179,6 +179,8 @@ pub const Places = struct {
         const entry = self.space.directory.entry(slot);
         if (entry.sequence == 0 or entry.paused) return;
         self.order.pauseSlot(slot);
+        // Passed over, it is met at no turn: a rest the wheel would meet it at goes.
+        _ = self.space.unrest(slot);
         for (self.stopped[0..self.stopped_count]) |watcher| if (watcher.kinds.has(entry.kind)) watcher.hook.function(watcher.hook.context, entry.id);
     }
 };

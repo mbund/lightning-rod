@@ -281,7 +281,7 @@ pub const FallingBlocks = struct {
         @memset(self.fallables, null);
         @memset(self.items, null);
         // EntityType.FALLING_BLOCK's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .never, .tracking_range = 10 * 16 });
         try deps.entities.addTicker(.init(FallingBlocks, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(FallingBlocks, self, loadColumns, unloadColumns));

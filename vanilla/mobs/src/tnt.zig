@@ -230,7 +230,7 @@ pub const Tnt = struct {
         };
         for (self.signals, 0..) |*signal, state| signal.* = signalOf(registry.block_state_names[state]);
         // EntityType.TNT's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .never, .tracking_range = 10 * 16 });
         try deps.entities.addTicker(.init(Tnt, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Tnt, self, loadColumns, unloadColumns));

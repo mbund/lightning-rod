@@ -289,7 +289,7 @@ pub const Boats = struct {
         @memset(self.boarding, 0);
         @memset(self.mob_boarding, 0);
         // EntityType's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .never, .tracking_range = 10 * 16 });
         try deps.entities.addTicker(.init(Boats, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Boats, self, loadColumns, unloadColumns));
@@ -565,7 +565,7 @@ pub const Boats = struct {
         if (!std.meta.eql(before, state.*)) {
             stored.dirty = true;
             try self.places.move(slot, state.world, state.position);
-            if (!std.meta.eql(before.position, state.position)) self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
+            if (!std.meta.eql(before.position, state.position)) try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
         }
         if (!std.meta.eql(replicated_before, replicatedOf(stored.boat))) self.replicated.insert(slot);
     }
@@ -1132,7 +1132,7 @@ pub const Boats = struct {
         state.pitch = @rem(std.math.clamp(turned[1], -90.0, 90.0), 360.0);
         if (kept) |movement| stored.steer.record(movement);
         try self.places.move(slot, state.world, state.position);
-        if (!std.meta.eql(was, state.position)) self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
+        if (!std.meta.eql(was, state.position)) try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
         stored.dirty = true;
         self.replicated.insert(slot);
         const moved: [3]f64 = .{ to[0] - was[0], to[1] - was[1], to[2] - was[2] };

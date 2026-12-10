@@ -491,6 +491,8 @@ pub const Space = struct {
     /// that both meet the same.
     read_cells: bool = true,
     rest_count: usize = 0,
+    /// Of each kind, those resting.
+    kind_resting: [Kinds.max_kinds]u32 = @splat(0),
     /// Columns emptied this tick, let go at its end.
     emptied: Array(u32),
     /// The column last found, which lookups mostly ask again.
@@ -1723,6 +1725,7 @@ pub const Space = struct {
         if (!forever) self.enwheel(index);
         self.rest_of[slot] = index;
         self.rest_count += 1;
+        self.kind_resting[kind] += 1;
     }
 
     /// Takes a rest back: the entity ticks again. Whether it rested.
@@ -1733,6 +1736,7 @@ pub const Space = struct {
         self.unwheel(index);
         const resting = self.boxes.at(index);
         if (resting.due) self.kind_due[resting.kind] -= 1;
+        self.kind_resting[resting.kind] -= 1;
         self.boxes.remove(index);
         self.rest_of[slot] = none;
         self.rest_count -= 1;
@@ -1742,6 +1746,14 @@ pub const Space = struct {
     pub fn restOf(self: *const Space, slot: u32) ?*const Boxed {
         if (slot >= self.rest_of.len or self.rest_of[slot] == none) return null;
         return self.boxes.at(self.rest_of[slot]);
+    }
+
+    /// How many of some kinds rest.
+    pub fn restCountOf(self: *const Space, kinds: Kinds) usize {
+        var total: usize = 0;
+        var set = kinds.bits.iterator(.{});
+        while (set.next()) |kind| total += self.kind_resting[kind];
+        return total;
     }
 
     /// How many of some kinds are boxed.
@@ -1878,13 +1890,17 @@ pub const Space = struct {
         }
     };
 
-    /// Visits the boxes of some kinds whose entity's box meets a box grown by `reach`,
-    /// horizontally, and also vertically when `vertical`, each once; `visit` returning false
-    /// stops the walk, which returns false.
+    /// What `eachDormant` visits: a sleeper's slot and its box wherever it may be until it
+    /// wakes, its own for one resting, the whole of its path's for one boxed. Whether to go on.
+    pub const DormantVisitor = struct {
+        context: *anyopaque,
+        visit: *const fn (context: *anyopaque, slot: u32, reach: Feet) bool,
+    };
+
     /// The dormant entities of some kinds about a box: those resting whose feet are in it, and
-    /// the boxes that meet it, as `eachBox` finds them. What a change there may wake. `visit`
-    /// takes each one's slot and returns whether to go on; whether every one was visited.
-    pub fn eachDormant(self: *const Space, world: u32, query: Feet, kinds: Kinds, context: anytype) bool {
+    /// the boxes that meet it, as `eachBox` finds them. What a change there may wake. Whether
+    /// every one was visited.
+    pub fn eachDormant(self: *const Space, world: u32, query: Feet, kinds: Kinds, visitor: DormantVisitor) bool {
         if (self.rest_count != 0) {
             const xs = columnRange(query.low[0], query.high[0]) orelse return false;
             const zs = columnRange(query.low[2], query.high[2]) orelse return false;
@@ -1895,19 +1911,21 @@ pub const Space = struct {
                     var walk = self.entries(.{ .world = world, .x = x, .z = z }, kinds);
                     while (walk.next()) |entry| {
                         if (self.rest_of[entry.slot] == none or !query.contains(entry.position)) continue;
-                        if (!context.visit(entry.slot)) return false;
+                        const own = entry.box();
+                        if (!visitor.visit(visitor.context, entry.slot, .{ .low = own.min, .high = own.max })) return false;
                     }
                 }
             }
         }
         const Boxes = struct {
             space: *const Space,
-            inner: @TypeOf(context),
+            inner: DormantVisitor,
             pub fn visit(boxes: @This(), index: u32) bool {
-                return boxes.inner.visit(boxes.space.boxAt(index).slot);
+                const boxed = boxes.space.boxAt(index);
+                return boxes.inner.visit(boxes.inner.context, boxed.slot, boxed.reach());
             }
         };
-        return self.eachBox(world, query, 0, kinds, Boxes{ .space = self, .inner = context }, true);
+        return self.eachBox(world, query, 0, kinds, Boxes{ .space = self, .inner = visitor }, true);
     }
 
     pub fn eachBox(self: *const Space, world: u32, query: Feet, reach: f64, kinds: Kinds, context: anytype, vertical: bool) bool {
@@ -2810,15 +2828,15 @@ test "a rest for good is in no turn, yet found as resting, and may rest until a 
     try testing.expect(!space.overdue(1000));
     // What wakes the resting about it finds it.
     const Gather = struct {
-        found: *std.ArrayListUnmanaged(u32),
-        pub fn visit(context: @This(), slot: u32) bool {
-            context.found.appendAssumeCapacity(slot);
+        fn visit(context: *anyopaque, slot: u32, _: Feet) bool {
+            const list: *std.ArrayListUnmanaged(u32) = @ptrCast(@alignCast(context));
+            list.appendAssumeCapacity(slot);
             return true;
         }
     };
     var buffer: [4]u32 = undefined;
     var dormant: std.ArrayListUnmanaged(u32) = .initBuffer(&buffer);
-    try testing.expect(space.eachDormant(0, .{ .low = .{ 0, 60, 0 }, .high = .{ 10, 75, 10 } }, .all, Gather{ .found = &dormant }));
+    try testing.expect(space.eachDormant(0, .{ .low = .{ 0, 60, 0 }, .high = .{ 10, 75, 10 } }, .all, .{ .context = &dormant, .visit = Gather.visit }));
     try testing.expectEqualSlices(u32, &.{one}, dormant.items);
     // Resting until a tick again, the wheel meets it then.
     try space.rest(one, 200, 230);
@@ -2880,18 +2898,18 @@ test "the dormant about a box are its resting and its boxes, each once" {
     try space.rest(three, 100, 110);
     try testing.expect(try space.box(four, 0, .{ .low = .{ 2, 70, 4 }, .high = .{ 20, 80, 6 } }, 0.25, 0.5, 100, 110));
     const Gather = struct {
-        found: *std.ArrayListUnmanaged(u32),
-        pub fn visit(context: @This(), slot: u32) bool {
-            context.found.appendAssumeCapacity(slot);
+        fn visit(context: *anyopaque, slot: u32, _: Feet) bool {
+            const list: *std.ArrayListUnmanaged(u32) = @ptrCast(@alignCast(context));
+            list.appendAssumeCapacity(slot);
             return true;
         }
     };
     var buffer: [8]u32 = undefined;
     var found: std.ArrayListUnmanaged(u32) = .initBuffer(&buffer);
     // Two is awake, three is out of the box, the arrow's box meets it.
-    try testing.expect(space.eachDormant(0, .{ .low = .{ 0, 60, 0 }, .high = .{ 10, 75, 10 } }, .all, Gather{ .found = &found }));
+    try testing.expect(space.eachDormant(0, .{ .low = .{ 0, 60, 0 }, .high = .{ 10, 75, 10 } }, .all, .{ .context = &found, .visit = Gather.visit }));
     try testing.expectEqualSlices(u32, &.{ one, four }, found.items);
     found.clearRetainingCapacity();
-    try testing.expect(space.eachDormant(0, .{ .low = .{ 0, 60, 0 }, .high = .{ 10, 75, 10 } }, .of(&.{3}), Gather{ .found = &found }));
+    try testing.expect(space.eachDormant(0, .{ .low = .{ 0, 60, 0 }, .high = .{ 10, 75, 10 } }, .of(&.{3}), .{ .context = &found, .visit = Gather.visit }));
     try testing.expectEqualSlices(u32, &.{four}, found.items);
 }

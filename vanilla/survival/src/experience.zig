@@ -216,7 +216,7 @@ pub const Experience = struct {
         };
         @memset(self.deaths, .{});
         @memset(self.sounds, .{});
-        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .never, .tracking_range = 6 * 16 });
         try deps.entities.addTicker(.init(Experience, self, kinds, batch_max));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Experience, self, loadColumns, unloadColumns));

@@ -7,4 +7,5 @@ test {
     _ = @import("extras.zig");
     _ = @import("kind_table.zig");
     _ = @import("directory.zig");
+    _ = @import("sleep.zig");
 }

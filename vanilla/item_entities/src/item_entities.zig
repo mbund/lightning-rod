@@ -47,10 +47,6 @@ pub const ItemEntities = struct {
     /// ground, still, with nothing around to change it. Its state stays as it was until someone
     /// reads it, which first brings it up to date.
     pub const Sleep = struct {
-        /// Whether it sleeps; awake, it is only behind until next read.
-        asleep: bool = true,
-        /// A block edit near it asked it to wake on the next tick.
-        asked: bool = false,
         /// The last tick its state is as of.
         since: u64 = 0,
         /// The last tick it ticks through: past it, it stopped ticking, as an item no player
@@ -75,8 +71,6 @@ pub const ItemEntities = struct {
         section: chunks.Section,
         /// Where it rests, for its merge checks to look around without waking it.
         position: [3]f64,
-        /// The tick it is next met at its turn, to look again, or none.
-        due: u64 = 0,
     };
 
     /// How far the item tick has gone, as it goes over the tick order.
@@ -210,10 +204,6 @@ pub const ItemEntities = struct {
     /// Where every entity in memory is, the order they tick in, and the columns that tick,
     /// shared by every kind.
     places: *entities.Places,
-    /// The items asleep, their ids side by side: what walks over sleepers each tick reads.
-    asleep_slots: entities.pool.IndexSet,
-    /// Room for the slots of sleepers due at once, which the space's wheel gives.
-    due_slots: []u32,
     /// Room to copy ids into, for passes that change what they pass over.
     scratch: []entities.Id,
     /// The items a sleeper's merge check meets.
@@ -302,8 +292,6 @@ pub const ItemEntities = struct {
             .dirty_slots = try .init(allocator, bound),
             .needs_sync = try .init(allocator, bound),
             .items = try .init(allocator, deps.entities, kinds),
-            .asleep_slots = try .init(allocator, &deps.entities.pool),
-            .due_slots = try allocator.alloc(u32, bound),
             .scratch = try allocator.alloc(entities.Id, bound),
             .merge_nearby = try allocator.alloc(entities.space.Entry, 1024),
             .restart_columns = try .init(allocator, &deps.entities.pool),
@@ -312,7 +300,7 @@ pub const ItemEntities = struct {
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .sessions = try .init(allocator, records.Table.init(deps.storage, deps.record_workspaces.resources), session_prefix, entities.durable.Runs.room),
         };
-        try deps.entities.declare(.{ .kinds = kinds, .sleeps = true, .tracking_range = 6 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 6 * 16 });
         try self.places.watchStopping(kinds, .{ .context = self, .function = stoppedTicking });
         self.column_reads = try allocator.create(entities.durable.Prefetch(stored_bytes));
         try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));
@@ -320,18 +308,32 @@ pub const ItemEntities = struct {
         return self;
     }
 
-    /// An item stopped ticking: a sleeper stops where its last tick left it.
+    /// An item stopped ticking, its rest taken back: one behind stops where its last tick left it.
     fn stoppedTicking(context: *anyopaque, entity: entities.Id) void {
         const self: *ItemEntities = @ptrCast(@alignCast(context));
-        if (self.sleepOf(entity)) |sleep| {
-            if (sleep.asleep) {
-                _ = self.places.space.unrest(self.deps.entities.directory.slotOf(entity).?);
-                self.asleep_slots.remove(self.deps.entities.directory.slotOf(entity).?);
-            }
-            sleep.asleep = false;
+        // One joining its column as it is added has no row yet, nor anything behind.
+        const at = self.items.slotOf(entity) orelse return;
+        if (self.sleepAt(at)) |sleep| {
             sleep.until = @min(sleep.until, self.clock.tick);
             // Its record must say where it stopped.
-            self.markDirty(self.deps.entities.directory.slotOf(entity).?);
+            self.markDirty(at);
+        }
+    }
+
+    /// The items' clock, which sleepers rest by.
+    fn sleeperNow(context: *anyopaque) u64 {
+        const self: *ItemEntities = @ptrCast(@alignCast(context));
+        return self.clock.tick;
+    }
+
+    /// Sleepers woken: each ticks for itself from its next turn, its state caught up when next
+    /// read, and its record no longer replays a sleep.
+    fn sleepersWoken(context: *anyopaque, slots: []const u32) anyerror!void {
+        const self: *ItemEntities = @ptrCast(@alignCast(context));
+        for (slots) |at| {
+            const sleep = self.sleepAt(at) orelse continue;
+            sleep.until = std.math.maxInt(u64);
+            self.markDirty(at);
         }
     }
 
@@ -463,7 +465,7 @@ pub const ItemEntities = struct {
     pub fn putAt(self: *ItemEntities, entity: entities.Id, at: u32, metadata: Metadata) !void {
         try self.catchUpAt(at);
         const before = self.items.ptr(at).metadata;
-        if (self.sleepAt(at)) |sleep| if (sleep.asleep) try self.wake(entity, std.math.maxInt(u64));
+        if (self.deps.entities.sleeping.asleep(at)) try self.deps.entities.sleeping.wake(&.{at});
         self.writeAt(at, metadata);
         // Made mergeable where it lies, it is new to the merge checks near it, as one come there.
         if (!canMerge(before) and canMerge(metadata)) if (self.deps.entities.body(at)) |body| try self.arrived(entity, body.world, body.position, metadata);
@@ -516,7 +518,7 @@ pub const ItemEntities = struct {
             sleep.age = item.metadata.age;
         }
         // Up to date and awake, it ticks for itself from here.
-        if (!sleep.asleep) self.forgetSleep(at);
+        if (!self.deps.entities.sleeping.asleep(at)) self.forgetSleep(at);
     }
 
     /// `ticks` ticks of a resting item, as `rest` goes each. Only its velocity changes, by its
@@ -591,7 +593,7 @@ pub const ItemEntities = struct {
 
     /// How many items sleep.
     pub fn asleepCount(self: *const ItemEntities) usize {
-        return self.asleep_slots.count;
+        return self.deps.entities.sleeping.countOf(kinds);
     }
 
     /// The sleep of the item in a slot, while its state is behind.
@@ -609,18 +611,16 @@ pub const ItemEntities = struct {
         // A record kept of it asleep replays a sleep it no longer has.
         self.markDirty(at);
         self.items.ptr(at).sleep = null;
-        self.asleep_slots.remove(at);
     }
 
     pub fn asleep(self: *const ItemEntities, entity: entities.Id) ?Sleep {
-        const sleep = self.sleepOf(entity) orelse return null;
-        return if (sleep.asleep) sleep.* else null;
+        return self.asleepAt(self.items.slotOf(entity) orelse return null);
     }
 
     /// As `asleep`, for the item in a slot.
     pub fn asleepAt(self: *const ItemEntities, at: u32) ?Sleep {
         const sleep = self.sleepAt(at) orelse return null;
-        return if (sleep.asleep) sleep.* else null;
+        return if (self.deps.entities.sleeping.asleep(at)) sleep.* else null;
     }
 
     /// Lets an item sleep from the end of the tick it just had: it leaves the awake order and
@@ -633,42 +633,30 @@ pub const ItemEntities = struct {
         const mergeable = canMerge(metadata);
         self.items.ptr(at).sleep = .{ .since = self.clock.tick, .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
         self.markDirty(at);
-        try self.asleep_slots.insert(at);
-        self.places.order.sleep(entity);
         // Awake, it heard of no arrivals: it looks once more, at its next merge check.
-        try self.schedule(entity, metadata.ticks, metadata.age, true);
+        try self.schedule(at, metadata.ticks, metadata.age, true);
     }
 
     /// The next tick a sleeper must be met at its turn: its despawn, or before it its next merge
     /// check when it is to `look`.
-    fn schedule(self: *ItemEntities, entity: entities.Id, ticks: u32, age: i32, look: bool) !void {
-        const to_merge: u64 = if (look and self.sleepOf(entity).?.mergeable) 40 - @as(u64, ticks % 40) else std.math.maxInt(u64);
+    /// A block edited near it, or a solid body coming onto it, wakes it as well: what it rests on
+    /// may be gone, or it may be pushed out.
+    fn schedule(self: *ItemEntities, at: u32, ticks: u32, age: i32, look: bool) !void {
+        const to_merge: u64 = if (look and self.sleepAt(at).?.mergeable) 40 - @as(u64, ticks % 40) else std.math.maxInt(u64);
         // An age of -32768 stands, and never despawns.
         const to_despawn: u64 = if (age == -32768) std.math.maxInt(u64) else @intCast(@max(1, 6000 - @as(i64, age)));
-        const slot_of = self.deps.entities.directory.slotOf(entity).?;
         // Nothing to look again for rests for good: only what wakes it ends that, and finds it
         // resting.
         const due_tick = if (@min(to_merge, to_despawn) == std.math.maxInt(u64)) std.math.maxInt(u64) else self.clock.tick + @min(to_merge, to_despawn);
-        self.sleepOf(entity).?.due = due_tick;
-        // The space's wheel meets it then, as every kind's sleepers are met.
-        try self.places.space.rest(slot_of, self.clock.tick, due_tick);
-    }
-
-    /// Before a tick's pass: sleepers due this tick are met at their turn, to look again. What
-    /// they find near is what earlier turns this tick left there, so they look at their turn.
-    pub fn wakeDue(self: *ItemEntities, tick: u64) !void {
-        var found: usize = 0;
-        try self.places.space.takeDue(tick, kinds, self.due_slots, &found);
-        for (self.due_slots[0..found]) |due| try self.places.order.wakeSlot(due);
+        try self.deps.entities.sleeping.rest(at, due_tick, .{ .blocks = true, .bodies = true });
     }
 
     /// A sleeper met at its turn with nothing to do but what its replay does: back to sleep,
     /// due again only to despawn, unless something arrives near it.
-    pub fn sleepOn(self: *ItemEntities, entity: entities.Id, tick: u64) !void {
-        const sleep = self.sleepOf(entity).?;
+    pub fn sleepOn(self: *ItemEntities, at: u32, tick: u64) !void {
+        const sleep = self.sleepAt(at).?;
         const elapsed: u32 = @intCast(tick - sleep.since);
-        self.places.order.sleep(entity);
-        try self.schedule(entity, sleep.ticks +% elapsed, if (sleep.age == -32768) sleep.age else sleep.age +% @as(i32, @intCast(elapsed)), false);
+        try self.schedule(at, sleep.ticks +% elapsed, if (sleep.age == -32768) sleep.age else sleep.age +% @as(i32, @intCast(elapsed)), false);
     }
 
     /// The change counts of the items of the columns within `reach` of a place, summed: counts
@@ -718,8 +706,8 @@ pub const ItemEntities = struct {
                 if (candidate.id == search.entity) return;
                 const near = candidate.position;
                 if (@abs(search.position[0] - near[0]) >= 0.75 or @abs(search.position[1] - near[1]) >= 0.25 or @abs(search.position[2] - near[2]) >= 0.75) return;
-                const sleep = search.items.sleepAt(candidate.slot) orelse return;
-                if (sleep.asleep and sleep.mergeable) try search.items.lookAtCheck(sleep, candidate.slot);
+                const sleep = search.items.asleepAt(candidate.slot) orelse return;
+                if (sleep.mergeable) try search.items.lookAtCheck(sleep, candidate.slot);
             }
         };
         var search: Search = .{ .items = self, .entity = entity, .position = position };
@@ -729,13 +717,10 @@ pub const ItemEntities = struct {
 
     /// Has a sleeper met at its next merge check, where its tick count is a multiple of 40 at its
     /// turn: this tick if its turn is still to come, as the tick order's rewind meets it.
-    fn lookAtCheck(self: *ItemEntities, sleep: *Sleep, at: u32) !void {
+    fn lookAtCheck(self: *ItemEntities, sleep: Sleep, at: u32) !void {
         const next = self.clock.through(sleep.sequence) + 1;
         const ticks = sleep.ticks +% @as(u32, @intCast(next - sleep.since));
-        const check = next + (40 - ticks % 40) % 40;
-        if (sleep.due <= check) return;
-        sleep.due = check;
-        if (self.clock.running and check == self.clock.tick) try self.places.order.wakeSlot(at) else try self.places.space.rest(at, self.clock.tick, check);
+        try self.deps.entities.sleeping.wakeAt(at, next + (40 - ticks % 40) % 40);
     }
 
     /// ItemEntity.mergeWithNeighbours' box about an item's feet, grown by 0.5 sideways: alike for
@@ -791,26 +776,9 @@ pub const ItemEntities = struct {
         return search.found;
     }
 
-    /// Wakes a sleeping item, to tick from now on; its state comes up to date when next read.
-    /// One that stops ticking stops at `until`.
-    pub fn wake(self: *ItemEntities, entity: entities.Id, until: u64) !void {
-        const sleep = self.sleepOf(entity).?;
-        assert(sleep.asleep);
-        _ = self.places.space.unrest(self.deps.entities.directory.slotOf(entity).?);
-        sleep.asleep = false;
-        sleep.asked = false;
-        self.asleep_slots.remove(self.deps.entities.directory.slotOf(entity).?);
-        sleep.until = until;
-        self.markDirty(self.deps.entities.directory.slotOf(entity).?);
-        try self.places.order.wake(entity);
-    }
-
-    /// Asks a sleeper to wake at its next turn, as a block edit near it does.
-    pub fn ask(self: *ItemEntities, entity: entities.Id) !void {
-        const sleep = self.sleepOf(entity) orelse return;
-        if (!sleep.asleep) return;
-        sleep.asked = true;
-        try self.places.order.wake(entity);
+    /// Wakes a sleeping item, to tick from now on: its state comes up to date when next read.
+    pub fn wake(self: *ItemEntities, at: u32) !void {
+        try self.deps.entities.sleeping.wake(&.{at});
     }
 
     /// Moves an item's body: its place follows, and replication hears of a new place.

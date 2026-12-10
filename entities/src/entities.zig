@@ -23,6 +23,8 @@ pub const Boxed = space.Boxed;
 pub const places = @import("places.zig");
 pub const Places = places.Places;
 pub const Reach = places.Reach;
+pub const sleep = @import("sleep.zig");
+pub const Sleep = sleep.Sleep;
 pub const durable = @import("durable.zig");
 pub const extras = @import("extras.zig");
 pub const pool = @import("pool.zig");
@@ -66,8 +68,9 @@ pub const Entities = struct {
         /// Whether queries far around a point ask for it among more numerous kinds, as of players:
         /// then every tile keeps exactly the columns holding it.
         near_index: bool = false,
-        /// Whether its entities sleep, boxed or resting: its owner's kinds share a wheel.
-        sleeps: bool = false,
+        /// Whether its entities sleep, and if so how its owner answers: its kinds share a wheel.
+        /// Every kind says, as sleeping is how a kind spares its work.
+        sleeps: sleep.Sleeping,
         /// Its tracking range in blocks, EntityType clientTrackingRange times 16, and the most any of
         /// its entities' own ranges reach; null for one nobody is shown.
         tracking_range: ?u32 = null,
@@ -116,10 +119,9 @@ pub const Entities = struct {
     /// A kind's traits, applied wherever the substrate keeps them. The same declared again is
     /// nothing new; another is an error.
     pub fn declare(self: *Entities, spec: KindSpec) !void {
-        if (spec.sleeps) try self.places.space.sleepsOwn(spec.kinds);
         var kinds = spec.kinds.bits.iterator(.{});
         while (kinds.next()) |kind| {
-            const wanted: Declared = .{ .turns_own = spec.turns == .own, .log_moves = spec.log_moves, .stored = spec.stored, .near_index = spec.near_index, .tracked = if (spec.tracking_range) |range| .{ .range = range, .max_range = spec.tracking_max_range orelse range } else null };
+            const wanted: Declared = .{ .sleeps = spec.sleeps, .turns_own = spec.turns == .own, .log_moves = spec.log_moves, .stored = spec.stored, .near_index = spec.near_index, .tracked = if (spec.tracking_range) |range| .{ .range = range, .max_range = spec.tracking_max_range orelse range } else null };
             if (self.declared[kind]) |known| {
                 if (!std.meta.eql(known, wanted)) return error.KindDeclaredTwice;
                 continue;
@@ -130,6 +132,11 @@ pub const Entities = struct {
             if (!wanted.log_moves) self.places.space.unlogged_moves.bits.set(kind);
             if (!wanted.stored) self.places.space.unstored.bits.set(kind);
             if (wanted.near_index) try self.places.space.indexNear(@intCast(kind));
+        }
+        switch (spec.sleeps) {
+            .never => {},
+            .sleeper => |sleeper| try self.sleeping.register(spec.kinds, sleeper),
+            .own_wheel => try self.places.space.sleepsOwn(spec.kinds),
         }
     }
 
@@ -142,7 +149,7 @@ pub const Entities = struct {
         return self.declared[kind] != null;
     }
 
-    const Declared = struct { turns_own: bool, log_moves: bool, stored: bool, near_index: bool, tracked: ?Tracked };
+    const Declared = struct { sleeps: std.meta.Tag(sleep.Sleeping), turns_own: bool, log_moves: bool, stored: bool, near_index: bool, tracked: ?Tracked };
 
     pub fn addBodyColumn(self: *Entities, kind: u32, column: BodyColumn) !void {
         if (self.body_columns[kind] != null) return error.BodyColumnTaken;
@@ -195,6 +202,8 @@ pub const Entities = struct {
     stopping: ?anyerror = null,
     /// Where every entity of every kind is, and the one order they all tick in.
     places: Places,
+    /// Which sleep, until when, and what wakes them.
+    sleeping: Sleep,
     /// What ticks each kind, in the order they were told, and which ticks a kind.
     tickers: [max_tickers]Ticker = undefined,
     ticker_count: usize = 0,
@@ -313,6 +322,11 @@ pub const Entities = struct {
                 break;
             };
         }
+        // Sleepers due meet their turns, once every kind is ready for the tick.
+        if (failure == null) self.sleeping.takeDue() catch |err| {
+            std.log.err("event=entities_tick_failed stage=due reason={t}", .{err});
+            failure = err;
+        };
         if (failure == null) self.pass() catch |err| {
             std.log.err("event=entities_tick_failed stage=pass reason={t}", .{err});
             failure = err;
@@ -386,11 +400,13 @@ pub const Entities = struct {
             .pool = try .init(allocator, configuration.memory),
             .directory = undefined,
             .places = undefined,
+            .sleeping = undefined,
         };
         // The most entities memory could hold, each at least its directory entry, its row and its
         // place: memory is the bound, and this only sizes what is kept by slot.
         self.directory = try .init(allocator, &self.pool, @min((configuration.memory - configuration.player_memory) / min_entity_bytes, std.math.maxInt(i32) - 1));
         self.places = try .init(allocator, &self.pool, &self.directory);
+        self.sleeping = try .init(allocator, &self.places, self.directory.capacity());
         return self;
     }
 
