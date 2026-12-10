@@ -184,6 +184,15 @@ const Options = struct {
     /// Primed TNT set off on the ground each TNT interval, apart enough not to reach each other.
     tnt: usize = 0,
     tnt_interval: usize = 20,
+    /// Sand let fall each sand interval from sand height above the ground, a spot each, four
+    /// blocks apart over the chunks round the players: rain.
+    sand: usize = 0,
+    sand_interval: usize = 20,
+    sand_height: usize = 40,
+    /// The side of a square slab of sand, sand depth deep and sand height above the ground, let
+    /// fall all at once as each sample starts: a collapse.
+    sand_slab: usize = 0,
+    sand_depth: usize = 4,
     /// The side of a cube of TNT blocks, its middle one primed as each sample starts: a chain.
     tnt_cube: usize = 0,
     /// Primed TNT stacked in one spot of water each TNT interval, as a cannon fires.
@@ -308,6 +317,32 @@ fn tntSpot(index: usize) [3]f64 {
 
 /// A cube of TNT blocks of `side` standing on the ground, its middle one primed: each sample's
 /// own, apart from the last.
+/// Spots on the ground sand lands on, three blocks apart over a square of 144: round after round
+/// takes the next, each one higher as sand piles up. Two never share a spot in the air.
+fn sandSpot(index: usize) @import("chunks").Position {
+    const side = 48;
+    const spot: i32 = @intCast(index % (side * side));
+    return .{ .x = (@mod(spot, side) - side / 2) * 3 + 1, .y = 65, .z = (@divFloor(spot, side) - side / 2) * 3 + 1 };
+}
+
+fn sandRain(simulation: *Simulation, world: u32, options: Options, round: usize) !void {
+    const falling = simulation.get(vanilla.FallingBlocks);
+    for (0..options.sand) |index| {
+        const spot = sandSpot(round * options.sand + index);
+        _ = try falling.fall(world, .{ .x = spot.x, .y = spot.y + @as(i32, @intCast(options.sand_height)), .z = spot.z }, game_data.registry.block_sand_default_state);
+    }
+}
+
+/// A slab of sand let fall at once, a fresh spot each sample so it lands on the ground.
+fn sandSlab(simulation: *Simulation, world: u32, options: Options, sample: usize) !void {
+    const falling = simulation.get(vanilla.FallingBlocks);
+    const width: i32 = @intCast(options.sand_slab);
+    const base: [3]i32 = .{ -24 - @as(i32, @intCast(sample)) * (width + 4) - width, 65 + @as(i32, @intCast(options.sand_height)), 24 };
+    for (0..options.sand_depth) |y| for (0..options.sand_slab) |z| for (0..options.sand_slab) |x| {
+        _ = try falling.fall(world, .{ .x = base[0] + @as(i32, @intCast(x)), .y = base[1] + @as(i32, @intCast(y)), .z = base[2] + @as(i32, @intCast(z)) }, game_data.registry.block_sand_default_state);
+    };
+}
+
 fn tntCube(simulation: *Simulation, world: u32, side: usize, sample: usize) !void {
     const tnt: u16 = @intCast(game_data.registry.blockStateId("minecraft:tnt[unstable=false]").?);
     const width: i32 = @intCast(side);
@@ -910,6 +945,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     const edit_buffer = try allocator.alloc(vanilla.BlockEdit, options.block_edits);
     defer allocator.free(edit_buffer);
     var tnt_rounds: usize = 0;
+    var sand_rounds: usize = 0;
+    var falling_peak: usize = 0;
     var max_tick: u64 = 0;
     if (options.tnt_stack > 0) {
         try buildPool(simulation, spawn_world);
@@ -970,6 +1007,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     var process_cpus: u64 = 0;
     for (0..options.samples) |sample| {
         if (options.tnt_cube > 0) try tntCube(simulation, spawn_world, options.tnt_cube, sample);
+        if (options.sand_slab > 0) try sandSlab(simulation, spawn_world, options, sample);
         const cpu = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
         const process_cpu = std.Io.Clock.now(.cpu_process, io).nanoseconds;
         const wall = std.Io.Clock.now(.awake, io).nanoseconds;
@@ -1015,6 +1053,10 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 if (options.cannon_arrows > 0 and !arrows_first) try cannonVolley(simulation, spawn_world, options.cannon_arrows, tnt_rounds, options.cannon_rain);
                 tnt_rounds += 1;
             }
+            if (options.sand > 0 and tick % options.sand_interval == 0) {
+                try sandRain(simulation, spawn_world, options, sand_rounds);
+                sand_rounds += 1;
+            }
             if (box) |tnt_box| {
                 if (box_tick % box_period == 0) try tnt_box.feed(simulation, spawn_world, box_water, box_count);
                 box_tick += 1;
@@ -1031,6 +1073,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             const before_tick = tick_time;
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
             max_tick = @max(max_tick, tick_time - before_tick);
+            falling_peak = @max(falling_peak, simulation.get(vanilla.FallingBlocks).count());
             if (options.tick_times) try writer.print("tick_time tick={d} us={d:.1}\n", .{ tick, @as(f64, @floatFromInt(tick_time - before_tick)) / 1000 });
             if (options.tnt_trace != null) try traceTnt(simulation, allocator, spawn_world, box.?, writer, tick);
             if (fire_room) |*room| try room.trace(simulation, spawn_world, writer, tick);
@@ -1051,7 +1094,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     // Cows walk into sections they have not read yet, so only a world without them is steady.
     // Items streaming through caches smaller than they are read on purpose, as are columns streamed.
     // Items kept awake read their stacks every tick.
-    if (!options.stream and !options.no_item_sleep and options.loop == 0 and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and options.block_edits + options.tnt + options.tnt_cube + options.tnt_stack + box_count == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
+    if (!options.stream and !options.no_item_sleep and options.loop == 0 and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and options.block_edits + options.tnt + options.tnt_cube + options.tnt_stack + box_count + options.sand + options.sand_slab == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
     const snapshots = simulation.metrics.snapshot(stages);
     std.mem.sort(u64, cpus, {}, std.sort.asc(u64));
     std.mem.sort(u64, walls, {}, std.sort.asc(u64));
@@ -1061,6 +1104,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     try writer.print("  process_cpu={d:.2}us/tick (every thread)\n", .{@as(f64, @floatFromInt(process_cpus)) / @as(f64, @floatFromInt(ticks)) / 1000});
     try writer.print("  max_tick={d:.2}us\n", .{@as(f64, @floatFromInt(max_tick)) / 1000});
     if (options.tnt + options.tnt_cube + options.tnt_stack + box_count > 0) try writer.print("  tnt primed={d} explosions={d} arrows_pushed={d} arrows_on_tnt={d}\n", .{ simulation.get(vanilla.Tnt).count(), simulation.get(vanilla.Explosions).explosions, simulation.get(vanilla.Projectiles).pushed, simulation.get(vanilla.Tnt).struck });
+    if (options.sand + options.sand_slab > 0) try writer.print("  falling now={d} peak={d}\n", .{ simulation.get(vanilla.FallingBlocks).count(), falling_peak });
     try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
     if (packet_counts) |counts| for (counts, packet_bytes, 0..) |sent, bytes, packet| if (sent > 0) try writer.print("  packet 0x{x:0>2}: {d} {d} bytes\n", .{ packet, sent, bytes });
     var resting: usize = 0;
@@ -1312,6 +1356,16 @@ pub fn main(init: std.process.Init) !void {
             options.edit_batch = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--tnt=")) {
             options.tnt = try std.fmt.parseInt(usize, argument[6..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--sand=")) {
+            options.sand = try std.fmt.parseInt(usize, argument[7..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--sand-interval=")) {
+            options.sand_interval = try std.fmt.parseInt(usize, argument[16..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--sand-height=")) {
+            options.sand_height = try std.fmt.parseInt(usize, argument[14..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--sand-slab=")) {
+            options.sand_slab = try std.fmt.parseInt(usize, argument[12..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--sand-depth=")) {
+            options.sand_depth = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--tnt-interval=")) {
             options.tnt_interval = try std.fmt.parseInt(usize, argument[15..], 10);
         } else if (std.mem.startsWith(u8, argument, "--tnt-cube=")) {
