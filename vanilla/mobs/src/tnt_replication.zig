@@ -53,12 +53,25 @@ pub const TntReplication = struct {
         return self.sync.traced;
     }
 
+    /// A removed one is let go once no client knows of it, its slot free to be taken again.
+    fn release(self: *TntReplication, slot: u32) !void {
+        const owner = self.deps.tnt;
+        if (self.deps.tracking.known(slot).any()) return;
+        const entry = owner.deps.entities.directory.entry(slot);
+        if (owner.primed.slotOf(entry.id) != slot or !owner.primed.ptr(slot).removed) return;
+        try self.sync.forget(slot);
+        owner.forget(slot);
+    }
+
     pub fn tick(self: *TntReplication) !void {
         const tnt = self.deps.tnt;
         errdefer self.sync.abandon();
         try self.sync.begin();
         var changes = self.deps.tracking.changesOf(self.tracker);
-        while (changes.next()) |change| if (change.gone) try self.sync.gone(change.slot);
+        while (changes.next()) |change| if (change.gone) {
+            try self.sync.gone(change.slot);
+            try self.release(change.slot);
+        };
         for (tnt.replicated.values()) |slot| self.sync.mark(@intCast(slot));
         tnt.replicated.clear();
         const directory = &tnt.deps.entities.directory;
@@ -67,7 +80,11 @@ pub const TntReplication = struct {
             const entry = directory.entry(slot);
             if (tnt.primed.slotOf(entry.id) != slot) continue;
             const primed = tnt.primed.ptr(slot);
-            if (primed.removed) continue;
+            // Removed: its removal goes with tracking's changes, and the slot once no client has it.
+            if (primed.removed) {
+                try self.release(slot);
+                continue;
+            }
             try self.sync.update(slot, .{
                 .id = entry.id,
                 .impulse = primed.impulse,

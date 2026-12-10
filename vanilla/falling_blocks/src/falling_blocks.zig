@@ -769,12 +769,24 @@ pub const FallingBlocks = struct {
 
     // Storage.
 
+    /// Removed, they leave the world and the store at once. Their slots stay until replication has
+    /// told every client, as a slot taken again before then would be another entity to them.
     fn forgetRetired(self: *FallingBlocks) !void {
         for (self.retired[0..self.retired_count]) |entity| {
-            const falling = try self.falling.takeById(entity) orelse continue;
-            if (falling.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            const gone = try self.falling.ptrById(entity) orelse continue;
+            if (gone.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            gone.stored = null;
+            self.deps.entities.places.remove(entity);
+            self.falling.dropBodyById(entity);
         }
         self.retired_count = 0;
+    }
+
+    /// Lets go of a removed one in a slot, once no client knows of it.
+    pub fn forget(self: *FallingBlocks, slot: u32) void {
+        assert(self.falling.ptr(slot).removed);
+        self.replicated.remove(slot);
+        self.falling.removeById(self.deps.entities.directory.entry(slot).id);
     }
 
     /// Every falling block's state and body, for telling two runs apart.

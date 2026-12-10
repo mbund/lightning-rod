@@ -673,12 +673,24 @@ pub const Tnt = struct {
 
     // Storage.
 
+    /// Removed, they leave the world and the store at once. Their slots stay until replication has
+    /// told every client, as a slot taken again before then would be another entity to them.
     fn forgetRetired(self: *Tnt) !void {
         for (self.retired[0..self.retired_count]) |entity| {
-            const primed = try self.primed.takeById(entity) orelse continue;
-            if (primed.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            const gone = try self.primed.ptrById(entity) orelse continue;
+            if (gone.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            gone.stored = null;
+            self.deps.entities.places.remove(entity);
+            self.primed.dropBodyById(entity);
         }
         self.retired_count = 0;
+    }
+
+    /// Lets go of a removed one in a slot, once no client knows of it.
+    pub fn forget(self: *Tnt, slot: u32) void {
+        assert(self.primed.ptr(slot).removed);
+        self.replicated.remove(slot);
+        self.primed.removeById(self.deps.entities.directory.entry(slot).id);
     }
 
     /// Every primed TNT's state and body, for telling two runs apart.
