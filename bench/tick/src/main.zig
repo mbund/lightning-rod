@@ -129,6 +129,9 @@ const Options = struct {
     drop_page_cache: bool = false,
     /// Arrows in a volley, shot from above the players by the first of them.
     arrows: usize = 0,
+    /// Volleys throw tridents, a third each with no loyalty, loyal to be picked up, and loyal
+    /// not to be.
+    tridents: bool = false,
     /// Ticks between volleys while measuring; zero shoots one that lands before measuring.
     volley_interval: usize = 0,
     /// Dropped items spread around the players, left to settle before measuring.
@@ -224,23 +227,25 @@ const EditLayout = enum { cluster, spread };
 
 /// A volley of arrows from a cannon above the players, fanned out and falling within the
 /// chunks around them.
-fn volley(simulation: *Simulation, world: u32, count: usize, round: usize) !void {
+fn volley(simulation: *Simulation, world: u32, count: usize, round: usize, tridents: bool) !void {
     const projectiles = simulation.get(vanilla.Projectiles);
     const items = simulation.get(vanilla.Items);
-    const arrow = try items.define("minecraft:arrow");
+    const arrow = try items.define(if (tridents) "minecraft:trident" else "minecraft:arrow");
     for (0..count) |index| {
         // Between runs of spawns nothing is held: memory makes room for the next.
         if (index % 64 == 63) try simulation.get(vanilla.Entities).settle();
         const turn = @as(f64, @floatFromInt(index + round * 7)) * 2.399963;
         const direction: [3]f64 = .{ @cos(turn), 0.3, @sin(turn) };
+        const third = index % 3;
         try projectiles.launch(.{
-            .kind = .arrow,
+            .kind = if (tridents) .trident else .arrow,
             .world = world,
             .position = .{ 8.5, 72, 8.5 },
             .velocity = projectiles.aim(direction, 1.2, 1.0),
             .owner = .{ .player = 0 },
             .stack = .{ .item = arrow, .count = 1 },
-            .pickup = .disallowed,
+            .pickup = if (tridents and third == 1) .allowed else .disallowed,
+            .loyalty = if (tridents and third != 0) 3 else 0,
         });
     }
 }
@@ -826,7 +831,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     }
     if (options.arrows > 0 and options.volley_interval == 0) {
         if (count == 0) return error.ArrowsNeedAPlayer;
-        try volley(simulation, spawn_world, options.arrows, 0);
+        try volley(simulation, spawn_world, options.arrows, 0, options.tridents);
         for (0..100) |tick| {
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
             if (options.detail and tick % 10 == 0) try writer.print("  settle tick={d} arrows={d}\n", .{ tick, simulation.get(vanilla.Projectiles).activeCount() });
@@ -1035,7 +1040,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             }
             if (options.arrows > 0 and options.volley_interval > 0 and tick % options.volley_interval == 0) {
                 if (count == 0) return error.ArrowsNeedAPlayer;
-                try volley(simulation, spawn_world, options.arrows, volleys);
+                try volley(simulation, spawn_world, options.arrows, volleys, options.tridents);
                 volleys += 1;
             }
             if (options.block_edits > 0) try blockEdits(simulation, spawn_world, options, tick, edit_buffer);
@@ -1324,6 +1329,8 @@ pub fn main(init: std.process.Init) !void {
             options.warm = try std.fmt.parseInt(usize, argument[7..], 10);
         } else if (std.mem.startsWith(u8, argument, "--flying=")) {
             options.flying = try std.fmt.parseInt(usize, argument[9..], 10);
+        } else if (std.mem.eql(u8, argument, "--tridents")) {
+            options.tridents = true;
         } else if (std.mem.startsWith(u8, argument, "--volley-interval=")) {
             options.volley_interval = try std.fmt.parseInt(usize, argument[18..], 10);
         } else if (std.mem.startsWith(u8, argument, "--edit-interval=")) {
