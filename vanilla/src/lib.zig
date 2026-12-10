@@ -169,6 +169,7 @@ pub const Tnt = @import("vanilla_mobs").tnt.Tnt;
 pub const TntReplication = @import("vanilla_mobs").tnt_replication.TntReplication;
 pub const FallingBlocks = @import("vanilla_falling_blocks").falling_blocks.FallingBlocks;
 pub const ConcretePowder = @import("vanilla_falling_blocks").concrete_powder.ConcretePowder;
+pub const Anvils = @import("vanilla_falling_blocks").anvils.Anvils;
 pub const FallingBlockReplication = @import("vanilla_falling_blocks").falling_block_replication.FallingBlockReplication;
 pub const Placement = @import("vanilla_blocks").placement.Placement;
 pub const BlockWrites = @import("world_blocks").BlockWrites;
@@ -358,6 +359,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Tnt, .{}),
     lightning_rod.plugin.configured(FallingBlocks, .{}),
     lightning_rod.plugin.configured(ConcretePowder, .{}),
+    lightning_rod.plugin.configured(Anvils, .{}),
     // After the blocks they are used on, whose own use comes first.
     lightning_rod.plugin.configured(FireStarters, FireStarters.Configuration{}),
     lightning_rod.plugin.configured(SpawnEggs, SpawnEggs.Configuration{}),

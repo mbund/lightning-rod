@@ -1,5 +1,7 @@
-//! Falling blocks: sand placed in the air falls and lands as sand, and gravel that falls onto a
-//! torch breaks into its item, and a gravel column with air under it comes down piece by piece, and white concrete powder that falls into water lands as concrete.
+//! Falling blocks: sand placed in the air falls and lands as sand, gravel that falls onto a torch
+//! breaks into its item, a gravel column with air under it comes down piece by piece, white
+//! concrete powder that falls into water lands as concrete, and an anvil that falls on alice
+//! hurts her.
 
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
@@ -13,14 +15,16 @@ pub fn main(init: std.process.Init) !void {
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
             lightning_rod.plugin.configured(Players, .{ .quick_moves_put_back = false, .maximum = 1, .render_distance = 2 }),
+            lightning_rod.plugin.configured(vanilla.PlayerStates, .{ .gamemode = .survival }),
         }),
         lightning_rod.plugin.configured(Probe, .{}),
     });
     try e2e.profile.run(init, plugins, .{});
 }
 
-/// A stone floor, a torch on it, and once the client is ready, sand six blocks up and gravel two
-/// blocks above the torch, and a column of three gravel one block above the floor, and white concrete powder over a hole of water.
+/// A stone floor, a torch on it and a hole of water in it, and once the client is ready, sand six
+/// blocks up, gravel two blocks above the torch, a column of three gravel one block above the floor,
+/// white concrete powder over the water, and an anvil over alice, who is in survival.
 const Probe = struct {
     pub const id = "e2e:falling_blocks";
     pub const Configuration = struct {};
@@ -73,6 +77,7 @@ const Probe = struct {
             .{ .position = .{ .x = 11, .y = 67, .z = 4 }, .state = try state("minecraft:gravel") },
             .{ .position = .{ .x = 11, .y = 68, .z = 4 }, .state = try state("minecraft:gravel") },
             .{ .position = .{ .x = 13, .y = 69, .z = 8 }, .state = try state("minecraft:white_concrete_powder") },
+            .{ .position = .{ .x = 6, .y = 70, .z = 8 }, .state = try state("minecraft:anvil[facing=north]") },
         }, .{});
     }
 };

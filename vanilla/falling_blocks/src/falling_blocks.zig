@@ -38,6 +38,7 @@ const clip = bodies.clip;
 const entity_move = bodies.entity_move;
 const block_effects = bodies.block_effects;
 const JavaRandom = bodies.java_random.JavaRandom;
+const damage_types = bodies.damage_types;
 const Box = body.Box;
 const registry = game_data.registry;
 const assert = std.debug.assert;
@@ -174,6 +175,11 @@ pub const Fallable = struct {
     /// Its own updateShape, run before FallingBlock's: true where the block took another state,
     /// which then never looks below.
     shape: ?*const fn (context: *anyopaque, reaction: reactions.Reaction) anyerror!bool = null,
+    /// Fallable.getFallDamageSource: what it deals where it hurts as it lands, else falling_block.
+    damage: ?damage_types.DamageType = null,
+    /// AnvilBlock.damage, for the anvil tag: the state an anvil chips to as it lands on what it
+    /// hurts, none where it breaks.
+    chip: ?*const fn (context: *anyopaque, state: u16) ?u16 = null,
     /// It lands where its path crosses a water source, and lands in water as if on the ground.
     hardens_in_water: bool = false,
 };
@@ -195,6 +201,7 @@ pub const FallingBlocks = struct {
         collisions: *EntityCollisions,
         explosions: *Explosions,
         hits: *Hits,
+        damage_types: *damage_types.DamageTypes,
         dropped: *ItemEntities,
         inventories: *inventories.Inventories,
         players: *Players,
@@ -235,10 +242,13 @@ pub const FallingBlocks = struct {
     /// By block: the fire tag, which FallingBlock.isFree counts free.
     fire: []bool,
     moving_piston: u16,
+    /// DamageTypes.fallingBlock.
+    falling_block_damage: damage_types.DamageType,
 
     pub const allocate = init;
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*FallingBlocks {
+        replaceable.prepare();
         const self = try allocator.create(FallingBlocks);
         const bound = deps.entities.directory.capacity();
         const kind: u32 = @intCast(registry.entityId("minecraft:falling_block") orelse return error.UnknownEntityType);
@@ -265,6 +275,7 @@ pub const FallingBlocks = struct {
             .items = try allocator.alloc(?u32, registry.blocks.len),
             .fire = try allocator.alloc(bool, registry.blocks.len),
             .moving_piston = state_names.block("minecraft:moving_piston") orelse return error.UnknownBlock,
+            .falling_block_damage = try deps.damage_types.register("minecraft:falling_block"),
         };
         @memset(self.tick_kinds, null);
         @memset(self.fallables, null);
@@ -595,19 +606,58 @@ pub const FallingBlocks = struct {
     fn move(self: *FallingBlocks, level: *const body.Level, slot: u32, state: *entities.State, falling: *Falling) !?block_effects.Movement {
         const moving = mover(slot, state, falling);
         const moved = try entity_move.begin(level, moving, state.velocity);
-        self.checkFallDamage(level, falling, moved.moved[1], moved.on_state);
+        try self.checkFallDamage(level, slot, state.*, falling, moved.moved[1], moved.on_state);
         try entity_move.finish(level, moving, moved, .{ .gravity = gravity, .air_drag = 0.98 });
         return moved.kept;
     }
 
     /// Entity.checkFallDamage: it falls further, and lands. A falling block never touches water as
     /// Entity counts it, as it never runs baseTick. Of the blocks it may land on, only farmland
-    /// draws from the level's random for what is not living.
-    fn checkFallDamage(self: *FallingBlocks, level: *const body.Level, falling: *Falling, moved_y: f64, on_state: u16) void {
+    /// draws from the level's random for what is not living, and every block it lands on calls
+    /// causeFallDamage.
+    fn checkFallDamage(self: *FallingBlocks, level: *const body.Level, slot: u32, state: entities.State, falling: *Falling, moved_y: f64, on_state: u16) !void {
         if (moved_y < 0) falling.fall_distance -= @as(f64, @as(f32, @floatCast(moved_y)));
         if (!falling.on_ground) return;
-        if (falling.fall_distance > 0 and level.blocks.get(on_state).kind == .farmland) _ = self.deps.levels.random.nextFloat();
+        if (falling.fall_distance > 0) {
+            if (level.blocks.get(on_state).kind == .farmland) _ = self.deps.levels.random.nextFloat();
+            try self.causeFallDamage(slot, state, falling);
+        }
         falling.fall_distance = 0;
+    }
+
+    /// FallingBlockEntity.causeFallDamage: one that hurts deals by how far it fell, at most its
+    /// cap, to each living one its box meets, and an anvil may chip, or break if chipped as far as
+    /// it goes.
+    fn causeFallDamage(self: *FallingBlocks, slot: u32, state: entities.State, falling: *Falling) !void {
+        if (!falling.hurt_entities) return;
+        const fallen: i32 = std.math.lossyCast(i32, @ceil(falling.fall_distance - 1.0));
+        if (fallen < 0) return;
+        const fallable = self.fallables[registry.block_state_to_block[falling.state]];
+        const per_distance: f32 = @as(f32, @floatFromInt(fallen)) * falling.fall_damage_per_distance;
+        const amount: f32 = @floatFromInt(@min(std.math.lossyCast(i32, @floor(per_distance)), falling.fall_damage_max));
+        const network = entities.Entities.networkOfSlot(slot) + 1;
+        const Hurting = struct {
+            hits: *Hits,
+            damage: hits.Damage,
+            amount: f32,
+
+            fn visit(context: *anyopaque, entry: entities.space.Entry, _: Box) anyerror!bool {
+                const hurting: *@This() = @ptrCast(@alignCast(context));
+                const hurt = hurting.hits.hurtOf(entry.shape.kind) orelse return false;
+                _ = try hurt.hurt(hurt.context, entry.slot, hurting.damage, hurting.amount);
+                return false;
+            }
+        };
+        var hurting: Hurting = .{
+            .hits = self.deps.hits,
+            .damage = .{ .type = (if (fallable) |known| known.damage else null) orelse self.falling_block_damage, .cause_id = network, .direct_id = network, .position = state.position },
+            .amount = amount,
+        };
+        try self.deps.collisions.each(state.world, boxAt(state.position), slot, .living, .{ .context = &hurting, .visit = Hurting.visit });
+        const chip = (fallable orelse return).chip orelse return;
+        if (amount > 0 and falling.random.nextFloat() < 0.05 + @as(f32, @floatFromInt(fallen)) * 0.05) {
+            if (chip(fallable.?.context, falling.state)) |chipped| falling.state = chipped else falling.cancel_drop = true;
+        }
     }
 
     fn applyEffects(self: *FallingBlocks, level: *const body.Level, slot: u32, state: *entities.State, falling: *Falling, recorded: []const block_effects.Movement) !void {
