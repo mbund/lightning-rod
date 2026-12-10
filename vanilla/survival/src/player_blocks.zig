@@ -142,9 +142,7 @@ pub const PlayerBlocks = struct {
             .hurt = Answers.hurt,
             .play_sound = Answers.playSound,
             .destroy_block = Answers.destroyBlock,
-            .lower_cauldron = Answers.lowerCauldron,
             .living = .{
-                .crack_turtle_egg = Answers.crackTurtleEgg,
                 .entity_event = Answers.entityEvent,
                 .burning_time = Answers.burningTime,
                 .stepping_carefully = player.flags.sneaking,
@@ -217,27 +215,14 @@ pub const PlayerBlocks = struct {
         }
 
         /// Entity.playSound: everyone near hears it, the player too.
-        fn playSound(context: *const Context, sound: block_effects.Sound, volume: f32, pitch: f32) void {
+        fn playSound(context: *const Context, name: []const u8, volume: f32, pitch: f32) void {
             const blocks = context.blocks;
             const player = &blocks.deps.players.records[context.slot];
-            const name = switch (sound) {
-                .generic_burn => "minecraft:entity.generic.burn",
-                .generic_extinguish_fire => "minecraft:entity.generic.extinguish_fire",
-                .honey_block_slide => "minecraft:block.honey_block.slide",
-            };
             blocks.sounds.sound(player.world, player.position, name, .players, volume, pitch, @bitCast(blocks.sound_seeds.next()), null);
         }
 
         fn destroyBlock(context: *const Context, position: [3]i32) anyerror!void {
             return context.blocks.deps.block_edits.destroyBlock(context.level.world, position);
-        }
-
-        fn lowerCauldron(context: *const Context, position: [3]i32) anyerror!void {
-            return context.blocks.deps.block_edits.lowerCauldron(context.level.world, position);
-        }
-
-        fn crackTurtleEgg(context: *const Context, position: [3]i32, state: u16) anyerror!void {
-            return context.blocks.deps.block_edits.crackTurtleEgg(context.level.world, position, state);
         }
 
         fn entityEvent(context: *const Context, event: u8) void {

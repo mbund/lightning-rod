@@ -83,21 +83,19 @@ pub fn Host(comptime Context: type) type {
         on_position: *const fn (Context, depth: f32) anyerror![3]i32,
         /// Entity.hurtServer: whether it hurt.
         hurt: *const fn (Context, DamageType, amount: f32) anyerror!bool,
-        play_sound: *const fn (Context, Sound, volume: f32, pitch: f32) void,
+        /// Entity.playSound of a sound event by name.
+        play_sound: *const fn (Context, name: []const u8, volume: f32, pitch: f32) void,
         /// Level.destroyBlock without drops.
         destroy_block: *const fn (Context, [3]i32) anyerror!void,
-        /// LayeredCauldronBlock.lowerFillLevel, under a burning body.
-        lower_cauldron: *const fn (Context, [3]i32) anyerror!void,
+        /// Level.destroyBlock with drops, for kinds whose blocks break that way: boats on lily pads.
+        break_block: ?*const fn (Context, [3]i32) anyerror!void = null,
         /// Entity.onAboveBubbleColumn, for a kind with its own: Entity's, `aboveBubbleColumn`,
         /// otherwise.
         above_bubble_column: ?*const fn (Context, drag: bool, [3]i32) anyerror!void = null,
         /// For living subjects, which some blocks act on alone.
         living: ?Living = null,
-        /// For boats: WaterlilyBlock breaks under them, Level.destroyBlock with drops.
-        break_lily_pad: ?*const fn (Context, [3]i32) anyerror!void = null,
 
         pub const Living = struct {
-            crack_turtle_egg: *const fn (Context, [3]i32, state: u16) anyerror!void,
             /// Level.broadcastEntityEvent.
             entity_event: *const fn (Context, event: u8) void,
             /// The burning_time attribute, which LivingEntity.igniteForTicks scales fire by.
@@ -116,25 +114,149 @@ pub fn Host(comptime Context: type) type {
 /// which orders the axes the walk goes along one at a time. Merged and implied ones have none.
 pub const Movement = struct { from: [3]f64, to: [3]f64, original: ?[3]f64 };
 
-/// The sounds block effects make.
-pub const Sound = enum { generic_burn, generic_extinguish_fire, honey_block_slide };
+/// What a block does to the bodies that meet it, which the block's plugin registers for its
+/// states (`Levels.registerBlocks`). The walk keeps what every block shares: fluids, the order
+/// effects apply in, and the steps a move takes.
+pub const Behaviour = struct {
+    context: *anyopaque,
+    /// Block.stepOn, for a body on the ground on the block.
+    step_on: ?*const fn (*anyopaque, *Touch) anyerror!void = null,
+    /// Which bodies standing on it the block may act on, which a resting body does not skip.
+    steps_on: Reach = .any,
+    /// BlockState.getEntityInsideCollisionShape met along the move, for a block whose inside is
+    /// not the whole block.
+    meets: ?*const fn (*anyopaque, *const Touch) anyerror!bool = null,
+    /// BlockBehaviour.entityInside.
+    inside: ?*const fn (*anyopaque, *Touch) anyerror!void = null,
+    /// What the block queued around an effect (`Touch.before`), run in its turn.
+    deferred: ?*const fn (*anyopaque, *Touch) anyerror!void = null,
+};
+
+/// Which bodies a block acts on.
+pub const Reach = enum { any, living };
+
+/// A body meeting a block, as the block's behaviour sees it: what it reads of the body and what
+/// it may do to it.
+pub const Touch = struct {
+    subject: Subject,
+    level: *const body.Level,
+    state: u16,
+    position: [3]i32,
+    /// The move along which the body met the block.
+    from: [3]f64,
+    to: [3]f64,
+    /// Whether the body ends in the block or came a block or more.
+    precise: bool,
+    level_random: *JavaRandom,
+    mob_griefing: bool,
+    living: bool,
+    /// Entity.isSteppingCarefully.
+    stepping_carefully: bool,
+    /// Whether the host breaks blocks with drops.
+    breaks: bool,
+    host: *const anyopaque,
+    calls: *const Calls,
+    /// The effects of the walk, none for a step or a deferred action.
+    collector: ?*Collector,
+    behaviour: u8,
+
+    /// Entity.hurtServer: whether it hurt.
+    pub fn hurt(self: *Touch, damage: DamageType, amount: f32) !bool {
+        return self.calls.hurt(self.host, damage, amount);
+    }
+
+    /// Entity.makeStuckInBlock.
+    pub fn stuck(self: *Touch, multiplier: [3]f64) void {
+        makeStuck(self.subject, multiplier);
+    }
+
+    /// InsideBlockEffectApplier.apply.
+    pub fn apply(self: *Touch, effect: Effect) void {
+        self.collector.?.apply(effect);
+    }
+
+    /// InsideBlockEffectApplier.runBefore with the block's own deferred action at this block.
+    pub fn before(self: *Touch, effect: Effect) void {
+        self.collector.?.runBefore(effect, .{ .block = .{ .behaviour = self.behaviour, .position = self.position } });
+    }
+
+    /// InsideBlockEffectApplier.runAfter with a hurt, as BaseFireBlock queues its burn.
+    pub fn hurtAfter(self: *Touch, effect: Effect, damage: DamageType, amount: f32) void {
+        self.collector.?.runAfter(effect, .{ .hurt = .{ .type = damage, .amount = amount } });
+    }
+
+    /// InsideBlockEffectApplier.runAfter with Entity.lavaHurt, as lava and its cauldron queue it.
+    pub fn lavaHurtAfter(self: *Touch, effect: Effect) void {
+        self.collector.?.runAfter(effect, .lava_hurt);
+    }
+
+    /// Entity.playSound.
+    pub fn sound(self: *Touch, name: []const u8, volume: f32, pitch: f32) void {
+        self.calls.sound(self.host, name, volume, pitch);
+    }
+
+    /// Level.broadcastEntityEvent, for living bodies.
+    pub fn entityEvent(self: *Touch, event: u8) void {
+        self.calls.entity_event(self.host, event);
+    }
+
+    /// Entity.isOnFire.
+    pub fn burning(self: *Touch) !bool {
+        return self.calls.on_fire(self.host, self.subject.fire_ticks.*);
+    }
+
+    /// Level.destroyBlock without drops.
+    pub fn destroyBlock(self: *Touch, position: [3]i32) !void {
+        return self.calls.destroy_block(self.host, position);
+    }
+
+    /// Whether the kind breaks with drops what breaks under it, as boats break lily pads.
+    pub fn canBreak(self: *const Touch) bool {
+        return self.breaks;
+    }
+
+    /// Level.destroyBlock with drops, for the kinds that break blocks so.
+    pub fn breakBlock(self: *Touch, position: [3]i32) !void {
+        return self.calls.break_block(self.host, position);
+    }
+
+    /// Entity.onAboveBubbleColumn, the kind's own where it has one.
+    pub fn bubbleColumn(self: *Touch, drag: bool) !void {
+        if (!try self.calls.above_bubble_column(self.host, drag, self.position)) aboveBubbleColumn(self.level_random, self.subject.velocity, drag);
+    }
+
+    /// Entity.collidedWithShapeMovingFrom: the body along its move meets one of the boxes.
+    pub fn collided(self: *const Touch, boxes: []const Box) bool {
+        return collidedMovingFrom(self.subject, self.from, self.to, boxes);
+    }
+};
+
+/// What a touch asks of the kind's host, erased.
+pub const Calls = struct {
+    hurt: *const fn (*const anyopaque, DamageType, f32) anyerror!bool,
+    sound: *const fn (*const anyopaque, []const u8, f32, f32) void,
+    entity_event: *const fn (*const anyopaque, u8) void,
+    on_fire: *const fn (*const anyopaque, i32) anyerror!bool,
+    destroy_block: *const fn (*const anyopaque, [3]i32) anyerror!void,
+    break_block: *const fn (*const anyopaque, [3]i32) anyerror!void,
+    /// The kind's own Entity.onAboveBubbleColumn: whether it has one.
+    above_bubble_column: *const fn (*const anyopaque, bool, [3]i32) anyerror!bool,
+};
 
 /// Vanilla keeps up to a hundred movements a tick, merging the oldest past that.
 pub const maximum_movements = 100;
 
 /// InsideBlockEffectType, in its order of application.
-const Effect = enum(u2) { freeze, fire_ignite, lava_ignite, extinguish };
+pub const Effect = enum(u2) { freeze, fire_ignite, lava_ignite, extinguish };
 
 /// The deferred actions blocks queue around an effect.
 const Action = union(enum) {
     effect: Effect,
-    /// BaseFireBlock's damage after igniting.
-    fire_hurt: f32,
+    /// A hurt after an effect, as BaseFireBlock's after igniting.
+    hurt: struct { type: DamageType, amount: f32 },
     lava_hurt,
-    /// PowderSnowBlock melts under a burning body before it is put out.
-    melt_powder_snow: [3]i32,
-    /// LayeredCauldronBlock lowers its level under a burning body before it is put out.
-    lower_cauldron: [3]i32,
+    /// What a block queued, its behaviour's `deferred` at the block it queued from.
+    block: struct { behaviour: u8, position: [3]i32 },
 };
 
 /// InsideBlockEffectApplier.StepBasedCollector, with room for what a tick of movement can
@@ -327,7 +449,7 @@ fn Walk(comptime Context: type) type {
             if ((burning and !try onFire(Context, host, subject.fire_ticks.*)) or (freezing and subject.ticks_frozen.* <= 0)) {
                 // Entity.playEntityOnFireExtinguishedSound.
                 const pitch = 1.6 + (host.random.nextFloat() - host.random.nextFloat()) * 0.4;
-                host.play_sound(host.context, .generic_extinguish_fire, 0.7, pitch);
+                host.play_sound(host.context, "minecraft:entity.generic.extinguish_fire", 0.7, pitch);
             }
             const ignited = subject.fire_ticks.* > fire_before;
             // Entity.getFireImmuneTicks: none, but a player's second.
@@ -341,29 +463,82 @@ fn Walk(comptime Context: type) type {
             const level = host.level;
             const at = try host.on_position(host.context, 0.2);
             const state = try level.state(at[0], at[1], at[2]);
-            const kind = level.blocks.get(state).kind;
-            const living = host.living != null;
-            switch (kind) {
-                // MagmaBlock: living bodies that do not step carefully, which mobs never do.
-                .magma_block => if (living and !host.living.?.stepping_carefully) {
-                    _ = try host.hurt(host.context, .hot_floor, 1.0);
-                },
-                // SlimeBlock: slow on it unless falling or rising fast.
-                .slime_block => {
-                    const vertical = @abs(subject.velocity[1]);
-                    if (vertical < 0.1) {
-                        const factor = 0.4 + vertical * 0.2;
-                        subject.velocity[0] *= factor;
-                        subject.velocity[2] *= factor;
-                    }
-                },
-                // TurtleEggBlock: one step of a living body in a hundred cracks an egg, where
-                // mobs may grief.
-                .turtle_egg => if (host.living) |only| if (!only.stepping_carefully and host.mob_griefing and host.level_random.nextIntBounded(100) == 0) try only.crack_turtle_egg(host.context, at, state),
-                else => {},
-            }
-            return kind == .slime_block or (living and (kind == .magma_block or kind == .turtle_egg));
+            const index = level.blocks.get(state).behaviour;
+            if (index == mob_blocks.no_behaviour) return false;
+            const behaviour = &level.blocks.behaviours[index];
+            const step = behaviour.step_on orelse return false;
+            var touch = touchOf(host, subject, state, at, subject.position, subject.position, false, null, index);
+            try step(behaviour.context, &touch);
+            return behaviour.steps_on == .any or host.living != null;
         }
+
+        /// A touch of the block at a position, which reaches the host through `calls`.
+        fn touchOf(host: H, subject: Subject, state: u16, position: [3]i32, from: [3]f64, to: [3]f64, precise: bool, collector: ?*Collector, behaviour: u8) Touch {
+            return .{
+                .subject = subject,
+                .level = host.level,
+                .state = state,
+                .position = position,
+                .from = from,
+                .to = to,
+                .precise = precise,
+                .level_random = host.level_random,
+                .mob_griefing = host.mob_griefing,
+                .living = host.living != null,
+                .stepping_carefully = if (host.living) |only| only.stepping_carefully else false,
+                .breaks = host.break_block != null,
+                .host = host,
+                .calls = &calls,
+                .collector = collector,
+                .behaviour = behaviour,
+            };
+        }
+
+        const calls: Calls = .{
+            .hurt = Erased.hurt,
+            .sound = Erased.sound,
+            .entity_event = Erased.entityEvent,
+            .on_fire = Erased.burning,
+            .destroy_block = Erased.destroyBlock,
+            .break_block = Erased.breakBlock,
+            .above_bubble_column = Erased.bubbleColumn,
+        };
+
+        const Erased = struct {
+            fn of(erased: *const anyopaque) H {
+                return @ptrCast(@alignCast(erased));
+            }
+            fn hurt(erased: *const anyopaque, damage: DamageType, amount: f32) anyerror!bool {
+                const host = of(erased);
+                return host.hurt(host.context, damage, amount);
+            }
+            fn sound(erased: *const anyopaque, name: []const u8, volume: f32, pitch: f32) void {
+                const host = of(erased);
+                host.play_sound(host.context, name, volume, pitch);
+            }
+            fn entityEvent(erased: *const anyopaque, event: u8) void {
+                const host = of(erased);
+                host.living.?.entity_event(host.context, event);
+            }
+            fn burning(erased: *const anyopaque, fire_ticks: i32) anyerror!bool {
+                return onFire(Context, of(erased), fire_ticks);
+            }
+            fn destroyBlock(erased: *const anyopaque, position: [3]i32) anyerror!void {
+                const host = of(erased);
+                return host.destroy_block(host.context, position);
+            }
+            fn breakBlock(erased: *const anyopaque, position: [3]i32) anyerror!void {
+                const host = of(erased);
+                const breaks = host.break_block orelse return error.BlockNotBreakable;
+                return breaks(host.context, position);
+            }
+            fn bubbleColumn(erased: *const anyopaque, drag: bool, position: [3]i32) anyerror!bool {
+                const host = of(erased);
+                const own = host.above_bubble_column orelse return false;
+                try own(host.context, drag, position);
+                return true;
+            }
+        };
 
         /// Whether no cell the movements could visit, one block more for the fluid above, lies
         /// in a section that may hold a fluid or a block that acts on what is inside it.
@@ -526,14 +701,14 @@ fn Walk(comptime Context: type) type {
             const entry = level.blocks.get(state);
             if (entry.flags.air) return true;
             const physics = game_data.physics.get(state);
-            if (insideActs(entry.kind) or physics.fluid != .none) collector.acted = true;
+            if (entry.behaviour != mob_blocks.no_behaviour or physics.fluid != .none) collector.acted = true;
             const block_met = try meetsInside(host, subject, state, position, segment.from, segment.to);
             const fluid_met = physics.fluid != .none and try meetsFluid(host, subject, position, physics, segment.from, segment.to);
             if (!block_met and !fluid_met) return true;
             if (!visited.add(position)) return true;
             if (block_met) {
                 collector.advanceStep(step);
-                try entityInside(host, subject, state, position, collector, segment.far or meetsBlock(segment.box, position));
+                try entityInside(host, subject, state, position, segment, collector, segment.far or meetsBlock(segment.box, position));
             }
             if (fluid_met) {
                 collector.advanceStep(step);
@@ -548,40 +723,15 @@ fn Walk(comptime Context: type) type {
             return true;
         }
 
-        /// BlockState.getEntityInsideCollisionShape: the whole block for most, the filled inside
-        /// of cauldrons for theirs.
+        /// BlockState.getEntityInsideCollisionShape: the whole block, but where the block's behaviour
+        /// gives its own.
         fn meetsInside(host: H, subject: Subject, state: u16, position: [3]i32, from: [3]f64, to: [3]f64) !bool {
-            const level = host.level;
-            const entry = level.blocks.get(state);
-            const origin: [3]f64 = .{ @floatFromInt(position[0]), @floatFromInt(position[1]), @floatFromInt(position[2]) };
-            // PowderSnowBlock.getEntityInsideCollisionShape: its collision shape for the body,
-            // the whole block where it has none, as for a body that has not fallen far.
-            if (entry.kind == .powder_snow) {
-                const shape = body.collisionBoxes(level, state, position[0], position[1], position[2], .{ .bottom = subject.position[1], .fall_distance = subject.fall_distance.* });
-                if (shape.count == 0) return true;
-                const falling: Box = (body.Shape{ .boxes = shape, .x = position[0], .y = position[1], .z = position[2] }).get(0);
-                return collidedMovingFrom(subject, from, to, &.{falling});
-            }
-            const filled: ?f64 = switch (entry.kind) {
-                .lava_cauldron => 15.0,
-                .water_cauldron, .powder_snow_cauldron => 6.0 + @as(f64, @floatFromInt(entry.flags.level)) * 3.0,
-                else => null,
-            };
-            const height = filled orelse return true;
-            // Shapes.or(AbstractCauldronBlock.SHAPE, the content column): the cauldron's outline
-            // and what fills it.
-            const outline = game_data.physics.outline(state, position[0], position[2]);
-            var boxes: [16]Box = undefined;
-            var count: usize = 0;
-            for (0..outline.count) |index| {
-                if (count == boxes.len) break;
-                const value = outline.get(index);
-                boxes[count] = .{ .min = .{ origin[0] + value[0], origin[1] + value[1], origin[2] + value[2] }, .max = .{ origin[0] + value[3], origin[1] + value[4], origin[2] + value[5] } };
-                count += 1;
-            }
-            boxes[@min(count, boxes.len - 1)] = .{ .min = .{ origin[0] + 2.0 / 16.0, origin[1] + 4.0 / 16.0, origin[2] + 2.0 / 16.0 }, .max = .{ origin[0] + 14.0 / 16.0, origin[1] + height / 16.0, origin[2] + 14.0 / 16.0 } };
-            count = @min(count + 1, boxes.len);
-            return collidedMovingFrom(subject, from, to, boxes[0..count]);
+            const index = host.level.blocks.get(state).behaviour;
+            if (index == mob_blocks.no_behaviour) return true;
+            const behaviour = &host.level.blocks.behaviours[index];
+            const meets = behaviour.meets orelse return true;
+            var touch = touchOf(host, subject, state, position, from, to, false, null, index);
+            return meets(behaviour.context, &touch);
         }
 
         /// Entity.collidedWithFluid: the fluid's box, its height in the block, met along the move.
@@ -593,95 +743,15 @@ fn Walk(comptime Context: type) type {
             return collidedMovingFrom(subject, from, to, &.{fluid_box});
         }
 
-        /// BlockBehaviour.entityInside, for the blocks that do something to what is inside them.
-        /// Precise when the body ends in the block or came a block or more.
-        fn entityInside(host: H, subject: Subject, state: u16, position: [3]i32, collector: *Collector, precise: bool) !void {
-            const level = host.level;
-            const entry = level.blocks.get(state);
-            const living = host.living != null;
-            switch (entry.kind) {
-                .cactus => _ = try host.hurt(host.context, .cactus, 1.0),
-                .fire, .soul_fire => {
-                    collector.apply(.fire_ignite);
-                    collector.runAfter(.fire_ignite, .{ .fire_hurt = if (entry.kind == .soul_fire) 2.0 else 1.0 });
-                },
-                // CampfireBlock burns living bodies alone.
-                .campfire, .soul_campfire => if (living and entry.flags.lit_campfire) {
-                    _ = try host.hurt(host.context, .campfire, if (entry.kind == .soul_campfire) 2.0 else 1.0);
-                },
-                // SweetBerryBushBlock catches living bodies alone.
-                .sweet_berry_bush => if (living) {
-                    makeStuck(subject, .{ @as(f32, 0.8), 0.75, @as(f32, 0.8) });
-                    if (entry.flags.aged) {
-                        // The body moved since last tick, across rather than only up or down.
-                        const dx = subject.old_position[0] - subject.position[0];
-                        const dz = subject.old_position[2] - subject.position[2];
-                        if (dx * dx + dz * dz > 0 and (@abs(dx) >= @as(f64, @as(f32, 0.003)) or @abs(dz) >= @as(f64, @as(f32, 0.003)))) {
-                            _ = try host.hurt(host.context, .sweet_berry_bush, 1.0);
-                        }
-                    }
-                },
-                .cobweb => makeStuck(subject, Stuck.cobweb.multiplier()),
-                .powder_snow => {
-                    // PowderSnowBlock holds what is not living, and a living body whose feet are
-                    // in it.
-                    const at: [3]i32 = .{ mth.floor(subject.position[0]), mth.floor(subject.position[1]), mth.floor(subject.position[2]) };
-                    if (!living or level.blocks.get(try level.state(at[0], at[1], at[2])).kind == .powder_snow) makeStuck(subject, Stuck.powder_snow.multiplier());
-                    collector.runBefore(.extinguish, .{ .melt_powder_snow = position });
-                    collector.apply(.freeze);
-                    collector.apply(.extinguish);
-                },
-                .honey_block => try honeySlide(host, subject, position),
-                // WaterlilyBlock.entityInside: a boat breaks it, and its drops fall.
-                .lily_pad => if (host.break_lily_pad) |breaks| try breaks(host.context, position),
-                // BubbleColumnBlock.entityInside acts only when precise.
-                .bubble_column => if (precise) {
-                    const above = try level.state(position[0], position[1] + 1, position[2]);
-                    const open = body.contextFreeBoxes(above, position[0], position[2]).count == 0 and game_data.physics.get(above).fluid == .none;
-                    const drag = entry.flags.drag;
-                    if (open) {
-                        if (host.above_bubble_column) |own| try own(host.context, drag, position) else aboveBubbleColumn(host.level_random, subject.velocity, drag);
-                    } else {
-                        subject.velocity[1] = if (drag) @max(-0.3, subject.velocity[1] - 0.03) else @min(0.7, subject.velocity[1] + 0.06);
-                        subject.fall_distance.* = 0;
-                    }
-                },
-                .lava_cauldron => {
-                    collector.apply(.lava_ignite);
-                    collector.runAfter(.lava_ignite, .lava_hurt);
-                },
-                .water_cauldron, .powder_snow_cauldron => {
-                    collector.runBefore(.extinguish, .{ .lower_cauldron = position });
-                    collector.apply(.extinguish);
-                },
-                else => {},
-            }
-        }
-
-        /// HoneyBlock.entityInside: a body falling down the side of a honey block slides slowly.
-        fn honeySlide(host: H, subject: Subject, position: [3]i32) !void {
-            if (subject.on_ground) return;
-            if (subject.position[1] > @as(f64, @floatFromInt(position[1])) + 0.9375 - 1.0e-7) return;
-            const velocity = subject.velocity;
-            const old_y = velocity[1] / @as(f64, @as(f32, 0.98)) + 0.08;
-            if (old_y >= -0.08) return;
-            const dx = @abs(@as(f64, @floatFromInt(position[0])) + 0.5 - subject.position[0]);
-            const dz = @abs(@as(f64, @floatFromInt(position[2])) + 0.5 - subject.position[2]);
-            const reach = 0.4375 + @as(f64, subject.width / 2.0);
-            if (!(dx + 1.0e-7 > reach or dz + 1.0e-7 > reach)) return;
-            const new_y = (-0.05 - 0.08) * @as(f64, @as(f32, 0.98));
-            if (old_y < -0.13) {
-                const scale = -0.05 / old_y;
-                velocity.* = .{ velocity[0] * scale, new_y, velocity[2] * scale };
-            } else {
-                velocity[1] = new_y;
-            }
-            subject.fall_distance.* = 0;
-            // HoneyBlock.doesEntityDoHoneyBlockSlideEffects: living bodies, among those that tick
-            // here.
-            const only = host.living orelse return;
-            if (host.level_random.nextIntBounded(5) == 0) host.play_sound(host.context, .honey_block_slide, 1, 1);
-            if (host.level_random.nextIntBounded(5) == 0) only.entity_event(host.context, 53);
+        /// BlockBehaviour.entityInside, for the blocks whose behaviour does something to what is inside
+        /// them. Precise when the body ends in the block or came a block or more.
+        fn entityInside(host: H, subject: Subject, state: u16, position: [3]i32, segment: *const Segment, collector: *Collector, precise: bool) !void {
+            const index = host.level.blocks.get(state).behaviour;
+            if (index == mob_blocks.no_behaviour) return;
+            const behaviour = &host.level.blocks.behaviours[index];
+            const acts = behaviour.inside orelse return;
+            var touch = touchOf(host, subject, state, position, segment.from, segment.to, precise, collector, index);
+            try acts(behaviour.context, &touch);
         }
 
         /// Entity.igniteForTicks, scaled for living bodies by burning_time as
@@ -712,13 +782,18 @@ fn Walk(comptime Context: type) type {
                     .lava_ignite => if (!try host.fire_immune(host.context)) try ignite(host, subject, 300),
                     .extinguish => subject.fire_ticks.* = 0,
                 },
-                .fire_hurt => |amount| _ = try host.hurt(host.context, .in_fire, amount),
+                .hurt => |queued| _ = try host.hurt(host.context, queued.type, queued.amount),
                 // Entity.lavaHurt, with its sound when it hurts.
                 .lava_hurt => if (!try host.fire_immune(host.context)) {
-                    if (try host.hurt(host.context, .lava, 4.0)) host.play_sound(host.context, .generic_burn, 0.4, 2.0 + host.random.nextFloat() * 0.4);
+                    if (try host.hurt(host.context, .lava, 4.0)) host.play_sound(host.context, "minecraft:entity.generic.burn", 0.4, 2.0 + host.random.nextFloat() * 0.4);
                 },
-                .melt_powder_snow => |position| if (try onFire(Context, host, subject.fire_ticks.*) and host.mob_griefing) try host.destroy_block(host.context, position),
-                .lower_cauldron => |position| if (try onFire(Context, host, subject.fire_ticks.*)) try host.lower_cauldron(host.context, position),
+                .block => |queued| {
+                    const behaviour = &host.level.blocks.behaviours[queued.behaviour];
+                    const position = queued.position;
+                    const state = try host.level.state(position[0], position[1], position[2]);
+                    var touch = touchOf(host, subject, state, position, subject.position, subject.position, false, null, queued.behaviour);
+                    try behaviour.deferred.?(behaviour.context, &touch);
+                },
             }
         }
     };
@@ -787,14 +862,6 @@ fn clipBox(box: Box, from: [3]f64, to: [3]f64) bool {
         if (enter > leave) return false;
     }
     return true;
-}
-
-/// The kinds entityInside does something for, lit or not.
-pub fn insideActs(kind: mob_blocks.Kind) bool {
-    return switch (kind) {
-        .cactus, .fire, .soul_fire, .campfire, .soul_campfire, .sweet_berry_bush, .cobweb, .powder_snow, .honey_block, .bubble_column, .lava_cauldron, .water_cauldron, .powder_snow_cauldron, .lily_pad => true,
-        else => false,
-    };
 }
 
 /// The 1.0E-5F vanilla shrinks boxes and clamps corners by, as a double.

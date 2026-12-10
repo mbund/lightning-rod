@@ -9,6 +9,7 @@ const game_data = @import("game_data");
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const state_names = @import("vanilla_content").state_names;
 const shape_classes = @import("shape_classes.zig");
+const block_effects = @import("block_effects.zig");
 
 const registry = game_data.registry;
 const assert = std.debug.assert;
@@ -74,22 +75,15 @@ pub const Kind = enum(u8) {
     bubble_column,
     magma_block,
     lava_cauldron,
-    water_cauldron,
-    powder_snow_cauldron,
     grass_block,
     ladder,
     scaffolding,
-    cobweb,
     slime_block,
     farmland,
     hay_block,
     turtle_egg,
     soul_sand,
     moving_piston,
-    fire,
-    soul_fire,
-    campfire,
-    soul_campfire,
 };
 
 pub const Facing = enum(u3) { none, north, south, west, east, up, down };
@@ -126,8 +120,13 @@ pub const Flags = packed struct(u32) {
     padding: u8 = 0,
 };
 
+/// A state whose block registered no behaviour.
+pub const no_behaviour: u8 = std.math.maxInt(u8);
+
 pub const State = struct {
     kind: Kind = .other,
+    /// The behaviour the block registered (`MobBlocks.register`), an index into `behaviours`.
+    behaviour: u8 = no_behaviour,
     facing: Facing = .none,
     flags: Flags = .{},
     path: PathType = .open,
@@ -163,6 +162,9 @@ pub const MobBlocks = struct {
     shaped: []u64,
     trapdoors: []bool,
     campfires: []bool,
+    /// What blocks do to bodies, as their plugins registered it, one for each block at most.
+    behaviours: [no_behaviour]block_effects.Behaviour = undefined,
+    behaviour_count: u8 = 0,
 
     pub fn init(allocator: std.mem.Allocator, block_definitions: *Blocks) !*MobBlocks {
         const self = try allocator.create(MobBlocks);
@@ -184,7 +186,6 @@ pub const MobBlocks = struct {
             mark.* = 0;
             if (entry.flags.large_shape) mark.* |= mark_large;
             if (game_data.physics.get(@intCast(state)).fluid != .none) mark.* |= mark_fluid;
-            if (@import("block_effects.zig").insideActs(entry.kind)) mark.* |= mark_inside;
             if (entry.kind == .scaffolding or entry.kind == .powder_snow) mark.* |= mark_contextual;
         }
         @memset(self.shaped, 0);
@@ -196,6 +197,31 @@ pub const MobBlocks = struct {
         try self.readTags();
         try block_definitions.registry.onChange(self, readTags);
         return self;
+    }
+
+    /// What a block does to the bodies that meet it, for each of its states. Its marks change with
+    /// it, so it comes before any section is marked. One behaviour may serve several blocks.
+    pub fn register(self: *MobBlocks, names: []const []const u8, behaviour: block_effects.Behaviour) !void {
+        if (self.behaviour_count == no_behaviour) return error.TooManyBlockBehaviours;
+        const index = self.behaviour_count;
+        for (names) |name| {
+            const block = state_names.block(name) orelse return error.UnknownBlock;
+            const info = registry.blocks[block];
+            for (@as(usize, @intCast(info.min_state))..@as(usize, @intCast(info.max_state)) + 1) |state| {
+                if (self.states[state].behaviour != no_behaviour) return error.DuplicateBlockBehaviour;
+            }
+        }
+        self.behaviours[index] = behaviour;
+        self.behaviour_count += 1;
+        for (names) |name| {
+            const block = state_names.block(name).?;
+            const info = registry.blocks[block];
+            for (@as(usize, @intCast(info.min_state))..@as(usize, @intCast(info.max_state)) + 1) |state| {
+                const entry = &self.states[state];
+                entry.behaviour = index;
+                if (behaviour.inside != null) self.marks[state] |= mark_inside;
+            }
+        }
     }
 
     pub fn get(self: *const MobBlocks, state: u16) State {
@@ -315,7 +341,7 @@ pub const MobBlocks = struct {
         }
     }
 
-    /// WalkNodeEvaluator.getPathTypeFromState.
+    /// WalkNodeEvaluator.getPathTypeFromState, which names its blocks itself whatever they do.
     fn pathType(entry: State, state: u16, trapdoor_tag: bool) PathType {
         const mob = game_data.physics.mobState(state);
         const fluid = game_data.physics.get(state).fluid;

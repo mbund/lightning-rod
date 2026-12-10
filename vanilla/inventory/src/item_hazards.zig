@@ -71,6 +71,7 @@ pub const Hazards = struct {
         levels: *Levels,
         block_edits: *BlockEdits,
         rain: *bodies.rain.Rain,
+        damage_types: *DamageTypes,
     };
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !Hazards {
@@ -143,7 +144,7 @@ pub const Hazards = struct {
     fn inTag(self: *Hazards, damage: DamageType, tag: []const u8) bool {
         const registry = self.deps.client.client.get("minecraft:damage_type") orelse return false;
         const found = registry.tags.find(tag) orelse return false;
-        const type_id = registry.id(DamageTypes.name(damage)) orelse return false;
+        const type_id = registry.id(self.deps.damage_types.name(damage)) orelse return false;
         return registry.tags.contains(found, type_id);
     }
 
@@ -200,7 +201,6 @@ fn hostOf(context: *const Context, level: *const bodies.body.Level) Host {
         .hurt = Answers.hurt,
         .play_sound = Answers.playSound,
         .destroy_block = Answers.destroyBlock,
-        .lower_cauldron = Answers.lowerCauldron,
     };
 }
 
@@ -235,20 +235,12 @@ const Answers = struct {
     fn hurt(context: *const Context, damage: DamageType, amount: f32) anyerror!bool {
         return context.hazards.hurt(context.subject, damage, amount);
     }
-    fn playSound(context: *const Context, sound: effects.Sound, volume: f32, pitch: f32) void {
+    fn playSound(context: *const Context, name: []const u8, volume: f32, pitch: f32) void {
         const subject = context.subject;
         const hazards = context.hazards;
-        const name = switch (sound) {
-            .generic_burn => "minecraft:entity.generic.burn",
-            .generic_extinguish_fire => "minecraft:entity.generic.extinguish_fire",
-            .honey_block_slide => "minecraft:block.honey_block.slide",
-        };
         hazards.sounds.sound(subject.world, .{ .x = subject.position[0], .y = subject.position[1], .z = subject.position[2] }, name, .neutral, volume, pitch, @bitCast(hazards.sound_seeds.next()), null);
     }
     fn destroyBlock(context: *const Context, position: [3]i32) anyerror!void {
         return context.hazards.deps.block_edits.destroyBlock(context.subject.world, position);
-    }
-    fn lowerCauldron(context: *const Context, position: [3]i32) anyerror!void {
-        return context.hazards.deps.block_edits.lowerCauldron(context.subject.world, position);
     }
 };

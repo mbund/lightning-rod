@@ -119,7 +119,7 @@ const Fixture = struct {
         const loaded = try test_levels.worldBlocks(allocator, gameplay_definitions.blocks, terrain, dimensions);
         // Without recipes, drops or held items: food on campfires is in menu_test.
         const containers = try Containers.init(allocator, .{}, .{ .players = players, .domains = undefined, .player_states = player_states, .inventory = menus, .inventories = ownership, .world_blocks = loaded, .dropped = undefined, .levels = undefined, .sessions = service, .packets = encoding });
-        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .blocks = gameplay_definitions.blocks, .players = players, .player_states = player_states, .containers = containers, .campfire_recipes = undefined, .inventory = menus, .inventories = ownership, .held_items = undefined, .storage = try store.openSpace(Campfires.id), .record_workspaces = workspaces });
+        _ = try Campfires.init(allocator, .{ .actions = actions, .world_blocks = loaded, .blocks = gameplay_definitions.blocks, .levels = try test_levels.levelsOver(allocator, gameplay_definitions.blocks, terrain, dimensions, loaded), .damage_types = try test_levels.damageTypes(allocator, gameplay_definitions.client), .players = players, .player_states = player_states, .containers = containers, .campfire_recipes = undefined, .inventory = menus, .inventories = ownership, .held_items = undefined, .storage = try store.openSpace(Campfires.id), .record_workspaces = workspaces });
         _ = try SignEntities.init(allocator, .{ .blocks = gameplay_definitions.blocks });
         const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = 24 }, .{
             .metrics = registry,

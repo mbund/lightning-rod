@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const module = b.addModule("vanilla_campfires", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
-    inline for (.{ "game_data", "lightning_rod", "inventories", "world_blocks", "players", "storage", "records", "vanilla_items", "vanilla_player", "vanilla_inventory", "vanilla_blocks", "vanilla_content", "vanilla_crafting", "vanilla_containers" }) |name|
+    inline for (.{ "game_data", "lightning_rod", "inventories", "world_blocks", "players", "storage", "records", "vanilla_items", "vanilla_player", "vanilla_inventory", "vanilla_blocks", "vanilla_content", "vanilla_crafting", "vanilla_containers", "vanilla_bodies" }) |name|
         module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
 
     // Standalone development selects every supported release, as vanilla_containers does.

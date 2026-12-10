@@ -614,7 +614,6 @@ pub const Boats = struct {
             .sound = sound,
             .destroy_block = destroyBlock,
             .break_block = breakBlock,
-            .lower_cauldron = lowerCauldron,
             .eject = ejectTicking,
             .level_random = self.deps.mobs.levelRandom(),
             .mob_griefing = self.deps.mobs.mobGriefing(),
@@ -628,15 +627,9 @@ pub const Boats = struct {
         return self.hurt(self.ticking.?.slot, amount, .world);
     }
 
-    fn sound(context: *anyopaque, kind: boat_module.Sound, volume: f32, pitch: f32) void {
+    fn sound(context: *anyopaque, name: []const u8, volume: f32, pitch: f32) void {
         const self: *Boats = @ptrCast(@alignCast(context));
         const state = self.deps.entities.body(self.ticking.?.slot).?;
-        const name = switch (kind) {
-            .generic_splash => "minecraft:entity.generic.splash",
-            .generic_burn => "minecraft:entity.generic.burn",
-            .generic_extinguish_fire => "minecraft:entity.generic.extinguish_fire",
-            .honey_block_slide => "minecraft:block.honey_block.slide",
-        };
         const mobs = self.deps.mobs;
         mobs.effects.sound(state.world, .{ .x = state.position[0], .y = state.position[1], .z = state.position[2] }, name, .neutral, volume, pitch, @bitCast(mobs.sound_seeds.next()), null);
     }
@@ -656,11 +649,6 @@ pub const Boats = struct {
         const self: *Boats = @ptrCast(@alignCast(context));
         try self.eject(self.ticking.?.slot);
         self.steering.steered = false;
-    }
-
-    fn lowerCauldron(context: *anyopaque, world: u32, position: [3]i32) anyerror!void {
-        const self: *Boats = @ptrCast(@alignCast(context));
-        return self.deps.mobs.deps.block_edits.lowerCauldron(world, position);
     }
 
     // Riding.

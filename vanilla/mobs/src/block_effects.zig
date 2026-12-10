@@ -5,7 +5,6 @@ const bodies = @import("vanilla_bodies");
 const living_body = @import("living.zig");
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
-const MobSound = @import("mobs.zig").Sound;
 
 const generic = bodies.block_effects;
 const Mob = mob_state.Mob;
@@ -64,8 +63,7 @@ fn hostOf(context: *const Context, level: *const bodies.body.Level) Host {
         .hurt = hurt,
         .play_sound = playSound,
         .destroy_block = destroyBlock,
-        .lower_cauldron = lowerCauldron,
-        .living = .{ .crack_turtle_egg = crackTurtleEgg, .entity_event = entityEvent, .burning_time = burningTime },
+        .living = .{ .entity_event = entityEvent, .burning_time = burningTime },
     };
 }
 
@@ -85,23 +83,12 @@ fn hurt(context: *const Context, damage: mob_state.DamageType, amount: f32) anye
     return context.mobs.hurt(context.mob, .{ .type = damage }, amount);
 }
 
-fn playSound(context: *const Context, sound: generic.Sound, volume: f32, pitch: f32) void {
-    const kind: MobSound = switch (sound) {
-        inline else => |tag| @field(MobSound, @tagName(tag)),
-    };
-    context.mobs.playSound(context.mob, kind, volume, pitch);
+fn playSound(context: *const Context, name: []const u8, volume: f32, pitch: f32) void {
+    context.mobs.playNamed(context.mob, name, volume, pitch);
 }
 
 fn destroyBlock(context: *const Context, position: [3]i32) anyerror!void {
     return context.mobs.deps.block_edits.destroyBlock(context.mob.motion.world, position);
-}
-
-fn lowerCauldron(context: *const Context, position: [3]i32) anyerror!void {
-    return context.mobs.deps.block_edits.lowerCauldron(context.mob.motion.world, position);
-}
-
-fn crackTurtleEgg(context: *const Context, position: [3]i32, state: u16) anyerror!void {
-    return context.mobs.deps.block_edits.crackTurtleEgg(context.mob.motion.world, position, state);
 }
 
 fn entityEvent(context: *const Context, event: u8) void {

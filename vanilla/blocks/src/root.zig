@@ -8,6 +8,7 @@ pub const buckets = @import("buckets.zig");
 pub const tool_actions = @import("tool_actions.zig");
 pub const cake = @import("cake.zig");
 pub const candles = @import("candles.zig");
+pub const block_behaviours = @import("block_behaviours.zig");
 pub const signs = @import("signs.zig");
 pub const sign_text = @import("sign_text.zig");
 pub const direction = @import("direction.zig");

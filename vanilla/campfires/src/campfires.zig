@@ -21,6 +21,10 @@ const storage = @import("storage");
 const records = @import("records");
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const Blocks = @import("vanilla_content").blocks.Blocks;
+const Levels = @import("vanilla_bodies").levels.Levels;
+const Touch = @import("vanilla_bodies").block_effects.Touch;
+const DamageType = @import("vanilla_bodies").damage_types.DamageType;
+const DamageTypes = @import("vanilla_bodies").damage_types.DamageTypes;
 const CampfireRecipes = @import("campfire_recipes.zig").CampfireRecipes;
 const containers = @import("vanilla_containers").containers;
 const Containers = containers.Containers;
@@ -194,6 +198,8 @@ pub const Campfires = struct {
         player_states: *PlayerStates,
         containers: *Containers,
         blocks: *Blocks,
+        levels: *Levels,
+        damage_types: *DamageTypes,
         campfire_recipes: *CampfireRecipes,
         inventory: *PlayerInventory,
         inventories: *inventories.Inventories,
@@ -208,6 +214,8 @@ pub const Campfires = struct {
     hay_block: u16,
     /// Campfires with food, by place.
     table: records.Table,
+    /// What a lit campfire deals what is inside it.
+    damage: DamageType,
 
     pub fn allocate(allocator: std.mem.Allocator, deps: Dependencies) !*Campfires {
         const self = try allocator.create(Campfires);
@@ -217,8 +225,10 @@ pub const Campfires = struct {
             .layout = try .init(),
             .hay_block = game_data.registry.block_state_to_block[@intCast(game_data.registry.blockStateId("minecraft:hay_block[axis=y]").?)],
             .table = .{ .space = deps.storage, .root_offset = 8, .resources = deps.record_workspaces.resources },
+            .damage = try deps.damage_types.register("minecraft:campfire"),
         };
         try deps.blocks.registerEntityData("minecraft:campfire", data_max);
+        try deps.levels.registerBlocks(&.{ "minecraft:campfire", "minecraft:soul_campfire" }, .{ .context = self, .inside = inside });
         self.kind = try deps.containers.register(.{
             .name = id,
             .context = self,
@@ -232,6 +242,15 @@ pub const Campfires = struct {
             }
         }
         return self;
+    }
+
+    /// CampfireBlock.entityInside: a lit campfire burns living bodies, a soul campfire twice as hard.
+    fn inside(context: *anyopaque, touch: *Touch) anyerror!void {
+        const self: *Campfires = @ptrCast(@alignCast(context));
+        if (!touch.living) return;
+        const kind = self.layout.kindOf(touch.state) orelse return;
+        if (!self.layout.propertiesOf(touch.state).lit) return;
+        _ = try touch.hurt(self.damage, if (kind == .soul_campfire) 2.0 else 1.0);
     }
 
     /// Campfires with food tick again where they were, in the order their records come back.

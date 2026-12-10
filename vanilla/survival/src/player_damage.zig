@@ -330,7 +330,7 @@ pub const PlayerDamage = struct {
     fn inDamageTag(self: *PlayerDamage, damage_type: DamageType, tag: []const u8) !bool {
         const registry = self.deps.client.client.get("minecraft:damage_type") orelse return error.MissingDamageRegistry;
         const found = registry.tags.find(tag) orelse return false;
-        return registry.tags.contains(found, registry.id(DamageTypes.name(damage_type)) orelse return false);
+        return registry.tags.contains(found, registry.id(self.deps.damage_types.name(damage_type)) orelse return false);
     }
 
     /// Player.isInvulnerableTo, the ability to be harmed, and the pvp rule.
@@ -390,7 +390,7 @@ pub const PlayerDamage = struct {
         if (flags.bypasses_enchantments) return amount;
         const player = &self.deps.players.records[slot];
         const registry = self.deps.client.client.get("minecraft:damage_type") orelse return error.MissingDamageRegistry;
-        const type_id = registry.id(DamageTypes.name(source.type)) orelse return error.UnknownDamageType;
+        const type_id = registry.id(self.deps.damage_types.name(source.type)) orelse return error.UnknownDamageType;
         var protection: f32 = 0;
         for (armor_slots) |index| {
             const stack = (try self.deps.inventories.get(.{ .owner = player.uuid, .index = index })).stack orelse continue;

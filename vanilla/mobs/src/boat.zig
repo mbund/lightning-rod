@@ -81,8 +81,6 @@ pub const Boat = struct {
 };
 
 /// The sounds a boat's tick makes.
-pub const Sound = enum { generic_splash, generic_burn, generic_extinguish_fire, honey_block_slide };
-
 /// What a boat ticks against besides the blocks, answered by whoever keeps it.
 pub const Around = struct {
     context: *anyopaque,
@@ -91,11 +89,11 @@ pub const Around = struct {
     /// VehicleEntity.hurtServer, for what blocks and fire do to the boat, whose kind of damage
     /// counts for nothing: whether it took the damage.
     hurt: *const fn (context: *anyopaque, amount: f32) anyerror!bool,
-    sound: *const fn (context: *anyopaque, sound: Sound, volume: f32, pitch: f32) void,
+    /// Entity.playSound of a sound event by name.
+    sound: *const fn (context: *anyopaque, name: []const u8, volume: f32, pitch: f32) void,
     /// What blocks change, through the game's rules: Level.destroyBlock without drops, and with them.
     destroy_block: *const fn (context: *anyopaque, world: u32, position: [3]i32) anyerror!void,
     break_block: *const fn (context: *anyopaque, world: u32, position: [3]i32) anyerror!void,
-    lower_cauldron: *const fn (context: *anyopaque, world: u32, position: [3]i32) anyerror!void,
     /// Entity.ejectPassengers, which may leave the boat its own to move.
     eject: *const fn (context: *anyopaque) anyerror!void,
     level_random: *JavaRandom,
@@ -313,7 +311,7 @@ fn splash(around: Around, state: *const entities.State, boat: *Boat) void {
     const velocity = state.velocity;
     const strength: f32 = @min(1.0, @as(f32, @floatCast(@sqrt(velocity[0] * velocity[0] * @as(f64, @as(f32, 0.2)) + velocity[1] * velocity[1] + velocity[2] * velocity[2] * @as(f64, @as(f32, 0.2))))) * 0.2);
     const pitch = 1.0 + (boat.random.nextFloat() - boat.random.nextFloat()) * 0.4;
-    around.sound(around.context, .generic_splash, strength, pitch);
+    around.sound(around.context, "minecraft:entity.generic.splash", strength, pitch);
     const count = 1.0 + box_width * 20.0;
     var index: f32 = 0;
     while (index < count) : (index += 1) {
@@ -518,9 +516,8 @@ fn effectsHost(context: *const EffectsContext, scratch: *Scratch) EffectsHost {
         .hurt = EffectsAnswers.hurt,
         .play_sound = EffectsAnswers.playSound,
         .destroy_block = EffectsAnswers.destroyBlock,
-        .lower_cauldron = EffectsAnswers.lowerCauldron,
         .above_bubble_column = EffectsAnswers.aboveBubbleColumn,
-        .break_lily_pad = EffectsAnswers.breakLilyPad,
+        .break_block = EffectsAnswers.breakBlock,
     };
 }
 
@@ -538,19 +535,13 @@ const EffectsAnswers = struct {
     fn hurt(context: *const EffectsContext, _: bodies.damage_types.DamageType, amount: f32) anyerror!bool {
         return context.around.hurt(context.around.context, amount);
     }
-    fn playSound(context: *const EffectsContext, sound: block_effects.Sound, volume: f32, pitch: f32) void {
-        const kind: Sound = switch (sound) {
-            inline else => |tag| @field(Sound, @tagName(tag)),
-        };
-        context.around.sound(context.around.context, kind, volume, pitch);
+    fn playSound(context: *const EffectsContext, name: []const u8, volume: f32, pitch: f32) void {
+        context.around.sound(context.around.context, name, volume, pitch);
     }
     fn destroyBlock(context: *const EffectsContext, position: [3]i32) anyerror!void {
         return context.around.destroy_block(context.around.context, context.level.world, position);
     }
-    fn lowerCauldron(context: *const EffectsContext, position: [3]i32) anyerror!void {
-        return context.around.lower_cauldron(context.around.context, context.level.world, position);
-    }
-    fn breakLilyPad(context: *const EffectsContext, position: [3]i32) anyerror!void {
+    fn breakBlock(context: *const EffectsContext, position: [3]i32) anyerror!void {
         return context.around.break_block(context.around.context, context.level.world, position);
     }
     fn aboveBubbleColumn(context: *const EffectsContext, drag: bool, _: [3]i32) anyerror!void {

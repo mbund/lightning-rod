@@ -19,6 +19,7 @@ const state_names = @import("vanilla_content").state_names;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const difficulty = @import("vanilla_difficulty");
 const Rain = @import("vanilla_bodies").rain.Rain;
+const Touch = @import("vanilla_bodies").block_effects.Touch;
 
 const assert = std.debug.assert;
 const registry = game_data.registry;
@@ -45,6 +46,8 @@ const directions = [6][3]i32{ .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 
 /// down, up.
 const sturdy_up: u8 = 1 << 5;
 const age_max = 15;
+/// Soul fire's one state, which burns bodies harder.
+var soul_fire_state: u16 = undefined;
 
 /// Fire's states by age and faces, and the age of each, read from the state names once.
 pub const States = struct {
@@ -207,7 +210,21 @@ pub const Fire = struct {
             if (deps.block_definitions.get(@intCast(index)).fluid == .lava) deps.random_ticks.include(lava, @intCast(index));
         }
         try deps.random_ticks.register(.{ .selected = lava }, .init(Fire, self, lavaRandomTick));
+        try registerBodies(deps.levels);
         return self;
+    }
+
+    /// What fire does to the bodies inside it, which fixtures without fire's ticks register too.
+    pub fn registerBodies(levels: *Levels) !void {
+        soul_fire_state = state_names.id("minecraft:soul_fire") orelse return error.UnknownBlockState;
+        try levels.registerBlocks(&.{ "minecraft:fire", "minecraft:soul_fire" }, .{ .context = &soul_fire_state, .inside = inside });
+    }
+
+    /// BaseFireBlock.entityInside: it sets alight, then burns, soul fire twice as hard.
+    fn inside(context: *anyopaque, touch: *Touch) anyerror!void {
+        const soul: *const u16 = @ptrCast(@alignCast(context));
+        touch.apply(.fire_ignite);
+        touch.hurtAfter(.fire_ignite, .in_fire, if (touch.state == soul.*) 2.0 else 1.0);
     }
 
     /// Startup only: what a block does as it burns away, for its states.

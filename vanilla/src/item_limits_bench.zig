@@ -94,7 +94,7 @@ pub fn benchmark() !void {
         try players.initIndexes(allocator);
         const domains = try Domains.init(allocator, .{}, .{ .players = &players });
         const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
-        const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players), .rain = try test_levels.dryRain(allocator) });
+        const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players), .rain = try test_levels.dryRain(allocator), .damage_types = try test_levels.damageTypes(allocator, gameplay_definitions.client) });
 
         try players.rebuildIndexes();
 

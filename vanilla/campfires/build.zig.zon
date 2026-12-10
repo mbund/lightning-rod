@@ -18,6 +18,7 @@
         .vanilla_content = .{ .path = "../content" },
         .vanilla_crafting = .{ .path = "../crafting" },
         .vanilla_containers = .{ .path = "../containers" },
+        .vanilla_bodies = .{ .path = "../bodies" },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },
         .protocols = .{ .path = "../../protocols", .lazy = true },
     },

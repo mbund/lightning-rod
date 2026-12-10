@@ -1508,7 +1508,7 @@ pub const Mobs = struct {
     /// wears, in EquipmentSlot's order, against a type of damage.
     pub fn damageProtection(self: *Mobs, mob: Mob, damage_type: mob_state.DamageType) !f32 {
         const registry = self.deps.client.client.get("minecraft:damage_type") orelse return error.MissingDamageRegistry;
-        const type_id = registry.id(damage_types.DamageTypes.name(damage_type)) orelse return error.UnknownDamageType;
+        const type_id = registry.id(self.deps.damage_types.name(damage_type)) orelse return error.UnknownDamageType;
         var protection: f32 = 0;
         for (mob.gear.kinds, 0..) |kind, at| {
             if (kind == 0) continue;

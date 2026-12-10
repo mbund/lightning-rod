@@ -84,7 +84,6 @@ pub const Hook = struct {
             .hurt = hurt,
             .play_sound = playSound,
             .destroy_block = destroyBlock,
-            .lower_cauldron = lowerCauldron,
         };
         const movement: effects.Movement = .{ .from = from, .to = body.position, .original = original };
         _ = try effects.apply(*const Context, &host, .{
@@ -129,13 +128,8 @@ fn hurt(context: *const Context, _: bodies.damage_types.DamageType, amount: f32)
     return true;
 }
 
-fn playSound(context: *const Context, sound: effects.Sound, volume: f32, pitch: f32) void {
+fn playSound(context: *const Context, name: []const u8, volume: f32, pitch: f32) void {
     const hazards = context.hazards;
-    const name = switch (sound) {
-        .generic_burn => "minecraft:entity.generic.burn",
-        .generic_extinguish_fire => "minecraft:entity.generic.extinguish_fire",
-        .honey_block_slide => "minecraft:block.honey_block.slide",
-    };
     const at = context.position;
     // ExperienceOrb.getSoundSource.
     hazards.sounds.sound(context.subject.world, .{ .x = at[0], .y = at[1], .z = at[2] }, name, .ambient, volume, pitch, @bitCast(hazards.sound_seeds.next()), null);
@@ -143,8 +137,4 @@ fn playSound(context: *const Context, sound: effects.Sound, volume: f32, pitch: 
 
 fn destroyBlock(context: *const Context, position: [3]i32) anyerror!void {
     return context.hazards.block_edits.destroyBlock(context.subject.world, position);
-}
-
-fn lowerCauldron(context: *const Context, position: [3]i32) anyerror!void {
-    return context.hazards.block_edits.lowerCauldron(context.subject.world, position);
 }

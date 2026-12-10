@@ -16,12 +16,35 @@ const Weather = @import("vanilla_world").weather.Weather;
 const Domains = @import("domains").domains.Domains;
 const Players = @import("players").players.Players;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+const DamageTypes = @import("vanilla_bodies").damage_types.DamageTypes;
+const MobBlocks = @import("vanilla_bodies").mob_blocks.MobBlocks;
+const BlockBehaviours = @import("vanilla_blocks").block_behaviours.BlockBehaviours;
+const Fire = @import("vanilla_blocks").fire.Fire;
+const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 
 pub fn itemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*ItemPhysics {
+    return itemPhysicsOver(allocator, blocks, terrain, dimensions, null);
+}
+
+/// Item physics over levels whose blocks act on bodies as vanilla's (`bodyBlocks`), registered
+/// before the first column comes in.
+pub fn actingItemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds, client: *ClientRegistries, players: *Players) !*ItemPhysics {
+    return itemPhysicsOver(allocator, blocks, terrain, dimensions, .{ .client = client, .players = players });
+}
+
+const Acting = struct { client: *ClientRegistries, players: *Players };
+
+fn itemPhysicsOver(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds, acting: ?Acting) !*ItemPhysics {
     const loaded = try worldBlocks(allocator, blocks, terrain, dimensions);
-    const levels = try Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks, .level_random = try LevelRandom.init(allocator, .{}) });
+    const levels = try levelsOver(allocator, blocks, terrain, dimensions, loaded);
+    if (acting) |with| try bodyBlocks(allocator, levels, with.client, with.players);
     try bringIn(loaded, dimensions.entries[0].id, 0);
     return ItemPhysics.init(allocator, .{ .blocks = blocks, .levels = levels });
+}
+
+/// The world as bodies read it, over the blocks `loaded` keeps.
+pub fn levelsOver(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds, loaded: *WorldBlocks) !*Levels {
+    return Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks, .level_random = try LevelRandom.init(allocator, .{}) });
 }
 
 /// Block entities keep what clients are sent of them, as the kinds registered on `blocks` bound it.
@@ -69,4 +92,24 @@ pub fn dryRain(allocator: std.mem.Allocator) !*Rain {
     const rain = try allocator.create(Rain);
     rain.* = .{ .config = .{}, .deps = .{ .weather = weather, .lighting = undefined, .client = undefined }, .climate = .init() };
     return rain;
+}
+
+/// The damage types bodies take, read from the client registries `client` has.
+pub fn damageTypes(allocator: std.mem.Allocator, client: *ClientRegistries) !*DamageTypes {
+    return DamageTypes.init(allocator, .{ .client = client });
+}
+
+/// What vanilla's blocks do to the bodies that meet them, fire's among them, registered on
+/// `levels` before the blocks are placed. It reads damage types of `client`.
+pub fn bodyBlocks(allocator: std.mem.Allocator, levels: *Levels, client: *ClientRegistries, players: *Players) !void {
+    const edits = try BlockEdits.init(allocator, .{ .world_blocks = levels.deps.world_blocks, .players = players, .levels = levels });
+    _ = try BlockBehaviours.init(allocator, .{ .levels = levels, .damage_types = try damageTypes(allocator, client), .block_edits = edits });
+    try Fire.registerBodies(levels);
+}
+
+/// What vanilla's blocks without plugins of their own do to bodies, on mob blocks read without
+/// levels. Their edits go nowhere a test reads.
+pub fn behaviourBlocks(allocator: std.mem.Allocator, blocks: *MobBlocks, client: *ClientRegistries) !void {
+    const behaviours = try BlockBehaviours.create(allocator, .{ .levels = undefined, .damage_types = try damageTypes(allocator, client), .block_edits = undefined });
+    for (behaviours.entries()) |entry| try blocks.register(entry.names, entry.behaviour);
 }

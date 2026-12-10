@@ -66,6 +66,16 @@ pub const Levels = struct {
     }
 
     /// The world as a body in it reads it.
+    /// What blocks do to the bodies that meet them, by block name, which their plugins register
+    /// before a section in memory holds them: the sections' marks follow it.
+    pub fn registerBlocks(self: *Levels, names: []const []const u8, behaviour: @import("block_effects.zig").Behaviour) !void {
+        for (names) |name| {
+            const block = game_data.registry.blocks[@import("vanilla_content").state_names.block(name) orelse return error.UnknownBlock];
+            if (self.deps.world_blocks.holdsAny(@intCast(block.min_state), @intCast(block.max_state))) return error.BlockBehaviourTooLate;
+        }
+        try self.blocks.register(names, behaviour);
+    }
+
     pub fn level(self: *Levels, world: u32) body.Level {
         const definition = self.deps.worlds.get(world).?;
         return .{

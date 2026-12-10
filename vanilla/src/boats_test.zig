@@ -5,6 +5,7 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const defaults = @import("vanilla_definitions").defaults;
+const test_levels = @import("test_levels.zig");
 const mobs = @import("vanilla_mobs");
 const entities = @import("entities");
 
@@ -94,7 +95,7 @@ const Quiet = struct {
     terrain: *Terrain,
 
     fn around(self: *Quiet) boat_module.Around {
-        return .{ .context = self, .slot = body.no_slot, .hurt = hurt, .sound = sound, .destroy_block = change, .break_block = breakBlock, .lower_cauldron = change, .eject = eject, .level_random = &self.level_random, .rain = null };
+        return .{ .context = self, .slot = body.no_slot, .hurt = hurt, .sound = sound, .destroy_block = change, .break_block = breakBlock, .eject = eject, .level_random = &self.level_random, .rain = null };
     }
     fn breakBlock(context: *anyopaque, _: u32, position: [3]i32) anyerror!void {
         const self: *Quiet = @ptrCast(@alignCast(context));
@@ -103,7 +104,7 @@ const Quiet = struct {
     fn hurt(_: *anyopaque, _: f32) anyerror!bool {
         return error.UnexpectedHurt;
     }
-    fn sound(_: *anyopaque, _: boat_module.Sound, _: f32, _: f32) void {}
+    fn sound(_: *anyopaque, _: []const u8, _: f32, _: f32) void {}
     fn eject(_: *anyopaque) anyerror!void {}
     fn change(_: *anyopaque, _: u32, _: [3]i32) anyerror!void {
         return error.UnexpectedEdit;
@@ -134,6 +135,7 @@ test "boats float, drift and slide as vanilla's on random terrain" {
     const allocator = arena.allocator();
     const deps = try defaults.prepare(allocator);
     const blocks = try mob_blocks.MobBlocks.init(allocator, deps.blocks);
+    try test_levels.behaviourBlocks(allocator, blocks, deps.client);
     var terrain = try Terrain.init(allocator);
     var colliders: body.Colliders = try .initAlone(allocator);
     const scratch = try allocator.create(boat_module.Scratch);

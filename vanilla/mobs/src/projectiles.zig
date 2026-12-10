@@ -2198,7 +2198,6 @@ pub const Projectiles = struct {
             .hurt = EffectsAnswers.hurt,
             .play_sound = EffectsAnswers.playSound,
             .destroy_block = EffectsAnswers.destroyBlock,
-            .lower_cauldron = EffectsAnswers.lowerCauldron,
         };
         // What an arrow never reads: how far it fell, how stuck and frozen it is.
         var fall_distance: f64 = 0;
@@ -2243,19 +2242,11 @@ pub const Projectiles = struct {
         fn hurt(_: *const EffectsContext, _: @import("vanilla_bodies").damage_types.DamageType, _: f32) anyerror!bool {
             return false;
         }
-        fn playSound(at: *const EffectsContext, made: block_effects.Sound, volume: f32, pitch: f32) void {
-            const name = switch (made) {
-                .generic_burn => "minecraft:entity.generic.burn",
-                .generic_extinguish_fire => "minecraft:entity.generic.extinguish_fire",
-                .honey_block_slide => "minecraft:block.honey_block.slide",
-            };
+        fn playSound(at: *const EffectsContext, name: []const u8, volume: f32, pitch: f32) void {
             at.projectiles.sound(at.projectile, name, volume, pitch);
         }
         fn destroyBlock(at: *const EffectsContext, position: [3]i32) anyerror!void {
             return at.projectiles.deps.mobs.deps.block_edits.destroyBlock(at.level.world, position);
-        }
-        fn lowerCauldron(at: *const EffectsContext, position: [3]i32) anyerror!void {
-            return at.projectiles.deps.mobs.deps.block_edits.lowerCauldron(at.level.world, position);
         }
     };
 

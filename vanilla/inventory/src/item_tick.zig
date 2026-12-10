@@ -23,6 +23,7 @@ const Classes = replication.models.Classes;
 
 const Level = @import("vanilla_bodies").body.Level;
 const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
+const DamageTypes = @import("vanilla_bodies").damage_types.DamageTypes;
 const Rain = @import("vanilla_bodies").rain.Rain;
 const assert = std.debug.assert;
 
@@ -50,6 +51,7 @@ pub const ItemTick = struct {
         client: *ClientRegistries,
         block_edits: *BlockEdits,
         rain: *Rain,
+        damage_types: *DamageTypes,
     };
 
     deps: Dependencies,
@@ -85,6 +87,7 @@ pub const ItemTick = struct {
                 .levels = deps.physics.deps.levels,
                 .block_edits = deps.block_edits,
                 .rain = deps.rain,
+                .damage_types = deps.damage_types,
             }),
             .nearby = try allocator.alloc(entities.space.Entry, 1024),
             .random = .init(config.seed),

@@ -81,6 +81,7 @@ pub const PlayerDeath = @import("vanilla_survival").player_death.PlayerDeath;
 pub const StatusEffects = @import("vanilla_survival").status_effects.StatusEffects;
 pub const EffectCommands = @import("vanilla_survival").effect_commands.EffectCommands;
 pub const DamageTypes = @import("vanilla_bodies").damage_types.DamageTypes;
+pub const BlockBehaviours = @import("vanilla_blocks").block_behaviours.BlockBehaviours;
 pub const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 pub const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 pub const definitions = @import("vanilla_definitions").defaults.definitions;
@@ -272,12 +273,16 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Lore, Lore.Configuration{}),
     // How bodies meet each other, which every kind that moves asks.
     lightning_rod.plugin.configured(EntityCollisions, .{}),
+    // The damage every kind of body takes, which blocks register theirs with.
+    lightning_rod.plugin.configured(DamageTypes, .{}),
     // The world as bodies read it, which every kind that moves reads through.
     lightning_rod.plugin.configured(Levels, Levels.Configuration{}),
     // A player's move is checked against the world as the bodies read it.
     lightning_rod.plugin.configured(PlayerMoves, .{}),
     // What bodies do to the blocks they meet.
     lightning_rod.plugin.configured(BlockEdits, .{}),
+    // What blocks without a plugin of their own do to bodies, before any section is in memory.
+    lightning_rod.plugin.configured(BlockBehaviours, .{}),
     lightning_rod.plugin.configured(ItemEntities, ItemEntities.Configuration{}),
     lightning_rod.plugin.configured(ItemPhysics, ItemPhysics.Configuration{}),
     lightning_rod.plugin.configured(ItemMerging, ItemMerging.Configuration{}),
@@ -307,7 +312,6 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Streaming, Streaming.Configuration{}),
     lightning_rod.plugin.configured(Tracking, Tracking.Configuration{}),
     lightning_rod.plugin.configured(Replication, Replication.Configuration{}),
-    lightning_rod.plugin.configured(DamageTypes, .{}),
     lightning_rod.plugin.configured(PlayerDamage, .{}),
     lightning_rod.plugin.configured(FallDamage, .{}),
     // What blocks do to players, after Entity.baseTick has burned them.

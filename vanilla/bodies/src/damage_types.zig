@@ -4,10 +4,13 @@
 const std = @import("std");
 const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 const custom_data = @import("vanilla_content").custom_data;
+const Registry = @import("vanilla_content").content_registries.Registries.Registry;
 
 const assert = std.debug.assert;
 
-/// The damage types the server deals, by their names in the damage_type registry.
+/// The damage types the server deals, by their names in the damage_type registry: those named
+/// here, which every kind of body may take, and those a plugin registers for what it deals
+/// (`DamageTypes.register`).
 pub const DamageType = enum(u8) {
     generic,
     fall,
@@ -15,11 +18,7 @@ pub const DamageType = enum(u8) {
     drown,
     on_fire,
     in_fire,
-    campfire,
     lava,
-    hot_floor,
-    cactus,
-    sweet_berry_bush,
     cramming,
     freeze,
     player_attack,
@@ -38,6 +37,7 @@ pub const DamageType = enum(u8) {
     explosion,
     player_explosion,
     wither,
+    _,
 };
 
 /// DeathMessageType: how a death by the type is told.
@@ -102,7 +102,9 @@ pub const Flags = packed struct(u16) {
     padding: u2 = 0,
 };
 
-const count = @typeInfo(DamageType).@"enum".field_names.len;
+/// The types a DamageType can name.
+const types_max = std.math.maxInt(u8) + 1;
+const named = @typeInfo(DamageType).@"enum".field_names.len;
 
 pub const DamageTypes = struct {
     pub const id = "minecraft:damage_types";
@@ -110,14 +112,18 @@ pub const DamageTypes = struct {
     pub const Dependencies = struct { client: *ClientRegistries };
 
     deps: Dependencies,
-    flags: [count]Flags,
-    entries: [count]Entry,
+    flags: [types_max]Flags,
+    entries: [types_max]Entry,
     /// Ids in the registry players were sent, as damage packets name types.
-    ids: [count]i32,
+    ids: [types_max]i32,
+    /// By type, its name in the damage_type registry.
+    names: [types_max][]const u8,
+    count: u16,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*DamageTypes {
         const self = try allocator.create(DamageTypes);
-        self.* = .{ .deps = deps, .flags = @splat(.{}), .entries = @splat(.{}), .ids = @splat(0) };
+        self.* = .{ .deps = deps, .flags = @splat(.{}), .entries = @splat(.{}), .ids = @splat(0), .names = undefined, .count = named };
+        inline for (@typeInfo(DamageType).@"enum".field_names, 0..) |field, index| self.names[index] = "minecraft:" ++ field;
         try self.read();
         try deps.client.registry.onChange(self, read);
         return self;
@@ -135,10 +141,23 @@ pub const DamageTypes = struct {
         return self.ids[@backingInt(damage_type)];
     }
 
-    pub fn name(damage_type: DamageType) []const u8 {
-        return switch (damage_type) {
-            inline else => |tag| "minecraft:" ++ @tagName(tag),
-        };
+    pub fn name(self: *const DamageTypes, damage_type: DamageType) []const u8 {
+        assert(@backingInt(damage_type) < self.count);
+        return self.names[@backingInt(damage_type)];
+    }
+
+    /// A type a plugin deals, by its name in the damage_type registry, the same type for the same
+    /// name however often it is asked.
+    pub fn register(self: *DamageTypes, type_name: []const u8) !DamageType {
+        for (self.names[0..self.count], 0..) |known, index| {
+            if (std.mem.eql(u8, known, type_name)) return @fromBackingInt(@intCast(index));
+        }
+        if (self.count == types_max) return error.TooManyDamageTypes;
+        const index = self.count;
+        self.names[index] = type_name;
+        self.count += 1;
+        if (self.deps.client.client.get("minecraft:damage_type")) |registry| try self.readOne(registry, index);
+        return @fromBackingInt(@intCast(index));
     }
 
     fn read(self: *DamageTypes) !void {
@@ -146,37 +165,41 @@ pub const DamageTypes = struct {
         self.entries = @splat(.{});
         self.ids = @splat(0);
         const registry = self.deps.client.client.get("minecraft:damage_type") orelse return;
-        const Tag = struct { name: []const u8, flag: []const u8 };
-        const tags = [_]Tag{
-            .{ .name = "minecraft:is_fire", .flag = "fire" },
-            .{ .name = "minecraft:bypasses_cooldown", .flag = "bypasses_cooldown" },
-            .{ .name = "minecraft:no_impact", .flag = "no_impact" },
-            .{ .name = "minecraft:no_knockback", .flag = "no_knockback" },
-            .{ .name = "minecraft:panic_causes", .flag = "panic" },
-            .{ .name = "minecraft:bypasses_invulnerability", .flag = "bypasses_invulnerability" },
-            .{ .name = "minecraft:bypasses_armor", .flag = "bypasses_armor" },
-            .{ .name = "minecraft:bypasses_shield", .flag = "bypasses_shield" },
-            .{ .name = "minecraft:bypasses_effects", .flag = "bypasses_effects" },
-            .{ .name = "minecraft:bypasses_resistance", .flag = "bypasses_resistance" },
-            .{ .name = "minecraft:bypasses_enchantments", .flag = "bypasses_enchantments" },
-            .{ .name = "minecraft:damages_helmet", .flag = "damages_helmet" },
-            .{ .name = "minecraft:is_projectile", .flag = "projectile" },
-            .{ .name = "minecraft:no_anger", .flag = "no_anger" },
-        };
-        inline for (@typeInfo(DamageType).@"enum".field_names, 0..) |field, index| {
-            if (registry.id("minecraft:" ++ field)) |type_id| {
-                self.ids[index] = @intCast(type_id);
-                self.entries[index] = try readEntry(registry.entries[type_id].nbt);
-                inline for (tags) |tag| {
-                    if (registry.tags.find(tag.name)) |found| {
-                        if (registry.tags.contains(found, type_id)) @field(self.flags[index], tag.flag) = true;
-                    }
-                }
-            }
-        }
+        for (0..self.count) |index| try self.readOne(registry, index);
         // The client's own registry has every type the server deals.
         assert(registry.id("minecraft:player_attack") != null);
     }
+
+    /// What the registry and its tags say of one type, nothing where the registry lacks it.
+    fn readOne(self: *DamageTypes, registry: *const Registry, index: usize) !void {
+        const type_id = registry.id(self.names[index]) orelse return;
+        self.ids[index] = @intCast(type_id);
+        self.entries[index] = try readEntry(registry.entries[type_id].nbt);
+        self.flags[index] = .{};
+        inline for (flag_tags) |tag| {
+            if (registry.tags.find(tag.name)) |found| {
+                if (registry.tags.contains(found, type_id)) @field(self.flags[index], tag.flag) = true;
+            }
+        }
+    }
+};
+
+/// The registry's tags each flag follows.
+const flag_tags = [_]struct { name: []const u8, flag: []const u8 }{
+    .{ .name = "minecraft:is_fire", .flag = "fire" },
+    .{ .name = "minecraft:bypasses_cooldown", .flag = "bypasses_cooldown" },
+    .{ .name = "minecraft:no_impact", .flag = "no_impact" },
+    .{ .name = "minecraft:no_knockback", .flag = "no_knockback" },
+    .{ .name = "minecraft:panic_causes", .flag = "panic" },
+    .{ .name = "minecraft:bypasses_invulnerability", .flag = "bypasses_invulnerability" },
+    .{ .name = "minecraft:bypasses_armor", .flag = "bypasses_armor" },
+    .{ .name = "minecraft:bypasses_shield", .flag = "bypasses_shield" },
+    .{ .name = "minecraft:bypasses_effects", .flag = "bypasses_effects" },
+    .{ .name = "minecraft:bypasses_resistance", .flag = "bypasses_resistance" },
+    .{ .name = "minecraft:bypasses_enchantments", .flag = "bypasses_enchantments" },
+    .{ .name = "minecraft:damages_helmet", .flag = "damages_helmet" },
+    .{ .name = "minecraft:is_projectile", .flag = "projectile" },
+    .{ .name = "minecraft:no_anger", .flag = "no_anger" },
 };
 
 /// A damage_type entry's exhaustion, message_id and death_message_type.

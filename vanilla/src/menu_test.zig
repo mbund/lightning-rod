@@ -722,7 +722,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
     // Orbs make sounds, which go to the players near them.
     const sender = try packets.Packets.init(allocator, .{ .sessions = fixture.service });
     fixture.players.deps.packets = sender;
-    const physics = try test_levels.itemPhysics(allocator, fixture.definitions.blocks, terrain, fixture.players.deps.worlds);
+    const physics = try test_levels.actingItemPhysics(allocator, fixture.definitions.blocks, terrain, fixture.players.deps.worlds, fixture.definitions.client, fixture.players);
     const experience = try Experience.init(allocator, .{}, .{
         .enchantments = fixture.definitions.enchantments,
         .dimensions = fixture.definitions.dimensions,
@@ -2248,6 +2248,8 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     const campfires = try Campfires.init(allocator, .{
         .actions = containers.actions,
         .world_blocks = world_blocks,
+        .levels = containers.levels,
+        .damage_types = try test_levels.damageTypes(allocator, fixture.definitions.client),
         .players = fixture.players,
         .player_states = fixture.player_states,
         .containers = containers.base,

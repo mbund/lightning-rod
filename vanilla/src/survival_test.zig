@@ -296,6 +296,7 @@ test "fire lights a player after its second of grace, water puts it out, and cli
     const players = context.fixture.players;
     const levels = survival.levels;
     const turns = damage.deps.player_ticks;
+    try test_levels.bodyBlocks(allocator, levels, context.fixture.definitions.client, players);
     const Source = struct {
         fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
             for (batch.requests) |*request| request.result = chunks.uniform(0, request.output);

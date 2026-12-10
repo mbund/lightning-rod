@@ -82,7 +82,7 @@ test "resident merge candidates filter metadata and conserve item ownership with
         try players.rebuildIndexes();
         const domains = try Domains.init(allocator, .{}, .{ .players = &players });
         const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
-        const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players), .rain = try test_levels.dryRain(allocator) });
+        const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players), .rain = try test_levels.dryRain(allocator), .damage_types = try test_levels.damageTypes(allocator, gameplay_definitions.client) });
         const slots = ownership.cache.metrics.acquired.value();
         {
             domains.tick();
@@ -219,16 +219,16 @@ test "items burn in lava and fire unless they resist it, and blocks hold, lift a
         burning.fire_ticks = 100;
         try dropped.put(ids[@backingInt(Spot.water)], burning);
     }
-    const physics = try test_levels.itemPhysics(allocator, gameplay_definitions.blocks, terrain, dimensions);
-    const merging = try ItemMerging.init(allocator);
     // Near enough that items tick, too far to hear them, as no connection takes sounds here.
     var player_records: [1]Players.Player = .{.{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .position = .{ .x = 16, .y = 64, .z = 72 } }};
     var players: Players = .{ .deps = undefined, .config = .{}, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
     try players.initIndexes(allocator);
     try players.rebuildIndexes();
+    const physics = try test_levels.actingItemPhysics(allocator, gameplay_definitions.blocks, terrain, dimensions, gameplay_definitions.client, &players);
+    const merging = try ItemMerging.init(allocator);
     const domains = try Domains.init(allocator, .{}, .{ .players = &players });
     const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = bodies });
-    const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players), .rain = try test_levels.dryRain(allocator) });
+    const tick = try tick_module.ItemTick.init(allocator, .{}, .{ .dropped = dropped, .physics = physics, .merging = merging, .pickup = undefined, .players = &players, .entities = bodies, .inventories = ownership, .items = items, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .client = gameplay_definitions.client, .block_edits = try test_levels.blockEdits(allocator, physics, &players), .rain = try test_levels.dryRain(allocator), .damage_types = try test_levels.damageTypes(allocator, gameplay_definitions.client) });
 
     {
         domains.tick();
