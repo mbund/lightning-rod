@@ -4,6 +4,7 @@
 //!
 //! - stuck: world, cell x, cell z, place in cell, y, id. Stuck projectiles by the block they are
 //!   in, blocks by the four by four column of blocks they are in.
+//! - owned: owner slot, id. Parked loyal tridents by the player they wait for.
 //! - removal: id. Projectiles gone whose removal some viewer is still owed.
 
 const std = @import("std");
@@ -11,7 +12,7 @@ const entities = @import("entities");
 
 const assert = std.debug.assert;
 
-pub const Prefix = enum(u8) { stuck = 4, removal = 6 };
+pub const Prefix = enum(u8) { stuck = 4, removal = 6, owned = 7 };
 
 /// The longest key: a stuck entry.
 pub const key_bytes = 1 + 4 + 4 + 4 + 1 + 4 + 8;
@@ -127,6 +128,14 @@ pub fn stuckBlock(bytes: []const u8) [3]i32 {
     const cell_z: i32 = @bitCast(std.mem.readInt(u32, bytes[9..13], .big) ^ 0x8000_0000);
     const place = bytes[13];
     return .{ cell_x << cell_shift | (place >> 2), @bitCast(std.mem.readInt(u32, bytes[14..18], .big) ^ 0x8000_0000), cell_z << cell_shift | (place & 3) };
+}
+
+/// An owned key, or with no id, the prefix of an owner's.
+pub fn owned(owner: u32, id: ?u64) Key {
+    var key = start(.owned);
+    key.put(u32, owner);
+    if (id) |entity| key.put(u64, entity);
+    return key;
 }
 
 pub fn under(kind: Prefix) Key {

@@ -428,6 +428,8 @@ pub const Projectiles = struct {
     row_words: usize,
     /// Where each player was last tick, to tell who moved.
     seen: []Seen,
+    /// Parked loyal tridents by the player slot they wait for.
+    waiting: []u32,
     moved: std.DynamicBitSetUnmanaged,
     /// The last tick an arrow landed: until it stops shaking, everyone looks for pickups.
     landed_at: u64 = 0,
@@ -508,6 +510,7 @@ pub const Projectiles = struct {
             .motions = try allocator.alloc([3]f64, batch_max),
             .row_words = row_words,
             .seen = try allocator.alloc(Seen, players),
+            .waiting = try allocator.alloc(u32, players),
             .moved = try .initEmpty(allocator, players),
             .effects = try .init(allocator, deps.players),
             .random = .init(configuration.seed),
@@ -524,6 +527,7 @@ pub const Projectiles = struct {
             .pickups = try allocator.alloc(Taken, pickups_max),
         };
         @memset(self.seen, .{});
+        @memset(self.waiting, 0);
         self.kinds = .of(&self.entity_types);
         // Projectiles keep their own turns: frozen columns hold them, not the columns' ticking.
         try deps.entities.declare(.{ .kinds = self.kinds, .turns = .own, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 4 * 16 });
@@ -797,6 +801,7 @@ pub const Projectiles = struct {
         self.index.clear();
         self.frozen_columns.clear();
         @memset(self.cells, 0);
+        @memset(self.waiting, 0);
         self.count = 0;
         self.ticking = 0;
         self.now = 0;
@@ -828,6 +833,7 @@ pub const Projectiles = struct {
             self.mark(self.stuckKey(projectile));
             self.countCell(projectile.stuck, projectile.world, 1);
         }
+        if (projectile.parked and waitsForOwner(projectile)) self.wait(projectile, true);
     }
 
     fn storedOf(self: *const Projectiles, bytes: []align(16) u8) *Stored {
@@ -1285,7 +1291,8 @@ pub const Projectiles = struct {
                 continue;
             }
             // Its shake counts down a tick at a time: it parks once still.
-            if (self.sleep and projectile.in_ground and projectile.kind != .trident and !projectile.parked and !projectile.loose and projectile.shake == 0 and self.maySleep() and try self.restsQuiet(projectile)) projectile.parked = true;
+            // A loyal trident parks while its owner is away, as it would return to one present.
+            if (self.sleep and projectile.in_ground and (!waitsForOwner(projectile) or !self.ownerPresent(projectile)) and !projectile.parked and !projectile.loose and projectile.shake == 0 and self.maySleep() and try self.restsQuiet(projectile)) projectile.parked = true;
             try self.moveEntries(held);
             // A sleeper is swept; the rest keep their place.
             if (!projectile.asleep) try self.locate(held.slot, projectile);
@@ -1305,16 +1312,55 @@ pub const Projectiles = struct {
             self.mark(self.stuckKey(projectile));
             self.countCell(projectile.stuck, projectile.world, 1);
         }
-        // Parked, it rests until it goes: an edit at its block, or its column stopping, wakes it.
-        if (!held.was_parked and projectile.parked) try self.deps.entities.sleeping.rest(held.slot, despawnAt(projectile), .{});
+        // Parked, it rests until it goes: an edit at its block, its column stopping, or for a
+        // loyal trident its owner changing, wakes it.
+        if (!held.was_parked and projectile.parked) {
+            try self.deps.entities.sleeping.rest(held.slot, despawnAt(projectile), .{});
+            if (waitsForOwner(projectile)) self.wait(projectile, true);
+        }
+        if (held.was_parked and !projectile.parked and waitsForOwner(projectile)) self.wait(projectile, false);
     }
 
     /// AbstractArrow.tickDespawn: the ticks in the ground it goes after.
     const despawn_ticks = 1200;
 
-    /// The tick a parked arrow goes on, its life then a minute.
+    /// ThrownTrident.tickDespawn: a loyal trident that may be picked up never goes.
+    fn despawns(projectile: *const Projectile) bool {
+        return !(projectile.pickup == .allowed and projectile.loyalty > 0);
+    }
+
+    /// The tick a parked projectile goes on, its life then a minute, or never.
     fn despawnAt(projectile: *const Projectile) u64 {
-        return projectile.landed_at + despawn_ticks;
+        return if (despawns(projectile)) projectile.landed_at + despawn_ticks else std.math.maxInt(u64);
+    }
+
+    /// ThrownTrident's loyalty: once it dealt damage, it returns to its owner whenever present.
+    fn waitsForOwner(projectile: *const Projectile) bool {
+        return projectile.kind == .trident and projectile.loyalty > 0;
+    }
+
+    /// A parked loyal trident starts or stops waiting for its owner, whose changes wake it.
+    fn wait(self: *Projectiles, projectile: *const Projectile, waits: bool) void {
+        const key = store.owned(projectile.owner, projectile.id);
+        if (waits) {
+            self.mark(key);
+            self.waiting[projectile.owner] += 1;
+        } else {
+            self.unmark(key);
+            self.waiting[projectile.owner] -= 1;
+        }
+    }
+
+    /// The parked loyal tridents of an owner who changed wake, to return if it is back.
+    fn wakeWaiting(self: *Projectiles, owner: u32) !void {
+        var pass = store.Pass.init(&self.index, store.owned(owner, null));
+        while (true) {
+            const keys = try pass.next();
+            if (keys.len == 0) return;
+            var slots: [store.Pass.batch]u32 = undefined;
+            for (keys, slots[0..keys.len]) |key, *slot| slot.* = self.records.slotOf(store.Key.id(key.slice())) orelse return error.Corrupt;
+            try self.deps.entities.sleeping.wake(slots[0..keys.len]);
+        }
     }
 
     /// Room for one more sleeper: those woken in a tick are lists as long as the claims.
@@ -1324,10 +1370,16 @@ pub const Projectiles = struct {
 
     /// A parked arrow takes its turns again, as far into its minute as the ticks it spent parked.
     fn unpark(self: *const Projectiles, projectile: *Projectile) void {
+        catchUp(projectile, self.now - 1);
+    }
+
+    /// A parked projectile as it is awake after tick `through`: in the ground every tick since it
+    /// landed, its life as long, but for one that never goes.
+    fn catchUp(projectile: *Projectile, through: u64) void {
         assert(projectile.parked);
         projectile.parked = false;
-        projectile.life = @intCast(self.now - 1 - projectile.landed_at);
-        projectile.in_ground_time = projectile.life;
+        projectile.in_ground_time = @intCast(through - projectile.landed_at);
+        if (despawns(projectile)) projectile.life = projectile.in_ground_time;
     }
 
     /// A projectile that went: its entries and slots go. Tracking tells whoever knew of it.
@@ -1337,6 +1389,7 @@ pub const Projectiles = struct {
         if (!held.was_asleep and !held.was_parked) self.ticking -= 1;
         self.tick_order.leave(entity);
         if (held.was_in_ground) self.unstick(held);
+        if (held.was_parked and waitsForOwner(projectile)) self.wait(projectile, false);
         if (stacks == .forget) {
             try self.hand(projectile.uuid, 0, null);
             if (projectile.has_weapon) try self.hand(projectile.uuid, 1, null);
@@ -1437,6 +1490,8 @@ pub const Projectiles = struct {
     fn watch(self: *Projectiles) !void {
         const space = &self.deps.entities.places.space;
         defer space.clearMovers();
+        var changed = self.moved.iterator(.{});
+        while (changed.next()) |slot| if (self.waiting[slot] != 0) try self.wakeWaiting(@intCast(slot));
         if (self.boxedCount() == 0) return;
         const mobs = self.deps.mobs;
         // Mobs that moved, or came, since: one that stood still was not near any path boxed
@@ -1885,11 +1940,7 @@ pub const Projectiles = struct {
                 }
                 projectile.forgetSleep();
                 // A parked one as it would be awake, in a column that ticks.
-                if (projectile.parked) {
-                    projectile.parked = false;
-                    projectile.life = @intCast(self.now - projectile.landed_at);
-                    projectile.in_ground_time = projectile.life;
-                }
+                if (projectile.parked) catchUp(&projectile, self.now);
                 if (relative) {
                     projectile.born_at = self.now -% projectile.born_at;
                     if (projectile.landed_at != 0) projectile.landed_at = self.now -% projectile.landed_at;
@@ -2004,7 +2055,7 @@ pub const Projectiles = struct {
             break :fell true;
         };
         // tickDespawn: a minute in the ground, unless a loyal trident waits for its owner.
-        if (!fell and !(projectile.pickup == .allowed and projectile.loyalty > 0)) {
+        if (!fell and despawns(projectile)) {
             projectile.life += 1;
             if (projectile.life >= despawn_ticks) projectile.removed = true;
         }
