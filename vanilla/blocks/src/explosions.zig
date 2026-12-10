@@ -102,13 +102,6 @@ pub const Target = struct {
     hit: *const fn (context: *anyopaque, slot: u32, hit: Hit) anyerror!?[3]f64,
 };
 
-/// What a kind whose places may stand behind where its entities are does before an explosion
-/// lists those it reaches: those that may be within `box` are brought to where they are.
-pub const Settle = struct {
-    context: *anyopaque,
-    run: *const fn (context: *anyopaque, world: u32, box: Box) anyerror!void,
-};
-
 /// Block.wasExploded for a block, told once the block is gone: it may set off what it was.
 pub const Exploded = struct {
     context: *anyopaque,
@@ -200,8 +193,6 @@ pub const Explosions = struct {
     /// The sections an explosion's exposure clips read.
     grid: body.Grid = .{},
     targets: [entities.Kinds.max_kinds]?Target = @splat(null),
-    settles: [4]Settle = undefined,
-    settle_count: usize = 0,
     kinds: entities.Kinds = .{},
     exploded: []?Exploded,
     /// By state, whether its block drops nothing when an explosion breaks it, Block.dropFromExplosion.
@@ -301,11 +292,6 @@ pub const Explosions = struct {
     }
 
     /// Before each explosion lists those it reaches, `settle` brings a kind's up to date.
-    pub fn registerSettle(self: *Explosions, settle: Settle) !void {
-        if (self.settle_count == self.settles.len) return error.ExplosionSettleCapacity;
-        self.settles[self.settle_count] = settle;
-        self.settle_count += 1;
-    }
 
     /// Startup only: Block.wasExploded for blocks, by name, and whether they drop as an explosion
     /// breaks them.
@@ -429,7 +415,8 @@ pub const Explosions = struct {
                 return false;
             }
         };
-        for (self.settles[0..self.settle_count]) |settle| try settle.run(settle.context, request.world, query);
+        // Sleepers along paths that may be within it wake where they are, to be found there.
+        try self.deps.entities.sleeping.wakeListening(request.world, .{ .low = query.min, .high = query.max }, .{ .explosions = true }, null);
         var walk: Walk = .{ .found = self.found };
         try self.deps.entities.places.space.each(request.world, .{ .min = query.min, .max = query.max }, self.kinds, &walk, Walk.visit);
         const damage = self.damageOf(request);

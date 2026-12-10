@@ -21,7 +21,9 @@ pub const Wakes = packed struct(u8) {
     blocks: bool = false,
     /// A solid body moving to within a block of its box, as one it would be pushed out of.
     bodies: bool = false,
-    _: u6 = 0,
+    /// An explosion whose box meets its box: it must be where it is to be found and pushed.
+    explosions: bool = false,
+    _: u5 = 0,
 
     pub fn any(self: Wakes, other: Wakes) bool {
         return @as(u8, @bitCast(self)) & @as(u8, @bitCast(other)) != 0;

@@ -288,9 +288,6 @@ const Seen = struct { generation: u32 = 0, world: u32 = 0, position: [3]f64 = @s
 pub const Projectiles = struct {
     pub const id = "minecraft:projectiles";
     pub const Configuration = struct {
-        /// Sections whose blocks of 4x4x4 are known to hold, or not, what affects projectiles: a
-        /// power of two. Forgetting one only means looking at it again.
-        space_sections: usize = 4096,
         /// Projectiles that may sleep at once; past it they stay awake.
         claims: usize = 65536,
         /// Whether flying projectiles with nothing near their path sleep. Off, every one ticks
@@ -409,10 +406,8 @@ pub const Projectiles = struct {
     /// The bodies near a path being weighed for sleep; kept here, as safety fills a fresh one
     /// every time.
     near_bodies: NearBodies = .{},
-    /// Sleepers woken since the last pass, to be caught up at their turns: an explosion before
-    /// then wakes them where they are. A slot freed since wakes nothing.
-    waking: []u32,
-    waking_count: usize = 0,
+    /// The tick order's count of passes when this tick was prepared: one more once its pass began.
+    prepared_at: u32 = std.math.maxInt(u32),
     /// Sleepers woken in the middle of the tick while a batch is held, caught up once it is let go.
     deferred: []u32,
     deferred_count: usize = 0,
@@ -445,13 +440,6 @@ pub const Projectiles = struct {
     player_type: u32,
     /// States an arrow counts as in water in.
     watery: std.DynamicBitSetUnmanaged,
-    /// Per block state, bit `affecting`: whether a projectile in or through it can be changed by
-    /// it. Space without any is crossed without reading its blocks.
-    affecting_states: []u8,
-    /// The states of the section occupancy reads.
-    section_states: [4096]u16 = undefined,
-    /// Which blocks of 4x4x4 of sections read lately hold such states.
-    space: chunks.occupancy.Table,
     air_state: u16,
     /// The height of the world last asked about this tick, as definitions change only between
     /// ticks.
@@ -503,7 +491,6 @@ pub const Projectiles = struct {
             .ops = try allocator.alloc(IndexOp, ops_max),
             .held = try allocator.alloc(Held, batch_max),
             .sleep = configuration.sleep,
-            .waking = try allocator.alloc(u32, configuration.claims),
             .deferred = try allocator.alloc(u32, configuration.claims),
             .order = try allocator.alloc(Order, batch_max),
             .traces = try allocator.alloc(?Traced, batch_max),
@@ -518,8 +505,6 @@ pub const Projectiles = struct {
             .entity_types = .{ try entityType("minecraft:arrow"), try entityType("minecraft:spectral_arrow"), try entityType("minecraft:trident") },
             .player_type = try entityType("minecraft:player"),
             .watery = try wetStates(allocator),
-            .affecting_states = try affectingStates(allocator),
-            .space = try chunks.occupancy.Table.init(allocator, configuration.space_sections),
             .air_state = @intCast(game_data.registry.blockStateId("minecraft:air").?),
             .replicated = try .init(allocator, deps.entities.directory.capacity()),
             .impulses = try .init(allocator, deps.entities.directory.capacity()),
@@ -539,8 +524,6 @@ pub const Projectiles = struct {
         try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumns, unloadColumns));
         try self.records.register(&self.entity_types);
         try deps.mobs.deps.world_blocks.follow(.init(Projectiles, self, blocksChanged));
-        // Explosions push those flying, sleepers woken first where they are.
-        try deps.explosions.registerSettle(.{ .context = self, .run = settleNear });
         try deps.explosions.registerTarget(self.kinds, .{ .context = self, .look = lookExploded, .hit = hitExploded });
         // Mobs shoot through the projectiles once they start.
         deps.mobs.projectiles = self;
@@ -805,7 +788,6 @@ pub const Projectiles = struct {
         self.count = 0;
         self.ticking = 0;
         self.now = 0;
-        self.waking_count = 0;
         self.deferred_count = 0;
         try self.recover();
         self.restart_count = column_count;
@@ -1039,7 +1021,6 @@ pub const Projectiles = struct {
     fn blocksChanged(self: *Projectiles, batch: Batch) !void {
         const section = batch.section;
         const edits = batch.edits;
-        self.space.forget(section);
         if (!entities.space.holdsEntities(section.x, section.y, section.z)) return;
         // Sleepers whose path the edited section reaches, within a block, look again.
         const low: [3]f64 = .{ @floatFromInt(section.x * 16 - 1), @floatFromInt(section.y * 16 - 1), @floatFromInt(section.z * 16 - 1) };
@@ -1128,6 +1109,7 @@ pub const Projectiles = struct {
     pub fn prepareTick(self: *Projectiles) !void {
         self.active = false;
         self.now += 1;
+        self.prepared_at = self.tick_order.tick;
         self.height_world = null;
         if (self.failure) |err| return err;
         try self.deps.mobs.deps.world_blocks.catchUp();
@@ -1145,16 +1127,10 @@ pub const Projectiles = struct {
         return self.now;
     }
 
-    /// Sleepers woken early. Before the pass, each is caught up at its turn, as one due is. In
-    /// the middle of the tick, each is caught up as it is then, and placed there.
+    /// Sleepers woken early, each caught up as it is now and placed there, where an explosion
+    /// finds it: one woken while a batch is held once the batch is let go.
     fn sleepersWoken(context: *anyopaque, slots: []const u32) anyerror!void {
         const self: *Projectiles = @ptrCast(@alignCast(context));
-        if (self.tick_order.pass == null) {
-            assert(self.waking_count + slots.len <= self.waking.len);
-            @memcpy(self.waking[self.waking_count..][0..slots.len], slots);
-            self.waking_count += slots.len;
-            return;
-        }
         if (self.held_count != 0) {
             assert(self.deferred_count + slots.len <= self.deferred.len);
             @memcpy(self.deferred[self.deferred_count..][0..slots.len], slots);
@@ -1162,6 +1138,13 @@ pub const Projectiles = struct {
             return;
         }
         try self.wakeNowAll(slots);
+    }
+
+    /// Whether a projectile had its turn of the tick `now` counts: in the pass, as the order says;
+    /// out of it, whether the pass of the tick prepared began.
+    fn hadTurn(self: *const Projectiles, slot: u32) bool {
+        if (self.tick_order.pass != null) return self.tick_order.hadTurn(slot);
+        return self.tick_order.tick != self.prepared_at;
     }
 
     /// `wakeNow` a batch at a time.
@@ -1177,8 +1160,6 @@ pub const Projectiles = struct {
     /// After entities tick: the parked look over their viewers and players pick up. Replication
     /// sends what came of the tick once tracking looked.
     pub fn finishTick(self: *Projectiles) !void {
-        // Those woken since the last pass have had their turns.
-        self.waking_count = 0;
         if (!self.active) return;
         try self.collect();
     }
@@ -1365,7 +1346,7 @@ pub const Projectiles = struct {
 
     /// Room for one more sleeper: those woken in a tick are lists as long as the claims.
     fn maySleep(self: *const Projectiles) bool {
-        return self.deps.entities.sleeping.countOf(self.kinds) < self.waking.len;
+        return self.deps.entities.sleeping.countOf(self.kinds) < self.deferred.len;
     }
 
     /// A parked arrow takes its turns again, as far into its minute as the ticks it spent parked.
@@ -1447,14 +1428,14 @@ pub const Projectiles = struct {
         if (projectile.position[1] < @as(f64, @floatFromInt((try self.heightOf(projectile.world)).minimum - 64))) projectile.removed = true;
     }
 
-    /// Asks the sleepers whose paths a box meets, horizontally grown by `reach`, to wake: a path
-    /// as findTarget sweeps it, its box grown by 1.5 all round.
     /// Sleeping projectiles boxed in the space: where they pass until they wake, which tracking
     /// answers by and what comes near wakes them for.
     fn boxedCount(self: *const Projectiles) usize {
         return self.deps.entities.places.space.boxCountOf(self.kinds);
     }
 
+    /// Asks the sleepers whose paths a box meets, horizontally grown by `reach`, to wake: a path
+    /// as findTarget sweeps it, its box grown by 1.5 all round.
     fn rouseMeeting(self: *Projectiles, world: u32, box: entities.Feet, reach: f64) !void {
         const path: entities.Feet = .{ .low = .{ box.low[0], box.low[1] - 1.5, box.low[2] }, .high = .{ box.high[0], box.high[1] + 1.5, box.high[2] } };
         try self.wakeBoxed(world, path, reach + 1.5);
@@ -1608,36 +1589,9 @@ pub const Projectiles = struct {
         while (at < self.now) : (at += 1) drift(projectile);
     }
 
-    /// Before an explosion lists those it reaches: sleepers that may be in its box wake where they
-    /// are now, so it finds them there and pushes them as vanilla's pushes the flying. Those woken
-    /// to take their turns this tick but not yet come to them wake as well, as their places are
-    /// still where they fell asleep.
-    fn settleNear(raw: *anyopaque, world: u32, box: body.Box) anyerror!void {
-        const self: *Projectiles = @ptrCast(@alignCast(raw));
-        if (!self.active or (self.boxedCount() == 0 and self.waking_count == 0)) return;
-        assert(self.held_count == 0);
-        // Those in its box first, which outside the pass join those waking.
-        try self.wakeBoxed(world, .{ .low = box.min, .high = box.max }, 0);
-        var slots: [batch_max]u32 = undefined;
-        var count: usize = 0;
-        for (self.waking[0..self.waking_count]) |slot| {
-            // A slot let go since holds another, or nothing.
-            const entry = self.deps.entities.directory.entry(slot);
-            if (!self.kinds.has(entry.kind) or entry.block == entities.directory.none) continue;
-            if (!self.recordAt(slot).asleep) continue;
-            slots[count] = slot;
-            count += 1;
-            if (count == slots.len) {
-                try self.wakeNow(slots[0..count]);
-                count = 0;
-            }
-        }
-        if (count != 0) try self.wakeNow(slots[0..count]);
-    }
-
-    /// Sleepers woken in the middle of the tick, as they are then: one whose turn has passed as
-    /// its tick left it, to take its next turn next tick, the rest as the last tick left them, to
-    /// take their turns this tick still.
+    /// Sleepers woken early, as they are now: one whose turn this tick has passed as its tick left
+    /// it, to take its next turn next tick, the rest as the last tick left them, to take their
+    /// turns this tick still.
     fn wakeNow(self: *Projectiles, slots: []const u32) !void {
         var ids: [batch_max]u64 = undefined;
         for (slots, ids[0..slots.len]) |slot, *entity| entity.* = self.deps.entities.directory.entry(slot).id;
@@ -1646,8 +1600,7 @@ pub const Projectiles = struct {
             const projectile = held.projectile;
             // A parked one takes its next turn, as far into its minute as it spent parked.
             if (!projectile.asleep) continue;
-            const had_turn = self.tick_order.pass != null and self.tick_order.hadTurn(held.slot);
-            wakeAs(projectile, if (had_turn) self.now else self.now - 1);
+            wakeAs(projectile, if (self.hadTurn(held.slot)) self.now else self.now - 1);
         }
         try self.settle();
     }
@@ -1670,7 +1623,7 @@ pub const Projectiles = struct {
         return @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
     }
 
-    /// A projectile as an explosion finds it, awake as `settleNear` left it. One in the ground is
+    /// A projectile as an explosion finds it, awake as the explosion's wake left it. One in the ground is
     /// passed by: AbstractArrow.push moves none, and the motion its hurt sends is none.
     fn lookExploded(raw: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
         const self: *Projectiles = @ptrCast(@alignCast(raw));
@@ -1838,7 +1791,7 @@ pub const Projectiles = struct {
         const wake_at = if (synced) self.now + until else self.now + ticks + 1;
         // Swept where its feet go: what comes near wakes it, and tracking answers by the box.
         // Its own wakes find it: what moves near its path and what is edited near it.
-        if (!try self.deps.entities.sleeping.path(slot, projectile.world, .{ .low = low, .high = high }, half_width, height, wake_at, .{})) return;
+        if (!try self.deps.entities.sleeping.path(slot, projectile.world, .{ .low = low, .high = high }, half_width, height, wake_at, .{ .explosions = true })) return;
         const end = &states[ticks];
         projectile.start_position = projectile.position;
         projectile.start_velocity = projectile.velocity;
@@ -2502,28 +2455,6 @@ pub const Projectiles = struct {
         return @intCast(registry.entityId(name) orelse return error.UnknownEntity);
     }
 
-    /// Blocks without a collision shape whose shapes follow more than the block, which a projectile
-    /// inside them may meet. Erring towards more only costs time: their space is looked at block by
-    /// block.
-    const contextual_blocks = [_][]const u8{ "minecraft:scaffolding", "minecraft:light", "minecraft:structure_void" };
-
-    pub const affecting: u8 = 1;
-
-    fn affectingStates(allocator: std.mem.Allocator) ![]u8 {
-        const states = try allocator.alloc(u8, registry.block_state_names.len);
-        for (registry.block_state_names, states, 0..) |name, *property, state| {
-            const shape = game_data.registry.collision_shapes[game_data.registry.block_state_collision_shape[state]];
-            const block = name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len];
-            const contextual = for (contextual_blocks) |listed| {
-                if (std.mem.eql(u8, block, listed)) break true;
-            } else false;
-            // What holds a fluid, and what handles entityInside, as the game data says.
-            const inside = game_data.physics.get(@intCast(state)).fluid != .none or game_data.physics.meetings(@intCast(registry.block_state_to_block[state])).inside;
-            property.* = if (shape.count > 0 or contextual or inside) affecting else 0;
-        }
-        return states;
-    }
-
     fn wetStates(allocator: std.mem.Allocator) !std.DynamicBitSetUnmanaged {
         var set = try std.DynamicBitSetUnmanaged.initEmpty(allocator, registry.block_state_names.len);
         for (registry.block_state_names, 0..) |name, state| {
@@ -2867,63 +2798,10 @@ pub const Projectiles = struct {
         return .{ .location = hit.location, .cell = hit.cell, .state = try level.state(hit.cell[0], hit.cell[1], hit.cell[2]) };
     }
 
-    /// Whether no block of 4x4x4 within a block of the box from `from` to `to` holds anything that
-    /// affects a projectile: then a trace between them meets nothing and neither end is in water.
+    /// Whether nothing within a block of the box from `from` to `to` affects a projectile: then a
+    /// trace between them meets nothing and neither end is in water.
     fn clear(self: *Projectiles, world: u32, from: [3]f64, to: [3]f64) !bool {
-        var low: [3]i32 = undefined;
-        var high: [3]i32 = undefined;
-        for (0..3) |axis| {
-            const a = @min(from[axis], to[axis]);
-            const b = @max(from[axis], to[axis]);
-            // Far or strange paths are looked at block by block.
-            if (!std.math.isFinite(a) or !std.math.isFinite(b) or b - a > 128 or @abs(a) > 30_000_000 or @abs(b) > 30_000_000) return false;
-            low[axis] = mth.floor(a) - 1;
-            high[axis] = mth.floor(b) + 1;
-        }
-        const bounds = try self.heightOf(world);
-        var sy = low[1] >> 4;
-        while (sy <= high[1] >> 4) : (sy += 1) {
-            if (sy * 16 >= bounds.maximum or sy * 16 + 15 < bounds.minimum) continue;
-            var sx = low[0] >> 4;
-            while (sx <= high[0] >> 4) : (sx += 1) {
-                var sz = low[2] >> 4;
-                while (sz <= high[2] >> 4) : (sz += 1) {
-                    const section: chunks.Section = .{ .world = world, .x = sx, .y = sy, .z = sz };
-                    const wanted = blocksWithin(section, low, high);
-                    if (wanted & try self.occupancy(section) != 0) return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    /// The blocks of 4x4x4 of a section that a box of cells reaches.
-    fn blocksWithin(section: chunks.Section, low: [3]i32, high: [3]i32) u64 {
-        const base: [3]i32 = .{ section.x * 16, section.y * 16, section.z * 16 };
-        var span: [3][2]u6 = undefined;
-        for (0..3) |axis| {
-            span[axis] = .{ @intCast(@divFloor(@max(low[axis] - base[axis], 0), 4)), @intCast(@divFloor(@min(high[axis] - base[axis], 15), 4)) };
-        }
-        const row = (@as(u64, 0xf) >> @intCast(3 - (span[0][1] - span[0][0]))) << span[0][0];
-        var result: u64 = 0;
-        var y = span[1][0];
-        while (y <= span[1][1]) : (y += 1) {
-            var z = span[2][0];
-            while (z <= span[2][1]) : (z += 1) result |= row << (y * 16 + z * 4);
-        }
-        return result;
-    }
-
-    /// A section's blocks of 4x4x4 that hold what affects projectiles, read once until edited.
-    fn occupancy(self: *Projectiles, section: chunks.Section) !u64 {
-        if (self.space.get(section)) |mask| return mask;
-        const loaded = self.deps.levels.deps.world_blocks;
-        // What is not in memory holds nothing yet, and is looked at again.
-        const place = loaded.place(section.world, section.x, section.y, section.z) orelse return 0;
-        loaded.view(place).copy(&self.section_states);
-        const mask = try chunks.occupancy.of(.{ .dense = @ptrCast(&self.section_states) }, self.affecting_states, affecting);
-        self.space.put(section, mask);
-        return mask;
+        return self.deps.levels.clear(world, from, to);
     }
 
     /// A world's blocks from `minimum` up to, but not, `maximum`.
