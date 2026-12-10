@@ -36,7 +36,13 @@ pub const EntityColumns = struct {
     pub fn tick(self: *EntityColumns) !void {
         const view = &self.deps.domains.view;
         const places = &self.deps.entities.places;
-        for (self.deps.domains.stopped(.entities)) |change| try places.simulateColumns(&.{change.column}, false);
+        for (self.deps.domains.stopped(.entities)) |change| {
+            // Sleepers whose paths cross it wake where they are, to stand still there.
+            const column = change.column;
+            const low: [3]f64 = .{ @floatFromInt(column.x * 16), -2.0e7, @floatFromInt(column.z * 16) };
+            try self.deps.entities.sleeping.wakeBoxes(column.world, .{ .low = low, .high = .{ low[0] + 16, 2.0e7, low[2] + 16 } }, 0, .all);
+            try places.simulateColumns(&.{column}, false);
+        }
         for (view.stopped(.ordered)) |change| try places.orderColumns(&.{change.column}, false);
         try self.columnsChanged(view.stopped(.loaded), false);
         // Whatever kinds a column holds, its entities join together, once all are there.

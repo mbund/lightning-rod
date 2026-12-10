@@ -230,6 +230,31 @@ pub const Sleep = struct {
         try self.wake(self.woken[0..gather.count]);
     }
 
+    /// Wakes the sleepers of some kinds along paths whose boxes meet a box grown sideways by
+    /// `reach`, whatever they listen for: what must find them where they are, or a column they
+    /// may pass through stopping. Each woken leaves its box, so each walk finds those the last
+    /// had no room for.
+    pub fn wakeBoxes(self: *Sleep, world: u32, query: Feet, reach: f64, kinds: Kinds) !void {
+        const Gather = struct {
+            slots: [64]u32 = undefined,
+            count: usize = 0,
+            fn visit(context: *anyopaque, slot: u32, _: Feet) bool {
+                const found: *@This() = @ptrCast(@alignCast(context));
+                if (found.count == found.slots.len) return false;
+                found.slots[found.count] = slot;
+                found.count += 1;
+                return true;
+            }
+        };
+        var found: Gather = .{};
+        while (self.places.space.boxCountOf(kinds) != 0) {
+            found.count = 0;
+            const complete = self.places.space.eachBox(world, query, reach, kinds, .{ .context = &found, .visit = Gather.visit }, true);
+            if (found.count != 0) try self.wake(found.slots[0..found.count]);
+            if (complete) return;
+        }
+    }
+
     /// Whether a change reaches a sleeper's box.
     pub const Near = struct {
         context: *anyopaque,

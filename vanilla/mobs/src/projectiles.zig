@@ -534,8 +534,8 @@ pub const Projectiles = struct {
         return self.deps.domains.ticks(.{ .world = world, .x = @intFromFloat(@floor(position[0] / 16)), .z = @intFromFloat(@floor(position[2] / 16)) });
     }
 
-    /// Columns that stopped: the time of the stuck arrows in them stands still from now, and
-    /// sleepers whose way crosses one wake to freeze where they are. Columns that started: the
+    /// Columns that stopped: the time of the stuck arrows in them stands still from now. Sleepers
+    /// whose way crosses one were woken where they are as it stopped. Columns that started: the
     /// stuck arrows in them take up their time where it stood.
     fn thaw(self: *Projectiles) !void {
         if (self.count == 0) return;
@@ -546,8 +546,6 @@ pub const Projectiles = struct {
                 (try self.frozen_columns.getOrAdd(columnKey(column))).value.* = self.now;
                 self.frozen_changed = true;
             }
-            const low: [3]f64 = .{ @floatFromInt(column.x * 16), -2.0e7, @floatFromInt(column.z * 16) };
-            try self.rouseMeeting(column.world, .{ .low = low, .high = .{ low[0] + 16, 2.0e7, low[2] + 16 } }, 0);
         }
         for (self.deps.domains.started(.entities)) |change| {
             const column = change.column;
@@ -1438,31 +1436,7 @@ pub const Projectiles = struct {
     /// as findTarget sweeps it, its box grown by 1.5 all round.
     fn rouseMeeting(self: *Projectiles, world: u32, box: entities.Feet, reach: f64) !void {
         const path: entities.Feet = .{ .low = .{ box.low[0], box.low[1] - 1.5, box.low[2] }, .high = .{ box.high[0], box.high[1] + 1.5, box.high[2] } };
-        try self.wakeBoxed(world, path, reach + 1.5);
-    }
-
-    /// Wakes the sleepers whose boxes meet a box grown sideways by `reach`: each woken leaves its
-    /// box, so each walk finds those the last had no room for.
-    fn wakeBoxed(self: *Projectiles, world: u32, query: entities.Feet, reach: f64) !void {
-        const space = &self.deps.entities.places.space;
-        const Gather = struct {
-            slots: [batch_max]u32 = undefined,
-            count: usize = 0,
-            fn visit(context: *anyopaque, slot: u32, _: entities.Feet) bool {
-                const found: *@This() = @ptrCast(@alignCast(context));
-                if (found.count == found.slots.len) return false;
-                found.slots[found.count] = slot;
-                found.count += 1;
-                return true;
-            }
-        };
-        var found: Gather = .{};
-        while (self.boxedCount() != 0) {
-            found.count = 0;
-            const complete = space.eachBox(world, query, reach, self.kinds, .{ .context = &found, .visit = Gather.visit }, true);
-            if (found.count != 0) try self.deps.entities.sleeping.wake(found.slots[0..found.count]);
-            if (complete) return;
-        }
+        try self.deps.entities.sleeping.wakeBoxes(world, path, reach + 1.5, self.kinds);
     }
 
     /// What may have moved since the last tick wakes the sleepers it came near: a mob or player

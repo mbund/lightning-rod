@@ -111,6 +111,8 @@ pub const EntityCollisions = struct {
             .living => self.living,
         };
         const kinds = selected.only(within);
+        // What may be hit is found where it is: those along paths there wake.
+        if (test_kind == .pickable) try self.deps.entities.sleeping.wakeBoxes(world, .{ .low = query.min, .high = query.max }, 0, kinds);
         // None of the kinds anywhere, as there are no boats in most worlds, is nothing to look for.
         if (self.deps.entities.places.space.countOf(kinds) == 0) return;
         var walk: Walk = .{ .collisions = self, .query = query, .except = except, .test_kind = test_kind, .visitor = visitor };
