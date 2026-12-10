@@ -225,6 +225,23 @@ pub const WorldBlocks = struct {
         self.sections.marks = marks;
     }
 
+    /// Startup only: whether a section in memory holds a state from `first` to `last`, whose marks
+    /// then may not change.
+    pub fn holdsAny(self: *const WorldBlocks, first: u16, last: u16) bool {
+        assert(first <= last);
+        for (self.rows, 0..) |row, at| {
+            if (row.state != .there) continue;
+            for (0..row.count) |section| {
+                const blocks = self.sections.view(@intCast(at), section);
+                for (0..4096) |index| {
+                    const state = blocks.get(@intCast(index));
+                    if (state >= first and state <= last) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// A section in memory, none if its column is not or it is past the world's height.
     pub fn place(self: *const WorldBlocks, world: u32, x: i32, y: i32, z: i32) ?Place {
         const at = self.deps.domains.simulation.find(.{ .world = world, .x = x, .z = z });
