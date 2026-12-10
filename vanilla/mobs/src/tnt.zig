@@ -191,6 +191,8 @@ pub const Tnt = struct {
     column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
     retired: []entities.Id,
     retired_count: usize = 0,
+    /// Hits on primed TNT, which projectiles bounce off, all told.
+    struck: u64 = 0,
     /// Primed TNT whose replicated state changed since replication last looked.
     replicated: lightning_rod.system.IndexSet,
     work: block_effects.Scratch = .{},
@@ -655,7 +657,9 @@ pub const Tnt = struct {
         return self.primed.ptr(slot).on_ground;
     }
 
-    fn struckHurt(_: *anyopaque, _: u32, _: f32, _: hits_module.Attacker) anyerror!bool {
+    fn struckHurt(raw: *anyopaque, _: u32, _: f32, _: hits_module.Attacker) anyerror!bool {
+        const self: *Tnt = @ptrCast(@alignCast(raw));
+        self.struck += 1;
         return false;
     }
 
