@@ -431,11 +431,13 @@ pub const FallingBlocks = struct {
     fn withWaterlogged(state: u16, waterlogged: bool) u16 {
         const name = registry.block_state_names[state];
         const from = if (waterlogged) "waterlogged=false" else "waterlogged=true";
-        const at = std.mem.indexOf(u8, name, from) orelse return state;
-        var renamed: [160]u8 = undefined;
         const to = if (waterlogged) "waterlogged=true" else "waterlogged=false";
-        const changed = std.fmt.bufPrint(&renamed, "{s}{s}{s}", .{ name[0..at], to, name[at + from.len ..] }) catch return state;
-        return state_names.id(changed) orelse state;
+        const at = std.mem.indexOf(u8, name, from) orelse return state;
+        for (state_names.statesOfBlock(registry.block_state_to_block[state])) |other| {
+            const candidate = registry.block_state_names[other];
+            if (candidate.len == name.len - from.len + to.len and std.mem.startsWith(u8, candidate, name[0..at]) and std.mem.startsWith(u8, candidate[at..], to) and std.mem.eql(u8, candidate[at + to.len ..], name[at + from.len ..])) return other;
+        }
+        unreachable;
     }
 
     // Ticking.
