@@ -1,5 +1,5 @@
 //! Falling blocks: sand placed in the air falls and lands as sand, and gravel that falls onto a
-//! torch breaks into its item, and a gravel column with air under it comes down piece by piece.
+//! torch breaks into its item, and a gravel column with air under it comes down piece by piece, and white concrete powder that falls into water lands as concrete.
 
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// A stone floor, a torch on it, and once the client is ready, sand six blocks up and gravel two
-/// blocks above the torch, and a column of three gravel one block above the floor.
+/// blocks above the torch, and a column of three gravel one block above the floor, and white concrete powder over a hole of water.
 const Probe = struct {
     pub const id = "e2e:falling_blocks";
     pub const Configuration = struct {};
@@ -59,6 +59,11 @@ const Probe = struct {
             floor[x * 10 + z] = .{ .position = .{ .x = @intCast(x), .y = 64, .z = @intCast(z) }, .state = stone };
         };
         try self.deps.world_blocks.set(world, &floor, .{});
+        // A hole of still water in the floor, stone under it.
+        try self.deps.world_blocks.set(world, &.{
+            .{ .position = .{ .x = 13, .y = 63, .z = 8 }, .state = stone },
+            .{ .position = .{ .x = 13, .y = 64, .z = 8 }, .state = try state("minecraft:water[level=0]") },
+        }, .{});
         try self.deps.world_blocks.set(world, &.{.{ .position = .{ .x = 8, .y = 65, .z = 4 }, .state = try state("minecraft:torch") }}, .{});
         try self.deps.players.teleport(player, world, .{ .x = 6.5, .y = 65, .z = 8.5 }, .{ .yaw = 180, .pitch = 20 });
         try self.deps.world_blocks.set(world, &.{
@@ -67,6 +72,7 @@ const Probe = struct {
             .{ .position = .{ .x = 11, .y = 66, .z = 4 }, .state = try state("minecraft:gravel") },
             .{ .position = .{ .x = 11, .y = 67, .z = 4 }, .state = try state("minecraft:gravel") },
             .{ .position = .{ .x = 11, .y = 68, .z = 4 }, .state = try state("minecraft:gravel") },
+            .{ .position = .{ .x = 13, .y = 69, .z = 8 }, .state = try state("minecraft:white_concrete_powder") },
         }, .{});
     }
 };

@@ -16,6 +16,7 @@
         .players = .{ .path = "../../players" },
         .sessions = .{ .path = "../../sessions" },
         .replication = .{ .path = "../../replication" },
+        .vanilla_player = .{ .path = "../player" },
         .vanilla_world = .{ .path = "../world" },
         .vanilla_item_entities = .{ .path = "../item_entities" },
         .vanilla_items = .{ .path = "../items" },

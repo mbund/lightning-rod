@@ -171,6 +171,9 @@ pub const Fallable = struct {
     on_land: ?*const fn (context: *anyopaque, landing: Landing) anyerror!void = null,
     /// Fallable.onBrokenAfterFall: it broke instead of landing.
     on_broken: ?*const fn (context: *anyopaque, world: u32, position: chunks.Position, state: u16, slot: u32) anyerror!void = null,
+    /// Its own updateShape, run before FallingBlock's: true where the block took another state,
+    /// which then never looks below.
+    shape: ?*const fn (context: *anyopaque, reaction: reactions.Reaction) anyerror!bool = null,
     /// It lands where its path crosses a water source, and lands in water as if on the ground.
     hardens_in_water: bool = false,
 };
@@ -351,6 +354,7 @@ pub const FallingBlocks = struct {
 
     /// FallingBlock.updateShape: a neighbour changed, so it looks below after its delay.
     fn shapeChanged(self: *FallingBlocks, reaction: reactions.Reaction) !void {
+        if (self.fallables[registry.block_state_to_block[reaction.state]]) |fallable| if (fallable.shape) |shape_hook| if (try shape_hook(fallable.context, reaction)) return;
         try self.schedule(reaction.world, reaction.position, reaction.state);
     }
 
