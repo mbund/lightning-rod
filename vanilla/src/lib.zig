@@ -167,6 +167,8 @@ pub const BoatReplication = @import("vanilla_mobs").boat_replication.BoatReplica
 pub const Explosions = @import("vanilla_blocks").explosions.Explosions;
 pub const Tnt = @import("vanilla_mobs").tnt.Tnt;
 pub const TntReplication = @import("vanilla_mobs").tnt_replication.TntReplication;
+pub const FallingBlocks = @import("vanilla_falling_blocks").falling_blocks.FallingBlocks;
+pub const FallingBlockReplication = @import("vanilla_falling_blocks").falling_block_replication.FallingBlockReplication;
 pub const Placement = @import("vanilla_blocks").placement.Placement;
 pub const BlockWrites = @import("world_blocks").BlockWrites;
 pub const BlockEvents = @import("vanilla_blocks").block_events.BlockEvents;
@@ -353,6 +355,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(Boats, .{}),
     lightning_rod.plugin.configured(BoatItems, .{}),
     lightning_rod.plugin.configured(Tnt, .{}),
+    lightning_rod.plugin.configured(FallingBlocks, .{}),
     // After the blocks they are used on, whose own use comes first.
     lightning_rod.plugin.configured(FireStarters, FireStarters.Configuration{}),
     lightning_rod.plugin.configured(SpawnEggs, SpawnEggs.Configuration{}),
@@ -371,6 +374,7 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(MobReplication, MobReplication.Configuration{}),
     lightning_rod.plugin.configured(BoatReplication, .{}),
     lightning_rod.plugin.configured(TntReplication, .{}),
+    lightning_rod.plugin.configured(FallingBlockReplication, .{}),
     lightning_rod.plugin.configured(Equipment, Equipment.Configuration{}),
     lightning_rod.plugin.configured(ItemReplication, ItemReplication.Configuration{}),
     // Last, so what the tick changed is in the store as it ends.

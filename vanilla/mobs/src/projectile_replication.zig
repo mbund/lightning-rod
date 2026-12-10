@@ -117,7 +117,7 @@ pub const ProjectileReplication = struct {
     }
 
     fn identity(self: *ProjectileReplication, _: u32) Sync.Identity {
-        return .{ .uuid = self.reading.uuid, .entity_type = self.reading.entity_type, .object_data = self.reading.owner };
+        return .{ .uuid = self.reading.uuid, .entity_type = self.reading.entity_type, .object_data = .{ .value = self.reading.owner } };
     }
 
     fn body(self: *ProjectileReplication, _: u32) Sync.Body {

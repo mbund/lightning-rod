@@ -162,9 +162,24 @@ pub const Parts = packed struct(u8) {
     }
 };
 
+/// A block position in entity data, as BlockPos is written.
+pub const BlockPos = struct { x: i32, y: i32, z: i32 };
+
+/// A spawn packet's data: a number as it is, or a block state, which each release numbers its own way.
+pub const ObjectData = union(enum) {
+    value: i32,
+    block_state: u16,
+
+    fn written(self: ObjectData, registry: packets.Registry) !i32 {
+        return switch (self) {
+            .value => |value| value,
+            .block_state => |state| try registry.blockState(state),
+        };
+    }
+};
+
 /// An entity data packet's list of entries, as the protocol writes it.
 const MetadataList = packets.Returned(packets.Returned(wire.play.toClient.packet_set_entity_data.Writer.id).packedItems);
-
 
 /// What a living entity wears and holds, by EquipmentSlot's order: main hand, off hand, feet,
 /// legs, chest, head. Its kind writes each stack, an empty one where a slot holds nothing.
@@ -211,6 +226,16 @@ pub const Entries = struct {
 
     pub fn putBoolean(self: *Entries, key: u8, value: bool) !void {
         try self.put("boolean", bool, key, value);
+    }
+
+    pub fn putBlockPos(self: *Entries, key: u8, value: BlockPos) !void {
+        const Writer = wire.DataValue.cases.value.block_pos.Writer;
+        const write = struct {
+            fn write(packet: Writer, entry: Entry(BlockPos)) !Writer.Done {
+                return (try (try packet.id(@bitCast(entry.key))).serializer()).value(.{ .x = entry.value.x, .y = @intCast(entry.value.y), .z = entry.value.z });
+            }
+        }.write;
+        try self.list.advance(try packets.nested(.{write}).write((try self.list.next()).?, Entry(BlockPos){ .key = key, .value = value }));
     }
 
     /// Entity.DATA_POSE, as the pose's index.
@@ -390,7 +415,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             /// Its type, as the registry numbers it.
             entity_type: u32,
             /// The spawn packet's data field.
-            object_data: i32 = 0,
+            object_data: ObjectData = .{ .value = 0 },
         };
 
         /// Where an entity is: read only on the ticks something of it goes.
@@ -1866,7 +1891,7 @@ const Spawn = struct {
     id: i32,
     uuid: u128,
     kind: u32,
-    data: i32,
+    data: ObjectData,
     position: [3]f64,
     velocity: [3]f64,
     yaw: i8,
@@ -1876,7 +1901,7 @@ const Spawn = struct {
 
 fn spawnLegacy(packet: wire.play.toClient.packet_add_entity.Writer, registry: packets.Registry, spawn: Spawn) ![]u8 {
     const positioned = try (try (try (try (try (try packet.id(spawn.id)).uuid(spawn.uuid)).type(try registry.entityId(@intCast(spawn.kind)))).x(spawn.position[0])).y(spawn.position[1])).z(spawn.position[2]);
-    const data = try (try (try (try positioned.xRot(spawn.pitch)).yRot(spawn.yaw)).yHeadRot(spawn.head_yaw)).data(spawn.data);
+    const data = try (try (try (try positioned.xRot(spawn.pitch)).yRot(spawn.yaw)).yHeadRot(spawn.head_yaw)).data(try spawn.data.written(registry));
     return (try (try (try data.xa(shortVelocity(spawn.velocity[0]))).ya(shortVelocity(spawn.velocity[1]))).za(shortVelocity(spawn.velocity[2]))).finish();
 }
 
@@ -1887,7 +1912,7 @@ fn shortVelocity(value: f64) i16 {
 fn spawnPacked(packet: packed_wire.play.toClient.packet_add_entity.Writer, registry: packets.Registry, spawn: Spawn) ![]u8 {
     const positioned = try (try (try (try (try (try packet.id(spawn.id)).uuid(spawn.uuid)).type(try registry.entityId(@intCast(spawn.kind)))).x(spawn.position[0])).y(spawn.position[1])).z(spawn.position[2]);
     const rotated = try (try (try (try positioned.movement(.{ .x = spawn.velocity[0], .y = spawn.velocity[1], .z = spawn.velocity[2] })).xRot(spawn.pitch)).yRot(spawn.yaw)).yHeadRot(spawn.head_yaw);
-    return (try rotated.data(spawn.data)).finish();
+    return (try rotated.data(try spawn.data.written(registry))).finish();
 }
 
 pub const write_relative = .{ writeRelative, writeRelativeSteps };

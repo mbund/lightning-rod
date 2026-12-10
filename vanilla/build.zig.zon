@@ -37,6 +37,7 @@
         .vanilla_chests = .{ .path = "chests" },
         .vanilla_crafting_tables = .{ .path = "crafting_tables" },
         .vanilla_campfires = .{ .path = "campfires" },
+        .vanilla_falling_blocks = .{ .path = "falling_blocks" },
         .vanilla_furnaces = .{ .path = "furnaces" },
         .vanilla_content = .{ .path = "content" },
         .vanilla_crafting = .{ .path = "crafting" },

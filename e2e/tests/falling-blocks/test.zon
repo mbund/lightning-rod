@@ -1,0 +1,1 @@
+.{ .client = "FallingBlocksFixture", .scenarios = .{.{ .name = "falling-blocks" }} }
