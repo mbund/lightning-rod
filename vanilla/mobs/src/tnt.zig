@@ -234,17 +234,17 @@ pub const Tnt = struct {
         try deps.entities.addColumnHolder(.init(Tnt, self, loadColumns, unloadColumns));
         try self.primed.register();
         // PrimedTnt.isPickable: what projectiles hit and bounce off, and where no boat is placed.
-        try deps.mobs.deps.collisions.register(kinds, .{ .context = self, .pickable = pickableBox });
-        try deps.explosions.register(kinds, .{ .context = self, .look = lookPrimed, .hit = hitPrimed });
+        try deps.mobs.deps.collisions.registerRule(kinds, .{ .context = self, .pickable = pickableBox });
+        try deps.explosions.registerTarget(kinds, .{ .context = self, .look = lookPrimed, .hit = hitPrimed });
         // PrimedTnt.hurtServer takes nothing, so what strikes it bounces off.
-        try deps.hits.register(kinds, .{ .context = self, .solid = struckSolid, .box = struckBox, .on_ground = struckOnGround, .hurt = struckHurt, .attackable = false });
-        const tnt_states = [_]u16{ self.tnt_state, state_names.id("minecraft:tnt[unstable=true]") orelse return error.UnknownBlockState };
+        try deps.hits.registerStruck(kinds, .{ .context = self, .solid = struckSolid, .box = struckBox, .on_ground = struckOnGround, .hurt = struckHurt, .attackable = false });
+        const tnt_states = state_names.statesOf("minecraft:tnt") orelse return error.UnknownBlock;
         // TntBlock.dropFromExplosion: none, it primes instead.
-        try deps.explosions.onExploded(&tnt_states, .{ .context = self, .run = wasExploded }, false);
-        try deps.fire.onCaughtFire(&tnt_states, .{ .context = self, .run = caughtFire });
-        try deps.hits.onProjectileHit(&tnt_states, .{ .context = self, .run = projectileHitBlock });
-        try deps.world_blocks.on(.placed, &tnt_states, .init(Tnt, self, placed));
-        try deps.world_blocks.on(.neighbour, &tnt_states, .init(Tnt, self, neighbourChanged));
+        try deps.explosions.registerExploded(&.{"minecraft:tnt"}, .{ .context = self, .run = wasExploded }, false);
+        try deps.fire.registerCaughtFire(&.{"minecraft:tnt"}, .{ .context = self, .run = caughtFire });
+        try deps.hits.registerProjectileHit(&.{"minecraft:tnt"}, .{ .context = self, .run = projectileHitBlock });
+        try deps.world_blocks.on(.placed, tnt_states, .init(Tnt, self, placed));
+        try deps.world_blocks.on(.neighbour, tnt_states, .init(Tnt, self, neighbourChanged));
         try deps.actions.on(item_actions.Binding.bind(Tnt, self, use));
         return self;
     }
@@ -661,7 +661,7 @@ pub const Tnt = struct {
 
     /// TntBlock.onProjectileHit: a burning projectile that may act there lights it, by whoever
     /// shot it, and the block goes.
-    fn projectileHitBlock(raw: *anyopaque, hit: hits_module.ProjectileHit) anyerror!void {
+    fn projectileHitBlock(raw: *anyopaque, hit: hits_module.BlockHit) anyerror!void {
         const self: *Tnt = @ptrCast(@alignCast(raw));
         if (!hit.burning or !hit.may_interact) return;
         try self.projectileHit(hit.world, hit.position, hit.owner);

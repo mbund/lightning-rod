@@ -254,9 +254,9 @@ pub const Explosions = struct {
             air.* = fluids.isAir(@intCast(state));
             cost.* = costOf(@intCast(state), air.*);
         }
-        try self.register(.of(&.{self.player_kind}), .{ .context = self, .look = lookPlayer, .hit = hitPlayer });
-        try self.register(.of(&.{self.item_kind}), .{ .context = self, .look = lookItem, .hit = hitItem });
-        try self.register(.of(&.{self.orb_kind}), .{ .context = self, .look = lookOrb, .hit = hitOrb });
+        try self.registerTarget(.of(&.{self.player_kind}), .{ .context = self, .look = lookPlayer, .hit = hitPlayer });
+        try self.registerTarget(.of(&.{self.item_kind}), .{ .context = self, .look = lookItem, .hit = hitItem });
+        try self.registerTarget(.of(&.{self.orb_kind}), .{ .context = self, .look = lookOrb, .hit = hitOrb });
         return self;
     }
 
@@ -291,7 +291,7 @@ pub const Explosions = struct {
     }
 
     /// The kinds of entity an explosion reaches, each said once: how it finds and hits them.
-    pub fn register(self: *Explosions, kinds: entities.Kinds, target: Target) !void {
+    pub fn registerTarget(self: *Explosions, kinds: entities.Kinds, target: Target) !void {
         var each = kinds.bits.iterator(.{});
         while (each.next()) |kind| {
             if (self.targets[kind] != null) return error.ExplosionTargetTaken;
@@ -307,13 +307,14 @@ pub const Explosions = struct {
         self.settle_count += 1;
     }
 
-    /// Block.wasExploded for the states of a block, and whether it drops as an explosion breaks it.
-    pub fn onExploded(self: *Explosions, states: []const u16, exploded: Exploded, drops: bool) !void {
-        for (states) |state| {
+    /// Startup only: Block.wasExploded for blocks, by name, and whether they drop as an explosion
+    /// breaks them.
+    pub fn registerExploded(self: *Explosions, names: []const []const u8, exploded: Exploded, drops: bool) !void {
+        for (names) |name| for (state_names.statesOf(name) orelse return error.UnknownBlock) |state| {
             if (self.exploded[state] != null) return error.ExplodedTaken;
             self.exploded[state] = exploded;
             self.keeps_drops[state] = !drops;
-        }
+        };
     }
 
     /// ServerLevel.explode: ServerExplosion.explode, then its packets.
@@ -704,7 +705,6 @@ pub const Explosions = struct {
         }
         return count;
     }
-
 
     // The kinds an explosion reaches that this keeps: players, dropped items and experience orbs.
 

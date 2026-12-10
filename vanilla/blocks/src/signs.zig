@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const reactions = @import("world_blocks").reactions;
@@ -34,6 +35,14 @@ const assert = std.debug.assert;
 
 pub const woods = [_][]const u8{ "oak", "spruce", "birch", "acacia", "cherry", "jungle", "dark_oak", "pale_oak", "mangrove", "bamboo", "crimson", "warped" };
 pub const Wood = std.math.IntFittingRange(0, woods.len - 1);
+/// Every sign block: standing, wall, hanging and wall hanging, for each wood.
+pub const block_names = names: {
+    var all: [4 * woods.len][]const u8 = undefined;
+    for (woods, 0..) |wood, w| for ([_][]const u8{ "_sign", "_wall_sign", "_hanging_sign", "_wall_hanging_sign" }, 0..) |kind, k| {
+        all[4 * w + k] = "minecraft:" ++ wood ++ kind;
+    };
+    break :names all;
+};
 
 pub const Kind = enum(u2) {
     standing,
@@ -141,24 +150,6 @@ pub const Layout = struct {
             .ceiling => self.ceiling[value.wood][@intFromBool(value.attached)][value.turn][water],
             .wall_hanging => self.wall_hanging[value.wood][value.turn][water],
         };
-    }
-
-    /// The runs of sign states, each a run of whole blocks with no other between: those handlers
-    /// are registered over.
-    pub fn runs(self: *const Layout, output: *[8][2]u16) []const [2]u16 {
-        var count: usize = 0;
-        var at: usize = 0;
-        while (at < self.infos.len) {
-            if (self.infos[at] == null) {
-                at += 1;
-                continue;
-            }
-            const start = at;
-            while (at < self.infos.len and self.infos[at] != null) at += 1;
-            output[count] = .{ self.first + @as(u16, @intCast(start)), self.first + @as(u16, @intCast(at - 1)) };
-            count += 1;
-        }
-        return output[0..count];
     }
 };
 
@@ -353,14 +344,11 @@ pub const Signs = struct {
             item.* = @intCast(game_data.registry.itemId(applicator) orelse return error.UnknownItem);
         for (&self.hanging_items, woods) |*item, wood|
             item.* = @intCast(game_data.registry.itemId(try std.fmt.bufPrint(&name, "minecraft:{s}_hanging_sign", .{wood})) orelse return error.UnknownItem);
-        var runs: [8][2]u16 = undefined;
-        for (self.layout.runs(&runs)) |run| {
-            try deps.actions.register(BlockActions.Handler.init(self, run[0], run[1], apply));
-            for (run[0]..run[1] + 1) |state| {
-                // Wall hanging signs never lose their hold.
-                if (self.layout.info(@intCast(state)).?.kind == .wall_hanging) continue;
-                try deps.world_blocks.on(.shape, &.{@intCast(state)}, .init(Signs, self, shape));
-            }
+        try deps.actions.register(&block_names, .init(self, apply));
+        for (block_names) |block_name| {
+            // Wall hanging signs never lose their hold.
+            if (std.mem.endsWith(u8, block_name, "_wall_hanging_sign")) continue;
+            try deps.world_blocks.on(.shape, state_names.statesOf(block_name) orelse return error.UnknownBlock, .init(Signs, self, shape));
         }
         try deps.input.on(.sign_update, self, .{ onUpdate, onUpdateSlot });
         return self;

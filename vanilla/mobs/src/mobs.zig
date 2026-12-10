@@ -362,7 +362,7 @@ pub const Mobs = struct {
         self.column_reads = try allocator.create(entities.durable.Prefetch(encoded_size));
         try deps.entities.addColumnHolder(.init(Mobs, self, loadColumns, unloadColumns));
         if (deps.effect_commands) |effect_commands| try effect_commands.useOthers(mob_effects.commandTargets(self));
-        try deps.collisions.register(.of(&.{Players.entityKind()}), .{ .context = self, .pushable = playerPushable, .pickable = playerPickable, .living = playerPickable, .position = playerPosition });
+        try deps.collisions.registerRule(.of(&.{Players.entityKind()}), .{ .context = self, .pushable = playerPushable, .pickable = playerPickable, .living = playerPickable, .position = playerPosition });
         return self;
     }
 
@@ -384,8 +384,8 @@ pub const Mobs = struct {
         try self.deps.entities.addTickerKind(self, kind);
         // How mobs meet others, living bodies all: pushable, which vehicles collide with and what
         // pushes, and pickable.
-        try self.deps.collisions.register(one, .{ .context = self, .pushable = mobPushable, .pickable = mobPickable, .living = mobPickable, .position = mobPosition, .nudge = mobNudge, .touched = mobTouched });
-        try self.deps.explosions.register(one, .{ .context = self, .look = explosionLook, .hit = explosionHit });
+        try self.deps.collisions.registerRule(one, .{ .context = self, .pushable = mobPushable, .pickable = mobPickable, .living = mobPickable, .position = mobPosition, .nudge = mobNudge, .touched = mobTouched });
+        try self.deps.explosions.registerTarget(one, .{ .context = self, .look = explosionLook, .hit = explosionHit });
         self.widest_half = @max(self.widest_half, @as(f64, made.width) / 2);
         self.tallest = @max(self.tallest, @as(f64, made.height));
         try self.readTags();

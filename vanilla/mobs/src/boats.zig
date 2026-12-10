@@ -296,10 +296,10 @@ pub const Boats = struct {
         try self.boats.register();
         // AbstractBoat: canBeCollidedWith, isPushable and isPickable while it is in the world, and
         // its own push.
-        try deps.collisions.register(kinds, .{ .context = self, .solid = boatBox, .pushable = boatBox, .pickable = boatBox, .position = boatPosition, .nudge = boatNudge, .pushes = boatPushes });
+        try deps.collisions.registerRule(kinds, .{ .context = self, .solid = boatBox, .pushable = boatBox, .pickable = boatBox, .position = boatPosition, .nudge = boatNudge, .pushes = boatPushes });
         // VehicleEntity: what players' hits, projectiles and explosions do to a boat.
-        try deps.hits.register(kinds, .{ .context = self, .solid = struckSolid, .box = struckBox, .on_ground = struckOnGround, .hurt = struckHurt, .push = struckPush, .ignite = struckIgnite, .animate = struckAnimate, .interact = struckInteract });
-        try deps.explosions.register(kinds, .{ .context = self, .look = explosionLook, .hit = explosionHit });
+        try deps.hits.registerStruck(kinds, .{ .context = self, .solid = struckSolid, .box = struckBox, .on_ground = struckOnGround, .hurt = struckHurt, .push = struckPush, .ignite = struckIgnite, .animate = struckAnimate, .interact = struckInteract });
+        try deps.explosions.registerTarget(kinds, .{ .context = self, .look = explosionLook, .hit = explosionHit });
         // A mob that goes leaves the boat it rode.
         try deps.mobs.onRelease(.{ .context = self, .released = forgetReleased });
         try deps.input.on(.move_vehicle, self, onVehicleMove);

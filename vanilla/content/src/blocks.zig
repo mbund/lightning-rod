@@ -52,11 +52,13 @@ pub const Blocks = struct {
         try self.published.registerData(name, data_max);
     }
 
-    /// Startup only: what puts a block out, by its name.
-    pub fn registerDouse(self: *Blocks, name: []const u8, douse: Douse) !void {
-        const block = state_names.block(name) orelse return error.UnknownBlock;
-        if (self.douses[block] != null) return error.DuplicateDouse;
-        self.douses[block] = douse;
+    /// Startup only: what puts blocks out, by name.
+    pub fn registerDouse(self: *Blocks, names: []const []const u8, douse: Douse) !void {
+        for (names) |name| {
+            const block = state_names.block(name) orelse return error.UnknownBlock;
+            if (self.douses[block] != null) return error.DuplicateDouse;
+            self.douses[block] = douse;
+        }
     }
 
     /// What puts a state's block out, none where nothing registered it.

@@ -40,7 +40,7 @@ pub const CraftingTables = struct {
                 .book = .{ .station = @intCast(game_data.registry.itemId("minecraft:crafting_table").?), .grid = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, .width = 3 },
             },
         });
-        try deps.actions.register(BlockActions.Handler.init(self, self.state, self.state, apply));
+        try deps.actions.register(&.{"minecraft:crafting_table"}, .init(self, apply));
         // Not a block entity: its menus close as the block goes, as their stillValid finds it.
         try deps.world_blocks.on(.block_entity_removed, &.{self.state}, .init(CraftingTables, self, removed));
         return self;

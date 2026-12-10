@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 const chunks = @import("chunks");
 const inventories = @import("inventories");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -77,10 +78,9 @@ pub const Cake = struct {
                 if (!std.mem.eql(u8, game_data.registry.blockStateName(state).?, expected)) return error.UnexpectedCandleCakeStates;
             }
         }
-        try deps.actions.register(BlockActions.Handler.init(self, uneaten, uneaten + max_bites, use));
-        try deps.actions.register(BlockActions.Handler.init(self, self.candle_cakes, self.candle_cakes + 2 * Candles.colours - 1, useCandleCake));
-        for (uneaten..uneaten + max_bites + 1) |state| try deps.world_blocks.on(.shape, &.{@intCast(state)}, .init(Cake, self, shape));
-        for (self.candle_cakes..self.candle_cakes + 2 * Candles.colours) |state| try deps.world_blocks.on(.shape, &.{@intCast(state)}, .init(Cake, self, shape));
+        try deps.actions.register(&.{"minecraft:cake"}, .init(self, use));
+        try deps.actions.register(&Candles.cake_names, .init(self, useCandleCake));
+        for ([_][]const u8{"minecraft:cake"} ++ Candles.cake_names) |name| try deps.world_blocks.on(.shape, state_names.statesOf(name) orelse return error.UnknownBlock, .init(Cake, self, shape));
         return self;
     }
 

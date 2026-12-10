@@ -344,7 +344,7 @@ test "tools turn vanilla's states into what vanilla turns them into" {
     definitions.douses = try std.testing.allocator.alloc(?Blocks.Douse, registry.blocks.len);
     defer std.testing.allocator.free(definitions.douses);
     @memset(definitions.douses, null);
-    for ([_][]const u8{ "minecraft:campfire", "minecraft:soul_campfire" }) |name| try definitions.registerDouse(name, .{ .sound = "minecraft:block.fire.extinguish", .shovel = true });
+    try definitions.registerDouse(&.{ "minecraft:campfire", "minecraft:soul_campfire" }, .{ .sound = "minecraft:block.fire.extinguish", .shovel = true });
     tools.deps.block_definitions = &definitions;
     try tools.build();
     const Case = struct { tool: Tool, from: []const u8, kind: Kind, to: []const u8 };

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 const inventories = @import("inventories");
 const item_data = @import("vanilla_items").item_data;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -40,6 +41,8 @@ pub const encoded_bytes = 1 + slots * 8;
 /// Direction.from2DDataValue order, which Direction.fromYRot indexes by quarter turn.
 pub const Facing = enum(u2) { south, west, north, east };
 pub const Kind = enum(u1) { campfire, soul_campfire };
+/// The campfire blocks, by kind.
+const names = [_][]const u8{ "minecraft:campfire", "minecraft:soul_campfire" };
 pub const Properties = struct { facing: Facing, lit: bool, signal_fire: bool, waterlogged: bool };
 
 /// Each kind's 32 states, in the registry's order: facing, then lit, signal fire and waterlogged,
@@ -228,19 +231,18 @@ pub const Campfires = struct {
             .damage = try deps.damage_types.register("minecraft:campfire"),
         };
         try deps.blocks.registerEntityData("minecraft:campfire", data_max);
-        for ([_][]const u8{ "minecraft:campfire", "minecraft:soul_campfire" }) |name| try deps.blocks.registerDouse(name, .{ .sound = "minecraft:block.fire.extinguish", .shovel = true });
-        try deps.levels.registerBlocks(&.{ "minecraft:campfire", "minecraft:soul_campfire" }, .{ .context = self, .inside = inside });
+        try deps.blocks.registerDouse(&names, .{ .sound = "minecraft:block.fire.extinguish", .shovel = true });
+        try deps.levels.registerBehaviour(&names, .{ .context = self, .inside = inside });
         self.kind = try deps.containers.register(.{
             .name = id,
             .context = self,
             .ticker = .{ .slots = slots, .accepts = accepts, .tick = tickOne, .changed = changed, .forget = forget },
         });
-        for (self.layout.first) |first| {
-            try deps.actions.register(BlockActions.Handler.init(self, first, first + 31, apply));
-            for (first..first + 32) |state| {
-                try deps.world_blocks.on(.shape, &.{@intCast(state)}, .init(Campfires, self, shape));
-                try deps.world_blocks.on(.block_entity_removed, &.{@intCast(state)}, .init(Campfires, self, removed));
-            }
+        try deps.actions.register(&names, .init(self, apply));
+        for (names) |name| {
+            const states = state_names.statesOf(name) orelse return error.UnknownBlock;
+            try deps.world_blocks.on(.shape, states, .init(Campfires, self, shape));
+            try deps.world_blocks.on(.block_entity_removed, states, .init(Campfires, self, removed));
         }
         return self;
     }

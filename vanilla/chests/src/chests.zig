@@ -2,6 +2,7 @@
 //! opens unless a block sits on its lid, and lifts its lid while anyone looks in.
 const std = @import("std");
 const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 const chunks = @import("chunks");
 const inventories = @import("inventories");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -50,12 +51,10 @@ pub const Chests = struct {
         });
         self.tick_kind = try deps.ticks.register("minecraft:chest", .block, .init(Chests, self, recheckOpeners));
         try deps.world_blocks.onEvent(chest_block, .init(Chests, self, lidMoved));
-        const block = game_data.registry.blocks[chest_block];
-        try deps.actions.register(BlockActions.Handler.init(self, @intCast(block.min_state), @intCast(block.max_state), apply));
-        var chests: [self.states.info.len]u16 = undefined;
-        for (&chests, 0..) |*state, at| state.* = self.states.minimum + @as(u16, @intCast(at));
-        try deps.world_blocks.on(.block_entity_removed, &chests, .init(Chests, self, removed));
-        try deps.world_blocks.on(.shape, &chests, .init(Chests, self, shape));
+        try deps.actions.register(&.{"minecraft:chest"}, .init(self, apply));
+        const chests = state_names.statesOf("minecraft:chest") orelse return error.UnknownBlock;
+        try deps.world_blocks.on(.block_entity_removed, chests, .init(Chests, self, removed));
+        try deps.world_blocks.on(.shape, chests, .init(Chests, self, shape));
         return self;
     }
 

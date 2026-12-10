@@ -33,7 +33,7 @@ pub const BlockBehaviours = struct {
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*BlockBehaviours {
         const self = try create(allocator, deps);
-        for (self.entries()) |entry| try deps.levels.registerBlocks(entry.names, entry.behaviour);
+        for (self.entries()) |entry| try deps.levels.registerBehaviour(entry.names, entry.behaviour);
         return self;
     }
 

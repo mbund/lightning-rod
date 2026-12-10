@@ -77,7 +77,7 @@ pub const EntityCollisions = struct {
     }
 
     /// Each kind says once.
-    pub fn register(self: *EntityCollisions, kinds: entities.Kinds, rule: Rule) !void {
+    pub fn registerRule(self: *EntityCollisions, kinds: entities.Kinds, rule: Rule) !void {
         var each_kind = kinds.bits.iterator(.{});
         while (each_kind.next()) |kind| {
             if (self.rules[kind] != null) return error.CollisionRuleTaken;

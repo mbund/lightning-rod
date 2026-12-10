@@ -17,6 +17,7 @@ const sessions = @import("sessions");
 const protocols = @import("minecraft_packets").protocols;
 const network = @import("networking");
 const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 const packets = @import("minecraft_packets");
 const minecraft = @import("minecraft_model");
 const Experience = @import("vanilla_survival").experience.Experience;
@@ -432,8 +433,7 @@ pub fn verifyReadWindow() !void {
         }
     };
     var action: Action = .{ .terrain = fixture.mining.deps.chunks };
-    const obsidian: u16 = @intCast(game_data.registry.block_obsidian_default_state);
-    try fixture.mining.deps.actions.register(BlockActions.Handler.init(&action, obsidian, obsidian, Action.apply));
+    try fixture.mining.deps.actions.register(&.{"minecraft:obsidian"}, .init(&action, Action.apply));
     for (0..fixture.mining.deps.players.records.len) |index| {
         fixture.mining.deps.player_states.records[index].gamemode = .creative;
         try fixture.dig(index, 0, .{ .x = position.x + @as(i32, @intCast(index)), .y = position.y, .z = position.z });
@@ -667,7 +667,7 @@ pub fn verifyExperience() !void {
             }
         };
         var rejection: Reject = .{};
-        if (case.denied) try fixture.mining.deps.actions.register(BlockActions.Handler.init(&rejection, state, state, Reject.apply));
+        if (case.denied) try fixture.mining.deps.actions.register(&.{state_names.nameOf(game_data.registry.block_state_to_block[state])}, .init(&rejection, Reject.apply));
         const random_before = fixture.mining.deps.levels.random.state();
         bounded.fail_index = bounded.alloc_index;
         try fixture.dig(0, 0, position);

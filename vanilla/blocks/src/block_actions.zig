@@ -3,11 +3,13 @@ const chunks = @import("chunks");
 const minecraft = @import("minecraft_model");
 const Players = @import("players").players.Players;
 const inventories = @import("inventories");
+const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 
 pub const BlockActions = struct {
     pub const id = "minecraft:block_actions";
 
-    pub const Configuration = struct { maximum: usize = 32 };
+    pub const Configuration = struct {};
 
     pub const Request = struct {
         action: enum { place, use, remove },
@@ -22,8 +24,6 @@ pub const BlockActions = struct {
     pub const Result = enum { pass, applied, denied };
 
     pub const Handler = struct {
-        minimum: u16,
-        maximum: u16,
         context: *anyopaque,
         vtable: *const VTable,
 
@@ -31,7 +31,7 @@ pub const BlockActions = struct {
             apply: *const fn (*anyopaque, Request) anyerror!Result,
         };
 
-        pub fn init(owner: anytype, minimum: u16, maximum: u16, comptime handler: anytype) Handler {
+        pub fn init(owner: anytype, comptime handler: anytype) Handler {
             const Adapter = struct {
                 const vtable: VTable = .{ .apply = @This().invoke };
 
@@ -40,36 +40,31 @@ pub const BlockActions = struct {
                     return handler(typed, request);
                 }
             };
-            return .{ .context = owner, .minimum = minimum, .maximum = maximum, .vtable = &Adapter.vtable };
+            return .{ .context = owner, .vtable = &Adapter.vtable };
         }
     };
 
-    handlers: []Handler,
-    count: usize = 0,
+    /// By block: who uses, places and removes it.
+    handlers: []?Handler,
 
-    pub fn init(allocator: std.mem.Allocator, config: Configuration) !*BlockActions {
+    pub fn init(allocator: std.mem.Allocator, _: Configuration) !*BlockActions {
         const self = try allocator.create(BlockActions);
-        self.* = .{ .handlers = try allocator.alloc(Handler, config.maximum) };
+        self.* = .{ .handlers = try allocator.alloc(?Handler, game_data.registry.blocks.len) };
+        @memset(self.handlers, null);
         return self;
     }
 
-    pub fn register(self: *BlockActions, handler: Handler) !void {
-        std.debug.assert(handler.minimum <= handler.maximum);
-
-        for (self.handlers[0..self.count]) |previous| {
-            if (handler.minimum <= previous.maximum and previous.minimum <= handler.maximum) return error.OverlappingBlockActions;
+    /// Startup only: who acts for blocks, by name, one for each block.
+    pub fn register(self: *BlockActions, names: []const []const u8, handler: Handler) !void {
+        for (names) |name| {
+            const block = state_names.block(name) orelse return error.UnknownBlock;
+            if (self.handlers[block] != null) return error.BlockActionTaken;
+            self.handlers[block] = handler;
         }
-
-        if (self.count == self.handlers.len) return error.BlockActionCapacity;
-        self.handlers[self.count] = handler;
-        self.count += 1;
     }
 
     pub fn apply(self: *BlockActions, request: Request) !Result {
-        for (self.handlers[0..self.count]) |handler| {
-            if (request.state >= handler.minimum and request.state <= handler.maximum) return handler.vtable.apply(handler.context, request);
-        }
-
-        return .pass;
+        const handler = self.handlers[game_data.registry.block_state_to_block[request.state]] orelse return .pass;
+        return handler.vtable.apply(handler.context, request);
     }
 };

@@ -111,5 +111,5 @@ pub fn bodyBlocks(allocator: std.mem.Allocator, levels: *Levels, client: *Client
 /// levels. Their edits go nowhere a test reads.
 pub fn behaviourBlocks(allocator: std.mem.Allocator, blocks: *MobBlocks, client: *ClientRegistries) !void {
     const behaviours = try BlockBehaviours.create(allocator, .{ .levels = undefined, .damage_types = try damageTypes(allocator, client), .block_edits = undefined });
-    for (behaviours.entries()) |entry| try blocks.register(entry.names, entry.behaviour);
+    for (behaviours.entries()) |entry| try blocks.registerBehaviour(entry.names, entry.behaviour);
 }

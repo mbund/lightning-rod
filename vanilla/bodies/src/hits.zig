@@ -7,6 +7,7 @@ const game_data = @import("game_data");
 const entities = @import("entities");
 const chunks = @import("chunks");
 const body = @import("body.zig");
+const state_names = @import("vanilla_content").state_names;
 
 /// Who struck: the world, or a player, whose creative mode some kinds heed.
 pub const Attacker = union(enum) { world, player: struct { slot: usize, creative: bool } };
@@ -35,7 +36,7 @@ pub const Struck = struct {
 };
 
 /// A projectile that hit a block, as BlockBehaviour.onProjectileHit reads it.
-pub const ProjectileHit = struct {
+pub const BlockHit = struct {
     world: u32,
     position: chunks.Position,
     state: u16,
@@ -48,9 +49,9 @@ pub const ProjectileHit = struct {
 };
 
 /// BlockBehaviour.onProjectileHit for a block's states.
-pub const OnProjectileHit = struct {
+pub const ProjectileHit = struct {
     context: *anyopaque,
-    run: *const fn (context: *anyopaque, hit: ProjectileHit) anyerror!void,
+    run: *const fn (context: *anyopaque, hit: BlockHit) anyerror!void,
 };
 
 pub const Hits = struct {
@@ -62,17 +63,17 @@ pub const Hits = struct {
     /// The kinds that registered.
     kinds: entities.Kinds = .{},
     /// By state, what a projectile that hits it does.
-    blocks: []?OnProjectileHit,
+    blocks: []?ProjectileHit,
 
     pub fn init(allocator: std.mem.Allocator, _: Dependencies) !*Hits {
         const self = try allocator.create(Hits);
-        self.* = .{ .blocks = try allocator.alloc(?OnProjectileHit, game_data.registry.block_state_names.len) };
+        self.* = .{ .blocks = try allocator.alloc(?ProjectileHit, game_data.registry.block_state_names.len) };
         @memset(self.blocks, null);
         return self;
     }
 
     /// Startup only: what kinds do when struck, one answer for each kind.
-    pub fn register(self: *Hits, kinds: entities.Kinds, struck: Struck) !void {
+    pub fn registerStruck(self: *Hits, kinds: entities.Kinds, struck: Struck) !void {
         var each = kinds.bits.iterator(.{});
         while (each.next()) |kind| {
             if (self.struck[kind] != null) return error.StruckTaken;
@@ -86,16 +87,16 @@ pub const Hits = struct {
         return self.struck[kind];
     }
 
-    /// Startup only: what a projectile that hits these states does.
-    pub fn onProjectileHit(self: *Hits, states: []const u16, hit: OnProjectileHit) !void {
-        for (states) |state| {
+    /// Startup only: what a projectile that hits blocks does, by name.
+    pub fn registerProjectileHit(self: *Hits, names: []const []const u8, hit: ProjectileHit) !void {
+        for (names) |name| for (state_names.statesOf(name) orelse return error.UnknownBlock) |state| {
             if (self.blocks[state] != null) return error.ProjectileHitTaken;
             self.blocks[state] = hit;
-        }
+        };
     }
 
     /// What a projectile that hits a state does, none where nothing happens.
-    pub fn projectileHitOf(self: *const Hits, state: u16) ?OnProjectileHit {
+    pub fn projectileHitOf(self: *const Hits, state: u16) ?ProjectileHit {
         return self.blocks[state];
     }
 };

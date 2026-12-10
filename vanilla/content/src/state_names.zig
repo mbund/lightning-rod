@@ -23,6 +23,30 @@ pub fn block(name: []const u8) ?u16 {
     return if (blocks.get(name)) |index| @intCast(index) else null;
 }
 
+/// A block's states, by its name: a slice of one table of every state, so nothing is allocated.
+pub fn statesOf(name: []const u8) ?[]const u16 {
+    return statesOfBlock(block(name) orelse return null);
+}
+
+/// A block's states, by its index.
+pub fn statesOfBlock(index: u16) []const u16 {
+    const info = game_data.registry.blocks[index];
+    return every_state[@intCast(info.min_state) .. @as(usize, @intCast(info.max_state)) + 1];
+}
+
+/// A block's name, without properties: what registrations take, for a block found by its index.
+pub fn nameOf(index: u16) []const u8 {
+    const name = game_data.registry.block_state_names[@intCast(game_data.registry.blocks[index].default_state)];
+    return name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len];
+}
+
+const every_state: [game_data.registry.block_state_names.len]u16 = every: {
+    @setEvalBranchQuota(4 * game_data.registry.block_state_names.len);
+    var all: [game_data.registry.block_state_names.len]u16 = undefined;
+    for (&all, 0..) |*state, index| state.* = index;
+    break :every all;
+};
+
 fn build() void {
     if (ready.load(.acquire)) return;
     fill() catch |err| std.debug.panic("state names: {t}", .{err});
@@ -48,4 +72,9 @@ test "every state and block is found by its name" {
     try std.testing.expectEqual(@as(?u16, null), id("minecraft:not_a_block"));
     try std.testing.expectEqual(@as(?u16, @intCast(game_data.registry.block_state_to_block[game_data.registry.block_stone_default_state])), block("minecraft:stone"));
     try std.testing.expectEqual(@as(?u16, null), block("minecraft:stone[]"));
+    const chest = block("minecraft:chest").?;
+    try std.testing.expectEqualStrings("minecraft:chest", nameOf(chest));
+    const chest_states = statesOf("minecraft:chest").?;
+    try std.testing.expectEqual(@as(usize, @intCast(game_data.registry.blocks[chest].max_state - game_data.registry.blocks[chest].min_state + 1)), chest_states.len);
+    for (chest_states) |state| try std.testing.expectEqual(chest, game_data.registry.block_state_to_block[state]);
 }

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const reactions = @import("world_blocks").reactions;
@@ -30,6 +31,16 @@ pub const Candles = struct {
     /// The plain candle, then the sixteen dyed ones in the registry's order.
     pub const colours = 17;
     pub const colour_names = [colours][]const u8{ "", "white_", "orange_", "magenta_", "light_blue_", "yellow_", "lime_", "pink_", "gray_", "light_gray_", "cyan_", "purple_", "blue_", "brown_", "green_", "red_", "black_" };
+    /// The candle blocks, by colour.
+    pub const names = byColour("candle");
+    /// The candle cake blocks, by colour of their candle.
+    pub const cake_names = byColour("candle_cake");
+
+    fn byColour(comptime block: []const u8) [colours][]const u8 {
+        var all: [colours][]const u8 = undefined;
+        for (&all, colour_names) |*name, colour| name.* = "minecraft:" ++ colour ++ block;
+        return all;
+    }
     /// Each colour's states: candles 1 to 4, then lit and waterlogged, each true before false.
     const per_colour = 16;
     pub const Properties = struct { colour: u5, candles: u3, lit: bool, waterlogged: bool };
@@ -60,13 +71,10 @@ pub const Candles = struct {
             var buffer: [96]u8 = undefined;
             const expected = try std.fmt.bufPrint(&buffer, "minecraft:{s}candle[candles={d},lit={},waterlogged={}]", .{ colour_names[properties.colour], properties.candles, properties.lit, properties.waterlogged });
             if (!std.mem.eql(u8, name, expected)) return error.UnexpectedCandleStates;
-            try deps.world_blocks.on(.shape, &.{state}, .init(Candles, self, shape));
         }
-        for (colour_names) |colour| {
-            var buffer: [48]u8 = undefined;
-            try deps.block_definitions.registerDouse(try std.fmt.bufPrint(&buffer, "minecraft:{s}candle", .{colour}), .{ .sound = "minecraft:block.candle.extinguish" });
-        }
-        try deps.actions.register(BlockActions.Handler.init(self, self.first, self.first + colours * per_colour - 1, apply));
+        for (names) |name| try deps.world_blocks.on(.shape, state_names.statesOf(name) orelse return error.UnknownBlock, .init(Candles, self, shape));
+        try deps.block_definitions.registerDouse(&names, .{ .sound = "minecraft:block.candle.extinguish" });
+        try deps.actions.register(&names, .init(self, apply));
         return self;
     }
 

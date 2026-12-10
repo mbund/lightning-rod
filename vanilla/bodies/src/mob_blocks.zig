@@ -201,7 +201,7 @@ pub const MobBlocks = struct {
 
     /// What a block does to the bodies that meet it, for each of its states. Its marks change with
     /// it, so it comes before any section is marked. One behaviour may serve several blocks.
-    pub fn register(self: *MobBlocks, names: []const []const u8, behaviour: block_effects.Behaviour) !void {
+    pub fn registerBehaviour(self: *MobBlocks, names: []const []const u8, behaviour: block_effects.Behaviour) !void {
         if (self.behaviour_count == no_behaviour) return error.TooManyBlockBehaviours;
         const index = self.behaviour_count;
         for (names) |name| {

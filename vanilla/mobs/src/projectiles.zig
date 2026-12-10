@@ -548,7 +548,7 @@ pub const Projectiles = struct {
         try deps.mobs.deps.world_blocks.follow(.init(Projectiles, self, blocksChanged));
         // Explosions push those flying, sleepers woken first where they are.
         try deps.explosions.registerSettle(.{ .context = self, .run = settleNear });
-        try deps.explosions.register(self.kinds, .{ .context = self, .look = lookExploded, .hit = hitExploded });
+        try deps.explosions.registerTarget(self.kinds, .{ .context = self, .look = lookExploded, .hit = hitExploded });
         // Mobs shoot through the projectiles once they start.
         deps.mobs.projectiles = self;
         return self;

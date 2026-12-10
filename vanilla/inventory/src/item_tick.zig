@@ -94,7 +94,7 @@ pub const ItemTick = struct {
         };
         try deps.physics.deps.levels.deps.world_blocks.follow(.init(ItemTick, self, blocksChanged));
         // A solid entity moving onto a sleeping item wakes it, to be pushed out as vanilla's would.
-        if (deps.physics.deps.levels.deps.collisions) |collisions| try collisions.register(ItemEntities.kinds, .{ .context = self, .wake = wakeItem });
+        if (deps.physics.deps.levels.deps.collisions) |collisions| try collisions.registerRule(ItemEntities.kinds, .{ .context = self, .wake = wakeItem });
         try deps.entities.addTicker(self.ticker());
         return self;
     }

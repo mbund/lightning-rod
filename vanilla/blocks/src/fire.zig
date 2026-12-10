@@ -217,7 +217,7 @@ pub const Fire = struct {
     /// What fire does to the bodies inside it, which fixtures without fire's ticks register too.
     pub fn registerBodies(levels: *Levels) !void {
         soul_fire_state = state_names.id("minecraft:soul_fire") orelse return error.UnknownBlockState;
-        try levels.registerBlocks(&.{ "minecraft:fire", "minecraft:soul_fire" }, .{ .context = &soul_fire_state, .inside = inside });
+        try levels.registerBehaviour(&.{ "minecraft:fire", "minecraft:soul_fire" }, .{ .context = &soul_fire_state, .inside = inside });
     }
 
     /// BaseFireBlock.entityInside: it sets alight, then burns, soul fire twice as hard.
@@ -227,12 +227,12 @@ pub const Fire = struct {
         touch.hurtAfter(.fire_ignite, .in_fire, if (touch.state == soul.*) 2.0 else 1.0);
     }
 
-    /// Startup only: what a block does as it burns away, for its states.
-    pub fn onCaughtFire(self: *Fire, states: []const u16, caught: CaughtFire) !void {
-        for (states) |state| {
+    /// Startup only: what blocks do as they burn away, by name.
+    pub fn registerCaughtFire(self: *Fire, names: []const []const u8, caught: CaughtFire) !void {
+        for (names) |name| for (state_names.statesOf(name) orelse return error.UnknownBlock) |state| {
             if (self.caught[state] != null) return error.CaughtFireTaken;
             self.caught[state] = caught;
-        }
+        };
     }
 
     /// Tags come with the definitions, which a datapack may change.

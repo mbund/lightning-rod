@@ -60,6 +60,8 @@ pub const FireStarters = struct {
     lit: []u16,
     /// By block: the campfires tag.
     campfires: []bool,
+    /// The blocks burning projectiles light, by name.
+    shot_blocks: [][]const u8,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*FireStarters {
         const self = try allocator.create(FireStarters);
@@ -71,26 +73,27 @@ pub const FireStarters = struct {
             .fire_charge = @intCast(registry.itemId("minecraft:fire_charge") orelse return error.UnknownItem),
             .lit = try allocator.alloc(u16, registry.block_state_names.len),
             .campfires = try allocator.alloc(bool, registry.blocks.len),
+            .shot_blocks = try allocator.alloc([]const u8, registry.blocks.len),
         };
         try self.readTags();
         try deps.block_definitions.registry.onChange(self, readTags);
         try deps.actions.on(item_actions.Binding.bind(FireStarters, self, use));
         // Burning projectiles light what the tags held as the server started.
-        var lightable_states: usize = 0;
-        for (self.lit) |lit| lightable_states += @intFromBool(lit != none);
-        const states = try allocator.alloc(u16, lightable_states);
-        var at: usize = 0;
-        for (self.lit, 0..) |lit, state| if (lit != none) {
-            states[at] = @intCast(state);
-            at += 1;
-        };
-        try deps.hits.onProjectileHit(states, .{ .context = self, .run = projectileHit });
+        var count: usize = 0;
+        for (registry.blocks, 0..) |info, block| {
+            const states = self.lit[@intCast(info.min_state) .. @as(usize, @intCast(info.max_state)) + 1];
+            if (std.mem.indexOfNone(u16, states, &.{none}) != null) {
+                self.shot_blocks[count] = state_names.nameOf(@intCast(block));
+                count += 1;
+            }
+        }
+        try deps.hits.registerProjectileHit(self.shot_blocks[0..count], .{ .context = self, .run = projectileHit });
         return self;
     }
 
     /// CampfireBlock, CandleBlock and CandleCakeBlock.onProjectileHit: a burning projectile lights
     /// what can be, a campfire where it may act, with flags 11.
-    fn projectileHit(context: *anyopaque, hit: hits_module.ProjectileHit) anyerror!void {
+    fn projectileHit(context: *anyopaque, hit: hits_module.BlockHit) anyerror!void {
         const self: *FireStarters = @ptrCast(@alignCast(context));
         if (!hit.burning) return;
         const lit = self.litState(hit.state) orelse return;

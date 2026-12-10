@@ -1,4 +1,5 @@
 const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 const std = @import("std");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Edit = @import("world_blocks").Edit;
@@ -32,7 +33,7 @@ pub const Doors = struct {
         self.* = .{ .deps = deps };
 
         for (game_data.registry.door_state_ranges) |range|
-            try deps.actions.register(BlockActions.Handler.init(self, range.minimum, range.maximum, apply));
+            try deps.actions.register(&.{state_names.nameOf(game_data.registry.block_state_to_block[range.minimum])}, .init(self, apply));
 
         return self;
     }

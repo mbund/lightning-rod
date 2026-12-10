@@ -4,6 +4,7 @@
 //! it breaks.
 const std = @import("std");
 const game_data = @import("game_data");
+const state_names = @import("vanilla_content").state_names;
 const lightning_rod = @import("lightning_rod");
 const storage = @import("storage");
 const records = @import("records");
@@ -198,10 +199,8 @@ pub const FurnaceBlocks = struct {
             },
             .ticker = .{ .slots = slots, .accepts = accepts, .tick = tickOne, .forget = forget },
         });
-        try deps.actions.register(BlockActions.Handler.init(self, self.states.minimum, @intCast(self.states.minimum + self.states.info.len - 1), apply));
-        var furnaces: [self.states.info.len]u16 = undefined;
-        for (&furnaces, 0..) |*state, at| state.* = self.states.minimum + @as(u16, @intCast(at));
-        try deps.world_blocks.on(.block_entity_removed, &furnaces, .init(FurnaceBlocks, self, removed));
+        try deps.actions.register(&.{"minecraft:furnace"}, .init(self, apply));
+        try deps.world_blocks.on(.block_entity_removed, state_names.statesOf("minecraft:furnace") orelse return error.UnknownBlock, .init(FurnaceBlocks, self, removed));
         return self;
     }
 
