@@ -86,7 +86,8 @@ pub const SleepDebug = struct {
             try space.each(player.world, .{ .min = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .max = .{ at[0] + reach, at[1] + reach, at[2] + reach } }, all, &walk, Walk.visit);
             // One asleep along a path leaves its place for its box, so the walk above misses it.
             const around: entities.Feet = .{ .low = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .high = .{ at[0] + reach, at[1] + reach, at[2] + reach } };
-            _ = space.eachBox(player.world, around, 0, all, Boxes{ .debug = self, .player = player }, true);
+            var boxes: Boxes = .{ .debug = self, .player = player };
+            _ = space.eachBox(player.world, around, 0, all, .{ .context = &boxes, .visit = Boxes.visit }, true);
         }
     }
 
@@ -95,9 +96,8 @@ pub const SleepDebug = struct {
         player: *const Player,
 
         /// Sparks spread over the box, about its middle.
-        pub fn visit(boxes: Boxes, index: u32) bool {
-            const boxed = boxes.debug.deps.entities.places.space.boxAt(index);
-            const box = boxed.reach();
+        fn visit(context: *anyopaque, _: u32, box: entities.Feet) bool {
+            const boxes: *Boxes = @ptrCast(@alignCast(context));
             var middle: [3]f64 = undefined;
             var spread: [3]f32 = undefined;
             for (0..3) |axis| {

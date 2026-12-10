@@ -43,8 +43,6 @@ pub const Sleeping = union(enum) {
     /// None ever does: a player, or a kind whose every tick changes it.
     never,
     sleeper: Sleeper,
-    /// It sleeps on a wheel of its own it takes its due from itself, as projectiles still do.
-    own_wheel,
 };
 
 /// What `eachDormant` visits: a sleeper listening for what was asked, with its box wherever it
@@ -106,8 +104,19 @@ pub const Sleep = struct {
         self.places.order.sleepSlot(slot);
     }
 
+    /// The entity in a slot sleeps along a path its kind can replay, from the end of the turn
+    /// it just had until `until`: its feet stay within `feet`, and the box they sweep is its place
+    /// meanwhile, which it leaves. False where that box reaches too far, and nothing changed.
+    pub fn path(self: *Sleep, slot: u32, world: u32, feet: Feet, half_width: f32, height: f32, until: u64, wakes: Wakes) !bool {
+        const sleeper = self.sleeperOf(slot);
+        if (!try self.places.space.box(slot, world, feet, half_width, height, sleeper.now(sleeper.context), until)) return false;
+        self.wakes[slot] = wakes;
+        self.places.order.sleepSlot(slot);
+        return true;
+    }
+
     pub fn asleep(self: *const Sleep, slot: u32) bool {
-        return self.places.space.restOf(slot) != null;
+        return self.places.space.restOf(slot) != null or self.places.space.boxOf(slot) != null;
     }
 
     /// The tick a resting sleeper is next met at its turn, the largest for none.
@@ -129,7 +138,8 @@ pub const Sleep = struct {
     }
 
     /// Wakes sleepers now, the awake among them passed over: each ticks from its next turn,
-    /// this tick's if the pass has yet to reach it, and its kind hears of it.
+    /// this tick's if the pass has yet to reach it, and its kind hears of it. One along a path
+    /// leaves its box with no place: its kind places it where its path has it.
     pub fn wake(self: *Sleep, slots: []const u32) !void {
         assert(!self.waking);
         self.waking = true;
@@ -140,6 +150,7 @@ pub const Sleep = struct {
             // Back in the order first, which may fail: until it is, it still rests.
             try self.places.order.wakeSlot(slot);
             _ = self.places.space.unrest(slot);
+            _ = self.places.space.unbox(slot);
             self.woken[count] = slot;
             count += 1;
         }

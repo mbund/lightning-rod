@@ -1917,18 +1917,12 @@ pub const Space = struct {
                 }
             }
         }
-        const Boxes = struct {
-            space: *const Space,
-            inner: DormantVisitor,
-            pub fn visit(boxes: @This(), index: u32) bool {
-                const boxed = boxes.space.boxAt(index);
-                return boxes.inner.visit(boxes.inner.context, boxed.slot, boxed.reach());
-            }
-        };
-        return self.eachBox(world, query, 0, kinds, Boxes{ .space = self, .inner = visitor }, true);
+        return self.eachBox(world, query, 0, kinds, visitor, true);
     }
 
-    pub fn eachBox(self: *const Space, world: u32, query: Feet, reach: f64, kinds: Kinds, context: anytype, vertical: bool) bool {
+    /// The boxes of some kinds that meet a box grown sideways by `reach`, and up and down too
+    /// where `vertical`, each visited once with its slot and reach. Whether every one was.
+    pub fn eachBox(self: *const Space, world: u32, query: Feet, reach: f64, kinds: Kinds, visitor: DormantVisitor, vertical: bool) bool {
         if (self.box_count == 0) return true;
         const low_x = query.low[0] - reach;
         const high_x = query.high[0] + reach;
@@ -1951,7 +1945,7 @@ pub const Space = struct {
                     const c = boxed.reach();
                     if (c.low[0] > high_x or c.high[0] < low_x or c.low[2] > high_z or c.high[2] < low_z) continue;
                     if (vertical and (c.low[1] > query.high[1] or c.high[1] < query.low[1])) continue;
-                    if (!context.visit(box_index)) return false;
+                    if (!visitor.visit(visitor.context, boxed.slot, c)) return false;
                 }
             }
         }
@@ -2662,25 +2656,25 @@ test "boxes are found by what meets them and by their tick, and leave when taken
     var buffer: [8]Id = undefined;
     try testing.expectEqualSlices(Id, &.{}, try collect(space, .{ .min = .{ 0, 0, 0 }, .max = .{ 400, 100, 30 } }, &buffer));
     const Gather = struct {
-        output: []u32,
-        found: *usize,
-        fn visit(context: @This(), index: u32) bool {
-            context.output[context.found.*] = index;
-            context.found.* += 1;
+        output: [8]u32 = undefined,
+        found: usize = 0,
+        fn visit(context: *anyopaque, slot: u32, _: Feet) bool {
+            const gather: *@This() = @ptrCast(@alignCast(context));
+            gather.output[gather.found] = slot;
+            gather.found += 1;
             return true;
         }
     };
-    var output: [8]u32 = undefined;
-    var found: usize = 0;
-    try testing.expect(space.eachBox(0, .{ .low = .{ 65, 80, 15 }, .high = .{ 66, 81, 16 } }, 0, .all, Gather{ .output = &output, .found = &found }, true));
-    try testing.expectEqual(@as(usize, 1), found);
-    try testing.expectEqual(seven, space.boxAt(output[0]).slot);
-    found = 0;
-    try testing.expect(space.eachBox(0, .{ .low = .{ 65, 200, 15 }, .high = .{ 66, 201, 16 } }, 0, .all, Gather{ .output = &output, .found = &found }, true));
-    try testing.expectEqual(@as(usize, 0), found);
-    found = 0;
-    try testing.expect(space.eachBox(0, .{ .low = .{ 0, 80, 0 }, .high = .{ 400, 81, 30 } }, 0, .of(&.{2}), Gather{ .output = &output, .found = &found }, true));
-    try testing.expectEqual(@as(usize, 0), found);
+    var gather: Gather = .{};
+    const visitor: Space.DormantVisitor = .{ .context = &gather, .visit = Gather.visit };
+    try testing.expect(space.eachBox(0, .{ .low = .{ 65, 80, 15 }, .high = .{ 66, 81, 16 } }, 0, .all, visitor, true));
+    try testing.expectEqual(@as(usize, 1), gather.found);
+    try testing.expectEqual(seven, gather.output[0]);
+    gather.found = 0;
+    try testing.expect(space.eachBox(0, .{ .low = .{ 65, 200, 15 }, .high = .{ 66, 201, 16 } }, 0, .all, visitor, true));
+    try testing.expectEqual(@as(usize, 0), gather.found);
+    try testing.expect(space.eachBox(0, .{ .low = .{ 0, 80, 0 }, .high = .{ 400, 81, 30 } }, 0, .of(&.{2}), visitor, true));
+    try testing.expectEqual(@as(usize, 0), gather.found);
     var slots: [4]u32 = undefined;
     var due: usize = 0;
     try space.takeDue(104, .all, &slots, &due);

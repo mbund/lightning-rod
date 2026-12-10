@@ -136,7 +136,6 @@ pub const Entities = struct {
         switch (spec.sleeps) {
             .never => {},
             .sleeper => |sleeper| try self.sleeping.register(spec.kinds, sleeper),
-            .own_wheel => try self.places.space.sleepsOwn(spec.kinds),
         }
     }
 
