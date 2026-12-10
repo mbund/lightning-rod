@@ -60,7 +60,7 @@ final class PhysicsSnapshot {
         }
         int boxCount = shapes.keySet().stream().mapToInt(List::size).sum();
         try (var output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(destination)))) {
-            output.write("LRPHYS15".getBytes(StandardCharsets.US_ASCII));
+            output.write("LRPHYS16".getBytes(StandardCharsets.US_ASCII));
             output.writeInt(Block.BLOCK_STATE_REGISTRY.size());
             output.writeInt(shapes.size());
             output.writeInt(boxCount);
@@ -183,8 +183,26 @@ final class PhysicsSnapshot {
             for (var block : BuiltInRegistries.BLOCK) output.writeByte(meetings(block.getClass()));
             if (meetings(net.minecraft.world.level.block.Blocks.SLIME_BLOCK.getClass()) != 6 || meetings(net.minecraft.world.level.block.Blocks.CACTUS.getClass()) != 1)
                 throw new IllegalStateException("Block meeting methods not found by name");
+            // How many ticks after it is placed or its neighbours change a block checks whether it falls:
+            // FallingBlock.getDelayAfterPlace, 0 for what is no FallingBlock.
+            for (var block : BuiltInRegistries.BLOCK) output.writeByte(fallDelay(block));
+            if (fallDelay(net.minecraft.world.level.block.Blocks.SAND) != 2 || fallDelay(net.minecraft.world.level.block.Blocks.DRAGON_EGG) != 5 || fallDelay(net.minecraft.world.level.block.Blocks.STONE) != 0)
+                throw new IllegalStateException("Falling block delays not found");
             MobSnapshot.write(output);
             ItemSnapshot.write(output);
+        }
+    }
+
+    private static int fallDelay(Block block) {
+        if (!(block instanceof net.minecraft.world.level.block.FallingBlock)) return 0;
+        try {
+            var method = net.minecraft.world.level.block.FallingBlock.class.getDeclaredMethod("getDelayAfterPlace");
+            method.setAccessible(true);
+            int delay = (int) method.invoke(block);
+            if (delay <= 0 || delay > 255) throw new IllegalStateException("Fall delay out of range: " + block);
+            return delay;
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException(error);
         }
     }
 

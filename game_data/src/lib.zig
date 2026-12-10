@@ -93,3 +93,19 @@ test "the meetings with entities each block handles come from its class" {
     try std.testing.expect(of("minecraft:campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]").inside);
     try std.testing.expect(of("minecraft:red_bed[facing=north,occupied=false,part=head]").fall);
 }
+
+test "which blocks fall, and how long after a change they look, come from their class" {
+    const of = struct {
+        fn delay(name: []const u8) ?u8 {
+            return physics.fallDelay(@intCast(registry.block_state_to_block[testState(name)]));
+        }
+    }.delay;
+    try std.testing.expectEqual(@as(?u8, null), of("minecraft:stone"));
+    try std.testing.expectEqual(@as(?u8, 2), of("minecraft:sand"));
+    try std.testing.expectEqual(@as(?u8, 2), of("minecraft:gravel"));
+    try std.testing.expectEqual(@as(?u8, 2), of("minecraft:white_concrete_powder"));
+    try std.testing.expectEqual(@as(?u8, 2), of("minecraft:anvil[facing=north]"));
+    try std.testing.expectEqual(@as(?u8, 5), of("minecraft:dragon_egg"));
+    // Fallable, but no FallingBlock: these fall by their own rules.
+    try std.testing.expectEqual(@as(?u8, null), of("minecraft:suspicious_sand[dusted=0]"));
+}

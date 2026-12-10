@@ -360,7 +360,8 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
         break :block_entities .{ .names = names, .states = at };
     };
     const meetings_offset = block_entities.states + expected_states;
-    const mob_states_offset = meetings_offset + expected_blocks;
+    const fall_delays_offset = meetings_offset + expected_blocks;
+    const mob_states_offset = fall_delays_offset + expected_blocks;
     const entity_types_offset = mob_states_offset + 4 + expected_states * mob_state_size;
     const entity_type_count = std.mem.readInt(u32, bytes[entity_types_offset..][0..4], .big);
     const layout = comptime entities: {
@@ -442,7 +443,7 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
     };
     std.debug.assert(modifiers.offsets.len == items.count);
     std.debug.assert(bytes.len == modifiers.end);
-    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS15"));
+    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS16"));
     std.debug.assert(std.mem.readInt(u32, bytes[8..12], .big) == expected_states);
     std.debug.assert(std.mem.readInt(u32, bytes[experience_offset..][0..4], .big) == expected_blocks);
     std.debug.assert(std.mem.readInt(u32, bytes[mob_states_offset..][0..4], .big) == expected_states);
@@ -455,6 +456,14 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
         pub fn meetings(block: u16) Meetings {
             std.debug.assert(block < expected_blocks);
             return @bitCast(@as(u3, @truncate(bytes[meetings_offset + block])));
+        }
+
+        /// FallingBlock.getDelayAfterPlace: the ticks after a block is placed or its neighbours change
+        /// until it checks whether it falls, none for what does not fall.
+        pub fn fallDelay(block: u16) ?u8 {
+            std.debug.assert(block < expected_blocks);
+            const delay = bytes[fall_delays_offset + block];
+            return if (delay == 0) null else delay;
         }
 
         /// The block entity type a state carries, as an index into `block_entity_types`.
