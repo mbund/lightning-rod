@@ -9,6 +9,8 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const state_names = @import("vanilla_content").state_names;
+const hits = @import("vanilla_bodies").hits;
+const Hits = hits.Hits;
 const inventories = @import("inventories");
 const item_data = @import("vanilla_items").item_data;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -203,6 +205,7 @@ pub const Campfires = struct {
         blocks: *Blocks,
         levels: *Levels,
         damage_types: *DamageTypes,
+        hits: *Hits,
         campfire_recipes: *CampfireRecipes,
         inventory: *PlayerInventory,
         inventories: *inventories.Inventories,
@@ -233,6 +236,7 @@ pub const Campfires = struct {
         try deps.blocks.registerEntityData("minecraft:campfire", data_max);
         try deps.blocks.registerDouse(&names, .{ .sound = "minecraft:block.fire.extinguish", .shovel = true });
         try deps.levels.registerBehaviour(&names, .{ .context = self, .inside = inside });
+        try deps.hits.registerProjectileHit(&names, .{ .context = self, .run = projectileHit });
         self.kind = try deps.containers.register(.{
             .name = id,
             .context = self,
@@ -254,6 +258,18 @@ pub const Campfires = struct {
         const kind = self.layout.kindOf(touch.state) orelse return;
         if (!self.layout.propertiesOf(touch.state).lit) return;
         _ = try touch.hurt(self.damage, if (kind == .soul_campfire) 2.0 else 1.0);
+    }
+
+    /// CampfireBlock.onProjectileHit: a burning projectile whose owner may change blocks there
+    /// lights a campfire that is out and dry, with flags 11.
+    fn projectileHit(context: *anyopaque, hit: hits.BlockHit) anyerror!void {
+        const self: *Campfires = @ptrCast(@alignCast(context));
+        if (!hit.burning or !hit.may_interact) return;
+        const kind = self.layout.kindOf(hit.state) orelse return;
+        var properties = self.layout.propertiesOf(hit.state);
+        if (properties.lit or properties.waterlogged) return;
+        properties.lit = true;
+        try self.deps.world_blocks.set(hit.world, &.{.{ .position = hit.position, .state = self.layout.stateOf(kind, properties) }}, .{ .immediate = true });
     }
 
     /// Campfires with food tick again where they were, in the order their records come back.

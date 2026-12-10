@@ -6,6 +6,8 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const state_names = @import("vanilla_content").state_names;
+const hits = @import("vanilla_bodies").hits;
+const Hits = hits.Hits;
 const chunks = @import("chunks");
 const inventories = @import("inventories");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
@@ -30,6 +32,7 @@ pub const Cake = struct {
         held_items: *HeldItems,
         items: *Items,
         loot: *BlockLoot,
+        hits: *Hits,
     };
 
     /// CakeBlock.MAX_BITES.
@@ -80,8 +83,19 @@ pub const Cake = struct {
         }
         try deps.actions.register(&.{"minecraft:cake"}, .init(self, use));
         try deps.actions.register(&Candles.cake_names, .init(self, useCandleCake));
+        try deps.hits.registerProjectileHit(&Candles.cake_names, .{ .context = self, .run = projectileHit });
         for ([_][]const u8{"minecraft:cake"} ++ Candles.cake_names) |name| try deps.world_blocks.on(.shape, state_names.statesOf(name) orelse return error.UnknownBlock, .init(Cake, self, shape));
         return self;
+    }
+
+    /// AbstractCandleBlock.onProjectileHit for candle cakes: a burning projectile lights one that is
+    /// out, with flags 11.
+    fn projectileHit(context: *anyopaque, hit: hits.BlockHit) anyerror!void {
+        const self: *Cake = @ptrCast(@alignCast(context));
+        if (!hit.burning) return;
+        const offset = hit.state - self.candle_cakes;
+        if (offset % 2 == 0) return;
+        try self.deps.world_blocks.set(hit.world, &.{.{ .position = hit.position, .state = self.candleCake(@intCast(offset / 2), true) }}, .{ .immediate = true });
     }
 
     fn candleCake(self: *const Cake, colour: u5, lit: bool) u16 {

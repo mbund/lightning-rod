@@ -18,8 +18,6 @@ const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const Effects = @import("vanilla_world").world_effects.Effects;
 const Fire = @import("fire.zig").Fire;
-const hits_module = @import("vanilla_bodies").hits;
-const Hits = hits_module.Hits;
 
 const registry = game_data.registry;
 
@@ -48,7 +46,6 @@ pub const FireStarters = struct {
         players: *Players,
         levels: *Levels,
         block_definitions: *Blocks,
-        hits: *Hits,
     };
 
     deps: Dependencies,
@@ -58,10 +55,6 @@ pub const FireStarters = struct {
     fire_charge: u32,
     /// By state: the same block lit, or none for what cannot be lit.
     lit: []u16,
-    /// By block: the campfires tag.
-    campfires: []bool,
-    /// The blocks burning projectiles light, by name.
-    shot_blocks: [][]const u8,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*FireStarters {
         const self = try allocator.create(FireStarters);
@@ -72,39 +65,16 @@ pub const FireStarters = struct {
             .flint_and_steel = @intCast(registry.itemId("minecraft:flint_and_steel") orelse return error.UnknownItem),
             .fire_charge = @intCast(registry.itemId("minecraft:fire_charge") orelse return error.UnknownItem),
             .lit = try allocator.alloc(u16, registry.block_state_names.len),
-            .campfires = try allocator.alloc(bool, registry.blocks.len),
-            .shot_blocks = try allocator.alloc([]const u8, registry.blocks.len),
         };
         try self.readTags();
         try deps.block_definitions.registry.onChange(self, readTags);
         try deps.actions.on(item_actions.Binding.bind(FireStarters, self, use));
-        // Burning projectiles light what the tags held as the server started.
-        var count: usize = 0;
-        for (registry.blocks, 0..) |info, block| {
-            const states = self.lit[@intCast(info.min_state) .. @as(usize, @intCast(info.max_state)) + 1];
-            if (std.mem.indexOfNone(u16, states, &.{none}) != null) {
-                self.shot_blocks[count] = state_names.nameOf(@intCast(block));
-                count += 1;
-            }
-        }
-        try deps.hits.registerProjectileHit(self.shot_blocks[0..count], .{ .context = self, .run = projectileHit });
         return self;
-    }
-
-    /// CampfireBlock, CandleBlock and CandleCakeBlock.onProjectileHit: a burning projectile lights
-    /// what can be, a campfire where it may act, with flags 11.
-    fn projectileHit(context: *anyopaque, hit: hits_module.BlockHit) anyerror!void {
-        const self: *FireStarters = @ptrCast(@alignCast(context));
-        if (!hit.burning) return;
-        const lit = self.litState(hit.state) orelse return;
-        if (self.isCampfire(hit.state) and !hit.may_interact) return;
-        try self.deps.world_blocks.set(hit.world, &.{.{ .position = hit.position, .state = lit }}, .{ .immediate = true });
     }
 
     /// The tags come with the definitions, which a datapack may change.
     fn readTags(self: *FireStarters) !void {
         @memset(self.lit, none);
-        @memset(self.campfires, false);
         const blocks = self.deps.block_definitions.client.get("minecraft:block") orelse return;
         var renamed: [112]u8 = undefined;
         for (lightable) |kind| {
@@ -112,7 +82,6 @@ pub const FireStarters = struct {
             for (blocks.tags.members(found)) |member| {
                 if (member >= blocks.entries.len) continue;
                 const block = state_names.block(blocks.entries[member].name) orelse continue;
-                if (std.mem.eql(u8, kind.tag, "minecraft:campfires")) self.campfires[block] = true;
                 const info = registry.blocks[block];
                 for (@as(usize, @intCast(info.min_state))..@as(usize, @intCast(info.max_state)) + 1) |state| {
                     const name = registry.block_state_names[state];
@@ -127,17 +96,13 @@ pub const FireStarters = struct {
 
     const none: u16 = 0;
 
-    /// The state lit, for a state that can be: what fire starters and burning projectiles light.
+    /// The state lit, for a state that can be: what fire starters light.
     pub fn litState(self: *const FireStarters, state: u16) ?u16 {
         const lit = self.lit[state];
         return if (lit == none) null else lit;
     }
 
     /// Whether a state is of a campfire.
-    pub fn isCampfire(self: *const FireStarters, state: u16) bool {
-        return self.campfires[registry.block_state_to_block[state]];
-    }
-
     fn use(self: *FireStarters, context: *const item_actions.Context) !item_actions.Result {
         const hit = context.hit orelse return .pass;
         const kind = context.item.kind;

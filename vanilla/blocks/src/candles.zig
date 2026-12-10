@@ -5,6 +5,8 @@
 const std = @import("std");
 const game_data = @import("game_data");
 const state_names = @import("vanilla_content").state_names;
+const hits = @import("vanilla_bodies").hits;
+const Hits = hits.Hits;
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const reactions = @import("world_blocks").reactions;
@@ -26,6 +28,7 @@ pub const Candles = struct {
         player_states: *PlayerStates,
         loot: *BlockLoot,
         block_definitions: *Blocks,
+        hits: *Hits,
     };
 
     /// The plain candle, then the sixteen dyed ones in the registry's order.
@@ -75,11 +78,23 @@ pub const Candles = struct {
         for (names) |name| try deps.world_blocks.on(.shape, state_names.statesOf(name) orelse return error.UnknownBlock, .init(Candles, self, shape));
         try deps.block_definitions.registerDouse(&names, .{ .sound = "minecraft:block.candle.extinguish" });
         try deps.actions.register(&names, .init(self, apply));
+        try deps.hits.registerProjectileHit(&names, .{ .context = self, .run = projectileHit });
         return self;
     }
 
     pub fn isCandle(self: *const Candles, state: u16) bool {
         return state >= self.first and state < self.first + colours * per_colour;
+    }
+
+    /// AbstractCandleBlock.onProjectileHit: a burning projectile lights candles that are out and
+    /// dry, CandleBlock.canBeLit, with flags 11.
+    fn projectileHit(context: *anyopaque, hit: hits.BlockHit) anyerror!void {
+        const self: *Candles = @ptrCast(@alignCast(context));
+        if (!hit.burning) return;
+        var properties = self.propertiesOf(hit.state);
+        if (properties.lit or properties.waterlogged) return;
+        properties.lit = true;
+        try self.deps.world_blocks.set(hit.world, &.{.{ .position = hit.position, .state = self.stateOf(properties) }}, .{ .immediate = true });
     }
 
     pub fn propertiesOf(self: *const Candles, state: u16) Properties {

@@ -54,6 +54,7 @@ const FurnaceBlocks = @import("vanilla_furnaces").furnace_blocks.FurnaceBlocks;
 const CraftingTables = @import("vanilla_crafting_tables").crafting_tables.CraftingTables;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Levels = @import("vanilla_bodies").levels.Levels;
+const Hits = @import("vanilla_bodies").hits.Hits;
 const ContainerKey = @import("vanilla_containers").containers.Key;
 const furnace = @import("vanilla_furnaces").furnace_blocks;
 const conservation = @import("menu_conservation_test.zig");
@@ -2014,7 +2015,7 @@ test "a candle that loses its support drops what stood in it and leaves the wate
         .dropped = fixture.dropped,
         .experience = containers.experience,
     });
-    _ = try Candles.init(arena.allocator(), .{ .actions = containers.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot, .block_definitions = fixture.definitions.blocks });
+    _ = try Candles.init(arena.allocator(), .{ .actions = containers.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot, .block_definitions = fixture.definitions.blocks, .hits = try Hits.init(arena.allocator(), .{}) });
     // The break is seen.
     for (fixture.players.records) |*record| record.protocol = selected[0].number;
     const world = fixture.players.records[0].world;
@@ -2137,6 +2138,7 @@ test "a candle on an uneaten cake makes a candle cake, put out by hand on its ca
     });
     _ = try Cake.init(allocator, .{
         .player_states = fixture.player_states,
+        .hits = try Hits.init(allocator, .{}),
         .actions = actions,
         .world_blocks = world_blocks,
         .players = fixture.players,
@@ -2247,6 +2249,7 @@ test "campfires take food into four slots, cook it while lit, cool while out, an
     const world_blocks = containers.world_blocks;
     const campfires = try Campfires.init(allocator, .{
         .actions = containers.actions,
+        .hits = try Hits.init(allocator, .{}),
         .world_blocks = world_blocks,
         .levels = containers.levels,
         .damage_types = try test_levels.damageTypes(allocator, fixture.definitions.client),
