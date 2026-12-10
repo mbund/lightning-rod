@@ -333,6 +333,10 @@ const blocking_tail_bytes = 4 * 3 + 2 * 3;
 /// An attribute modifier entry: attribute, id and slot group names, operation and amount.
 const modifier_bytes = 2 + 2 + 2 + 1 + 8;
 
+/// The meetings with entities a block's class handles: BlockBehaviour.entityInside, Block.stepOn,
+/// and Block.fallOn or updateEntityMovementAfterFallOn.
+pub const Meetings = packed struct(u3) { inside: bool, step: bool, fall: bool };
+
 pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, comptime bytes: []const u8) type {
     const shape_count = std.mem.readInt(u32, bytes[12..16], .big);
     const box_count = std.mem.readInt(u32, bytes[16..20], .big);
@@ -355,7 +359,8 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
         }
         break :block_entities .{ .names = names, .states = at };
     };
-    const mob_states_offset = block_entities.states + expected_states;
+    const meetings_offset = block_entities.states + expected_states;
+    const mob_states_offset = meetings_offset + expected_blocks;
     const entity_types_offset = mob_states_offset + 4 + expected_states * mob_state_size;
     const entity_type_count = std.mem.readInt(u32, bytes[entity_types_offset..][0..4], .big);
     const layout = comptime entities: {
@@ -437,7 +442,7 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
     };
     std.debug.assert(modifiers.offsets.len == items.count);
     std.debug.assert(bytes.len == modifiers.end);
-    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS14"));
+    std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRPHYS15"));
     std.debug.assert(std.mem.readInt(u32, bytes[8..12], .big) == expected_states);
     std.debug.assert(std.mem.readInt(u32, bytes[experience_offset..][0..4], .big) == expected_blocks);
     std.debug.assert(std.mem.readInt(u32, bytes[mob_states_offset..][0..4], .big) == expected_states);
@@ -445,6 +450,12 @@ pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, co
         pub const entity_types = entity_type_count;
         /// BlockEntityType's registry, in its order.
         pub const block_entity_types = block_entities.names;
+
+        /// Which meetings with entities a block's class handles itself, beside Block's own.
+        pub fn meetings(block: u16) Meetings {
+            std.debug.assert(block < expected_blocks);
+            return @bitCast(@as(u3, @truncate(bytes[meetings_offset + block])));
+        }
 
         /// The block entity type a state carries, as an index into `block_entity_types`.
         pub fn blockEntityType(state: u16) ?u8 {

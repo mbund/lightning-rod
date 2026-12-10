@@ -79,3 +79,17 @@ test "block entity types and the states that carry them come from the game" {
     // Exactly the states that have a block entity carry a type.
     for (0..registry.block_state_names.len) |state| try std.testing.expectEqual(physics.rendering(@intCast(state)).block_entity, physics.blockEntityType(@intCast(state)) != null);
 }
+
+test "the meetings with entities each block handles come from its class" {
+    const of = struct {
+        fn meetings(name: []const u8) physics_data.Meetings {
+            return physics.meetings(@intCast(registry.block_state_to_block[testState(name)]));
+        }
+    }.meetings;
+    try std.testing.expectEqual(physics_data.Meetings{ .inside = false, .step = false, .fall = false }, of("minecraft:stone"));
+    try std.testing.expectEqual(physics_data.Meetings{ .inside = true, .step = false, .fall = false }, of("minecraft:cactus[age=0]"));
+    try std.testing.expectEqual(physics_data.Meetings{ .inside = false, .step = true, .fall = true }, of("minecraft:slime_block"));
+    try std.testing.expectEqual(physics_data.Meetings{ .inside = false, .step = true, .fall = false }, of("minecraft:magma_block"));
+    try std.testing.expect(of("minecraft:campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]").inside);
+    try std.testing.expect(of("minecraft:red_bed[facing=north,occupied=false,part=head]").fall);
+}

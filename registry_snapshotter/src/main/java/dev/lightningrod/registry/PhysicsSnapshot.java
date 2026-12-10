@@ -27,6 +27,7 @@ import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.IceBlock;
 import net.minecraft.world.level.block.SupportType;
+import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.material.FlowingFluid;
 
 final class PhysicsSnapshot {
@@ -59,7 +60,7 @@ final class PhysicsSnapshot {
         }
         int boxCount = shapes.keySet().stream().mapToInt(List::size).sum();
         try (var output = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(destination)))) {
-            output.write("LRPHYS14".getBytes(StandardCharsets.US_ASCII));
+            output.write("LRPHYS15".getBytes(StandardCharsets.US_ASCII));
             output.writeInt(Block.BLOCK_STATE_REGISTRY.size());
             output.writeInt(shapes.size());
             output.writeInt(boxCount);
@@ -177,8 +178,30 @@ final class PhysicsSnapshot {
                 if (state.hasBlockEntity() != (carried != 255)) throw new IllegalStateException("Block entity type disagrees with hasBlockEntity: " + state);
                 output.writeByte(carried);
             }
+            // Which meetings with entities each block's class handles itself, in registry order:
+            // entityInside 1, stepOn 2, fallOn or updateEntityMovementAfterFallOn 4.
+            for (var block : BuiltInRegistries.BLOCK) output.writeByte(meetings(block.getClass()));
+            if (meetings(net.minecraft.world.level.block.Blocks.SLIME_BLOCK.getClass()) != 6 || meetings(net.minecraft.world.level.block.Blocks.CACTUS.getClass()) != 1)
+                throw new IllegalStateException("Block meeting methods not found by name");
             MobSnapshot.write(output);
             ItemSnapshot.write(output);
         }
+    }
+
+    // The meetings a block class or one of its own superclasses overrides, below Block.
+    private static int meetings(Class<?> type) {
+        int flags = 0;
+        for (Class<?> at = type; at != Block.class && at != BlockBehaviour.class && at != Object.class; at = at.getSuperclass()) {
+            for (var method : at.getDeclaredMethods()) {
+                if (method.isBridge() || method.isSynthetic()) continue;
+                switch (method.getName()) {
+                    case "entityInside" -> flags |= 1;
+                    case "stepOn" -> flags |= 2;
+                    case "fallOn", "updateEntityMovementAfterFallOn" -> flags |= 4;
+                    default -> {}
+                }
+            }
+        }
+        return flags;
     }
 }
