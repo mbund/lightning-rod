@@ -1,6 +1,7 @@
 //! Debugging views of the work the server spares. `/debug sleep` shows the player who asks it,
 //! every few ticks, a particle over each entity near them that sleeps, by how it sleeps: green
-//! asleep in the tick order, blue dormant, orange a mob at rest, white a mob idling in the herd.
+//! asleep in the tick order, blue dormant, orange a mob at rest, white a mob idling in the herd,
+//! and sparks spread over the box of one asleep along a path, as a flying arrow is.
 //! Asked again, it stops.
 
 const std = @import("std");
@@ -67,7 +68,7 @@ pub const SleepDebug = struct {
         if (self.watching_count == self.watching.len) return error.TooManyWatching;
         self.watching[self.watching_count] = context.sender;
         self.watching_count += 1;
-        context.reply("Showing sleeping entities: green asleep, blue dormant, orange a resting mob, white an idle mob");
+        context.reply("Showing sleeping entities: green asleep, blue dormant, orange a resting mob, white an idle mob, sparks one asleep along a path");
     }
 
     pub fn tick(self: *SleepDebug) !void {
@@ -81,9 +82,37 @@ pub const SleepDebug = struct {
             const at: [3]f64 = .{ player.position.x, player.position.y, player.position.z };
             const reach = self.config.radius;
             var walk: Walk = .{ .debug = self, .player = player };
-            try self.deps.entities.places.space.each(player.world, .{ .min = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .max = .{ at[0] + reach, at[1] + reach, at[2] + reach } }, all, &walk, Walk.visit);
+            const space = &self.deps.entities.places.space;
+            try space.each(player.world, .{ .min = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .max = .{ at[0] + reach, at[1] + reach, at[2] + reach } }, all, &walk, Walk.visit);
+            // One asleep along a path leaves its place for its box, so the walk above misses it.
+            const around: entities.Feet = .{ .low = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .high = .{ at[0] + reach, at[1] + reach, at[2] + reach } };
+            _ = space.eachBox(player.world, around, 0, all, Boxes{ .debug = self, .player = player }, true);
         }
     }
+
+    const Boxes = struct {
+        debug: *SleepDebug,
+        player: *const Player,
+
+        /// Sparks spread over the box, about its middle.
+        pub fn visit(boxes: Boxes, index: u32) bool {
+            const boxed = boxes.debug.deps.entities.places.space.boxAt(index);
+            const box = boxed.reach();
+            var middle: [3]f64 = undefined;
+            var spread: [3]f32 = undefined;
+            for (0..3) |axis| {
+                middle[axis] = (box.low[axis] + box.high[axis]) / 2;
+                spread[axis] = @floatCast((box.high[axis] - box.low[axis]) / 4);
+            }
+            boxes.debug.effects.particlesTo(boxes.player, .{
+                .particle = .enchanted_hit,
+                .at = .{ .x = middle[0], .y = middle[1], .z = middle[2] },
+                .count = 8,
+                .offset = spread,
+            });
+            return true;
+        }
+    };
 
     const Walk = struct {
         debug: *SleepDebug,
