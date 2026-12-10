@@ -25,6 +25,7 @@ const Rain = @import("vanilla_bodies").rain.Rain;
 const body = @import("vanilla_bodies").body;
 const EntityCollisions = @import("vanilla_bodies").entity_collisions.EntityCollisions;
 const explosions_module = @import("vanilla_blocks").explosions;
+const hits_module = @import("vanilla_bodies").hits;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
 const living = @import("living.zig");
@@ -162,6 +163,7 @@ pub const Mobs = struct {
         enchantment_registry: *EnchantmentRegistry,
         collisions: *EntityCollisions,
         explosions: *explosions_module.Explosions,
+        hits: *hits_module.Hits,
         levels: *Levels,
         block_edits: *BlockEdits,
         /// What hurts players, as cramming does.
@@ -386,6 +388,7 @@ pub const Mobs = struct {
         // pushes, and pickable.
         try self.deps.collisions.registerRule(one, .{ .context = self, .pushable = mobPushable, .pickable = mobPickable, .living = mobPickable, .position = mobPosition, .nudge = mobNudge, .touched = mobTouched });
         try self.deps.explosions.registerTarget(one, .{ .context = self, .look = explosionLook, .hit = explosionHit });
+        try self.deps.hits.registerHurt(one, .{ .context = self, .hurt = hurtEntity });
         self.widest_half = @max(self.widest_half, @as(f64, made.width) / 2);
         self.tallest = @max(self.tallest, @as(f64, made.height));
         try self.readTags();
@@ -412,6 +415,14 @@ pub const Mobs = struct {
         mob.entity.has_impulse = true;
         try self.rouse(slot);
         return null;
+    }
+
+    /// LivingEntity.hurtServer of a mob by its slot, for what is not an attack.
+    fn hurtEntity(raw: *anyopaque, slot: u32, dealt: hits_module.Damage, amount: f32) anyerror!bool {
+        const self: *Mobs = @ptrCast(@alignCast(raw));
+        const mob = try self.inSlot(slot);
+        if (mob.entity.removed) return false;
+        return self.hurt(mob, .{ .type = dealt.type, .source = dealt.position }, amount);
     }
 
     /// Told of a mob that goes, by its slot, before it is forgotten.

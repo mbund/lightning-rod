@@ -32,6 +32,7 @@ const body = @import("vanilla_bodies").body;
 const fluids = @import("vanilla_bodies").fluids;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const damage_types = @import("vanilla_bodies").damage_types;
+const hits = @import("vanilla_bodies").hits;
 const component = @import("chat").component;
 
 const DamageType = damage_types.DamageType;
@@ -68,6 +69,7 @@ pub const PlayerDamage = struct {
         difficulty: *Difficulty,
         player_ticks: *player_ticks.PlayerTicks,
         levels: *Levels,
+        hits: *hits.Hits,
     };
 
     /// What hurts a player.
@@ -197,6 +199,7 @@ pub const PlayerDamage = struct {
             .player_type = @intCast(game_data.registry.entityId("minecraft:player").?),
             .elytra = @intCast(game_data.registry.itemId("minecraft:elytra").?),
         };
+        try deps.hits.registerHurt(.of(&.{Players.entityKind()}), .{ .context = self, .hurt = hurtEntity });
         // LivingEntity.baseTick and the health doTick sends, as the player's connection ticks.
         try deps.player_ticks.on(.connection, .init(PlayerDamage, self, turn));
         return self;
@@ -212,6 +215,13 @@ pub const PlayerDamage = struct {
     }
 
     /// LivingEntity.hurtServer for a player. Returns whether the damage took.
+    /// LivingEntity.hurtServer of a player by its entity's slot, for what is not an attack.
+    fn hurtEntity(context: *anyopaque, slot: u32, damage: hits.Damage, amount: f32) anyerror!bool {
+        const self: *PlayerDamage = @ptrCast(@alignCast(context));
+        const index = Players.playerOfEntity(self.deps.players.deps.entities.directory.entry(slot).id);
+        return self.hurt(index, .{ .type = damage.type, .cause_id = damage.cause_id, .direct_id = damage.direct_id, .position = damage.position }, amount);
+    }
+
     pub fn hurt(self: *PlayerDamage, slot: usize, source: Source, amount: f32) !bool {
         const flags = self.deps.damage_types.flagsOf(source.type);
         if (!self.vulnerable(slot, source, flags)) return false;

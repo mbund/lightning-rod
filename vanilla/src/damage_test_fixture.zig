@@ -63,6 +63,7 @@ pub fn playerDamage(context: *Test, allocator: std.mem.Allocator) !*PlayerDamage
         .difficulty = try Difficulty.allocate(allocator, .{}, .{ .players = fixture.players, .storage = undefined }),
         .player_ticks = turns,
         .levels = levels,
+        .hits = try @import("vanilla_bodies").hits.Hits.init(allocator, .{}),
     });
 }
 
