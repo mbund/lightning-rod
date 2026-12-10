@@ -169,7 +169,7 @@ const Options = struct {
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
     /// sends what it would: off, players never see anything.
     stream: bool = false,
-    /// Flying projectiles with nothing near sleep; off, every one ticks every tick.
+    /// Flying projectiles and falling blocks with nothing near sleep. Off, every one ticks every tick.
     sleep: bool = true,
     /// Print a digest of every projectile and the packets so far after each measured tick, for
     /// runs with and without sleeping to be compared line by line.
@@ -693,6 +693,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             lightning_rod.plugin.configured(vanilla.Entities, if (options.entity_memory) |mib| vanilla.Entities.Configuration{ .memory = mib * 1024 * 1024 } else vanilla.Entities.Configuration.forPlayers(maximum)),
             lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
             lightning_rod.plugin.configured(vanilla.Projectiles, .{ .sleep = options.sleep }),
+            lightning_rod.plugin.configured(vanilla.FallingBlocks, .{ .sleep = options.sleep }),
+            lightning_rod.plugin.configured(vanilla.FallingBlockReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.ProjectileReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.ItemEntities, .{ .sleep = !options.no_item_sleep }),
             lightning_rod.plugin.configured(vanilla.MobReplication, .{ .trace_sends = options.digest }),
@@ -1085,7 +1087,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
             };
-            if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} tnt={x} tnt_sent={x} packets={d} recipients={d} sleeping={d} items_asleep={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.ProjectileReplication).traced(), try simulation.get(vanilla.ItemEntities).digest(), simulation.get(vanilla.MobReplication).traced(), simulation.get(vanilla.ItemReplication).traced(), simulation.get(vanilla.ExperienceReplication).traced(), try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.BoatReplication).traced(), try simulation.get(vanilla.Tnt).digest(), simulation.get(vanilla.TntReplication).traced(), packets, recipients, simulation.get(vanilla.Projectiles).sleepingCount(), simulation.get(vanilla.ItemEntities).asleepCount(), try firstInhabited(simulation), wireDigest() });
+            if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} tnt={x} tnt_sent={x} sand={x} sand_sent={x} packets={d} recipients={d} sleeping={d} items_asleep={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.ProjectileReplication).traced(), try simulation.get(vanilla.ItemEntities).digest(), simulation.get(vanilla.MobReplication).traced(), simulation.get(vanilla.ItemReplication).traced(), simulation.get(vanilla.ExperienceReplication).traced(), try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.BoatReplication).traced(), try simulation.get(vanilla.Tnt).digest(), simulation.get(vanilla.TntReplication).traced(), try simulation.get(vanilla.FallingBlocks).digest(), simulation.get(vanilla.FallingBlockReplication).traced(), packets, recipients, simulation.get(vanilla.Projectiles).sleepingCount(), simulation.get(vanilla.ItemEntities).asleepCount(), try firstInhabited(simulation), wireDigest() });
         }
         cpus[sample] = @intCast(std.Io.Clock.now(.cpu_thread, io).nanoseconds - cpu);
         process_cpus += @intCast(std.Io.Clock.now(.cpu_process, io).nanoseconds - process_cpu);

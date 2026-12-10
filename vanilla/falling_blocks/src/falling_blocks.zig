@@ -34,6 +34,7 @@ const EntityCollisions = bodies.entity_collisions.EntityCollisions;
 const hits = bodies.hits;
 const Hits = hits.Hits;
 const body = bodies.body;
+const mth = bodies.mth;
 const clip = bodies.clip;
 const entity_move = bodies.entity_move;
 const block_effects = bodies.block_effects;
@@ -78,6 +79,10 @@ pub const Falling = struct {
     impulse: bool = false,
     stored: ?entities.Column = null,
     dirty: bool = true,
+    /// Asleep along its path since the end of tick `slept_at`: its body and the fields above
+    /// hold it as it was then, and each tick since is a `drift`.
+    asleep: bool = false,
+    slept_at: u64 = 0,
 };
 
 /// What a falling block keeps in the store beside its body, as FallingBlockEntity saves its
@@ -190,6 +195,9 @@ pub const FallingBlocks = struct {
         seed: u64 = 0x66616c6c,
         /// GameRules.RULE_DOENTITYDROPS.
         entity_drops: bool = true,
+        /// Whether a falling block falling through clear air sleeps along its path. Off, every
+        /// one ticks every tick, which is what sleeping must match.
+        sleep: bool = true,
     };
     pub const Dependencies = struct {
         entities: *entities.Entities,
@@ -244,6 +252,10 @@ pub const FallingBlocks = struct {
     moving_piston: u16,
     /// DamageTypes.fallingBlock.
     falling_block_damage: damage_types.DamageType,
+    /// The ticks counted, which sleepers sleep by.
+    now: u64 = 0,
+    /// The tick order's count of passes when this tick was prepared: one more once its pass began.
+    prepared_at: u32 = std.math.maxInt(u32),
 
     pub const allocate = init;
 
@@ -281,7 +293,7 @@ pub const FallingBlocks = struct {
         @memset(self.fallables, null);
         @memset(self.items, null);
         // EntityType.FALLING_BLOCK's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .never, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 10 * 16 });
         try deps.entities.addTicker(.init(FallingBlocks, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(FallingBlocks, self, loadColumns, unloadColumns));
@@ -352,8 +364,10 @@ pub const FallingBlocks = struct {
     }
 
     pub fn get(self: *FallingBlocks, entity: entities.Id) !?struct { falling: Falling, body: ?entities.State } {
-        const falling = try self.falling.getById(entity) orelse return null;
-        return .{ .falling = falling, .body = try self.deps.entities.getById(entity) };
+        const slot = self.falling.slotOf(entity) orelse return null;
+        if (self.deps.entities.body(slot) == null) return .{ .falling = self.falling.ptr(slot).*, .body = null };
+        const now = try self.present(slot);
+        return .{ .falling = now.falling, .body = now.body };
     }
 
     // The block.
@@ -455,6 +469,8 @@ pub const FallingBlocks = struct {
 
     pub fn prepareTick(self: *FallingBlocks) !void {
         errdefer self.deps.storage.fail();
+        self.now += 1;
+        self.prepared_at = self.places.order.tick;
         try self.forgetRetired();
     }
 
@@ -474,6 +490,8 @@ pub const FallingBlocks = struct {
     fn tickOne(self: *FallingBlocks, slot: u32) !void {
         const falling = self.falling.ptr(slot);
         if (falling.removed) return;
+        // Due: its sleep ran out, and it ticks from where the last tick of it left it.
+        if (falling.asleep) try self.rouse(slot, self.now - 1);
         const state = self.deps.entities.body(slot) orelse return error.CorruptFallingBlock;
         if (!self.places.ticks(entities.space.columnOf(state.world, state.position))) return;
         if (game_data.physics.get(falling.state).air) {
@@ -493,6 +511,161 @@ pub const FallingBlocks = struct {
         falling.dirty = true;
         self.replicated.insert(slot);
         if (!std.meta.eql(before.position, state.position)) try self.places.move(slot, state.world, state.position);
+        if (!falling.removed and self.config.sleep) try self.lull(slot, state, falling);
+    }
+
+    /// The tick its pass is on, which sleepers sleep by.
+    fn sleeperNow(context: *anyopaque) u64 {
+        const self: *FallingBlocks = @ptrCast(@alignCast(context));
+        return self.now;
+    }
+
+    /// Sleepers woken early, each as it is now and placed there, where what woke it finds it.
+    fn sleepersWoken(context: *anyopaque, slots: []const u32) anyerror!void {
+        const self: *FallingBlocks = @ptrCast(@alignCast(context));
+        for (slots) |slot| if (self.falling.ptr(slot).asleep) try self.rouse(slot, self.lastTick(slot));
+    }
+
+    /// Whether a falling block had its turn of the tick `now` counts: in the pass, as the order
+    /// says; out of it, whether the pass of the tick prepared began.
+    fn hadTurn(self: *const FallingBlocks, slot: u32) bool {
+        const order = &self.places.order;
+        if (order.pass != null) return order.hadTurn(slot);
+        return order.tick != self.prepared_at;
+    }
+
+    /// The last tick a falling block's state has been through.
+    fn lastTick(self: *const FallingBlocks, slot: u32) u64 {
+        return if (self.hadTurn(slot)) self.now else self.now - 1;
+    }
+
+    /// FallingBlockEntity.tick through clear air, where nothing is met: it falls, moves the whole
+    /// way, falls further, and slows. As `tickOne` takes it where the space around holds nothing
+    /// that affects it.
+    fn drift(state: *entities.State, falling: *Falling) void {
+        falling.old_position = state.position;
+        falling.time += 1;
+        const velocity: [3]f64 = .{ state.velocity[0] + 0.0, state.velocity[1] - gravity, state.velocity[2] + 0.0 };
+        state.position = .{ state.position[0] + velocity[0], state.position[1] + velocity[1], state.position[2] + velocity[2] };
+        if (velocity[1] < 0) falling.fall_distance -= @as(f64, @as(f32, @floatCast(velocity[1])));
+        state.velocity = .{ velocity[0] * 0.98, velocity[1] * 0.98, velocity[2] * 0.98 };
+    }
+
+    /// The most ticks a falling block sleeps at once: the wheel holds sleeps of under its 64
+    /// ticks, the one it wakes on with them. At its top speed of 1.96 a tick it falls 122 blocks
+    /// in them, within the 128 the clear check looks at.
+    const plan_ticks = entities.space.wheel_ticks - 2;
+
+    /// After its tick: falling through clear air, it sleeps along its path for as long as the
+    /// space about the path holds nothing that affects it, every column of it ticks, no solid
+    /// body is near, and it stays within the border and short of being dropped. Blocks edited
+    /// and bodies moving near, explosions, and what looks for something to hit wake it.
+    fn lull(self: *FallingBlocks, slot: u32, state: *entities.State, falling: *Falling) !void {
+        if (falling.on_ground or falling.on_ground_no_blocks or falling.supporting != null) return;
+        if (falling.fire_ticks != 0 or falling.ticks_frozen != 0 or falling.in_powder_snow or falling.impulse) return;
+        if (falling.stuck[0] != 0 or falling.stuck[1] != 0 or falling.stuck[2] != 0) return;
+        const level = self.deps.levels.level(state.world);
+        var positions: [plan_ticks + 1][3]f64 = undefined;
+        positions[0] = state.position;
+        var body_then = state.*;
+        var falling_then = falling.*;
+        var ticks: usize = 0;
+        while (ticks < plan_ticks) {
+            drift(&body_then, &falling_then);
+            // FallingBlockEntity.tick drops it after long enough, or outside the world.
+            const y = mth.floor(body_then.position[1]);
+            const outside = y <= level.minimum_y or y > level.minimum_y + level.height - 1;
+            if (falling_then.time > 600 or (falling_then.time > 100 and outside)) break;
+            ticks += 1;
+            positions[ticks] = body_then.position;
+        }
+        const half: f32 = box_size / 2;
+        while (ticks >= 2) : (ticks /= 2) {
+            var low = positions[0];
+            var high = positions[0];
+            for (positions[1 .. ticks + 1]) |position| for (0..3) |axis| {
+                low[axis] = @min(low[axis], position[axis]);
+                high[axis] = @max(high[axis], position[axis]);
+            };
+            if (try self.quietPath(slot, &level, state.world, low, high)) {
+                if (try self.deps.entities.sleeping.path(slot, state.world, .{ .low = low, .high = high }, half, box_size, self.now + ticks + 1, .{ .blocks = true, .bodies = true, .explosions = true })) {
+                    falling.asleep = true;
+                    falling.slept_at = self.now;
+                }
+                return;
+            }
+        }
+    }
+
+    /// Whether nothing about a path from `low` to `high` of a falling block's feet affects it:
+    /// no block, no column that does not tick, no border, no solid body.
+    fn quietPath(self: *FallingBlocks, slot: u32, level: *const body.Level, world: u32, low: [3]f64, high: [3]f64) !bool {
+        const half: f64 = box_size / 2;
+        if (!entities.Space.boxFits(.{ .low = low, .high = high }, box_size / 2)) return false;
+        if (level.border) |border| {
+            if (low[0] - half - 1 < border.west or high[0] + half + 1 > border.east) return false;
+            if (low[2] - half - 1 < border.north or high[2] + half + 1 > border.south) return false;
+        }
+        var x = mth.floor(low[0] - half - 1) >> 4;
+        while (x <= mth.floor(high[0] + half + 1) >> 4) : (x += 1) {
+            var z = mth.floor(low[2] - half - 1) >> 4;
+            while (z <= mth.floor(high[2] + half + 1) >> 4) : (z += 1) {
+                if (!self.places.ticks(.{ .world = world, .x = x, .z = z })) return false;
+            }
+        }
+        if (!try self.deps.levels.clear(world, low, high)) return false;
+        const Found = struct {
+            any: bool = false,
+            fn visit(context: *anyopaque, _: entities.space.Entry, _: Box) anyerror!bool {
+                const found: *@This() = @ptrCast(@alignCast(context));
+                found.any = true;
+                return true;
+            }
+        };
+        var found: Found = .{};
+        const near: Box = .{ .min = .{ low[0] - half - 1, low[1] - 1, low[2] - half - 1 }, .max = .{ high[0] + half + 1, high[1] + box_size + 1, high[2] + half + 1 } };
+        try self.deps.collisions.each(world, near, slot, .solid, .{ .context = &found, .visit = Found.visit });
+        return !found.any;
+    }
+
+    /// A sleeper wakes as it is after tick `through`, and takes its place there again.
+    fn rouse(self: *FallingBlocks, slot: u32, through: u64) !void {
+        const falling = self.falling.ptr(slot);
+        assert(falling.asleep and through >= falling.slept_at);
+        const state = self.deps.entities.body(slot) orelse return error.CorruptFallingBlock;
+        var at = falling.slept_at;
+        while (at < through) : (at += 1) drift(state, falling);
+        falling.asleep = false;
+        falling.dirty = true;
+        // Awake, its box is no longer where it is: one due and not boxed again is taken back.
+        const space = &self.places.space;
+        _ = space.unbox(slot);
+        if (space.atSlot(slot)) |held| {
+            if (held.world == state.world and std.meta.eql(held.entry.position, state.position)) return;
+            return space.move(slot, state.world, state.position);
+        }
+        try space.insert(self.deps.entities.directory.entry(slot).id, state.world, state.position, self.shape());
+    }
+
+    pub const Present = struct { body: entities.State, falling: Falling };
+
+    /// A falling block as it is: one asleep as far along its path as the ticks since.
+    pub fn present(self: *const FallingBlocks, slot: u32) !Present {
+        var falling = self.falling.ptr(slot).*;
+        var state = (self.deps.entities.body(slot) orelse return error.CorruptFallingBlock).*;
+        if (falling.asleep) {
+            var at = falling.slept_at;
+            while (at < self.lastTick(slot)) : (at += 1) drift(&state, &falling);
+            falling.asleep = false;
+        }
+        return .{ .body = state, .falling = falling };
+    }
+
+    /// Where a falling block asleep along its path is now, for tracking.
+    pub fn trackingPlace(self: *FallingBlocks, slot: u32) !entities.Space.Placed {
+        const now = try self.present(slot);
+        const entity = self.deps.entities.directory.entry(slot).id;
+        return .{ .entry = .{ .id = entity, .slot = slot, .section = entities.space.coordinate(now.body.position[1]), .entered = 0, .position = now.body.position, .shape = self.shape() }, .world = now.body.world };
     }
 
     /// The part of FallingBlockEntity.tick past the move, on the server, while it lives.
@@ -755,7 +928,8 @@ pub const FallingBlocks = struct {
 
     fn struckBox(raw: *anyopaque, slot: u32) Box {
         const self: *FallingBlocks = @ptrCast(@alignCast(raw));
-        return boxAt(self.deps.entities.body(slot).?.position);
+        const now = self.present(slot) catch unreachable;
+        return boxAt(now.body.position);
     }
 
     fn struckOnGround(raw: *anyopaque, slot: u32) bool {
@@ -793,10 +967,11 @@ pub const FallingBlocks = struct {
     pub fn digest(self: *FallingBlocks) !u64 {
         var sum: u64 = 0;
         for (self.ids()) |entity| {
-            const falling = (try self.falling.getById(entity)).?;
+            const found = (try self.get(entity)).?;
+            const falling = found.falling;
             var hasher = std.hash.Wyhash.init(entity);
             inline for (.{ "state", "time", "drop_item", "cancel_drop", "hurt_entities", "on_ground", "fall_distance", "stuck", "fire_ticks", "removed" }) |name| hasher.update(std.mem.asBytes(&@field(falling, name)));
-            if (try self.deps.entities.getById(entity)) |state| inline for (@typeInfo(entities.State).@"struct".field_names) |name| hasher.update(std.mem.asBytes(&@field(state, name)));
+            if (found.body) |state| inline for (@typeInfo(entities.State).@"struct".field_names) |name| hasher.update(std.mem.asBytes(&@field(state, name)));
             sum +%= hasher.final();
         }
         return sum;
@@ -811,6 +986,8 @@ pub const FallingBlocks = struct {
             leaving_count += 1;
         }
         for (self.scratch[0..leaving_count]) |entity| {
+            // Sleepers whose paths cross it woke where they are as it stopped.
+            assert(!self.falling.ptr(self.falling.slotOf(entity).?).asleep);
             self.replicated.remove(self.falling.slotOf(entity).?);
             const state = (try self.deps.entities.getById(entity)).?;
             const falling = (try self.falling.takeById(entity)).?;
@@ -879,10 +1056,11 @@ pub const FallingBlocks = struct {
         var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
         for (self.ids()) |entity| {
             const falling = (try self.falling.ptrById(entity)).?;
-            if (falling.removed or !falling.dirty) continue;
-            const state = (try self.deps.entities.getById(entity)).?;
-            try save(&batch, entity, state, falling.*);
-            falling.stored = entities.space.columnOf(state.world, state.position);
+            // A sleeper moves each tick as one awake does, so is kept each tick as it is.
+            if (falling.removed or !(falling.dirty or falling.asleep)) continue;
+            const now = try self.present(self.falling.slotOf(entity).?);
+            try save(&batch, entity, now.body, now.falling);
+            falling.stored = entities.space.columnOf(now.body.world, now.body.position);
             falling.dirty = false;
         }
         try batch.flush();

@@ -37,7 +37,7 @@ pub const FallingBlockReplication = struct {
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*FallingBlockReplication {
         const self = try allocator.create(FallingBlockReplication);
         const owned = deps.falling_blocks.deps.entities;
-        self.* = .{ .deps = deps, .tracker = try deps.tracking.register(.{ .kinds = deps.falling_blocks.kinds }), .sync = undefined };
+        self.* = .{ .deps = deps, .tracker = try deps.tracking.register(.{ .kinds = deps.falling_blocks.kinds, .exact = .of(FallingBlocks, deps.falling_blocks) }), .sync = undefined };
         self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, .{
             .kind = self,
             .write_data = writeData,
@@ -107,13 +107,14 @@ fn identity(self: *FallingBlockReplication, slot: u32) Sync.Identity {
     return .{ .uuid = state.uuid, .entity_type = state.kind, .object_data = .{ .block_state = self.deps.falling_blocks.falling.ptr(slot).state } };
 }
 
+/// Where it is, one asleep as far along its path as the ticks since.
 fn body(self: *FallingBlockReplication, slot: u32) Sync.Body {
-    const state = self.deps.falling_blocks.deps.entities.body(slot).?;
+    const now = self.deps.falling_blocks.present(slot) catch unreachable;
     return .{
-        .position = state.position,
-        .velocity = state.velocity,
-        .yaw = state.yaw,
-        .pitch = state.pitch,
-        .on_ground = self.deps.falling_blocks.falling.ptr(slot).on_ground,
+        .position = now.body.position,
+        .velocity = now.body.velocity,
+        .yaw = now.body.yaw,
+        .pitch = now.body.pitch,
+        .on_ground = now.falling.on_ground,
     };
 }
