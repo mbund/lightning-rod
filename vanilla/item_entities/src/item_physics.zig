@@ -56,13 +56,12 @@ pub const ItemPhysics = struct {
         const self = try allocator.create(ItemPhysics);
         const restless = try allocator.alloc(bool, game_data.registry.block_state_names.len);
         const inert = try allocator.alloc(bool, game_data.registry.block_state_names.len);
-        for (restless, inert, game_data.registry.block_state_names, 0..) |*marked, *quiet, name, state| {
-            const block = name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len];
-            marked.* = for (restless_supports) |known| {
-                if (std.mem.eql(u8, block, known)) break true;
-            } else false;
+        for (restless, inert, game_data.registry.block_state_names, game_data.registry.block_state_to_block, 0..) |*marked, *quiet, name, block, state| {
+            const meetings = game_data.physics.meetings(@intCast(block));
+            const acting = actsInside(name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len], meetings.inside);
             const physics = game_data.physics.get(@intCast(state));
-            quiet.* = inertInside(block, physics.air, physics.fluid != .none);
+            marked.* = acting or meetings.step or meetings.fall;
+            quiet.* = physics.air or (physics.fluid == .none and !acting);
         }
         self.* = .{ .deps = deps, .restless = restless, .inert = inert };
         return self;
@@ -198,41 +197,24 @@ pub const ItemPhysics = struct {
     /// and the block it rests on is one that does nothing to an item but hold, steady and slow it.
     pub const Rest = struct { speed: f64, friction: f64 };
 
-    /// The blocks whose entityInside does something to an item, by the classes that override it
-    /// and do not pass over items, the same in 1.21.8 and 26.2: BaseFireBlock, BasePressurePlateBlock,
-    /// BigDripleafBlock, BubbleColumnBlock, ButtonBlock, CactusBlock, CampfireBlock,
-    /// DetectorRailBlock, EndGatewayBlock, EndPortalBlock, HoneyBlock, HopperBlock,
-    /// LavaCauldronBlock, LayeredCauldronBlock, NetherPortalBlock, PowderSnowBlock, TripWireBlock,
-    /// WaterlilyBlock and WebBlock. Crops, wither roses, berry bushes, eyeblossoms and frogspawn
-    /// act only on other kinds. A moving piston's shape and scaffolding's follow more than the
-    /// block, so an item stays awake in them too.
-    const acting_inside = [_][]const u8{
-        "minecraft:fire",                 "minecraft:soul_fire",     "minecraft:big_dripleaf",  "minecraft:bubble_column",
-        "minecraft:cactus",               "minecraft:campfire",      "minecraft:soul_campfire", "minecraft:detector_rail",
-        "minecraft:end_gateway",          "minecraft:end_portal",    "minecraft:honey_block",   "minecraft:hopper",
-        "minecraft:lava_cauldron",        "minecraft:water_cauldron", "minecraft:powder_snow_cauldron", "minecraft:nether_portal",
-        "minecraft:powder_snow",          "minecraft:tripwire",      "minecraft:lily_pad",      "minecraft:cobweb",
-        "minecraft:moving_piston",        "minecraft:scaffolding",
+    /// The blocks whose class handles entityInside and passes over items, the same in 1.21.8 and
+    /// 26.2: crops act on ravagers, wither roses and berry bushes on the living, eyeblossoms on bees
+    /// and frogspawn on boats.
+    const passing_over_items = [_][]const u8{
+        "minecraft:wheat",            "minecraft:carrots",           "minecraft:potatoes",    "minecraft:beetroots",
+        "minecraft:torchflower_crop", "minecraft:pitcher_crop",      "minecraft:wither_rose", "minecraft:sweet_berry_bush",
+        "minecraft:open_eyeblossom",  "minecraft:closed_eyeblossom", "minecraft:frogspawn",
     };
 
-    /// Whether an item may rest inside a block: air, or a block that holds no fluid and does
-    /// nothing to what is inside it.
-    fn inertInside(block: []const u8, air: bool, fluid: bool) bool {
-        if (air) return true;
-        if (fluid) return false;
-        if (std.mem.endsWith(u8, block, "_pressure_plate") or std.mem.endsWith(u8, block, "_button")) return false;
-        for (acting_inside) |known| if (std.mem.eql(u8, block, known)) return false;
+    /// Whether a block does something to an item inside it: its class handles entityInside, as the
+    /// game data says, and not only for other kinds. A moving piston's shape and scaffolding's
+    /// follow more than the block, so an item stays awake in them too.
+    fn actsInside(block: []const u8, handles: bool) bool {
+        if (std.mem.eql(u8, block, "minecraft:moving_piston") or std.mem.eql(u8, block, "minecraft:scaffolding")) return true;
+        if (!handles) return false;
+        for (passing_over_items) |passing| if (std.mem.eql(u8, block, passing)) return false;
         return true;
     }
-
-    const restless_supports = [_][]const u8{
-        "minecraft:redstone_ore",            "minecraft:deepslate_redstone_ore", "minecraft:sculk_sensor",
-        "minecraft:calibrated_sculk_sensor", "minecraft:sculk_shrieker",         "minecraft:turtle_egg",
-        "minecraft:slime_block",             "minecraft:honey_block",            "minecraft:magma_block",
-        "minecraft:hopper",                  "minecraft:campfire",               "minecraft:soul_campfire",
-        "minecraft:big_dripleaf",            "minecraft:cactus",                 "minecraft:pointed_dripstone",
-        "minecraft:scaffolding",             "minecraft:powder_snow",            "minecraft:bubble_column",
-    };
 
     pub fn rest(self: *ItemPhysics, at: *const Level, state: entities.State) !?Rest {
         const p = state.position;

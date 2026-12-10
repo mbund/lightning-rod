@@ -2605,18 +2605,10 @@ pub const Projectiles = struct {
         return @intCast(registry.entityId(name) orelse return error.UnknownEntity);
     }
 
-    /// Water, and the blocks that hold it.
-    /// Blocks without a collision shape that still do something to a projectile inside them.
-    /// Erring towards more only costs time: their space is looked at block by block.
-    const affecting_blocks = [_][]const u8{
-        "minecraft:water",         "minecraft:lava",          "minecraft:bubble_column",
-        "minecraft:fire",          "minecraft:soul_fire",     "minecraft:cobweb",
-        "minecraft:nether_portal", "minecraft:end_portal",    "minecraft:end_gateway",
-        "minecraft:tripwire",      "minecraft:powder_snow",   "minecraft:sweet_berry_bush",
-        "minecraft:wither_rose",   "minecraft:kelp",          "minecraft:kelp_plant",
-        "minecraft:seagrass",      "minecraft:tall_seagrass", "minecraft:pointed_dripstone",
-        "minecraft:scaffolding",   "minecraft:light",         "minecraft:structure_void",
-    };
+    /// Blocks without a collision shape whose shapes follow more than the block, which a projectile
+    /// inside them may meet. Erring towards more only costs time: their space is looked at block by
+    /// block.
+    const contextual_blocks = [_][]const u8{ "minecraft:scaffolding", "minecraft:light", "minecraft:structure_void" };
 
     pub const affecting: u8 = 1;
 
@@ -2625,12 +2617,12 @@ pub const Projectiles = struct {
         for (registry.block_state_names, states, 0..) |name, *property, state| {
             const shape = game_data.registry.collision_shapes[game_data.registry.block_state_collision_shape[state]];
             const block = name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len];
-            const special = for (affecting_blocks) |listed| {
+            const contextual = for (contextual_blocks) |listed| {
                 if (std.mem.eql(u8, block, listed)) break true;
             } else false;
-            const pressing = std.mem.endsWith(u8, block, "_pressure_plate") or std.mem.endsWith(u8, block, "_button");
-            const wet = std.mem.indexOf(u8, name, "waterlogged=true") != null;
-            property.* = if (shape.count > 0 or special or pressing or wet) affecting else 0;
+            // What holds a fluid, and what handles entityInside, as the game data says.
+            const inside = game_data.physics.get(@intCast(state)).fluid != .none or game_data.physics.meetings(@intCast(registry.block_state_to_block[state])).inside;
+            property.* = if (shape.count > 0 or contextual or inside) affecting else 0;
         }
         return states;
     }
