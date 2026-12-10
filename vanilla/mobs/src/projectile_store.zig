@@ -5,14 +5,13 @@
 //! - stuck: world, cell x, cell z, place in cell, y, id. Stuck projectiles by the block they are
 //!   in, blocks by the four by four column of blocks they are in.
 //! - removal: id. Projectiles gone whose removal some viewer is still owed.
-//! - sleeping: id. Flying projectiles left alone until they wake.
 
 const std = @import("std");
 const entities = @import("entities");
 
 const assert = std.debug.assert;
 
-pub const Prefix = enum(u8) { stuck = 4, removal = 6, sleeping = 8 };
+pub const Prefix = enum(u8) { stuck = 4, removal = 6 };
 
 /// The longest key: a stuck entry.
 pub const key_bytes = 1 + 4 + 4 + 4 + 1 + 4 + 8;
@@ -97,7 +96,7 @@ fn start(prefix: Prefix) Key {
 }
 
 pub fn byId(prefix: Prefix, id: u64) Key {
-    assert(prefix == .removal or prefix == .sleeping);
+    assert(prefix == .removal);
     var key = start(prefix);
     key.put(u64, id);
     return key;

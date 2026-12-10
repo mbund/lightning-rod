@@ -187,8 +187,6 @@ const Projectile = extern struct {
     /// past that tick.
     synced: bool = false,
     start_shake: u8 = 0,
-    /// It has a sleeping entry instead of a ticking one: asleep, or woken this tick.
-    marked: bool = false,
     /// The mob that shot it, by id, where a mob did: zero for a player's.
     owner_mob: u64 = 0,
     /// AbstractArrow.baseDamage.
@@ -213,7 +211,6 @@ const Projectile = extern struct {
     fn forgetSleep(self: *Projectile) void {
         self.asleep = false;
         self.synced = false;
-        self.marked = false;
         self.slept_at = 0;
         self.wake_at = 0;
         self.start_position = @splat(0);
@@ -244,11 +241,9 @@ const Held = struct {
     slot: u32,
     was_in_ground: bool,
     was_parked: bool,
-    was_marked: bool = false,
+    was_asleep: bool = false,
     /// Woken only to send its update: nothing else happens to it this tick.
     quick: bool = false,
-    /// Taking its turn in the tick order, so awake there, whatever it was.
-    walked: bool = false,
     /// Its path this tick passes near a block that may act on it: Entity.applyEffectsFromBlocks
     /// reads them, and a path that passes none is not walked for them.
     affected: bool = false,
@@ -402,14 +397,11 @@ pub const Projectiles = struct {
     /// Changes to entries that are only keys, waiting for the end of their batch.
     ops: []IndexOp,
     op_count: usize = 0,
-    /// Within a pass whose keys its batches do not read back, changes wait for its end.
-    holding_index: bool = false,
     /// Whether this tick has projectiles to see to, as found before entities tick.
     active: bool = false,
     /// Who sees projectiles, set by ProjectileReplication.
     tracking: ?*Tracking = null,
     tracker: Tracking.TrackerId = 0,
-    sleeping: usize = 0,
     sleep: bool,
     /// Room for the states a sleeper plans.
     plan_states: [update_interval + 1]Motion = undefined,
@@ -417,8 +409,6 @@ pub const Projectiles = struct {
     /// The bodies near a path being weighed for sleep; kept here, as safety fills a fresh one
     /// every time.
     near_bodies: NearBodies = .{},
-    /// Sleepers brought back from the store, which keep no box: the next tick wakes them all.
-    rouse_all: bool = false,
     /// Sleepers woken since the last pass, to be caught up at their turns: an explosion before
     /// then wakes them where they are. A slot freed since wakes nothing.
     waking: []u32,
@@ -717,10 +707,12 @@ pub const Projectiles = struct {
                 }
                 // Parked where time runs and woken by an edit, it takes its turns again.
                 if (projectile.parked and projectile.loose and !frozen) self.unpark(projectile);
+                // Asleep, it comes back awake, caught up through the last tick, as its sleep is not
+                // kept.
+                if (projectile.asleep) wakeAs(projectile, self.now);
                 if (self.op_count + keys_per_projectile > self.ops.len) try self.applyIndex();
                 self.restoreEntries(projectile);
-                // The asleep keep their place without being walked.
-                try self.records.add(row.id, self.entity_types[@backingInt(projectile.kind)], kept, if (projectile.marked) .asleep else .walked);
+                try self.records.add(row.id, self.entity_types[@backingInt(projectile.kind)], kept);
                 const slot = self.records.slotOf(row.id).?;
                 try self.locate(slot, &self.present(projectile.*, self.now));
                 // Parked, it rests until it goes, or where its time came frozen, until its column
@@ -728,8 +720,6 @@ pub const Projectiles = struct {
                 if (projectile.parked) try self.deps.entities.sleeping.rest(slot, if (despawnAt(projectile) <= self.now) std.math.maxInt(u64) else despawnAt(projectile), .{});
                 // Its record is of an earlier run, or out of memory: this run keeps it again.
                 self.touch(row.id, &(try self.records.ptr(row.id)).?.bytes);
-                // Claims live in memory: a sleeper brought back wakes on the next tick.
-                if (projectile.marked) self.rouse_all = true;
             }
         }
         try self.applyIndex();
@@ -809,7 +799,6 @@ pub const Projectiles = struct {
         @memset(self.cells, 0);
         self.count = 0;
         self.ticking = 0;
-        self.sleeping = 0;
         self.now = 0;
         self.waking_count = 0;
         self.deferred_count = 0;
@@ -832,12 +821,9 @@ pub const Projectiles = struct {
 
     /// The entries a projectile's state says it has, as `moveEntries` keeps them.
     fn restoreEntries(self: *Projectiles, projectile: *const Projectile) void {
-        const entity = projectile.id;
+        assert(!projectile.asleep);
         self.count += 1;
-        if (projectile.marked) {
-            self.mark(store.byId(.sleeping, entity));
-            self.sleeping += 1;
-        } else if (!projectile.parked) self.ticking += 1;
+        if (!projectile.parked) self.ticking += 1;
         if (projectile.in_ground) {
             self.mark(self.stuckKey(projectile));
             self.countCell(projectile.stuck, projectile.world, 1);
@@ -1005,7 +991,7 @@ pub const Projectiles = struct {
         const bytes: []align(16) u8 = &kept.bytes;
         @memcpy(bytes[0..@sizeOf(Projectile)], std.mem.asBytes(&projectile));
         self.touch(entity, bytes);
-        try self.records.add(entity, self.entity_types[@backingInt(projectile.kind)], kept, .walked);
+        try self.records.add(entity, self.entity_types[@backingInt(projectile.kind)], kept);
         try self.locate(self.records.slotOf(entity).?, &projectile);
         try self.applyIndex();
         self.count += 1;
@@ -1145,7 +1131,6 @@ pub const Projectiles = struct {
         self.pickup_count = 0;
         self.notice();
         try self.watch();
-        if (self.rouse_all) try self.holdingIndex(wakeLoaded);
     }
 
     /// The tick its pass is on, which sleepers sleep by.
@@ -1205,7 +1190,6 @@ pub const Projectiles = struct {
         const count = run.len;
         {
             try self.holdSlots(ids[0..count], slots[0..count]);
-            for (self.held[0..self.held_count]) |*held| held.walked = true;
             for (self.held[0..self.held_count]) |*held| {
                 const projectile = held.projectile;
                 if (!projectile.asleep) continue;
@@ -1230,7 +1214,6 @@ pub const Projectiles = struct {
                 if (!held.quick and !self.ticksAt(held.projectile.world, held.projectile.position)) {
                     held.projectile.born_at += 1;
                     if (held.projectile.in_ground) held.projectile.landed_at += 1;
-                    held.projectile.marked = false;
                     continue;
                 }
                 // Its tick was worked out when it fell asleep: only its update is left to send.
@@ -1239,8 +1222,6 @@ pub const Projectiles = struct {
                     if (!held.projectile.removed) self.noteChanges(held);
                 }
                 if (!held.projectile.removed) try self.lull(held);
-                // One that did not sleep again ticks from now on.
-                if (!held.projectile.asleep) held.projectile.marked = false;
             }
             try self.settle();
         }
@@ -1282,7 +1263,7 @@ pub const Projectiles = struct {
             const bytes: []align(16) u8 = &kept.bytes;
             self.touch(entity, bytes);
             const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
-            held.* = .{ .projectile = projectile, .bytes = bytes, .slot = slot, .was_in_ground = projectile.in_ground, .was_parked = projectile.parked, .was_marked = projectile.marked };
+            held.* = .{ .projectile = projectile, .bytes = bytes, .slot = slot, .was_in_ground = projectile.in_ground, .was_parked = projectile.parked, .was_asleep = projectile.asleep };
         }
         self.held_count = ids.len;
     }
@@ -1309,39 +1290,16 @@ pub const Projectiles = struct {
             // A sleeper is swept; the rest keep their place.
             if (!projectile.asleep) try self.locate(held.slot, projectile);
         }
-        if (!self.holding_index or self.op_count + ops_per_batch > self.ops.len) try self.applyIndex();
-    }
-
-    /// Runs a pass with its entry changes held back to its end.
-    fn holdingIndex(self: *Projectiles, comptime pass: anytype) !void {
-        assert(!self.holding_index);
-        self.holding_index = true;
-        defer self.holding_index = false;
-        try pass(self);
         try self.applyIndex();
     }
 
     /// The entries of a projectile that changed state: flying, stuck, parked.
     fn moveEntries(self: *Projectiles, held: *Held) !void {
         const projectile = held.projectile;
-        const entity = projectile.id;
-        const was_ticking = !held.was_parked and !held.was_marked;
-        const ticking = !projectile.parked and !projectile.marked;
-        if (held.was_marked and !projectile.marked) {
-            self.unmark(store.byId(.sleeping, entity));
-            self.sleeping -= 1;
-        }
-        if (!held.was_marked and projectile.marked) {
-            self.mark(store.byId(.sleeping, entity));
-            self.sleeping += 1;
-        }
+        const was_ticking = !held.was_parked and !held.was_asleep;
+        const ticking = !projectile.parked and !projectile.asleep;
         if (was_ticking and !ticking) self.ticking -= 1;
         if (!was_ticking and ticking) self.ticking += 1;
-        // Asleep, it keeps its place in the tick order without being walked, as its path is boxed.
-        const walked = was_ticking or held.walked;
-        if (ticking and !walked) self.tick_order.wake(entity) catch |err| {
-            self.failure = err;
-        };
         if (held.was_in_ground and !projectile.in_ground) self.unstick(held);
         if (!held.was_in_ground and projectile.in_ground) {
             self.mark(self.stuckKey(projectile));
@@ -1376,10 +1334,7 @@ pub const Projectiles = struct {
     fn forgetEntries(self: *Projectiles, held: *Held, stacks: enum { forget, keep }) !void {
         const projectile = held.projectile;
         const entity = projectile.id;
-        if (held.was_marked) {
-            self.unmark(store.byId(.sleeping, entity));
-            self.sleeping -= 1;
-        } else if (!held.was_parked) self.ticking -= 1;
+        if (!held.was_asleep and !held.was_parked) self.ticking -= 1;
         self.tick_order.leave(entity);
         if (held.was_in_ground) self.unstick(held);
         if (stacks == .forget) {
@@ -1555,22 +1510,6 @@ pub const Projectiles = struct {
         return free;
     }
 
-    /// After a restart no box is left: every sleeper brought back catches up and ticks from now on.
-    fn wakeLoaded(self: *Projectiles) !void {
-        defer self.rouse_all = false;
-        if (self.sleeping == 0) return;
-        // One pass: the index changes only once the pass is done.
-        var pass = store.Pass.init(&self.index, store.under(.sleeping));
-        while (true) {
-            const keys = try pass.next();
-            if (keys.len == 0) break;
-            var ids: [batch_max]u64 = undefined;
-            for (keys, ids[0..keys.len]) |key, *entity| entity.* = store.Key.id(key.slice());
-            try self.wakeAll(ids[0..keys.len]);
-        }
-        if (self.sleeping != 0) return error.Corrupt;
-    }
-
     /// A projectile as it is after a tick: a sleeper on its way along its plan, or where its sleep
     /// ends, which its record holds.
     fn present(self: *const Projectiles, stored: Projectile, tick: u64) Projectile {
@@ -1614,26 +1553,13 @@ pub const Projectiles = struct {
         while (at < self.now) : (at += 1) drift(projectile);
     }
 
-    /// Sleepers without claims, after a restart: each catches up and ticks from now on.
-    fn wakeAll(self: *Projectiles, ids: []const u64) !void {
-        try self.hold(ids);
-        for (self.held[0..self.held_count]) |*held| {
-            const projectile = held.projectile;
-            // Only marked sleepers are queued.
-            if (!projectile.asleep or !projectile.marked) return error.Corrupt;
-            self.awaken(projectile);
-            projectile.marked = false;
-        }
-        try self.settle();
-    }
-
     /// Before an explosion lists those it reaches: sleepers that may be in its box wake where they
     /// are now, so it finds them there and pushes them as vanilla's pushes the flying. Those woken
     /// to take their turns this tick but not yet come to them wake as well, as their places are
     /// still where they fell asleep.
     fn settleNear(raw: *anyopaque, world: u32, box: body.Box) anyerror!void {
         const self: *Projectiles = @ptrCast(@alignCast(raw));
-        if (!self.active or self.sleeping == 0) return;
+        if (!self.active or (self.boxedCount() == 0 and self.waking_count == 0)) return;
         assert(self.held_count == 0);
         // Those in its box first, which outside the pass join those waking.
         try self.wakeBoxed(world, .{ .low = box.min, .high = box.max }, 0);
@@ -1665,10 +1591,8 @@ pub const Projectiles = struct {
             const projectile = held.projectile;
             // A parked one takes its next turn, as far into its minute as it spent parked.
             if (!projectile.asleep) continue;
-            assert(projectile.marked);
             const had_turn = self.tick_order.pass != null and self.tick_order.hadTurn(held.slot);
             wakeAs(projectile, if (had_turn) self.now else self.now - 1);
-            projectile.marked = false;
         }
         try self.settle();
     }
@@ -1872,7 +1796,6 @@ pub const Projectiles = struct {
         projectile.pitch = end.pitch;
         projectile.shake = end.shake;
         projectile.asleep = true;
-        projectile.marked = true;
         projectile.slept_at = self.now;
         projectile.wake_at = wake_at;
         projectile.synced = synced;
@@ -1983,7 +1906,7 @@ pub const Projectiles = struct {
     }
 
     pub fn sleepingCount(self: *const Projectiles) usize {
-        return self.sleeping;
+        return self.boxedCount();
     }
 
     /// PersistentProjectileEntity's drags, floats widened as applyDrag(float) widens them.
@@ -3046,16 +2969,11 @@ const Records = struct {
         (try self.ptr(entity) orelse return error.Corrupt).* = value;
     }
 
-    /// A projectile comes into memory and joins the tick order last: walked, or asleep there.
-    fn add(self: *Records, entity: u64, kind: u32, value: Projectiles.Record, state: enum { walked, asleep }) !void {
+    /// A projectile comes into memory and joins the tick order last, awake.
+    fn add(self: *Records, entity: u64, kind: u32, value: Projectiles.Record) !void {
         const slot = try self.entities.enter(entity, kind);
         errdefer self.entities.leave(slot);
-        const order = &self.entities.places.order;
-        _ = try order.joinSlot(slot);
-        switch (state) {
-            .walked => {},
-            .asleep => order.sleepSlot(slot),
-        }
+        _ = try self.entities.places.order.joinSlot(slot);
         try self.table.add(slot, .{ .record = value }, false);
     }
 
