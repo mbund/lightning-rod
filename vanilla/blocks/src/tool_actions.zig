@@ -1,6 +1,6 @@
 //! Tools used on blocks, as AxeItem, ShovelItem, HoeItem and ShearsItem.useOn and
 //! PumpkinBlock.useItemOn work: logs strip, copper scrapes and loses its wax, earth flattens into
-//! paths or tills into farmland, campfires go out, growing plants stop, and pumpkins carve. What
+//! paths or tills into farmland, what its plugin registered goes out, growing plants stop, and pumpkins carve. What
 //! each tool turns each block state into is worked out once from the state names, so a click is
 //! one lookup.
 
@@ -17,6 +17,7 @@ const ItemActions = item_actions.ItemActions;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Effects = @import("vanilla_world").world_effects.Effects;
 const state_names = @import("vanilla_content").state_names;
+const Blocks = @import("vanilla_content").blocks.Blocks;
 const Lookup = @import("lightning_rod").system.Lookup;
 
 const assert = std.debug.assert;
@@ -29,7 +30,7 @@ const Key = struct {
     state: u16,
 
     fn bytes(self: Key) [3]u8 {
-        return .{ @intFromEnum(self.tool), @truncate(self.state >> 8), @truncate(self.state) };
+        return .{ @backingInt(self.tool), @truncate(self.state >> 8), @truncate(self.state) };
     }
 };
 const Change = struct { kind: Kind, target: u16, door: bool = false };
@@ -76,6 +77,7 @@ pub const ToolActions = struct {
         chunks: *chunks.Chunks,
         world_blocks: *WorldBlocks,
         dropped: *ItemEntities,
+        block_definitions: *Blocks,
     };
     /// More than every vanilla change, which number some hundreds.
     const changes_max = 4096;
@@ -144,7 +146,8 @@ pub const ToolActions = struct {
                 if (block.len == "waxed_".len + stage.len and std.mem.startsWith(u8, block, "waxed_") and std.mem.eql(u8, block["waxed_".len..], stage)) try self.alike(.axe, .wax_off, from, "", stage, "", properties);
             };
             for (flattenable) |source| if (std.mem.eql(u8, block, source)) self.put(.shovel, from, .{ .kind = .flatten, .target = path });
-            if ((std.mem.eql(u8, block, "campfire") or std.mem.eql(u8, block, "soul_campfire")) and std.mem.indexOf(u8, properties, "lit=true") != null) try self.replaced(.shovel, .douse, from, name, "lit=true", "lit=false");
+            // What registered a shovel puts it out goes out where it is lit.
+            if (self.deps.block_definitions.douseOf(from)) |douse| if (douse.shovel and std.mem.indexOf(u8, properties, "lit=true") != null) try self.replaced(.shovel, .douse, from, name, "lit=true", "lit=false");
             if (std.mem.eql(u8, block, "grass_block") or std.mem.eql(u8, block, "dirt_path") or std.mem.eql(u8, block, "dirt")) self.put(.hoe, from, .{ .kind = .till, .target = farmland });
             if (std.mem.eql(u8, block, "coarse_dirt")) self.put(.hoe, from, .{ .kind = .till, .target = dirt });
             if (std.mem.eql(u8, block, "rooted_dirt")) self.put(.hoe, from, .{ .kind = .till_rooted, .target = dirt });
@@ -336,6 +339,13 @@ test "tools turn vanilla's states into what vanilla turns them into" {
     defer tools.changes.deinit(std.testing.allocator);
     tools.change_values = try std.testing.allocator.alloc(Change, ToolActions.changes_max);
     defer std.testing.allocator.free(tools.change_values);
+    // Campfires register that shovels put them out, as their plugin does.
+    var definitions: Blocks = undefined;
+    definitions.douses = try std.testing.allocator.alloc(?Blocks.Douse, registry.blocks.len);
+    defer std.testing.allocator.free(definitions.douses);
+    @memset(definitions.douses, null);
+    for ([_][]const u8{ "minecraft:campfire", "minecraft:soul_campfire" }) |name| try definitions.registerDouse(name, .{ .sound = "minecraft:block.fire.extinguish", .shovel = true });
+    tools.deps.block_definitions = &definitions;
     try tools.build();
     const Case = struct { tool: Tool, from: []const u8, kind: Kind, to: []const u8 };
     const cases = [_]Case{

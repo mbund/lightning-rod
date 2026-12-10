@@ -228,6 +228,7 @@ pub const Campfires = struct {
             .damage = try deps.damage_types.register("minecraft:campfire"),
         };
         try deps.blocks.registerEntityData("minecraft:campfire", data_max);
+        for ([_][]const u8{ "minecraft:campfire", "minecraft:soul_campfire" }) |name| try deps.blocks.registerDouse(name, .{ .sound = "minecraft:block.fire.extinguish", .shovel = true });
         try deps.levels.registerBlocks(&.{ "minecraft:campfire", "minecraft:soul_campfire" }, .{ .context = self, .inside = inside });
         self.kind = try deps.containers.register(.{
             .name = id,

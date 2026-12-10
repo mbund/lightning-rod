@@ -7,6 +7,7 @@ const BlockProperties = @import("block_properties").BlockProperties;
 const registry = @import("registry.zig");
 const Tag = @import("content_tags.zig").Definition;
 const Registries = @import("content_registries.zig").Registries;
+const state_names = @import("state_names.zig");
 
 pub const State = struct { name: []const u8, physics: ?game_data.physics_data.State = null, visually_transparent: ?bool = null };
 pub const Blocks = struct {
@@ -23,9 +24,18 @@ pub const Blocks = struct {
     properties: []const game_data.physics_data.State,
     light: lighting.Registry,
     client: Registries,
+    /// By block, what puts it out where its plugin registered it (`registerDouse`).
+    douses: []?Douse,
+
+    /// What puts a lit block out: the sound it makes as water fills it, CampfireBlock and
+    /// CandleBlock.placeLiquid, and whether a shovel puts it out, ShovelItem.useOn.
+    pub const Douse = struct { sound: []const u8, shovel: bool = false };
+
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*Blocks {
         const self = try allocator.create(Blocks);
         try registry.Registry(Blocks).init(self, allocator, configuration);
+        self.douses = try allocator.alloc(?Douse, game_data.registry.blocks.len);
+        @memset(self.douses, null);
         // The block entity each state carries is the game's. Kinds that send clients data of
         // theirs register how much (`registerEntityData`).
         const entities = try allocator.alloc(?u8, self.light.states.len);
@@ -40,6 +50,18 @@ pub const Blocks = struct {
     /// Kinds register before terrain sizes what it reads.
     pub fn registerEntityData(self: *Blocks, name: []const u8, data_max: u32) !void {
         try self.published.registerData(name, data_max);
+    }
+
+    /// Startup only: what puts a block out, by its name.
+    pub fn registerDouse(self: *Blocks, name: []const u8, douse: Douse) !void {
+        const block = state_names.block(name) orelse return error.UnknownBlock;
+        if (self.douses[block] != null) return error.DuplicateDouse;
+        self.douses[block] = douse;
+    }
+
+    /// What puts a state's block out, none where nothing registered it.
+    pub fn douseOf(self: *const Blocks, state: u16) ?Douse {
+        return self.douses[game_data.registry.block_state_to_block[state]];
     }
 
     pub fn provide(self: *Blocks, comptime T: type) T {

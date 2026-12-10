@@ -12,6 +12,7 @@ const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Effects = @import("vanilla_world").world_effects.Effects;
 const BlockActions = @import("block_actions.zig").BlockActions;
 const BlockLoot = @import("block_loot.zig").BlockLoot;
+const Blocks = @import("vanilla_content").blocks.Blocks;
 const placement = @import("placement.zig");
 
 pub const Candles = struct {
@@ -23,6 +24,7 @@ pub const Candles = struct {
         players: *Players,
         player_states: *PlayerStates,
         loot: *BlockLoot,
+        block_definitions: *Blocks,
     };
 
     /// The plain candle, then the sixteen dyed ones in the registry's order.
@@ -59,6 +61,10 @@ pub const Candles = struct {
             const expected = try std.fmt.bufPrint(&buffer, "minecraft:{s}candle[candles={d},lit={},waterlogged={}]", .{ colour_names[properties.colour], properties.candles, properties.lit, properties.waterlogged });
             if (!std.mem.eql(u8, name, expected)) return error.UnexpectedCandleStates;
             try deps.world_blocks.on(.shape, &.{state}, .init(Candles, self, shape));
+        }
+        for (colour_names) |colour| {
+            var buffer: [48]u8 = undefined;
+            try deps.block_definitions.registerDouse(try std.fmt.bufPrint(&buffer, "minecraft:{s}candle", .{colour}), .{ .sound = "minecraft:block.candle.extinguish" });
         }
         try deps.actions.register(BlockActions.Handler.init(self, self.first, self.first + colours * per_colour - 1, apply));
         return self;

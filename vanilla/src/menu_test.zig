@@ -2014,7 +2014,7 @@ test "a candle that loses its support drops what stood in it and leaves the wate
         .dropped = fixture.dropped,
         .experience = containers.experience,
     });
-    _ = try Candles.init(arena.allocator(), .{ .actions = containers.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot });
+    _ = try Candles.init(arena.allocator(), .{ .actions = containers.actions, .world_blocks = world_blocks, .players = fixture.players, .player_states = fixture.player_states, .loot = loot, .block_definitions = fixture.definitions.blocks });
     // The break is seen.
     for (fixture.players.records) |*record| record.protocol = selected[0].number;
     const world = fixture.players.records[0].world;

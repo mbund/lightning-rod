@@ -136,7 +136,7 @@ const Fixture = struct {
         // Without held items or loot: candles on cakes and what cakes drop are in menu_test.
         _ = try Cake.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .items = items, .held_items = undefined, .loot = undefined });
         // Without loot: a candle that loses its support drops what it holds, which menu_test checks.
-        _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined });
+        _ = try Candles.init(allocator, .{ .actions = actions, .world_blocks = loaded, .players = players, .player_states = player_states, .loot = undefined, .block_definitions = gameplay_definitions.blocks });
         // Without loot, held items or commands: what signs drop, and what dyes, ink and wax do to
         // them, are in menu_test.
         const signs = try Signs.init(allocator, .{

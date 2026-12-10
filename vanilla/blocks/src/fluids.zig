@@ -121,8 +121,8 @@ const Tables = struct {
     waterlog: []const u16,
     /// The same state dry, for waterlogged states.
     dry: []const u16,
-    /// The sound a lit state makes when water fills it and puts it out, CampfireBlock.placeLiquid.
-    doused: []const ?[]const u8,
+    /// Lit states water fills unlit: what their blocks registered puts them out.
+    dousing: []const bool,
     shape: []const Shape,
     /// Where each state's rectangles on each face lie in `rectangles`.
     faces: []const [6][2]u32,
@@ -178,8 +178,8 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
     const waterlogged = try allocator.alloc(bool, count);
     const waterlog = try allocator.alloc(u16, count);
     const dry = try allocator.alloc(u16, count);
-    const doused = try allocator.alloc(?[]const u8, count);
-    @memset(doused, null);
+    const dousing = try allocator.alloc(bool, count);
+    @memset(dousing, false);
     for (dry, 0..) |*state, index| state.* = @intCast(index);
     const shape = try allocator.alloc(Shape, count);
     const faces = try allocator.alloc([6][2]u32, count);
@@ -220,8 +220,7 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
             if (lit) {
                 const at = std.mem.indexOf(u8, renamed, "lit=true").?;
                 renamed = try std.fmt.bufPrint(scratch[256..], "{s}lit=false{s}", .{ renamed[0..at], renamed[at + "lit=true".len ..] });
-                if (std.mem.eql(u8, block, "minecraft:campfire") or std.mem.eql(u8, block, "minecraft:soul_campfire")) doused[index] = "minecraft:block.fire.extinguish";
-                if (std.mem.endsWith(u8, block, "candle")) doused[index] = "minecraft:block.candle.extinguish";
+                dousing[index] = true;
             }
             waterlog[index] = state_names.id(renamed) orelse return error.UnknownBlockState;
             if (!lit) dry[waterlog[index]] = state;
@@ -278,7 +277,7 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
         .waterlogged = waterlogged,
         .waterlog = waterlog,
         .dry = dry,
-        .doused = doused,
+        .dousing = dousing,
         .shape = shape,
         .faces = faces,
         .rectangles = try rectangles.toOwnedSlice(allocator),
@@ -758,7 +757,7 @@ pub const Fluids = struct {
         if (tables.fillable[state] != .waterloggable or tables.waterlogged[state] or fluid.kind != .water or !fluid.still()) return false;
         // CampfireBlock.placeLiquid: a lit campfire hisses before the water is let in. CandleBlock's
         // sounds after, which goes out first all the same: block changes are sent at step 8.
-        if (tables.doused[state]) |sound| self.effects.blockSound(world, position, sound, .blocks, 1, 1, @bitCast(self.sound_seeds.next()), null);
+        if (tables.dousing[state]) if (self.deps.block_definitions.douseOf(state)) |douse| self.effects.blockSound(world, position, douse.sound, .blocks, 1, 1, @bitCast(self.sound_seeds.next()), null);
         try self.set(world, position, tables.waterlog[state]);
         try self.schedule(world, position, .{ .kind = .water, .still = true }, 5);
         return true;
