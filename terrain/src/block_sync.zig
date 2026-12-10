@@ -1090,6 +1090,8 @@ pub const BlockSynchronization = struct {
         const service = self.deps.sessions;
         const definition = try self.deps.packets.definition(protocol);
         while (try data.next(self.deps.chunks)) |entry| {
+            // A release with no such type, as 26.2 has none for beds, keeps no block entity there.
+            const kind = definition.registryId("minecraft:block_entity_type", entry.name) catch continue;
             var output: [1]sessions.Service.Packet = undefined;
             _ = service.reserveBatch(&.{32 + entry.tag.len}, &output) catch |err| switch (err) {
                 error.Closed => continue,
@@ -1097,7 +1099,6 @@ pub const BlockSynchronization = struct {
             };
             defer output[0].cancel();
             output[0].epoch = self.epoch;
-            const kind = try definition.registryId("minecraft:block_entity_type", entry.name);
             const bytes = try self.deps.packets.writePacket(writeData, protocol, output[0].bytes, .{ entry.position, kind, entry.tag });
             var accepted: [1]usize = undefined;
             service.publishManyReady(&.{.{ .packet = &output[0], .length = bytes.len, .recipients = recipients }}, &accepted);

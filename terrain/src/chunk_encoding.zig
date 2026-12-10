@@ -37,6 +37,7 @@ pub const Workspace = struct {
         number: i32,
         biomes: [game_data.registry.biome_names.len]i32 = @splat(-1),
         biome_bits: ?u8 = null,
+        /// By block entity type: its wire id, -1 not yet looked up, -2 none in the release.
         block_entities: [256]i32 = @splat(-1),
 
         fn biome(self: *Mapping, protocol: *const sessions.Protocol, value: u16) !i32 {
@@ -47,13 +48,14 @@ pub const Workspace = struct {
             return cached.*;
         }
 
-        /// The wire type of the block entity a state carries.
-        fn blockEntity(self: *Mapping, protocol: *const sessions.Protocol, blocks: *const BlockProperties, state: u16) !i32 {
+        /// The wire type of the block entity a state carries, none where the client's release has no
+        /// such type, as 26.2 has none for beds: its client keeps no block entity there.
+        fn blockEntity(self: *Mapping, protocol: *const sessions.Protocol, blocks: *const BlockProperties, state: u16) !?i32 {
             assert(self.number == protocol.number);
             const index = blocks.entities[state] orelse return error.UnsupportedBlockEntity;
             const cached = &self.block_entities[index];
-            if (cached.* < 0) cached.* = try protocol.registryId("minecraft:block_entity_type", blocks.entity_types[index].name);
-            return cached.*;
+            if (cached.* == -1) cached.* = blockEntityType(protocol, blocks.entity_types[index].name) orelse -2;
+            return if (cached.* == -2) null else cached.*;
         }
     };
 
@@ -1163,7 +1165,7 @@ fn writeSectionEntities(writer: *std.Io.Writer, prepared: *const Prepared, proto
     const workspace = chunk.workspace;
     var count: i32 = 0;
     var counting: Workspace.EntityIterator = .init(workspace, chunk, prepared.sections);
-    while (counting.next()) |_| count += 1;
+    while (counting.next()) |entity| count += @intFromBool(try mapping.blockEntity(protocol, workspace.blocks, entity.state) != null);
     try varint(writer, count);
     const data = &workspace.data;
     var read: usize = 0;
@@ -1175,15 +1177,21 @@ fn writeSectionEntities(writer: *std.Io.Writer, prepared: *const Prepared, proto
             read += 1;
             if (span.length != 0) tag = data.bytes[span.offset..][0..span.length];
         }
+        const kind = try mapping.blockEntity(protocol, workspace.blocks, entity.state) orelse continue;
         try writer.writeByte(@intCast(((entity.cell % 16) << 4) | ((entity.cell / 16) % 16)));
         try writer.writeInt(i16, @intCast(entity.base + @as(i32, entity.cell / 256)), .big);
-        try varint(writer, try mapping.blockEntity(protocol, workspace.blocks, entity.state));
+        try varint(writer, kind);
         try writer.writeAll(tag);
     }
     assert(read == data.count);
 }
 
 const empty_compound = [_]u8{ 10, 0 };
+
+/// A block entity type's wire id in a client's release, none where the release has no such type.
+pub fn blockEntityType(protocol: *const sessions.Protocol, name: []const u8) ?i32 {
+    return protocol.registryId("minecraft:block_entity_type", name) catch null;
+}
 
 /// What clients are sent of the block entities of the column last prepared, read from the store as
 /// it was prepared: for each that carries data, in the order the packet lists them, where its bytes
@@ -1415,8 +1423,28 @@ fn encode(cursor: support.cursor.State(.write), registry: packets.Registry, prep
     length_bytes[1] = @as(u8, @truncate((length >> 7) & 127)) | 128;
     length_bytes[2] = @intCast(length >> 14);
     @memcpy(output[length_offset..][0..3], &length_bytes);
+    // Only those whose type the client's release has.
     var entities: usize = 0;
-    for (0..sections.len) |index| entities += workspace.summaryAt(index).state.block_entities;
+    for (sections, 0..) |section, section_index| {
+        const summary = workspace.summaryAt(section_index);
+        if (summary.state.block_entities == 0) continue;
+        if (summary.baked) |baked| {
+            for (0..baked.entities.len / 4) |entity| {
+                const state = std.mem.readInt(u16, baked.entities[entity * 4 + 2 ..][0..2], .little);
+                const name = workspace.blocks.entityName(state) orelse return error.UnsupportedBlockEntity;
+                entities += @intFromBool(blockEntityType(protocol, name) != null);
+            }
+            continue;
+        }
+        for (summary.entities, 0..) |word, at| {
+            var remaining = word;
+            while (remaining != 0) {
+                const index = at * 64 + @ctz(remaining);
+                remaining &= remaining - 1;
+                entities += @intFromBool(blockEntityType(protocol, workspace.blocks.entityName(section.view.get(@intCast(index))).?) != null);
+            }
+        }
+    }
     try varint(writer, @intCast(entities));
     for (sections, 0..) |section, section_index| {
         const summary = workspace.summaryAt(section_index);
@@ -1426,9 +1454,10 @@ fn encode(cursor: support.cursor.State(.write), registry: packets.Registry, prep
                 const index = std.mem.readInt(u16, baked.entities[entity * 4 ..][0..2], .little);
                 const state = std.mem.readInt(u16, baked.entities[entity * 4 + 2 ..][0..2], .little);
                 const name = workspace.blocks.entityName(state) orelse return error.UnsupportedBlockEntity;
+                const kind = blockEntityType(protocol, name) orelse continue;
                 try writer.writeByte(@intCast(((index % 16) << 4) | ((index / 16) % 16)));
                 try writer.writeInt(i16, @intCast((chunk.minimum_section + @as(i32, @intCast(section_index))) * 16 + @as(i32, @intCast(index / 256))), .big);
-                try varint(writer, try protocol.registryId("minecraft:block_entity_type", name));
+                try varint(writer, kind);
                 try writer.writeAll(&.{ 10, 0 });
             }
             continue;
@@ -1439,9 +1468,10 @@ fn encode(cursor: support.cursor.State(.write), registry: packets.Registry, prep
                 const index = at * 64 + @ctz(remaining);
                 remaining &= remaining - 1;
                 const name = workspace.blocks.entityName(section.view.get(@intCast(index))).?;
+                const kind = blockEntityType(protocol, name) orelse continue;
                 try writer.writeByte(@intCast(((index % 16) << 4) | ((index / 16) % 16)));
                 try writer.writeInt(i16, @intCast((chunk.minimum_section + @as(i32, @intCast(section_index))) * 16 + @as(i32, @intCast(index / 256))), .big);
-                try varint(writer, try protocol.registryId("minecraft:block_entity_type", name));
+                try varint(writer, kind);
                 try writer.writeAll(&.{ 10, 0 });
             }
         }
@@ -2624,4 +2654,14 @@ test "deliveries carry the block entity data stored as the column was prepared, 
     try terrain.setBlockEntities(2, &.{.{ .position = .{ .x = -2 * 16 + 5, .y = -4 * 16, .z = 3 * 16 }, .state = chest, .bytes = &huge }});
     const refused = try carrying.prepareDelivery(cache, chunk);
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), refused.maximumSize());
+}
+
+test "a block entity type a client's release lacks is left out, as 26.2 has none for beds" {
+    var selected = try protocol_set.Default.init(std.testing.allocator);
+    defer selected.deinit(std.testing.allocator);
+    for (&selected.values) |*definition| {
+        try std.testing.expect(blockEntityType(definition, "minecraft:chest") != null);
+        // BedBlockEntity is gone from 26.2, protocol 776.
+        try std.testing.expectEqual(definition.number < 776, blockEntityType(definition, "minecraft:bed") != null);
+    }
 }

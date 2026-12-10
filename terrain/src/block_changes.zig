@@ -232,7 +232,8 @@ pub const BlockChanges = struct {
                 count += 1;
             };
             const definition = try self.deps.packets.definition(target.protocol);
-            const kind = try definition.registryId("minecraft:block_entity_type", data_entry.name);
+            // A release with no such type, as 26.2 has none for beds, keeps no block entity there.
+            const kind = definition.registryId("minecraft:block_entity_type", data_entry.name) catch continue;
             try self.deps.packets.fanout(writeData, self.release_targets[0..count], .{ data_entry.position, kind, data_entry.tag }, 32 + data_entry.tag.len, self.delivered[0..count]);
         }
     }
