@@ -1,0 +1,1 @@
+.{ .client = "IndependentPluginsFixture", .scenarios = .{.{ .name = "without-campfires-and-furnaces", .fixture = "without_campfires_and_furnaces" }} }
