@@ -30,8 +30,8 @@ var tables: Tables = undefined;
 var tables_ready = std.atomic.Value(bool).init(false);
 
 /// The tables are game data, like the registry they come from, so they live for the process.
-/// They are first built while the server starts, before any thread but the main one runs.
-fn ensureTables() void {
+/// Each plugin that asks builds them as it starts, before any thread but the main one runs.
+pub fn prepare() void {
     if (tables_ready.load(.acquire)) return;
     prepareTables(std.heap.page_allocator) catch |err| std.debug.panic("replaceable tables: {t}", .{err});
 }
@@ -65,14 +65,14 @@ fn prepareTables(allocator: std.mem.Allocator) !void {
 
 /// AbstractBlock.Settings.replaceable, whatever is placed.
 pub fn isReplaceable(state: u16) bool {
-    ensureTables();
+    prepare();
     return tables.replaceable[state];
 }
 
 /// Whether a block of `placing`, or a fluid when null, may take the place of `state`, placed by a
 /// player sneaking or not.
 pub fn canReplace(state: u16, placing: ?u16, sneaking: bool) bool {
-    ensureTables();
+    prepare();
     // CandleBlock.canBeReplaced: the same candle adds one more, up to four, unless sneaking.
     if (tables.candles[state] != 0) return !sneaking and placing == registry.block_state_to_block[state] and tables.candles[state] < 4;
     if (!tables.replaceable[state]) return false;

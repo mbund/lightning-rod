@@ -50,6 +50,7 @@ pub const Placement = struct {
     deps: Dependencies,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Placement {
+        replaceable.prepare();
         const self = try allocator.create(Placement);
         self.* = .{ .deps = deps };
         try deps.input.on(.use_item_on, self, onPlace);

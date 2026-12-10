@@ -83,6 +83,7 @@ pub const Buckets = struct {
     end_gateway: u16,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Buckets {
+        replaceable.prepare();
         const self = try allocator.create(Buckets);
         self.* = .{
             .deps = deps,
