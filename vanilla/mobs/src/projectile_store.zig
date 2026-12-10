@@ -1,23 +1,18 @@
 //! The projectiles' indexes, in memory: one set of keys, every kind under a prefix byte, each
 //! found from the projectile's own state, so a restart builds them again. Keys order as the
-//! tick does: by entity id, which is tick-list order, big-endian; by time; by block.
+//! tick does: by entity id, which is tick-list order, big-endian; by block.
 //!
-//! - due: tick, id. Stuck arrows by when they go.
 //! - stuck: world, cell x, cell z, place in cell, y, id. Stuck projectiles by the block they are
 //!   in, blocks by the four by four column of blocks they are in.
-//! - parked: group, id. Stuck arrows by the tick of a second they look over viewers.
 //! - removal: id. Projectiles gone whose removal some viewer is still owed.
-//! - woken: id. Stuck projectiles whose block was edited.
 //! - sleeping: id. Flying projectiles left alone until they wake.
-//! - frozen: world, column x, column z, id. Stuck arrows whose time came while their column was
-//!   frozen, waiting for it to tick again.
 
 const std = @import("std");
 const entities = @import("entities");
 
 const assert = std.debug.assert;
 
-pub const Prefix = enum(u8) { due = 3, stuck = 4, parked = 5, removal = 6, woken = 7, sleeping = 8, frozen = 10 };
+pub const Prefix = enum(u8) { stuck = 4, removal = 6, sleeping = 8 };
 
 /// The longest key: a stuck entry.
 pub const key_bytes = 1 + 4 + 4 + 4 + 1 + 4 + 8;
@@ -102,27 +97,10 @@ fn start(prefix: Prefix) Key {
 }
 
 pub fn byId(prefix: Prefix, id: u64) Key {
-    assert(prefix == .removal or prefix == .woken or prefix == .sleeping);
+    assert(prefix == .removal or prefix == .sleeping);
     var key = start(prefix);
     key.put(u64, id);
     return key;
-}
-
-pub fn due(at: u64, id: u64) Key {
-    return timed(.due, at, id);
-}
-
-fn timed(prefix: Prefix, at: u64, id: u64) Key {
-    var key = start(prefix);
-    key.put(u64, at);
-    key.put(u64, id);
-    return key;
-}
-
-/// The tick a due key comes due at.
-pub fn dueAt(bytes: []const u8) u64 {
-    assert(bytes.len == 17 and bytes[0] == @backingInt(Prefix.due));
-    return std.mem.readInt(u64, bytes[1..9], .big);
 }
 
 /// A stuck key, or with no id, the prefix of a block.
@@ -150,23 +128,6 @@ pub fn stuckBlock(bytes: []const u8) [3]i32 {
     const cell_z: i32 = @bitCast(std.mem.readInt(u32, bytes[9..13], .big) ^ 0x8000_0000);
     const place = bytes[13];
     return .{ cell_x << cell_shift | (place >> 2), @bitCast(std.mem.readInt(u32, bytes[14..18], .big) ^ 0x8000_0000), cell_z << cell_shift | (place & 3) };
-}
-
-/// A frozen key, or with no id, the prefix of a column's.
-pub fn frozen(world: u32, x: i32, z: i32, id: ?u64) Key {
-    var key = start(.frozen);
-    key.put(u32, world);
-    key.putSigned(x);
-    key.putSigned(z);
-    if (id) |entity| key.put(u64, entity);
-    return key;
-}
-
-pub fn parked(group: u8, id: ?u64) Key {
-    var key = start(.parked);
-    key.put(u8, group);
-    if (id) |entity| key.put(u64, entity);
-    return key;
 }
 
 pub fn under(kind: Prefix) Key {
@@ -202,16 +163,11 @@ pub const Pass = struct {
     }
 };
 
-test "keys order by id, by time and by block, signed coordinates included" {
-    try std.testing.expect(std.mem.order(u8, byId(.woken, 1).slice(), byId(.woken, 256).slice()) == .lt);
-    try std.testing.expect(std.mem.order(u8, due(5, 900).slice(), due(6, 1).slice()) == .lt);
+test "keys order by id and by block, signed coordinates included" {
+    try std.testing.expect(std.mem.order(u8, byId(.removal, 1).slice(), byId(.removal, 256).slice()) == .lt);
     try std.testing.expect(std.mem.order(u8, stuck(0, -5, 0, 64, 1).slice(), stuck(0, 0, 0, 64, 1).slice()) == .lt);
     try std.testing.expect(std.mem.startsWith(u8, stuck(0, -3, 7, -60, 9).slice(), cell(0, -1, 1).slice()));
     try std.testing.expect(std.mem.startsWith(u8, stuck(0, -3, 7, -60, 9).slice(), stuck(0, -3, 7, -60, null).slice()));
     try std.testing.expectEqual([3]i32{ -3, -60, 7 }, stuckBlock(stuck(0, -3, 7, -60, 9).slice()));
     try std.testing.expectEqual(@as(u64, 9), Key.id(stuck(0, -3, 7, -60, 9).slice()));
-    try std.testing.expectEqual(@as(u64, 77), dueAt(due(77, 3).slice()));
-    try std.testing.expect(std.mem.startsWith(u8, frozen(0, -1, 2, 9).slice(), frozen(0, -1, 2, null).slice()));
-    try std.testing.expect(!std.mem.startsWith(u8, frozen(0, -1, 3, 9).slice(), frozen(0, -1, 2, null).slice()));
-    try std.testing.expectEqual(@as(u64, 9), Key.id(frozen(0, -1, 2, 9).slice()));
 }
