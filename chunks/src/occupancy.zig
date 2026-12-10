@@ -138,6 +138,11 @@ pub const Table = struct {
     }
 
     /// A section changed: its word is worked out again when next read.
+    /// Every section is looked at again.
+    pub fn clear(self: *Table) void {
+        @memset(self.entries, .{});
+    }
+
     pub fn forget(self: *Table, section: chunks.Section) void {
         const at = self.bucket(section) * ways;
         for (self.entries[at..][0..ways]) |*entry| {

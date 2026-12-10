@@ -65,9 +65,12 @@ pub const Levels = struct {
             .colliders = colliders,
             .air = @intCast(game_data.registry.blockStateId("minecraft:air").?),
             .random = &deps.level_random.random,
-            .affecting_states = try affectingStates(allocator),
+            .affecting_states = try allocator.alloc(u8, game_data.registry.block_state_names.len),
             .occupied = try chunks.occupancy.Table.init(allocator, configuration.clear_sections),
         };
+        try self.markAffecting();
+        // After the blocks' own tags, which they follow first.
+        try deps.block_definitions.registry.onChange(self, markAffecting);
         deps.world_blocks.mark(self.blocks.marks);
         try deps.world_blocks.follow(.init(Levels, self, blocksEdited));
         return self;
@@ -86,10 +89,11 @@ pub const Levels = struct {
 
     const affecting: u8 = 1;
 
-    fn affectingStates(allocator: std.mem.Allocator) ![]u8 {
+    /// What affects a moving body, by state, and the space known not to hold it forgotten, as
+    /// tags may have changed what does.
+    fn markAffecting(self: *Levels) !void {
         const registry = game_data.registry;
-        const states = try allocator.alloc(u8, registry.block_state_names.len);
-        for (registry.block_state_names, states, 0..) |name, *property, state| {
+        for (registry.block_state_names, self.affecting_states, 0..) |name, *property, state| {
             const shape = registry.collision_shapes[registry.block_state_collision_shape[state]];
             const block = name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len];
             const contextual = for (contextual_blocks) |listed| {
@@ -97,9 +101,11 @@ pub const Levels = struct {
             } else false;
             // What holds a fluid, and what handles entityInside, as the game data says.
             const inside = game_data.physics.get(@intCast(state)).fluid != .none or game_data.physics.meetings(@intCast(registry.block_state_to_block[state])).inside;
-            property.* = if (shape.count > 0 or contextual or inside) affecting else 0;
+            // What a fast fall through ends the fall at, as Entity.move clips for it.
+            const resets_fall = self.blocks.get(@intCast(state)).flags.fall_damage_resetting;
+            property.* = if (shape.count > 0 or contextual or inside or resets_fall) affecting else 0;
         }
-        return states;
+        self.occupied.clear();
     }
 
     /// Whether no block of 4x4x4 within a block of the box from `from` to `to` holds anything that
