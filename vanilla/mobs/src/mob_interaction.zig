@@ -26,10 +26,10 @@ const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 const body = @import("vanilla_bodies").body;
 const Melee = @import("melee.zig").Melee;
-const Boats = @import("boats.zig").Boats;
 const senses = @import("senses.zig");
 const Player = @import("players").player_state.Player;
-const boat_module = @import("boat.zig");
+const hits = @import("vanilla_bodies").hits;
+const Hits = hits.Hits;
 
 const Mob = mob_state.Mob;
 const registry = game_data.registry;
@@ -50,6 +50,7 @@ pub const MobInteraction = struct {
         attributes: *EquipmentAttributes,
         melee: *Melee,
         durability: *Durability,
+        hits: *Hits,
     };
 
     deps: Dependencies,
@@ -138,7 +139,9 @@ pub const MobInteraction = struct {
         if (target <= 0) return;
         if (target <= entities.Entities.player_ids) return self.dispatchPlayer(handle.index, @intCast(target - 1), mouse);
         const entity = self.deps.mobs.deps.entities.entityOfNetwork(target) orelse return;
-        if (self.deps.mobs.boats) |boats| if (boats.boats.slotOf(entity)) |slot| return self.dispatchBoat(handle.index, boats, slot, mouse);
+        if (self.deps.mobs.deps.entities.directory.slotOf(entity)) |slot| {
+            if (self.deps.hits.of(self.deps.mobs.deps.entities.directory.entry(slot).kind)) |struck| return self.dispatchOther(handle.index, struck, slot, mouse);
+        }
         const mob = (try self.deps.mobs.get(entity)) orelse return;
         if (mob.motion.world != player.world or mob.entity.removed) return;
         // ServerGamePacketListenerImpl.handleInteract: nothing outside the border is reached.
@@ -152,18 +155,18 @@ pub const MobInteraction = struct {
         }
     }
 
-    /// An interaction with a boat: an attack, as Player.attack takes it of what is not living, or
-    /// its use, AbstractBoat.interact, which boards it.
-    fn dispatchBoat(self: *MobInteraction, slot: usize, boats: *Boats, boat: u32, mouse: i32) !void {
+    /// An interaction with a kind that answers for itself, as a boat: an attack, as Player.attack
+    /// takes it of what is not living, or its use, as AbstractBoat.interact boards it.
+    fn dispatchOther(self: *MobInteraction, slot: usize, struck: hits.Struck, other: u32, mouse: i32) !void {
         const player = &self.deps.players.records[slot];
-        if (!boats.solid(boat)) return;
-        const state = boats.deps.entities.body(boat).?;
+        if (!struck.solid(struck.context, other)) return;
+        const state = self.deps.mobs.deps.entities.body(other).?;
         if (state.world != player.world) return;
         if (!self.deps.world_border.containsBlock(player.world, mth.floor(state.position[0]), mth.floor(state.position[2]))) return;
-        if (!try self.withinReach(slot, boat_module.boxAt(state.position))) return;
+        if (!try self.withinReach(slot, struck.box(struck.context, other))) return;
         switch (mouse) {
-            1 => try self.deps.melee.attack(slot, .{ .boat = boat }),
-            0 => try boats.interact(slot, boat),
+            1 => if (struck.attackable) try self.deps.melee.attack(slot, .{ .other = .{ .slot = other, .struck = struck } }),
+            0 => if (struck.interact) |use| try use(struck.context, slot, other),
             else => {},
         }
     }

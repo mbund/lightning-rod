@@ -82,6 +82,7 @@ pub const StatusEffects = @import("vanilla_survival").status_effects.StatusEffec
 pub const EffectCommands = @import("vanilla_survival").effect_commands.EffectCommands;
 pub const DamageTypes = @import("vanilla_bodies").damage_types.DamageTypes;
 pub const BlockBehaviours = @import("vanilla_blocks").block_behaviours.BlockBehaviours;
+pub const Hits = @import("vanilla_bodies").hits.Hits;
 pub const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 pub const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 pub const definitions = @import("vanilla_definitions").defaults.definitions;
@@ -201,11 +202,12 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(ClientRegistries, .{}),
     lightning_rod.plugin.configured(Recipes, .{}),
     lightning_rod.plugin.configured(RecipeBook.Registry, .{}),
+    // Loot tables, which recipe types may smelt for.
+    lightning_rod.plugin.configured(Loot, .{}),
     // Recipe types, each compiling its own and giving the book its part.
     lightning_rod.plugin.configured(Crafting, .{}),
     lightning_rod.plugin.configured(Furnaces, .{}),
     lightning_rod.plugin.configured(CampfireRecipes, .{}),
-    lightning_rod.plugin.configured(Loot, .{}),
     lightning_rod.plugin.configured(Mining.Registry, .{}),
     lightning_rod.plugin.configured(Placement.Registry, .{}),
     lightning_rod.plugin.configured(Vanilla, .{}),
@@ -283,6 +285,8 @@ const defaults = lightning_rod.plugin.compose(.{
     lightning_rod.plugin.configured(BlockEdits, .{}),
     // What blocks without a plugin of their own do to bodies, before any section is in memory.
     lightning_rod.plugin.configured(BlockBehaviours, .{}),
+    // What is struck answers for itself, to melee, projectiles and interactions.
+    lightning_rod.plugin.configured(Hits, .{}),
     lightning_rod.plugin.configured(ItemEntities, ItemEntities.Configuration{}),
     lightning_rod.plugin.configured(ItemPhysics, ItemPhysics.Configuration{}),
     lightning_rod.plugin.configured(ItemMerging, ItemMerging.Configuration{}),

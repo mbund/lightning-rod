@@ -15,6 +15,8 @@ const recipes = @import("vanilla_crafting").recipes;
 const ItemRegistry = @import("vanilla_items").item_registry.ItemRegistry;
 const Recipes = @import("vanilla_crafting").recipe_registry.Recipes;
 const RecipeBookRegistry = @import("vanilla_crafting").recipe_book_registry.RecipeBookRegistry;
+const Loot = @import("vanilla_items").loot_registry.Loot;
+const loot = @import("vanilla_items").loot;
 
 /// SmeltingRecipe, whose CookingBookCategory is food, blocks or misc, misc when none is given, and
 /// whose time is 200 ticks when none is given.
@@ -32,7 +34,7 @@ pub const Furnaces = struct {
     pub const id = "minecraft:furnaces";
     pub const Definitions = struct { fuels: []const recipes.FuelDefinition = &.{}, fuel_conversions: []const recipes.FuelConversionDefinition = &.{} };
     pub const Data = struct { table: recipes.CookingTable, inputs: recipes.PropertySet };
-    pub const Dependencies = struct { items: *ItemRegistry, recipes: *Recipes, book: *RecipeBookRegistry };
+    pub const Dependencies = struct { items: *ItemRegistry, recipes: *Recipes, book: *RecipeBookRegistry, loot: *Loot };
     pub const Configuration = registry.Registry(Furnaces).Configuration;
     registry: registry.Registry(Furnaces),
     deps: Dependencies,
@@ -52,7 +54,18 @@ pub const Furnaces = struct {
         try deps.recipes.registry.addFollower(self);
         try deps.book.addSource(.{ .context = self, .part = part });
         try self.registry.addFollower(deps.book);
+        try deps.loot.registerSmelter(.{ .context = self, .smelt = smelt });
         return self;
+    }
+
+    /// SmeltItemFunction: a smelting recipe's result, by the server's furnace recipes.
+    fn smelt(context: *const anyopaque, kind: u32) ?loot.Smelted {
+        const self: *const Furnaces = @ptrCast(@alignCast(context));
+        const recipes_of = self.table.recipes;
+        if (kind >= recipes_of.len) return null;
+        const recipe = recipes_of[kind] orelse return null;
+        if (recipe.callback != null) return null;
+        return .{ .kind = recipe.output, .count = recipe.count };
     }
     pub fn addFuels(self: *Furnaces, entries: []const recipes.FuelDefinition) !void {
         try self.registry.add(.{ .fuels = entries });

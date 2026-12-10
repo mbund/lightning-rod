@@ -15,7 +15,7 @@ pub const RecipeKinds = struct {
     pub fn init(allocator: std.mem.Allocator, content: provider.Dependencies) !RecipeKinds {
         return .{
             .crafting = try Crafting.init(allocator, .{}, .{ .items = content.items, .recipes = content.recipes, .book = content.book }),
-            .furnaces = try Furnaces.init(allocator, .{}, .{ .items = content.items, .recipes = content.recipes, .book = content.book }),
+            .furnaces = try Furnaces.init(allocator, .{}, .{ .items = content.items, .recipes = content.recipes, .book = content.book, .loot = content.loot }),
             .campfires = try CampfireRecipes.init(allocator, .{}, .{ .items = content.items, .recipes = content.recipes, .book = content.book }),
         };
     }

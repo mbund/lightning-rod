@@ -24,6 +24,7 @@ const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 const Rain = @import("vanilla_bodies").rain.Rain;
 const body = @import("vanilla_bodies").body;
 const EntityCollisions = @import("vanilla_bodies").entity_collisions.EntityCollisions;
+const explosions_module = @import("vanilla_blocks").explosions;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const BlockEdits = @import("vanilla_bodies").block_edits.BlockEdits;
 const living = @import("living.zig");
@@ -61,14 +62,12 @@ const Loot = @import("vanilla_items").loot_registry.Loot;
 const loot = @import("vanilla_items").loot;
 const item_data = @import("vanilla_items").item_data;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
-const Furnaces = @import("vanilla_furnaces").furnaces.Furnaces;
 const EnchantmentRegistry = @import("vanilla_items").enchantment_registry.EnchantmentRegistry;
 const Enchantments = @import("vanilla_items").enchantments.Enchantments;
 const item_properties = @import("vanilla_items").item_properties;
 const damage = @import("damage.zig");
 
 const Mob = mob_state.Mob;
-const Boats = @import("boats.zig").Boats;
 const MobState = mob_state.MobState;
 const Species = mob_state.Species;
 const max_species = mob_state.max_species;
@@ -160,9 +159,9 @@ pub const Mobs = struct {
         loot: *Loot,
         block_loot: *BlockLoot,
         dropped: *ItemEntities,
-        furnaces: *Furnaces,
         enchantment_registry: *EnchantmentRegistry,
         collisions: *EntityCollisions,
+        explosions: *explosions_module.Explosions,
         levels: *Levels,
         block_edits: *BlockEdits,
         /// What hurts players, as cramming does.
@@ -247,8 +246,9 @@ pub const Mobs = struct {
     /// Attacks' enchantment hooks: their scratch, and the random their effects draw from.
     attack_scratch: std.heap.FixedBufferAllocator,
     attack_random: std.Random.DefaultPrng,
-    /// The boats, which mobs push and collide with, once they start.
-    boats: ?*Boats = null,
+    /// What hears of mobs that go, as the vehicles they ride.
+    release_listeners: [4]ReleaseListener = undefined,
+    release_listener_count: usize = 0,
     /// The boxes the last move collided with but blocks.
     /// Path searches run, and recomputations edits asked for, for measuring.
     path_searches: u64 = 0,
@@ -385,11 +385,46 @@ pub const Mobs = struct {
         // How mobs meet others, living bodies all: pushable, which vehicles collide with and what
         // pushes, and pickable.
         try self.deps.collisions.register(one, .{ .context = self, .pushable = mobPushable, .pickable = mobPickable, .living = mobPickable, .position = mobPosition, .nudge = mobNudge, .touched = mobTouched });
+        try self.deps.explosions.register(one, .{ .context = self, .look = explosionLook, .hit = explosionHit });
         self.widest_half = @max(self.widest_half, @as(f64, made.width) / 2);
         self.tallest = @max(self.tallest, @as(f64, made.height));
         try self.readTags();
         for (self.species_listeners[0..self.species_listener_count]) |listener| try listener.registered(listener.context, species);
         return species;
+    }
+
+    fn explosionLook(raw: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
+        const self: *Mobs = @ptrCast(@alignCast(raw));
+        const mob = try self.inSlot(slot);
+        if (mob.entity.removed) return null;
+        return .{ .position = mob.motion.position, .box = living.box(self, mob), .eye_y = living.eyeY(self, mob) };
+    }
+
+    /// LivingEntity.hurtServer from an explosion, then the push, less its explosion knockback
+    /// resistance.
+    fn explosionHit(raw: *anyopaque, slot: u32, hit: explosions_module.Hit) anyerror!?[3]f64 {
+        const self: *Mobs = @ptrCast(@alignCast(raw));
+        const mob = try self.inSlot(slot);
+        _ = try self.hurt(mob, .{ .type = hit.damage.type, .attacker = if (hit.damage.player) |player| @intCast(player) else null, .source = hit.damage.position }, hit.amount);
+        const resistance = mob_combat.attribute(self, mob, .explosion_knockback_resistance, "minecraft:explosion_knockback_resistance", 1.0);
+        const strength = hit.strength * (1.0 - resistance);
+        for (&mob.motion.velocity, hit.direction) |*axis, direction| axis.* += direction * strength;
+        mob.entity.has_impulse = true;
+        try self.rouse(slot);
+        return null;
+    }
+
+    /// Told of a mob that goes, by its slot, before it is forgotten.
+    pub const ReleaseListener = struct {
+        context: *anyopaque,
+        released: *const fn (context: *anyopaque, slot: u32) void,
+    };
+
+    /// Startup only: listens for mobs that go.
+    pub fn onRelease(self: *Mobs, listener: ReleaseListener) !void {
+        if (self.release_listener_count == self.release_listeners.len) return error.TooManyReleaseListeners;
+        self.release_listeners[self.release_listener_count] = listener;
+        self.release_listener_count += 1;
     }
 
     /// Told of each species as it registers.
@@ -583,7 +618,7 @@ pub const Mobs = struct {
     pub fn release(self: *Mobs, index: u32) !void {
         const mob = try self.inSlot(index);
         assert(mob.entity.removed);
-        if (self.boats) |boats| boats.forgetMob(index);
+        for (self.release_listeners[0..self.release_listener_count]) |listener| listener.released(listener.context, index);
         if (mob.entity.placed) self.places.remove(mob.entity.id);
         mob.entity.placed = false;
         self.releasePath(mob);
@@ -1827,7 +1862,7 @@ pub const Mobs = struct {
             .on_fire = mob.entity.fire_ticks > 0,
             .killed_by_player = by_player,
             .attacker_weapon = if (weapon) |pinned| pinned.view else null,
-            .smelter = .{ .context = self, .smelt = smelt },
+            .smelter = self.deps.loot.smelter,
             .enchantment_tags = .{ .context = self, .contains = enchantmentInTag },
             .entity_facts = self.factsOf(mob),
             .random = self.deps.levels.random,
@@ -1858,16 +1893,6 @@ pub const Mobs = struct {
         const found = registry.tags.find(tag) orelse return false;
         const member = registry.id(enchantment) orelse return false;
         return registry.tags.contains(found, member);
-    }
-
-    /// SmeltItemFunction: a smelting recipe's result, by the server's furnace recipes.
-    fn smelt(context: *const anyopaque, kind: u32) ?loot.Smelted {
-        const self: *const Mobs = @ptrCast(@alignCast(context));
-        const recipes = self.deps.furnaces.table.recipes;
-        if (kind >= recipes.len) return null;
-        const recipe = recipes[kind] orelse return null;
-        if (recipe.callback != null) return null;
-        return .{ .kind = recipe.output, .count = recipe.count };
     }
 
     /// Level.broadcastEntityEvent: a status byte every viewer gets.

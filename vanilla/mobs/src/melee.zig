@@ -28,8 +28,7 @@ const living = @import("living.zig");
 const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 const playerBox = @import("mobs.zig").playerBox;
-const Boats = @import("boats.zig").Boats;
-const boat_module = @import("boat.zig");
+const hits = @import("vanilla_bodies").hits;
 const EntityCollisions = @import("vanilla_bodies").entity_collisions.EntityCollisions;
 
 const Mob = mob_state.Mob;
@@ -41,9 +40,11 @@ pub const Target = union(enum) {
     mob: Mob,
     /// A player, by slot.
     player: usize,
-    /// A boat, by slot: not living, so it takes no knockback but a push, wears no weapon and shows
-    /// no damage dealt.
-    boat: u32,
+    /// A kind that answers for itself when struck (`hits.Hits`), as a boat: not living, so it
+    /// takes no knockback but a push, wears no weapon and shows no damage dealt.
+    other: Other,
+
+    pub const Other = struct { slot: u32, struck: hits.Struck };
 };
 
 /// What a hit is, worked out before it lands. `base` is after attack strength and before a
@@ -220,7 +221,7 @@ pub const Melee = struct {
         // Player.causeFoodExhaustion: a hit that landed costs hunger.
         self.deps.player_states.exhaust(player, 0.1);
         // ItemStack.hurtEnemy and postHurtEnemy are for the living alone.
-        if (target == .boat) return null;
+        if (target == .other) return null;
         return if (weapon) |view| view.kind else null;
     }
 
@@ -274,7 +275,7 @@ pub const Melee = struct {
         const grounded = switch (target) {
             .mob => |mob| mob.motion.on_ground,
             .player => |victim| self.deps.players.records[victim].on_ground,
-            .boat => |boat| self.boats().boats.ptr(boat).boat.on_ground,
+            .other => |other| other.struck.on_ground(other.struck.context, other.slot),
         };
         self.sound(slot, if (!grounded) "minecraft:item.mace.smash_air" else if (fallen > 5) "minecraft:item.mace.smash_ground_heavy" else "minecraft:item.mace.smash_ground");
         const at = self.positionOf(target);
@@ -308,7 +309,7 @@ pub const Melee = struct {
             const resistance = switch (victim) {
                 .mob => |mob| melee.deps.mobs.traits(mob.entity.species).attribute(.knockback_resistance),
                 .player => |other| try melee.deps.attributes.value(other, "minecraft:knockback_resistance"),
-                .boat => unreachable,
+                .other => unreachable,
             };
             const strength = smashStrength(knock.center, at, knock.scale) * (1 - resistance);
             if (strength <= 0) return false;
@@ -322,7 +323,7 @@ pub const Melee = struct {
                     melee.deps.mobs.rouseMob(mob);
                 },
                 .player => |other| try melee.deps.damage.push(other, by),
-                .boat => unreachable,
+                .other => unreachable,
             }
             return false;
         }
@@ -344,7 +345,7 @@ pub const Melee = struct {
         if (!hit.critical and !hit.sweep) self.sound(slot, if (hit.strong) "minecraft:entity.player.attack.strong" else "minecraft:entity.player.attack.weak");
         if (hit.enchanted > 0) self.animate(slot, target, .enchanted_hit);
         // MaceItem.hurtEnemy, which smashes, is for the living alone.
-        if (hit.smash and target != .boat) try self.smash(slot, target, hit.fallen);
+        if (hit.smash and target != .other) try self.smash(slot, target, hit.fallen);
         try self.postAttack(slot, weapon, effects, target);
     }
 
@@ -538,7 +539,7 @@ pub const Melee = struct {
                 const disable = if (weapon) |view| if (game_data.physics.itemWeapon(view.kind)) |held| held.disable_blocking_seconds else 0 else 0;
                 break :blk self.deps.damage.hurt(victim, .{ .type = damage_type, .attacker = slot, .cause_id = network, .direct_id = network, .position = from, .attack = effects, .weapon = weapon, .melee = true, .disable_seconds = disable }, amount);
             },
-            .boat => |boat| self.boats().hurt(boat, amount, .{ .player = .{ .slot = slot, .creative = self.deps.player_states.of(player).gamemode == .creative } }),
+            .other => |other| other.struck.hurt(other.struck.context, other.slot, amount, .{ .player = .{ .slot = slot, .creative = self.deps.player_states.of(player).gamemode == .creative } }),
         };
     }
 
@@ -547,7 +548,7 @@ pub const Melee = struct {
             .mob => |mob| self.deps.mobs.knockback(mob, strength, x, z),
             .player => |victim| try self.deps.damage.knockback(victim, strength, x, z),
             // Entity.push for what is not living, the strength and the look as floats, and a lift.
-            .boat => |boat| self.boats().knock(boat, .{ @as(f32, @floatCast(-x)) * @as(f32, @floatCast(strength)), 0.1, @as(f32, @floatCast(-z)) * @as(f32, @floatCast(strength)) }),
+            .other => |other| if (other.struck.push) |push_by| push_by(other.struck.context, other.slot, .{ @as(f32, @floatCast(-x)) * @as(f32, @floatCast(strength)), 0.1, @as(f32, @floatCast(-z)) * @as(f32, @floatCast(strength)) }),
         }
     }
 
@@ -555,7 +556,7 @@ pub const Melee = struct {
         switch (target) {
             .mob => |mob| self.deps.mobs.ignite(mob, seconds),
             .player => |victim| try self.deps.damage.ignite(victim, seconds),
-            .boat => |boat| self.boats().ignite(boat, seconds),
+            .other => |other| if (other.struck.ignite) |by| by(other.struck.context, other.slot, seconds),
         }
     }
 
@@ -565,7 +566,7 @@ pub const Melee = struct {
         switch (target) {
             .mob => |mob| self.deps.mobs.animate(mob, animation),
             .player => |victim| self.entity.send(self.deps.replication.viewers(slot), slot, .{ .animation = .{ .id = entity_effects.playerId(victim), .animation = @backingInt(animation) } }),
-            .boat => |boat| self.boats().animate(boat, @backingInt(animation)),
+            .other => |other| if (other.struck.animate) |by| by(other.struck.context, other.slot, @backingInt(animation)),
         }
     }
 
@@ -573,7 +574,7 @@ pub const Melee = struct {
         return switch (target) {
             .mob => |mob| self.deps.mobs.traits(mob.entity.species).entity_type,
             .player => self.player_type,
-            .boat => |boat| self.deps.mobs.deps.entities.directory.entry(boat).kind,
+            .other => |other| self.deps.mobs.deps.entities.directory.entry(other.slot).kind,
         };
     }
 
@@ -582,7 +583,7 @@ pub const Melee = struct {
             .mob => |mob| mob.living.health,
             .player => |victim| self.deps.player_states.of(&self.deps.players.records[victim]).health,
             // Player.attack shows what it dealt to the living alone.
-            .boat => 0,
+            .other => 0,
         };
     }
 
@@ -593,7 +594,7 @@ pub const Melee = struct {
                 const position = self.deps.players.records[victim].position;
                 break :blk .{ position.x, position.y, position.z };
             },
-            .boat => |boat| self.deps.mobs.deps.entities.body(boat).?.position,
+            .other => |other| self.deps.mobs.deps.entities.body(other.slot).?.position,
         };
     }
 
@@ -601,13 +602,8 @@ pub const Melee = struct {
         return switch (target) {
             .mob => |mob| living.box(self.deps.mobs, mob),
             .player => |victim| playerBox(&self.deps.players.records[victim]),
-            .boat => |boat| boat_module.boxAt(self.deps.mobs.deps.entities.body(boat).?.position),
+            .other => |other| other.struck.box(other.struck.context, other.slot),
         };
-    }
-
-    /// The boats, which a boat target means are kept.
-    fn boats(self: *const Melee) *Boats {
-        return self.deps.mobs.boats.?;
     }
 
     /// Player.attack's sweep needs the attacker to move slower than 2.5 times its speed a tick,
@@ -648,6 +644,6 @@ fn sameTarget(a: Target, b: Target) bool {
     return switch (a) {
         .mob => |mob| b == .mob and b.mob.same(mob),
         .player => |other| b == .player and b.player == other,
-        .boat => |boat| b == .boat and b.boat == boat,
+        .other => |other| b == .other and b.other.slot == other.slot,
     };
 }

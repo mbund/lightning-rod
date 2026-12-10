@@ -13,13 +13,22 @@ pub const Loot = struct {
     registry: registry.Registry(Loot),
     deps: Dependencies,
     tables: loot.Tables,
+    /// What makes furnace_smelt's results, the furnace recipes where their plugin registered it.
+    smelter: ?loot.Smelter = null,
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Loot {
         const self = try allocator.create(Loot);
         self.deps = deps;
+        self.smelter = null;
         try registry.Registry(Loot).init(self, allocator, configuration);
         try deps.items.registry.onChange(self, refresh);
         return self;
     }
+    /// Startup only: what furnace_smelt asks what an item smelts into.
+    pub fn registerSmelter(self: *Loot, smelter: loot.Smelter) !void {
+        if (self.smelter != null) return error.SmelterTaken;
+        self.smelter = smelter;
+    }
+
     pub fn addTables(self: *Loot, definitions: []const loot.Definition) !void {
         try self.registry.add(.{ .tables = definitions });
     }

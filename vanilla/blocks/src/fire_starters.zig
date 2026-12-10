@@ -18,6 +18,8 @@ const HeldItems = @import("vanilla_inventory").held_items.HeldItems;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const Effects = @import("vanilla_world").world_effects.Effects;
 const Fire = @import("fire.zig").Fire;
+const hits_module = @import("vanilla_bodies").hits;
+const Hits = hits_module.Hits;
 
 const registry = game_data.registry;
 
@@ -46,6 +48,7 @@ pub const FireStarters = struct {
         players: *Players,
         levels: *Levels,
         block_definitions: *Blocks,
+        hits: *Hits,
     };
 
     deps: Dependencies,
@@ -72,7 +75,27 @@ pub const FireStarters = struct {
         try self.readTags();
         try deps.block_definitions.registry.onChange(self, readTags);
         try deps.actions.on(item_actions.Binding.bind(FireStarters, self, use));
+        // Burning projectiles light what the tags held as the server started.
+        var lightable_states: usize = 0;
+        for (self.lit) |lit| lightable_states += @intFromBool(lit != none);
+        const states = try allocator.alloc(u16, lightable_states);
+        var at: usize = 0;
+        for (self.lit, 0..) |lit, state| if (lit != none) {
+            states[at] = @intCast(state);
+            at += 1;
+        };
+        try deps.hits.onProjectileHit(states, .{ .context = self, .run = projectileHit });
         return self;
+    }
+
+    /// CampfireBlock, CandleBlock and CandleCakeBlock.onProjectileHit: a burning projectile lights
+    /// what can be, a campfire where it may act, with flags 11.
+    fn projectileHit(context: *anyopaque, hit: hits_module.ProjectileHit) anyerror!void {
+        const self: *FireStarters = @ptrCast(@alignCast(context));
+        if (!hit.burning) return;
+        const lit = self.litState(hit.state) orelse return;
+        if (self.isCampfire(hit.state) and !hit.may_interact) return;
+        try self.deps.world_blocks.set(hit.world, &.{.{ .position = hit.position, .state = lit }}, .{ .immediate = true });
     }
 
     /// The tags come with the definitions, which a datapack may change.

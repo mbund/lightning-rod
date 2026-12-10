@@ -23,9 +23,6 @@ const state_names = @import("vanilla_content").state_names;
 const explosions_module = @import("vanilla_blocks").explosions;
 const bodies = @import("vanilla_bodies");
 const Mobs = @import("mobs.zig").Mobs;
-const Boats = @import("boats.zig").Boats;
-const living = @import("living.zig");
-const mob_combat = @import("mob_combat.zig");
 
 const Explosions = explosions_module.Explosions;
 const Fire = @import("vanilla_blocks").fire.Fire;
@@ -33,6 +30,8 @@ const body = bodies.body;
 const entity_move = bodies.entity_move;
 const fluids = bodies.fluids;
 const block_effects = bodies.block_effects;
+const hits_module = bodies.hits;
+const Hits = hits_module.Hits;
 const JavaRandom = bodies.java_random.JavaRandom;
 const Box = body.Box;
 const registry = game_data.registry;
@@ -166,8 +165,8 @@ pub const Tnt = struct {
         players: *Players,
         player_states: *PlayerStates,
         mobs: *Mobs,
-        boats: *Boats,
         explosions: *Explosions,
+        hits: *Hits,
         fire: *Fire,
         world_blocks: *WorldBlocks,
         actions: *ItemActions,
@@ -237,12 +236,13 @@ pub const Tnt = struct {
         // PrimedTnt.isPickable: what projectiles hit and bounce off, and where no boat is placed.
         try deps.mobs.deps.collisions.register(kinds, .{ .context = self, .pickable = pickableBox });
         try deps.explosions.register(kinds, .{ .context = self, .look = lookPrimed, .hit = hitPrimed });
-        try deps.explosions.register(deps.mobs.kinds, .{ .context = self, .look = lookMob, .hit = hitMob });
-        try deps.explosions.register(deps.boats.kinds, .{ .context = self, .look = lookBoat, .hit = hitBoat });
+        // PrimedTnt.hurtServer takes nothing, so what strikes it bounces off.
+        try deps.hits.register(kinds, .{ .context = self, .solid = struckSolid, .box = struckBox, .on_ground = struckOnGround, .hurt = struckHurt, .attackable = false });
         const tnt_states = [_]u16{ self.tnt_state, state_names.id("minecraft:tnt[unstable=true]") orelse return error.UnknownBlockState };
         // TntBlock.dropFromExplosion: none, it primes instead.
         try deps.explosions.onExploded(&tnt_states, .{ .context = self, .run = wasExploded }, false);
         try deps.fire.onCaughtFire(&tnt_states, .{ .context = self, .run = caughtFire });
+        try deps.hits.onProjectileHit(&tnt_states, .{ .context = self, .run = projectileHitBlock });
         try deps.world_blocks.on(.placed, &tnt_states, .init(Tnt, self, placed));
         try deps.world_blocks.on(.neighbour, &tnt_states, .init(Tnt, self, neighbourChanged));
         try deps.actions.on(item_actions.Binding.bind(Tnt, self, use));
@@ -612,7 +612,7 @@ pub const Tnt = struct {
         }
     };
 
-    // What explosions do to TNT, mobs and boats.
+    // What explosions and projectiles do to TNT.
 
     fn pickableBox(raw: *anyopaque, slot: u32) anyerror!?Box {
         const self: *Tnt = @ptrCast(@alignCast(raw));
@@ -640,43 +640,31 @@ pub const Tnt = struct {
         return null;
     }
 
-    fn lookMob(raw: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
+    fn struckSolid(raw: *anyopaque, slot: u32) bool {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        const mobs = self.deps.mobs;
-        const mob = try mobs.inSlot(slot);
-        if (mob.entity.removed) return null;
-        return .{ .position = mob.motion.position, .box = living.box(mobs, mob), .eye_y = living.eyeY(mobs, mob) };
+        return !self.primed.ptr(slot).removed;
     }
 
-    /// LivingEntity.hurtServer, then the push, less its explosion knockback resistance.
-    fn hitMob(raw: *anyopaque, slot: u32, hit: explosions_module.Hit) anyerror!?[3]f64 {
+    fn struckBox(raw: *anyopaque, slot: u32) Box {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        const mobs = self.deps.mobs;
-        const mob = try mobs.inSlot(slot);
-        _ = try mobs.hurt(mob, .{ .type = hit.damage.type, .attacker = if (hit.damage.player) |player| @intCast(player) else null, .source = hit.damage.position }, hit.amount);
-        const resistance = mob_combat.attribute(mobs, mob, .explosion_knockback_resistance, "minecraft:explosion_knockback_resistance", 1.0);
-        const strength = hit.strength * (1.0 - resistance);
-        for (&mob.motion.velocity, hit.direction) |*axis, direction| axis.* += direction * strength;
-        mob.entity.has_impulse = true;
-        try mobs.rouse(slot);
-        return null;
+        return boxAt(self.deps.entities.body(slot).?.position);
     }
 
-    fn lookBoat(raw: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
+    fn struckOnGround(raw: *anyopaque, slot: u32) bool {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        if (!self.deps.boats.solid(slot)) return null;
-        const position = self.deps.entities.body(slot).?.position;
-        return .{ .position = position, .box = @import("boat.zig").boxAt(position), .eye_y = position[1] + @as(f64, @import("boat.zig").box_height) };
+        return self.primed.ptr(slot).on_ground;
     }
 
-    /// VehicleEntity.hurtServer, then the push.
-    fn hitBoat(raw: *anyopaque, slot: u32, hit: explosions_module.Hit) anyerror!?[3]f64 {
+    fn struckHurt(_: *anyopaque, _: u32, _: f32, _: hits_module.Attacker) anyerror!bool {
+        return false;
+    }
+
+    /// TntBlock.onProjectileHit: a burning projectile that may act there lights it, by whoever
+    /// shot it, and the block goes.
+    fn projectileHitBlock(raw: *anyopaque, hit: hits_module.ProjectileHit) anyerror!void {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        const boats = self.deps.boats;
-        const attacker: Boats.Attacker = if (hit.damage.player) |player| .{ .player = .{ .slot = player, .creative = self.deps.player_states.of(&self.deps.players.records[player]).gamemode == .creative } } else .world;
-        _ = try boats.hurt(slot, hit.amount, attacker);
-        if (boats.solid(slot)) boats.knock(slot, .{ hit.direction[0] * hit.strength, hit.direction[1] * hit.strength, hit.direction[2] * hit.strength });
-        return null;
+        if (!hit.burning or !hit.may_interact) return;
+        try self.projectileHit(hit.world, hit.position, hit.owner);
     }
 
     // Storage.

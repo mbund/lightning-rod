@@ -20,6 +20,8 @@ const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Containers = @import("vanilla_containers").containers.Containers;
 const EntityCollisions = bodies.entity_collisions.EntityCollisions;
+const Hits = bodies.hits.Hits;
+const explosions_module = @import("vanilla_blocks").explosions;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;
 const canInteractWithEntity = @import("mob_interaction.zig").canInteractWithEntity;
 const item_data = @import("vanilla_items").item_data;
@@ -55,6 +57,8 @@ pub const Boats = struct {
         containers: *Containers,
         attributes: *EquipmentAttributes,
         collisions: *EntityCollisions,
+        hits: *Hits,
+        explosions: *explosions_module.Explosions,
     };
 
     /// The woods boats are made of, and bamboo, whose boat is a raft.
@@ -293,7 +297,11 @@ pub const Boats = struct {
         // AbstractBoat: canBeCollidedWith, isPushable and isPickable while it is in the world, and
         // its own push.
         try deps.collisions.register(kinds, .{ .context = self, .solid = boatBox, .pushable = boatBox, .pickable = boatBox, .position = boatPosition, .nudge = boatNudge, .pushes = boatPushes });
-        deps.mobs.boats = self;
+        // VehicleEntity: what players' hits, projectiles and explosions do to a boat.
+        try deps.hits.register(kinds, .{ .context = self, .solid = struckSolid, .box = struckBox, .on_ground = struckOnGround, .hurt = struckHurt, .push = struckPush, .ignite = struckIgnite, .animate = struckAnimate, .interact = struckInteract });
+        try deps.explosions.register(kinds, .{ .context = self, .look = explosionLook, .hit = explosionHit });
+        // A mob that goes leaves the boat it rode.
+        try deps.mobs.onRelease(.{ .context = self, .released = forgetReleased });
         try deps.input.on(.move_vehicle, self, onVehicleMove);
         try deps.input.on(.paddle_boat, self, onSteerBoat);
         deps.players.openVehicleInventories(.{ .context = self, .open = openRidden });
@@ -362,7 +370,7 @@ pub const Boats = struct {
 
     /// Who hurt a boat, as VehicleEntity.hurtServer reads the damage source: a player, and whether
     /// in creative, or the world.
-    pub const Attacker = union(enum) { world, player: struct { slot: usize, creative: bool } };
+    pub const Attacker = bodies.hits.Attacker;
 
     /// VehicleEntity.hurtServer: the boat wobbles, takes ten times the damage, and breaks past 40,
     /// or at once for a player in creative, who takes nothing from it.
@@ -752,6 +760,65 @@ pub const Boats = struct {
     }
 
     /// A mob whose slot is freed rides nothing, so what next takes the slot does not.
+    fn forgetReleased(context: *anyopaque, mob: u32) void {
+        const self: *Boats = @ptrCast(@alignCast(context));
+        self.forgetMob(mob);
+    }
+
+    // What strikes a boat, as Hits asks it.
+
+    fn boatsOf(context: *anyopaque) *Boats {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn struckSolid(context: *anyopaque, slot: u32) bool {
+        return boatsOf(context).solid(slot);
+    }
+
+    fn struckBox(context: *anyopaque, slot: u32) Box {
+        return boat_module.boxAt(boatsOf(context).deps.entities.body(slot).?.position);
+    }
+
+    fn struckOnGround(context: *anyopaque, slot: u32) bool {
+        return boatsOf(context).boats.ptr(slot).boat.on_ground;
+    }
+
+    fn struckHurt(context: *anyopaque, slot: u32, amount: f32, attacker: Attacker) anyerror!bool {
+        return boatsOf(context).hurt(slot, amount, attacker);
+    }
+
+    fn struckPush(context: *anyopaque, slot: u32, by: [3]f64) void {
+        boatsOf(context).knock(slot, by);
+    }
+
+    fn struckIgnite(context: *anyopaque, slot: u32, seconds: f32) void {
+        boatsOf(context).ignite(slot, seconds);
+    }
+
+    fn struckAnimate(context: *anyopaque, slot: u32, animation: u8) void {
+        boatsOf(context).animate(slot, animation);
+    }
+
+    fn struckInteract(context: *anyopaque, player: usize, slot: u32) anyerror!void {
+        try boatsOf(context).interact(player, slot);
+    }
+
+    fn explosionLook(context: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
+        const self = boatsOf(context);
+        if (!self.solid(slot)) return null;
+        const position = self.deps.entities.body(slot).?.position;
+        return .{ .position = position, .box = boat_module.boxAt(position), .eye_y = position[1] + @as(f64, boat_module.box_height) };
+    }
+
+    /// VehicleEntity.hurtServer from an explosion, then the push.
+    fn explosionHit(context: *anyopaque, slot: u32, hit: explosions_module.Hit) anyerror!?[3]f64 {
+        const self = boatsOf(context);
+        const attacker: Attacker = if (hit.damage.player) |player| .{ .player = .{ .slot = player, .creative = self.deps.player_states.of(&self.deps.players.records[player]).gamemode == .creative } } else .world;
+        _ = try self.hurt(slot, hit.amount, attacker);
+        if (self.solid(slot)) self.knock(slot, .{ hit.direction[0] * hit.strength, hit.direction[1] * hit.strength, hit.direction[2] * hit.strength });
+        return null;
+    }
+
     pub fn forgetMob(self: *Boats, mob: u32) void {
         const slot = self.deps.entities.vehicleOf(mob) orelse return;
         if (!self.isBoat(slot)) return;

@@ -25,7 +25,7 @@ test "subsystem registries initialize without vanilla providers" {
     const recipes = try Recipes.init(allocator, .{});
     const book = try Book.init(allocator, .{}, .{ .items = items });
     const crafting = try Crafting.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book });
-    _ = try Furnaces.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book });
+    _ = try Furnaces.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book, .loot = try Loot.init(allocator, .{}, .{ .items = items }) });
     _ = try Mining.init(allocator, .{}, .{ .items = items });
     _ = try Placement.init(allocator, .{});
     _ = try Loot.init(allocator, .{}, .{ .items = items });
@@ -57,7 +57,7 @@ test "failed recipe registration preserves independently owned mechanics" {
     const recipes = try Recipes.init(allocator, .{});
     const book = try Book.init(allocator, .{}, .{ .items = items });
     const crafting = try Crafting.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book });
-    const furnaces = try Furnaces.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book });
+    const furnaces = try Furnaces.init(allocator, .{}, .{ .items = items, .recipes = recipes, .book = book, .loot = try Loot.init(allocator, .{}, .{ .items = items }) });
     try items.addDefinitions(.{ .items = &.{.{ .name = "minecraft:paper", .stack_size = 8 }} });
     try furnaces.addFuels(&.{.{ .input = .{ .item = "minecraft:paper" }, .ticks = 37 }});
     const before = crafting.table.book.ptr;
