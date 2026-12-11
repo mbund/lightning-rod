@@ -124,6 +124,8 @@ const Options = struct {
     orbs: usize = 0,
     /// Boats dropped in a grid around the players, three blocks apart, to land and rest.
     boats: usize = 0,
+    /// The boats' grid is a pool of still water a block deep, walled with stone, that they float on.
+    boats_water: bool = false,
     /// After every measured tick, the kernel drops what it caches of the world's files, so
     /// reads reach the disk.
     drop_page_cache: bool = false,
@@ -169,7 +171,8 @@ const Options = struct {
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
     /// sends what it would: off, players never see anything.
     stream: bool = false,
-    /// Flying projectiles and falling blocks with nothing near sleep. Off, every one ticks every tick.
+    /// Flying projectiles and falling blocks with nothing near sleep, and still empty boats rest.
+    /// Off, every one ticks every tick.
     sleep: bool = true,
     /// Print a digest of every projectile and the packets so far after each measured tick, for
     /// runs with and without sleeping to be compared line by line.
@@ -370,6 +373,26 @@ fn tntCube(simulation: *Simulation, world: u32, side: usize, sample: usize) !voi
 
 /// The pool a cannon's TNT goes off in: water three by three in the ground, two deep.
 const stack_spot: [3]i32 = .{ -32, 63, -32 };
+
+/// Still water a block deep on the ground under the boats' grid, a ring of stone round it.
+fn boatPool(simulation: *Simulation, world: u32, side: usize) !void {
+    const water: u16 = @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?);
+    const stone: u16 = @intCast(game_data.registry.blockStateId("minecraft:stone").?);
+    const low: [2]i32 = .{ -42, 19 };
+    const high: [2]i32 = .{ -42 + @as(i32, @intCast(side * 3)) + 1, 19 + @as(i32, @intCast(side * 3)) + 1 };
+    var row: [512]vanilla.BlockEdit = undefined;
+    var z = low[1];
+    while (z <= high[1]) : (z += 1) {
+        var count: usize = 0;
+        var x = low[0];
+        while (x <= high[0]) : (x += 1) {
+            const edge = x == low[0] or x == high[0] or z == low[1] or z == high[1];
+            row[count] = .{ .position = .{ .x = x, .y = 65, .z = z }, .state = if (edge) stone else water };
+            count += 1;
+        }
+        try simulation.get(vanilla.WorldBlocks).set(world, row[0..count], .{});
+    }
+}
 
 fn buildPool(simulation: *Simulation, world: u32) !void {
     const water: u16 = @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?);
@@ -694,6 +717,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
             lightning_rod.plugin.configured(vanilla.Projectiles, .{ .sleep = options.sleep }),
             lightning_rod.plugin.configured(vanilla.FallingBlocks, .{ .sleep = options.sleep }),
+            lightning_rod.plugin.configured(vanilla.Boats, .{ .sleep = options.sleep }),
             lightning_rod.plugin.configured(vanilla.FallingBlockReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.ProjectileReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.ItemEntities, .{ .sleep = !options.no_item_sleep }),
@@ -931,6 +955,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     if (options.boats > 0) {
         const boats = simulation.get(vanilla.Boats);
         const side = std.math.sqrt(options.boats) + 1;
+        if (options.boats_water) try boatPool(simulation, spawn_world, side);
         for (0..options.boats) |index| {
             // Three blocks apart, more than a boat is wide, in the chunks around the players.
             const x: f64 = -40.5 + @as(f64, @floatFromInt(index % side)) * 3;
@@ -1111,6 +1136,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     try writer.print("  process_cpu={d:.2}us/tick (every thread)\n", .{@as(f64, @floatFromInt(process_cpus)) / @as(f64, @floatFromInt(ticks)) / 1000});
     try writer.print("  max_tick={d:.2}us\n", .{@as(f64, @floatFromInt(max_tick)) / 1000});
     if (options.tnt + options.tnt_cube + options.tnt_stack + box_count > 0) try writer.print("  tnt primed={d} explosions={d} arrows_pushed={d} arrows_on_tnt={d}\n", .{ simulation.get(vanilla.Tnt).count(), simulation.get(vanilla.Explosions).explosions, simulation.get(vanilla.Projectiles).pushed, simulation.get(vanilla.Tnt).struck });
+    if (options.boats > 0) try writer.print("  boats now={d} asleep={d}\n", .{ simulation.get(vanilla.Boats).count(), simulation.get(vanilla.Boats).asleepCount() });
     if (options.sand + options.sand_slab > 0) try writer.print("  falling now={d} peak={d}\n", .{ simulation.get(vanilla.FallingBlocks).count(), falling_peak });
     try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
     if (packet_counts) |counts| for (counts, packet_bytes, 0..) |sent, bytes, packet| if (sent > 0) try writer.print("  packet 0x{x:0>2}: {d} {d} bytes\n", .{ packet, sent, bytes });
@@ -1347,6 +1373,8 @@ pub fn main(init: std.process.Init) !void {
             options.orbs = try std.fmt.parseInt(usize, argument[7..], 10);
         } else if (std.mem.startsWith(u8, argument, "--boats=")) {
             options.boats = try std.fmt.parseInt(usize, argument[8..], 10);
+        } else if (std.mem.eql(u8, argument, "--boats-water")) {
+            options.boats_water = true;
         } else if (std.mem.eql(u8, argument, "--drop-page-cache")) {
             options.drop_page_cache = true;
         } else if (std.mem.startsWith(u8, argument, "--mob-edits=")) {
