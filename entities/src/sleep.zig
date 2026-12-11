@@ -25,12 +25,19 @@ pub const Wakes = packed struct(u8) {
     explosions: bool = false,
     /// A pushable body moving to near its box: what it pushes, or takes aboard.
     pushers: bool = false,
-    _: u4 = 0,
+    /// A player coming to within `player_reach` of its feet, or to where it may be followed
+    /// there: what follows players.
+    players: bool = false,
+    _: u3 = 0,
 
     pub fn any(self: Wakes, other: Wakes) bool {
         return @as(u8, @bitCast(self)) & @as(u8, @bitCast(other)) != 0;
     }
 };
+
+/// How near a player wakes what listens for players: ExperienceOrb.tick's eight blocks, the
+/// farthest any kind looks for one to follow.
+pub const player_reach = 8.0;
 
 /// What a kind that sleeps answers.
 pub const Sleeper = struct {
@@ -57,7 +64,7 @@ pub const Sleep = struct {
     places: *Places,
     /// Each kind's sleeper, and its owners, each once, with all of its kinds.
     sleeper_of: [Kinds.max_kinds]?Sleeper = @splat(null),
-    owners: [max_owners]Owner = undefined,
+    owners: [space_module.max_wheels]Owner = undefined,
     owner_count: usize = 0,
     /// Every kind with a sleeper.
     kinds: Kinds = .{},
@@ -68,7 +75,6 @@ pub const Sleep = struct {
     woken: []u32,
     waking: bool = false,
 
-    const max_owners = 4;
     const Owner = struct { sleeper: Sleeper, kinds: Kinds };
 
     pub fn init(allocator: std.mem.Allocator, places: *Places, capacity: usize) !Sleep {
@@ -83,7 +89,7 @@ pub const Sleep = struct {
         const owner = for (self.owners[0..self.owner_count]) |*owner| {
             if (owner.sleeper.context == sleeper.context) break owner;
         } else owner: {
-            if (self.owner_count == max_owners) return error.TooManySleepingOwners;
+            if (self.owner_count == self.owners.len) return error.TooManySleepingOwners;
             self.owners[self.owner_count] = .{ .sleeper = sleeper, .kinds = .{} };
             self.owner_count += 1;
             break :owner &self.owners[self.owner_count - 1];

@@ -309,8 +309,9 @@ pub const box_span = 3;
 const box_links = box_span * box_span;
 /// Ticks the wheel tells apart; no box is longer.
 pub const wheel_ticks = 64;
-/// Owners whose kinds sleep, each with a wheel of its own.
-pub const max_wheels = 4;
+/// Owners whose kinds sleep, each with a wheel of its own. A budget: vanilla has five (items,
+/// projectiles, falling blocks, boats and experience orbs), and plugins have the rest.
+pub const max_wheels = 8;
 const no_wheel = std.math.maxInt(u8);
 
 /// An entity's box: where its feet stay until a tick, and its own size, so its box anywhere along
