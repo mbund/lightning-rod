@@ -64,6 +64,9 @@ const Options = struct {
     players: ?usize = null,
     capacity: ?usize = null,
     pages: usize = 1024,
+    /// Columns players keep in view, and simulate, each way.
+    view_distance: i32 = 8,
+    simulation_distance: i32 = 8,
     mode: ?Mode = null,
     ticks: usize = 1000,
     samples: usize = 3,
@@ -715,7 +718,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     defer service.deinit();
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(vanilla.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = 8 }),
+            lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),
             lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
             // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128 of
             // them, so past about a hundred the default runs out and their columns never tick.
@@ -1293,6 +1296,10 @@ pub fn main(init: std.process.Init) !void {
             options.players = try std.fmt.parseInt(usize, argument[10..], 10);
         } else if (std.mem.startsWith(u8, argument, "--capacity=")) {
             options.capacity = try std.fmt.parseInt(usize, argument[11..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--view-distance=")) {
+            options.view_distance = try std.fmt.parseInt(i32, argument[16..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--simulation-distance=")) {
+            options.simulation_distance = try std.fmt.parseInt(i32, argument[22..], 10);
         } else if (std.mem.startsWith(u8, argument, "--pages=")) {
             options.pages = try std.fmt.parseInt(usize, argument[8..], 10);
         } else if (std.mem.startsWith(u8, argument, "--mode=")) {
