@@ -217,21 +217,31 @@ pub const ItemPhysics = struct {
     }
 
     pub fn rest(self: *ItemPhysics, at: *const Level, state: entities.State) !?Rest {
+        return self.restIn(false, at, state);
+    }
+
+    /// As `rest`, for an orb, its box 0.5 wide and high.
+    pub fn restOrb(self: *ItemPhysics, at: *const Level, state: entities.State) !?Rest {
+        return self.restIn(true, at, state);
+    }
+
+    fn restIn(self: *ItemPhysics, comptime orb: bool, at: *const Level, state: entities.State) !?Rest {
         const p = state.position;
-        // The cells the box is in: 0.25 wide and high, standing on the block below.
-        var x = mth.floor(p[0] - 0.125);
-        while (x <= mth.floor(p[0] + 0.125)) : (x += 1) {
-            var z = mth.floor(p[2] - 0.125);
-            while (z <= mth.floor(p[2] + 0.125)) : (z += 1) {
-                var y = mth.floor(p[1]);
-                while (y <= mth.floor(p[1] + 0.25)) : (y += 1) {
+        const box = if (orb) orbBox(p) else itemBox(p);
+        // The cells the box is in, standing on the block below.
+        var x = mth.floor(box.min[0]);
+        while (x <= mth.floor(box.max[0])) : (x += 1) {
+            var z = mth.floor(box.min[2]);
+            while (z <= mth.floor(box.max[2])) : (z += 1) {
+                var y = mth.floor(box.min[1]);
+                while (y <= mth.floor(box.max[1])) : (y += 1) {
                     if (!self.inert[try at.state(x, y, z)]) return null;
                 }
             }
         }
         // The block it rests on, as advanceBody finds it after a move; none, as on an entity,
         // and it keeps awake.
-        const supporting = (try body.supportingBlock(at, itemBox(p), .{ .bottom = p[1] }, p, null, false)) orelse return null;
+        const supporting = (try body.supportingBlock(at, box, .{ .bottom = p[1] }, p, null, false)) orelse return null;
         // What its move ticks go by, getOnPos(0.999999) as on a move, and what Block.stepOn goes
         // by, getOnPosLegacy: one block for an item on a full block, two inside a lower one.
         const below_position = try body.onPos(at, supporting, p, @as(f32, 0.999999));
