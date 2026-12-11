@@ -122,6 +122,13 @@ const Options = struct {
     mob_edits: u32 = 16384,
     /// Experience orbs scattered around the players, apart enough not to merge or follow anyone.
     orbs: usize = 0,
+    /// Blocks between orbs: under one, those of a value merge.
+    orb_spacing: f64 = 3,
+    /// The orbs' grid's corner on both axes: near the players at 8, 8, they follow.
+    orb_origin: f64 = 40.5,
+    /// Blocks the first player walks east each measured tick where players move, from where it
+    /// stands: it comes near what rests on the way.
+    walk: f64 = 0,
     /// Boats dropped in a grid around the players, three blocks apart, to land and rest.
     boats: usize = 0,
     /// The boats' grid is a pool of still water a block deep, walled with stone, that they float on.
@@ -171,8 +178,8 @@ const Options = struct {
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
     /// sends what it would: off, players never see anything.
     stream: bool = false,
-    /// Flying projectiles and falling blocks with nothing near sleep, and still empty boats rest.
-    /// Off, every one ticks every tick.
+    /// Flying projectiles and falling blocks with nothing near sleep, and still empty boats and orbs
+    /// rest. Off, every one ticks every tick.
     sleep: bool = true,
     /// Print a digest of every projectile and the packets so far after each measured tick, for
     /// runs with and without sleeping to be compared line by line.
@@ -718,6 +725,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             lightning_rod.plugin.configured(vanilla.Projectiles, .{ .sleep = options.sleep }),
             lightning_rod.plugin.configured(vanilla.FallingBlocks, .{ .sleep = options.sleep }),
             lightning_rod.plugin.configured(vanilla.Boats, .{ .sleep = options.sleep }),
+            lightning_rod.plugin.configured(vanilla.Experience, .{ .sleep = options.sleep }),
             lightning_rod.plugin.configured(vanilla.FallingBlockReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.ProjectileReplication, .{ .trace_sends = options.digest }),
             lightning_rod.plugin.configured(vanilla.ItemEntities, .{ .sleep = !options.no_item_sleep }),
@@ -945,8 +953,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         const side = std.math.sqrt(options.orbs) + 1;
         for (0..options.orbs) |index| {
             // Three blocks apart, more than an orb's merge reach, and out past the players' pull.
-            const x: f64 = 40.5 + @as(f64, @floatFromInt(index % side)) * 3;
-            const z: f64 = 40.5 + @as(f64, @floatFromInt(index / side)) * 3;
+            const x: f64 = options.orb_origin + @as(f64, @floatFromInt(index % side)) * options.orb_spacing;
+            const z: f64 = options.orb_origin + @as(f64, @floatFromInt(index / side)) * options.orb_spacing;
             try experience.award(spawn_world, .{ x, 70, z }, 1 + @as(i32, @intCast(index % 7)));
             // Between runs of spawns nothing is held: memory makes room for the next.
             if (index % 64 == 63) try simulation.get(vanilla.Entities).settle();
@@ -1045,6 +1053,16 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         const wall = std.Io.Clock.now(.awake, io).nanoseconds;
         for (0..options.ticks) |tick| {
             if (options.paced) try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+            if (options.walk != 0 and count > 0) {
+                const start = players.records[0].position;
+                const packet = try Protocol.play.toServer.write(&buffers[tick % 2][0]).move_player_pos_rot();
+                const x = try packet.x(8 + options.walk * @as(f64, @floatFromInt(tick + 1)));
+                const y = try x.y(start.y);
+                const z = try y.z(start.z);
+                const yaw = try z.yRot(0);
+                const pitch = try yaw.xRot(0);
+                payloads[tick % 2][0][0] = (try pitch.value(.{ .onGround = true, .horizontalCollision = false })).finish();
+            }
             if (options.edit_flood > 0 and options.edit_interval > 0 and tick % options.edit_interval == 0) {
                 try flood(simulation.get(Chunks), spawn_world, options.edit_flood, tick / options.edit_interval, if ((tick / options.edit_interval) % 2 == 0) fence else air);
             } else if (options.edit_interval > 0 and tick % options.edit_interval == 0) {
@@ -1371,6 +1389,12 @@ pub fn main(init: std.process.Init) !void {
             options.edit_flood = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--orbs=")) {
             options.orbs = try std.fmt.parseInt(usize, argument[7..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--orb-spacing=")) {
+            options.orb_spacing = try std.fmt.parseFloat(f64, argument[14..]);
+        } else if (std.mem.startsWith(u8, argument, "--orb-origin=")) {
+            options.orb_origin = try std.fmt.parseFloat(f64, argument[13..]);
+        } else if (std.mem.startsWith(u8, argument, "--walk=")) {
+            options.walk = try std.fmt.parseFloat(f64, argument[7..]);
         } else if (std.mem.startsWith(u8, argument, "--boats=")) {
             options.boats = try std.fmt.parseInt(usize, argument[8..], 10);
         } else if (std.mem.eql(u8, argument, "--boats-water")) {
