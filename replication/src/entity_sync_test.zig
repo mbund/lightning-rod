@@ -83,7 +83,7 @@ const Fixture = struct {
         try self.players.rebuildIndexes();
         self.tracking = try Tracking.init(allocator, .{}, .{ .entities = owned, .players = &self.players });
         const tracker = try self.tracking.register(.{ .kinds = .of(&.{Marker.kind}), .range = 64 });
-        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool }, .{ .kind = self, .write_data = Marker.writeData, .body = body, .identity = identity, .client = .{ .unpredictable = .{ .update_interval = Marker.update_interval } } });
+        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool, .slots = self.slots, .directory = &owned.directory }, .{ .kind = self, .write_data = Marker.writeData, .body = body, .identity = identity, .client = .{ .unpredictable = .{ .update_interval = Marker.update_interval } } });
         self.seen = try allocator.alloc(Seen, count * self.slots);
         @memset(self.seen, .{});
         self.yaws = try allocator.alloc(f32, self.slots);
@@ -143,16 +143,18 @@ const Fixture = struct {
         }
     }
 
-    /// One tick: tracking, then each marker's ServerEntity in id order, then the packets read.
+    /// One tick: tracking, then each marker's ServerEntity in id order, every one marked as one
+    /// that may have changed, then the packets read.
     fn step(self: *Fixture) !void {
         try self.players.rebuildIndexes();
         try self.tracking.tick();
         try self.sync.begin();
         var changes = self.tracking.changesOf(0);
         while (changes.next()) |change| if (change.gone) try self.sync.gone(change.slot);
-        std.mem.sort(u64, self.live.items, {}, std.sort.asc(u64));
-        for (self.live.items) |id| {
-            const slot = self.entities.directory.slotOf(id).?;
+        for (self.live.items) |id| self.sync.mark(self.entities.directory.slotOf(id).?);
+        var visiting = try self.sync.collect();
+        while (visiting.next()) |slot| {
+            const id = self.entities.directory.entry(slot).id;
             try self.sync.update(slot, .{ .id = id, .data = self.data[slot], .changed = self.tracking.changed(slot) != null });
         }
         try self.sync.finish();

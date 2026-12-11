@@ -111,7 +111,7 @@ const Fixture = struct {
         try self.players.rebuildIndexes();
         self.tracking = try Tracking.init(allocator, .{}, .{ .entities = owned, .players = &self.players });
         const tracker = try self.tracking.register(.{ .kinds = .of(&.{Drifter.kind}), .range = 64 });
-        self.sync = try .init(allocator, .{ .visits = true }, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool, .slots = self.slots, .directory = &owned.directory }, .{ .kind = self, .write_data = Drifter.writeData, .body = body, .identity = identity, .client = .{ .simulates = .{ .models = .{ .phases = Drifter.phases } } } });
+        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool, .slots = self.slots, .directory = &owned.directory }, .{ .kind = self, .write_data = Drifter.writeData, .body = body, .identity = identity, .client = .{ .simulates = .{ .models = .{ .phases = Drifter.phases } } } });
         self.seen = try allocator.alloc(Seen, count * self.slots);
         @memset(self.seen, .{});
         self.truth = try allocator.alloc(Model, self.slots);

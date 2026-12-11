@@ -68,7 +68,7 @@ pub const ExperienceReplication = struct {
             .targets = try allocator.alloc(sessions.Service.Target, players),
             .deliveries = try allocator.alloc(sessions.Service.Delivery, players),
         };
-        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, .{
+        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, .{
             .kind = self,
             .write_data = writeData,
             .body = body,

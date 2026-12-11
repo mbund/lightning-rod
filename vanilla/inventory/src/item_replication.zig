@@ -95,7 +95,7 @@ pub const ItemReplication = struct {
             .collections = try .init(allocator, &deps.entities.pool),
             .listener = .{ .context = self, .function = slotChanged },
         };
-        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity(), .directory = &deps.entities.directory }, .{
+        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity(), .directory = &deps.entities.directory }, .{
             .kind = self,
             .write_data = writeData,
             .body = body,

@@ -114,7 +114,7 @@ pub const MobReplication = struct {
         if (traits.definition.data.len > 2) return error.TooManySpeciesEntries;
         if (!self.started) {
             const directory = &deps.mobs.deps.entities.directory;
-            self.sync = try .init(self.allocator, .{ .trace_sends = self.config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .pool = &deps.mobs.deps.entities.pool, .slots = directory.capacity(), .directory = directory }, .{
+            self.sync = try .init(self.allocator, .{ .trace_sends = self.config.trace_sends }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .pool = &deps.mobs.deps.entities.pool, .slots = directory.capacity(), .directory = directory }, .{
                 .kind = self,
                 .write_data = writeData,
                 .body = body,

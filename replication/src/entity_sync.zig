@@ -32,7 +32,7 @@ const Drift = models_module.Drift;
 const IndexSet = lightning_rod.system.IndexSet;
 
 const none = std.math.maxInt(u32);
-/// Turns of the wheel kinds that visit are due on: more than the longest update interval.
+/// Turns of the wheel entities are due on: more than the longest update interval.
 const wheel_ticks = 64;
 /// The most ticks an entity its clients step and that moves goes without being put right for
 /// every viewer.
@@ -464,9 +464,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             owed_based: bool = false,
         };
 
-        /// For kinds that visit only what has something to send: the next tick an entity's interval
-        /// falls on, and its place in that turn of the wheel. Beside the views, which every kind
-        /// reads, so those that walk all they have carry none of it.
+        /// The next tick an entity's interval falls on, and its place in that turn of the wheel.
         const Due = struct { tick: u64 = 0, next: u32 = none, previous: u32 = none, scheduled: bool = false };
 
         const Held = struct { slot: u32 = 0, id: u64 = 0, event: Event = .{ .status = 0 } };
@@ -476,11 +474,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             events: usize = 1024,
             /// Keep a hash of every packet asked to be sent and whom to, for runs to be compared by.
             trace_sends: bool = false,
-            /// Whether the kind visits only what has something to send, through `collect`, rather
-            /// than walking every entity it has each tick.
-            visits: bool = false,
         };
-        pub const Dependencies = struct { players: *const Players, sessions: *sessions.Service, packets: *packets.Packets, tracking: *Tracking, tracker: ?Tracking.TrackerId = null, pool: *entities.Pool, slots: usize = 0, directory: ?*const entities.Directory = null };
+        pub const Dependencies = struct { players: *const Players, sessions: *sessions.Service, packets: *packets.Packets, tracking: *Tracking, tracker: ?Tracking.TrackerId = null, pool: *entities.Pool, slots: usize, directory: *const entities.Directory };
 
         deps: Dependencies,
         /// What the kind supplies.
@@ -515,9 +510,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         held_rows: []usize,
         held_first: usize = 0,
         held_count: usize = 0,
-        /// For kinds that visit: what changed, who is owed whole, and by turn of the wheel the
-        /// entities whose interval falls then.
-        visit: ?Visit,
+        /// What changed, who is owed whole, and by turn of the wheel the entities whose interval
+        /// falls then: only these are visited, as nothing else has anything to send.
+        visit: Visit,
         /// The trackers whose changes visit its entities: one for each range its kinds have.
         trackers: [Tracking.max_trackers]Tracking.TrackerId = undefined,
         tracker_count: usize = 0,
@@ -536,14 +531,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         unsure: ?IndexSet,
 
         pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies, spec: Spec) !Self {
-            // A kind that visits is visited by its trackers' changes, in the order of its ids.
-            if (config.visits and deps.directory == null) return error.InvalidConfiguration;
             if (config.events == 0) return error.InvalidEventCapacity;
             const simulated = spec.client == .simulates;
-            if (simulated) {
-                // Visited only where something goes: no interval brings it back.
-                if (!config.visits) return error.InvalidConfiguration;
-            }
             const words = deps.tracking.row_words;
             var self: Self = .{
                 .deps = deps,
@@ -564,7 +553,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 },
                 .drift = if (simulated) try .init(allocator, deps.players.records.len) else null,
                 .unsure = if (simulated) try .init(allocator, @max(1, deps.slots)) else null,
-                .visit = if (config.visits) try .init(allocator, deps.pool, deps.slots) else null,
+                .visit = try .init(allocator, deps.pool, deps.slots),
                 .dues = try .init(allocator, deps.pool),
             };
             @memset(self.full, 0);
@@ -677,19 +666,19 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// What clients have of the entity in a slot changed, its data or an impulse: it is visited
         /// next tick whatever its interval says.
         pub fn mark(self: *Self, slot: u32) void {
-            self.visit.?.mark(slot);
+            self.visit.mark(slot);
         }
 
         /// An entity at rest moves again: it is visited next tick, and on its interval after.
         pub fn stir(self: *Self, slot: u32) void {
-            const visit = &(self.visit orelse return);
+            const visit = &self.visit;
             if (slot < self.dues.len and self.dues.at(slot).scheduled) return;
             visit.mark(slot);
         }
 
         /// Every entity with a view is visited next tick, as when how all of them show changed.
         pub fn markAll(self: *Self) void {
-            for (0..self.views.len) |at| if (self.views.at(at).id != 0) self.visit.?.mark(@intCast(at));
+            for (0..self.views.len) |at| if (self.views.at(at).id != 0) self.visit.mark(@intCast(at));
         }
 
         /// The slots to send this tick, each once, by entity id: those tracking changed an
@@ -698,7 +687,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// to viewers who had no room for something earlier this tick is passed over, as it would
         /// be refused too, and offered again next tick.
         pub fn collect(self: *Self) !Visiting {
-            const visit = &self.visit.?;
+            const visit = &self.visit;
             // Models judged apart from their entity this tick, or a viewer's class without one.
             if (self.models) |*models| for (models.owing.values()) |slot| visit.mark(@intCast(slot));
             // Those whose clients stepped them against what they cannot know: whether they still do.
@@ -710,7 +699,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 at = due.next;
             }
             assert(self.tracker_count > 0);
-            try visit.collect(self.deps.tracking, self.trackers[0..self.tracker_count], self.deps.directory.?);
+            try visit.collect(self.deps.tracking, self.trackers[0..self.tracker_count], self.deps.directory);
             return .{ .sync = self };
         }
 
@@ -723,7 +712,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             /// The next slot to visit, or null once none is left.
             pub fn next(self: *Visiting) ?u32 {
                 const sync = self.sync;
-                const visit = &sync.visit.?;
+                const visit = &sync.visit;
                 while (true) {
                     // Every one owed now waits on a viewer without room: only those taken are left.
                     const owed_left = self.owed < visit.owed_order.len and !sync.everyoneFull();
@@ -782,7 +771,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
 
         /// An entity visited: due again when its interval next falls, and owed while a viewer is.
         fn visited(self: *Self, slot: u32, view: *View, resting: bool, joining: bool) !void {
-            const visit = &(self.visit orelse return);
+            const visit = &self.visit;
             if (self.deps.tracking.stale(slot).any()) visit.owe(slot) else visit.settle(slot);
             // One no client has, or is being spawned for, has nothing to send on its interval, and
             // one at rest nothing new: tracking's change, or its kind stirring it, brings it back.
@@ -810,7 +799,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         }
 
         fn unschedule(self: *Self, slot: u32) void {
-            if (self.visit == null or slot >= self.dues.len) return;
+            if (slot >= self.dues.len) return;
             const due = self.dues.at(slot);
             if (!due.scheduled) return;
             if (due.previous != none) self.dues.at(due.previous).next = due.next else self.wheel[due.tick % wheel_ticks] = due.next;
@@ -822,7 +811,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         fn drop(self: *Self, slot: u32) void {
             if (slot >= self.views.len) return;
             self.unschedule(slot);
-            if (self.visit) |*visit| visit.settle(slot);
+            self.visit.settle(slot);
             self.views.at(slot).* = .{};
             if (self.models) |*models| models.forget(slot);
             if (self.unsure) |*unsure| unsure.remove(slot);
@@ -840,8 +829,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             return self.set(words);
         }
 
-        /// Players missed parts of an entity: they are owed them, and a kind that visits comes back
-        /// to it, however late the miss is found. `base` is the one those not behind before have
+        /// Players missed parts of an entity: they are owed them, and it is visited again, however
+        /// late the miss is found. `base` is the one those not behind before have
         /// now, if that is known.
         fn behind(self: *Self, slot: u32, players: bit_sets.Set, parts: Parts, base: ?[3]f64) void {
             assert(parts.any());
@@ -865,7 +854,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             }
             // Parts owed before only while someone was behind.
             view.owed = if (already) view.owed.with(parts) else parts;
-            if (self.visit) |*visit| visit.owe(slot);
+            self.visit.owe(slot);
         }
 
         /// One entity's tick of ChunkMap.TrackedEntity and ServerEntity: removals and spawns as
@@ -934,7 +923,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             // Viewers spawning it now are known once the batch goes: they count as having it.
             const joining = if (change) |value| value.spawn.any() else false;
             view.resting = subject.resting;
-            if (self.visit != null) try self.visited(slot, view, subject.resting, joining);
+            try self.visited(slot, view, subject.resting, joining);
         }
 
         /// Those who have it but the players who mounted or dismounted it, who are told by their own

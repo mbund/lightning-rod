@@ -48,7 +48,7 @@ pub const BoatReplication = struct {
         const self = try allocator.create(BoatReplication);
         const owned = deps.boats.deps.entities;
         self.* = .{ .deps = deps, .tracker = try deps.tracking.register(.{ .kinds = deps.boats.kinds }), .sync = undefined };
-        self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, .{
+        self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, .{
             .kind = self,
             .write_data = writeData,
             .body = body,

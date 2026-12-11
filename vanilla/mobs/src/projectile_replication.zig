@@ -44,7 +44,7 @@ pub const ProjectileReplication = struct {
         const self = try allocator.create(ProjectileReplication);
         self.* = .{ .deps = deps, .sync = undefined };
         try deps.projectiles.track(deps.tracking);
-        self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = deps.projectiles.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity(), .directory = &deps.entities.directory }, .{
+        self.sync = try .init(allocator, .{ .trace_sends = config.trace_sends }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = deps.projectiles.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity(), .directory = &deps.entities.directory }, .{
             .kind = self,
             .write_data = writeData,
             .body = body,
