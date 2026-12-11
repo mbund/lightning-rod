@@ -515,7 +515,7 @@ pub const Projectiles = struct {
         @memset(self.waiting, 0);
         self.kinds = .of(&self.entity_types);
         // Projectiles keep their own turns: frozen columns hold them, not the columns' ticking.
-        try deps.entities.declare(.{ .kinds = self.kinds, .turns = .own, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 4 * 16 });
+        try deps.entities.declare(.{ .kinds = self.kinds, .turns = .own, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken, .present = sleeperPresent } }, .tracking_range = 4 * 16 });
         // What moves is what can come near a sleeper.
         deps.entities.places.space.keepMovers();
         // Projectiles take their turns in the one tick order, a batch at a time.
@@ -592,19 +592,8 @@ pub const Projectiles = struct {
 
     /// Projectiles are tracked from now on, boxed while they sleep. ProjectileReplication asks.
     pub fn track(self: *Projectiles, tracking: *Tracking) !void {
-        self.tracker = try tracking.register(.{ .kinds = self.kinds, .exact = .of(Projectiles, self) });
+        self.tracker = try tracking.register(.{ .kinds = self.kinds });
         self.tracking = tracking;
-    }
-
-    /// Where a sleeping projectile is now, along its plan, for tracking: side effects none.
-    pub fn trackingPlace(self: *Projectiles, slot: u32) !entities.Space.Placed {
-        const entity = self.deps.entities.directory.entry(slot).id;
-        const kept = (try self.records.get(entity)) orelse return error.Corrupt;
-        var stored: Projectile = undefined;
-        @memcpy(std.mem.asBytes(&stored), kept.bytes[0..@sizeOf(Projectile)]);
-        const projectile = self.present(stored, self.now);
-        const shape: entities.space.Shape = .{ .kind = self.entity_types[@backingInt(projectile.kind)], .half_width = half_width, .height = height };
-        return .{ .entry = .{ .id = entity, .slot = slot, .section = entities.space.coordinate(projectile.position[1]), .entered = 0, .position = projectile.position, .shape = shape }, .world = projectile.world };
     }
 
     /// The id clients know a projectile in memory by.
@@ -1123,6 +1112,15 @@ pub const Projectiles = struct {
     fn sleeperNow(context: *anyopaque) u64 {
         const self: *Projectiles = @ptrCast(@alignCast(context));
         return self.now;
+    }
+
+    /// Where a sleeping projectile is now, along its plan: side effects none.
+    fn sleeperPresent(context: *anyopaque, slot: u32) anyerror![3]f64 {
+        const self: *Projectiles = @ptrCast(@alignCast(context));
+        const kept = (try self.records.get(self.deps.entities.directory.entry(slot).id)) orelse return error.Corrupt;
+        var stored: Projectile = undefined;
+        @memcpy(std.mem.asBytes(&stored), kept.bytes[0..@sizeOf(Projectile)]);
+        return self.present(stored, self.now).position;
     }
 
     /// Sleepers woken early, each caught up as it is now and placed there, where an explosion

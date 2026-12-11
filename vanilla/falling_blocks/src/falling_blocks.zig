@@ -293,7 +293,7 @@ pub const FallingBlocks = struct {
         @memset(self.fallables, null);
         @memset(self.items, null);
         // EntityType.FALLING_BLOCK's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken, .present = sleeperPresent } }, .tracking_range = 10 * 16 });
         try deps.entities.addTicker(.init(FallingBlocks, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(FallingBlocks, self, loadColumns, unloadColumns));
@@ -520,6 +520,12 @@ pub const FallingBlocks = struct {
         return self.now;
     }
 
+    /// Where a falling block asleep along its path is now.
+    fn sleeperPresent(context: *anyopaque, slot: u32) anyerror![3]f64 {
+        const self: *FallingBlocks = @ptrCast(@alignCast(context));
+        return (try self.present(slot)).body.position;
+    }
+
     /// Sleepers woken early, each as it is now and placed there, where what woke it finds it.
     fn sleepersWoken(context: *anyopaque, slots: []const u32) anyerror!void {
         const self: *FallingBlocks = @ptrCast(@alignCast(context));
@@ -659,13 +665,6 @@ pub const FallingBlocks = struct {
             falling.asleep = false;
         }
         return .{ .body = state, .falling = falling };
-    }
-
-    /// Where a falling block asleep along its path is now, for tracking.
-    pub fn trackingPlace(self: *FallingBlocks, slot: u32) !entities.Space.Placed {
-        const now = try self.present(slot);
-        const entity = self.deps.entities.directory.entry(slot).id;
-        return .{ .entry = .{ .id = entity, .slot = slot, .section = entities.space.coordinate(now.body.position[1]), .entered = 0, .position = now.body.position, .shape = self.shape() }, .world = now.body.world };
     }
 
     /// The part of FallingBlockEntity.tick past the move, on the server, while it lives.

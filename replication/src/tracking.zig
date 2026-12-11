@@ -76,26 +76,6 @@ pub const Tracking = struct {
         /// the kinds' owners declared, which is where a kind says it.
         range: ?u32 = null,
         max_range: ?u32 = null,
-        /// Where one of its boxed entities is now: tracking asks only where a box leaves an answer
-        /// unsure. Kinds that box their entities give it.
-        exact: ?Exact = null,
-    };
-
-    /// Where a boxed entity is now, from its kind: without side effects, as tracking asks it
-    /// whenever it must.
-    pub const Exact = struct {
-        context: *anyopaque,
-        place: *const fn (*anyopaque, u32) anyerror!Placed,
-
-        /// `Kind.trackingPlace(kind, slot) !Placed`.
-        pub fn of(comptime Kind: type, kind: *Kind) Exact {
-            const Adapter = struct {
-                fn place(raw: *anyopaque, slot: u32) anyerror!Placed {
-                    return Kind.trackingPlace(@ptrCast(@alignCast(raw)), slot);
-                }
-            };
-            return .{ .context = kind, .place = Adapter.place };
-        }
     };
 
     /// One player's answer for an entity anywhere in a box: the same everywhere, or unsure.
@@ -123,7 +103,6 @@ pub const Tracking = struct {
         range: f64,
         max_range: f64,
         group: u8,
-        exact: ?Exact,
     };
 
     /// Columns of a tile on a side.
@@ -584,7 +563,7 @@ pub const Tracking = struct {
             self.group_count += 1;
             break :group @intCast(self.group_count - 1);
         };
-        self.trackers[index] = .{ .kinds = spec.kinds, .range = range, .max_range = max_range, .group = group, .exact = spec.exact };
+        self.trackers[index] = .{ .kinds = spec.kinds, .range = range, .max_range = max_range, .group = group };
         for (0..Kinds.max_kinds) |entity_kind| if (spec.kinds.has(@intCast(entity_kind))) {
             self.tracker_of[entity_kind] = index;
             self.tracked.bits.set(entity_kind);
@@ -1365,7 +1344,7 @@ pub const Tracking = struct {
             .yes => true,
             .unsure => wanted: {
                 try self.unsettle(boxed.slot);
-                const placed = try self.exactOf(tracker, boxed);
+                const placed = try self.exactOf(boxed);
                 break :wanted self.sees(boxed.slot, placed.entry, placed.world, self.rangeOf(&self.trackers[tracker], boxed.slot), player);
             },
         };
@@ -1823,13 +1802,10 @@ pub const Tracking = struct {
         return .unsure;
     }
 
-    /// Where a boxed entity is now, as its kind says, which must be in its box.
-    fn exactOf(self: *Tracking, tracker: u8, boxed: *const Boxed) !Placed {
+    /// Where a boxed entity is now along its path, as its kind says.
+    fn exactOf(self: *Tracking, boxed: *const Boxed) !Placed {
         self.stats.exact += 1;
-        const exact = self.trackers[tracker].exact orelse return error.BoxWithoutExactPlace;
-        const placed = try exact.place(exact.context, boxed.slot);
-        assert(placed.world == boxed.world and boxed.feet.contains(placed.entry.position));
-        return placed;
+        return (try self.deps.entities.sleeping.present(boxed.slot)).?;
     }
 
     /// The players a box can be other than a no for: those its columns are not a no for, of the
@@ -1909,7 +1885,7 @@ pub const Tracking = struct {
                     .yes => true,
                     .unsure => wanted: {
                         try self.unsettle(slot);
-                        if (exact == null) exact = try self.exactOf(tracker, boxed);
+                        if (exact == null) exact = try self.exactOf(boxed);
                         break :wanted self.sees(slot, exact.?.entry, exact.?.world, range, player);
                     },
                 };
@@ -2125,9 +2101,8 @@ pub const Tracking = struct {
         if (space.box_count == 0) return;
         for (0..self.deps.entities.directory.high()) |slot| {
             const boxed = space.boxOf(@intCast(slot)) orelse continue;
-            const tracker = self.tracker_of[boxed.kind];
-            if (tracker == no_tracker or self.trackers[tracker].exact == null) continue;
-            _ = try self.exactOf(tracker, boxed);
+            if (self.tracker_of[boxed.kind] == no_tracker) continue;
+            _ = try self.exactOf(boxed);
         }
     }
 
@@ -2343,9 +2318,8 @@ pub const Tracking = struct {
     fn placeNow(self: *Tracking, slot: u32) !?Placed {
         const space = &self.deps.entities.places.space;
         if (space.boxOf(slot)) |boxed| {
-            const tracker = self.tracker_of[boxed.kind];
-            if (tracker == no_tracker) return null;
-            return try self.exactOf(tracker, boxed);
+            if (self.tracker_of[boxed.kind] == no_tracker) return null;
+            return try self.exactOf(boxed);
         }
         return space.atSlot(slot);
     }

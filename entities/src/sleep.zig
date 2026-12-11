@@ -14,6 +14,7 @@ const assert = std.debug.assert;
 const Kinds = space_module.Kinds;
 const Feet = space_module.Feet;
 const Places = places_module.Places;
+const Placed = space_module.Space.Placed;
 
 /// What around a sleeper could change it, so wakes it.
 pub const Wakes = packed struct(u8) {
@@ -47,6 +48,9 @@ pub const Sleeper = struct {
     /// Sleepers of its kinds woken before their time, each once, already awake in the tick
     /// order: it lets go of what it kept for their sleep.
     woken: *const fn (context: *anyopaque, slots: []const u32) anyerror!void,
+    /// Where the feet of one of its sleepers along a path are now, which its box holds, without
+    /// waking it: what tracking and debugging see. Kinds that sleep along paths give it.
+    present: ?*const fn (context: *anyopaque, slot: u32) anyerror![3]f64 = null,
 };
 
 /// Whether a kind's entities sleep.
@@ -96,8 +100,8 @@ pub const Sleep = struct {
         };
         owner.kinds.bits.setUnion(kinds.bits);
         self.kinds.bits.setUnion(kinds.bits);
-        var each = kinds.bits.iterator(.{});
-        while (each.next()) |kind| self.sleeper_of[kind] = sleeper;
+        var kinds_of = kinds.bits.iterator(.{});
+        while (kinds_of.next()) |kind| self.sleeper_of[kind] = sleeper;
     }
 
     fn sleeperOf(self: *const Sleep, slot: u32) Sleeper {
@@ -119,6 +123,7 @@ pub const Sleep = struct {
     /// meanwhile, which it leaves. False where that box reaches too far, and nothing changed.
     pub fn path(self: *Sleep, slot: u32, world: u32, feet: Feet, half_width: f32, height: f32, until: u64, wakes: Wakes) !bool {
         const sleeper = self.sleeperOf(slot);
+        assert(sleeper.present != null);
         if (!try self.places.space.box(slot, world, feet, half_width, height, sleeper.now(sleeper.context), until)) return false;
         self.wakes[slot] = wakes;
         self.places.order.sleepSlot(slot);
@@ -127,6 +132,18 @@ pub const Sleep = struct {
 
     pub fn asleep(self: *const Sleep, slot: u32) bool {
         return self.places.space.restOf(slot) != null or self.places.space.boxOf(slot) != null;
+    }
+
+    /// Where the entity in a slot is now, asleep or not, without waking it: where it is placed,
+    /// or where its kind has it along its path. Null for one with no place.
+    pub fn present(self: *const Sleep, slot: u32) !?Placed {
+        const boxed = self.places.space.boxOf(slot) orelse return self.places.space.atSlot(slot);
+        const sleeper = self.sleeperOf(slot);
+        const position = try sleeper.present.?(sleeper.context, slot);
+        assert(boxed.feet.contains(position));
+        const shape: space_module.Shape = .{ .kind = boxed.kind, .half_width = boxed.half_width, .height = boxed.height };
+        const id = self.places.space.directory.entry(slot).id;
+        return .{ .entry = .{ .id = id, .slot = slot, .section = space_module.coordinate(position[1]), .entered = 0, .position = position, .shape = shape }, .world = boxed.world };
     }
 
     /// The tick a resting sleeper is next met at its turn, the largest for none.
@@ -197,11 +214,17 @@ pub const Sleep = struct {
         return self.places.space.restCountOf(kinds) + self.places.space.boxCountOf(kinds);
     }
 
+    /// The sleepers of some kinds about a box, with their boxes: those resting placed in it, and
+    /// those along paths whose boxes meet it. Whether every one was visited.
+    pub fn each(self: *const Sleep, world: u32, query: Feet, kinds: Kinds, visitor: Visitor) bool {
+        const sleeping = self.kinds.only(kinds);
+        if (self.countOf(sleeping) == 0) return true;
+        return self.places.space.eachDormant(world, query, sleeping, visitor);
+    }
+
     /// The sleepers about a box that listen for any of `wakes`, with their boxes. Whether every
     /// one was visited.
     pub fn eachListening(self: *const Sleep, world: u32, query: Feet, wakes: Wakes, kinds: Kinds, visitor: Visitor) bool {
-        const listening = self.kinds.only(kinds);
-        if (self.countOf(listening) == 0) return true;
         const Filter = struct {
             sleep: *const Sleep,
             wakes: Wakes,
@@ -213,7 +236,7 @@ pub const Sleep = struct {
             }
         };
         var filter: Filter = .{ .sleep = self, .wakes = wakes, .inner = visitor };
-        return self.places.space.eachDormant(world, query, listening, .{ .context = &filter, .visit = Filter.visit });
+        return self.each(world, query, kinds, .{ .context = &filter, .visit = Filter.visit });
     }
 
     /// Wakes the sleepers of some kinds about a box that listen for any of `wakes`, those `near`
@@ -335,6 +358,8 @@ test "sleepers are passed over until due or woken by what they listen for, and t
     // Two rests five ticks, listening for blocks; three for good, listening for bodies.
     try sleep.rest(slots[1], 105, .{ .blocks = true });
     try sleep.rest(slots[2], std.math.maxInt(u64), .{ .bodies = true });
+    // Resting, each is where it is placed.
+    try testing.expectEqual([3]f64{ 3, 64, 1 }, (try sleep.present(slots[1])).?.entry.position);
     try testing.expectEqual(@as(usize, 2), sleep.countOf(.of(&.{shape.kind})));
     try testing.expectEqualSlices(u32, slots[0..1], try passSlots(&places, &table, &buffer));
     // Only those listening for what changed are woken, and their kind hears of them.

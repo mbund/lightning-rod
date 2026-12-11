@@ -43,7 +43,7 @@ const Fixture = struct {
             .allocator = allocator,
         };
         @memset(self.modes, .survival);
-        try self.entities.places.space.sleepsOwn(.of(&.{swept_kind}));
+        try self.entities.sleeping.register(.of(&.{swept_kind}), .{ .context = self, .now = sleeperNow, .woken = sleepersWoken, .present = sleeperPresent });
         self.players.setRules(.init(Fixture, self, gameMode, spawnWorld, spawnPoint));
         // Its players place themselves among these entities.
         self.players.entities = self.entities;
@@ -54,15 +54,22 @@ const Fixture = struct {
         _ = try self.tracking.register(.{ .kinds = .of(&.{2}), .range = 160, .max_range = 240 });
         self.plans = try allocator.alloc(Plan, self.entities.directory.capacity());
         @memset(self.plans, .{});
-        _ = try self.tracking.register(.{ .kinds = .of(&.{swept_kind}), .range = 64, .exact = .of(Fixture, self) });
+        _ = try self.tracking.register(.{ .kinds = .of(&.{swept_kind}), .range = 64 });
     }
 
+    fn sleeperNow(context: *anyopaque) u64 {
+        const self: *Fixture = @ptrCast(@alignCast(context));
+        return self.now;
+    }
+
+    fn sleepersWoken(_: *anyopaque, _: []const u32) anyerror!void {}
+
     /// Where a sleeping entity is now, along its plan.
-    pub fn trackingPlace(self: *Fixture, slot: u32) !entities.Space.Placed {
+    fn sleeperPresent(context: *anyopaque, slot: u32) anyerror![3]f64 {
+        const self: *Fixture = @ptrCast(@alignCast(context));
         const plan = self.plans[slot];
         const ticks: f64 = @floatFromInt(self.now - plan.since);
-        const position: [3]f64 = .{ plan.start[0] + plan.velocity[0] * ticks, plan.start[1], plan.start[2] + plan.velocity[2] * ticks };
-        return .{ .entry = .{ .id = self.entities.directory.entry(slot).id, .slot = slot, .section = entities.space.coordinate(position[1]), .entered = 0, .position = position, .shape = shape }, .world = 0 };
+        return .{ plan.start[0] + plan.velocity[0] * ticks, plan.start[1], plan.start[2] + plan.velocity[2] * ticks };
     }
 
     /// Some entities of kind 3 go to sleep along a path, some only where tracking says they are
@@ -73,7 +80,7 @@ const Fixture = struct {
         var found: usize = 0;
         try self.entities.places.space.takeDue(self.now, .all, &due, &found);
         for (due[0..found]) |slot| {
-            const placed = try self.trackingPlace(slot);
+            const placed = (try self.entities.sleeping.present(slot)).?;
             _ = self.entities.places.space.unbox(slot);
             try self.entities.places.space.insert(placed.entry.id, 0, placed.entry.position, shape);
         }
