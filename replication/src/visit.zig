@@ -86,15 +86,17 @@ pub const Visit = struct {
         return self.marked.contains(slot);
     }
 
-    /// Puts the tick's visit in order: those of the tracker's changes and those marked, by id,
+    /// Puts the tick's visit in order: those of the trackers' changes and those marked, by id,
     /// in `order`, and those owed, by id, in `owed_order`. The walk merges the two.
-    pub fn collect(self: *Visit, tracking: *const Tracking, tracker: Tracking.TrackerId, directory: *const entities.Directory) !void {
+    pub fn collect(self: *Visit, tracking: *const Tracking, trackers: []const Tracking.TrackerId, directory: *const entities.Directory) !void {
         self.count = 0;
         self.taken.clear();
         self.marked.clear();
         for (self.changed.values()) |slot| self.marked.insert(slot);
-        var changes = tracking.changesOf(tracker);
-        while (changes.next()) |change| self.changed.insert(change.slot);
+        for (trackers) |tracker| {
+            var changes = tracking.changesOf(tracker);
+            while (changes.next()) |change| self.changed.insert(change.slot);
+        }
         for (self.changed.values()) |slot| {
             self.taken.insert(slot);
             self.order[self.count] = .{ .id = directory.entry(@intCast(slot)).id, .slot = @intCast(slot) };

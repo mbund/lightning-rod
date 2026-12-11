@@ -518,6 +518,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// For kinds that visit: what changed, who is owed whole, and by turn of the wheel the
         /// entities whose interval falls then.
         visit: ?Visit,
+        /// The trackers whose changes visit its entities: one for each range its kinds have.
+        trackers: [Tracking.max_trackers]Tracking.TrackerId = undefined,
+        tracker_count: usize = 0,
         dues: entities.Array(Due),
         wheel: [wheel_ticks]u32 = @splat(none),
         /// Whom a data packet written for each recipient apart reached and missed, gathered.
@@ -533,19 +536,16 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         unsure: ?IndexSet,
 
         pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies, spec: Spec) !Self {
-            // A kind that visits is visited by its tracker's changes, in the order of its ids.
-            if (config.visits and (deps.tracker == null or deps.directory == null)) return error.InvalidConfiguration;
+            // A kind that visits is visited by its trackers' changes, in the order of its ids.
+            if (config.visits and deps.directory == null) return error.InvalidConfiguration;
             if (config.events == 0) return error.InvalidEventCapacity;
             const simulated = spec.client == .simulates;
             if (simulated) {
                 // Visited only where something goes: no interval brings it back.
                 if (!config.visits) return error.InvalidConfiguration;
-                // Clients step every entity they have: one shown where the server does not tick it
-                // would move on a client and stand still here.
-                if (!deps.tracking.ticksWhereShown(deps.tracker.?, deps.players.config.simulation_distance)) return error.InvalidConfiguration;
             }
             const words = deps.tracking.row_words;
-            const self: Self = .{
+            var self: Self = .{
                 .deps = deps,
                 .spec = spec,
                 .personal = try allocator.alloc(usize, deps.players.records.len),
@@ -569,7 +569,19 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             };
             @memset(self.full, 0);
             @memset(self.held_rows, 0);
+            if (deps.tracker) |tracker| try self.track(tracker);
             return self;
+        }
+
+        /// A tracker's changes visit the kind's entities too, as a kind of several ranges has one
+        /// for each.
+        pub fn track(self: *Self, tracker: Tracking.TrackerId) !void {
+            if (self.tracker_count == self.trackers.len) return error.TooManyTrackers;
+            // Clients step every entity they have: one shown where the server does not tick it
+            // would move on a client and stand still here.
+            if (self.spec.client == .simulates and !self.deps.tracking.ticksWhereShown(tracker, self.deps.players.config.simulation_distance)) return error.InvalidConfiguration;
+            self.trackers[self.tracker_count] = tracker;
+            self.tracker_count += 1;
         }
 
         fn row(self: *Self, at: usize) []usize {
@@ -697,7 +709,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 if (due.tick == self.tick_count) visit.mark(at);
                 at = due.next;
             }
-            try visit.collect(self.deps.tracking, self.deps.tracker.?, self.deps.directory.?);
+            assert(self.tracker_count > 0);
+            try visit.collect(self.deps.tracking, self.trackers[0..self.tracker_count], self.deps.directory.?);
             return .{ .sync = self };
         }
 

@@ -86,7 +86,7 @@ pub const Tracking = struct {
     const Class = enum(u2) { no, edge, yes };
 
     pub const TrackerId = u8;
-    const max_trackers = 32;
+    pub const max_trackers = 32;
     const max_groups = 16;
     const no_tracker = std.math.maxInt(u8);
     const none = std.math.maxInt(u32);
