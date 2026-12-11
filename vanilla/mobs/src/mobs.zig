@@ -623,6 +623,8 @@ pub const Mobs = struct {
         mob.entity.placed = true;
         mob.entity.placed_world = mob.motion.world;
         mob.entity.placed_position = mob.motion.position;
+        // What it came near that pushes it or takes it aboard wakes.
+        try self.deps.collisions.arrived(mob.motion.world, living.box(self, mob));
     }
 
     /// Forgets a removed mob. Its viewers have been told, so the slot is free.

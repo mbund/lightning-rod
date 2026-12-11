@@ -8,12 +8,13 @@ const sessions = @import("sessions");
 const Players = @import("players").players.Players;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Levels = @import("vanilla_bodies").levels.Levels;
+const EntityCollisions = @import("vanilla_bodies").entity_collisions.EntityCollisions;
 const body = @import("vanilla_bodies").body;
 
 pub const PlayerMoves = struct {
     pub const id = "minecraft:player_moves";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { players: *Players, player_states: *PlayerStates, levels: *Levels };
+    pub const Dependencies = struct { players: *Players, player_states: *PlayerStates, levels: *Levels, collisions: *EntityCollisions };
 
     /// The player's width, and the least height a pose gives it (swimming, crawling, gliding): the
     /// server keeps no pose yet, so the box is the one any pose holds, and no move a pose allows is
@@ -31,7 +32,18 @@ pub const PlayerMoves = struct {
         const self = try allocator.create(PlayerMoves);
         self.* = .{ .deps = deps };
         try deps.players.checkMoves(.init(PlayerMoves, self, allows));
+        try deps.players.observeMovement(PlayerMoves, self, playerMoved);
         return self;
+    }
+
+    /// A player who moved comes near what it may push or board, which wakes.
+    fn playerMoved(self: *PlayerMoves, handle: sessions.Handle, movement: minecraft.Movement, _: Players.Before) !void {
+        if (movement.position == null) return;
+        const player = &self.deps.players.records[handle.index];
+        const at = player.position;
+        // Its standing box, the largest a pose gives it.
+        const box = body.makeBox(.{ at.x, at.y, at.z }, width, 1.8);
+        try self.deps.collisions.arrived(player.world, box);
     }
 
     fn allows(self: *PlayerMoves, handle: sessions.Handle, from: minecraft.Position, to: minecraft.Position) bool {

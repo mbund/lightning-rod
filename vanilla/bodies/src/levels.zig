@@ -198,7 +198,7 @@ pub const Levels = struct {
             }
         };
         var edited: Edited = .{ .section = section, .edits = batch.edits };
-        try sleeping.wakeListening(section.world, .{ .low = low, .high = high }, .{ .blocks = true }, .{ .context = &edited, .reaches = Edited.reaches });
+        try sleeping.wakeListening(section.world, .{ .low = low, .high = high }, .{ .blocks = true }, .all, .{ .context = &edited, .reaches = Edited.reaches });
     }
 
     /// Level.random for what draws through std.Random still, the enchantment effects: eight of

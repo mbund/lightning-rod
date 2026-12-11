@@ -416,7 +416,7 @@ pub const Explosions = struct {
             }
         };
         // Sleepers along paths that may be within it wake where they are, to be found there.
-        try self.deps.entities.sleeping.wakeListening(request.world, .{ .low = query.min, .high = query.max }, .{ .explosions = true }, null);
+        try self.deps.entities.sleeping.wakeListening(request.world, .{ .low = query.min, .high = query.max }, .{ .explosions = true }, .all, null);
         var walk: Walk = .{ .found = self.found };
         try self.deps.entities.places.space.each(request.world, .{ .min = query.min, .max = query.max }, self.kinds, &walk, Walk.visit);
         const damage = self.damageOf(request);

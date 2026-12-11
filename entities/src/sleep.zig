@@ -23,7 +23,9 @@ pub const Wakes = packed struct(u8) {
     bodies: bool = false,
     /// An explosion whose box meets its box: it must be where it is to be found and pushed.
     explosions: bool = false,
-    _: u5 = 0,
+    /// A pushable body moving to near its box: what it pushes, or takes aboard.
+    pushers: bool = false,
+    _: u4 = 0,
 
     pub fn any(self: Wakes, other: Wakes) bool {
         return @as(u8, @bitCast(self)) & @as(u8, @bitCast(other)) != 0;
@@ -191,8 +193,9 @@ pub const Sleep = struct {
 
     /// The sleepers about a box that listen for any of `wakes`, with their boxes. Whether every
     /// one was visited.
-    pub fn eachListening(self: *const Sleep, world: u32, query: Feet, wakes: Wakes, visitor: Visitor) bool {
-        if (self.countOf(self.kinds) == 0) return true;
+    pub fn eachListening(self: *const Sleep, world: u32, query: Feet, wakes: Wakes, kinds: Kinds, visitor: Visitor) bool {
+        const listening = self.kinds.only(kinds);
+        if (self.countOf(listening) == 0) return true;
         const Filter = struct {
             sleep: *const Sleep,
             wakes: Wakes,
@@ -204,13 +207,13 @@ pub const Sleep = struct {
             }
         };
         var filter: Filter = .{ .sleep = self, .wakes = wakes, .inner = visitor };
-        return self.places.space.eachDormant(world, query, self.kinds, .{ .context = &filter, .visit = Filter.visit });
+        return self.places.space.eachDormant(world, query, listening, .{ .context = &filter, .visit = Filter.visit });
     }
 
-    /// Wakes the sleepers about a box that listen for any of `wakes`, those `near` says it
-    /// reaches. `near` none takes every one.
-    pub fn wakeListening(self: *Sleep, world: u32, query: Feet, wakes: Wakes, near: ?Near) !void {
-        if (self.countOf(self.kinds) == 0) return;
+    /// Wakes the sleepers of some kinds about a box that listen for any of `wakes`, those `near`
+    /// says it reaches. `near` none takes every one.
+    pub fn wakeListening(self: *Sleep, world: u32, query: Feet, wakes: Wakes, kinds: Kinds, near: ?Near) !void {
+        if (self.countOf(self.kinds.only(kinds)) == 0) return;
         const Gather = struct {
             sleep: *Sleep,
             near: ?Near,
@@ -224,7 +227,7 @@ pub const Sleep = struct {
             }
         };
         var gather: Gather = .{ .sleep = self, .near = near };
-        _ = self.eachListening(world, query, wakes, .{ .context = &gather, .visit = Gather.visit });
+        _ = self.eachListening(world, query, wakes, kinds, .{ .context = &gather, .visit = Gather.visit });
         // Woken from the room due ones are gathered in, which nothing else holds between passes.
         @memcpy(self.woken[0..gather.count], self.due[0..gather.count]);
         try self.wake(self.woken[0..gather.count]);
@@ -330,7 +333,7 @@ test "sleepers are passed over until due or woken by what they listen for, and t
     try testing.expectEqualSlices(u32, slots[0..1], try passSlots(&places, &table, &buffer));
     // Only those listening for what changed are woken, and their kind hears of them.
     const all: Feet = .{ .low = .{ 0, 60, 0 }, .high = .{ 10, 70, 10 } };
-    try sleep.wakeListening(0, all, .{ .bodies = true }, null);
+    try sleep.wakeListening(0, all, .{ .bodies = true }, .all, null);
     try testing.expectEqualSlices(u32, slots[2..3], owner.woken[0..owner.woken_count]);
     try testing.expect(sleep.asleep(slots[1]) and !sleep.asleep(slots[2]));
     try testing.expectEqualSlices(u32, &.{ slots[0], slots[2] }, try passSlots(&places, &table, &buffer));
