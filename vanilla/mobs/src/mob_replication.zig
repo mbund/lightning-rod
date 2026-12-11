@@ -1,6 +1,8 @@
 //! Sends mobs to the players who track them, as vanilla's ChunkMap.TrackedEntity and
 //! ServerEntity do, through the shared entity sync: mobs say what they synchronize and what each
-//! is now, in the tick order, and an idle one only on the ticks its interval falls.
+//! is now. Only mobs with something to send are visited: those that took their full tick or were
+//! changed from outside it, those whose audience changed, those owed, and those whose interval
+//! falls, an idle one read from its idle group alone.
 
 const std = @import("std");
 const entities = @import("entities");
@@ -111,7 +113,8 @@ pub const MobReplication = struct {
         const traits = deps.mobs.traits(species);
         if (traits.definition.data.len > 2) return error.TooManySpeciesEntries;
         if (!self.started) {
-            self.sync = try .init(self.allocator, .{ .trace_sends = self.config.trace_sends }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .pool = &deps.mobs.deps.entities.pool }, .{
+            const directory = &deps.mobs.deps.entities.directory;
+            self.sync = try .init(self.allocator, .{ .trace_sends = self.config.trace_sends, .visits = true }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .pool = &deps.mobs.deps.entities.pool, .slots = directory.capacity(), .directory = directory }, .{
                 .kind = self,
                 .write_data = writeData,
                 .body = body,
@@ -125,7 +128,7 @@ pub const MobReplication = struct {
         }
         const first = deps.mobs.traits(@fromBackingInt(@intCast(0)));
         if (traits.update_interval != first.update_interval or traits.track_deltas != first.track_deltas) return error.MixedMobIntervals;
-        _ = try deps.tracking.register(.{ .kinds = .of(&.{traits.entity_type}) });
+        try self.sync.track(try deps.tracking.register(.{ .kinds = .of(&.{traits.entity_type}) }));
     }
 
     /// A running hash of every packet asked to be sent and whom to, when tests trace it.
@@ -143,13 +146,14 @@ pub const MobReplication = struct {
         // puff arrives before the removal.
         try self.holdEvents();
         try self.sync.begin();
-        // Every species sends at one interval, as init checked.
-        const idle_interval = mobs.traits(@fromBackingInt(@intCast(0))).update_interval;
+        for (mobs.replicated.values()) |slot| self.sync.mark(@intCast(slot));
+        mobs.replicated.clear();
         var changed = false;
-        // Mobs in the tick order's order, then the rest by id, so packets leave in that order.
-        const count = try mobs.collectOrder();
-        for (0..count) |at_order| {
-            const index = mobs.ordered.at(at_order).*;
+        const directory = &mobs.deps.entities.directory;
+        var visiting = try self.sync.collect();
+        while (visiting.next()) |index| {
+            // A slot let go since it was marked, or another kind's now.
+            if (mobs.slotOf(directory.entry(index).id) != index) continue;
             const mob_row = mobs.rows.ref(index);
             const state = mob_row.field("tracking");
             const change = tracking.changed(index);
@@ -157,8 +161,6 @@ pub const MobReplication = struct {
             // An idle mob that went through here once since it began idling changes nothing a viewer
             // sees but its head, nor do its viewers change, so it is sent from its idle group alone.
             if (change == null and state.idling and !state.fresh and !tracking.stale(index).any()) {
-                // Between send ticks there is nothing to look at.
-                if (self.sync.tick_count % idle_interval != state.send_phase) continue;
                 self.reading = .{ .idle = mob_row };
                 try self.sync.update(index, .{ .id = mob_row.field("entity").id, .data = null, .changed = false });
                 continue;
@@ -184,13 +186,11 @@ pub const MobReplication = struct {
         });
         mob.entity.has_impulse = false;
         mob.entity.hurt_marked = false;
-        const state = mobs.trackingOf(index);
-        if (state.idling) {
-            // From here its idle group alone sends it, on the ticks its count says.
-            state.fresh = false;
-            state.send_phase = @intCast(self.sync.started(index) % mobs.traits(@fromBackingInt(@intCast(0))).update_interval);
-        }
-        if (mob.entity.removed and !self.deps.tracking.known(index).any()) {
+        // From here an idle mob's idle group alone sends it, on its interval.
+        mobs.trackingOf(index).fresh = false;
+        if (mob.entity.removed) {
+            // Released once no client has it: until then it is visited again each tick.
+            if (self.deps.tracking.known(index).any()) return self.sync.mark(index);
             try self.sync.forget(index);
             try mobs.release(@intCast(index));
         }

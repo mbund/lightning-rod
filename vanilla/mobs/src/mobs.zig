@@ -201,8 +201,9 @@ pub const Mobs = struct {
     ignores_poison: [max_species]bool = @splat(false),
     /// Mobs in memory, by their directory slots.
     active: entities.pool.IndexSet,
-    /// Every mob's slot in the order replication sends them, as `collectOrder` last found.
-    ordered: entities.Array(u32),
+    /// Mobs whose replicated state may have changed since replication last looked: those that
+    /// took their full tick, those changed from outside it, and those removed.
+    replicated: lightning_rod.system.IndexSet,
     /// The classes of blocks, as the levels have them.
     blocks: *mob_blocks.MobBlocks,
     /// The species registered, by their Species.
@@ -328,7 +329,7 @@ pub const Mobs = struct {
             .extras = try .init(allocator, pool),
             .effect_store = try .init(allocator, pool),
             .effect_row = try allocator.create([mob_effects.max_row_bytes]u8),
-            .ordered = try .init(allocator, pool),
+            .replicated = try .init(allocator, deps.entities.directory.capacity()),
             .blocks = deps.levels.blocks,
             .windows = try allocator.alloc(KeptWindow, config.windows),
             .seeds = .init(config.seed ^ 0x73656564),
@@ -683,41 +684,6 @@ pub const Mobs = struct {
         return row;
     }
 
-    /// Every mob's slot into `ordered`: those in the tick order in its order, then the rest by id.
-    /// How many there are.
-    pub fn collectOrder(self: *Mobs) !usize {
-        const core = &self.rows.core;
-        var count: usize = 0;
-        for ([_]*const entities.Array(u32){ &core.ticking, &core.dormant }, 0..) |list, part| {
-            const first = count;
-            for (0..list.len) |at| {
-                const block = core.page(list.at(at).*);
-                for (0..entities.kind_table.Core.counter(block).*) |r| {
-                    const row: u32 = @intCast(r);
-                    if (!core.bit(block, core.layout.alive, row)) continue;
-                    try self.ordered.ensure(count + 1);
-                    self.ordered.at(count).* = core.slots(block)[row];
-                    count += 1;
-                }
-            }
-            if (part == 0) continue;
-            const ById = struct {
-                mobs: *Mobs,
-                fn id(sort: @This(), at: usize) u64 {
-                    return sort.mobs.deps.entities.directory.entry(sort.mobs.ordered.at(at).*).id;
-                }
-                pub fn lessThan(sort: @This(), a: usize, b: usize) bool {
-                    return sort.id(a) < sort.id(b);
-                }
-                pub fn swap(sort: @This(), a: usize, b: usize) void {
-                    std.mem.swap(u32, sort.mobs.ordered.at(a), sort.mobs.ordered.at(b));
-                }
-            };
-            std.sort.pdqContext(first, count, ById{ .mobs = self });
-        }
-        return count;
-    }
-
     /// How many slots there may be: one for every entity the directory may hold.
     pub fn slotCount(self: *const Mobs) usize {
         return self.deps.entities.directory.capacity();
@@ -760,6 +726,7 @@ pub const Mobs = struct {
     /// The mob stops idling, if it does: whatever changes it next, its full tick follows.
     fn stopIdling(self: *Mobs, index: u32) !void {
         self.trackingOf(index).idling = false;
+        self.replicated.insert(index);
     }
 
     /// What the mobs keep beside a mob's state, good until the tick's end.
@@ -780,6 +747,7 @@ pub const Mobs = struct {
     /// Wakes a resting mob in hand.
     fn rouseHeld(self: *Mobs, index: u32, mob: Mob) void {
         self.trackingOf(index).idling = false;
+        self.replicated.insert(index);
         mob.motion.resting = false;
     }
 
@@ -1090,6 +1058,7 @@ pub const Mobs = struct {
         // An awake mob reads the blocks around it many times over, so they are read once. A resting
         // one reads almost none.
         if (!mob.motion.resting) self.window_view = try self.windowOf(index, mob);
+        self.replicated.insert(index);
         {
             defer self.window_view = null;
             try mob_tick.tick(self, mob);
@@ -2387,6 +2356,7 @@ pub const Mobs = struct {
                 try self.save(&batch, index, &state);
                 mob.entity.unloaded = true;
                 mob.entity.removed = true;
+                self.replicated.insert(index);
                 try self.locate(index);
             }
             try batch.flush();
@@ -2673,9 +2643,8 @@ const Tracking = struct {
     species: Species = undefined,
     gaze_yaw: f32 = 0,
     /// Began idling since replication last sent the mob in full, which it does once to catch
-    /// anything that changed on the way in; then it sends on the ticks the phase says.
+    /// anything that changed on the way in; then its interval alone brings it back.
     fresh: bool = false,
-    send_phase: u8 = 0,
     column: ColumnTicks = .{},
     /// The domains revision as of which its column did not tick, so it waits unread.
     dormant_revision: u64 = std.math.maxInt(u64),
