@@ -1,17 +1,18 @@
 //! One kind's entities, a row each: the columns of a row side by side in blocks of the entities'
 //! pool, each block one page holding as many rows as fit, every field a column of its own.
 //!
-//! Two parts. The ticking part holds the entities in the tick order, in its sequence: its blocks
-//! are kept in that order and so are the rows in each, so going down the order goes down the
-//! columns. The dormant part holds entities that sleep long or whose column stopped ticking, in no
-//! order; nothing walks it.
+//! The blocks hold the rows in the tick order, by sequence, and so do the rows in each: going down
+//! the order goes down the columns. An entity asleep, paused or out of the order keeps its row
+//! where it stands, passed over, and one that was never in it stands at a place no member holds,
+//! drawn as the order draws its own.
 //!
 //! Where an entity stands in the order is its directory entry's: its sequence, and whether it is
-//! awake. The table follows. Nothing moves while a tick runs: an entity joining the order is
-//! appended last, one leaving is marked dead, one going dormant or coming back is noted.
-//! `maintain`, once at the end of the tick, applies all of it: each block with something to change
-//! is written out once, those coming back merged in at their sequences, and the directory told
-//! where every moved row went. A record's address holds until then.
+//! awake. The table follows. Nothing moves while a tick runs: an entity coming into memory is
+//! appended last, one going is marked dead, one placed again under another sequence is noted, and
+//! met at its new place from the list of those moving. `maintain`, once at the end of the tick,
+//! applies all of it: each block with something to change is written out once, those moving
+//! merged in at their sequences, and the directory told where every moved row went. A record's
+//! address holds until then.
 //!
 //! `Core` is the table without its row type, which the tick order walks; `Table(Row)` gives typed
 //! columns over it.
@@ -77,9 +78,9 @@ pub const Layout = struct {
     }
 };
 
-/// An entity coming back to the ticking part at the next `maintain`, at its sequence; the id
-/// tells it from a later entity in the slot.
-pub const Wake = struct { sequence: u64, id: Id, slot: u32 };
+/// An entity placed again under another sequence, met there by the pass and moved there at the
+/// next `maintain`; the id tells it from a later entity in the slot.
+pub const Move = struct { sequence: u64, id: Id, slot: u32 };
 
 /// Where a row lies.
 pub const Spot = struct { block: Page, row: u32 };
@@ -88,31 +89,31 @@ pub const Core = struct {
     pool: *Pool,
     directory: *Directory,
     layout: *const Layout,
-    /// The ticking part's blocks in sequence order, and the sequence of each one's first row.
-    ticking: Array(u32),
+    /// The blocks in sequence order, and the sequence of each one's first row.
+    blocks: Array(u32),
     firsts: Array(u64),
-    /// The dormant part's blocks, every one full but the last.
-    dormant: Array(u32),
-    /// Those coming back from the dormant part at the next `maintain`.
-    waking: Array(Wake),
-    waking_count: usize = 0,
+    /// Those placed again since the last `maintain`, for the pass to meet at their new places. One
+    /// placed again twice, or woken while moving, is listed again: the pass meets a place once.
+    moves: Array(Move),
+    move_count: usize = 0,
+    /// Where `maintain` holds the rows moving on their way to their new places.
+    staged: Array(u32),
     /// Whether anything waits for `maintain`.
     changed: bool = false,
-    /// Rows standing in the ticking part and in the dormant part.
-    ticking_rows: usize = 0,
-    dormant_rows: usize = 0,
+    /// Rows standing.
+    standing_rows: usize = 0,
     /// Where the tick order's pass is in this table.
     cursor: Cursor = .{},
 
-    /// The pass's place in the ticking part, and the next awake row there, if found yet; and how
-    /// far it is through those coming back, of which those from `waking_sorted` on are not yet
-    /// in sequence order.
+    /// The pass's place among the blocks, and the next awake row there, if found yet; and how far
+    /// it is through those moving, of which those from `moves_sorted` on are not yet in sequence
+    /// order.
     pub const Cursor = struct {
         block_at: usize = 0,
         row: u32 = 0,
         head: ?Head = null,
-        waking_at: usize = 0,
-        waking_sorted: usize = 0,
+        moves_at: usize = 0,
+        moves_sorted: usize = 0,
     };
 
     pub const Head = struct { sequence: u64, slot: u32, id: Id };
@@ -122,10 +123,10 @@ pub const Core = struct {
             .pool = pool,
             .directory = directory,
             .layout = layout,
-            .ticking = try .init(allocator, pool),
+            .blocks = try .init(allocator, pool),
             .firsts = try .init(allocator, pool),
-            .dormant = try .init(allocator, pool),
-            .waking = try .init(allocator, pool),
+            .moves = try .init(allocator, pool),
+            .staged = try .init(allocator, pool),
         };
     }
 
@@ -191,58 +192,42 @@ pub const Core = struct {
         }
     }
 
-    /// A row for an entity coming into memory, where its directory entry says it stands: last
-    /// in the ticking part if it is in the order and `dormant` is not asked for, else in the
-    /// dormant part. Its columns are the caller's to fill.
-    pub fn addRow(self: *Core, slot: u32, dormant: bool) !Spot {
+    /// A row for an entity coming into memory, last. One whose place in the order comes before the
+    /// last row's is met there from those moving, and moves there at `maintain`; one out of the
+    /// order stands at a place no member holds. Its columns are the caller's to fill.
+    pub fn addRow(self: *Core, slot: u32) !Spot {
         const entry = self.directory.entry(slot);
         assert(entry.block == none);
-        if (dormant or entry.paused or entry.sequence == 0) {
-            // Awake in the order, it comes back at its place at `maintain`.
-            const back = entry.sequence != 0 and entry.awake;
-            const at = try self.appendDormant(slot, entry.sequence, back);
-            if (back) try self.pushWaking(slot, entry.id, entry.sequence);
-            return at;
-        }
-        var number: u32 = if (self.ticking.len > 0) self.ticking.at(self.ticking.len - 1).* else none;
-        if (number != none) {
-            const block = self.page(number);
-            const count = counter(block).*;
-            // Joined before rows added since: it comes back at its place at `maintain`.
-            if (count > 0 and self.sequences(block)[count - 1] > entry.sequence) {
-                const at = try self.appendDormant(slot, entry.sequence, true);
-                try self.pushWaking(slot, entry.id, entry.sequence);
-                return at;
-            }
-            if (count == self.layout.rows) number = none;
-        }
-        if (number == none) {
-            number = try self.fresh();
-            errdefer self.pool.give(number);
-            try self.ticking.ensure(self.ticking.len + 1);
-            try self.firsts.ensure(self.firsts.len + 1);
-            self.ticking.at(self.ticking.len - 1).* = number;
-            self.firsts.at(self.firsts.len - 1).* = entry.sequence;
-        }
-        self.ticking_rows += 1;
-        return self.place(number, slot, entry.sequence, entry.awake, false);
-    }
-
-    fn appendDormant(self: *Core, slot: u32, sequence: u64, moving: bool) !Spot {
-        var number: u32 = if (self.dormant.len > 0) self.dormant.at(self.dormant.len - 1).* else none;
+        const in_place = entry.sequence == 0 or entry.sequence > self.lastSequence();
+        if (!in_place) try self.moves.ensure(self.move_count + 1);
+        const sequence = if (entry.sequence != 0 and in_place) entry.sequence else self.directory.drawSequence();
+        var number: u32 = if (self.blocks.len > 0) self.blocks.at(self.blocks.len - 1).* else none;
         if (number != none and counter(self.page(number)).* == self.layout.rows) number = none;
         if (number == none) {
             number = try self.fresh();
             errdefer self.pool.give(number);
-            _ = try self.dormant.append(number);
+            try self.blocks.ensure(self.blocks.len + 1);
+            try self.firsts.ensure(self.firsts.len + 1);
+            self.blocks.at(self.blocks.len - 1).* = number;
+            self.firsts.at(self.firsts.len - 1).* = sequence;
         }
-        self.dormant_rows += 1;
-        const at = self.place(number, slot, sequence, false, true);
-        self.setBit(at.block, self.layout.moving, at.row, moving);
+        self.standing_rows += 1;
+        const at = self.place(number, slot, sequence, entry.awake);
+        if (!in_place) {
+            self.setBit(at.block, self.layout.moving, at.row, true);
+            self.pushMove(slot, entry.id, entry.sequence);
+        }
         return at;
     }
 
-    fn place(self: *Core, number: u32, slot: u32, sequence: u64, awake: bool, dormant: bool) Spot {
+    /// The sequence of the last row, standing or not: every place after it is free.
+    fn lastSequence(self: *const Core) u64 {
+        if (self.blocks.len == 0) return 0;
+        const block = self.page(self.blocks.at(self.blocks.len - 1).*);
+        return self.sequences(block)[counter(block).* - 1];
+    }
+
+    fn place(self: *Core, number: u32, slot: u32, sequence: u64, awake: bool) Spot {
         const block = self.page(number);
         const row = counter(block).*;
         counter(block).* = row + 1;
@@ -254,14 +239,13 @@ pub const Core = struct {
         const entry = self.directory.entry(slot);
         entry.block = number;
         entry.row = @intCast(row);
-        entry.dormant = dormant;
         return .{ .block = block, .row = row };
     }
 
-    fn pushWaking(self: *Core, slot: u32, id: Id, sequence: u64) !void {
-        try self.waking.ensure(self.waking_count + 1);
-        self.waking.at(self.waking_count).* = .{ .sequence = sequence, .id = id, .slot = slot };
-        self.waking_count += 1;
+    /// Room made for it first.
+    fn pushMove(self: *Core, slot: u32, id: Id, sequence: u64) void {
+        self.moves.at(self.move_count).* = .{ .sequence = sequence, .id = id, .slot = slot };
+        self.move_count += 1;
         self.changed = true;
     }
 
@@ -273,115 +257,101 @@ pub const Core = struct {
         self.setBit(block, self.layout.alive, entry.row, false);
         self.setBit(block, self.layout.awake, entry.row, false);
         self.setBit(block, self.layout.moving, entry.row, false);
-        if (entry.dormant) self.dormant_rows -= 1 else self.ticking_rows -= 1;
+        self.standing_rows -= 1;
         entry.block = none;
         self.changed = true;
     }
 
-    /// The order says whether the entity is walked; for one in the ticking part, its bit.
+    /// The order says whether the entity is walked: its bit.
     pub fn showAwake(self: *Core, slot: u32) void {
         const entry = self.directory.entry(slot);
-        if (entry.block == none or entry.dormant) return;
+        if (entry.block == none) return;
         self.setBit(self.page(entry.block), self.layout.awake, entry.row, entry.awake);
     }
 
-    /// The entity sleeps long or left the order: its row goes to the dormant part at the next
-    /// `maintain`. One coming back this tick simply stays.
-    pub fn goDormant(self: *Core, slot: u32) void {
-        const entry = self.directory.entry(slot);
-        if (entry.block == none) return;
-        const block = self.page(entry.block);
-        if (entry.dormant) {
-            self.setBit(block, self.layout.moving, entry.row, false);
-            return;
-        }
-        self.setBit(block, self.layout.awake, entry.row, entry.awake);
-        self.setBit(block, self.layout.moving, entry.row, true);
-        self.changed = true;
-    }
-
-    /// The entity is in the order again, at its entry's sequence: a ticking row stays where it is
-    /// (or, joined again under a later sequence, moves at `maintain`), a dormant one comes back at
-    /// the next `maintain`. True if it is among those coming back.
+    /// The entity is in the order again, or awake again, at its entry's sequence: a row placed
+    /// again under another is met there by the pass from those moving, and moves there at the
+    /// next `maintain`. True if it moves.
     pub fn comeBack(self: *Core, slot: u32) !bool {
         const entry = self.directory.entry(slot);
         if (entry.block == none) return false;
         const block = self.page(entry.block);
-        if (!entry.dormant) {
-            const again = self.sequences(block)[entry.row] != entry.sequence;
-            self.setBit(block, self.layout.moving, entry.row, again);
-            if (again) self.changed = true;
-            self.setBit(block, self.layout.awake, entry.row, entry.awake);
-            return false;
-        }
-        if (self.bit(block, self.layout.moving, entry.row) and self.sequences(block)[entry.row] == entry.sequence) return true;
-        self.sequences(block)[entry.row] = entry.sequence;
+        self.setBit(block, self.layout.awake, entry.row, entry.awake);
+        if (self.sequences(block)[entry.row] == entry.sequence) return false;
+        try self.moves.ensure(self.move_count + 1);
         self.setBit(block, self.layout.moving, entry.row, true);
-        try self.pushWaking(slot, entry.id, entry.sequence);
+        self.pushMove(slot, entry.id, entry.sequence);
         return true;
     }
 
-    /// Whether an entity is in the dormant part.
-    pub fn isDormant(self: *const Core, slot: u32) bool {
-        return self.directory.entry(slot).dormant;
-    }
-
-    /// Once a tick, when nothing holds a row: the dead go, those going dormant move there, and
-    /// those coming back come among the ticking at their sequences. Each block with something to
-    /// change is written out once; the rest are not touched.
+    /// Once a tick, when nothing holds a row: the dead go, and those placed again come among the
+    /// rest at their sequences. Each block with something to change is written out once; the rest
+    /// are not touched.
     pub fn maintain(self: *Core) !void {
         self.cursor = .{};
         if (!self.changed) return;
         self.changed = false;
-        // Those going dormant: copied to the dormant part, their ticking rows dead. Those joined
-        // again under a later sequence come back at it.
-        for (0..self.ticking.len) |at| {
-            const block = self.page(self.ticking.at(at).*);
+        // Those placed again and still in the order: staged, their rows dead, and listed once each.
+        var inserts: usize = 0;
+        for (0..self.blocks.len) |at| {
+            const block = self.page(self.blocks.at(at).*);
             const count = counter(block).*;
             for (0..self.layout.words) |w| {
                 var moving = self.word(block, self.layout.moving, w).* & self.word(block, self.layout.alive, w).*;
                 while (moving != 0) : (moving &= moving - 1) {
                     const row: u32 = @intCast(w * 64 + @ctz(moving));
                     if (row >= count) break;
+                    self.setBit(block, self.layout.moving, row, false);
                     const slot = self.slots(block)[row];
                     const entry = self.directory.entry(slot);
-                    const again = entry.sequence != 0 and entry.sequence != self.sequences(block)[row];
-                    const to = try self.appendDormant(slot, if (again) entry.sequence else self.sequences(block)[row], again);
+                    // Out of the order again, it stays where it stands.
+                    if (entry.sequence == 0 or entry.sequence == self.sequences(block)[row]) continue;
+                    const to = try self.stage(slot, entry.sequence);
                     self.copyRow(block, row, to.block, to.row);
-                    if (again) try self.pushWaking(slot, entry.id, entry.sequence);
                     self.setBit(block, self.layout.alive, row, false);
-                    self.setBit(block, self.layout.moving, row, false);
-                    self.ticking_rows -= 1;
+                    // Every row moving was listed once at least.
+                    assert(inserts < self.move_count);
+                    self.moves.at(inserts).* = .{ .sequence = entry.sequence, .id = entry.id, .slot = slot };
+                    inserts += 1;
                 }
             }
         }
-        self.changed = false;
-        // Those coming back still standing and still coming, once each, by sequence.
-        var inserts: usize = 0;
-        for (0..self.waking_count) |at| {
-            const wake = self.waking.at(at).*;
-            const entry = self.directory.entry(wake.slot);
-            if (entry.id != wake.id or entry.block == none or !entry.dormant) continue;
-            const block = self.page(entry.block);
-            if (!self.bit(block, self.layout.moving, entry.row) or self.sequences(block)[entry.row] != wake.sequence) continue;
-            self.setBit(block, self.layout.moving, entry.row, false);
-            self.waking.at(inserts).* = wake;
-            inserts += 1;
+        self.move_count = inserts;
+        self.sortMovesFrom(0);
+        self.move_count = 0;
+        try self.rebuild(.{ .values = &self.moves, .start = 0, .end = inserts });
+        // Every row staged was taken in.
+        for (0..self.staged.len) |at| {
+            assert(!self.hasStanding(self.page(self.staged.at(at).*)));
+            self.pool.give(self.staged.at(at).*);
         }
-        self.waking_count = inserts;
-        self.sortWakingFrom(0);
-        self.waking_count = 0;
-        try self.rebuild(.{ .values = &self.waking, .start = 0, .end = inserts });
-        self.compactDormant();
+        self.staged.clear();
     }
 
-    pub fn wakeBefore(_: void, a: Wake, b: Wake) bool {
+    /// A row moving held apart while the blocks are written, with its new sequence.
+    fn stage(self: *Core, slot: u32, sequence: u64) !Spot {
+        var number: u32 = if (self.staged.len > 0) self.staged.at(self.staged.len - 1).* else none;
+        if (number != none and counter(self.page(number)).* == self.layout.rows) number = none;
+        if (number == none) {
+            number = try self.fresh();
+            errdefer self.pool.give(number);
+            _ = try self.staged.append(number);
+        }
+        return self.place(number, slot, sequence, self.directory.entry(slot).awake);
+    }
+
+    fn hasStanding(self: *const Core, block: Page) bool {
+        for (0..self.layout.words) |w| if (self.word(block, self.layout.alive, w).* != 0) return true;
+        return false;
+    }
+
+    pub fn moveBefore(_: void, a: Move, b: Move) bool {
         return a.sequence < b.sequence;
     }
 
-    /// Some of those coming back, by sequence, where they lie in the pool.
+    /// Some of those moving, by sequence, where they lie in the pool.
     const Inserts = struct {
-        values: *const Array(Wake),
+        values: *const Array(Move),
         start: usize,
         end: usize,
 
@@ -389,7 +359,7 @@ pub const Core = struct {
             return self.end - self.start;
         }
 
-        fn at(self: Inserts, index: usize) Wake {
+        fn at(self: Inserts, index: usize) Move {
             return self.values.at(self.start + index).*;
         }
 
@@ -398,13 +368,13 @@ pub const Core = struct {
         }
     };
 
-    /// The ticking part again: each block with dead rows or some coming back into its range
-    /// written once to fresh blocks in its place, those with nothing to change left alone.
+    /// The blocks again: each with dead rows or some moving into its range written once to fresh
+    /// blocks in its place, those with nothing to change left alone.
     fn rebuild(self: *Core, inserts: Inserts) !void {
         var at: usize = 0;
         var next_insert: usize = 0;
-        while (at < self.ticking.len) {
-            const block = self.page(self.ticking.at(at).*);
+        while (at < self.blocks.len) {
+            const block = self.page(self.blocks.at(at).*);
             // Those whose place is in this block: before the next block's first row.
             const ending = self.insertsBefore(inserts, next_insert, at + 1);
             const mine = inserts.part(next_insert, ending);
@@ -414,42 +384,42 @@ pub const Core = struct {
                 continue;
             }
             at = try self.rewrite(at, mine);
-            // A thin block written takes in the next if both fit in one and none of those coming
-            // back belong between the next's rows.
-            if (at < self.ticking.len) {
-                const thin = self.page(self.ticking.at(at - 1).*);
-                const next = self.page(self.ticking.at(at).*);
+            // A thin block written takes in the next if both fit in one and none of those moving
+            // belong between the next's rows.
+            if (at < self.blocks.len) {
+                const thin = self.page(self.blocks.at(at - 1).*);
+                const next = self.page(self.blocks.at(at).*);
                 const theirs = self.insertsBefore(inserts, next_insert, at + 1) - next_insert;
                 if (theirs == 0 and counter(thin).* < self.layout.rows / 2 and counter(thin).* + self.standing(next) <= self.layout.rows) {
-                    self.mergeInto(self.ticking.at(at - 1).*, next);
+                    self.mergeInto(self.blocks.at(at - 1).*, next);
                     at += 1;
                 }
             }
         }
-        // Those coming back with no block at all.
+        // Those moving past every block.
         for (next_insert..inserts.len()) |index| try self.moveIn(inserts.at(index).slot);
         // Blocks left empty go back, and every block's first sequence is set again.
         var kept: usize = 0;
-        for (0..self.ticking.len) |index| {
-            const number = self.ticking.at(index).*;
+        for (0..self.blocks.len) |index| {
+            const number = self.blocks.at(index).*;
             if (counter(self.page(number)).* == 0) {
                 self.pool.give(number);
                 continue;
             }
-            self.ticking.at(kept).* = number;
+            self.blocks.at(kept).* = number;
             self.firsts.at(kept).* = self.sequences(self.page(number))[0];
             kept += 1;
         }
-        while (self.ticking.len > kept) {
-            self.ticking.pop();
+        while (self.blocks.len > kept) {
+            self.blocks.pop();
             self.firsts.pop();
         }
     }
 
-    /// Where those coming back from `from` on stop belonging before block `at`: those placed
+    /// Where those moving from `from` on stop belonging before block `at`: those placed
     /// before its first row, all of them past the last block.
     fn insertsBefore(self: *const Core, inserts: Inserts, from: usize, at: usize) usize {
-        const end: u64 = if (at < self.ticking.len) self.firsts.at(at).* else std.math.maxInt(u64);
+        const end: u64 = if (at < self.blocks.len) self.firsts.at(at).* else std.math.maxInt(u64);
         var ending = from;
         while (ending < inserts.len() and inserts.at(ending).sequence < end) ending += 1;
         return ending;
@@ -475,23 +445,23 @@ pub const Core = struct {
         for (0..counter(from).*) |r| {
             const row: u32 = @intCast(r);
             if (!self.bit(from, self.layout.alive, row)) continue;
-            const to = self.place(target, self.slots(from)[row], self.sequences(from)[row], self.bit(from, self.layout.awake, row), false);
+            const to = self.place(target, self.slots(from)[row], self.sequences(from)[row], self.bit(from, self.layout.awake, row));
             self.copyRow(from, row, to.block, to.row);
         }
         counter(from).* = 0;
         for (0..self.layout.words) |w| self.word(from, self.layout.alive, w).* = 0;
     }
 
-    /// One block's standing rows merged with those coming back placed in it, by sequence,
+    /// One block's standing rows merged with those moving placed in it, by sequence,
     /// written to fresh blocks taking its place; the block given back. The position after the
     /// last written.
     fn rewrite(self: *Core, at: usize, inserts: Inserts) !usize {
-        const old_number = self.ticking.at(at).*;
+        const old_number = self.blocks.at(at).*;
         const old = self.page(old_number);
         const count = counter(old).*;
         var position = at;
         var target: u32 = try self.fresh();
-        self.ticking.at(position).* = target;
+        self.blocks.at(position).* = target;
         var row: u32 = 0;
         var from_insert: usize = 0;
         while (true) {
@@ -506,11 +476,11 @@ pub const Core = struct {
                 try self.insertBlock(position, target);
             }
             if (have_insert and (!have_row or inserts.at(from_insert).sequence < self.sequences(old)[row])) {
-                const wake = inserts.at(from_insert);
+                const move = inserts.at(from_insert);
                 from_insert += 1;
-                self.takeIn(target, wake.slot);
+                self.takeIn(target, move.slot);
             } else {
-                const to = self.place(target, self.slots(old)[row], self.sequences(old)[row], self.bit(old, self.layout.awake, row), false);
+                const to = self.place(target, self.slots(old)[row], self.sequences(old)[row], self.bit(old, self.layout.awake, row));
                 self.copyRow(old, row, to.block, to.row);
                 row += 1;
             }
@@ -519,125 +489,67 @@ pub const Core = struct {
         return position + 1;
     }
 
-    /// A dormant row coming back, written into a ticking block.
+    /// A row moving, written from where it was staged into a block.
     fn takeIn(self: *Core, target: u32, slot: u32) void {
         const entry = self.directory.entry(slot);
         const source = self.page(entry.block);
         const source_row: u32 = entry.row;
         const sequence = self.sequences(source)[source_row];
         self.setBit(source, self.layout.alive, source_row, false);
-        self.setBit(source, self.layout.moving, source_row, false);
-        self.dormant_rows -= 1;
-        const to = self.place(target, slot, sequence, entry.awake, false);
+        const to = self.place(target, slot, sequence, entry.awake);
         self.copyRow(source, source_row, to.block, to.row);
-        self.ticking_rows += 1;
     }
 
-    /// A block put in the ticking part at a position, those from it on moved along.
+    /// A block put among the blocks at a position, those from it on moved along.
     fn insertBlock(self: *Core, position: usize, number: u32) !void {
-        try self.ticking.ensure(self.ticking.len + 1);
+        try self.blocks.ensure(self.blocks.len + 1);
         try self.firsts.ensure(self.firsts.len + 1);
-        var index = self.ticking.len - 1;
+        var index = self.blocks.len - 1;
         while (index > position) : (index -= 1) {
-            self.ticking.at(index).* = self.ticking.at(index - 1).*;
+            self.blocks.at(index).* = self.blocks.at(index - 1).*;
             self.firsts.at(index).* = self.firsts.at(index - 1).*;
         }
-        self.ticking.at(position).* = number;
+        self.blocks.at(position).* = number;
     }
 
-    /// One coming back whose place is after every ticking row.
+    /// One moving whose place is after every row.
     fn moveIn(self: *Core, slot: u32) !void {
-        var number: u32 = if (self.ticking.len > 0) self.ticking.at(self.ticking.len - 1).* else none;
+        var number: u32 = if (self.blocks.len > 0) self.blocks.at(self.blocks.len - 1).* else none;
         if (number != none and counter(self.page(number)).* == self.layout.rows) number = none;
         if (number == none) {
             number = try self.fresh();
             errdefer self.pool.give(number);
-            try self.ticking.ensure(self.ticking.len + 1);
+            try self.blocks.ensure(self.blocks.len + 1);
             try self.firsts.ensure(self.firsts.len + 1);
-            self.ticking.at(self.ticking.len - 1).* = number;
+            self.blocks.at(self.blocks.len - 1).* = number;
         }
         self.takeIn(number, slot);
     }
 
-    /// The dormant part without its dead: each hole, from the front, filled with the last row
-    /// standing; blocks left empty at the end given back.
-    fn compactDormant(self: *Core) void {
-        var at: usize = 0;
-        while (at < self.dormant.len) : (at += 1) {
-            const block = self.page(self.dormant.at(at).*);
-            var row: u32 = 0;
-            while (row < counter(block).*) : (row += 1) {
-                if (self.bit(block, self.layout.alive, row)) continue;
-                if (!self.fillFromLast(at, row)) {
-                    // Nothing stands after the hole.
-                    counter(block).* = row;
-                    break;
-                }
-            }
-        }
-        while (self.dormant.len > 0 and counter(self.page(self.dormant.at(self.dormant.len - 1).*)).* == 0) {
-            self.pool.give(self.dormant.at(self.dormant.len - 1).*);
-            self.dormant.pop();
-        }
-    }
-
-    /// The last dormant row standing moved into a hole; false if none stands after the hole.
-    fn fillFromLast(self: *Core, hole_at: usize, hole: u32) bool {
-        const hole_number = self.dormant.at(hole_at).*;
-        const hole_block = self.page(hole_number);
-        while (self.dormant.len > hole_at) {
-            const last_at = self.dormant.len - 1;
-            const last = self.page(self.dormant.at(last_at).*);
-            while (counter(last).* > 0) {
-                const row = counter(last).* - 1;
-                if (last_at == hole_at and row <= hole) return false;
-                counter(last).* = row;
-                if (!self.bit(last, self.layout.alive, row)) continue;
-                const slot = self.slots(last)[row];
-                self.slots(hole_block)[hole] = slot;
-                self.sequences(hole_block)[hole] = self.sequences(last)[row];
-                self.setBit(hole_block, self.layout.alive, hole, true);
-                self.setBit(hole_block, self.layout.awake, hole, false);
-                self.setBit(hole_block, self.layout.moving, hole, self.bit(last, self.layout.moving, row));
-                self.copyRow(last, row, hole_block, hole);
-                self.setBit(last, self.layout.alive, row, false);
-                self.setBit(last, self.layout.moving, row, false);
-                const entry = self.directory.entry(slot);
-                entry.block = hole_number;
-                entry.row = @intCast(hole);
-                return true;
-            }
-            if (last_at == hole_at) return false;
-            self.pool.give(self.dormant.at(last_at).*);
-            self.dormant.pop();
-        }
-        return false;
-    }
-
-    fn sortWakingFrom(self: *Core, from: usize) void {
-        if (self.waking.run(from, self.waking_count)) |pending| return std.sort.pdq(Wake, pending, {}, wakeBefore);
+    fn sortMovesFrom(self: *Core, from: usize) void {
+        if (self.moves.run(from, self.move_count)) |pending| return std.sort.pdq(Move, pending, {}, moveBefore);
         const Sort = struct {
-            values: *Array(Wake),
+            values: *Array(Move),
             pub fn lessThan(sort: @This(), a: usize, b: usize) bool {
                 return sort.values.at(a).sequence < sort.values.at(b).sequence;
             }
             pub fn swap(sort: @This(), a: usize, b: usize) void {
-                std.mem.swap(Wake, sort.values.at(a), sort.values.at(b));
+                std.mem.swap(Move, sort.values.at(a), sort.values.at(b));
             }
         };
-        std.sort.pdqContext(from, self.waking_count, Sort{ .values = &self.waking });
+        std.sort.pdqContext(from, self.move_count, Sort{ .values = &self.moves });
     }
 
-    /// The pass begins at the first row and the first of those coming back.
+    /// The pass begins at the first row and the first of those moving.
     pub fn beginPass(self: *Core) void {
         self.cursor = .{};
     }
 
-    /// The next awake row standing in the ticking part at or after the cursor.
+    /// The next awake row standing at or after the cursor.
     pub fn head(self: *Core) ?Head {
         if (self.cursor.head) |found| return found;
-        while (self.cursor.block_at < self.ticking.len) {
-            const block = self.page(self.ticking.at(self.cursor.block_at).*);
+        while (self.cursor.block_at < self.blocks.len) {
+            const block = self.page(self.blocks.at(self.cursor.block_at).*);
             const count = counter(block).*;
             while (self.cursor.row < count) {
                 const w = self.cursor.row / 64;
@@ -666,70 +578,66 @@ pub const Core = struct {
         self.cursor.row += 1;
     }
 
-    /// The next of those coming back, by sequence, not yet met by the pass.
-    pub fn wakingHead(self: *Core) ?Wake {
-        if (self.cursor.waking_sorted < self.waking_count) {
-            self.sortWakingFrom(self.cursor.waking_at);
-            self.cursor.waking_sorted = self.waking_count;
+    /// The next of those moving, by sequence, not yet met by the pass.
+    pub fn movingHead(self: *Core) ?Move {
+        if (self.cursor.moves_sorted < self.move_count) {
+            self.sortMovesFrom(self.cursor.moves_at);
+            self.cursor.moves_sorted = self.move_count;
         }
-        if (self.cursor.waking_at >= self.waking_count) return null;
-        return self.waking.at(self.cursor.waking_at).*;
+        if (self.cursor.moves_at >= self.move_count) return null;
+        return self.moves.at(self.cursor.moves_at).*;
     }
 
-    pub fn takeWakingHead(self: *Core) void {
-        self.cursor.waking_at += 1;
+    pub fn takeMovingHead(self: *Core) void {
+        self.cursor.moves_at += 1;
     }
 
-    /// An entity in the ticking part woke during the pass: if the cursor looked past it, it goes
-    /// back to it.
+    /// An entity at its place woke during the pass: if the cursor looked past it, it goes back
+    /// to it.
     pub fn rewind(self: *Core, slot: u32) void {
         const entry = self.directory.entry(slot);
-        if (entry.block == none or entry.dormant) return;
+        if (entry.block == none) return;
         const sequence = self.sequences(self.page(entry.block))[entry.row];
         if (self.cursor.head) |found| if (found.sequence <= sequence) return;
         // The block holding it: the last whose first row comes no later.
         var low: usize = 0;
-        var high: usize = self.ticking.len;
+        var high: usize = self.blocks.len;
         while (high - low > 1) {
             const middle = (low + high) / 2;
             if (self.firsts.at(middle).* <= sequence) low = middle else high = middle;
         }
-        assert(self.ticking.at(low).* == entry.block);
+        assert(self.blocks.at(low).* == entry.block);
         if (self.cursor.head == null and (low > self.cursor.block_at or (low == self.cursor.block_at and entry.row >= self.cursor.row))) return;
         self.cursor.block_at = low;
         self.cursor.row = entry.row;
         self.cursor.head = null;
     }
 
-    /// Every standing entity's slot, ticking or dormant, into `output`.
+    /// Every standing entity's slot into `output`.
     pub fn slotsInto(self: *const Core, output: []u32) []u32 {
         var found: usize = 0;
-        for ([_]*const Array(u32){ &self.ticking, &self.dormant }) |list| {
-            for (0..list.len) |at| {
-                const block = self.page(list.at(at).*);
-                for (0..counter(block).*) |r| {
-                    const row: u32 = @intCast(r);
-                    if (!self.bit(block, self.layout.alive, row)) continue;
-                    output[found] = self.slots(block)[row];
-                    found += 1;
-                }
+        for (0..self.blocks.len) |at| {
+            const block = self.page(self.blocks.at(at).*);
+            for (0..counter(block).*) |r| {
+                const row: u32 = @intCast(r);
+                if (!self.bit(block, self.layout.alive, row)) continue;
+                output[found] = self.slots(block)[row];
+                found += 1;
             }
         }
         return output[0..found];
     }
 
-    /// Every standing entity's id, ticking or dormant, sorted, into `output`.
+    /// Every standing entity's id, sorted, into `output`.
     pub fn idsInto(self: *const Core, output: []u64) []u64 {
         var found: usize = 0;
-        for ([_]*const Array(u32){ &self.ticking, &self.dormant }) |list| {
-            for (0..list.len) |at| {
-                const block = self.page(list.at(at).*);
-                for (0..counter(block).*) |r| {
-                    const row: u32 = @intCast(r);
-                    if (!self.bit(block, self.layout.alive, row)) continue;
-                    output[found] = self.directory.entry(self.slots(block)[row]).id;
-                    found += 1;
-                }
+        for (0..self.blocks.len) |at| {
+            const block = self.page(self.blocks.at(at).*);
+            for (0..counter(block).*) |r| {
+                const row: u32 = @intCast(r);
+                if (!self.bit(block, self.layout.alive, row)) continue;
+                output[found] = self.directory.entry(self.slots(block)[row]).id;
+                found += 1;
             }
         }
         std.sort.pdq(u64, output[0..found], {}, std.sort.asc(u64));
@@ -738,27 +646,25 @@ pub const Core = struct {
 
     /// Everything goes: the rows' entries told so, and the entries left for the caller to let go.
     pub fn clear(self: *Core) void {
-        for ([_]*Array(u32){ &self.ticking, &self.dormant }) |list| {
-            for (0..list.len) |at| {
-                const block = self.page(list.at(at).*);
-                for (0..counter(block).*) |r| {
-                    const row: u32 = @intCast(r);
-                    if (self.bit(block, self.layout.alive, row)) self.directory.entry(self.slots(block)[row]).block = none;
-                }
-                self.pool.give(list.at(at).*);
+        assert(self.staged.len == 0);
+        for (0..self.blocks.len) |at| {
+            const block = self.page(self.blocks.at(at).*);
+            for (0..counter(block).*) |r| {
+                const row: u32 = @intCast(r);
+                if (self.bit(block, self.layout.alive, row)) self.directory.entry(self.slots(block)[row]).block = none;
             }
-            list.clear();
+            self.pool.give(self.blocks.at(at).*);
         }
+        self.blocks.clear();
         self.firsts.clear();
-        self.waking_count = 0;
+        self.move_count = 0;
         self.changed = false;
-        self.ticking_rows = 0;
-        self.dormant_rows = 0;
+        self.standing_rows = 0;
         self.cursor = .{};
     }
 
     pub fn standingCount(self: *const Core) usize {
-        return self.ticking_rows + self.dormant_rows;
+        return self.standing_rows;
     }
 };
 
@@ -811,10 +717,9 @@ pub fn Table(comptime Row: type) type {
             return .{ .block = at.block, .row = at.row };
         }
 
-        /// An entity's row, where its directory entry says it stands; `dormant` puts it in the
-        /// dormant part whatever the order says.
-        pub fn add(self: *Self, slot: u32, value: Row, dormant: bool) !void {
-            const at = try self.core.addRow(slot, dormant);
+        /// An entity's row, last, as `Core.addRow` places it.
+        pub fn add(self: *Self, slot: u32, value: Row) !void {
+            const at = try self.core.addRow(slot);
             (Ref{ .block = at.block, .row = at.row }).set(value);
         }
 
@@ -840,10 +745,6 @@ pub fn Table(comptime Row: type) type {
 
         pub fn standingCount(self: *const Self) usize {
             return self.core.standingCount();
-        }
-
-        pub fn isDormant(self: *const Self, slot: u32) bool {
-            return self.core.isDormant(slot);
         }
     };
 }

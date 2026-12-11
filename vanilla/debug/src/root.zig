@@ -1,7 +1,7 @@
 //! Debugging views of the work the server spares. `/debug sleep` shows the player who asks it,
 //! every few ticks, a particle over each entity near them that sleeps, where it is now, by how it
-//! sleeps: green resting, sparks along a path, as a flying arrow is, blue either of those with its
-//! row dormant, orange a mob at rest, white a mob idling in the herd. Asked again, it stops.
+//! sleeps: green resting, sparks along a path, as a flying arrow is, orange a mob at rest, white a
+//! mob idling in the herd. Asked again, it stops.
 
 const std = @import("std");
 const commands = @import("commands");
@@ -68,7 +68,7 @@ pub const SleepDebug = struct {
         if (self.watching_count == self.watching.len) return error.TooManyWatching;
         self.watching[self.watching_count] = context.sender;
         self.watching_count += 1;
-        context.reply("Showing sleeping entities: green resting, sparks along a path, blue dormant, orange a resting mob, white an idle mob");
+        context.reply("Showing sleeping entities: green resting, sparks along a path, orange a resting mob, white an idle mob");
     }
 
     pub fn tick(self: *SleepDebug) !void {
@@ -112,7 +112,7 @@ pub const SleepDebug = struct {
                 asleep.failed = err;
                 return false;
             }) orelse return true;
-            const particle: Particle = if (debug.deps.entities.directory.entry(slot).dormant) .soul_fire_flame else if (sleeping.restingUntil(slot) == null) .enchanted_hit else .happy_villager;
+            const particle: Particle = if (sleeping.restingUntil(slot) == null) .enchanted_hit else .happy_villager;
             debug.show(asleep.player, particle, placed.entry);
             return true;
         }

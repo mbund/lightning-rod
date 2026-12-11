@@ -110,15 +110,13 @@ pub const Sleep = struct {
 
     /// The entity in a slot sleeps from the end of the turn it just had, or sleeps on as one met
     /// when due: its turns are passed over until `until`, the largest tick for good, unless what
-    /// `wakes` names wakes it first. It keeps its place. Its row stays among the ticking unless it
-    /// rests for good: passing over an asleep row costs under an instruction a tick, and a row's
-    /// trip to the dormant part and back about 14,000 (measured 2026-12-11), which no rest short
-    /// of about 17,000 ticks repays, and vanilla's longest, an item's despawn, is 6,000.
+    /// `wakes` names wakes it first. It keeps its place, and its row where it stands: passing over
+    /// an asleep row costs under an instruction a tick (measured 2026-12-11).
     pub fn rest(self: *Sleep, slot: u32, until: u64, wakes: Wakes) !void {
         const sleeper = self.sleeperOf(slot);
         try self.places.space.rest(slot, sleeper.now(sleeper.context), until);
         self.wakes[slot] = wakes;
-        if (until == std.math.maxInt(u64)) self.places.order.sleepLongSlot(slot) else self.places.order.sleepSlot(slot);
+        self.places.order.sleepSlot(slot);
     }
 
     /// The entity in a slot sleeps along a path its kind can replay, from the end of the turn
@@ -353,7 +351,7 @@ test "sleepers are passed over until due or woken by what they listen for, and t
     for (&slots, [_]space_module.Id{ 1, 2, 3 }, [_][3]f64{ .{ 1, 64, 1 }, .{ 3, 64, 1 }, .{ 5, 64, 1 } }) |*slot, entity, position| {
         slot.* = try directory.add(entity, shape.kind);
         try places.insert(entity, 0, position, shape);
-        try table.add(slot.*, .{ .value = 0 }, false);
+        try table.add(slot.*, .{ .value = 0 });
         _ = try places.order.join(entity);
     }
     var buffer: [8]u32 = undefined;

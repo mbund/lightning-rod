@@ -229,7 +229,7 @@ test "entities join in their columns' order, keep their place while passed over,
     for ([_]Id{ 1, 2, 3 }, [_][3]f64{ .{ 1, 70, 1 }, .{ 1, 3, 1 }, .{ 17, 64, 1 } }) |entity, position| {
         const slot = try directory.add(entity, item.kind);
         try places.insert(entity, 0, position, item);
-        try table.add(slot, .{ .value = 0 }, false);
+        try table.add(slot, .{ .value = 0 });
     }
     var buffer: [8]Id = undefined;
     try testing.expectEqualSlices(Id, &.{}, try passIds(&places, &table, &buffer));
@@ -263,7 +263,7 @@ test "entities join in their columns' order, keep their place while passed over,
     places.arriving = true;
     const slot = try directory.add(4, item.kind);
     try places.insert(4, 0, .{ 3, 0, 3 }, item);
-    try table.add(slot, .{ .value = 0 }, false);
+    try table.add(slot, .{ .value = 0 });
     places.arriving = false;
     try testing.expectEqual(null, places.order.sequenceOf(4));
     reach.columns[0] = .simulated;

@@ -93,7 +93,7 @@ pub fn BodyTable(comptime Extra: type) type {
             errdefer self.entities.leave(slot);
             try self.entities.places.insert(entity, body.world, body.position, shape);
             errdefer self.entities.places.remove(entity);
-            try self.table.add(slot, .{ .body = body, .extra = value }, false);
+            try self.table.add(slot, .{ .body = body, .extra = value });
         }
 
         /// The entity's body goes, its record staying, as a gone entity's does until forgotten.

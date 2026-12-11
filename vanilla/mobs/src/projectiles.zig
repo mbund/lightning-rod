@@ -2819,8 +2819,8 @@ fn along(from: [3]f64, to: [3]f64, fraction: f64) [3]f64 {
     return .{ from[0] + (to[0] - from[0]) * fraction, from[1] + (to[1] - from[1]) * fraction, from[2] + (to[2] - from[2]) * fraction };
 }
 
-/// Projectiles' records: a row each in the arrows' table, in the tick order's sequence, those
-/// parked or frozen in its dormant part. Read and written through the directory by id.
+/// Projectiles' records: a row each in the arrows' table, in the tick order's sequence. Read and
+/// written through the directory by id.
 const Records = struct {
     entities: *entities.Entities,
     table: Table,
@@ -2875,7 +2875,7 @@ const Records = struct {
         const slot = try self.entities.enter(entity, kind);
         errdefer self.entities.leave(slot);
         _ = try self.entities.places.order.joinSlot(slot);
-        try self.table.add(slot, .{ .record = value }, false);
+        try self.table.add(slot, .{ .record = value });
     }
 
     fn remove(self: *Records, entity: u64) void {

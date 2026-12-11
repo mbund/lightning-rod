@@ -19,11 +19,9 @@ pub const none = std.math.maxInt(u32);
 pub const Entry = struct {
     id: Id = 0,
     kind: u32 = 0,
-    /// Where its row lies in its kind's table: the block's page and the row in it, and whether
-    /// the table's dormant part holds it rather than the part that ticks.
+    /// Where its row lies in its kind's table: the block's page and the row in it.
     block: u32 = none,
     row: u16 = 0,
-    dormant: bool = false,
     /// Its place in the tick order, 0 while out of it, and whether the order walks it.
     sequence: u64 = 0,
     awake: bool = false,
@@ -55,6 +53,9 @@ pub const Handle = struct {
 
 pub const Directory = struct {
     entries: pool_module.Array(Entry),
+    /// The next place in the tick order: the order gives one to each entity joining it, and a
+    /// table to each row of one out of it, so every table's rows keep the order's.
+    next_sequence: u64 = 1,
     /// Slots let go, oldest first.
     free_head: u32 = none,
     free_tail: u32 = none,
@@ -62,6 +63,11 @@ pub const Directory = struct {
     ids: Ids,
     /// Entities in memory at most.
     room: usize,
+
+    pub fn drawSequence(self: *Directory) u64 {
+        defer self.next_sequence += 1;
+        return self.next_sequence;
+    }
 
     pub fn init(allocator: std.mem.Allocator, pool: *pool_module.Pool, room: usize) !Directory {
         if (room == 0 or room >= std.math.maxInt(i32)) return error.InvalidConfiguration;

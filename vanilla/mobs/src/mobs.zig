@@ -596,8 +596,8 @@ pub const Mobs = struct {
         // A mob's slot is its directory slot.
         const index = try held.enter(created.entity.id, self.traits(created.entity.species).entity_type);
         errdefer held.leave(index);
-        // Dormant until placed: the tick order gives it its place in `locate`.
-        try self.rows.add(index, rowOf(created), true);
+        // Out of the order until placed: the tick order gives it its place in `locate`.
+        try self.rows.add(index, rowOf(created));
         errdefer self.rows.remove(index);
         try self.extras.write(self.rows.ref(index).field("extras"), created.rare);
         try self.active.insert(index);
@@ -947,7 +947,7 @@ pub const Mobs = struct {
     fn idleRun(self: *Mobs, entries: []const entities.order.Entry, ticking: *TickingMemo) ?Table.Ref {
         const directory = &self.deps.entities.directory;
         const first = directory.entry(entries[0].slot);
-        if (first.block == entities.directory.none or first.dormant or @as(usize, first.row) + entries.len > Table.rows) return null;
+        if (first.block == entities.directory.none or @as(usize, first.row) + entries.len > Table.rows) return null;
         const block = self.rows.core.page(first.block);
         const trackings = Table.columnOf(block, "tracking");
         const motions = Table.columnOf(block, "motion");
