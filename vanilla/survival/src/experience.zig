@@ -285,12 +285,20 @@ pub const Experience = struct {
             stored.orb = held.orb;
             stored.dirty = true;
         }
-        if (held.body) |body| if (held.was) |was| if (!std.meta.eql(body, was)) {
-            const kept = self.deps.entities.body(held.slot) orelse return error.UnknownExperienceOrb;
-            kept.* = body;
-            stored.dirty = true;
-            try self.places.move(held.slot, body.world, body.position);
-        };
+        try self.placeBody(held);
+    }
+
+    /// Where an orb in hand moved goes to its body and its place, for those ticking after it to
+    /// find it there, as they would one ticked alone.
+    fn placeBody(self: *Experience, held: *Held) !void {
+        const body = held.body orelse return;
+        const was = held.was orelse return;
+        if (std.meta.eql(body, was)) return;
+        const kept = self.deps.entities.body(held.slot) orelse return error.UnknownExperienceOrb;
+        kept.* = body;
+        self.orbs.ptr(held.slot).dirty = true;
+        try self.places.move(held.slot, body.world, body.position);
+        held.was = body;
     }
 
     /// An orb as it is, for tests and for whoever looks at one at a time.
@@ -667,7 +675,10 @@ pub const Experience = struct {
         var settled: usize = 0;
         defer for (held[settled..run.len]) |*orb| self.settle(orb) catch self.deps.storage.fail();
         var still: [batch_max]?ItemPhysics.Rest = @splat(null);
-        for (held[0..run.len], still[0..run.len]) |*orb, *lying| lying.* = try self.tickOne(orb, held[0..run.len]);
+        for (held[0..run.len], still[0..run.len]) |*orb, *lying| {
+            lying.* = try self.tickOne(orb, held[0..run.len]);
+            try self.placeBody(orb);
+        }
         for (held[0..run.len]) |*orb| {
             try self.settle(orb);
             settled += 1;
