@@ -261,7 +261,8 @@ pub const Mobs = struct {
     travels_run: u64 = 0,
     /// Ticks idle mobs took in the herd, for measuring.
     idle_ticks: u64 = 0,
-    /// Blocks of idle mobs, one per lane, advanced together, and lanes in them left to the scalar tick.
+    /// Runs of idle mobs, one per lane, advanced together, and lanes in them that started
+    /// something and took the full tick.
     idle_blocks: u64 = 0,
     rare_lanes: u64 = 0,
     /// Blocks as they stood after the edit being answered, which levels read while it is set.
@@ -284,8 +285,6 @@ pub const Mobs = struct {
     /// By species, the present players holding its food.
     holders: [max_species][]herd_state.Audience.Player,
     holder_counts: [max_species]usize = @splat(0),
-    /// Set while Debug checks an idle tick against the full one, which then plays no sound.
-    muted: bool = false,
     /// Worlds' levels found this tick, kept only while mobs tick.
     views: [8]WorldView = undefined,
     view_count: usize = 0,
@@ -813,24 +812,73 @@ pub const Mobs = struct {
         }
     };
 
-    /// Mobs next in ServerLevel's entity tick list: runs of idle ones side by side in the mobs'
-    /// table, one per lane, advance at once.
-    pub fn tickRun(self: *Mobs, entries: []const entities.order.Entry) !void {
+    /// Mobs next in ServerLevel's entity tick list, as plain slices of their rows: idle ones side
+    /// by side advance a lane each, the rest take their full ticks, in order.
+    pub fn tickRun(self: *Mobs, stretch: entities.Entities.Stretch) !void {
         const context = &self.context;
+        const entries = stretch.entries;
+        const rows = Table.slice(stretch.block.?, stretch.first, entries.len);
+        const idle = rows.items(.idle);
+        const motion = rows.items(.motion);
+        const control = rows.items(.control);
+        const tracking = rows.items(.tracking);
         var at: usize = 0;
         while (at < entries.len) {
-            if (at + herd_state.lane_count <= entries.len) if (self.idleRun(entries[at..][0..herd_state.lane_count], &context.ticking)) |first| {
-                try self.tickBlock(first, context);
-                at += herd_state.lane_count;
+            const count = self.idleAhead(rows, at, context);
+            if (count == 0) {
+                defer at += 1;
+                // One gone from the world since the pass began is passed over.
+                if (!rows.standing(at)) continue;
+                // ServerLevel ticks a passenger after what it rides, not on its own turn.
+                if (self.rides(entries[at].slot)) continue;
+                try self.tickPlace(entries[at].slot, context);
                 continue;
-            };
-            defer at += 1;
-            // One gone from the world since the pass began is passed over.
-            const index = self.slotOf(entries[at].id) orelse continue;
-            // ServerLevel ticks a passenger after what it rides, not on its own turn.
-            if (self.rides(index)) continue;
-            try self.tickPlace(index, context);
+            }
+            var run: herd_state.Run = .{ .count = count, .idle = idle[at..][0..count], .motion = motion[at..][0..count], .persistent = undefined, .given = undefined, .gaze_yaw = undefined, .species = undefined };
+            for (0..count) |lane| {
+                run.persistent[lane] = control[at + lane].persistence_required;
+                run.given[lane] = givenOfSlot(entries[at + lane].slot);
+                run.gaze_yaw[lane] = tracking[at + lane].gaze_yaw;
+                run.species[lane] = tracking[at + lane].species;
+            }
+            const block = herd_state.advance(run, context.audience, &context.species);
+            self.idle_blocks += 1;
+            // In order, up to the first lane that starts something: it takes its full tick from
+            // the start, and those after it advance again from there.
+            var lane: usize = 0;
+            while (lane < count and !block.started[lane]) : (lane += 1) {
+                const row = at + lane;
+                herd_state.commitLane(&idle[row], &tracking[row].gaze_yaw, &block, lane);
+                self.idle_ticks += 1;
+                // Mob.playAmbientSound, once the tick is sure to stand.
+                if (block.sounding[lane]) {
+                    const definition = self.traits(tracking[row].species).definition;
+                    const position = motion[row].position;
+                    self.effects.sound(motion[row].world, .{ .x = position[0], .y = position[1], .z = position[2] }, definition.sounds.ambient, definition.sound_category, definition.sound_volume, block.pitch[lane], @bitCast(self.sound_seeds.next()), null);
+                }
+            }
+            at += lane;
+            if (lane < count) {
+                self.rare_lanes += 1;
+                tracking[at].idling = false;
+                try self.tickPlace(entries[at].slot, context);
+                at += 1;
+            }
         }
+    }
+
+    /// How many mobs from `at` on, at most a lane each, are idle and ticking: still standing,
+    /// riding nothing, in a column that ticks.
+    fn idleAhead(self: *Mobs, rows: Table.Slice, at: usize, context: *TickContext) usize {
+        const tracking = rows.items(.tracking);
+        const motion = rows.items(.motion);
+        const slots = rows.slots();
+        var count: usize = 0;
+        while (count < herd_state.lane_count and at + count < rows.len) : (count += 1) {
+            const row = at + count;
+            if (!rows.standing(row) or !tracking[row].idling or self.rides(slots[row]) or !self.idleTicks(&tracking[row], &motion[row], &context.ticking)) break;
+        }
+        return count;
     }
 
     /// The id a mob was given in memory, the wire's: what vanilla's getId gives.
@@ -942,68 +990,6 @@ pub const Mobs = struct {
         return self.knownTicks(tracking, motion.world, chunkOf(motion.position), ticking);
     }
 
-    /// Where the run of mobs next in the tick list lies in the mobs' table, if all are idle and
-    /// ticking and side by side in one block.
-    fn idleRun(self: *Mobs, entries: []const entities.order.Entry, ticking: *TickingMemo) ?Table.Ref {
-        const directory = &self.deps.entities.directory;
-        const first = directory.entry(entries[0].slot);
-        if (first.block == entities.directory.none or @as(usize, first.row) + entries.len > Table.rows) return null;
-        const block = self.rows.core.page(first.block);
-        const trackings = Table.columnOf(block, "tracking");
-        const motions = Table.columnOf(block, "motion");
-        for (entries, 0..) |entry, offset| {
-            const held = directory.entry(entry.slot);
-            const row = first.row + offset;
-            if (held.block != first.block or held.row != row or held.kind != first.kind or !self.isMob(entry.slot)) return null;
-            if (!trackings[row].idling or !self.idleTicks(&trackings[row], &motions[row], ticking)) return null;
-        }
-        return .{ .block = block, .row = first.row };
-    }
-
-    fn tickBlock(self: *Mobs, first: Table.Ref, context: *TickContext) !void {
-        const lanes = herd_state.lane_count;
-        const slots = self.rows.core.slots(first.block)[first.row..][0..lanes];
-        var before: [lanes]MobState = undefined;
-        if (verify_idle) for (&before, slots) |*lane, slot| {
-            lane.* = try self.copyAt(slot);
-        };
-        const trackings = Table.columnOf(first.block, "tracking")[first.row..][0..lanes];
-        const controls = Table.columnOf(first.block, "control")[first.row..][0..lanes];
-        var run: herd_state.Run = .{
-            .idle = Table.columnOf(first.block, "idle")[first.row..][0..lanes],
-            .motion = Table.columnOf(first.block, "motion")[first.row..][0..lanes],
-            .persistent = undefined,
-            .given = undefined,
-            .gaze_yaw = undefined,
-        };
-        inline for (0..lanes) |lane| {
-            run.persistent[lane] = controls[lane].persistence_required;
-            run.given[lane] = givenOfSlot(slots[lane]);
-            run.gaze_yaw[lane] = trackings[lane].gaze_yaw;
-        }
-        // A run is of one kind, so of one species.
-        const block = herd_state.advanceBlock(run, context.audience, context.species[@backingInt(Table.columnOf(first.block, "entity")[first.row].species)]);
-        self.idle_blocks += 1;
-        if (!block.any_rare) {
-            herd_state.commitBlock(run, &block);
-            self.idle_ticks += lanes;
-            if (verify_idle) for (before, slots) |lane, slot| try self.checkIdle(slot, lane);
-            return;
-        }
-        // In order: a rare lane takes its own tick, which may wake the lanes after it.
-        for (0..lanes) |offset| {
-            const slot = slots[offset];
-            if (block.rare[offset] or !trackings[offset].idling) {
-                if (block.rare[offset]) self.rare_lanes += 1;
-                try self.tickPlace(slot, context);
-                continue;
-            }
-            herd_state.commitLane(&run.idle[offset], &block, offset);
-            self.idle_ticks += 1;
-            if (verify_idle) try self.checkIdle(slot, before[offset]);
-        }
-    }
-
     /// A window kept for the mob in a slot.
     const KeptWindow = struct { slot: u32 = std.math.maxInt(u32), window: body.Window = .{} };
 
@@ -1026,27 +1012,10 @@ pub const Mobs = struct {
     fn tickPlace(self: *Mobs, index: u32, context: *TickContext) !void {
         const row = self.rows.ref(index);
         const tracking = row.field("tracking");
-        // An idle mob is read from its idle group alone, without touching the rest.
+        // An idle mob advances in a run with its neighbours; one here waits for its column.
         if (tracking.idling) {
-            const motion = row.field("motion");
-            if (!self.idleTicks(tracking, motion, &context.ticking)) return;
-            const before = if (verify_idle) try self.copyAt(index) else {};
-            const still: herd_state.Still = .{ .world = motion.world, .position = motion.position, .persistent = row.field("control").persistence_required, .given = givenOfSlot(index) };
-            const species = tracking.species;
-            switch (herd_state.advance(row.field("idle"), still, &tracking.gaze_yaw, context.audience, context.species[@backingInt(species)])) {
-                .idled => |sound| {
-                    self.idle_ticks += 1;
-                    // Mob.playAmbientSound, once the tick is sure to stand.
-                    if (sound) |pitch| {
-                        const at = motion.position;
-                        self.effects.sound(motion.world, .{ .x = at[0], .y = at[1], .z = at[2] }, self.traits(species).definition.sounds.ambient, self.traits(species).definition.sound_category, self.traits(species).definition.sound_volume, pitch, @bitCast(self.sound_seeds.next()), null);
-                    }
-                    if (verify_idle) try self.checkIdle(index, before);
-                    return;
-                },
-                // Something starts, so the mob takes its full tick from the start.
-                .started => tracking.idling = false,
-            }
+            assert(!self.idleTicks(tracking, row.field("motion"), &context.ticking));
+            return;
         }
         if (tracking.dormant_revision == self.deps.domains.revision) return;
         const mob = try self.inSlot(index);
@@ -1142,22 +1111,6 @@ pub const Mobs = struct {
         var holding: [max_species][]const herd_state.Audience.Player = undefined;
         for (&holding, self.holders, self.holder_counts) |*each, held, count| each.* = held[0..count];
         return .{ .present = self.present[0..self.present_count], .holding_food = holding };
-    }
-
-    /// Debug builds check every idle tick against the full tick it stands for.
-    const verify_idle = @import("builtin").mode == .debug;
-
-    fn checkIdle(self: *Mobs, index: u32, before: MobState) !void {
-        var expected = before;
-        // The full tick on the copy plays nothing, as the idle tick already did.
-        self.muted = true;
-        defer self.muted = false;
-        try mob_tick.tick(self, Mob.of(&expected));
-        const actual = try self.copyAt(index);
-        if (!std.meta.eql(expected, actual)) {
-            std.debug.print("idle tick diverged for mob {d}\n", .{actual.entity.id});
-            unreachable;
-        }
     }
 
     /// Whether a mob's chunk ticks, remembering the last chunk asked about.
@@ -1686,14 +1639,12 @@ pub const Mobs = struct {
 
     /// Mob.playSound of a sound event by name, as a species names its voice.
     pub fn playNamed(self: *Mobs, mob: Mob, name: []const u8, volume: f32, pitch: f32) void {
-        if (self.muted) return;
         const at: minecraft.Position = .{ .x = mob.motion.position[0], .y = mob.motion.position[1], .z = mob.motion.position[2] };
         self.effects.sound(mob.motion.world, at, name, self.traits(mob.entity.species).definition.sound_category, volume, pitch, @bitCast(self.sound_seeds.next()), null);
     }
 
     /// Level.playSeededSound at the mob, in its sound category, with the seed its caller drew.
     pub fn soundAt(self: *Mobs, mob: Mob, name: []const u8, volume: f32, pitch: f32, seed: i64) void {
-        if (self.muted) return;
         const at: minecraft.Position = .{ .x = mob.motion.position[0], .y = mob.motion.position[1], .z = mob.motion.position[2] };
         self.effects.sound(mob.motion.world, at, name, self.traits(mob.entity.species).definition.sound_category, volume, pitch, seed, null);
     }

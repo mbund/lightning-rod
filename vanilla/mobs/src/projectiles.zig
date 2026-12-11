@@ -1162,7 +1162,8 @@ pub const Projectiles = struct {
 
     /// The flying next in the tick order, sleepers waking this tick among them, held as one
     /// batch: nothing one does changes another's flight.
-    pub fn tickRun(self: *Projectiles, run: []const entities.order.Entry) !void {
+    pub fn tickRun(self: *Projectiles, stretch: entities.Entities.Stretch) !void {
+        const run = stretch.entries;
         assert(self.active and run.len <= batch_max);
         var ids: [batch_max]u64 = undefined;
         var slots: [batch_max]u32 = undefined;

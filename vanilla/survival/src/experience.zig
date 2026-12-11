@@ -666,7 +666,8 @@ pub const Experience = struct {
     }
 
     /// Orbs next in the tick order, held together as they tick, as a merge may take another.
-    pub fn tickRun(self: *Experience, run: []const entities.order.Entry) !void {
+    pub fn tickRun(self: *Experience, stretch: entities.Entities.Stretch) !void {
+        const run = stretch.entries;
         errdefer self.deps.storage.fail();
         var batch: [batch_max]entities.Id = undefined;
         for (run, batch[0..run.len]) |entry, *entity| entity.* = entry.id;

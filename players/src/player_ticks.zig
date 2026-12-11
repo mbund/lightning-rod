@@ -74,8 +74,8 @@ pub const PlayerTicks = struct {
     }
 
     /// Players met in the entity order, each its turn whole.
-    pub fn tickRun(self: *PlayerTicks, run: []const entities.order.Entry) !void {
-        for (run) |entry| {
+    pub fn tickRun(self: *PlayerTicks, stretch: entities.Entities.Stretch) !void {
+        for (stretch.entries) |entry| {
             const slot = Players.playerOfEntity(entry.id);
             self.taken[self.taken_count] = slot;
             self.taken_count += 1;

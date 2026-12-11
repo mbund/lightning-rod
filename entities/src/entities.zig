@@ -216,7 +216,17 @@ pub const Entities = struct {
     /// Entities a run hands its ticker at most.
     pub const run_max = 64;
 
-    /// What ticks entities of some kinds: made ready before the pass, handed each run of
+    /// Entities next in the tick order whose rows lie side by side in one block of their kinds'
+    /// table, from `first`: each column of the rows a plain slice, as `KindTable.slice` gives
+    /// them, and the places the pass met them at, one entry each. Kinds without a table, as
+    /// players, have no block.
+    pub const Stretch = struct {
+        block: ?kind_table.Page,
+        first: u32,
+        entries: []const order.Entry,
+    };
+
+    /// What ticks entities of some kinds: made ready before the pass, handed each stretch of
     /// them that comes next in the order, and done after it.
     pub const Ticker = struct {
         kinds: Kinds,
@@ -225,7 +235,7 @@ pub const Entities = struct {
         batch: usize,
         context: *anyopaque,
         prepare: *const fn (*anyopaque) anyerror!void,
-        run: *const fn (*anyopaque, []const order.Entry) anyerror!void,
+        run: *const fn (*anyopaque, Stretch) anyerror!void,
         finish: *const fn (*anyopaque) anyerror!void,
 
         pub fn init(comptime Context: type, context: *Context, kinds: Kinds, batch: usize) Ticker {
@@ -234,8 +244,8 @@ pub const Entities = struct {
                 fn prepare(raw: *anyopaque) anyerror!void {
                     return Context.prepareTick(@ptrCast(@alignCast(raw)));
                 }
-                fn run(raw: *anyopaque, entries: []const order.Entry) anyerror!void {
-                    return Context.tickRun(@ptrCast(@alignCast(raw)), entries);
+                fn run(raw: *anyopaque, stretch: Stretch) anyerror!void {
+                    return Context.tickRun(@ptrCast(@alignCast(raw)), stretch);
                 }
                 fn finish(raw: *anyopaque) anyerror!void {
                     return Context.finishTick(@ptrCast(@alignCast(raw)));
@@ -365,14 +375,41 @@ pub const Entities = struct {
                 run[count] = next;
                 count += 1;
             }
-            try ticker.run(ticker.context, run[0..count]);
+            try self.runStretches(ticker, run[0..count]);
             // Sleepers the run woke whose places it had passed take their turns now, in order,
             // before whatever comes after the run.
             while (tick_order.takeLate()) |late| {
                 const late_at = self.ticker_of[late.kind];
                 if (late_at == no_ticker) continue;
-                try self.tickers[late_at].run(self.tickers[late_at].context, &.{late});
+                try self.runStretches(&self.tickers[late_at], &.{late});
             }
+        }
+    }
+
+    /// A run handed to its ticker a stretch at a time: those side by side at their places in one
+    /// block together, one met at a place it is moving to alone. Rows move only between ticks, so
+    /// where each lies holds while the run ticks.
+    fn runStretches(self: *Entities, ticker: *const Ticker, entries: []const order.Entry) !void {
+        // A ticker's kinds all have tables or none do.
+        if (self.places.order.cores[entries[0].kind] == null) return ticker.run(ticker.context, .{ .block = null, .first = 0, .entries = entries });
+        var start: usize = 0;
+        while (start < entries.len) {
+            const head = self.directory.entry(entries[start].slot);
+            // Every member the pass meets has its row, in its kind's table.
+            assert(head.block != directory.none);
+            const core = self.places.order.cores[head.kind].?;
+            const block = self.pool.bytes(head.block);
+            const sequences = core.sequences(block);
+            var end = start + 1;
+            if (sequences[head.row] == entries[start].sequence) {
+                while (end < entries.len) : (end += 1) {
+                    const next = self.directory.entry(entries[end].slot);
+                    if (next.block != head.block or next.row != head.row + (end - start) or sequences[next.row] != entries[end].sequence) break;
+                }
+            }
+            self.places.order.beginStretch(entries[start].sequence - 1);
+            try ticker.run(ticker.context, .{ .block = block, .first = head.row, .entries = entries[start..end] });
+            start = end;
         }
     }
 

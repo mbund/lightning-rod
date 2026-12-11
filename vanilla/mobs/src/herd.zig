@@ -1,10 +1,10 @@
 //! Idle mobs' ticks. An idle mob rests (Mob.resting), runs at most the look around goal, follows
 //! no path and is grown, calm and whole (see `idle`). Its whole vanilla tick is then counters,
-//! random draws and its head and body turning toward a fixed point, which `advance` computes over
-//! its `Idle` group alone. Runs of idle mobs side by side in the mobs' table, as the tick order
-//! has them, advance together over their rows with `advanceBlock`. A draw that would start
-//! something, a sound or a goal, or a player holding food nearby, sends the mob back to its full
-//! tick from the start, as if it had never been idle.
+//! random draws, its ambient sound, and its head and body turning toward a point, which `advance`
+//! computes over its `Idle` group alone. Idle mobs side by side in the mobs' table, as the tick
+//! order has them, advance a lane each, however few: a short run is only a mask. A draw that
+//! would start a goal, or a player holding food nearby, sends the mob back to its full tick from
+//! the start, as if it had never been idle.
 
 const std = @import("std");
 const mob_state = @import("mob.zig");
@@ -12,7 +12,7 @@ const species_data = @import("species.zig");
 const JavaRandom = @import("vanilla_bodies").java_random.JavaRandom;
 const ai = @import("ai.zig");
 const mth = @import("vanilla_bodies").mth;
-const mob_tick = @import("mob_tick.zig");
+const lanes = @import("vanilla_bodies").lanes;
 const Mobs = @import("mobs.zig").Mobs;
 
 const Mob = mob_state.Mob;
@@ -20,6 +20,13 @@ const Idle = mob_state.Idle;
 const Motion = mob_state.Motion;
 const assert = std.debug.assert;
 const species_count = mob_state.max_species;
+
+pub const lane_count = lanes.count;
+const U64 = lanes.U64;
+const I32 = lanes.I32;
+const F32 = lanes.F32;
+const F64 = lanes.F64;
+const Mask = lanes.Mask;
 
 /// Whether a resting mob's tick is only counters, draws and turning: no goal but the look
 /// around runs, nothing hurts, and the look control's pitch stays level.
@@ -116,157 +123,24 @@ pub const Species = struct {
     }
 };
 
-/// An idle tick that stays idle, with the pitch of the ambient sound it plays, if it does.
-pub const Outcome = union(enum) {
-    idled: ?f32,
-    /// Something started that only the full tick does, so the place is left as it was.
-    started,
-};
-
-/// What an idle tick reads of a mob besides its `Idle` group, none of which it changes.
-pub const Still = struct {
-    world: u32,
-    position: [3]f64,
-    persistent: bool,
+/// Idle mobs side by side in the mobs' table, a lane each, the first `count` lanes of them: their
+/// `Idle` groups, and what an idle tick reads besides, none of which it changes.
+pub const Run = struct {
+    count: usize,
+    idle: []const Idle,
+    motion: []const Motion,
+    persistent: [lane_count]bool,
     /// Mob.getId, whose low bit picks the goal selector's tick parity.
-    given: i32,
+    given: [lane_count]i32,
+    /// Each mob's kept `gazeYaw`.
+    gaze_yaw: [lane_count]f32,
+    species: [lane_count]mob_state.Species,
 };
 
-/// One idle tick for a mob: Mob.checkDespawn, then Mob.tick as mob_tick.zig runs it for an
-/// idle mob. Commits only when it stays idle; `gaze_yaw` is the mob's kept `gazeYaw`.
-pub fn advance(hot: *Idle, still: Still, gaze_yaw: *f32, audience: Audience, species: Species) Outcome {
-    var random = hot.random;
-    var tick_count = hot.tick_count;
-    var ambient = hot.ambient_sound_time;
-    var no_action = hot.no_action_time;
-    var calm_down = hot.tempt_calm_down;
-    var gazing = hot.running == species.lookAroundBit();
-    var look_around_time = hot.look_around.time;
-    var cooldown = hot.look_cooldown;
-    var gaze = gaze_yaw.*;
-    const position = still.position;
-    const world = still.world;
-    // Mob.checkDespawn: an animal never despawns, but the draw happens after 600 idle ticks.
-    if (still.persistent) {
-        no_action = 0;
-    } else if (audience.nearestSquared(world, position)) |nearest| {
-        const near = 32 * 32;
-        if (no_action > 600 and random.nextIntBounded(800) == 0 and nearest > near) {
-            // Animal.removeWhenFarAway is false.
-        } else if (nearest < near) {
-            no_action = 0;
-        }
-    }
-    tick_count += 1;
-    // Mob.baseTick: the ambient sound, its pitch Mob.getVoicePitch for a grown mob.
-    var sound: ?f32 = null;
-    const roll = random.nextIntBounded(1000);
-    const time = ambient;
-    ambient += 1;
-    if (roll < time) {
-        ambient = -species.ambient_interval;
-        sound = (random.nextFloat() - random.nextFloat()) * 0.2 + 1.0;
-    }
-    // Mob.serverAiStep.
-    no_action += 1;
-    var started_gazing = false;
-    var look_vector = hot.look_around.relative;
-    const parity = @rem(tick_count +% still.given, 2);
-    if (!(parity != 0 and tick_count > 1)) {
-        // GoalSelector.tick: the look around stops when its time runs out, then each goal not
-        // running may start.
-        if (gazing and !(look_around_time >= 0)) gazing = false;
-        if (calm_down > 0) {
-            calm_down -= 1;
-        } else if (audience.temptsNear(species.which, world, position, species.tempt_range)) {
-            return .started;
-        }
-        // The species' own goal, as EatBlockGoal.canUse: its roll first, which starts it on a zero.
-        if (species.own_roll) |bound| if (random.nextIntBounded(bound) == 0) return .started;
-        if (no_action < 100 and random.nextIntBounded(60) == 0) return .started;
-        // LookAtPlayerGoal: on its roll it looks for a player within 6 blocks, measured from the
-        // mob, and starts only for one it sees.
-        if (!(random.nextFloat() >= 0.02) and audience.within(world, position, 6.0)) return .started;
-        // RandomLookAroundGoal.
-        if (!gazing and random.nextFloat() < 0.02) {
-            const angle = (std.math.pi * 2.0) * random.nextDouble();
-            look_vector = .{ @cos(angle), @sin(angle) };
-            look_around_time = 20 + random.nextIntBounded(20);
-            gazing = true;
-            started_gazing = true;
-        }
-    }
-    // RandomLookAroundGoal.tick, which runs every tick, and LookControl.setLookAt.
-    if (gazing) {
-        look_around_time -= 1;
-        cooldown = 2;
-        if (started_gazing) {
-            const wanted: [3]f64 = .{ position[0] + look_vector[0], position[1] + species.eye_height, position[2] + look_vector[1] };
-            hot.look_wanted = wanted;
-            hot.look_max_yaw = ai.head_rotation_speed;
-            hot.look_max_pitch = ai.max_head_pitch;
-            gaze = ai.lookYawAt(wanted, position) orelse std.math.nan(f32);
-        }
-    }
-    // LookControl.tick. The pitch stays level, as `idle` and a look around both ensure.
-    var head = hot.head_yaw;
-    const body = hot.body_yaw;
-    if (cooldown > 0) {
-        cooldown -= 1;
-        if (!std.math.isNan(gaze)) head = mth.rotateTowards(head, gaze, hot.look_max_yaw);
-    } else {
-        head = mth.rotateTowards(head, body, 10);
-    }
-    // BodyRotationControl, for a mob that stood still.
-    var turn: mob_tick.Turn = .{ .body = body, .last_stable = hot.last_stable_head_yaw, .stable_time = hot.head_stable_time };
-    mob_tick.turnStill(head, &turn);
-    hot.random = random;
-    hot.tick_count = tick_count;
-    hot.ambient_sound_time = ambient;
-    hot.no_action_time = no_action;
-    hot.tempt_calm_down = calm_down;
-    hot.navigation_tick += 1;
-    setGazing(hot, gazing, species.look_around);
-    hot.look_around = .{ .relative = look_vector, .time = look_around_time };
-    hot.look_cooldown = cooldown;
-    gaze_yaw.* = gaze;
-    // Entity.baseTick keeps last tick's angles before anything turns.
-    hot.old_head_yaw = hot.head_yaw;
-    hot.old_body_yaw = body;
-    hot.head_yaw = head;
-    hot.body_yaw = turn.body;
-    hot.last_stable_head_yaw = turn.last_stable;
-    hot.head_stable_time = turn.stable_time;
-    // AgeableMob.aiStep: a grown mob's breeding cooldown runs down, and it stays grown.
-    if (hot.age > 0) hot.age -= 1;
-    return .{ .idled = sound };
-}
-
-/// The look around runs or not, holding the move and look flags while it does.
-fn setGazing(hot: *Idle, gazing: bool, look_around: u4) void {
-    hot.running = if (gazing) @as(u16, 1) << look_around else 0;
-    hot.move_owner = if (gazing) look_around else null;
-    hot.look_owner = if (gazing) look_around else null;
-}
-
-// Lanes at once: as many 32-bit values as the target's vectors hold, the wider ones taking two.
-
-pub const lane_count = std.simd.suggestVectorLength(f32) orelse 1;
-const U64 = @Vector(lane_count, u64);
-const I32 = @Vector(lane_count, i32);
-const F32 = @Vector(lane_count, f32);
-const F64 = @Vector(lane_count, f64);
-const Mask = @Vector(lane_count, bool);
-
-const none: Mask = @splat(false);
-
-/// What `advanceBlock` found for a run of mobs, one per lane, kept until each lane is committed.
+/// What `advance` found for a run, a lane each, kept until each lane is committed.
 pub const Block = struct {
-    /// Lanes that met something rare and take `advance` instead.
-    rare: [lane_count]bool,
-    any_rare: bool,
-    /// The priority of the run's species' look around.
-    look_around: u4,
+    /// Lanes where something starts that only the full tick does: they are left as they were.
+    started: [lane_count]bool,
     seed: [lane_count]u64,
     tick_count: [lane_count]i32,
     ambient_sound_time: [lane_count]i32,
@@ -279,123 +153,127 @@ pub const Block = struct {
     body_yaw: [lane_count]f32,
     last_stable_head_yaw: [lane_count]f32,
     head_stable_time: [lane_count]i32,
-};
-
-fn lcg(seed: U64) U64 {
-    return (seed *% @as(U64, @splat(0x5DEECE66D)) +% @as(U64, @splat(11))) & @as(U64, @splat((1 << 48) - 1));
-}
-
-/// JavaRandom.next for the lanes that draw, which alone move their seed.
-fn draw(seed: *U64, drawing: Mask, comptime bits: u6) I32 {
-    const advanced = lcg(seed.*);
-    seed.* = @select(u64, drawing, advanced, seed.*);
-    const shifted: @Vector(lane_count, u32) = @truncate(advanced >> @splat(48 - @as(u7, bits)));
-    return @bitCast(shifted);
-}
-
-/// JavaRandom.nextIntBounded for a bound that is no power of two. A lane whose draw vanilla would
-/// draw again is rare.
-fn boundedInt(seed: *U64, drawing: Mask, comptime bound: i32, rare: *Mask) I32 {
-    const bits = draw(seed, drawing, 31);
-    const value = @rem(bits, @as(I32, @splat(bound)));
-    const accepted = (bits -% value +% @as(I32, @splat(bound - 1))) >= @as(I32, @splat(0));
-    rare.* = rare.* | (drawing & !accepted);
-    return value;
-}
-
-/// JavaRandom.nextIntBounded for a bound known only now, as a species gives it.
-fn boundedIntOf(seed: *U64, drawing: Mask, bound: i32, rare: *Mask) I32 {
-    assert(bound > 0);
-    const bits = draw(seed, drawing, 31);
-    if (bound & (bound - 1) == 0) {
-        const wide: @Vector(lane_count, i64) = bits;
-        return @intCast((wide * @as(@Vector(lane_count, i64), @splat(bound))) >> @splat(31));
-    }
-    const value = @rem(bits, @as(I32, @splat(bound)));
-    const accepted = (bits -% value +% @as(I32, @splat(bound - 1))) >= @as(I32, @splat(0));
-    rare.* = rare.* | (drawing & !accepted);
-    return value;
-}
-
-fn nextFloat(seed: *U64, drawing: Mask) F32 {
-    return @as(F32, @floatFromInt(draw(seed, drawing, 24))) * @as(F32, @splat(5.9604645e-8));
-}
-
-/// mth.wrapDegrees, with mth.remainder360 up to 720. A lane that needs more is rare.
-fn wrapDegrees(value: F32, rare: *Mask) F32 {
-    const size = @abs(value);
-    rare.* = rare.* | (size >= @as(F32, @splat(720.0)));
-    const turn: F32 = @splat(360.0);
-    const reduced = @select(f32, value > @as(F32, @splat(0)), value - turn, value + turn);
-    const zero: F32 = @splat(0);
-    const signed_zero = @select(f32, value < zero, @as(F32, @splat(-0.0)), zero);
-    const remainder = @select(f32, reduced == zero, signed_zero, reduced);
-    var wrapped = @select(f32, size < turn, value, remainder);
-    wrapped = @select(f32, wrapped >= @as(F32, @splat(180.0)), wrapped - @as(F32, @splat(360.0)), wrapped);
-    wrapped = @select(f32, wrapped < @as(F32, @splat(-180.0)), wrapped + @as(F32, @splat(360.0)), wrapped);
-    return wrapped;
-}
-
-fn clamp(value: F32, minimum: F32, maximum: F32) F32 {
-    return @select(f32, value < minimum, minimum, @min(value, maximum));
-}
-
-fn rotateTowards(angle: F32, target: F32, limit: F32, rare: *Mask) F32 {
-    return angle + clamp(wrapDegrees(target - angle, rare), -limit, limit);
-}
-
-fn rotateIfNecessary(angle: F32, target: F32, limit: F32, rare: *Mask) F32 {
-    return target - clamp(wrapDegrees(target - angle, rare), -limit, limit);
-}
-
-/// A run of idle mobs side by side in the mobs' table, one per lane: each group's rows from the
-/// run's first.
-pub const Run = struct {
-    idle: *[lane_count]Idle,
-    motion: *const [lane_count]Motion,
-    persistent: [lane_count]bool,
-    given: [lane_count]i32,
+    /// Where the ambient sound plays, and Mob.getVoicePitch for a grown mob.
+    sounding: [lane_count]bool,
+    pitch: [lane_count]f32,
+    /// Where the look around began: the way it looks, the point the look control turns toward
+    /// and the yaw toward it.
+    began_gazing: [lane_count]bool,
+    look_vector: [lane_count][2]f64,
+    look_wanted: [lane_count][3]f64,
     gaze_yaw: [lane_count]f32,
+    look_around: [lane_count]u4,
 };
 
-/// One field of every lane's row.
-fn gather(comptime T: type, rows: anytype, comptime field: []const u8) @Vector(lane_count, T) {
-    var values: @Vector(lane_count, T) = undefined;
-    inline for (0..lane_count) |lane| values[lane] = @field(rows[lane], field);
+/// A lane's value of each row, the lanes past the run zero.
+fn gather(comptime T: type, run: Run, comptime value: fn (Run, usize) T) [lane_count]T {
+    var values: [lane_count]T = std.mem.zeroes([lane_count]T);
+    for (0..run.count) |lane| values[lane] = value(run, lane);
     return values;
 }
 
-/// `advance` for a run of lanes, all idle and ticking, without committing.
-pub fn advanceBlock(run: Run, audience: Audience, species: Species) Block {
-    const hot = run.idle;
-    var rare = none;
-    var seed: U64 = undefined;
-    inline for (0..lane_count) |lane| seed[lane] = hot[lane].random.state();
-    var tick_count = gather(i32, hot, "tick_count");
-    var ambient = gather(i32, hot, "ambient_sound_time");
-    var no_action = gather(i32, hot, "no_action_time");
-    var calm_down = gather(i32, hot, "tempt_calm_down");
-    var gazing: Mask = gather(u16, hot, "running") == @as(@Vector(lane_count, u16), @splat(species.lookAroundBit()));
-    var look_around_time: I32 = undefined;
-    inline for (0..lane_count) |lane| look_around_time[lane] = hot[lane].look_around.time;
-    var cooldown = gather(i32, hot, "look_cooldown");
-    const persistent: Mask = run.persistent;
-    var positions: [lane_count][3]f64 = undefined;
-    var x: F64 = undefined;
-    var y: F64 = undefined;
-    var z: F64 = undefined;
-    var worlds: @Vector(lane_count, u32) = undefined;
-    inline for (0..lane_count) |lane| {
-        positions[lane] = run.motion[lane].position;
-        x[lane] = positions[lane][0];
-        y[lane] = positions[lane][1];
-        z[lane] = positions[lane][2];
-        worlds[lane] = run.motion[lane].world;
-    }
+/// The idle tick of every lane of a run: Mob.checkDespawn, then Mob.tick as mob_tick.zig runs it
+/// for an idle mob, each lane drawing from its own random. Nothing is committed: a lane that
+/// stays idle is, by `commitLane`, in order.
+pub fn advance(run: Run, audience: Audience, species: *const [species_count]Species) Block {
+    const active = lanes.first(run.count);
     const zero: I32 = @splat(0);
-    // Mob.checkDespawn, with the nearest player in each lane's world.
+    const Read = struct {
+        fn seed(r: Run, lane: usize) u64 {
+            return r.idle[lane].random.state();
+        }
+        fn tickCount(r: Run, lane: usize) i32 {
+            return r.idle[lane].tick_count;
+        }
+        fn ambient(r: Run, lane: usize) i32 {
+            return r.idle[lane].ambient_sound_time;
+        }
+        fn noAction(r: Run, lane: usize) i32 {
+            return r.idle[lane].no_action_time;
+        }
+        fn calmDown(r: Run, lane: usize) i32 {
+            return r.idle[lane].tempt_calm_down;
+        }
+        fn running(r: Run, lane: usize) u16 {
+            return r.idle[lane].running;
+        }
+        fn lookTime(r: Run, lane: usize) i32 {
+            return r.idle[lane].look_around.time;
+        }
+        fn cooldown(r: Run, lane: usize) i32 {
+            return r.idle[lane].look_cooldown;
+        }
+        fn head(r: Run, lane: usize) f32 {
+            return r.idle[lane].head_yaw;
+        }
+        fn body(r: Run, lane: usize) f32 {
+            return r.idle[lane].body_yaw;
+        }
+        fn maxYaw(r: Run, lane: usize) f32 {
+            return r.idle[lane].look_max_yaw;
+        }
+        fn lastStable(r: Run, lane: usize) f32 {
+            return r.idle[lane].last_stable_head_yaw;
+        }
+        fn stableTime(r: Run, lane: usize) i32 {
+            return r.idle[lane].head_stable_time;
+        }
+        fn x(r: Run, lane: usize) f64 {
+            return r.motion[lane].position[0];
+        }
+        fn y(r: Run, lane: usize) f64 {
+            return r.motion[lane].position[1];
+        }
+        fn z(r: Run, lane: usize) f64 {
+            return r.motion[lane].position[2];
+        }
+        fn world(r: Run, lane: usize) u32 {
+            return r.motion[lane].world;
+        }
+    };
+    var kinds: [lane_count]Species = undefined;
+    var ambient_intervals: [lane_count]i32 = @splat(0);
+    var own_bounds: [lane_count]i32 = @splat(0);
+    var eye_heights: [lane_count]f32 = @splat(0);
+    var looking_bits: [lane_count]u16 = @splat(0);
+    var look_around: [lane_count]u4 = @splat(0);
+    for (0..run.count) |lane| {
+        kinds[lane] = species[@backingInt(run.species[lane])];
+        ambient_intervals[lane] = kinds[lane].ambient_interval;
+        own_bounds[lane] = kinds[lane].own_roll orelse 0;
+        eye_heights[lane] = kinds[lane].eye_height;
+        looking_bits[lane] = kinds[lane].lookAroundBit();
+        look_around[lane] = kinds[lane].look_around;
+    }
+    const xs = gather(f64, run, Read.x);
+    const ys = gather(f64, run, Read.y);
+    const zs = gather(f64, run, Read.z);
+    const worlds_at = gather(u32, run, Read.world);
+    var random: lanes.Random = .{ .seed = gather(u64, run, Read.seed) };
+    var tick_count: I32 = gather(i32, run, Read.tickCount);
+    var ambient: I32 = gather(i32, run, Read.ambient);
+    var no_action: I32 = gather(i32, run, Read.noAction);
+    var calm_down: I32 = gather(i32, run, Read.calmDown);
+    var gazing: Mask = active & (@as(@Vector(lane_count, u16), gather(u16, run, Read.running)) == @as(@Vector(lane_count, u16), looking_bits));
+    var look_around_time: I32 = gather(i32, run, Read.lookTime);
+    var cooldown: I32 = gather(i32, run, Read.cooldown);
+    const head: F32 = gather(f32, run, Read.head);
+    const body: F32 = gather(f32, run, Read.body);
+    var max_yaws = gather(f32, run, Read.maxYaw);
+    var last_stable: F32 = gather(f32, run, Read.lastStable);
+    var stable_time: I32 = gather(i32, run, Read.stableTime);
+    const x: F64 = xs;
+    const y: F64 = ys;
+    const z: F64 = zs;
+    const worlds: @Vector(lane_count, u32) = worlds_at;
+    const ambient_interval: I32 = ambient_intervals;
+    const own_bound: I32 = own_bounds;
+    var gazes: [lane_count]f32 = run.gaze_yaw;
+    const persistent: Mask = run.persistent;
+    // Mob.checkDespawn, with the nearest player in each lane's world: an animal never despawns,
+    // but the draw happens after 600 idle ticks.
     var nearest: F64 = @splat(std.math.inf(f64));
-    var seen = none;
+    var seen = lanes.none;
     for (audience.present) |player| {
         const here = worlds == @as(@Vector(lane_count, u32), @splat(player.world));
         const dx = @as(F64, @splat(player.position[0])) - x;
@@ -406,72 +284,103 @@ pub fn advanceBlock(run: Run, audience: Audience, species: Species) Block {
         seen = seen | here;
     }
     const near: F64 = @splat(32 * 32);
-    const counting = seen & !persistent;
+    const counting = active & seen & !persistent;
     const despawn_draw = counting & (no_action > @as(I32, @splat(600)));
-    const despawn_roll = boundedInt(&seed, despawn_draw, 800, &rare);
+    const despawn_roll = random.nextIntBounded(despawn_draw, @splat(800));
     const despawning = despawn_draw & (despawn_roll == zero) & (nearest > near);
-    no_action = @select(i32, persistent | (counting & !despawning & (nearest < near)), zero, no_action);
+    no_action = @select(i32, active & (persistent | (counting & !despawning & (nearest < near))), zero, no_action);
     tick_count +%= @splat(1);
-    // Mob.baseTick: a lane whose ambient sound plays is rare.
-    const roll = boundedInt(&seed, @splat(true), 1000, &rare);
-    rare = rare | (roll < ambient);
+    // Mob.baseTick: the ambient sound, its pitch Mob.getVoicePitch for a grown mob.
+    const roll = random.nextIntBounded(active, @splat(1000));
+    const sounding = active & (roll < ambient);
     ambient +%= @splat(1);
-    // Mob.serverAiStep and GoalSelector.tick on the ticks it runs in full.
+    ambient = @select(i32, sounding, -ambient_interval, ambient);
+    const low = random.nextFloat(sounding);
+    const high = random.nextFloat(sounding);
+    const pitch = (low - high) * @as(F32, @splat(0.2)) + @as(F32, @splat(1.0));
+    // Mob.serverAiStep, and GoalSelector.tick on the ticks it runs in full.
     no_action +%= @splat(1);
     const given: I32 = run.given;
     const parity_odd = ((tick_count +% given) & @as(I32, @splat(1))) != zero;
-    const full = !(parity_odd & (tick_count > @as(I32, @splat(1))));
+    const full = active & !(parity_odd & (tick_count > @as(I32, @splat(1))));
+    // The look around stops when its time runs out, then each goal not running may start.
     gazing = gazing & !(full & (look_around_time < zero));
     const calming = full & (calm_down > zero);
     calm_down = @select(i32, calming, calm_down -% @as(I32, @splat(1)), calm_down);
-    if (audience.holding_food[@backingInt(species.which)].len > 0) {
-        inline for (0..lane_count) |lane| {
-            if (full[lane] and !calming[lane] and audience.temptsNear(species.which, worlds[lane], positions[lane], species.tempt_range)) rare[lane] = true;
+    var starts: [lane_count]bool = @splat(false);
+    const tempting = full & !calming;
+    if (lanes.any(tempting)) {
+        const tempting_at: [lane_count]bool = tempting;
+        for (0..run.count) |lane| {
+            if (!tempting_at[lane] or audience.holding_food[@backingInt(run.species[lane])].len == 0) continue;
+            if (audience.temptsNear(kinds[lane].which, worlds_at[lane], .{ xs[lane], ys[lane], zs[lane] }, kinds[lane].tempt_range)) starts[lane] = true;
         }
     }
-    // The species' own goal's idle roll, which starts it on a zero.
-    if (species.own_roll) |bound| {
-        const own = boundedIntOf(&seed, full, bound, &rare);
-        rare = rare | (full & (own == zero));
-    }
+    // The species' own goal, as EatBlockGoal.canUse: its roll first, which starts it on a zero.
+    var started: Mask = starts;
+    const owning = full & (own_bound > zero);
+    const own = random.nextIntBounded(owning, @select(i32, owning, own_bound, @as(I32, @splat(1))));
+    started = started | (owning & (own == zero));
     const strolling = full & (no_action < @as(I32, @splat(100)));
-    const stroll = boundedInt(&seed, strolling, 60, &rare);
-    rare = rare | (strolling & (stroll == zero));
-    const look_at = nextFloat(&seed, full);
-    rare = rare | (full & !(look_at >= @as(F32, @splat(0.02))));
-    const looking_around = full & !gazing;
-    const look_around = nextFloat(&seed, looking_around);
-    rare = rare | (looking_around & (look_around < @as(F32, @splat(0.02))));
-    // RandomLookAroundGoal.tick and LookControl.setLookAt.
+    const stroll = random.nextIntBounded(strolling, @splat(60));
+    started = started | (strolling & (stroll == zero));
+    // LookAtPlayerGoal: on its roll it looks for a player within 6 blocks of the mob, and starts
+    // only for one it sees.
+    const look_at = random.nextFloat(full);
+    const looking = full & !(look_at >= @as(F32, @splat(0.02)));
+    if (lanes.any(looking)) {
+        const looking_at: [lane_count]bool = looking;
+        starts = started;
+        for (0..run.count) |lane| {
+            if (looking_at[lane] and audience.within(worlds_at[lane], .{ xs[lane], ys[lane], zs[lane] }, 6.0)) starts[lane] = true;
+        }
+        started = starts;
+    }
+    // RandomLookAroundGoal.
+    const trying = full & !gazing;
+    const look_roll = random.nextFloat(trying);
+    const began_gazing = trying & (look_roll < @as(F32, @splat(0.02)));
+    var look_vector: [lane_count][2]f64 = undefined;
+    var look_wanted: [lane_count][3]f64 = undefined;
+    if (lanes.any(began_gazing)) {
+        const angles: [lane_count]f64 = @as(F64, @splat(std.math.pi * 2.0)) * random.nextDouble(began_gazing);
+        const time = random.nextIntBounded(began_gazing, @splat(20));
+        look_around_time = @select(i32, began_gazing, @as(I32, @splat(20)) +% time, look_around_time);
+        const beginning: [lane_count]bool = began_gazing;
+        for (0..run.count) |lane| {
+            if (!beginning[lane]) continue;
+            look_vector[lane] = .{ @cos(angles[lane]), @sin(angles[lane]) };
+            // LookControl.setLookAt, from where the mob is.
+            const position: [3]f64 = .{ xs[lane], ys[lane], zs[lane] };
+            look_wanted[lane] = .{ position[0] + look_vector[lane][0], position[1] + eye_heights[lane], position[2] + look_vector[lane][1] };
+            gazes[lane] = ai.lookYawAt(look_wanted[lane], position) orelse std.math.nan(f32);
+            max_yaws[lane] = ai.head_rotation_speed;
+        }
+    }
+    const gaze: F32 = gazes;
+    const look_max_yaw: F32 = max_yaws;
+    gazing = gazing | began_gazing;
+    // RandomLookAroundGoal.tick, which runs every tick, and LookControl.setLookAt.
     look_around_time = @select(i32, gazing, look_around_time -% @as(I32, @splat(1)), look_around_time);
     cooldown = @select(i32, gazing, @as(I32, @splat(2)), cooldown);
-    // LookControl.tick.
-    const head = gather(f32, hot, "head_yaw");
-    const body = gather(f32, hot, "body_yaw");
-    const gaze_yaw: F32 = run.gaze_yaw;
+    // LookControl.tick. The pitch stays level, as `idle` and a look around both ensure.
     const counting_down = cooldown > zero;
     cooldown = @select(i32, counting_down, cooldown -% @as(I32, @splat(1)), cooldown);
-    const toward_gaze = counting_down & (gaze_yaw == gaze_yaw);
-    const target = @select(f32, toward_gaze, gaze_yaw, body);
-    const limit = @select(f32, toward_gaze, gather(f32, hot, "look_max_yaw"), @as(F32, @splat(10)));
-    const turned = rotateTowards(head, target, limit, &rare);
-    const new_head = @select(f32, toward_gaze | !counting_down, turned, head);
-    // BodyRotationControl for a mob that stood still.
-    var last_stable = gather(f32, hot, "last_stable_head_yaw");
-    var stable_time = gather(i32, hot, "head_stable_time");
+    const toward_gaze = counting_down & (gaze == gaze);
+    const target = @select(f32, toward_gaze, gaze, body);
+    const limit = @select(f32, toward_gaze, look_max_yaw, @as(F32, @splat(10)));
+    const new_head = @select(f32, toward_gaze | !counting_down, lanes.rotateTowards(head, target, limit), head);
+    // BodyRotationControl, for a mob that stood still, as mob_tick.turnStill.
     const moved_head = @abs(new_head - last_stable) > @as(F32, @splat(15));
     stable_time = @select(i32, moved_head, zero, stable_time +% @as(I32, @splat(1)));
     last_stable = @select(f32, moved_head, new_head, last_stable);
-    const fraction = clamp(@as(F32, @floatFromInt(stable_time -% @as(I32, @splat(10)))) / @as(F32, @splat(10.0)), @splat(0), @splat(1));
-    const settling_limit = @as(F32, @splat(75)) * (@as(F32, @splat(1)) - fraction);
-    const body_limit = @select(f32, moved_head, @as(F32, @splat(75)), settling_limit);
+    const fraction = lanes.clamp(@as(F32, @floatFromInt(stable_time -% @as(I32, @splat(10)))) / @as(F32, @splat(10.0)), @splat(0), @splat(1));
+    const body_limit = @select(f32, moved_head, @as(F32, @splat(75)), @as(F32, @splat(75)) * (@as(F32, @splat(1)) - fraction));
     const follows = moved_head | (stable_time > @as(I32, @splat(10)));
-    const new_body = @select(f32, follows, rotateIfNecessary(body, new_head, body_limit, &rare), body);
+    const new_body = @select(f32, follows, lanes.rotateIfNecessary(body, new_head, body_limit), body);
     return .{
-        .rare = rare,
-        .any_rare = @reduce(.Or, rare),
-        .look_around = species.look_around,
-        .seed = seed,
+        .started = started,
+        .seed = random.seed,
         .tick_count = tick_count,
         .ambient_sound_time = ambient,
         .no_action_time = no_action,
@@ -483,32 +392,49 @@ pub fn advanceBlock(run: Run, audience: Audience, species: Species) Block {
         .body_yaw = new_body,
         .last_stable_head_yaw = last_stable,
         .head_stable_time = stable_time,
+        .sounding = sounding,
+        .pitch = pitch,
+        .began_gazing = began_gazing,
+        .look_vector = look_vector,
+        .look_wanted = look_wanted,
+        .gaze_yaw = gaze,
+        .look_around = look_around,
     };
 }
 
-/// Commits one lane of a run, as `advance` would have left it.
-pub fn commitLane(hot: *Idle, block: *const Block, lane: usize) void {
-    assert(!block.rare[lane]);
+/// Commits one lane of a run that stayed idle, with its kept `gazeYaw`.
+pub fn commitLane(hot: *Idle, gaze_yaw: *f32, block: *const Block, lane: usize) void {
+    assert(!block.started[lane]);
     hot.random = JavaRandom.restore(block.seed[lane]);
     hot.tick_count = block.tick_count[lane];
     hot.ambient_sound_time = block.ambient_sound_time[lane];
     hot.no_action_time = block.no_action_time[lane];
     hot.tempt_calm_down = block.tempt_calm_down[lane];
     hot.navigation_tick +%= 1;
-    setGazing(hot, block.gazing[lane], block.look_around);
+    setGazing(hot, block.gazing[lane], block.look_around[lane]);
     hot.look_around.time = block.look_around_time[lane];
+    if (block.began_gazing[lane]) {
+        hot.look_around.relative = block.look_vector[lane];
+        hot.look_wanted = block.look_wanted[lane];
+        hot.look_max_yaw = ai.head_rotation_speed;
+        hot.look_max_pitch = ai.max_head_pitch;
+    }
     hot.look_cooldown = block.look_cooldown[lane];
+    gaze_yaw.* = block.gaze_yaw[lane];
+    // Entity.baseTick keeps last tick's angles before anything turns.
     hot.old_head_yaw = hot.head_yaw;
     hot.old_body_yaw = hot.body_yaw;
     hot.head_yaw = block.head_yaw[lane];
     hot.body_yaw = block.body_yaw[lane];
     hot.last_stable_head_yaw = block.last_stable_head_yaw[lane];
     hot.head_stable_time = block.head_stable_time[lane];
+    // AgeableMob.aiStep: a grown mob's breeding cooldown runs down, and it stays grown.
     if (hot.age > 0) hot.age -= 1;
 }
 
-/// Commits a whole run with no rare lane.
-pub fn commitBlock(run: Run, block: *const Block) void {
-    assert(!block.any_rare);
-    inline for (0..lane_count) |lane| commitLane(&run.idle[lane], block, lane);
+/// The look around runs or not, holding the move and look flags while it does.
+fn setGazing(hot: *Idle, gazing: bool, look_around: u4) void {
+    hot.running = if (gazing) @as(u16, 1) << look_around else 0;
+    hot.move_owner = if (gazing) look_around else null;
+    hot.look_owner = if (gazing) look_around else null;
 }

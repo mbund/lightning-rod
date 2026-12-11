@@ -712,6 +712,35 @@ pub fn Table(comptime Row: type) type {
             return column(block, comptime std.meta.fieldIndex(Row, name).?);
         }
 
+        /// Rows side by side in one block, from `first`: each column a plain slice.
+        pub const Slice = struct {
+            block: Page,
+            first: u32,
+            len: u32,
+
+            pub fn items(self: Slice, comptime field: std.meta.FieldEnum(Row)) []@FieldType(Row, @tagName(field)) {
+                return columnOf(self.block, @tagName(field))[self.first..][0..self.len];
+            }
+
+            pub fn slots(self: Slice) []const u32 {
+                const all: [*]const u32 = @ptrCast(@alignCast(self.block[layout.slot..]));
+                return all[self.first..][0..self.len];
+            }
+
+            /// Whether the entity at an index still stands: one that went this tick keeps its row,
+            /// dead, until the tables are maintained.
+            pub fn standing(self: Slice, index: usize) bool {
+                const row = self.first + index;
+                const words: [*]const u64 = @ptrCast(@alignCast(self.block[layout.alive..]));
+                return words[row / 64] & (@as(u64, 1) << @intCast(row % 64)) != 0;
+            }
+        };
+
+        pub fn slice(block: Page, first: u32, len: usize) Slice {
+            assert(first + len <= rows);
+            return .{ .block = block, .first = first, .len = @intCast(len) };
+        }
+
         pub fn ref(self: *const Self, slot: u32) Ref {
             const at = self.core.spot(slot);
             return .{ .block = at.block, .row = at.row };

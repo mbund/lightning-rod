@@ -210,6 +210,12 @@ pub const Order = struct {
         self.late_at = 0;
     }
 
+    /// The stretch of the run about to tick, all placed after `floor`: what comes before it in
+    /// the run has had its turn.
+    pub fn beginStretch(self: *Order, floor: u64) void {
+        self.pass.?.floor = floor;
+    }
+
     /// The next sleeper woken late in the run just done, in place order, or null.
     pub fn takeLate(self: *Order) ?Entry {
         const pass = self.pass orelse unreachable;

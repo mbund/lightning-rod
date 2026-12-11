@@ -474,7 +474,8 @@ pub const FallingBlocks = struct {
         try self.forgetRetired();
     }
 
-    pub fn tickRun(self: *FallingBlocks, run: []const entities.order.Entry) !void {
+    pub fn tickRun(self: *FallingBlocks, stretch: entities.Entities.Stretch) !void {
+        const run = stretch.entries;
         errdefer self.deps.storage.fail();
         for (run) |entry| try self.tickOne(entry.slot);
     }

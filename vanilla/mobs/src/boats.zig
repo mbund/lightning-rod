@@ -539,7 +539,8 @@ pub const Boats = struct {
     }
 
     /// One boat at a time, as a boat's tick pushes others of its kind.
-    pub fn tickRun(self: *Boats, run: []const entities.order.Entry) !void {
+    pub fn tickRun(self: *Boats, stretch: entities.Entities.Stretch) !void {
+        const run = stretch.entries;
         errdefer self.deps.storage.fail();
         for (run) |entry| try self.tickOne(entry.slot);
         if (self.failure) |err| return err;

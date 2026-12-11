@@ -210,7 +210,8 @@ pub const ItemTick = struct {
     }
 
     /// Items next in the tick order.
-    pub fn tickRun(self: *ItemTick, run: []const entities.order.Entry) !void {
+    pub fn tickRun(self: *ItemTick, stretch: entities.Entities.Stretch) !void {
+        const run = stretch.entries;
         const dropped = self.deps.dropped;
         const now = self.now;
         for (run) |entry| {
