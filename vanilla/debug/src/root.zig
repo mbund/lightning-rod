@@ -1,8 +1,7 @@
 //! Debugging views of the work the server spares. `/debug sleep` shows the player who asks it,
-//! every few ticks, a particle over each entity near them that sleeps, by how it sleeps: green
-//! asleep in the tick order, blue dormant, orange a mob at rest, white a mob idling in the herd,
-//! and sparks spread over the box of one asleep along a path, as a flying arrow is.
-//! Asked again, it stops.
+//! every few ticks, a particle over each entity near them that sleeps, where it is now, by how it
+//! sleeps: green resting, sparks along a path, as a flying arrow is, blue either of those with its
+//! row dormant, orange a mob at rest, white a mob idling in the herd. Asked again, it stops.
 
 const std = @import("std");
 const commands = @import("commands");
@@ -11,6 +10,7 @@ const Players = @import("players").players.Players;
 const Player = @import("players").player_state.Player;
 const world_effects = @import("vanilla_world").world_effects;
 const Mobs = @import("vanilla_mobs").mobs.Mobs;
+const Particle = @FieldType(world_effects.Effects.Particles, "particle");
 
 pub const SleepDebug = struct {
     pub const id = "lightning_rod:sleep_debug";
@@ -68,7 +68,7 @@ pub const SleepDebug = struct {
         if (self.watching_count == self.watching.len) return error.TooManyWatching;
         self.watching[self.watching_count] = context.sender;
         self.watching_count += 1;
-        context.reply("Showing sleeping entities: green asleep, blue dormant, orange a resting mob, white an idle mob, sparks one asleep along a path");
+        context.reply("Showing sleeping entities: green resting, sparks along a path, blue dormant, orange a resting mob, white an idle mob");
     }
 
     pub fn tick(self: *SleepDebug) !void {
@@ -81,58 +81,58 @@ pub const SleepDebug = struct {
             const player = self.deps.players.find(uuid) orelse continue;
             const at: [3]f64 = .{ player.position.x, player.position.y, player.position.z };
             const reach = self.config.radius;
-            var walk: Walk = .{ .debug = self, .player = player };
-            const space = &self.deps.entities.places.space;
-            try space.each(player.world, .{ .min = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .max = .{ at[0] + reach, at[1] + reach, at[2] + reach } }, all, &walk, Walk.visit);
-            // One asleep along a path leaves its place for its box, so the walk above misses it.
             const around: entities.Feet = .{ .low = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .high = .{ at[0] + reach, at[1] + reach, at[2] + reach } };
-            var boxes: Boxes = .{ .debug = self, .player = player };
-            _ = space.eachBox(player.world, around, 0, all, .{ .context = &boxes, .visit = Boxes.visit }, true);
+            var asleep: Asleep = .{ .debug = self, .player = player };
+            _ = self.deps.entities.sleeping.each(player.world, around, all, .{ .context = &asleep, .visit = Asleep.visit });
+            if (asleep.failed) |err| return err;
+            var resting: Resting = .{ .debug = self, .player = player };
+            try self.deps.entities.places.space.each(player.world, .{ .min = around.low, .max = around.high }, all, &resting, Resting.visit);
         }
     }
 
-    const Boxes = struct {
+    fn show(self: *SleepDebug, player: *const Player, particle: Particle, entry: entities.space.Entry) void {
+        self.effects.particlesTo(player, .{
+            .particle = particle,
+            .at = .{ .x = entry.position[0], .y = entry.position[1] + entry.shape.height + 0.4, .z = entry.position[2] },
+            .count = 1,
+        });
+    }
+
+    /// Every sleeper, shown where it is now.
+    const Asleep = struct {
         debug: *SleepDebug,
         player: *const Player,
+        failed: ?anyerror = null,
 
-        /// Sparks spread over the box, about its middle.
-        fn visit(context: *anyopaque, _: u32, box: entities.Feet) bool {
-            const boxes: *Boxes = @ptrCast(@alignCast(context));
-            var middle: [3]f64 = undefined;
-            var spread: [3]f32 = undefined;
-            for (0..3) |axis| {
-                middle[axis] = (box.low[axis] + box.high[axis]) / 2;
-                spread[axis] = @floatCast((box.high[axis] - box.low[axis]) / 4);
-            }
-            boxes.debug.effects.particlesTo(boxes.player, .{
-                .particle = .enchanted_hit,
-                .at = .{ .x = middle[0], .y = middle[1], .z = middle[2] },
-                .count = 8,
-                .offset = spread,
-            });
+        fn visit(context: *anyopaque, slot: u32, _: entities.Feet) bool {
+            const asleep: *Asleep = @ptrCast(@alignCast(context));
+            const debug = asleep.debug;
+            const sleeping = &debug.deps.entities.sleeping;
+            const placed = (sleeping.present(slot) catch |err| {
+                asleep.failed = err;
+                return false;
+            }) orelse return true;
+            const particle: Particle = if (debug.deps.entities.directory.entry(slot).dormant) .soul_fire_flame else if (sleeping.restingUntil(slot) == null) .enchanted_hit else .happy_villager;
+            debug.show(asleep.player, particle, placed.entry);
             return true;
         }
     };
 
-    const Walk = struct {
+    /// Mobs at rest or idling, which sleep their own way, awake in the tick order.
+    const Resting = struct {
         debug: *SleepDebug,
         player: *const Player,
 
-        fn visit(walk: *Walk, entry: entities.space.Entry) anyerror!bool {
+        fn visit(walk: *Resting, entry: entities.space.Entry) anyerror!bool {
             const debug = walk.debug;
             const placed = debug.deps.entities.directory.entry(entry.slot);
             // Out of the tick order, as a rider is, it neither ticks nor sleeps.
-            if (placed.sequence == 0) return false;
-            const particle: world_effects.Effects.Particles = .{
-                .particle = if (placed.dormant) .soul_fire_flame else if (!placed.awake) .happy_villager else switch (debug.deps.mobs.restOf(entry.slot) orelse return false) {
-                    .awake => return false,
-                    .resting => .wax_on,
-                    .idling => .wax_off,
-                },
-                .at = .{ .x = entry.position[0], .y = entry.position[1] + entry.shape.height + 0.4, .z = entry.position[2] },
-                .count = 1,
-            };
-            debug.effects.particlesTo(walk.player, particle);
+            if (placed.sequence == 0 or !placed.awake) return false;
+            debug.show(walk.player, switch (debug.deps.mobs.restOf(entry.slot) orelse return false) {
+                .awake => return false,
+                .resting => .wax_on,
+                .idling => .wax_off,
+            }, entry);
             return false;
         }
     };
