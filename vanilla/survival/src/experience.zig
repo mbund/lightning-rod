@@ -32,6 +32,10 @@ pub const Experience = struct {
     pub const id = "minecraft:experience";
     pub const Configuration = struct {
         seed: u64 = 0x657870657269656e,
+        /// Whether an orb a tick left lying still rests until its next merge check, resend or
+        /// despawn, its slide wearing off as it lies.
+        /// Off, every one ticks every tick, which is what resting must match.
+        sleep: bool = true,
     };
     pub const Dependencies = struct {
         enchantments: *EnchantmentRegistry,
@@ -140,7 +144,13 @@ pub const Experience = struct {
         orb: Orb,
         stored: ?entities.Column = null,
         dirty: bool = true,
+        /// Resting since the end of a tick, its state as it was then: each tick since lies as
+        /// `lie` does.
+        slept: ?Slept = null,
     };
+
+    /// When an orb lay down, and what the block it lies on does to its slide.
+    pub const Slept = struct { at: u64, drag: ItemPhysics.Rest };
 
     pub const kind = game_data.registry.entityId("minecraft:experience_orb").?;
     /// ExperienceOrb's size, 0.5 by 0.5.
@@ -161,6 +171,9 @@ pub const Experience = struct {
     /// A pickup and where the orb was, as the pickup that takes its last point takes its body.
     pub const Pickup = struct { entity: u64, slot: u32, collector: i32, body: entities.State, value: i32 };
     const Death = struct { handle: ?sessions.Handle = null, life: u32 = 0 };
+    /// A player as an orb would look for one to follow: where, and whether it may be followed.
+    pub const Followed = struct { handle: ?sessions.Handle = null, world: u32 = 0, position: [3]f64 = @splat(0), followable: bool = false };
+
     pub const Sound = struct { handle: ?sessions.Handle = null, life: u32 = 0, ticks: u32 = 0, last: u32 = 0, volume: ?f32 = null, seed: i64 = 0 };
     deps: Dependencies,
     config: Configuration,
@@ -178,6 +191,8 @@ pub const Experience = struct {
     deaths: []Death,
     pickups: []Pickup,
     sounds: []Sound,
+    /// By player slot, each player as resting orbs last saw it, which a change wakes them for.
+    followed: []Followed,
     pickup_count: usize = 0,
     /// Orbs gone since their records were last let go.
     retired: []entities.Id,
@@ -190,6 +205,10 @@ pub const Experience = struct {
     nearby: []entities.space.Entry,
     /// What blocks do to orbs.
     hazards: OrbHazards,
+    /// The ticks counted, which resting orbs rest by.
+    now: u64 = 0,
+    /// The tick order's count of passes when this tick was prepared: one more once its pass began.
+    prepared_at: u32 = std.math.maxInt(u32),
 
     pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Experience {
         if (deps.inventories.items.entries.len < 2) return error.InventoryCacheTooSmall;
@@ -206,6 +225,7 @@ pub const Experience = struct {
             .deaths = try allocator.alloc(Death, deps.players.records.len),
             .pickups = try allocator.alloc(Pickup, deps.players.records.len),
             .sounds = try allocator.alloc(Sound, deps.players.records.len),
+            .followed = try allocator.alloc(Followed, deps.players.records.len),
             .random = .{ .source = .init(config.seed) },
             .table = table,
             .nearby = try allocator.alloc(entities.space.Entry, 1024),
@@ -216,7 +236,8 @@ pub const Experience = struct {
         };
         @memset(self.deaths, .{});
         @memset(self.sounds, .{});
-        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .never, .tracking_range = 6 * 16 });
+        @memset(self.followed, .{});
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 6 * 16 });
         try deps.entities.addTicker(.init(Experience, self, kinds, batch_max));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Experience, self, loadColumns, unloadColumns));
@@ -242,10 +263,13 @@ pub const Experience = struct {
     }
 
     /// Takes orbs in hand, at most 16: copies, written back as each is let go.
-    pub fn hold(self: *Experience, wanted: []const entities.Id, output: []Held, _: bool) !void {
+    /// A resting one wakes, caught up: to the last tick before this one where it is `ticking`
+    /// now, else to the last it has been through.
+    pub fn hold(self: *Experience, wanted: []const entities.Id, output: []Held, ticking: bool) !void {
         assert(wanted.len == output.len and wanted.len <= 16);
         for (wanted, output) |entity, *held| {
             const at = self.orbs.slotOf(entity) orelse return error.UnknownExperienceOrb;
+            try self.awaken(at, if (ticking) self.now - 1 else self.lastTick(at));
             const stored = self.orbs.ptr(at);
             const body: ?entities.State = if (self.deps.entities.body(at)) |found| found.* else null;
             held.* = .{ .id = entity, .slot = at, .orb = stored.orb, .body = body, .was = body };
@@ -271,8 +295,128 @@ pub const Experience = struct {
 
     /// An orb as it is, for tests and for whoever looks at one at a time.
     pub fn get(self: *Experience, entity: entities.Id) !?struct { orb: Orb, body: ?entities.State } {
-        const stored = try self.orbs.getById(entity) orelse return null;
+        const at = self.orbs.slotOf(entity) orelse return null;
+        self.catchUp(at, self.lastTick(at));
+        const stored = self.orbs.ptr(at);
         return .{ .orb = stored.orb, .body = try self.deps.entities.getById(entity) };
+    }
+
+    // Resting.
+
+    /// The tick its pass is on, which resting orbs rest by.
+    fn sleeperNow(context: *anyopaque) u64 {
+        const self: *Experience = @ptrCast(@alignCast(context));
+        return self.now;
+    }
+
+    /// Orbs woken before their time: each as the ticks it has been through left it.
+    fn sleepersWoken(context: *anyopaque, slots: []const u32) anyerror!void {
+        const self: *Experience = @ptrCast(@alignCast(context));
+        for (slots) |at| {
+            self.catchUp(at, self.lastTick(at));
+            self.orbs.ptr(at).slept = null;
+        }
+    }
+
+    /// Whether an orb had its turn of the tick `now` counts: in the pass, as the order says; out
+    /// of it, whether the pass of the tick prepared began.
+    fn lastTick(self: *const Experience, at: u32) u64 {
+        const order = &self.places.order;
+        const had = if (order.pass != null) order.hadTurn(at) else order.tick != self.prepared_at;
+        return if (had) self.now else self.now - 1;
+    }
+
+    /// A resting orb's state through a tick: each tick since it lay down lay as `lie` does.
+    fn catchUp(self: *Experience, at: u32, through: u64) void {
+        const stored = self.orbs.ptr(at);
+        const since = (stored.slept orelse return).at;
+        assert(through >= since);
+        const elapsed = through - since;
+        if (elapsed == 0) return;
+        const kept = self.deps.entities.body(at).?;
+        for (0..elapsed) |_| lie(kept, stored.slept.?.drag);
+        stored.orb.ticks +%= @intCast(elapsed);
+        stored.orb.age += @intCast(elapsed);
+        stored.slept.?.at = through;
+        stored.dirty = true;
+    }
+
+    /// One tick of an orb lying still, as ExperienceOrb.tick and advanceBody go with no one to
+    /// follow and nothing in its cells: its fall builds and the block stops it, and its slide,
+    /// too slow to move it, wears off.
+    fn lie(body: *entities.State, drag: ItemPhysics.Rest) void {
+        body.velocity[1] -= 0.03;
+        body.velocity[1] *= 0;
+        body.velocity[0] *= drag.speed;
+        body.velocity[2] *= drag.speed;
+        body.velocity[0] *= drag.friction;
+        body.velocity[1] *= drag.friction;
+        body.velocity[2] *= drag.friction;
+    }
+
+    /// A resting orb is caught up and wakes, to tick from its next turn.
+    fn awaken(self: *Experience, at: u32, through: u64) !void {
+        if (self.orbs.ptr(at).slept == null) return;
+        self.catchUp(at, through);
+        self.orbs.ptr(at).slept = null;
+        if (self.deps.entities.sleeping.asleep(at)) try self.deps.entities.sleeping.wake(&.{at});
+    }
+
+    /// Resting orbs wake for each player who came to where one may follow it: moved, came, came
+    /// back to life or out of spectating. All of it is done before the pass, so this tick's
+    /// orbs look for it as awake ones would. One gone, dead or spectating no orb looks for.
+    fn wakeFollowers(self: *Experience) !void {
+        const sleeping = &self.deps.entities.sleeping;
+        const Near = struct {
+            at: [3]f64,
+            /// Within reach of a box's nearest point: of its feet, then, which lie in it.
+            fn reaches(context: *anyopaque, reach: entities.Feet) bool {
+                const near: *const @This() = @ptrCast(@alignCast(context));
+                var squared: f64 = 0;
+                for (reach.low, reach.high, near.at) |low, high, at| {
+                    const gap = at - std.math.clamp(at, low, high);
+                    squared += gap * gap;
+                }
+                return squared <= entities.sleep.player_reach * entities.sleep.player_reach;
+            }
+        };
+        const any = sleeping.countOf(kinds) > 0;
+        for (self.deps.players.activeSlots()) |index| {
+            const player = &self.deps.players.records[index];
+            const state = self.deps.player_states.of(player);
+            const now: Followed = .{
+                .handle = player.handle,
+                .world = player.world,
+                .position = .{ player.position.x, player.position.y, player.position.z },
+                .followable = state.gamemode != .spectator and state.health > 0,
+            };
+            const was = self.followed[index];
+            self.followed[index] = now;
+            if (!any or !now.followable) continue;
+            if (was.followable and std.meta.eql(was.handle, now.handle) and was.world == now.world and std.meta.eql(was.position, now.position)) continue;
+            var near: Near = .{ .at = now.position };
+            const reach = entities.sleep.player_reach;
+            const at = now.position;
+            try sleeping.wakeListening(now.world, .{ .low = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .high = .{ at[0] + reach, at[1] + reach, at[2] + reach } }, .{ .players = true }, kinds, .{ .context = &near, .reaches = Near.reaches });
+        }
+    }
+
+    /// An orb's body as the ticks it has been through left it, resting or not: for whoever
+    /// shows it, as a resting one's slide has worn on since it lay down.
+    pub fn current(self: *Experience, slot: u32) entities.State {
+        self.catchUp(slot, self.lastTick(slot));
+        return self.deps.entities.body(slot).?.*;
+    }
+
+    /// The ticks after this one an orb its tick left still may rest through: up to its next
+    /// resend of its motion, its next merge check, or its despawn, which it ticks. Ticks
+    /// between change nothing of it but its counts and its slide.
+    fn restTicks(orb: Orb) u64 {
+        const phase = orb.ticks % 20;
+        const to_resend: u64 = 20 - phase;
+        const to_merge: u64 = if (phase == 0) 1 else 21 - phase;
+        const to_despawn: u64 = 6000 - @as(u64, orb.age);
+        return @min(to_resend, @min(to_merge, to_despawn));
     }
 
     /// Changes an orb as given: its body moves its place with it.
@@ -299,7 +443,9 @@ pub const Experience = struct {
     pub fn digest(self: *Experience) !u64 {
         var sum: u64 = 0;
         for (self.ids()) |entity| {
-            const stored = (try self.orbs.getById(entity)).?;
+            const at = self.orbs.slotOf(entity).?;
+            self.catchUp(at, self.lastTick(at));
+            const stored = self.orbs.ptr(at).*;
             var hasher = std.hash.Wyhash.init(entity);
             var encoded = stored.orb.encode();
             encoded[0] = 2;
@@ -497,6 +643,9 @@ pub const Experience = struct {
     /// memory.
     pub fn prepareTick(self: *Experience) !void {
         errdefer self.deps.storage.fail();
+        self.now += 1;
+        self.prepared_at = self.places.order.tick;
+        try self.wakeFollowers();
         for (self.deps.players.activeSlots()) |index| {
             const player = self.deps.players.records[index];
             if (!std.meta.eql(self.sounds[index].handle, player.handle) or self.sounds[index].life != player.life) self.sounds[index] = .{ .handle = player.handle, .life = player.life };
@@ -517,10 +666,20 @@ pub const Experience = struct {
         try self.hold(batch[0..run.len], held[0..run.len], true);
         var settled: usize = 0;
         defer for (held[settled..run.len]) |*orb| self.settle(orb) catch self.deps.storage.fail();
-        for (held[0..run.len]) |*orb| try self.tickOne(orb, held[0..run.len]);
+        var still: [batch_max]?ItemPhysics.Rest = @splat(null);
+        for (held[0..run.len], still[0..run.len]) |*orb, *lying| lying.* = try self.tickOne(orb, held[0..run.len]);
         for (held[0..run.len]) |*orb| {
             try self.settle(orb);
             settled += 1;
+        }
+        if (!self.config.sleep) return;
+        for (held[0..run.len], still[0..run.len]) |orb, lying| {
+            const drag = lying orelse continue;
+            if (!orb.orb.alive) continue;
+            const ticks = restTicks(orb.orb);
+            if (ticks < 2) continue;
+            self.orbs.ptr(orb.slot).slept = .{ .at = self.now, .drag = drag };
+            try self.deps.entities.sleeping.rest(orb.slot, self.now + ticks, .{ .blocks = true, .bodies = true, .players = true });
         }
     }
 
@@ -549,6 +708,8 @@ pub const Experience = struct {
             leaving_count += 1;
         }
         for (self.scratch[0..leaving_count]) |entity| {
+            const at = self.orbs.slotOf(entity).?;
+            self.catchUp(at, self.lastTick(at));
             const body = (try self.deps.entities.getById(entity)).?;
             const stored = (try self.orbs.takeById(entity)).?;
             try save(&batch, entity, body, stored);
@@ -592,19 +753,26 @@ pub const Experience = struct {
         try batch.put(entities.durable.key(record_prefix, here, entity), &value);
     }
 
-    fn tickOne(self: *Experience, held: *Held, batch: []Held) !void {
+    /// ExperienceOrb.tick. When it lay still, what its block does to its slide: it followed no
+    /// one, drew nothing, changed nothing of itself but its counts, and its body only as `lie`
+    /// does, in cells that do nothing to it and too slow to move. The ticks after it do the same
+    /// until something near changes or its counts come to something.
+    fn tickOne(self: *Experience, held: *Held, batch: []Held) !?ItemPhysics.Rest {
         const orb = &held.orb;
-        if (!orb.alive) return;
+        if (!orb.alive) return null;
+        const orb_before = orb.*;
+        const random_before = self.random.source;
         var body = held.body orelse return error.CorruptExperienceOrb;
+        const body_before = body;
         const level = self.deps.physics.level(body.world);
         // Entity.oldPosition: where the tick began.
         const start = body.position;
         // Visited but not ticked: moved this tick where nothing ticks.
-        if (!self.places.ticks(entities.space.columnOf(body.world, body.position))) return;
+        if (!self.places.ticks(entities.space.columnOf(body.world, body.position))) return null;
         const world = self.deps.players.deps.worlds.get(body.world) orelse return error.CorruptExperienceOrb;
         if (body.position[1] < @as(f64, @floatFromInt(world.dimension.minimum_section * 16)) - 64) {
             try self.retire(held);
-            return;
+            return null;
         }
         orb.ticks +%= 1;
         const fluids = try self.deps.physics.pushOrb(&level, &body, if (self.deps.dimensions.get(world.dimension.name)) |dimension| dimension.ultrawarm else false);
@@ -614,7 +782,7 @@ pub const Experience = struct {
             if (@mod(orb.fire, 20) == 0 and !(orb.ticks > 1 and fluids.lava > 0)) {
                 held.body = body;
                 _ = try self.hurt(held, 1);
-                if (!orb.alive) return;
+                if (!orb.alive) return null;
             }
             orb.fire -= 1;
         }
@@ -681,11 +849,51 @@ pub const Experience = struct {
         // Gone once its tick ends, as ExperienceOrb.hurtServer discards one.
         if (orb.health <= 0) {
             try self.retire(held);
-            return;
+            return null;
         }
         if (orb.ticks % 20 == 0) orb.revision +%= 1;
         orb.age += 1;
-        if (orb.age >= 6000) try self.retire(held);
+        if (orb.age >= 6000) {
+            try self.retire(held);
+            return null;
+        }
+        if (target != null or !advanced.ground.on) return null;
+        if (!std.meta.eql(random_before, self.random.source)) return null;
+        var counted = orb_before;
+        counted.ticks = orb.ticks;
+        counted.age = orb.age;
+        if (!same(Orb, counted, orb.*)) return null;
+        const after = held.body.?;
+        // Entity.move takes no step under this, and the slide only wears off from here.
+        if (after.velocity[0] * after.velocity[0] + after.velocity[2] * after.velocity[2] > 1.0e-7) return null;
+        const drag = try self.deps.physics.restOrb(&level, after) orelse return null;
+        var lain = body_before;
+        lie(&lain, drag);
+        return if (same(entities.State, lain, after)) drag else null;
+    }
+
+    /// Whether two values are the same to the bit, as a digest sees them: -0.0 is not 0.0.
+    fn same(comptime T: type, a: T, b: T) bool {
+        switch (@typeInfo(T)) {
+            .float => {
+                const Bits = @Int(.unsigned, @bitSizeOf(T));
+                return @as(Bits, @bitCast(a)) == @as(Bits, @bitCast(b));
+            },
+            .@"struct" => |info| {
+                if (info.layout == .@"packed") return std.meta.eql(a, b);
+                inline for (info.field_names, info.field_types) |name, Field| if (!same(Field, @field(a, name), @field(b, name))) return false;
+                return true;
+            },
+            .array => |info| {
+                for (a, b) |x, y| if (!same(info.child, x, y)) return false;
+                return true;
+            },
+            .optional => |info| {
+                if (a == null or b == null) return a == null and b == null;
+                return same(info.child, a.?, b.?);
+            },
+            else => return std.meta.eql(a, b),
+        }
     }
 
     /// ExperienceOrb.scanForMerges: orbs of its value within a block, in the bucket of its id,
@@ -893,7 +1101,9 @@ pub const Experience = struct {
         errdefer space.fail();
         var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
         for (self.ids()) |entity| {
-            var stored = (try self.orbs.getById(entity)).?;
+            const at = self.orbs.slotOf(entity).?;
+            self.catchUp(at, self.lastTick(at));
+            var stored = self.orbs.ptr(at).*;
             if (!stored.orb.alive) {
                 // Gone but not yet forgotten: its record goes now, and nothing comes back.
                 if (stored.stored) |column| try batch.delete(entities.durable.key(record_prefix, column, entity));

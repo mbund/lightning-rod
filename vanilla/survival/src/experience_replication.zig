@@ -134,7 +134,7 @@ pub const ExperienceReplication = struct {
     }
 
     fn body(self: *ExperienceReplication, slot: u32) Sync.Body {
-        const state = self.deps.experience.deps.entities.body(slot).?;
+        const state = self.deps.experience.current(slot);
         return .{
             .position = state.position,
             .velocity = state.velocity,
