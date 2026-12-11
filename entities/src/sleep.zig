@@ -110,12 +110,15 @@ pub const Sleep = struct {
 
     /// The entity in a slot sleeps from the end of the turn it just had, or sleeps on as one met
     /// when due: its turns are passed over until `until`, the largest tick for good, unless what
-    /// `wakes` names wakes it first. It keeps its place.
+    /// `wakes` names wakes it first. It keeps its place. Its row stays among the ticking unless it
+    /// rests for good: passing over an asleep row costs under an instruction a tick, and a row's
+    /// trip to the dormant part and back about 14,000 (measured 2026-12-11), which no rest short
+    /// of about 17,000 ticks repays, and vanilla's longest, an item's despawn, is 6,000.
     pub fn rest(self: *Sleep, slot: u32, until: u64, wakes: Wakes) !void {
         const sleeper = self.sleeperOf(slot);
         try self.places.space.rest(slot, sleeper.now(sleeper.context), until);
         self.wakes[slot] = wakes;
-        self.places.order.sleepSlot(slot);
+        if (until == std.math.maxInt(u64)) self.places.order.sleepLongSlot(slot) else self.places.order.sleepSlot(slot);
     }
 
     /// The entity in a slot sleeps along a path its kind can replay, from the end of the turn

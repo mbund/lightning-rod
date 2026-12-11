@@ -10,8 +10,8 @@
 //! turn is still met at its old place, where vanilla's copy meets it in a chunk that ticks. A
 //! sleeper woken before its turn takes it.
 //!
-//! A sleeper stays among the ticking, passed over, for a while: asleep `doze_ticks` its row goes
-//! to its table's dormant part, and back at its place when it wakes.
+//! A sleeper stays among the ticking, passed over, until it wakes. One asleep for good has its
+//! row go to its table's dormant part, and back at its place when it wakes.
 
 const std = @import("std");
 const pool_module = @import("pool.zig");
@@ -44,10 +44,6 @@ pub const Order = struct {
     late: Array(Entry),
     late_count: usize = 0,
     late_at: usize = 0,
-    /// Those fallen asleep, oldest first, to go dormant if still asleep `doze_ticks` on.
-    sleepers: Array(Sleeper),
-    sleepers_at: usize = 0,
-    sleepers_count: usize = 0,
     /// Passes begun.
     tick: u32 = 0,
     /// Members of kinds without a table, as players are, in place order: places only rise, so each
@@ -58,17 +54,13 @@ pub const Order = struct {
     bare_at: usize = 0,
 
     pub const max_tables = 16;
-    /// Ticks a sleeper stays among the ticking before its row goes dormant.
-    pub const doze_ticks = 20;
-
-    const Sleeper = struct { id: Id, slot: u32, since: u32 };
 
     /// `floor`: the place before the run under way, past which a sleeper woken behind the pass
     /// is met late rather than next pass.
     const PassState = struct { end: u64, last: u64 = 0, floor: u64 = 0 };
 
     pub fn init(allocator: std.mem.Allocator, pool: *pool_module.Pool, directory: *Directory) !Order {
-        return .{ .directory = directory, .late = try .init(allocator, pool), .sleepers = try .init(allocator, pool), .bare = try .init(allocator, pool) };
+        return .{ .directory = directory, .late = try .init(allocator, pool), .bare = try .init(allocator, pool) };
     }
 
     /// A kind's entities have their rows in `core`.
@@ -159,19 +151,15 @@ pub const Order = struct {
         if (entry.sequence == 0 or !entry.awake) return;
         entry.awake = false;
         self.awake_count -= 1;
-        entry.slept = self.tick;
         const core = self.coreOf(slot) orelse return;
         core.showAwake(slot);
-        if (entry.block == directory_module.none) return;
         // Woken from the dormant part and asleep again before it came back, as a sleeper met at
         // its turn to look again is: it stays there.
-        if (entry.dormant) return core.goDormant(slot);
-        self.sleepers.ensure(self.sleepers_count + 1) catch return;
-        self.sleepers.at(self.sleepers_count).* = .{ .id = entry.id, .slot = slot, .since = self.tick };
-        self.sleepers_count += 1;
+        if (entry.block != directory_module.none and entry.dormant) core.goDormant(slot);
     }
 
-    /// The entity stops being walked for long: its row goes dormant at the tick's end.
+    /// The entity stops being walked for good, until woken: its row goes dormant at the tick's
+    /// end.
     pub fn sleepLong(self: *Order, entity: Id) void {
         self.sleepLongSlot(self.slotOf(entity) orelse return);
     }
@@ -349,7 +337,7 @@ pub const Order = struct {
         self.pass = null;
     }
 
-    /// At the tick's end, before the tables are maintained: those asleep long enough go dormant.
+    /// At the tick's end, before the tables are maintained.
     pub fn endTick(self: *Order) void {
         // Those gone, or placed again since, go from among the members without a table.
         var kept: usize = 0;
@@ -361,23 +349,6 @@ pub const Order = struct {
             kept += 1;
         }
         self.bare_count = kept;
-        while (self.sleepers_at < self.sleepers_count) {
-            const sleeper = self.sleepers.at(self.sleepers_at).*;
-            if (self.tick -% sleeper.since < doze_ticks) break;
-            self.sleepers_at += 1;
-            const entry = self.directory.entry(sleeper.slot);
-            if (entry.id != sleeper.id or entry.sequence == 0 or entry.awake or entry.slept != sleeper.since) continue;
-            if (self.coreOf(sleeper.slot)) |core| core.goDormant(sleeper.slot);
-        }
-        if (self.sleepers_at == self.sleepers_count) {
-            self.sleepers_at = 0;
-            self.sleepers_count = 0;
-        } else if (self.sleepers_at >= 4096 and self.sleepers_at * 2 >= self.sleepers_count) {
-            const left = self.sleepers_count - self.sleepers_at;
-            for (0..left) |at| self.sleepers.at(at).* = self.sleepers.at(self.sleepers_at + at).*;
-            self.sleepers_at = 0;
-            self.sleepers_count = left;
-        }
     }
 
     fn before(_: void, a: Entry, b: Entry) bool {
@@ -551,7 +522,7 @@ test "an entity joined again before its turn is still met at its old place" {
     try testing.expectEqualSlices(Id, &.{ 1, 3 }, try fixture.passIds(&buffer));
 }
 
-test "sleepers doze off to the dormant part and come back at their places" {
+test "sleepers for good go to the dormant part and come back at their places" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var fixture: Fixture = undefined;
@@ -559,8 +530,8 @@ test "sleepers doze off to the dormant part and come back at their places" {
     const order = &fixture.order;
     for (1..201) |entity| try fixture.join(entity);
     var buffer: [256]Id = undefined;
-    for (1..201) |entity| if (entity % 3 == 0) order.sleep(entity);
-    for (0..Order.doze_ticks + 1) |_| _ = try fixture.passIds(&buffer);
+    for (1..201) |entity| if (entity % 3 == 0) order.sleepLong(entity);
+    _ = try fixture.passIds(&buffer);
     try testing.expect(fixture.table.isDormant(fixture.directory.slotOf(3).?));
     try testing.expect(!fixture.table.isDormant(fixture.directory.slotOf(4).?));
     // Woken between passes and during one, ahead of the pass.
@@ -592,8 +563,8 @@ test "a dormant sleeper woken for its turn and asleep again stays dormant" {
     const order = &fixture.order;
     for (1..21) |entity| try fixture.join(entity);
     var buffer: [32]Id = undefined;
-    order.sleep(5);
-    for (0..Order.doze_ticks + 1) |_| _ = try fixture.passIds(&buffer);
+    order.sleepLong(5);
+    _ = try fixture.passIds(&buffer);
     const five = fixture.directory.slotOf(5).?;
     try testing.expect(fixture.table.isDormant(five));
     // Due, as a sleeper is met to look again before the pass, then back to sleep at its turn.
