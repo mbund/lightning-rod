@@ -489,7 +489,7 @@ test "encoded cache batches retain their bytes across flushes and decode scans" 
     const tx = store.transaction();
     defer tx.fail();
     const space = try tx.openSpace(chunks.Chunks.id);
-    var cache = try records.Cache.init(arena.allocator(), io, records.Table.init(space, table_resources), .{ .slots = 40, .key_bytes = 1, .value_bytes = encoding.dense_block_bytes, .codec = encoding.codec, .scan_batch = 2 });
+    var cache = try records.Cache.init(arena.allocator(), io, records.Table.init(space, table_resources), .{ .slots = 40, .key_bytes = 1, .value_bytes = encoding.dense_block_bytes, .codec = .{ .encode = encoding.encode }, .scan_batch = 2 });
     var keys: [40][1]u8 = undefined;
     var key_slices: [40][]const u8 = undefined;
     var leases: [40]records.Cache.Lease = undefined;
@@ -506,7 +506,7 @@ test "encoded cache batches retain their bytes across flushes and decode scans" 
         lease.release();
     }
     try cache.flush();
-    var scan = try records.Cache.init(arena.allocator(), io, records.Table.init(space, table_resources), .{ .slots = 1, .key_bytes = 1, .value_bytes = encoding.dense_block_bytes, .codec = encoding.codec, .scan_batch = 2 });
+    var scan = try records.Cache.init(arena.allocator(), io, records.Table.init(space, table_resources), .{ .slots = 1, .key_bytes = 1, .value_bytes = encoding.dense_block_bytes, .scan_batch = 2 });
     var cursor_key: [1]u8 = undefined;
     var cursor: records.ScanCursor = .{ .after = &cursor_key };
     var scan_keys: [2][1]u8 = undefined;
@@ -518,7 +518,7 @@ test "encoded cache batches retain their bytes across flushes and decode scans" 
         const result = try scan.scan(&cursor, &entries);
         for (entries[0..result.count]) |entry| {
             try std.testing.expectEqual(read, entry.key[0]);
-            try std.testing.expectEqual(encoding.dense_block_bytes, entry.value_len);
+            try std.testing.expectEqual(encoding.dense_block_bytes, try encoding.decode(entry.value, entry.value_len));
             for (0..encoding.blocks) |i| try std.testing.expectEqual(@as(u16, @intCast(read * 64 + i % 64)), std.mem.readInt(u16, entry.value[1 + i * 2 ..][0..2], .little));
             read += 1;
         }

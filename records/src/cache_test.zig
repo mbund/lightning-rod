@@ -412,8 +412,10 @@ test "cache churn keeps lookup bounded and rebuilds ordering only for scans" {
     try std.testing.expect(cache.index_dirty);
     var cursor_bytes: [8]u8 = undefined;
     var cursor: records.ScanCursor = .{ .after = &cursor_bytes };
-    var rows: [16]records.BorrowedEntry = undefined;
-    const result = try cache.scanBorrowed(&cursor, &rows);
+    var row_bytes: [16][2][8]u8 = undefined;
+    var rows: [16]records.ScanEntry = undefined;
+    for (&rows, &row_bytes) |*row, *bytes| row.* = .{ .key = &bytes[0], .value = &bytes[1] };
+    const result = try cache.scan(&cursor, &rows);
     try std.testing.expectEqual(@as(usize, 16), result.count);
     try std.testing.expect(!result.more and !cache.index_dirty);
     for (rows[0..result.count], 0..) |row, index| {
@@ -430,13 +432,13 @@ test "cache churn keeps lookup bounded and rebuilds ordering only for scans" {
     replacement.commit(1);
     replacement.release();
     cursor.after_len = 0;
-    const updated = try cache.scanBorrowed(&cursor, &rows);
+    const updated = try cache.scan(&cursor, &rows);
     try std.testing.expectEqual(cache.lookup.count(), updated.count);
     for (rows[0..updated.count], 0..) |row, index| {
-        try std.testing.expect(!std.mem.eql(u8, &zero, row.key));
-        if (index != 0) try std.testing.expect(std.mem.order(u8, rows[index - 1].key, row.key) == .lt);
+        try std.testing.expect(!std.mem.eql(u8, &zero, row.key[0..row.key_len]));
+        if (index != 0) try std.testing.expect(std.mem.order(u8, rows[index - 1].key[0..rows[index - 1].key_len], row.key[0..row.key_len]) == .lt);
     }
-    try std.testing.expectEqualSlices(u8, &new_key, rows[updated.count - 1].key);
+    try std.testing.expectEqualSlices(u8, &new_key, rows[updated.count - 1].key[0..rows[updated.count - 1].key_len]);
     try std.testing.expectEqual(@as(u8, 37), rows[updated.count - 1].value[0]);
     try cache.flush();
     while (cache.lookup.count() != 0) cache.invalidate(cache.lookup.keys()[0]);
@@ -1087,53 +1089,4 @@ test "packed reads bound their buffer and distinguish missing from unfinished va
     try std.testing.expectEqual(@as(usize, 34), first_output.used);
     for (second_values) |value| try std.testing.expectEqual(@as(usize, 0), value.?.len);
     try std.testing.expectEqual(@as(usize, 0), second_output.used);
-}
-
-test "a pass larger than the cache keeps its resident part cached when the rest is transient" {
-    const Backend = struct {
-        pub const write_batch_size = 192;
-        reads: usize = 0,
-
-        pub fn getBatch(self: *@This(), requests: []const records.Get, lengths: []?usize) !void {
-            self.reads += requests.len;
-            for (requests, lengths) |request, *length| {
-                request.destination[0] = request.key[0];
-                length.* = 1;
-            }
-        }
-
-        pub fn putBatch(_: *@This(), _: []const records.Write) !void {
-            return error.UnexpectedWrite;
-        }
-
-        pub fn fail(_: *@This()) void {}
-    };
-    const TestCache = records.CacheFor(Backend);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const slots = 16;
-    const batch = 4;
-    const resident = slots - batch;
-    var keys: [40][1]u8 = undefined;
-    for (&keys, 0..) |*key, index| key.* = .{@intCast(index)};
-    for ([_]bool{ false, true }) |streaming| {
-        var cache = try TestCache.init(arena.allocator(), std.testing.io, .{}, .{ .slots = slots, .key_bytes = 1, .value_bytes = 1 });
-        for (0..4) |pass| {
-            const before = cache.backend.reads;
-            var at: usize = 0;
-            while (at < keys.len) : (at += batch) {
-                var requests: [batch][]const u8 = undefined;
-                for (&requests, keys[at..][0..batch]) |*request, *key| request.* = key;
-                var leases: [batch]TestCache.Lease = undefined;
-                if (streaming and at >= resident) try cache.acquireManyTransient(&requests, &leases) else try cache.acquireMany(&requests, &leases);
-                for (requests, leases) |request, lease| try std.testing.expectEqualSlices(u8, request, lease.read().?);
-                for (leases) |lease| lease.release();
-            }
-            if (pass == 0) continue;
-            // A clock over a cyclic pass larger than itself misses every time; transient
-            // acquisitions leave the resident part to hit.
-            const expected: usize = if (streaming) keys.len - resident else keys.len;
-            try std.testing.expectEqual(expected, cache.backend.reads - before);
-        }
-    }
 }

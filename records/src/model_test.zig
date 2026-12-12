@@ -1348,9 +1348,11 @@ test "a scan stops before its bound, on disk and in the cache alike" {
     }
     var after: [4]u8 = undefined;
     var cursor: records.ScanCursor = .{ .after = &after, .before = "b" };
-    var rows: [8]records.BorrowedEntry = undefined;
-    const result = try cache.scanBorrowed(&cursor, &rows);
+    var row_bytes: [8][2][4]u8 = undefined;
+    var rows: [8]records.ScanEntry = undefined;
+    for (&rows, &row_bytes) |*row, *bytes| row.* = .{ .key = &bytes[0], .value = &bytes[1] };
+    const result = try cache.scan(&cursor, &rows);
     try std.testing.expect(!result.more);
     try std.testing.expectEqual(@as(usize, 3), result.count);
-    for (rows[0..3], [_][]const u8{ "a1", "a2", "a3" }) |row, expected| try std.testing.expectEqualStrings(expected, row.key);
+    for (rows[0..3], [_][]const u8{ "a1", "a2", "a3" }) |row, expected| try std.testing.expectEqualStrings(expected, row.key[0..row.key_len]);
 }

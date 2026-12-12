@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const records = @import("records");
 const storage = @import("storage");
 pub const bitplanes = @import("bitplanes.zig");
 
@@ -9,7 +8,6 @@ pub const dense_block_bytes = 1 + blocks * @sizeOf(u16);
 pub const biome_cells = 4 * 4 * 4;
 pub const biome_header_bytes = 1 + biome_cells * @sizeOf(u16);
 pub const maximum_decoded_bytes = biome_header_bytes + dense_block_bytes;
-pub const codec: records.Codec = .{ .encode = encode, .decode = decode };
 
 const palette_capacity = 2048;
 /// Bit planes of the widest palette.
