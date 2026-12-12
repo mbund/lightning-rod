@@ -197,6 +197,13 @@ const Options = struct {
     edit_layout: EditLayout = .cluster,
     /// Edits each call takes, all in one call at zero.
     edit_batch: usize = 0,
+    /// The grid layout: sections edited each tick, the chunks round the players in turn, and cells
+    /// edited in each, the same seeded ones every tick.
+    edit_sections: usize = 1,
+    edit_per_section: usize = 1,
+    /// The grid layout: the height of the sections edited, and what is set on even ticks.
+    edit_y: i32 = 64,
+    edit_block: []const u8 = "minecraft:stone",
     /// Primed TNT set off on the ground each TNT interval, apart enough not to reach each other.
     tnt: usize = 0,
     tnt_interval: usize = 20,
@@ -236,7 +243,7 @@ const Options = struct {
     tick_times: bool = false,
 };
 
-const EditLayout = enum { cluster, spread };
+const EditLayout = enum { cluster, spread, grid };
 
 /// A volley of arrows from a cannon above the players, fanned out and falling within the
 /// chunks around them.
@@ -303,19 +310,30 @@ fn flood(chunks: *Chunks, world: u32, count: usize, round: usize, state: u16) !v
 /// A measured tick's block edits through the world's blocks, as gameplay makes them, `batch` to a
 /// call: stone on even ticks, air on odd, so each changes what is there.
 fn blockEdits(simulation: *Simulation, world: u32, options: Options, tick: usize, edits: []vanilla.BlockEdit) !void {
-    const state: u16 = if (tick % 2 == 0) game_data.registry.block_stone_default_state else game_data.registry.block_air_default_state;
-    for (edits[0..options.block_edits], 0..) |*edit, index| edit.* = .{ .position = editPosition(options.edit_layout, index), .state = state };
+    const placed: u16 = if (options.edit_layout == .grid) @intCast(game_data.registry.blockStateId(options.edit_block) orelse return error.UnknownBlock) else game_data.registry.block_stone_default_state;
+    const state: u16 = if (tick % 2 == 0) placed else game_data.registry.block_air_default_state;
+    for (edits[0..options.block_edits], 0..) |*edit, index| edit.* = .{ .position = editPosition(options, index), .state = state };
     const blocks = simulation.get(vanilla.WorldBlocks);
     const batch = if (options.edit_batch == 0) options.block_edits else options.edit_batch;
     var at: usize = 0;
     while (at < options.block_edits) : (at += batch) try blocks.set(world, edits[at..@min(options.block_edits, at + batch)], .{});
 }
 
+/// Where edit `index` of the grid layout goes: the edits of a section together, its cells a seeded
+/// odd stride apart, so all differ.
+fn gridPosition(options: Options, index: usize) @import("chunks").Position {
+    const chunk: i32 = @intCast(index / options.edit_per_section);
+    const cell: i32 = @intCast((index % options.edit_per_section * 2654435761 + 0x5bd1) % 4096);
+    const section_y = options.edit_y >> 4;
+    return .{ .x = (@mod(chunk, 17) - 8) * 16 + @mod(cell, 16), .y = section_y * 16 + @divFloor(cell, 256), .z = (@divFloor(chunk, 17) - 8) * 16 + @mod(@divFloor(cell, 16), 16) };
+}
+
 /// Where edit `index` goes: a cluster fills a 16 by 16 floor a layer at a time above the ground,
 /// a spread takes the columns of the 17 by 17 chunks round the players in turn, a stride apart.
-fn editPosition(layout: EditLayout, index: usize) @import("chunks").Position {
+fn editPosition(options: Options, index: usize) @import("chunks").Position {
     const i: i32 = @intCast(index);
-    return switch (layout) {
+    return switch (options.edit_layout) {
+        .grid => gridPosition(options, index),
         .cluster => .{ .x = @mod(i, 16), .y = 70 + @divFloor(i, 256), .z = @mod(@divFloor(i, 16), 16) },
         .spread => spread: {
             const chunk = @mod(i, 289);
@@ -1420,6 +1438,14 @@ pub fn main(init: std.process.Init) !void {
             options.block_edits = try std.fmt.parseInt(usize, argument[14..], 10);
         } else if (std.mem.startsWith(u8, argument, "--edit-layout=")) {
             options.edit_layout = std.meta.stringToEnum(EditLayout, argument[14..]) orelse return error.InvalidArgument;
+        } else if (std.mem.startsWith(u8, argument, "--edit-sections=")) {
+            options.edit_sections = try std.fmt.parseInt(usize, argument[16..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--edit-per-section=")) {
+            options.edit_per_section = try std.fmt.parseInt(usize, argument[19..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--edit-y=")) {
+            options.edit_y = try std.fmt.parseInt(i32, argument[9..], 10);
+        } else if (std.mem.startsWith(u8, argument, "--edit-block=")) {
+            options.edit_block = argument[13..];
         } else if (std.mem.startsWith(u8, argument, "--edit-batch=")) {
             options.edit_batch = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--tnt=")) {
@@ -1461,6 +1487,10 @@ pub fn main(init: std.process.Init) !void {
         } else return error.InvalidArgument;
     }
     if (options.pages == 0 or options.ticks == 0 or options.samples == 0 or options.samples > 99) return error.InvalidArgument;
+    if (options.edit_layout == .grid) {
+        if (options.edit_sections == 0 or options.edit_sections > 289 or options.edit_per_section == 0 or options.edit_per_section > 4096) return error.InvalidArgument;
+        options.block_edits = options.edit_sections * options.edit_per_section;
+    }
     var output_buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &output_buffer);
     try output.interface.writeAll("# Synthetic sessions, vanilla gameplay plus TPS, autosave off, terrain worker excluded. Boundary mode measures Sessions lifecycle without gameplay.\n# CPU/wall columns include harness work. Tick is mean simulation wall time including instrumentation. Pacing adds 50ms sleeps outside the tick.\n");
