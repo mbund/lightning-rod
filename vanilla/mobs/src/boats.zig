@@ -29,7 +29,6 @@ const bodies = @import("vanilla_bodies");
 const boat_module = @import("boat.zig");
 const living = @import("living.zig");
 const Mobs = @import("mobs.zig").Mobs;
-const Mob = @import("mob.zig").Mob;
 
 const body = bodies.body;
 const mth = bodies.mth;

@@ -5,7 +5,6 @@ const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Edit = @import("world_blocks").Edit;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const players = @import("players").players;
-const block_sync = @import("terrain").block_sync;
 const block_changes = @import("terrain").block_changes;
 const chunks = @import("chunks");
 const worlds = @import("worlds");

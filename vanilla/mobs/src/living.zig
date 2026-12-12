@@ -9,19 +9,16 @@ const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
 const entity_move = @import("vanilla_bodies").entity_move;
-const mob_blocks = @import("vanilla_bodies").mob_blocks;
 const fluids = @import("vanilla_bodies").fluids;
 const Mob = @import("mob.zig").Mob;
 const Movement = @import("mob.zig").Movement;
 const DamageType = @import("mob.zig").DamageType;
 const Mobs = @import("mobs.zig").Mobs;
-const Sound = @import("mobs.zig").Sound;
 const mob_effects = @import("mob_effects.zig");
 const mob_combat = @import("mob_combat.zig");
 const effect_ids = @import("vanilla_survival").effects.ids;
 
 const Box = body.Box;
-const assert = std.debug.assert;
 
 pub fn width(mobs: *const Mobs, mob: Mob) f32 {
     const traits = mobs.traits(mob.entity.species);

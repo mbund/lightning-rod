@@ -16,7 +16,6 @@ const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Input = @import("players").input.Input;
 const Items = @import("vanilla_items").items.Items;
 
-const cursor = PlayerInventory.cursor;
 const all_slots = PlayerInventory.all_slots;
 
 pub const InventoryMenus = struct {

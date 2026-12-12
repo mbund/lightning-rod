@@ -1,5 +1,4 @@
 const vanilla_content = @import("vanilla_definitions").defaults;
-const bit_sets = @import("lightning_rod").system.bit_sets;
 const Visibility = @import("replication").visibility.Visibility;
 const std = @import("std");
 const block_synchronization = @import("terrain").block_sync;

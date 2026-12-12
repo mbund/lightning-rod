@@ -3,7 +3,6 @@
 //! by the local difficulty, and its shot. Strays are left out, so it does not freeze into one.
 
 const std = @import("std");
-const game_data = @import("game_data");
 const mob_state = @import("vanilla_mobs").mob;
 const species_data = @import("vanilla_mobs").species;
 const mob_equipment = @import("vanilla_mobs").mob_equipment;

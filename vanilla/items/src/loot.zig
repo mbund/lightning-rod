@@ -5,7 +5,6 @@ const ids = @import("vanilla_content").content_ids;
 const Tags = @import("vanilla_content").content_tags.Tags;
 const game_data = @import("game_data");
 const item_data = @import("item_data.zig");
-const Items = @import("items.zig").Items;
 const Enchantments = @import("enchantments.zig").Enchantments;
 const assert = std.debug.assert;
 const JavaRandom = @import("vanilla_content").java_random.JavaRandom;

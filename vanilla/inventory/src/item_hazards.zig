@@ -9,7 +9,6 @@ const entities = @import("entities");
 const inventories = @import("inventories");
 const encoding = game_data.encoding;
 const bodies = @import("vanilla_bodies");
-const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
 const Levels = bodies.levels.Levels;
 const BlockEdits = bodies.block_edits.BlockEdits;
@@ -22,7 +21,6 @@ const worlds = @import("worlds");
 
 const effects = bodies.block_effects;
 const JavaRandom = bodies.java_random.JavaRandom;
-const assert = std.debug.assert;
 
 const DamageType = bodies.damage_types.DamageType;
 const DamageTypes = bodies.damage_types.DamageTypes;

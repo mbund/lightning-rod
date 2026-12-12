@@ -4,8 +4,6 @@
 
 const std = @import("std");
 const extras = @import("extras.zig");
-const body = @import("vanilla_bodies").body;
-const mob_blocks = @import("vanilla_bodies").mob_blocks;
 const JavaRandom = @import("vanilla_bodies").java_random.JavaRandom;
 
 /// A species registered with the Mobs plugin, by the order they were registered in.

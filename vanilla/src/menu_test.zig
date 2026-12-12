@@ -31,7 +31,6 @@ const ExperienceState = @import("vanilla_player").experience_state.State;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const Random = @import("vanilla_content").random.Random;
 const Enchantments = @import("vanilla_items").enchantments.Enchantments;
-const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
 const InventoryCapacity = @import("vanilla_inventory").inventory_capacity.InventoryCapacity;
 const records = @import("records");
 const chunks = @import("chunks");

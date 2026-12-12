@@ -10,7 +10,6 @@ const game_data = @import("game_data");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
 const player_ticks = @import("players").player_ticks;
-const Player = @import("players").player_state.Player;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;

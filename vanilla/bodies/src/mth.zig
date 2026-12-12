@@ -5,7 +5,6 @@
 const std = @import("std");
 const game_data = @import("game_data");
 
-const assert = std.debug.assert;
 
 fn tableIndex(value: f32) u16 {
     // Java's float to int conversion saturates and turns NaN into 0, then the index keeps 16 bits.

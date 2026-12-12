@@ -22,7 +22,6 @@ const assert = std.debug.assert;
 const species_count = mob_state.max_species;
 
 pub const lane_count = lanes.count;
-const U64 = lanes.U64;
 const I32 = lanes.I32;
 const F32 = lanes.F32;
 const F64 = lanes.F64;

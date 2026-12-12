@@ -8,7 +8,6 @@ const protocols = @import("minecraft_packets").protocols;
 const packets = @import("minecraft_packets");
 const inventories = @import("inventories");
 const sessions = @import("sessions");
-const minecraft = @import("minecraft_model");
 const item_data = @import("vanilla_items").item_data;
 const ItemProperties = @import("vanilla_items").item_properties.ItemProperties;
 const item_packets = @import("vanilla_items").item_packets;

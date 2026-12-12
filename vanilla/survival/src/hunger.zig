@@ -8,7 +8,6 @@ const minecraft = @import("minecraft_model");
 const Players = @import("players").players.Players;
 const player_ticks = @import("players").player_ticks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
-const food_data = @import("vanilla_player").food_data;
 const Difficulty = @import("vanilla_difficulty").Difficulty;
 const ItemUsing = @import("vanilla_items").item_using.ItemUsing;
 const Levels = @import("vanilla_bodies").levels.Levels;
@@ -17,7 +16,6 @@ const fluids = @import("vanilla_bodies").fluids;
 const mth = @import("vanilla_bodies").mth;
 const PlayerDamage = @import("player_damage.zig").PlayerDamage;
 
-const assert = std.debug.assert;
 
 pub const Hunger = struct {
     pub const id = "minecraft:hunger";

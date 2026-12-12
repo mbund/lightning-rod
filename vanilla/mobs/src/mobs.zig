@@ -45,7 +45,6 @@ const senses = @import("senses.zig");
 const mob_combat = @import("mob_combat.zig");
 const mob_effects = @import("mob_effects.zig");
 const survival_effects = @import("vanilla_survival").effects;
-const custom_data = @import("vanilla_content").custom_data;
 const inventories = @import("inventories");
 const Lighting = @import("terrain").lighting.Lighting;
 const LightSample = @import("terrain").lighting.Sample;

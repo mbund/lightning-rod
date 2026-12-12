@@ -1,6 +1,5 @@
 //! Vanilla gameplay as plugins on the engine, and the default server that composes them with
 //! the engine's own plugins.
-const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const sessions = @import("sessions");
 const records = @import("records");

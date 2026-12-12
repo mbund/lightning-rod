@@ -12,7 +12,6 @@ const mob_state = @import("mob.zig");
 const Mobs = @import("mobs.zig").Mobs;
 
 const Mob = mob_state.Mob;
-const Target = mob_state.Target;
 
 /// BowItem.getUseDuration.
 const bow_use_duration = 72000;

@@ -11,7 +11,6 @@
 //! section order so they share reads, and tests only the living things under its swept box.
 
 const std = @import("std");
-const bit_sets = @import("lightning_rod").system.bit_sets;
 const IndexSet = @import("lightning_rod").system.IndexSet;
 const builtin = @import("builtin");
 const chunks = @import("chunks");

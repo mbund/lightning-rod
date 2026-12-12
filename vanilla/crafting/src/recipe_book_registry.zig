@@ -1,6 +1,5 @@
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
-const game_data = @import("game_data");
 const registry = @import("vanilla_content").registry;
 const recipes = @import("recipes.zig");
 const ItemRegistry = @import("vanilla_items").item_registry.ItemRegistry;

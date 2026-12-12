@@ -5,7 +5,6 @@ const command = @import("command_bench.zig");
 const inventory = @import("inventory_bench.zig");
 const mining_replication = @import("mining_replication_test.zig");
 const mining = @import("mining_bench.zig");
-const item_entities = @import("vanilla_item_entities").item_entities;
 
 test "operation counts for item physics section acquisition" {
     try gameplay.benchmarkItemPhysics();

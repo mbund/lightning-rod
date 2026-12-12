@@ -5,7 +5,6 @@ const inventories = @import("inventories");
 const protocols = @import("minecraft_packets").protocols;
 const damage_fixture = @import("damage_test_fixture.zig");
 const Test = damage_fixture.Test;
-const PlayerDamage = @import("vanilla_survival").player_damage.PlayerDamage;
 const Eating = @import("vanilla_survival").eating.Eating;
 const PlayerDeath = @import("vanilla_survival").player_death.PlayerDeath;
 const PlayerTicks = @import("players").player_ticks.PlayerTicks;

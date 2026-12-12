@@ -14,7 +14,6 @@ const fluids = bodies.fluids;
 const block_effects = bodies.block_effects;
 const JavaRandom = bodies.java_random.JavaRandom;
 const Box = body.Box;
-const assert = std.debug.assert;
 
 /// EntityType's size for every boat and raft, with a chest or without.
 pub const box_width: f32 = 1.375;

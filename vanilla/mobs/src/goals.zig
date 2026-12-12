@@ -5,7 +5,6 @@
 //! free or held by a goal of a lower priority.
 
 const std = @import("std");
-const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
 const entities = @import("entities");
 const living = @import("living.zig");

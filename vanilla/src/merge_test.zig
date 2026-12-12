@@ -13,7 +13,6 @@ const chunks = @import("chunks");
 const Items = @import("vanilla_items").items.Items;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Players = @import("players").players.Players;
-const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
 const ItemMerging = @import("vanilla_item_entities").item_merging.ItemMerging;
 const tick_module = @import("vanilla_inventory").item_tick;
 test "resident merge candidates filter metadata and conserve item ownership with bounded caches" {

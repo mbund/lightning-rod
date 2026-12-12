@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const mth = @import("vanilla_bodies").mth;
-const body = @import("vanilla_bodies").body;
 const living = @import("living.zig");
 const ai = @import("ai.zig");
 const pathfinding = @import("pathfinding.zig");
@@ -15,7 +14,6 @@ const Mobs = @import("mobs.zig").Mobs;
 const Mob = mob_state.Mob;
 const Path = mob_state.Path;
 const PathType = mob_blocks.PathType;
-const assert = std.debug.assert;
 
 pub fn inProgress(mob: Mob) bool {
     return !done(mob);
