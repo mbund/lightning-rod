@@ -394,3 +394,99 @@ test "what lies across section and column borders before a column ticks is count
     for (across.seen) |seen| try std.testing.expect(seen);
     try std.testing.expectEqual(@as(usize, 0), across.misplaced);
 }
+
+const Quiet = struct {
+    fn run(_: *Quiet, _: Hit) !void {}
+};
+
+test "counts kept up by the rows edits reach equal counting every section again" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path: [256]u8 = undefined;
+    var store = try storage.Store.init(allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/random-ticks-rows", .{directory.sub_path}) });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
+    defer registry.deinit();
+    const terrain = try chunks.Chunks.init(arena.allocator(), io, .{ .edit_sections = 1, .simulation_sections = 27, .cache_sections = 96 }, .{
+        .metrics = &registry,
+        .storage = try store.openSpace(chunks.Chunks.id),
+        .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}),
+    });
+    var source: Source = .{};
+    terrain.setSource(chunks.Source.init(&source, Source.read));
+    const catalog = try Worlds.allocate(arena.allocator(), .{ .maximum = 1 });
+    const world = try catalog.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 2 } });
+    var player_records = [_]Players.Player{.{ .handle = .{ .index = 0, .generation = 1 }, .world = world, .position = .{ .x = 8, .y = 4, .z = 8 } }};
+    var player_plugin: Players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try player_plugin.initIndexes(arena.allocator());
+    try player_plugin.rebuildIndexes();
+    const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog });
+    const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
+    const tickable = try handlers.addSet();
+    const marker = try handlers.addSet();
+    const cover = try handlers.addSet();
+    handlers.include(tickable, 1);
+    handlers.include(marker, 2);
+    handlers.include(cover, 3);
+    var quiet: Quiet = .{};
+    // Grass's shape: a marker in a box around it that nothing covers.
+    try handlers.register(.{ .selected = tickable, .nodes = &.{
+        .{ .set = marker },
+        .{ .set = cover },
+        .{ .offset = .{ .of = 1, .by = .{ 0, 1, 0 } } },
+        .{ .not = 2 },
+        .{ .both = .{ 0, 3 } },
+        .{ .any = .{ .of = 4, .low = .{ -2, -3, -1 }, .high = .{ 1, 2, 2 } } },
+    } }, .init(Quiet, &quiet, Quiet.run));
+    const random = try RandomTicks.init(arena.allocator(), .{ .speed = 3 }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers });
+    terrain.attach();
+    defer terrain.stop();
+    for (0..1500) |_| {
+        domains.tick();
+        try loaded.tick();
+        _ = try terrain.generation.processBatch(io);
+        try terrain.poll();
+        try random.tick();
+    }
+    var prng: std.Random.DefaultPrng = .init(0x726f7773);
+    const draw = prng.random();
+    const workspace = try arena.allocator().create(chunks.layer.Workspace);
+    var checked: usize = 0;
+    var acting: usize = 0;
+    for (0..200) |_| {
+        // Edits near borders of the columns that tick, several in a section at times.
+        var edits: [12]@import("world_blocks").Edit = undefined;
+        const count = 1 + draw.uintLessThan(usize, edits.len);
+        for (edits[0..count]) |*edit| edit.* = .{
+            .position = .{ .x = draw.intRangeLessThan(i32, -20, 36), .y = draw.intRangeLessThan(i32, 0, 32), .z = draw.intRangeLessThan(i32, -20, 36) },
+            .state = draw.uintLessThan(u16, 4),
+        };
+        try loaded.set(world, edits[0..count], .{});
+        domains.tick();
+        try loaded.tick();
+        try random.tick();
+        for (random.column_states) |state| {
+            if (!state.live or state.asking) continue;
+            for (0..state.count) |offset| {
+                const y = state.minimum + @as(i32, @intCast(offset));
+                var around: chunks.layer.Neighbourhood = @splat(null);
+                for (&around, 0..) |*section, at| {
+                    const found = loaded.place(state.world, state.x + @as(i32, @intCast(at % 3)) - 1, y + @as(i32, @intCast(at / 9)) - 1, state.z + @as(i32, @intCast(at / 3 % 3)) - 1) orelse continue;
+                    section.* = .{ .cells = loaded.view(found).blocks };
+                }
+                var expected: [64]u64 = undefined;
+                const expected_count = handlers.layer.evaluate(workspace, &around, &expected);
+                try std.testing.expectEqual(expected_count, state.counts[offset]);
+                if (expected_count != 0) try std.testing.expectEqualSlices(u64, &expected, &random.slots.at(state.slots[offset]).mask);
+                checked += 1;
+                acting += @intFromBool(expected_count != 0);
+            }
+        }
+    }
+    try std.testing.expect(checked > 2000 and acting > 500);
+}

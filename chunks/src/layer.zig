@@ -56,8 +56,8 @@ const Reach = struct { low: [3]i16 = @splat(0), high: [3]i16 = @splat(0) };
 
 const width_z = 16 + 2 * @as(usize, halo[2]);
 const width_y = 16 + 2 * @as(usize, halo[1]);
-const rows = width_y * width_z;
-const Volume = [rows]u32;
+const volume_rows = width_y * width_z;
+const Volume = [volume_rows]u32;
 
 pub const Layer = struct {
     /// The sets each block state is in, one bit per set.
@@ -73,6 +73,9 @@ pub const Layer = struct {
     reach: [rules_max]Reach = @splat(.{}),
     /// How far an edit changes what acts, the union of every rule's reach.
     influence: Reach = .{},
+    /// How far from a cell any node of any rule is evaluated to decide it: the rows past the
+    /// ones updated that an update works out.
+    margin: Reach = .{},
 
     pub fn init(properties: []const u8) Layer {
         assert(properties.len > 0);
@@ -123,6 +126,31 @@ pub const Layer = struct {
             }
             reaches[index] = reach;
         }
+        // Where each node is evaluated, from the cell decided: the last node at the cell
+        // itself, and each node's inputs where it reads them. Every place must lie in the
+        // volume, so that reading past it, which gives nothing, never decides a cell.
+        var demands: [nodes_max]?Reach = @splat(null);
+        if (rule.nodes.len != 0) demands[rule.nodes.len - 1] = .{};
+        var margin = self.margin;
+        var at = rule.nodes.len;
+        while (at > 0) {
+            at -= 1;
+            const demand = demands[at] orelse continue;
+            for (0..3) |axis| {
+                if (-demand.low[axis] > halo[axis] or demand.high[axis] > halo[axis]) return error.LayerReach;
+            }
+            margin = merge(margin, demand);
+            switch (rule.nodes[at]) {
+                .set => {},
+                .offset => |offset| demands[offset.of] = widen(demands[offset.of], demand, offset.by, offset.by),
+                .any => |box| demands[box.of] = widen(demands[box.of], demand, box.low, box.high),
+                .both, .either => |pair| for (pair) |of| {
+                    demands[of] = widen(demands[of], demand, @splat(0), @splat(0));
+                },
+                .not => |of| demands[of] = widen(demands[of], demand, @splat(0), @splat(0)),
+            }
+        }
+        self.margin = margin;
         const index = self.count;
         @memcpy(self.nodes[index][0..rule.nodes.len], rule.nodes);
         self.selected[index] = rule.selected;
@@ -149,6 +177,25 @@ pub const Layer = struct {
             result.high[axis] = @max(a.high[axis], b.high[axis]);
         }
         return result;
+    }
+
+    /// `demand` moved by `low` to `high`, merged into what was demanded before.
+    fn widen(before: ?Reach, demand: Reach, low: [3]i8, high: [3]i8) Reach {
+        var moved: Reach = undefined;
+        for (0..3) |axis| {
+            moved.low[axis] = demand.low[axis] + low[axis];
+            moved.high[axis] = demand.high[axis] + high[axis];
+        }
+        return if (before) |other| merge(other, moved) else moved;
+    }
+
+    /// The volume rows an update of `rows` works out: those rows and the margin around them.
+    fn window(self: *const Layer, rows: Rows) Window {
+        assert(!rows.empty());
+        return .{
+            .y = .{ @max(volume_window.y[0], @as(i32, rows.low[0]) + self.margin.low[1]), @min(volume_window.y[1], @as(i32, rows.high[0]) + self.margin.high[1]) },
+            .z = .{ @max(volume_window.z[0], @as(i32, rows.low[1]) + self.margin.low[2]), @min(volume_window.z[1], @as(i32, rows.high[1]) + self.margin.high[2]) },
+        };
     }
 
     /// Identifies what the layer computes, for records derived from it.
@@ -243,25 +290,97 @@ pub const Layer = struct {
     /// rules that reach past the cell, so they may be null when `candidates` said none are.
     pub fn evaluate(self: *const Layer, workspace: *Workspace, sections: *const Neighbourhood, output: *[64]u64) u16 {
         @memset(output, 0);
+        return self.update(workspace, sections, .all, output, 0);
+    }
+
+    /// Works out again which cells act in some rows of the center section, after edits that
+    /// could change only those. `output` holds what acted before, `count` how many, and both are
+    /// brought up to date: the rest of the rows are kept. Answers the new count.
+    pub fn update(self: *const Layer, workspace: *Workspace, sections: *const Neighbourhood, rows: Rows, output: *[64]u64, count: u16) u16 {
+        assert(!rows.empty());
+        var counted = count;
+        var y = rows.low[0];
+        while (true) : (y += 1) {
+            var z = rows.low[1];
+            while (true) : (z += 1) {
+                const at = @as(usize, y) * 4 + z / 4;
+                const shift_by: u6 = @intCast(@as(usize, z % 4) * 16);
+                const before: u16 = @truncate(output[at] >> shift_by);
+                counted -= @popCount(before);
+                output[at] &= ~(@as(u64, 0xffff) << shift_by);
+                if (z == rows.high[1]) break;
+            }
+            if (y == rows.high[0]) break;
+        }
         const wanted = self.candidates(sections[13]);
-        if (wanted.rules == 0) return 0;
-        if (wanted.neighbours) workspace.fill(self, sections) else workspace.fillCenter(self, sections[13]);
+        if (wanted.rules == 0) return counted;
+        const window_rows = self.window(rows);
+        if (wanted.neighbours) workspace.fill(self, sections, window_rows) else workspace.fillCenter(self, sections[13], window_rows);
         for (0..self.count) |index| {
             const rule = self.ruleAt(index);
             if (wanted.rules & (@as(u8, 1) << @intCast(index)) == 0) continue;
-            const result = workspace.run(rule);
+            const result = workspace.run(rule, window_rows);
             const selected = &workspace.sets[rule.selected];
-            for (0..16) |y| for (0..16) |z| {
-                const row = rowIndex(@intCast(y), @intCast(z));
-                const bits: u16 = @truncate((selected[row] & result[row]) >> halo[0]);
-                output[y * 4 + z / 4] |= @as(u64, bits) << @intCast((z % 4) * 16);
-            };
+            y = rows.low[0];
+            while (true) : (y += 1) {
+                var z = rows.low[1];
+                while (true) : (z += 1) {
+                    const row = rowIndex(y, z);
+                    const bits: u16 = @truncate((selected[row] & result[row]) >> halo[0]);
+                    output[@as(usize, y) * 4 + z / 4] |= @as(u64, bits) << @intCast(@as(usize, z % 4) * 16);
+                    if (z == rows.high[1]) break;
+                }
+                if (y == rows.high[0]) break;
+            }
         }
-        var count: u16 = 0;
-        for (output) |word| count += @popCount(word);
-        return count;
+        y = rows.low[0];
+        while (true) : (y += 1) {
+            var z = rows.low[1];
+            while (true) : (z += 1) {
+                counted += @popCount(@as(u16, @truncate(output[@as(usize, y) * 4 + z / 4] >> @intCast(@as(usize, z % 4) * 16))));
+                if (z == rows.high[1]) break;
+            }
+            if (y == rows.high[0]) break;
+        }
+        return counted;
     }
 };
+
+/// Rows of a section's cells by y and z, both ends included, each a row of 16 cells along x.
+/// Empty where a low end lies past its high end.
+pub const Rows = struct {
+    /// By y, then z.
+    low: [2]u4,
+    high: [2]u4,
+
+    pub const all: Rows = .{ .low = .{ 0, 0 }, .high = .{ 15, 15 } };
+    pub const none: Rows = .{ .low = .{ 15, 15 }, .high = .{ 0, 0 } };
+
+    pub fn empty(self: Rows) bool {
+        return self.low[0] > self.high[0] or self.low[1] > self.high[1];
+    }
+
+    pub fn merge(self: Rows, other: Rows) Rows {
+        if (other.empty()) return self;
+        if (self.empty()) return other;
+        return .{
+            .low = .{ @min(self.low[0], other.low[0]), @min(self.low[1], other.low[1]) },
+            .high = .{ @max(self.high[0], other.high[0]), @max(self.high[1], other.high[1]) },
+        };
+    }
+};
+
+/// Volume rows by y and z, both ends included.
+const Window = struct { y: [2]i32, z: [2]i32 };
+
+const volume_window: Window = .{
+    .y = .{ -@as(i32, halo[1]), 15 + @as(i32, halo[1]) },
+    .z = .{ -@as(i32, halo[2]), 15 + @as(i32, halo[2]) },
+};
+
+fn inside(window: Window, y: i32, z: i32) bool {
+    return y >= window.y[0] and y <= window.y[1] and z >= window.z[0] and z <= window.z[1];
+}
 
 pub const Candidates = struct { rules: u8 = 0, neighbours: bool = false };
 
@@ -285,14 +404,18 @@ pub const Workspace = struct {
     masks: [27][64]u64 = undefined,
     tables: [27]Table = undefined,
 
-    fn fillCenter(self: *Workspace, layer: *const Layer, center: ?Source) void {
+    fn fillCenter(self: *Workspace, layer: *const Layer, center: ?Source, window: Window) void {
         for (0..sets_max) |set| {
             if (layer.used & (@as(u8, 1) << @intCast(set)) == 0) continue;
             const mask = sectionMask(layer, center, @intCast(set));
-            @memset(&self.sets[set], 0);
-            for (0..16) |y| for (0..16) |z| {
-                self.sets[set][rowIndex(@intCast(y), @intCast(z))] = @as(u32, maskRow(&mask, @intCast(y), @intCast(z))) << halo[0];
-            };
+            var y = window.y[0];
+            while (y <= window.y[1]) : (y += 1) {
+                var z = window.z[0];
+                while (z <= window.z[1]) : (z += 1) {
+                    const within = y >= 0 and y < 16 and z >= 0 and z < 16;
+                    self.sets[set][rowIndex(y, z)] = if (within) @as(u32, maskRow(&mask, @intCast(y), @intCast(z))) << halo[0] else 0;
+                }
+            }
         }
     }
 
@@ -341,12 +464,12 @@ pub const Workspace = struct {
     };
 
     /// As `fill`, of sections as the tick keeps them: only the rows rules reach, every set at once.
-    fn fillCells(self: *Workspace, layer: *const Layer, sections: *const Neighbourhood) void {
+    fn fillCells(self: *Workspace, layer: *const Layer, sections: *const Neighbourhood, window: Window) void {
         for (&self.tables, sections) |*table, section| table.init(layer, section);
-        var y: i32 = -@as(i32, halo[1]);
-        while (y < 16 + @as(i32, halo[1])) : (y += 1) {
-            var z: i32 = -@as(i32, halo[2]);
-            while (z < 16 + @as(i32, halo[2])) : (z += 1) {
+        var y = window.y[0];
+        while (y <= window.y[1]) : (y += 1) {
+            var z = window.z[0];
+            while (z <= window.z[1]) : (z += 1) {
                 const first = neighbour(-1, @intCast(@divFloor(y, 16)), @intCast(@divFloor(z, 16)));
                 var lines: [3]@Vector(16, u8) = undefined;
                 for (&lines, self.tables[first..][0..3]) |*line, *table| line.* = table.row(layer, @intCast(@mod(y, 16)), @intCast(@mod(z, 16)));
@@ -365,19 +488,19 @@ pub const Workspace = struct {
         }
     }
 
-    fn fill(self: *Workspace, layer: *const Layer, sections: *const Neighbourhood) void {
+    fn fill(self: *Workspace, layer: *const Layer, sections: *const Neighbourhood, window: Window) void {
         const in_memory = for (sections) |section| {
             if (section) |source| if (source == .sets) break false;
         } else true;
-        if (in_memory) return self.fillCells(layer, sections);
+        if (in_memory) return self.fillCells(layer, sections, window);
         for (0..sets_max) |set| {
             if (layer.used & (@as(u8, 1) << @intCast(set)) == 0) continue;
             for (sections, &self.masks) |section, *mask| mask.* = sectionMask(layer, section, @intCast(set));
             const volume = &self.sets[set];
-            var y: i32 = -@as(i32, halo[1]);
-            while (y < 16 + @as(i32, halo[1])) : (y += 1) {
-                var z: i32 = -@as(i32, halo[2]);
-                while (z < 16 + @as(i32, halo[2])) : (z += 1) {
+            var y = window.y[0];
+            while (y <= window.y[1]) : (y += 1) {
+                var z = window.z[0];
+                while (z <= window.z[1]) : (z += 1) {
                     const sy: i2 = @intCast(@divFloor(y, 16));
                     const sz: i2 = @intCast(@divFloor(z, 16));
                     const ly: u4 = @intCast(@mod(y, 16));
@@ -392,7 +515,9 @@ pub const Workspace = struct {
         }
     }
 
-    fn run(self: *Workspace, rule: Rule) *const Volume {
+    /// The rule's value in the rows of `window`. Rows past it read as false: no cell an update
+    /// decides reads them, as the window holds every place any node is evaluated for it.
+    fn run(self: *Workspace, rule: Rule, window: Window) *const Volume {
         if (rule.nodes.len == 0) {
             @memset(&self.scratch[0], std.math.maxInt(u32));
             return &self.scratch[0];
@@ -400,60 +525,78 @@ pub const Workspace = struct {
         for (rule.nodes, 0..) |node, index| {
             const out = &self.nodes[index];
             switch (node) {
-                .set => |set| out.* = self.sets[set],
-                .offset => |offset| shift(out, &self.nodes[offset.of], offset.by[0], offset.by[1], offset.by[2]),
-                .any => |box| self.dilate(out, &self.nodes[box.of], box.low, box.high),
-                .both => |pair| for (out, self.nodes[pair[0]], self.nodes[pair[1]]) |*row, a, b| {
-                    row.* = a & b;
-                },
-                .either => |pair| for (out, self.nodes[pair[0]], self.nodes[pair[1]]) |*row, a, b| {
-                    row.* = a | b;
-                },
-                .not => |of| for (out, self.nodes[of]) |*row, a| {
-                    row.* = ~a;
-                },
+                .set => |set| combine(out, &self.sets[set], &self.sets[set], .a, window),
+                .offset => |offset| shift(out, &self.nodes[offset.of], offset.by[0], offset.by[1], offset.by[2], window),
+                .any => |box| self.dilate(out, &self.nodes[box.of], box.low, box.high, window),
+                .both => |pair| combine(out, &self.nodes[pair[0]], &self.nodes[pair[1]], .both, window),
+                .either => |pair| combine(out, &self.nodes[pair[0]], &self.nodes[pair[1]], .either, window),
+                .not => |of| combine(out, &self.nodes[of], &self.nodes[of], .not_a, window),
             }
         }
         return &self.nodes[rule.nodes.len - 1];
     }
 
+    /// Each row of the window from the rows of `a` and `b` in the same place.
+    fn combine(out: *Volume, a: *const Volume, b: *const Volume, comptime how: enum { a, not_a, both, either }, window: Window) void {
+        var y = window.y[0];
+        while (y <= window.y[1]) : (y += 1) {
+            const first = rowIndex(y, window.z[0]);
+            const last = rowIndex(y, window.z[1]) + 1;
+            for (out[first..last], a[first..last], b[first..last]) |*row, left, right| row.* = switch (how) {
+                .a => left,
+                .not_a => ~left,
+                .both => left & right,
+                .either => left | right,
+            };
+        }
+    }
+
     /// Each cell takes the value of `input` at the cell `x`, `y` and `z` away. Values from
-    /// past the volume are false.
-    fn shift(out: *Volume, input: *const Volume, x: i32, y: i32, z: i32) void {
-        var row_y: i32 = -@as(i32, halo[1]);
-        while (row_y < 16 + @as(i32, halo[1])) : (row_y += 1) {
-            var row_z: i32 = -@as(i32, halo[2]);
-            while (row_z < 16 + @as(i32, halo[2])) : (row_z += 1) {
+    /// past the window are false.
+    fn shift(out: *Volume, input: *const Volume, x: i32, y: i32, z: i32, window: Window) void {
+        var row_y = window.y[0];
+        while (row_y <= window.y[1]) : (row_y += 1) {
+            var row_z = window.z[0];
+            while (row_z <= window.z[1]) : (row_z += 1) {
                 const from_y = row_y + y;
                 const from_z = row_z + z;
-                const inside = from_y >= -@as(i32, halo[1]) and from_y < 16 + @as(i32, halo[1]) and from_z >= -@as(i32, halo[2]) and from_z < 16 + @as(i32, halo[2]);
-                out[rowIndex(row_y, row_z)] = if (inside) shiftX(input[rowIndex(from_y, from_z)], x) else 0;
+                out[rowIndex(row_y, row_z)] = if (inside(window, from_y, from_z)) shiftX(input[rowIndex(from_y, from_z)], x) else 0;
             }
         }
     }
 
     /// Each cell holds when `input` holds anywhere in the box around it, one axis at a time.
-    fn dilate(self: *Workspace, out: *Volume, input: *const Volume, low: [3]i8, high: [3]i8) void {
+    fn dilate(self: *Workspace, out: *Volume, input: *const Volume, low: [3]i8, high: [3]i8, window: Window) void {
         const along_x = &self.scratch[0];
-        for (along_x, input) |*row, value| {
-            var merged: u32 = 0;
-            var x: i32 = low[0];
-            while (x <= high[0]) : (x += 1) merged |= shiftX(value, x);
-            row.* = merged;
+        var row_y = window.y[0];
+        while (row_y <= window.y[1]) : (row_y += 1) {
+            const first = rowIndex(row_y, window.z[0]);
+            const last = rowIndex(row_y, window.z[1]) + 1;
+            for (along_x[first..last], input[first..last]) |*row, value| {
+                var merged: u32 = 0;
+                var x: i32 = low[0];
+                while (x <= high[0]) : (x += 1) merged |= shiftX(value, x);
+                row.* = merged;
+            }
         }
         const along_z = &self.scratch[1];
-        @memset(along_z, 0);
+        clear(along_z, window);
         var z: i32 = low[2];
         while (z <= high[2]) : (z += 1) {
-            shift(out, along_x, 0, 0, z);
-            for (along_z, out) |*row, value| row.* |= value;
+            shift(out, along_x, 0, 0, z, window);
+            combine(along_z, along_z, out, .either, window);
         }
-        @memset(out, 0);
+        clear(out, window);
         var y: i32 = low[1];
         while (y <= high[1]) : (y += 1) {
-            shift(along_x, along_z, 0, y, 0);
-            for (out, along_x) |*row, value| row.* |= value;
+            shift(along_x, along_z, 0, y, 0, window);
+            combine(out, out, along_x, .either, window);
         }
+    }
+
+    fn clear(out: *Volume, window: Window) void {
+        var y = window.y[0];
+        while (y <= window.y[1]) : (y += 1) @memset(out[rowIndex(y, window.z[0])..][0..@intCast(window.z[1] - window.z[0] + 1)], 0);
     }
 };
 
@@ -647,13 +790,103 @@ test "sections as the tick keeps them act as the same sections stored do" {
         try std.testing.expectEqualSlices(u64, &one, &other);
         // All that rules could reach, whether these do or not.
         var other_workspace: Workspace = .{};
-        workspace.fill(&layer, &encoded);
-        other_workspace.fill(&layer, &kept);
+        workspace.fill(&layer, &encoded, volume_window);
+        other_workspace.fill(&layer, &kept, volume_window);
         for (0..sets_max) |set| if (layer.used & (@as(u8, 1) << @intCast(set)) != 0) try std.testing.expectEqualSlices(u32, &workspace.sets[set], &other_workspace.sets[set]);
         widest = @max(widest, count);
         found += @intFromBool(count > 0);
     }
     try std.testing.expect(found > 80 and widest > 100);
+}
+
+test "updating the rows edits reach gives what working out the whole section gives" {
+    const sections = @import("sections.zig");
+    var layer = try testLayer();
+    // Sugar cane's shape: a cell with dirt two below and cover above it.
+    try layer.add(.{ .selected = 1, .nodes = &.{
+        .{ .set = 1 },
+        .{ .offset = .{ .of = 0, .by = .{ 0, -2, 0 } } },
+        .{ .set = 2 },
+        .{ .offset = .{ .of = 2, .by = .{ 0, 1, 0 } } },
+        .{ .both = .{ 1, 3 } },
+    } });
+    // Nodes evaluated away from the cell, past what the rule reads in the end.
+    try layer.add(.{ .selected = 2, .nodes = &.{
+        .{ .set = 0 },
+        .{ .offset = .{ .of = 0, .by = .{ 2, 3, -1 } } },
+        .{ .any = .{ .of = 1, .low = .{ -1, -1, 0 }, .high = .{ 0, 0, 2 } } },
+        .{ .offset = .{ .of = 2, .by = .{ -2, -3, 1 } } },
+        .{ .not = 3 },
+    } });
+    try std.testing.expect(layer.margin.high[1] > layer.influence.high[1] or layer.margin.low[1] < layer.influence.low[1]);
+    const packer = try std.testing.allocator.create(sections.Packer);
+    defer std.testing.allocator.destroy(packer);
+    packer.* = .{};
+    const spaces = try std.testing.allocator.create([27]sections.Packed.Space);
+    defer std.testing.allocator.destroy(spaces);
+    const states = try std.testing.allocator.create([27][4096]u16);
+    defer std.testing.allocator.destroy(states);
+    var prng: std.Random.DefaultPrng = .init(0x7265636f756e74);
+    const random = prng.random();
+    var workspace: Workspace = .{};
+    var updates: usize = 0;
+    var partial: usize = 0;
+    var changed: usize = 0;
+    for (0..64) |_| {
+        for (states, 0..) |*section, index| {
+            const flat_section = flat();
+            for (section, 0..) |*state, cell| state.* = if (index / 9 == 1) std.mem.readInt(u16, flat_section.bytes[1 + cell * 2 ..][0..2], .little) else if (index / 9 == 0) dirt else air;
+            for (0..random.uintLessThan(usize, 300)) |_| section[random.int(u12)] = random.uintLessThan(u16, 4);
+        }
+        var around: Neighbourhood = undefined;
+        for (&around, states, spaces) |*slot, *section, *space| slot.* = .{ .cells = packer.pack(section, space).blocks };
+        var mask: [64]u64 = undefined;
+        var count = layer.evaluate(&workspace, &around, &mask);
+        for (0..16) |_| {
+            var rows: Rows = .none;
+            for (0..1 + random.uintLessThan(usize, if (random.boolean()) 2 else 12)) |_| {
+                // Mostly near the center, where edits reach it.
+                const section = if (random.uintLessThan(u8, 3) == 0) random.uintLessThan(usize, 27) else 13;
+                const cell = random.int(u12);
+                states[section][cell] = random.uintLessThan(u16, 4);
+                const at = [3]i32{
+                    @as(i32, @intCast(section % 3)) * 16 - 16 + (cell & 15),
+                    @as(i32, @intCast(section / 9)) * 16 - 16 + (cell >> 8),
+                    @as(i32, @intCast(section / 3 % 3)) * 16 - 16 + ((cell >> 4) & 15),
+                };
+                var low: [3]i32 = undefined;
+                var high: [3]i32 = undefined;
+                for (0..3) |axis| {
+                    low[axis] = @max(0, at[axis] - layer.influence.high[axis]);
+                    high[axis] = @min(15, at[axis] - layer.influence.low[axis]);
+                }
+                if (low[0] > high[0] or low[1] > high[1] or low[2] > high[2]) continue;
+                rows = rows.merge(.{ .low = .{ @intCast(low[1]), @intCast(low[2]) }, .high = .{ @intCast(high[1]), @intCast(high[2]) } });
+            }
+            for (&around, states, spaces) |*slot, *section, *space| slot.* = .{ .cells = packer.pack(section, space).blocks };
+            var expected: [64]u64 = undefined;
+            const expected_count = layer.evaluate(&workspace, &around, &expected);
+            if (!rows.empty()) {
+                const before = mask;
+                count = layer.update(&workspace, &around, rows, &mask, count);
+                updates += 1;
+                partial += @intFromBool(!std.meta.eql(rows, Rows.all));
+                changed += @intFromBool(!std.mem.eql(u64, &before, &mask));
+            }
+            try std.testing.expectEqualSlices(u64, &expected, &mask);
+            try std.testing.expectEqual(expected_count, count);
+        }
+    }
+    try std.testing.expect(updates > 500 and partial > 400 and changed > 100);
+}
+
+test "a node evaluated past the halo is refused, though what the rule reads in the end lies inside" {
+    var layer: Layer = .init(&test_properties);
+    try std.testing.expectError(error.LayerReach, layer.add(.{ .selected = 0, .nodes = &.{
+        .{ .set = 1 },
+        .{ .offset = .{ .of = 0, .by = .{ 0, 4, 0 } } },
+        .{ .offset = .{ .of = 1, .by = .{ 0, -8, 0 } } },
+    } }));
 }
 
 /// The 27 sections around one as stored, by `neighbour`. A null one holds air.

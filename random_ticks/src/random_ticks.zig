@@ -164,6 +164,8 @@ pub const RandomTicks = struct {
         /// Sections an edit may have changed what acts in, counted again on this thread before
         /// the next hit.
         recount: u32 = 0,
+        /// Of each section in `recount`, the rows of cells the edits may have changed.
+        rows: [sections_max]layer.Rows = @splat(.none),
         live: bool = false,
     };
 
@@ -275,39 +277,51 @@ pub const RandomTicks = struct {
         if (high[0] < 0) return;
         const influence = self.deps.registry.layer.influence;
         // A cell reads cells up to `influence` away, so an edit reaches cells that far back.
-        const from_x = @divFloor(low[0] - influence.high[0], 16);
-        const to_x = @divFloor(high[0] - influence.low[0], 16);
-        const from_y = @divFloor(low[1] - influence.high[1], 16);
-        const to_y = @divFloor(high[1] - influence.low[1], 16);
-        const from_z = @divFloor(low[2] - influence.high[2], 16);
-        const to_z = @divFloor(high[2] - influence.low[2], 16);
-        var z = from_z;
-        while (z <= to_z) : (z += 1) {
-            var x = from_x;
-            while (x <= to_x) : (x += 1) {
+        var reached_low: [3]i32 = undefined;
+        var reached_high: [3]i32 = undefined;
+        for (0..3) |axis| {
+            reached_low[axis] = low[axis] - influence.high[axis];
+            reached_high[axis] = high[axis] - influence.low[axis];
+        }
+        var z = @divFloor(reached_low[2], 16);
+        while (z <= @divFloor(reached_high[2], 16)) : (z += 1) {
+            var x = @divFloor(reached_low[0], 16);
+            while (x <= @divFloor(reached_high[0], 16)) : (x += 1) {
                 // Columns past the edge of the coordinate range do not exist.
                 const column_x = std.math.add(i32, section.x, x) catch continue;
                 const column_z = std.math.add(i32, section.z, z) catch continue;
-                self.markRecount(section.world, column_x, column_z, section.y + from_y, section.y + to_y);
+                var y = @divFloor(reached_low[1], 16);
+                while (y <= @divFloor(reached_high[1], 16)) : (y += 1) {
+                    const rows: layer.Rows = .{
+                        .low = .{ local(reached_low[1] - y * 16), local(reached_low[2] - z * 16) },
+                        .high = .{ local(reached_high[1] - y * 16), local(reached_high[2] - z * 16) },
+                    };
+                    self.markRecount(section.world, column_x, column_z, section.y + y, rows);
+                }
             }
         }
     }
 
-    /// Marks the sections from `from` to `to` of a column to count again here. A column still
-    /// waiting for its first count is asked for again instead, as that answer may miss the edit.
-    fn markRecount(self: *RandomTicks, world: u32, x: i32, z: i32, from: i32, to: i32) void {
+    /// A coordinate in a section, from one relative to it that may lie past it.
+    fn local(at: i32) u4 {
+        return @intCast(std.math.clamp(at, 0, 15));
+    }
+
+    /// Marks rows of a section of a column to count again here. A column still waiting for its
+    /// first count is asked for again instead, as that answer may miss the edit.
+    fn markRecount(self: *RandomTicks, world: u32, x: i32, z: i32, y: i32, rows: layer.Rows) void {
+        assert(!rows.empty());
         const index = self.find(world, x, z) orelse return;
         const state = &self.column_states[index];
         if (state.asking) {
             state.answer_stale = true;
             return;
         }
-        const bottom = @max(from, state.minimum);
-        const top = @min(to, state.minimum + @as(i32, state.count) - 1);
-        if (bottom > top) return;
+        if (y < state.minimum or y >= state.minimum + @as(i32, state.count)) return;
+        const offset: usize = @intCast(y - state.minimum);
         const was = state.recount;
-        var y = bottom;
-        while (y <= top) : (y += 1) state.recount |= @as(u32, 1) << @intCast(y - state.minimum);
+        state.recount |= @as(u32, 1) << @intCast(offset);
+        state.rows[offset] = state.rows[offset].merge(rows);
         if (was != 0) return;
         // Every column is listed at most once, and there are no more columns.
         assert(self.recounting_count < self.recounting.len);
@@ -325,14 +339,22 @@ pub const RandomTicks = struct {
             const state = &self.column_states[index];
             var pending = state.recount;
             state.recount = 0;
-            if (!state.live or state.asking) continue;
-            while (pending != 0) : (pending &= pending - 1) try self.recountSection(index, @intCast(@ctz(pending)));
+            if (!state.live or state.asking) {
+                state.rows = @splat(.none);
+                continue;
+            }
+            while (pending != 0) : (pending &= pending - 1) {
+                const offset: u8 = @intCast(@ctz(pending));
+                const rows = state.rows[offset];
+                state.rows[offset] = .none;
+                try self.recountSection(index, offset, rows);
+            }
         }
     }
 
-    /// Counts a section's acting cells from the blocks in memory, which every column about one whose
-    /// random ticks run has its own in.
-    fn recountSection(self: *RandomTicks, index: u32, offset: u8) !void {
+    /// Counts again a section's acting cells in the rows edits reached, from the blocks in memory,
+    /// which every column about one whose random ticks run has its own in.
+    fn recountSection(self: *RandomTicks, index: u32, offset: u8, rows: layer.Rows) !void {
         const state = self.column_states[index];
         const loaded = self.deps.world_blocks;
         var sections: layer.Neighbourhood = @splat(null);
@@ -341,7 +363,12 @@ pub const RandomTicks = struct {
             section.* = .{ .cells = loaded.view(found).blocks };
         }
         assert(sections[layer.neighbour(0, 0, 0)] != null);
-        const count = self.deps.registry.layer.evaluate(self.workspace, &sections, &self.recount_mask);
+        // What acted before is kept by its slot, and a section with no slot had nothing acting,
+        // unless the pool ran out under it: then it is all counted again.
+        const slot_index = state.slots[offset];
+        const kept = slot_index != none or state.counts[offset] == 0;
+        if (slot_index != none) self.recount_mask = self.slotAt(slot_index).mask else @memset(&self.recount_mask, 0);
+        const count = self.deps.registry.layer.update(self.workspace, &sections, if (kept) rows else .all, &self.recount_mask, if (kept) state.counts[offset] else 0);
         self.setCount(index, offset, count, self.cursor);
         if (count != 0) {
             const slot = self.column_states[index].slots[offset];
