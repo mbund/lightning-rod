@@ -60,9 +60,13 @@ const Policy = struct {
 const defaults = lightning_rod.plugin.compose(.{ vanilla.plugins(), lightning_rod.plugin.configured(tps.Tps, .{}), lightning_rod.plugin.configured(Policy, .{}) });
 const Simulation = lightning_rod.Simulation(@TypeOf(defaults));
 
+/// Ticks the ground items have before measuring, to settle and reach their clients.
+const ground_settle = 200;
+/// Blocks between drops: wide enough, and the far ones lie beyond every player's view.
+const drop_spacing: usize = 2;
+
 const Options = struct {
     players: ?usize = null,
-    capacity: ?usize = null,
     pages: usize = 1024,
     /// Columns players keep in view, and simulate, each way.
     view_distance: i32 = 8,
@@ -72,9 +76,6 @@ const Options = struct {
     samples: usize = 3,
     instrumentation: bool = true,
     detail: bool = false,
-    /// Ticks between checkpoints, none if null, as the server autosaves.
-    autosave: ?u32 = null,
-    paced: bool = false,
     /// Cows on a grid around the players, settled before measuring.
     cows: usize = 0,
     /// Sheep in a field of their own beside the cows', and whether idle mobs tick as the herd.
@@ -88,8 +89,6 @@ const Options = struct {
     loop: usize = 0,
     /// How many of the nine kinds the ground items take in turn: with fewer, neighbours merge.
     ground_kinds: usize = 9,
-    /// Ticks the ground items have before measuring, to settle and reach their clients.
-    ground_settle: usize = 200,
     /// The ground items lie on and in low blocks, a kind each block in turn, every seventh of
     /// them aged never to despawn, and while measuring one block in turn goes and comes back.
     ground_blocks: bool = false,
@@ -97,8 +96,6 @@ const Options = struct {
     survival: bool = false,
     /// The time of day the run starts at, as /time set gives it.
     time: ?i64 = null,
-    /// The difficulty, as /difficulty sets it.
-    difficulty: ?vanilla.difficulty.Level = null,
     herd: bool = true,
     /// Blocks between neighbouring cows, and how far east of the players the field's middle is.
     cow_spacing: f64 = 2,
@@ -148,8 +145,6 @@ const Options = struct {
     volley_interval: usize = 0,
     /// Dropped items spread around the players, left to settle before measuring.
     drops: usize = 0,
-    /// Blocks between drops: wide enough, and the far ones lie beyond every player's view.
-    drop_spacing: usize = 2,
     /// Items dropped together on each spot, of two kinds, to merge as they land.
     drop_stack: usize = 1,
     /// Flying arrows far from every player with their columns not forced: they freeze.
@@ -176,8 +171,6 @@ const Options = struct {
     /// Items sent as vanilla's ServerEntity sends them, to hold what is sent to: on their interval
     /// and whenever ItemEntity.tick marks them needing sync.
     vanilla_item_sync: bool = false,
-    /// MiB of memory entity state lives in, every kind's tables together: past it, the server stops.
-    entity_memory: ?usize = null,
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
     /// sends what it would: off, players never see anything.
     stream: bool = false,
@@ -730,8 +723,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     var catalog = try protocols.Default.init(backing);
     defer catalog.deinit(backing);
     const selected = &catalog.values;
-    const maximum = options.capacity orelse @max(32, count);
-    if (maximum < count or maximum == 0) return error.InvalidCapacity;
+    const maximum = @max(32, count);
     const service = try sessions.Service.init(backing, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .pages = options.pages, .page_bytes = 65536, .protocols = selected });
     defer service.deinit();
     const plugins = lightning_rod.plugin.compose(.{
@@ -741,7 +733,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128 of
             // them, so past about a hundred the default runs out and their columns never tick.
             lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = @max(256 * 1024 * 1024, maximum * 441 * 6 * 1024), .blocks_of = game_data.registry.block_state_to_block }),
-            lightning_rod.plugin.configured(vanilla.Entities, if (options.entity_memory) |mib| vanilla.Entities.Configuration{ .memory = mib * 1024 * 1024 } else vanilla.Entities.Configuration.forPlayers(maximum)),
+            lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(maximum)),
             lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
             lightning_rod.plugin.configured(vanilla.Projectiles, .{ .sleep = options.sleep }),
             lightning_rod.plugin.configured(vanilla.FallingBlocks, .{ .sleep = options.sleep }),
@@ -762,7 +754,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         lightning_rod.plugin.configured(tps.Tps, .{}),
         lightning_rod.plugin.configured(Policy, .{}),
     });
-    const simulation = try Simulation.init(backing, io, &store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, service, sessions.Service.beginTick, sessions.Service.endAndFlush), .autosave = .{ .ticks = options.autosave }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation } });
+    const simulation = try Simulation.init(backing, io, &store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, service, sessions.Service.beginTick, sessions.Service.endAndFlush), .autosave = .{ .ticks = null }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation } });
     try simulation.initialize(plugins, .{ .metrics = &simulation.metrics });
     defer {
         simulation.close(.{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + 5 * std.time.ns_per_s } }) catch @panic("benchmark shutdown failed");
@@ -854,7 +846,6 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     const mobs = simulation.get(vanilla.Mobs);
     const cow_species = simulation.get(vanilla.Cow).species;
     if (options.time) |day_time| simulation.get(vanilla.Time).set(day_time);
-    if (options.difficulty) |level| simulation.get(vanilla.Difficulty).set(level);
     if (options.cows + options.sheep + options.skeletons > 0) {
         // A square field on the flat grass, its middle east of the players at 8, 8 by the offset,
         // and the sheep's as large south of it, or in its place where there are no cows.
@@ -925,7 +916,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             if (placed % 64 == 0) try simulation.get(vanilla.Entities).settle();
         }
         // Settled, through their first merge checks and their first sending, before measuring.
-        for (0..options.ground_settle) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+        for (0..ground_settle) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
     }
     if (options.loop > 0) {
         try buildLoop(simulation, spawn_world);
@@ -943,7 +934,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             try dropped.createMany(requests[0..batch], made[0..batch]);
             index += batch;
         }
-        for (0..options.ground_settle) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+        for (0..ground_settle) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
     }
     if (options.drops > 0) {
         const dropped = simulation.get(vanilla.ItemEntities);
@@ -952,7 +943,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         const side = std.math.sqrt(options.drops) + 1;
         for (0..options.drops) |index| {
             // Two blocks apart, so they do not merge, in the chunks around the players.
-            const spacing: f64 = @floatFromInt(options.drop_spacing);
+            const spacing: f64 = @floatFromInt(drop_spacing);
             const x: f64 = -40.5 + @as(f64, @floatFromInt(index % side)) * spacing;
             const z: f64 = -40.5 + @as(f64, @floatFromInt(index / side)) * spacing;
             if (options.drop_edits > 0) try simulation.get(Chunks).setBlock(spawn_world, dropSupport(index, side), game_data.registry.block_stone_default_state);
@@ -1073,7 +1064,6 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         const process_cpu = std.Io.Clock.now(.cpu_process, io).nanoseconds;
         const wall = std.Io.Clock.now(.awake, io).nanoseconds;
         for (0..options.ticks) |tick| {
-            if (options.paced) try std.Io.sleep(io, .fromMilliseconds(50), .awake);
             if (options.walk != 0 and count > 0) {
                 const start = players.records[0].position;
                 const packet = try Protocol.play.toServer.write(&buffers[tick % 2][0]).move_player_pos_rot();
@@ -1178,7 +1168,6 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     if (options.boats > 0) try writer.print("  boats now={d} asleep={d}\n", .{ simulation.get(vanilla.Boats).count(), simulation.get(vanilla.Boats).asleepCount() });
     if (options.sand + options.sand_slab > 0) try writer.print("  falling now={d} peak={d}\n", .{ simulation.get(vanilla.FallingBlocks).count(), falling_peak });
     try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
-    if (packet_counts) |counts| for (counts, packet_bytes, 0..) |sent, bytes, packet| if (sent > 0) try writer.print("  packet 0x{x:0>2}: {d} {d} bytes\n", .{ packet, sent, bytes });
     var resting: usize = 0;
     var ticked: usize = 0;
     for (0..mobs.active.count) |active_at| {
@@ -1223,9 +1212,6 @@ var checking_tracking = false;
 /// Each player's stream of packets so far, hashed, when digests are asked: what clients receive,
 /// however replication groups its sends.
 var wire_streams: []u64 = &.{};
-/// Packets clients got by id, when asked, measured ticks and the rest alike.
-var packet_counts: ?[256]u64 = null;
-var packet_bytes: [256]u64 = @splat(0);
 /// Bytes every client got over the measured ticks, every packet's, for runs to be held to.
 var measured_bytes: u64 = 0;
 var measuring = false;
@@ -1289,10 +1275,6 @@ fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const
         while (pieces.next()) |bytes| {
             packets.* += 1;
             if (measuring) measured_bytes += bytes.len * packet.recipients.len;
-            if (packet_counts) |*counts| {
-                counts[packetId(bytes)] += packet.recipients.len;
-                packet_bytes[packetId(bytes)] += bytes.len * packet.recipients.len;
-            }
             recipients.* += packet.recipients.len;
             if (wire_streams.len != 0) {
                 // The bench's boss bar shows its tick times, which no two runs share.
@@ -1312,8 +1294,6 @@ pub fn main(init: std.process.Init) !void {
     while (args.next()) |argument| {
         if (std.mem.startsWith(u8, argument, "--players=")) {
             options.players = try std.fmt.parseInt(usize, argument[10..], 10);
-        } else if (std.mem.startsWith(u8, argument, "--capacity=")) {
-            options.capacity = try std.fmt.parseInt(usize, argument[11..], 10);
         } else if (std.mem.startsWith(u8, argument, "--view-distance=")) {
             options.view_distance = try std.fmt.parseInt(i32, argument[16..], 10);
         } else if (std.mem.startsWith(u8, argument, "--simulation-distance=")) {
@@ -1328,8 +1308,6 @@ pub fn main(init: std.process.Init) !void {
             options.samples = try std.fmt.parseInt(usize, argument[10..], 10);
         } else if (std.mem.startsWith(u8, argument, "--cows=")) {
             options.cows = try std.fmt.parseInt(usize, argument[7..], 10);
-        } else if (std.mem.startsWith(u8, argument, "--ground-settle=")) {
-            options.ground_settle = try std.fmt.parseInt(usize, argument[16..], 10);
         } else if (std.mem.eql(u8, argument, "--ground-blocks")) {
             options.ground_blocks = true;
         } else if (std.mem.startsWith(u8, argument, "--ground-kinds=")) {
@@ -1342,8 +1320,6 @@ pub fn main(init: std.process.Init) !void {
             options.skeletons = try std.fmt.parseInt(usize, argument[12..], 10);
         } else if (std.mem.eql(u8, argument, "--survival")) {
             options.survival = true;
-        } else if (std.mem.startsWith(u8, argument, "--difficulty=")) {
-            options.difficulty = std.meta.stringToEnum(vanilla.difficulty.Level, argument[13..]) orelse return error.UnknownDifficulty;
         } else if (std.mem.startsWith(u8, argument, "--time=")) {
             options.time = try std.fmt.parseInt(i64, argument[7..], 10);
         } else if (std.mem.startsWith(u8, argument, "--sheep=")) {
@@ -1368,26 +1344,18 @@ pub fn main(init: std.process.Init) !void {
             options.restart_at = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--restart-gap=")) {
             options.restart_gap = try std.fmt.parseInt(usize, argument[14..], 10);
-        } else if (std.mem.eql(u8, argument, "--packet-counts")) {
-            packet_counts = @splat(0);
         } else if (std.mem.eql(u8, argument, "--vanilla-item-sync")) {
             options.vanilla_item_sync = true;
         } else if (std.mem.eql(u8, argument, "--relative-digests")) {
             options.relative_digests = true;
-        } else if (std.mem.startsWith(u8, argument, "--autosave=")) {
-            options.autosave = try std.fmt.parseInt(u32, argument[11..], 10);
         } else if (std.mem.startsWith(u8, argument, "--item-checkpoints=")) {
             options.item_checkpoints = try std.fmt.parseInt(usize, argument[19..], 10);
         } else if (std.mem.eql(u8, argument, "--stream")) {
             options.stream = true;
-        } else if (std.mem.startsWith(u8, argument, "--entity-memory=")) {
-            options.entity_memory = try std.fmt.parseInt(usize, argument[16..], 10);
         } else if (std.mem.eql(u8, argument, "--unforced")) {
             options.unforced = true;
         } else if (std.mem.startsWith(u8, argument, "--drop-stack=")) {
             options.drop_stack = try std.fmt.parseInt(usize, argument[13..], 10);
-        } else if (std.mem.startsWith(u8, argument, "--drop-spacing=")) {
-            options.drop_spacing = try std.fmt.parseInt(usize, argument[15..], 10);
         } else if (std.mem.startsWith(u8, argument, "--drop-edits=")) {
             options.drop_edits = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.eql(u8, argument, "--no-item-sleep")) {
@@ -1432,8 +1400,6 @@ pub fn main(init: std.process.Init) !void {
             options.digest = true;
         } else if (std.mem.eql(u8, argument, "--uring")) {
             options.uring = true;
-        } else if (std.mem.eql(u8, argument, "--paced")) {
-            options.paced = true;
         } else if (std.mem.startsWith(u8, argument, "--block-edits=")) {
             options.block_edits = try std.fmt.parseInt(usize, argument[14..], 10);
         } else if (std.mem.startsWith(u8, argument, "--edit-layout=")) {
@@ -1493,7 +1459,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var output_buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &output_buffer);
-    try output.interface.writeAll("# Synthetic sessions, vanilla gameplay plus TPS, autosave off, terrain worker excluded. Boundary mode measures Sessions lifecycle without gameplay.\n# CPU/wall columns include harness work. Tick is mean simulation wall time including instrumentation. Pacing adds 50ms sleeps outside the tick.\n");
+    try output.interface.writeAll("# Synthetic sessions, vanilla gameplay plus TPS, autosave off, terrain worker excluded. Boundary mode measures Sessions lifecycle without gameplay.\n# CPU/wall columns include harness work. Tick is mean simulation wall time including instrumentation.\n");
     try output.interface.writeAll("mode       players   slots      cpu_us     wall_us     tick_us    packets   recipients\n");
     const counts = [_]usize{ 0, 2, 16, 64, 256 };
     const selected_counts = [_]usize{options.players orelse 0};
