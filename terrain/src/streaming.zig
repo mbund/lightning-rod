@@ -36,9 +36,6 @@ pub const Streaming = struct {
         delivery_workspace: ?*delivery_cache.Workspace = null,
         prefetch: u2 = 0,
         occlusion: bool = true,
-        occlusion_columns: ?usize = null,
-        occlusion_summary_columns: ?usize = null,
-        occlusion_mixed_sections: ?usize = null,
         /// Bound column variants per submission. Complete tiles rotate between observers.
         work: lightning_rod.system.work.Limits = .{ .guaranteed = .{ .operations = 1 }, .burst = .{ .operations = batch_max - 1 } },
         /// Shown where a chunk source stores no biomes. Plains, as vanilla generates by default.
@@ -932,9 +929,6 @@ pub const Streaming = struct {
 
         const side: usize = @intCast((deps.players.config.render_distance + @as(i32, config.prefetch)) * 2 + 1);
         const visibility_side = side + 2 * section_visibility_world.Source.horizon_padding;
-        if (config.occlusion) {
-            if (config.occlusion_columns) |columns| if (columns < (visibility_side + 2) * (visibility_side + 2)) return error.VisibilityCacheTooSmall;
-        }
         // Per-column state covers every column the client may still hold, not only those delivered.
         const grid = chunk_horizon.Index.init(@intCast(side));
         assert(grid.width >= side);
@@ -987,9 +981,8 @@ pub const Streaming = struct {
             .prepared_classifications = prepared_classifications,
             .geometry = try section_visibility_world.World.init(allocator, .{
                 .properties = properties,
-                .columns = if (config.occlusion) config.occlusion_columns orelse (visibility_side + 2) * (visibility_side + 2) else 1,
-                .summary_columns = if (config.occlusion) config.occlusion_summary_columns orelse try std.math.mul(usize, streams.len, (visibility_side + 2) * (visibility_side + 2)) else 0,
-                .mixed_sections = if (config.occlusion) config.occlusion_mixed_sections else null,
+                .columns = if (config.occlusion) (visibility_side + 2) * (visibility_side + 2) else 1,
+                .summary_columns = if (config.occlusion) try std.math.mul(usize, streams.len, (visibility_side + 2) * (visibility_side + 2)) else 0,
                 .views = streams.len,
                 .radius = if (config.occlusion) @intCast((visibility_side - 1) / 2) else 0,
             }),
@@ -2405,7 +2398,7 @@ pub const Streaming = struct {
                     continue;
                 if (!chunk_horizon.contains(self.streamRadius(index), stream.center, item.at) or (self.hasSent(index, item.at) and !self.needsRefresh(index, item.at))) continue;
                 if (stream.delivered == 0 and !std.meta.eql(item.at, stream.center)) continue;
-                if (self.needsSource(index) and !self.deliveryReady(index, item.at)) {
+                if (self.needsSource(index) and self.columnView(index, item.at) == null) {
                     const location: section_visibility_world.Column = .{ .world = item.world, .x = item.at.x, .z = item.at.z, .minimum = stream.minimum_section };
                     if (self.nearMask(index, location, stream.section_count) == 0) continue;
                 }
@@ -3295,10 +3288,6 @@ pub const Streaming = struct {
         return self.views[index].occlusion and self.geometry.ready(index);
     }
 
-    fn canConcealColumn(self: *const Streaming, index: usize, at: Position) bool {
-        return self.columnView(index, at) != null;
-    }
-
     /// The view that decides what of the column the player sees: its finished sweep, or the sweep
     /// under way once the flood has passed the column, so the nearest columns go out while the
     /// farthest are still being learned.
@@ -3307,10 +3296,6 @@ pub const Streaming = struct {
         if (self.sources[index].known and self.geometry.readyColumn(index, at.x, at.z)) return index;
         if (self.geometry.passedColumn(index, at.x, at.z) != null) return index;
         return null;
-    }
-
-    fn deliveryReady(self: *const Streaming, index: usize, at: Position) bool {
-        return self.columnView(index, at) != null;
     }
 
     fn disclosureMasks(self: *const Streaming, index: usize, column: section_visibility_world.Column, count: usize) DisclosureMasks {
@@ -3386,7 +3371,7 @@ pub const Streaming = struct {
         const stream = self.streams[index];
         if (!view.ready or view.world != column.world or stream.setup != .streaming or stream.generation != handle.generation) return false;
         if (!chunk_horizon.contains(self.streamRadius(index), stream.center, column.at)) return false;
-        const ready = self.deliveryReady(index, column.at);
+        const ready = self.columnView(index, column.at) != null;
         // Vanilla sends a column once. Clients of 1.21.5 and later wait on their loading screen
         // for the column they stand in and do not move where they have none, so no column goes
         // ahead of the visibility that decides it, to be sent again whole once that is known.
@@ -3798,7 +3783,7 @@ pub const Streaming = struct {
         const radius = self.streamRadius(index);
         if (!chunk_horizon.contains(radius, stream.center, at)) return;
         const rank = self.order.positionRank(stream.center, at);
-        const ready = !self.config.occlusion or !self.views[index].occlusion or self.deliveryReady(index, at);
+        const ready = !self.config.occlusion or !self.views[index].occlusion or self.columnView(index, at) != null;
         if (self.hasSent(index, at) and ready) {
             const column: section_visibility_world.Column = .{ .world = self.views[index].world, .x = at.x, .z = at.z, .minimum = stream.minimum_section };
             const masks = self.disclosureMasks(index, column, stream.section_count);
@@ -5163,7 +5148,7 @@ test "completed leading columns bypass a pending center whose collision terrain 
     streaming.advanceCursor(0);
     try std.testing.expectEqual(@as(usize, 0), streams[0].cursor);
     while (!streaming.geometry.ready(view_index)) _ = streaming.geometry.advance();
-    try std.testing.expect(streaming.deliveryReady(0, leading));
+    try std.testing.expect(streaming.columnView(0, leading) != null);
     streaming.refresh(0, false);
     const selected = streaming.order.at(streams[0].center, streams[0].cursor);
     try std.testing.expectEqual(leading.x, selected.x);
