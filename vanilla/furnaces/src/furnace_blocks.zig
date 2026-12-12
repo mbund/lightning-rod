@@ -511,16 +511,12 @@ pub const FurnaceBlocks = struct {
         var next: [slots]?inventories.Stack = undefined;
         for (contents, &next) |value, *stack| stack.* = value.stack;
         self.deps.inventory.scratch.reset();
-        const selected = try self.deps.furnaces.prepareSmelting(self.deps.inventory.deps.items, .{
-            .world = key.world,
-            .position = .{ .x = key.position.x, .y = key.position.y, .z = key.position.z },
-        }, next, &self.deps.inventory.scratch);
-        defer selected.release();
+        const selected = try self.deps.furnaces.prepareSmelting(self.deps.inventory.deps.items, next);
         const kind = selected.input_kind;
         const recipe = selected.recipe;
         const input_kind: i32 = if (kind) |value| @intCast(value) else -1;
         const recipe_id: [32]u8 = if (recipe) |value| self.reward_ids[value.index] else @splat(0);
-        const source_id: inventories.Item = if (recipe != null and recipe.?.dynamic) next[0].?.item else no_source;
+        const source_id: inventories.Item = no_source;
         const duration = if (recipe) |value| value.plan.ticks else 0;
         if (state.input != input_kind or !std.mem.eql(u8, &state.recipe, &recipe_id) or state.source != source_id or state.duration != duration) state.cook = 0;
         state.input = input_kind;
@@ -554,7 +550,7 @@ pub const FurnaceBlocks = struct {
             state.cook += 1;
             if (state.cook == state.duration) {
                 state.cook = 0;
-                try self.recordCooking(key, recipe.?.index, if (recipe.?.dynamic) recipe.?.plan.experience else null);
+                try self.recordCooking(key, recipe.?.index, null);
                 const input = next[0].?;
                 const output = result.?;
                 const draft = recipe.?.plan.result;

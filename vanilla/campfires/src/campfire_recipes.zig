@@ -52,8 +52,8 @@ pub const CampfireRecipes = struct {
         return .{ .book = self.table.book, .alternatives = self.table.alternatives, .property_sets = (&self.inputs)[0..1] };
     }
 
-    /// CampfireBlockEntity cooks with nothing but a recipe's result and time, so none carries a
-    /// callback, and the experience the book shows is never given.
+    /// CampfireBlockEntity cooks with nothing but a recipe's result and time, and the experience
+    /// the book shows is never given.
     pub fn compile(self: *CampfireRecipes, allocator: std.mem.Allocator, scratch: std.mem.Allocator, _: Definitions) !Data {
         const table = try self.prepare(allocator, scratch, self.deps.recipes.entries);
         return .{ .table = table.cookingTable(), .inputs = try recipes.propertySet(allocator, "minecraft:campfire_input", table.recipes) };

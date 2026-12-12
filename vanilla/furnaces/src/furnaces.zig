@@ -64,7 +64,6 @@ pub const Furnaces = struct {
         const recipes_of = self.table.recipes;
         if (kind >= recipes_of.len) return null;
         const recipe = recipes_of[kind] orelse return null;
-        if (recipe.callback != null) return null;
         return .{ .kind = recipe.output, .count = recipe.count };
     }
     pub fn addFuels(self: *Furnaces, entries: []const recipes.FuelDefinition) !void {
@@ -86,7 +85,6 @@ pub const Furnaces = struct {
         return recipes.prepare(allocator, scratch, &self.deps.items.tags, game_data.registry.item_names, .{
             .types = &.{smelting_type},
             .tables = .cooking,
-            .callbacks = true,
             .station = @intCast(game_data.registry.itemId("minecraft:furnace").?),
             .fuels = definitions.fuels,
             .fuel_conversions = definitions.fuel_conversions,
@@ -111,76 +109,13 @@ pub const Furnaces = struct {
         try conversions.appendSlice(allocator, given.fuel_conversions);
         return .{ .fuels = fuels.items, .fuel_conversions = conversions.items };
     }
-    pub fn prepareSmelting(self: *const Furnaces, items: *Items, location: fuel.Location, stacks: [3]?inventories.Stack, scratch: *std.heap.FixedBufferAllocator) !smelting.Selection {
+    pub fn prepareSmelting(self: *const Furnaces, items: *Items, stacks: [3]?inventories.Stack) !smelting.Selection {
         const input = stacks[0] orelse return .{};
         const pinned = try items.acquire(input);
         const kind = pinned.view.kind;
-        const variants = if (self.table.variants.len == 0) &.{} else self.table.variants[kind];
-        if (variants.len == 0) {
-            pinned.release();
-            const recipe = self.table.recipes[kind] orelse return .{ .input_kind = kind };
-            std.debug.assert(recipe.callback == null);
-            return .{ .input_kind = kind, .recipe = try standardSmelting(items, recipe) };
-        }
-        var prepared: smelting.Prepared = .{
-            .plan = undefined,
-            .result = undefined,
-            .maximum = 0,
-            .index = 0,
-            .dynamic = true,
-            .count = 1,
-        };
-        prepared.pins[0] = pinned;
-        var transferred = false;
-        defer if (!transferred) prepared.release();
-        var others: [2]inventories.Stack = undefined;
-        var count: usize = 0;
-        for (stacks[1..3]) |stack| if (stack) |value| {
-            others[count] = value;
-            count += 1;
-        };
-        try items.acquireMany(others[0..count], prepared.pins[1 .. 1 + count]);
-        prepared.count += count;
-        var fuel_view: ?crafting.Input = null;
-        var output_view: ?crafting.Input = null;
-        var at: usize = 1;
-        if (stacks[1]) |stack| {
-            fuel_view = .{ .stack = stack, .view = prepared.pins[at].view };
-            at += 1;
-        }
-        if (stacks[2]) |stack| output_view = .{ .stack = stack, .view = prepared.pins[at].view };
-        for (variants) |recipe| {
-            const start = scratch.end_index;
-            const context: smelting.Context = .{
-                .world = location.world,
-                .position = location.position,
-                .input = .{ .stack = input, .view = pinned.view },
-                .fuel = fuel_view,
-                .output = output_view,
-                .standard = standardPlan(recipe),
-                .scratch = scratch,
-            };
-            const plan = try recipe.callback.?.call(&context) orelse {
-                scratch.end_index = start;
-                continue;
-            };
-            try smelting.validate(plan);
-            if (plan.consume > input.count) {
-                scratch.end_index = start;
-                continue;
-            }
-            const maximum = try items.maximumDefinition(plan.result.kind, plan.result.components);
-            if (plan.result.count > maximum or try item_data.encodedSize(plan.result.components) > items.deps.inventories.config.max_item_bytes) return error.InvalidSmeltingPlan;
-            prepared.plan = plan;
-            prepared.result = .{ .item = try item_data.define(items.deps.inventories, plan.result.kind, plan.result.components), .count = plan.result.count };
-            prepared.maximum = maximum;
-            prepared.index = recipe.index;
-            transferred = true;
-            return .{ .input_kind = kind, .recipe = prepared };
-        }
-        const fallback = self.table.recipes[kind] orelse return .{ .input_kind = kind };
-        if (fallback.callback != null) return .{ .input_kind = kind };
-        return .{ .input_kind = kind, .recipe = try standardSmelting(items, fallback) };
+        pinned.release();
+        const recipe = self.table.recipes[kind] orelse return .{ .input_kind = kind };
+        return .{ .input_kind = kind, .recipe = try standardSmelting(items, recipe) };
     }
 
     fn standardPlan(recipe: recipes.Recipe) smelting.Plan {
@@ -193,7 +128,6 @@ pub const Furnaces = struct {
             .result = .{ .item = recipe.item_id orelse try item_data.define(items.deps.inventories, recipe.output, recipe.components), .count = recipe.count },
             .maximum = recipe.stack_limit,
             .index = recipe.index,
-            .dynamic = false,
         };
     }
 
