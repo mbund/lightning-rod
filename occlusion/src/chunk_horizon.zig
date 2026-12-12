@@ -137,11 +137,6 @@ pub const Order = struct {
         const alignment: usize = (@as(u32, @bitCast(center.z)) & mask) * self.tile_side + (@as(u32, @bitCast(center.x)) & mask);
         return self.ranks[@as(usize, self.tile_side) * self.tile_side * area + alignment * area + @as(usize, @intCast(z)) * side + @as(usize, @intCast(x))];
     }
-
-    pub fn sameTile(self: Order, a: Position, b: Position) bool {
-        const mask = ~@as(i32, self.tile_side - 1);
-        return a.x & mask == b.x & mask and a.z & mask == b.z & mask;
-    }
 };
 
 pub fn spiral(index: usize) Position {

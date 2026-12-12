@@ -302,7 +302,7 @@ test "column batches acquire topology once and preserve scalar classifications" 
             .selected = @splat(if (solid) std.math.maxInt(u64) else 0),
         } };
         read.* = .{ .section = .{ .world = 0, .x = 1, .y = @as(i32, @intCast(index)) - 4, .z = 0 }, .result = classification };
-        try std.testing.expect(scalar.learnClassification(.{ .world = 0, .x = 1, .z = 0, .minimum = -4 }, count, index, classification));
+        try std.testing.expect(try scalar.learnClassifications(&.{read.*}, -4, count, .source));
     }
     try std.testing.expect(try batched.learnClassifications(&reads, -4, count, .source));
     try std.testing.expectEqual(@as(u64, 3 * count), scalar.acquisitions);
@@ -854,7 +854,6 @@ test "removing a room floor reveals its opaque neighboring section after cached 
 pub const World = struct {
     pub const Configuration = struct { columns: usize, views: usize, radius: i32, mixed_sections: ?usize = null, summary_columns: usize = 0, properties: ?[]const u8 = null };
     pub const batch_max = 192;
-    pub const source_batch_max = 9;
     pub const Metadata = enum { source, topology };
     pub const Advance = struct { requests: []const chunks.classification.Column, progressed: bool };
 
@@ -890,9 +889,7 @@ pub const World = struct {
     frontier: std.DynamicBitSetUnmanaged,
     missing: [chunks.classification.column_batch_max]chunks.classification.Column = undefined,
     missing_count: usize = 0,
-    flags_learned: u64 = 0,
     active: ?usize = null,
-    steps: u64 = 0,
     builds: u64 = 0,
     rebuilds: u64 = 0,
     unchanged: u64 = 0,
@@ -1283,15 +1280,6 @@ pub const World = struct {
         self.learnClassified(tile, column, offset, &solid, stone, air);
     }
 
-    pub fn learnClassification(self: *World, column: Column, count: usize, offset: usize, classification: *const chunks.encoding.Classification) bool {
-        if (classification.* == .unavailable) return false;
-        assert(offset < count);
-        const tile = self.acquire(column, count) orelse return false;
-        if (tile.known & (@as(u32, 1) << @intCast(offset)) != 0) return true;
-        if (classification.* == .summary) self.applySummary(tile, offset, classification.summary.common) else self.applyClassification(tile, offset, &classification.known, null, .source) catch unreachable;
-        return true;
-    }
-
     pub fn learnColumnTopology(self: *World, columns: []const chunks.classification.Column, summaries: []const chunks.classification.ColumnSummary) !bool {
         assert(columns.len == summaries.len and columns.len <= chunks.classification.column_batch_max);
         var learned = false;
@@ -1338,7 +1326,6 @@ pub const World = struct {
                     target.closed |= bit * @intFromBool(!open);
                     target.air |= bit * @intFromBool(common & air_property != 0);
                     target.stone |= bit * @intFromBool(common & stone_property != 0);
-                    self.flags_learned += 1;
                 } else if (summary_.prefixed & bit != 0) {
                     target.topology.set(offset, try visibility.Section.prefixTopology(summary_.prefixes[offset][0..summary_.prefix_bytes]));
                     self.restored += 1;
@@ -1452,7 +1439,6 @@ pub const World = struct {
             const solid: [64]u64 = @splat(if (common & occluder_property != 0) std.math.maxInt(u64) else 0);
             self.learnClassified(tile, tile.column.?, offset, &solid, common & stone_property != 0, common & air_property != 0);
         } else tile.classified |= bit;
-        self.flags_learned += 1;
     }
 
     fn applyClassification(self: *World, tile: *Tile, offset: usize, classification: *const chunks.encoding.Classification.Known, prepared: ?[]const u8, kind: Metadata) !void {
@@ -1581,11 +1567,6 @@ pub const World = struct {
             target.air = (target.air & ~bit) | (bit * @intFromBool(properties & air_property != 0));
             target.stone = (target.stone & ~bit) | (bit * @intFromBool(properties & stone_property != 0));
         }
-    }
-
-    pub fn learnNeighborhood(self: *World, column: Column, count: usize, sections: []const section_views.Section) void {
-        assert(sections.len == 9 * count);
-        for (0..9) |neighbor| self.learn(.{ .world = column.world, .x = column.x + @as(i32, @intCast(neighbor % 3)) - 1, .z = column.z + @as(i32, @intCast(neighbor / 3)) - 1, .minimum = column.minimum }, sections[neighbor * count ..][0..count]);
     }
 
     fn section(self: *World, key: chunks.Section, minimum: i32, count: usize) ?*const visibility.Section {
@@ -2042,7 +2023,6 @@ pub const World = struct {
         if (view.capture_frontier and self.query.capture_frontier) self.recordOutgoing(index, self.query.outgoing[0..view.outgoing.len]);
         self.visits += self.query.statistics.visits;
         self.traversal_batches += 1;
-        self.steps += 1;
         self.finish();
         return .{ .requests = &.{}, .progressed = true };
     }
@@ -2624,8 +2604,9 @@ test "palette properties preserve opacity without treating transparent blocks as
     for (pairs, 0..) |pair, offset| {
         for (0..4096) |index| std.mem.writeInt(u16, raw[1 + index * 2 ..][0..2], pair[index % pair.len], .little);
         const bytes = try chunks.encoding.encode(&raw, &encoded);
-        const classification: chunks.encoding.Classification = .{ .known = try chunks.encoding.classify(bytes, projected.properties, occluder_property) };
-        try std.testing.expect(projected.learnClassification(column, pairs.len, offset, &classification));
+        var classification: chunks.encoding.Classification = .{ .known = try chunks.encoding.classify(bytes, projected.properties, occluder_property) };
+        const read: chunks.Chunks.ClassificationRequest = .{ .section = .{ .world = 0, .x = 0, .y = @intCast(offset), .z = 0 }, .result = &classification };
+        try std.testing.expect(try projected.learnClassifications(&.{read}, 0, pairs.len, .source));
         decoded.learnSection(column, pairs.len, offset, .{ .chunk = .{ .dense = raw[1..] } });
         const first = decoded.sectionData(&decoded.tiles[0], offset);
         const second = projected.sectionData(&projected.tiles[0], offset);

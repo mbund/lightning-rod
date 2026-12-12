@@ -650,14 +650,6 @@ pub const Section = struct {
         }
     }
 
-    fn openingBounds(self: *const Section, face: usize, words: [4]u64) ?Bounds {
-        if (self.kind == .mixed and std.mem.eql(u64, &words, &self.face_words[face])) {
-            if (@reduce(.Or, @as(@Vector(4, u64), words)) == 0) return null;
-            return self.apertures[face].box(face);
-        }
-        return portalBounds(face, words);
-    }
-
     pub fn portal(self: *const Section, face: usize, adjacent: ?*const Section) ?Bounds {
         var words = self.faceWords(face);
         if (adjacent) |other| for (&words, other.faceWords(face ^ 1)) |*word, opposite| {
