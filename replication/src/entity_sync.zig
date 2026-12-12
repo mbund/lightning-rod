@@ -834,6 +834,11 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// now, if that is known.
         fn behind(self: *Self, slot: u32, players: bit_sets.Set, parts: Parts, base: ?[3]f64) void {
             assert(parts.any());
+            // A view outlives its entity when a client forgets every entity at once: tracking lets
+            // the slot go then, and it may be another kind's now. Its viewers are not this view's,
+            // and that kind's own view is what they are owed by.
+            const holder = self.deps.directory.entry(slot);
+            if (!holder.retired and holder.id != self.views.at(slot).id) return;
             const tracking = self.deps.tracking;
             const known = tracking.known(slot);
             const stale = tracking.stale(slot);
