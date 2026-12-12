@@ -13,7 +13,6 @@ const Players = @import("players").players.Players;
 const mob_state = @import("mob.zig");
 const mobs_module = @import("mobs.zig");
 const Mobs = mobs_module.Mobs;
-const species_data = @import("species.zig");
 const mob_equipment = @import("mob_equipment.zig");
 const mob_effects = @import("mob_effects.zig");
 const EffectLook = @import("players").player_state.EffectLook;

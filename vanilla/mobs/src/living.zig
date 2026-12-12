@@ -21,8 +21,6 @@ const mob_combat = @import("mob_combat.zig");
 const effect_ids = @import("vanilla_survival").effects.ids;
 
 const Box = body.Box;
-/// Debug builds still do what a skip would spare and check it found nothing.
-const verify_skips = @import("builtin").mode == .debug;
 const assert = std.debug.assert;
 
 pub fn width(mobs: *const Mobs, mob: Mob) f32 {

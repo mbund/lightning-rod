@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
-const entities = @import("entities");
 const ItemActions = @import("vanilla_items").item_actions.ItemActions;
 const item_actions = @import("vanilla_items").item_actions;
 const EquipmentAttributes = @import("vanilla_items").equipment_attributes.EquipmentAttributes;

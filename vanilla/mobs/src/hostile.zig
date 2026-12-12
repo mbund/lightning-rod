@@ -3,7 +3,6 @@
 //! picks by what it holds, RangedBowAttackGoal or MeleeAttackGoal. And what a mob does with an item
 //! it uses, as LivingEntity draws a bow.
 
-const std = @import("std");
 const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const ai = @import("ai.zig");

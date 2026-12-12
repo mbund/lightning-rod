@@ -3,7 +3,6 @@
 //! A mob's path lives in the path store at the mob's index.
 
 const std = @import("std");
-const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
 const living = @import("living.zig");

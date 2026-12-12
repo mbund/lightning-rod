@@ -13,8 +13,6 @@ const lightning_rod = @import("lightning_rod");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const reactions = @import("world_blocks").reactions;
 const Players = @import("players").players.Players;
-const Chat = @import("chat").chat.Chat;
-const text_component = @import("chat").component;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const item_actions = @import("vanilla_items").item_actions;
 const ItemActions = item_actions.ItemActions;
@@ -157,8 +155,6 @@ pub const Tnt = struct {
     pub const id = "minecraft:tnt";
     pub const Configuration = struct {
         seed: u64 = 0x746e74,
-        /// GameRules.RULE_TNT_EXPLODES: off, nothing primes TNT.
-        tnt_explodes: bool = true,
     };
     pub const Dependencies = struct {
         entities: *entities.Entities,
@@ -172,7 +168,6 @@ pub const Tnt = struct {
         actions: *ItemActions,
         held_items: *HeldItems,
         storage: storage.Space,
-        chat: *Chat,
         record_workspaces: *records.Workspaces,
     };
 
@@ -352,15 +347,12 @@ pub const Tnt = struct {
     // The block.
 
     /// TntBlock.prime: TNT in its place, lit by whoever lit it, with the sound of its fuse.
-    /// TntBlock.prime: whether it primed, which it does only while TNT explodes.
-    fn prime(self: *Tnt, world: u32, position: chunks.Position, owner: ?u128) !bool {
-        if (!self.config.tnt_explodes) return false;
+    fn prime(self: *Tnt, world: u32, position: chunks.Position, owner: ?u128) !void {
         const at: [3]f64 = .{ @as(f64, @floatFromInt(position.x)) + 0.5, @floatFromInt(position.y), @as(f64, @floatFromInt(position.z)) + 0.5 };
         const entity = try self.spawn(.{ .world = world, .position = at, .owner = owner });
         const placed_at = (try self.deps.entities.getById(entity)).?.position;
         const mobs = self.deps.mobs;
         mobs.effects.sound(world, .{ .x = placed_at[0], .y = placed_at[1], .z = placed_at[2] }, "minecraft:entity.tnt.primed", .blocks, 1.0, 1.0, @bitCast(mobs.sound_seeds.next()), null);
-        return true;
     }
 
     /// Level.hasNeighborSignal, as far as weak signals go: a neighbour that gives one this way.
@@ -385,7 +377,7 @@ pub const Tnt = struct {
 
     fn primeIfPowered(self: *Tnt, reaction: reactions.Reaction) !void {
         if (!try self.hasNeighborSignal(reaction.world, reaction.position)) return;
-        if (!try self.prime(reaction.world, reaction.position, null)) return;
+        try self.prime(reaction.world, reaction.position, null);
         // Level.removeBlock.
         try self.deps.world_blocks.set(reaction.world, &.{.{ .position = reaction.position, .state = self.air_state }}, .{});
     }
@@ -393,7 +385,6 @@ pub const Tnt = struct {
     /// TntBlock.wasExploded: an explosion primes it on a short fuse, lit by whoever set it off.
     fn wasExploded(context: *anyopaque, world: u32, position: chunks.Position, _: u16, owner: ?u128) anyerror!void {
         const self: *Tnt = @ptrCast(@alignCast(context));
-        if (!self.config.tnt_explodes) return;
         const at: [3]f64 = .{ @as(f64, @floatFromInt(position.x)) + 0.5, @floatFromInt(position.y), @as(f64, @floatFromInt(position.z)) + 0.5 };
         _ = try self.spawnShort(.{ .world = world, .position = at, .owner = owner });
     }
@@ -406,14 +397,14 @@ pub const Tnt = struct {
     /// TntBlock.onProjectileHit, for a burning projectile that may act there: lit by whoever shot
     /// it, the block goes.
     pub fn projectileHit(self: *Tnt, world: u32, position: chunks.Position, owner: ?u128) !void {
-        if (!try self.prime(world, position, owner)) return;
+        try self.prime(world, position, owner);
         try self.deps.world_blocks.set(world, &.{.{ .position = position, .state = self.air_state }}, .{});
     }
 
     /// TntBlock.prime from FireBlock.checkBurnOut: the fire took the block already, and nobody lit it.
     fn caughtFire(context: *anyopaque, world: u32, position: chunks.Position) anyerror!void {
         const self: *Tnt = @ptrCast(@alignCast(context));
-        _ = try self.prime(world, position, null);
+        try self.prime(world, position, null);
     }
 
     /// TntBlock.useItemOn: flint and steel or a fire charge lights it, wearing the one or using up
@@ -427,11 +418,7 @@ pub const Tnt = struct {
         const position: chunks.Position = .{ .x = hit.position.x, .y = hit.position.y, .z = hit.position.z };
         const state = (try self.deps.world_blocks.read(1, player.world, .{position}))[0];
         if (!self.isBlock(state)) return .pass;
-        if (!try self.prime(player.world, position, player.uuid)) {
-            var message: [64]u8 = undefined;
-            self.deps.chat.overlayComponent(player.handle.?, try text_component.translatable(&message, "block.minecraft.tnt.disabled", null));
-            return .pass;
-        }
+        try self.prime(player.world, position, player.uuid);
         try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = self.air_state }}, .{});
         if (kind == self.flint_and_steel) try self.deps.held_items.wear(context.player, context.hand, 1) else try self.deps.held_items.consume(context.player, context.hand);
         return .applied;

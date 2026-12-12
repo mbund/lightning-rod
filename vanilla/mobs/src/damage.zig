@@ -3,7 +3,6 @@
 //! viewers, and death with its loot and experience.
 
 const std = @import("std");
-const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const living = @import("living.zig");
 const targets = @import("targets.zig");

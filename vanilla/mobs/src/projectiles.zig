@@ -16,10 +16,8 @@ const IndexSet = @import("lightning_rod").system.IndexSet;
 const builtin = @import("builtin");
 const chunks = @import("chunks");
 const Batch = @import("world_blocks").Batch;
-const sessions = @import("sessions");
 const entities = @import("entities");
 const records = @import("records");
-const metrics = @import("metrics");
 const storage = @import("storage");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
@@ -45,7 +43,6 @@ const mth = @import("vanilla_bodies").mth;
 const block_effects = @import("vanilla_bodies").block_effects;
 const JavaRandom = @import("vanilla_bodies").java_random.JavaRandom;
 const living = @import("living.zig");
-const boat_module = @import("boat.zig");
 const Mobs = @import("mobs.zig").Mobs;
 const hits_module = @import("vanilla_bodies").hits;
 const Hits = hits_module.Hits;
@@ -302,7 +299,6 @@ pub const Projectiles = struct {
         world_border: *WorldBorder,
         mobs: *Mobs,
         worlds: *Worlds,
-        chunks: *chunks.Chunks,
         entities: *entities.Entities,
         inventories: *inventories.Inventories,
         items: *Items,
@@ -311,7 +307,6 @@ pub const Projectiles = struct {
         enchantments: *EnchantmentRegistry,
         client: *ClientRegistries,
         record_workspaces: *records.Workspaces,
-        metrics: *metrics.Registry,
         storage: storage.Space,
         domains: *Domains,
         explosions: *explosions_module.Explosions,
@@ -321,8 +316,6 @@ pub const Projectiles = struct {
     pub const update_interval = 20;
     const half_width = 0.25;
     const height = 0.5;
-    /// The chunk reads one tick of projectiles shares: a ray's eight cells at most.
-    const window_sections = 8;
     /// Records a batch holds, a whole number of scan batches.
     const batch_max = store.Pass.batch;
     // How records lie in memory: a projectile, then `Stored`.
@@ -420,7 +413,6 @@ pub const Projectiles = struct {
     traces: []?Traced,
     /// The motion each projectile of the batch began its tick with, which its move goes by.
     motions: [][3]f64,
-    row_words: usize,
     /// Where each player was last tick, to tell who moved.
     seen: []Seen,
     /// Parked loyal tridents by the player slot they wait for.
@@ -467,7 +459,6 @@ pub const Projectiles = struct {
     /// Everything but what the world kept.
     pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Projectiles {
         const self = try allocator.create(Projectiles);
-        const row_words = (deps.players.records.len + 63) / 64;
         const record_bytes = @sizeOf(Projectile);
         const players = deps.players.records.len;
         const cells = try allocator.alloc(u16, cell_count);
@@ -495,7 +486,6 @@ pub const Projectiles = struct {
             .order = try allocator.alloc(Order, batch_max),
             .traces = try allocator.alloc(?Traced, batch_max),
             .motions = try allocator.alloc([3]f64, batch_max),
-            .row_words = row_words,
             .seen = try allocator.alloc(Seen, players),
             .waiting = try allocator.alloc(u32, players),
             .moved = try .initEmpty(allocator, players),

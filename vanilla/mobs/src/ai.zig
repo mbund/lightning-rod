@@ -2,7 +2,6 @@
 //! that turn a wanted position into walking input.
 
 const std = @import("std");
-const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const living = @import("living.zig");
 const goals = @import("goals.zig");

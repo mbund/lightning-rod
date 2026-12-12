@@ -2,8 +2,6 @@
 //! line of sight where the condition asks for it), the mob's own kind nearby, and whether a ray
 //! between two points passes collision shapes, as Level.clip with ClipContext.Block.COLLIDER.
 
-const std = @import("std");
-const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
 const clip = @import("vanilla_bodies").clip;

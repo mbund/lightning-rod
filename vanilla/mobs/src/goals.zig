@@ -5,7 +5,6 @@
 //! free or held by a goal of a lower priority.
 
 const std = @import("std");
-const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
 const entities = @import("entities");
@@ -13,7 +12,6 @@ const living = @import("living.zig");
 const ai = @import("ai.zig");
 const navigation = @import("navigation.zig");
 const hostile = @import("hostile.zig");
-const pathfinding = @import("pathfinding.zig");
 const senses = @import("senses.zig");
 const random_positions = @import("random_positions.zig");
 const mob_state = @import("mob.zig");

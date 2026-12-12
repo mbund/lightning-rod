@@ -688,13 +688,6 @@ pub const Mobs = struct {
         return self.deps.entities.directory.capacity();
     }
 
-    /// A placed mob's box as lookups meet it, read from its place without its state.
-    pub fn placedBox(self: *const Mobs, index: u32) ?body.Box {
-        const placed = self.places.space.atSlot(index) orelse return null;
-        const box = placed.entry.box();
-        return .{ .min = box.min, .max = box.max };
-    }
-
     /// A copy of the mob in a slot, as it stands, idle hot fields aside.
     pub fn copyAt(self: *Mobs, index: u32) !MobState {
         const row = self.rows.ref(index);

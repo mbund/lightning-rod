@@ -2,7 +2,6 @@
 //! target value, keeping the best. Wandering and panicking pick where to go this way.
 
 const std = @import("std");
-const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const navigation = @import("navigation.zig");
 const pathfinding = @import("pathfinding.zig");

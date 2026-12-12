@@ -1,6 +1,5 @@
 //! Block effects on mobs: the shared port in vanilla_bodies, with Mobs as its host.
 
-const std = @import("std");
 const bodies = @import("vanilla_bodies");
 const living_body = @import("living.zig");
 const mob_state = @import("mob.zig");

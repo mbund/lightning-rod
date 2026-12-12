@@ -5,7 +5,6 @@
 //! of sight too long. HurtByTargetGoal turns on whoever hurt the mob last, and
 //! NearestAttackableTargetGoal on the nearest player it can see, now and then.
 
-const std = @import("std");
 const living = @import("living.zig");
 const navigation = @import("navigation.zig");
 const senses = @import("senses.zig");
