@@ -734,7 +734,6 @@ pub const Store = struct {
         self.compound_owner.store(thread, .release);
         return .{ .store = self, .owns = true };
     }
-    pub const service_name = "lightning_rod:persistence";
     pub const default_maintenance_work: system.work.Limits = .{
         .guaranteed = .{ .operations = 128, .bytes = page_size },
         .burst = .{ .operations = 4096 - 128, .bytes = (batch_size - 1) * page_size },
@@ -907,17 +906,6 @@ pub const Store = struct {
         try self.initialize(allocator, io, options, false);
         self.bindIo(io);
         return self;
-    }
-
-    /// A file beside this store for state that lasts only while the process runs: empty when
-    /// opened, gone once closed, and never part of a transaction.
-    pub fn openScratch(self: *Store, name: [:0]const u8) !system.ScratchFile {
-        return system.ScratchFile.open(self.io, self.directory, name);
-    }
-
-    /// Whether reads and writes go through io_uring.
-    pub fn ioMode(self: *const Store) backend.Mode {
-        return self.io_mode;
     }
 
     /// Open disposable pages during initialization. Their lifetime follows this store.
@@ -1285,11 +1273,6 @@ pub const Store = struct {
 
         pub fn halfFull(self: WalUse) bool {
             return self.pages * 2 >= self.limit;
-        }
-
-        /// Half full with pages a checkpoint gives back: a writer that waits for it loses nothing.
-        pub fn awaitsCheckpoint(self: WalUse) bool {
-            return self.halfFull() and self.pages > self.uncommitted;
         }
     };
 

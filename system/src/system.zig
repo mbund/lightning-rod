@@ -1,12 +1,9 @@
 pub const FileBatch = @import("file_io.zig").FileBatch;
-pub const scratch_file = @import("scratch_file.zig");
-pub const ScratchFile = scratch_file.ScratchFile;
 pub const Memory = @import("memory.zig").Memory;
 pub const work = @import("work.zig");
 pub const BatchIndex = @import("batch_index.zig").BatchIndex;
 pub const IndexSet = @import("index_set.zig").IndexSet;
 pub const bit_sets = @import("bit_sets.zig");
-pub const Mailbox = @import("mailbox.zig").Mailbox;
 pub const Pages = @import("pages.zig").Pages;
 pub const Sorted = @import("sorted.zig").Sorted;
 pub const Lookup = @import("lookup.zig").Lookup;
@@ -21,7 +18,6 @@ pub const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
 test {
     _ = @import("work.zig");
     _ = @import("batch_index.zig");
-    _ = @import("mailbox.zig");
     _ = @import("pages.zig");
     _ = @import("sorted.zig");
     _ = @import("lookup.zig");
@@ -32,5 +28,4 @@ test {
     _ = @import("index_set.zig");
     _ = @import("bit_sets.zig");
     _ = @import("file_io.zig");
-    _ = @import("scratch_file.zig");
 }
