@@ -207,24 +207,6 @@ pub const Difference = struct {
     }
 };
 
-pub fn differenceCount(radius: i32, center: Position, target: Position) usize {
-    assert(radius >= 0);
-    if (std.meta.eql(center, target)) return 0;
-    var result: usize = 0;
-    var z = -@as(i64, radius);
-    while (z <= radius) : (z += 1) {
-        const source = row(radius, z).?;
-        var overlap: usize = 0;
-        if (row(radius, @as(i64, center.z) + z - target.z)) |other| {
-            const minimum = @max(@as(i64, center.x) + source.minimum, @as(i64, target.x) + other.minimum);
-            const maximum = @min(@as(i64, center.x) + source.maximum, @as(i64, target.x) + other.maximum);
-            if (minimum <= maximum) overlap = @intCast(maximum - minimum + 1);
-        }
-        result += source.count() - overlap;
-    }
-    return result;
-}
-
 test "circular horizons retain vanilla chunk edge padding" {
     try std.testing.expectEqual(@as(usize, 3461), count(32));
     try std.testing.expectEqual(@as(usize, 4121), count(35));
@@ -316,8 +298,6 @@ test "circular departures equal set subtraction across movement and teleports" {
             expected += @intFromBool(removed);
         }
         try std.testing.expectEqual(expected, departed);
-        try std.testing.expectEqual(expected, differenceCount(radius, center, target));
-        try std.testing.expectEqual(expected, differenceCount(radius, target, center));
         try std.testing.expectEqual(null, difference.next());
     };
 }
