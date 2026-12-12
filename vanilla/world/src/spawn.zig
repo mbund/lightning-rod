@@ -16,7 +16,6 @@ pub const Spawn = struct {
         /// Generator climate-search origin and spawn height. Imports retain their saved anchor.
         origin: chunks.Position = .{ .x = 0, .y = 65, .z = 0 },
         radius: i32 = 10,
-        debug_world: bool = false,
     };
     pub const Dependencies = struct {
         chunks: *chunks.Chunks,
@@ -137,7 +136,6 @@ pub const Spawn = struct {
     }
 
     fn initial(self: *Spawn, world: u32) !Definition {
-        if (self.config.debug_world) return .{ .position = .{ .x = 0, .y = 80, .z = 0 }, .radius = self.config.radius };
         const cx = @divFloor(self.config.origin.x, 16);
         const cz = @divFloor(self.config.origin.z, 16);
         var fallback = self.config.origin;

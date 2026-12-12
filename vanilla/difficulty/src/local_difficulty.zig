@@ -11,7 +11,6 @@
 //! adds what it gained up to the last tick saved as the next server begins.
 
 const std = @import("std");
-const lightning_rod = @import("lightning_rod");
 const records = @import("records");
 const storage = @import("storage");
 const Domains = @import("domains").domains.Domains;
@@ -50,11 +49,6 @@ pub const Local = struct {
         if (self.effective < 2) return 0;
         if (self.effective > 4) return 1;
         return (self.effective - 2) / 2;
-    }
-
-    /// DifficultyInstance.isHarderThan.
-    pub fn harderThan(self: Local, value: f32) bool {
-        return self.effective > value;
     }
 };
 

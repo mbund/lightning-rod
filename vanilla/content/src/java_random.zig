@@ -88,10 +88,6 @@ pub const JavaRandom = struct {
         return mode + deviation * (self.nextDouble() - self.nextDouble());
     }
 
-    pub fn triangleFloat(self: *JavaRandom, mode: f32, deviation: f32) f32 {
-        return mode + deviation * (self.nextFloat() - self.nextFloat());
-    }
-
     pub fn nextIntBetweenInclusive(self: *JavaRandom, minimum: i32, maximum: i32) i32 {
         return self.nextIntBounded(maximum - minimum + 1) + minimum;
     }

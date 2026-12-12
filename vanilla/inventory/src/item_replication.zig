@@ -128,12 +128,6 @@ pub const ItemReplication = struct {
         return .{ .spawned = self.deps.tracking.known(slot).count(), .pending = self.deps.tracking.stale(slot).count() };
     }
 
-    /// Whether a viewer is behind on an item, owed it whole, for tests.
-    pub fn dirtyFor(self: *ItemReplication, entity: entities.Id, viewer: usize) !bool {
-        const slot = self.deps.entities.directory.slotOf(entity) orelse return false;
-        return self.deps.tracking.stale(slot).contains(viewer);
-    }
-
     /// An item's stack changed: its viewers are owed it.
     fn slotChanged(context: *anyopaque, slot: inventories.Slot) void {
         const self: *ItemReplication = @ptrCast(@alignCast(context));

@@ -67,12 +67,6 @@ pub const Difficulty = struct {
         self.revision +%= 1;
     }
 
-    pub fn setLocked(self: *Difficulty, locked: bool) void {
-        if (locked == self.locked) return;
-        self.locked = locked;
-        self.revision +%= 1;
-    }
-
     pub fn tick(self: *Difficulty) void {
         const players = self.players.?;
         for (players.activeSlots()) |index| {
