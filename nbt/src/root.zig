@@ -167,11 +167,6 @@ pub const Node = struct {
         return self.value.string;
     }
 
-    pub fn byteArray(self: Node) Error![]const u8 {
-        _ = try self.expectTag(.byte_array);
-        return self.value.bytes;
-    }
-
     pub fn intArray(self: Node) Error!IntArray {
         _ = try self.expectTag(.int_array);
         return .{ .bytes = self.value.int_array };
@@ -392,17 +387,6 @@ pub const Writer = struct {
         try self.push(.{ .kind = .compound });
     }
 
-    pub fn beginAnonymousList(self: *Writer, child_tag: Tag, len: usize) Error!void {
-        if (child_tag == .end and len != 0)
-            return error.InvalidWriterState;
-
-        try self.requireRoot();
-        try self.writeTag(.list);
-        try self.writeListHeader(child_tag, len);
-        self.root_written = true;
-        try self.push(.{ .kind = .list, .child_tag = child_tag, .remaining = len });
-    }
-
     pub fn beginCompoundElement(self: *Writer) Error!void {
         try self.beginListElement(.compound);
         try self.push(.{ .kind = .compound });
@@ -420,15 +404,6 @@ pub const Writer = struct {
 
         try self.requireNamedField();
         try self.writeNamedHeader(.list, name);
-        try self.writeListHeader(child_tag, len);
-        try self.push(.{ .kind = .list, .child_tag = child_tag, .remaining = len });
-    }
-
-    pub fn beginListElementList(self: *Writer, child_tag: Tag, len: usize) Error!void {
-        if (child_tag == .end and len != 0)
-            return error.InvalidWriterState;
-
-        try self.beginListElement(.list);
         try self.writeListHeader(child_tag, len);
         try self.push(.{ .kind = .list, .child_tag = child_tag, .remaining = len });
     }
@@ -502,61 +477,6 @@ pub const Writer = struct {
         for (values) |value| try self.writeInt(i64, value);
     }
 
-    pub fn putAnonymousByte(self: *Writer, value: i8) Error!void {
-        try self.writeAnonymousHeader(.byte);
-        try self.writeInt(i8, value);
-    }
-
-    pub fn putAnonymousShort(self: *Writer, value: i16) Error!void {
-        try self.writeAnonymousHeader(.short);
-        try self.writeInt(i16, value);
-    }
-
-    pub fn putAnonymousInt(self: *Writer, value: i32) Error!void {
-        try self.writeAnonymousHeader(.int);
-        try self.writeInt(i32, value);
-    }
-
-    pub fn putAnonymousLong(self: *Writer, value: i64) Error!void {
-        try self.writeAnonymousHeader(.long);
-        try self.writeInt(i64, value);
-    }
-
-    pub fn putAnonymousFloat(self: *Writer, value: f32) Error!void {
-        try self.writeAnonymousHeader(.float);
-        try self.writeInt(u32, @bitCast(value));
-    }
-
-    pub fn putAnonymousDouble(self: *Writer, value: f64) Error!void {
-        try self.writeAnonymousHeader(.double);
-        try self.writeInt(u64, @bitCast(value));
-    }
-
-    pub fn putAnonymousString(self: *Writer, value: []const u8) Error!void {
-        try self.writeAnonymousHeader(.string);
-        try self.writeStringPayload(value);
-    }
-
-    pub fn putByteElement(self: *Writer, value: i8) Error!void {
-        try self.beginListElement(.byte);
-        try self.writeInt(i8, value);
-    }
-
-    pub fn putShortElement(self: *Writer, value: i16) Error!void {
-        try self.beginListElement(.short);
-        try self.writeInt(i16, value);
-    }
-
-    pub fn putIntElement(self: *Writer, value: i32) Error!void {
-        try self.beginListElement(.int);
-        try self.writeInt(i32, value);
-    }
-
-    pub fn putLongElement(self: *Writer, value: i64) Error!void {
-        try self.beginListElement(.long);
-        try self.writeInt(i64, value);
-    }
-
     pub fn putFloatElement(self: *Writer, value: f32) Error!void {
         try self.beginListElement(.float);
         try self.writeInt(u32, @bitCast(value));
@@ -570,27 +490,6 @@ pub const Writer = struct {
     pub fn putStringElement(self: *Writer, value: []const u8) Error!void {
         try self.beginListElement(.string);
         try self.writeStringPayload(value);
-    }
-
-    pub fn putByteArrayElement(self: *Writer, value: []const u8) Error!void {
-        try self.beginListElement(.byte_array);
-        try self.writeCount(value.len);
-        try self.writeBytes(value);
-    }
-
-    pub fn putIntArrayElement(self: *Writer, values: []const i32) Error!void {
-        try self.beginListElement(.int_array);
-        try self.writeCount(values.len);
-
-        for (values) |value| try self.writeInt(i32, value);
-    }
-
-    pub fn putLongArrayElement(self: *Writer, values: []const i64) Error!void {
-        try self.beginListElement(.long_array);
-        try self.writeCount(values.len);
-
-        for (values) |value|
-            try self.writeInt(i64, value);
     }
 
     fn requireRoot(self: Writer) Error!void {
@@ -660,12 +559,6 @@ pub const Writer = struct {
 
         if (self.frame_count == 0)
             self.root_written = true;
-    }
-
-    fn writeAnonymousHeader(self: *Writer, tag: Tag) Error!void {
-        try self.requireRoot();
-        try self.writeTag(tag);
-        self.root_written = true;
     }
 
     fn writeListHeader(self: *Writer, child_tag: Tag, len: usize) Error!void {
