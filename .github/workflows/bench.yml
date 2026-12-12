@@ -100,7 +100,7 @@ jobs:
           retention-days: 7
 
   prepare-world:
-    name: Prepare chunk benchmark corpus
+    name: Prepare benchmark world
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -109,7 +109,7 @@ jobs:
         id: corpus
         with:
           path: ${{ runner.temp }}/ci-dependencies/world.tar.zst
-          key: ci-world-${{ hashFiles('game_data/baseline', 'bench/chunks/src/**', 'nbt/src/**', 'tools/world-import/src/**', 'chunks/src/**', 'records/src/**', 'storage/src/**', 'worlds/src/**') }}
+          key: ci-world-${{ hashFiles('game_data/baseline', 'tools/world-generate/src/**', 'anvil/src/**', 'nbt/src/**', 'tools/world-import/src/**', 'chunks/src/**', 'records/src/**', 'storage/src/**', 'worlds/src/**') }}
       - uses: ./.github/actions/dependencies
         if: steps.corpus.outputs.cache-hit != 'true'
         with:
@@ -134,13 +134,13 @@ jobs:
           printf '%s  %s\n' "$server_sha1" "$RUNNER_TEMP/benchmark-minecraft.jar" | sha1sum --check --status
           minecraft_data_version=$(unzip -p "$RUNNER_TEMP/benchmark-minecraft.jar" version.json | jq -er '.world_version')
           echo "MINECRAFT_DATA_VERSION=$minecraft_data_version" >> "$GITHUB_ENV"
-      - name: Generate vanilla terrain corpus
+      - name: Generate vanilla terrain
         if: steps.corpus.outputs.cache-hit != 'true'
-        working-directory: bench/chunks
+        working-directory: tools/world-generate
         run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe world -- \
-            --server "$RUNNER_TEMP/benchmark-minecraft.jar" --output "$RUNNER_TEMP/benchmark-world" \
-            --data-version "$MINECRAFT_DATA_VERSION"
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe run -- \
+            --server "$RUNNER_TEMP/benchmark-minecraft.jar" --output "$RUNNER_TEMP/benchmark-world/generator" \
+            --data-version "$MINECRAFT_DATA_VERSION" --seed 20261017 --side 64 --heap 3G
       - name: Import visibility benchmark terrain
         if: steps.corpus.outputs.cache-hit != 'true'
         working-directory: tools/world-import
@@ -152,7 +152,7 @@ jobs:
         if: steps.corpus.outputs.cache-hit != 'true'
         run: |
           tar --zstd -cf "$RUNNER_TEMP/ci-dependencies/world.tar.zst" -C "$RUNNER_TEMP/benchmark-world" \
-            corpus.bin corpus.json anvil registry.json native
+            native
       - uses: actions/upload-artifact@v7
         with:
           name: ci-world
@@ -186,70 +186,8 @@ jobs:
             bench/visibility/.zig-cache/cave-results.txt
             bench/visibility/.zig-cache/visibility-caves.jsonl
             ${{ runner.temp }}/benchmark-world/native/import.json
-            ${{ runner.temp }}/benchmark-world/corpus.json
           include-hidden-files: true
           if-no-files-found: warn
-          retention-days: 7
-
-  record-benchmark:
-    name: Record storage comparison
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/dependencies
-      - name: Compare record storage with SQLite under growth and churn
-        working-directory: bench/records
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe bench
-      - name: Preserve storage comparison
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: record-storage-comparison
-          path: bench/records/.zig-cache/storage-comparison/results.json
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
-
-  chunk-benchmark:
-    name: Chunk ${{ matrix.benchmark }} benchmark
-    needs: prepare-world
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        benchmark: [workloads, formats]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/dependencies
-        with:
-          world: 'true'
-      - name: Run all chunk workloads
-        if: matrix.benchmark == 'workloads'
-        working-directory: bench/chunks
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe bench -- \
-            --corpus "$RUNNER_TEMP/benchmark-world/corpus.bin"
-      - name: Compare Anvil SQLite and native terrain storage
-        if: matrix.benchmark == 'formats'
-        working-directory: bench/chunks
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe compare -- \
-            --corpus "$RUNNER_TEMP/benchmark-world/corpus.bin"
-      - name: Preserve chunk benchmark
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: chunk-${{ matrix.benchmark }}-benchmark
-          path: |
-            bench/chunks/.zig-cache/world-bench/results/results.json
-            bench/chunks/.zig-cache/world-bench/results/*.jsonl
-            bench/chunks/.zig-cache/storage-formats/results.json
-            ${{ runner.temp }}/benchmark-world/corpus.json
-            ${{ runner.temp }}/benchmark-world/generator/*.log
-          include-hidden-files: true
-          if-no-files-found: ignore
           retention-days: 7
 
   startup-benchmark:
@@ -307,21 +245,3 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  foundation-benchmark:
-    name: Simulation framework overhead
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/dependencies
-      - name: Measure framework overhead
-        working-directory: bench/tick
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe bench-foundation -- --ticks=1000000 | tee foundation-results.txt
-      - name: Preserve framework benchmark
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: foundation-benchmark
-          path: bench/tick/foundation-results.txt
-          if-no-files-found: ignore
-          retention-days: 7

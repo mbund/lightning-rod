@@ -86,7 +86,6 @@ pub fn build(b: *std.Build) void {
         .{ .directory = "deflate" },
         .{ .directory = "lighting" },
         .{ .directory = "block_properties" },
-        .{ .directory = "bench/chunks" },
         .{ .directory = "bench/visibility" },
         .{ .directory = "fuzz" },
         .{ .directory = "sessions" },

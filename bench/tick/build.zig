@@ -36,19 +36,4 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(executable);
     run.addPassthruArgs();
     b.step("bench", "Measure vanilla simulation ticks across player counts and audiences").dependOn(&run.step);
-
-    const foundation = b.addExecutable(.{
-        .name = "foundation-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/foundation.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "lightning_rod", .module = executable.root_module.import_table.get("lightning_rod").? }},
-        }),
-    });
-    foundation.root_module.addObjectFile(b.dependency("lightning_rod", .{ .target = target, .optimize = optimize }).namedLazyPath("runtime"));
-    b.installArtifact(foundation);
-    const run_foundation = b.addRunArtifact(foundation);
-    run_foundation.addPassthruArgs();
-    b.step("bench-foundation", "Measure plugin dispatch, instrumentation, and idle storage overhead").dependOn(&run_foundation.step);
 }
