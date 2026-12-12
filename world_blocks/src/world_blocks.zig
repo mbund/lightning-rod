@@ -160,6 +160,18 @@ pub const WorldBlocks = struct {
     removal_count: usize = 0,
     /// Writing block entity data, of which the store tells this.
     storing: bool = false,
+    /// Hears of sets before the store has them.
+    storing_hook: ?StoringHook = null,
+
+    /// What hears of sets before the store has them, for whoever must know of an edit before its
+    /// blocks can be read there.
+    pub const StoringHook = struct {
+        context: *anyopaque,
+        /// The changes listed since are about to be written.
+        changes: *const fn (*anyopaque) void,
+        /// A block set where nothing is in memory, in no list of changes, is about to be written.
+        direct: *const fn (*anyopaque, u32, chunks.Position) void,
+    };
 
     const no_biomes = std.math.maxInt(u32);
     const followers_max = 8;
@@ -546,7 +558,10 @@ pub const WorldBlocks = struct {
 
     /// Writes a block where it lies, or in the store where nothing is in memory.
     fn put(self: *WorldBlocks, world: u32, position: chunks.Position, old: u16, state: u16, clients: bool) !void {
-        const at = self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) orelse return self.deps.chunks.setBlock(world, position, state);
+        const at = self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) orelse {
+            if (self.storing_hook) |hook| hook.direct(hook.context, world, position);
+            return self.deps.chunks.setBlock(world, position, state);
+        };
         const was = try self.sections.set(at.row, at.section, chunks.localIndex(position), state);
         assert(was == old);
         (try self.changes.add()).* = .{ .x = position.x, .z = position.z, .y = @intCast(position.y), .world = @intCast(world), .old = old, .new = state, .clients = clients };
@@ -592,6 +607,7 @@ pub const WorldBlocks = struct {
     /// together.
     pub fn write(self: *WorldBlocks) !void {
         if (self.writing) return;
+        if (self.storing_hook) |hook| if (self.written.at < self.changes.end) hook.changes(hook.context);
         try self.flushRemovals();
         self.writing = true;
         defer self.writing = false;

@@ -51,6 +51,11 @@ const Fixture = struct {
     refusals: usize = 0,
     /// Whether the terrain thread prepares the tiles the tick waits on for light.
     producing: bool = true,
+    /// Columns whose frames were made from the light handed as they went, since last emptied.
+    handed: [256]chunks.Light.Column = undefined,
+    handed_count: usize = 0,
+    /// Whether the terrain thread makes frames from handed light as it comes.
+    baking: bool = true,
 
     fn init(self: *Fixture, patch_steps: u64) !void {
         const io = testing.io;
@@ -120,7 +125,34 @@ const Fixture = struct {
             try self.terrain.poll();
         }
         _ = try self.service.pollMemory();
+        if (self.baking) try self.bakeHanded();
         if (self.producing) try self.prepareWaiting();
+    }
+
+    /// Makes frames from the light handed as columns went, as the producer does before any tile.
+    fn bakeHanded(self: *Fixture) !void {
+        for (0..1024) |_| switch (try self.service.bakeHanded()) {
+            .none => return,
+            .waiting => {
+                while (try self.terrain.generation.processOne(testing.io)) {}
+                try self.terrain.poll();
+            },
+            .done => |baked| if (baked.kept and self.handed_count < self.handed.len) {
+                self.handed[self.handed_count] = baked.column;
+                self.handed_count += 1;
+            },
+        };
+        return error.TestHandedDidNotSettle;
+    }
+
+    /// The bytes of the frame kept for a column, in the workspace given.
+    fn frameOf(self: *Fixture, workspace: *chunks.Light.Workspace, x: i32, z: i32) ![]const u8 {
+        var frames: [1]?[]const u8 = undefined;
+        var complete: [1]bool = undefined;
+        var clean: [1]bool = undefined;
+        var batch: chunks.Light.FrameBatch = .{ .bytes = workspace.raw, .frames = &frames, .complete = &complete, .clean = &clean };
+        try self.terrain.lightFrames(&.{.{ .column = .{ .world = 0, .x = x, .z = z }, .minimum = 0, .count = count }}, &batch);
+        return frames[0] orelse error.TestMissingFrame;
     }
 
     /// Prepares the tiles the tick waits on for light, as the producer does first. They are read
@@ -574,4 +606,56 @@ test "edits a column leaves with unpatched are relit into the columns around it 
     fixture.place(-1, 0);
     try fixture.settle();
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "a frame made from the light a column had as it went equals one solved from its blocks" {
+    var compared: usize = 0;
+    for ([_]u64{ 1, 2, 3, 4 }) |seed| {
+        var fixture: Fixture = undefined;
+        try fixture.init(1 << 15);
+        defer fixture.deinit();
+        const allocator = fixture.arena.allocator();
+        var read = try chunks.Light.Workspace.init(allocator);
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        const kinds = [_]u16{ 0, state("minecraft:stone"), state("minecraft:glowstone"), state("minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]"), state("minecraft:torch"), state("minecraft:oak_slab[type=bottom,waterlogged=false]"), state("minecraft:water[level=0]") };
+        var at: [2]i32 = .{ 0, 0 };
+        fixture.place(0, 0);
+        try fixture.settle();
+        for (0..12) |_| {
+            // As gameplay sets them, some where nothing is in memory.
+            for (0..random.intRangeAtMost(usize, 1, 16)) |_| {
+                const x = at[0] * 16 + random.intRangeAtMost(i32, -56, 71);
+                const z = at[1] * 16 + random.intRangeAtMost(i32, -56, 71);
+                try fixture.blocks.set(0, &.{.{ .position = .{ .x = x, .y = random.intRangeAtMost(i32, 8, 40), .z = z }, .state = kinds[random.uintLessThan(usize, kinds.len)] }}, .{});
+            }
+            try fixture.settle();
+            for (&at) |*axis| axis.* += random.intRangeAtMost(i32, -4, 4);
+            fixture.place(at[0], at[1]);
+            fixture.handed_count = 0;
+            // Sometimes edits come between light handed and its frame made: it is let go.
+            if (random.boolean()) {
+                fixture.baking = false;
+                try fixture.tick();
+                for (0..random.intRangeAtMost(usize, 1, 8)) |_| {
+                    const x = at[0] * 16 + random.intRangeAtMost(i32, -120, 135);
+                    const z = at[1] * 16 + random.intRangeAtMost(i32, -120, 135);
+                    try fixture.blocks.set(0, &.{.{ .position = .{ .x = x, .y = random.intRangeAtMost(i32, 8, 40), .z = z }, .state = kinds[random.uintLessThan(usize, kinds.len)] }}, .{});
+                }
+                fixture.baking = true;
+            }
+            try fixture.settle();
+            // Read first: a solve keeps the frames of every column of its tile.
+            const made = try allocator.alloc([]const u8, fixture.handed_count);
+            for (made, fixture.handed[0..fixture.handed_count]) |*bytes, column| bytes.* = try allocator.dupe(u8, try fixture.frameOf(&read, column.x, column.z));
+            for (made, fixture.handed[0..fixture.handed_count]) |bytes, column| {
+                try testing.expect(try fixture.bake(column.x, column.z));
+                const solved = try fixture.frameOf(&read, column.x, column.z);
+                try testing.expectEqual(try chunks.Light.Prefix.revisions(solved), try chunks.Light.Prefix.revisions(bytes));
+                try testing.expectEqualSlices(u8, solved, bytes);
+                compared += 1;
+            }
+        }
+    }
+    try testing.expect(compared > 0);
 }

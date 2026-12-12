@@ -107,6 +107,8 @@ pub const Workspace = struct {
     target: usize = window_columns + 1,
     coverage: u32 = 0,
     input_ready: bool = false,
+    /// Only the column selected and those around it were read: nothing is solved from it.
+    partial: bool = false,
     stamps: [columns * maximum_sections]Stamp = @splat(.{}),
     dirty: [columns * maximum_sections]bool = @splat(false),
     uniforms: [columns * maximum_sections]?u16 = @splat(null),
@@ -146,7 +148,7 @@ pub const Workspace = struct {
     }
 
     pub fn prepare(self: *Workspace, terrain: *chunks.Chunks, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, player: usize) !bool {
-        if (!try self.prepareInputsMode(terrain, world, x, z, dimension, .{ .player = player })) return false;
+        if (!try self.prepareInputsMode(terrain, world, x, z, dimension, .{ .player = player }, .window)) return false;
         try self.solve(std.math.maxInt(u32));
         return true;
     }
@@ -165,10 +167,14 @@ pub const Workspace = struct {
 
     /// Snapshots are borrowed until the next prepare. Lighting is not computed here.
     pub fn prepareInputs(self: *Workspace, terrain: *chunks.Chunks, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, player: usize) !bool {
-        return self.prepareInputsMode(terrain, world, x, z, dimension, .{ .player = player });
+        return self.prepareInputsMode(terrain, world, x, z, dimension, .{ .player = player }, .window);
     }
 
-    fn prepareInputsMode(self: *Workspace, terrain: *chunks.Chunks, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !bool {
+    /// What of the window is read: all of it, for a solve, or the column at x, z and those around
+    /// it, for a frame made from light kept elsewhere.
+    pub const Extent = enum { window, around };
+
+    fn prepareInputsMode(self: *Workspace, terrain: *chunks.Chunks, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority, extent: Extent) !bool {
         assert(terrain == self.client.chunks);
         const count = dimension.sectionCount();
         if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
@@ -176,6 +182,7 @@ pub const Workspace = struct {
         assert(self.watch.owner == terrain);
         const same = if (self.region) |previous| std.meta.eql(previous, region) else false;
         if (same and self.current(terrain, world, x, z, dimension)) {
+            self.partial = false;
             self.select(x, z);
             return true;
         }
@@ -197,8 +204,10 @@ pub const Workspace = struct {
         self.pending = region;
         const positions = &self.preparation.positions;
         const indices = &self.preparation.indices;
+        const read = Read{ .extent = extent, .x = x - region.x + 1, .z = z - region.z + 1 };
         var needed: usize = 0;
         for (0..columns) |column| {
+            if (!read.includes(column)) continue;
             const cx = try std.math.add(i32, region.x, @as(i32, @intCast(column % window_columns)) - 1);
             const cz = try std.math.add(i32, region.z, @as(i32, @intCast(column / window_columns)) - 1);
             for (0..count) |section| {
@@ -241,15 +250,31 @@ pub const Workspace = struct {
         }
         var complete = true;
         for (0..columns) |column| for (0..count) |section| {
+            if (!read.includes(column)) continue;
             const at = column * maximum_sections + section;
             if (self.versions[at] != self.watch.revision(column * count + section)) self.copied[at] = false;
             complete = complete and self.copied[at];
         };
         if (!complete) return false;
         self.input_ready = true;
+        self.partial = extent == .around;
         self.select(x, z);
         return true;
     }
+
+    /// The window columns a preparation reads.
+    const Read = struct {
+        extent: Extent,
+        x: i32,
+        z: i32,
+
+        fn includes(self: Read, column: usize) bool {
+            if (self.extent == .window) return true;
+            const dx = @as(i32, @intCast(column % window_columns)) - self.x;
+            const dz = @as(i32, @intCast(column / window_columns)) - self.z;
+            return @abs(dx) <= 1 and @abs(dz) <= 1;
+        }
+    };
 
     /// Orders the sections to read a storage group at a time, so each group is decompressed
     /// once for the window and not again for a later batch.
@@ -313,7 +338,7 @@ pub const Workspace = struct {
     }
 
     fn solve(self: *Workspace, selection: u32) !void {
-        assert(self.input_ready);
+        assert(self.input_ready and !self.partial);
         const region = (self.pending orelse self.region.?);
         const all = (@as(u32, 1) << @intCast(region.count)) - 1;
         const requested = selection & all;
@@ -669,6 +694,8 @@ pub const Lighting = struct {
     stored_misses: metrics.Counter,
     /// Frames kept for the columns of prepared tiles.
     kept_frames: metrics.Counter,
+    /// Frames made from light handed from memory, no tile solved for them.
+    handed_frames: metrics.Counter,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Lighting {
         const registry = deps.blocks.light;
@@ -693,6 +720,7 @@ pub const Lighting = struct {
             .stored_decodes = try deps.metrics.counter(.{ .name = "lighting.stored.decodes", .description = "Persisted lighting frames decoded" }),
             .stored_misses = try deps.metrics.counter(.{ .name = "lighting.stored.misses", .description = "Chunk deliveries requiring lighting reconstruction" }),
             .kept_frames = try deps.metrics.counter(.{ .name = "lighting.tile.kept", .description = "Frames kept for the columns of prepared tiles" }),
+            .handed_frames = try deps.metrics.counter(.{ .name = "lighting.handed.kept", .description = "Frames made from light handed from memory" }),
         };
         self.rules = rulesHash(registry, self.terrain_properties);
         self.tiles = try Workspace.init(allocator, client, registry);
@@ -902,7 +930,7 @@ pub const Lighting = struct {
         // not written yet is written before the window is read. What is generated while it is read
         // is written at the next try.
         try terrain.writeBox(world, .{ x - 1, z - 1 }, .{ x + tile, z + tile });
-        if (!try workspace.prepareInputsMode(terrain, world, x, z, dimension, priority)) return .pending;
+        if (!try workspace.prepareInputsMode(terrain, world, x, z, dimension, priority, .window)) return .pending;
         try workspace.solve(std.math.maxInt(u32));
         for (0..tile * tile) |index| {
             const column: chunks.Light.Column = .{ .world = world, .x = x + @as(i32, @intCast(index % tile)), .z = z + @as(i32, @intCast(index / tile)) };
@@ -916,6 +944,49 @@ pub const Lighting = struct {
         }
         _ = self.tiles_kept.fetchAdd(1, .release);
         return .kept;
+    }
+
+    pub const Bake = union(enum) {
+        /// No light was handed.
+        none,
+        /// The blocks around the column are on their way.
+        waiting,
+        /// The column's handed light is done with, its frame kept if the light was still of its blocks.
+        done: struct { column: chunks.Light.Column, kept: bool },
+    };
+
+    /// Makes the frame of a column gone from memory from the light it had there, which is the light
+    /// of its blocks as they are, so its tile is not solved. Light an edit near it left stale since
+    /// is let go, and its tile is solved when it is next needed. Terrain thread.
+    pub fn bakeHanded(self: *Lighting) !Bake {
+        const memory = self.memory orelse return .none;
+        var light: memory_light.Sections = .{};
+        const handed = memory.nextHanded(&light) orelse return .none;
+        const key = handed.key;
+        const column: chunks.Light.Column = .{ .world = key.world, .x = key.x, .z = key.z };
+        const world = self.deps.worlds.get(key.world) orelse {
+            _ = memory.releaseHanded(handed.stamp);
+            return .{ .done = .{ .column = column, .kept = false } };
+        };
+        const dimension = world.dimension;
+        assert(std.meta.eql(memory_light.Shape.of(dimension), handed.shape));
+        const terrain = self.deps.chunks;
+        assert(terrain.ownsCurrentThread());
+        try terrain.writeBox(key.world, .{ key.x - 1, key.z - 1 }, .{ key.x + 1, key.z + 1 });
+        const workspace = self.tiles;
+        if (!try workspace.prepareInputsMode(terrain, key.world, key.x, key.z, dimension, .{}, .around)) return .waiting;
+        const inputs = try self.frameInputs(workspace);
+        // Something around it waits to be written: it is read again once it is.
+        if (!inputs.clean) return .waiting;
+        assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, &light));
+        const frame = try self.tile_workspace.finish();
+        // Its blocks are read, so an edit that changed its light since is known.
+        const kept = memory.releaseHanded(handed.stamp) and try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
+        if (kept) {
+            self.handed_frames.add(1);
+            _ = self.tiles_kept.fetchAdd(1, .release);
+        }
+        return .{ .done = .{ .column = column, .kept = kept } };
     }
 
     /// The frame kept for a column, if it is of what its neighbourhood holds now. Borrowed until
@@ -1176,6 +1247,14 @@ pub const Lighting = struct {
         return if (self.memory) |memory| try memory.poll() else false;
     }
 
+    /// Terrain thread. Whether the frame of a column of the tile at this first column is to be made
+    /// from light handed from memory.
+    pub fn handedIn(self: *Lighting, world: u32, x: i32, z: i32) bool {
+        assert(@mod(x, tile) == 0 and @mod(z, tile) == 0);
+        const memory = self.memory orelse return false;
+        return memory.handedIn(world, x, z, tile);
+    }
+
     /// Terrain thread. A tile not prepared for its blocks as they are, of a column the tick waits on
     /// for its light, by its first column.
     pub fn waitingTile(self: *Lighting) !?chunks.Light.Column {
@@ -1184,6 +1263,8 @@ pub const Lighting = struct {
         for (memory.waitingColumns(&keys)) |key| {
             const dimension = (self.deps.worlds.get(key.world) orelse continue).dimension;
             const origin: chunks.Light.Column = .{ .world = key.world, .x = key.x - @mod(key.x, tile), .z = key.z - @mod(key.z, tile) };
+            // Its frame comes from light handed for it.
+            if (memory.handedIn(origin.world, origin.x, origin.z, tile)) continue;
             if (!try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
         }
         return null;

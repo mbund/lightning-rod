@@ -1345,6 +1345,16 @@ pub const Streaming = struct {
     /// of its window is being generated: generation goes on without it, and another tile is taken
     /// meanwhile. Answers whether a tile was kept.
     fn produce(self: *Streaming) !bool {
+        // Frames made from light the tick handed come first: they cost no solve, and a tile they are
+        // of is left for them meanwhile.
+        switch (try self.deps.lighting.bakeHanded()) {
+            .none => {},
+            .waiting => return false,
+            .done => |baked| {
+                self.rewarm(baked.column.world, baked.column.x, baked.column.z);
+                return true;
+            },
+        }
         if (self.producing == null) {
             if (try self.deps.lighting.waitingTile()) |column| {
                 self.producing = .{ .player = 0, .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .demanded = true };
@@ -1434,6 +1444,7 @@ pub const Streaming = struct {
             const at: Position = .{ .x = middle.x + step.x, .z = middle.z + step.z };
             if (at.x < first.x or at.x > last.x or at.z < first.z or at.z > last.z) continue;
             if (try self.deps.lighting.tileCurrent(view.world, at.x * warm_tile, at.z * warm_tile, dimension)) continue;
+            if (self.deps.lighting.handedIn(view.world, at.x * warm_tile, at.z * warm_tile)) continue;
             // A tile the player holds every column of is kept current for it by changes: an edit
             // there makes its frames stale, but they are made again only for someone still owed it.
             const owed = if (occupied) |tile| std.meta.eql(tile, at) else false;
