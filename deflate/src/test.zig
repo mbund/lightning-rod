@@ -286,42 +286,6 @@ test "direct fragment streams preserve large literals and writer rebasing" {
     try std.testing.expect(!bounded.has_induced_failure);
 }
 
-test "batched fragments match independent decoding without allocation" {
-    var bounded = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var baker = try fragments.Baker.init(bounded.allocator());
-    defer baker.deinit();
-    var decoder = try deflate.Decoder.init(bounded.allocator());
-    defer decoder.deinit();
-    var encoded: [3][fragments.bound(4096)]u8 = undefined;
-    var raw: [3][4096]u8 = undefined;
-    var pieces: [3]fragments.Fragment = undefined;
-    var digest: fragments.Digest = .{};
-    var random = std.Random.DefaultPrng.init(0x7631);
-    for (&raw, &encoded, &pieces) |*input, *output, *fragment| {
-        random.random().bytes(input);
-        fragment.* = try baker.encode(input, output);
-        digest.append(fragment.*);
-    }
-    bounded.fail_index = bounded.alloc_index;
-    bounded.resize_fail_index = bounded.resize_index;
-    var output: [32768]u8 = undefined;
-    var plain: [16384]u8 = undefined;
-    var expected: std.Io.Writer = .fixed(&plain);
-    var stream = try fragments.Stream.begin(&output);
-    try stream.writer.writeAll("before");
-    try expected.writeAll("before");
-    try stream.appendMany(&pieces, digest);
-    for (&raw) |*bytes| try expected.writeAll(bytes);
-    try stream.writer.writeAll("after");
-    try expected.writeAll("after");
-    var actual: [16384]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, expected.buffered(), try decoder.decode(try stream.finish(), &actual));
-    var tiny: [fragments.stream_overhead + 16]u8 = undefined;
-    var limited = try fragments.Stream.begin(&tiny);
-    try std.testing.expectError(error.WriteFailed, limited.appendMany(&pieces, digest));
-    try std.testing.expect(!bounded.has_induced_failure);
-}
-
 test "fragments join at the bit their data ends, among literals, and decode exactly" {
     var bounded = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var baker = try fragments.Baker.init(bounded.allocator());
@@ -438,8 +402,6 @@ test "a counting stream counts what a stream decodes to" {
     random.random().bytes(&source);
     var encoded: [fragments.bound(3000)]u8 = undefined;
     const fragment = try baker.encode(&source, &encoded);
-    var digest: fragments.Digest = .{};
-    digest.append(fragment);
     var output: [65536]u8 = undefined;
     var scratch: [64]u8 = undefined;
     for (0..50) |_| {
@@ -449,11 +411,10 @@ test "a counting stream counts what a stream decodes to" {
         for ([_]*fragments.Stream{ &stream, &counter }) |target| {
             var copy = std.Random.DefaultPrng.init(seed);
             var steps = copy.random().uintLessThan(usize, 12);
-            while (steps > 0) : (steps -= 1) switch (copy.random().uintLessThan(u8, 5)) {
+            while (steps > 0) : (steps -= 1) switch (copy.random().uintLessThan(u8, 4)) {
                 0 => try target.append(fragment),
-                1 => try target.appendMany(&.{fragment}, digest),
-                2 => try target.writer.splatByteAll(7, copy.random().uintLessThan(usize, 500)),
-                3 => @memset(try target.writer.writableSlicePreserve(8, 40), 1),
+                1 => try target.writer.splatByteAll(7, copy.random().uintLessThan(usize, 500)),
+                2 => @memset(try target.writer.writableSlicePreserve(8, 40), 1),
                 else => try target.writer.writeAll(source[0..copy.random().uintLessThan(usize, source.len)]),
             };
         }

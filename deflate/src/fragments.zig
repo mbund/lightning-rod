@@ -11,17 +11,6 @@ pub const Fragment = struct {
     checksum: u32,
 };
 
-pub const Digest = struct {
-    decoded: u32 = 0,
-    checksum: u32 = 1,
-
-    pub fn append(self: *Digest, fragment: Fragment) void {
-        assert(fragment.decoded > 0 and fragment.decoded <= std.math.maxInt(u32) - self.decoded);
-        self.checksum = combine(self.checksum, fragment.checksum, fragment.decoded);
-        self.decoded += fragment.decoded;
-    }
-};
-
 pub const literal_symbols = 286;
 pub const distance_symbols = 30;
 /// The longest literal or length code, which bounds what any byte costs.
@@ -777,26 +766,6 @@ pub const Stream = struct {
         try self.join(fragment.bytes);
         self.checksum = combine(self.checksum, fragment.checksum, fragment.decoded);
         self.decoded += fragment.decoded;
-        self.refresh();
-    }
-
-    pub fn appendMany(self: *Stream, fragments: []const Fragment, digest: Digest) std.Io.Writer.Error!void {
-        assert(!self.finished and fragments.len > 0);
-        var decoded: u64 = 0;
-        for (fragments) |fragment| {
-            assert(fragment.bytes.len > 0 and fragment.decoded > 0);
-            decoded = std.math.add(u64, decoded, fragment.decoded) catch return error.WriteFailed;
-        }
-        assert(decoded == digest.decoded);
-        if (decoded > std.math.maxInt(u32) - self.count()) return error.WriteFailed;
-        if (self.counting) {
-            self.decoded += digest.decoded;
-            return;
-        }
-        self.flushLiteral();
-        for (fragments) |fragment| try self.join(fragment.bytes);
-        self.checksum = combine(self.checksum, digest.checksum, digest.decoded);
-        self.decoded += digest.decoded;
         self.refresh();
     }
 
