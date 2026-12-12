@@ -93,7 +93,7 @@ const PendingEntry = system.Sorted(Pages, u64, void).Entry;
 /// once a tile was kept since.
 const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, waiting: bool = false };
 
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0 };
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0 };
 
 pub const MemoryLight = struct {
     owner: *Lighting,
@@ -126,6 +126,13 @@ pub const MemoryLight = struct {
     relighting: std.DynamicBitSetUnmanaged,
     stamps: u64 = 0,
     sink: ?Lighting.Sink = null,
+    /// Light sections patches changed that the sink has not taken yet, by row and layer, and the
+    /// rows with some, oldest first: a tick offers what there is room for, the rest waits.
+    unsent: [][2]u32,
+    unsent_rows: []u32,
+    unsent_head: usize = 0,
+    unsent_count: usize = 0,
+    unsent_listed: std.DynamicBitSetUnmanaged,
     counters: Counters = .{},
     /// Guards what passes between the threads, and the idle flag.
     mutex: std.Io.Mutex = .init,
@@ -164,11 +171,15 @@ pub const MemoryLight = struct {
             .wanted = try allocator.alloc(u32, rows),
             .listed = try .initEmpty(allocator, rows),
             .relighting = try .initEmpty(allocator, rows),
+            .unsent = try allocator.alloc([2]u32, rows),
+            .unsent_rows = try allocator.alloc(u32, rows),
+            .unsent_listed = try .initEmpty(allocator, rows),
             .results = try allocator.create(Results),
             .taken = try allocator.create(Results),
             .frames = try .init(allocator),
             .scratch = try allocator.create([capacity][section_bytes]u8),
         };
+        @memset(self.unsent, .{ 0, 0 });
         @memset(self.pending_counts, 0);
         @memset(self.pending_steps, 0);
         self.results.* = .{ .bytes = try allocator.create([in_flight][capacity][section_bytes]u8) };
@@ -186,6 +197,7 @@ pub const MemoryLight = struct {
         self.cursor = self.blocks.changes.now();
         var rows = self.domains.simulation.iterator(.readable);
         while (rows.next()) |change| {
+            self.unsent[change.row] = .{ 0, 0 };
             self.dropPending(change.row);
             self.light.unload(change.row);
             self.relighting.unset(change.row);
@@ -238,6 +250,11 @@ pub const MemoryLight = struct {
         for (self.domains.simulation.stopped(.readable)) |change| {
             // Edits it had still to patch reach the columns around it, which stay: they are solved again.
             if (self.pending_counts[change.row] != 0) self.relight(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z });
+            // Light patched and not sent yet goes with the column: whoever holds it is owed it from frames.
+            if (self.unsent[change.row][0] | self.unsent[change.row][1] != 0) {
+                self.unsent[change.row] = .{ 0, 0 };
+                self.tellUnlit(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z });
+            }
             self.light.unload(change.row);
             self.relighting.unset(change.row);
             self.dropPending(change.row);
@@ -254,6 +271,7 @@ pub const MemoryLight = struct {
         };
         self.takeResults();
         self.settle();
+        self.offer();
         self.ask();
     }
 
@@ -328,7 +346,7 @@ pub const MemoryLight = struct {
             self.ops[self.op_count] = .{ .key = key, .shape = shape, .stamp = stamp };
             self.op_count += 1;
         }
-        self.idle = self.asked_count == 0 and self.wanted_count == 0 and self.pending.len == 0;
+        self.idle = self.asked_count == 0 and self.wanted_count == 0 and self.pending.len == 0 and self.unsent_count == 0;
         if (self.op_count > before) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
     }
 
@@ -407,6 +425,37 @@ pub const MemoryLight = struct {
                     if (outcome == .waits) self.queueRow(row);
                 },
             }
+        }
+    }
+
+    fn addUnsent(self: *MemoryLight, row: u32, sections: [2]u32) void {
+        self.unsent[row][0] |= sections[0];
+        self.unsent[row][1] |= sections[1];
+        if (self.unsent_listed.isSet(row)) return;
+        self.unsent_listed.set(row);
+        // Every row is listed at most once, and there are no more rows.
+        assert(self.unsent_count < self.unsent_rows.len);
+        self.unsent_rows[(self.unsent_head + self.unsent_count) % self.unsent_rows.len] = row;
+        self.unsent_count += 1;
+    }
+
+    /// Offers the sink each column's changed light, oldest first, until one is not taken.
+    fn offer(self: *MemoryLight) void {
+        while (self.unsent_count > 0) {
+            const row = self.unsent_rows[self.unsent_head];
+            const sections = self.unsent[row];
+            if (sections[0] | sections[1] != 0) {
+                const sink = self.sink orelse break;
+                const column = self.domains.simulation.columnOf(row);
+                if (!sink.patched(sink.context, column.world, column.x, column.z, sections)) {
+                    self.counters.waited += 1;
+                    return;
+                }
+                self.unsent[row] = .{ 0, 0 };
+            }
+            self.unsent_listed.unset(row);
+            self.unsent_head = (self.unsent_head + 1) % self.unsent_rows.len;
+            self.unsent_count -= 1;
         }
     }
 
@@ -506,7 +555,12 @@ pub const MemoryLight = struct {
                 .patched => |changes| {
                     self.donePending(row, entries[0..edits]);
                     self.counters.patched += 1;
-                    if (self.sink) |sink| sink.patched(sink.context, key.world, key.x, key.z, changes.sections);
+                    for (rows, 0..) |held, around| {
+                        const sections: [2]u32 = .{ changes.sections[0][around], changes.sections[1][around] };
+                        if (sections[0] | sections[1] == 0) continue;
+                        // Light changes only where there is light.
+                        self.addUnsent(held.?, sections);
+                    }
                 },
                 // Patched again whole when there is, which changes nothing of what was.
                 .no_memory => return .waits,
@@ -525,8 +579,10 @@ pub const MemoryLight = struct {
         self.counters.relit += 1;
         for (0..9) |index| {
             const row = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
-            // What it had stays until the solve comes, if it had any.
+            // What it had stays until the solve comes, if it had any. Whoever holds it is owed
+            // its light from frames, so what patches changed of it is not sent.
             if (self.light.isLit(row)) self.relighting.set(row);
+            self.unsent[row] = .{ 0, 0 };
             // What its edits reach is all solved from the blocks as they are now. Those of the columns
             // around it reach further.
             if (index == 4) self.dropPending(row);

@@ -43,8 +43,12 @@ const Fixture = struct {
     ground: Ground,
     commits: u64 = 0,
     path: [256]u8 = undefined,
+    /// Columns whose changed light the sink took, and what of it, by layer.
     patched: usize = 0,
+    taken: [2]u32 = .{ 0, 0 },
     unlit: usize = 0,
+    /// Columns the sink refuses before it takes any, as a full mail does.
+    refusals: usize = 0,
     /// Whether the terrain thread prepares the tiles the tick waits on for light.
     producing: bool = true,
 
@@ -81,9 +85,16 @@ const Fixture = struct {
         self.directory.cleanup();
     }
 
-    fn onPatched(raw: *anyopaque, _: u32, _: i32, _: i32, _: [2][9]u32) void {
+    fn onPatched(raw: *anyopaque, _: u32, _: i32, _: i32, sections: [2]u32) bool {
         const self: *Fixture = @ptrCast(@alignCast(raw));
+        if (self.refusals > 0) {
+            self.refusals -= 1;
+            return false;
+        }
         self.patched += 1;
+        self.taken[0] |= sections[0];
+        self.taken[1] |= sections[1];
+        return true;
     }
 
     fn onUnlit(raw: *anyopaque, _: u32, _: i32, _: i32) void {
@@ -337,11 +348,11 @@ test "a tick patches its share, and the rest follow oldest first" {
     defer fixture.deinit();
     fixture.place(0, 0);
     try fixture.settle();
-    const before = fixture.patched;
+    const before = fixture.memory().counters.patched;
     for ([_][2]i32{ .{ 24, 8 }, .{ 8, 8 }, .{ -8, 8 } }) |at| try fixture.terrain.setBlock(0, .{ .x = at[0], .y = 20, .z = at[1] }, state("minecraft:glowstone"));
     for (1..4) |ticks| {
         try fixture.tick();
-        try testing.expectEqual(before + ticks, fixture.patched);
+        try testing.expectEqual(before + ticks, fixture.memory().counters.patched);
         // The first edit's column first, whatever order columns sort in.
         var samples: [3]?lighting_module.Sample = undefined;
         try fixture.service.sampleMany(0, &.{ .{ .x = 24, .y = 20, .z = 8 }, .{ .x = 8, .y = 20, .z = 8 }, .{ .x = -8, .y = 20, .z = 8 } }, &samples);
@@ -404,6 +415,36 @@ test "edits nobody has light in memory for are told of, so clients get theirs fr
     try fixture.terrain.setBlock(0, .{ .x = 404, .y = 20, .z = 8 }, state("minecraft:glass"));
     try fixture.tick();
     try testing.expectEqual(unlit + 1, fixture.unlit);
+}
+
+test "patched light the sink has no room for waits, and comes whole with what changed since" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    const unlit = fixture.unlit;
+    const patched = fixture.patched;
+    // The sink refuses every column for two ticks: nothing is offered past the first refusal.
+    fixture.refusals = 2;
+    fixture.taken = .{ 0, 0 };
+    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 20, .z = 8 }, state("minecraft:glowstone"));
+    try fixture.tick();
+    try testing.expectEqual(patched, fixture.patched);
+    try testing.expectEqual(@as(usize, 1), fixture.refusals);
+    try testing.expect(!fixture.service.memoryIdle());
+    // Another edit while it waits: its light comes with the first.
+    try fixture.terrain.setBlock(0, .{ .x = 8, .y = 40, .z = 8 }, state("minecraft:glowstone"));
+    try fixture.tick();
+    try testing.expectEqual(patched, fixture.patched);
+    try fixture.tick();
+    try testing.expect(fixture.patched > patched);
+    // Both edits' sections of the edited column, in one offer, and never lost to a solve.
+    try testing.expect(fixture.taken[0] & (1 << 2) != 0 and fixture.taken[0] & (1 << 3) != 0);
+    try testing.expectEqual(unlit, fixture.unlit);
+    try fixture.settle();
+    try testing.expect(fixture.service.memoryIdle());
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }
 
 test "many edits at once are patched a share a tick, and solved once that did as much as a solve" {

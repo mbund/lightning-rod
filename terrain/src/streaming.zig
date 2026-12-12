@@ -269,7 +269,7 @@ pub const Streaming = struct {
         bytes: [][memory_light.section_bytes]u8,
         used: usize = 0,
         /// Columns whose light changed in a way the mail does not carry: an edit no patch
-        /// could follow, a patch there was no room for, or one nobody was near. Whoever
+        /// could follow, or a patch nobody was near. Whoever
         /// holds one when the deltas before it have been sent gets its light from a solve.
         /// Without this a player who arrives while an older delta still waits would be
         /// sent that delta and never the change after it.
@@ -282,7 +282,8 @@ pub const Streaming = struct {
         fn create(allocator: std.mem.Allocator, slots: usize) !*LightMail {
             const self = try allocator.create(LightMail);
             // A patch changes a few sections. A share for each player slot rides on room
-            // for the two largest columns, and what does not fit is solved instead.
+            // for the two largest columns, so an empty mail takes any column, and what does
+            // not fit waits for the next tick.
             self.* = .{
                 .deltas = try allocator.alloc(LightDelta, 64 + 8 * slots),
                 .bytes = try allocator.alloc([memory_light.section_bytes]u8, 2 * 2 * memory_light.sections_max + 8 * slots),
@@ -785,7 +786,7 @@ pub const Streaming = struct {
     /// How block edits turned into light updates.
     light_edit_counts: struct {
         patched: metrics.Counter = .{},
-        unsent: metrics.Counter = .{},
+        waited: metrics.Counter = .{},
         unlit: metrics.Counter = .{},
         /// Light updates read from the frames of a tile prepared again.
         framed: metrics.Counter = .{},
@@ -1043,7 +1044,7 @@ pub const Streaming = struct {
             .encoded_packets = try deps.metrics.counter(.{ .name = "streaming.encoded_packets", .description = "Chunk packets written into reserved output storage" }),
             .light_edit_counts = .{
                 .patched = try deps.metrics.counter(.{ .name = "streaming.light_edits.patched", .description = "Columns whose patched light sections were sent as they were patched" }),
-                .unsent = try deps.metrics.counter(.{ .name = "streaming.light_edits.unsent", .description = "Patched columns the hand-off had no room for, which are sent from frames instead" }),
+                .waited = try deps.metrics.counter(.{ .name = "streaming.light_edits.waited", .description = "Patched columns the hand-off had no room for, offered again next tick" }),
                 .unlit = try deps.metrics.counter(.{ .name = "streaming.light_edits.unlit", .description = "Columns whose stored light an edit took away" }),
                 .framed = try deps.metrics.counter(.{ .name = "streaming.light_edits.framed", .description = "Light updates read from the frames of a tile prepared again" }),
                 .relit_by_client = try deps.metrics.counter(.{ .name = "streaming.light_edits.relit_by_client", .description = "Holders of a patched column whose clients relight it from block changes" }),
@@ -2515,32 +2516,31 @@ pub const Streaming = struct {
         self.published.addGeometry(section, bounds, occlusion);
     }
 
-    /// Simulation thread, from the lighting service. The edits to a column were patched
-    /// in memory. Each column whose light changed has exactly those sections copied into
-    /// the mail for the players near it.
-    fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2][9]u32) void {
+    /// Simulation thread, from the lighting service. Patches changed these sections of a
+    /// column, which are copied into the mail as they are now for the players near it.
+    /// Without room they wait for the next tick, with what changes meanwhile: light lags, as
+    /// vanilla's does, and is never solved again for want of room.
+    fn lightPatched(raw: *anyopaque, world: u32, x: i32, z: i32, sections: [2]u32) bool {
         const self: *Streaming = @ptrCast(@alignCast(raw));
         var light: memory_light.Sections = undefined;
-        for (0..9) |column| {
-            if (sections[0][column] | sections[1][column] == 0) continue;
-            const at: Position = .{
-                .x = std.math.add(i32, x, @as(i32, @intCast(column % 3)) - 1) catch continue,
-                .z = std.math.add(i32, z, @as(i32, @intCast(column / 3)) - 1) catch continue,
-            };
-            // The sections are copied only when somebody is near enough to be sent them.
-            const near = self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, &light);
-            const published = self.published;
-            published.mutex.lockUncancelable(self.native_io);
-            defer published.mutex.unlock(self.native_io);
-            if (near and published.light_mail.add(world, at, .{ sections[0][column], sections[1][column] }, &light)) {
-                self.light_mailed = true;
-                continue;
-            }
-            // Without room the column is solved for whoever holds it, which sends the same light.
-            if (near) self.light_edit_counts.unsent.add(1);
+        const at: Position = .{ .x = x, .z = z };
+        // The sections are copied only when somebody is near enough to be sent them.
+        const near = self.lightAudience(world, at) and self.deps.lighting.storedLight(world, at.x, at.z, &light);
+        const published = self.published;
+        published.mutex.lockUncancelable(self.native_io);
+        defer published.mutex.unlock(self.native_io);
+        if (!near) {
             published.light_mail.lose(world, at);
-            self.light_mailed = self.light_mailed or near;
+            return true;
         }
+        if (!published.light_mail.add(world, at, sections, &light)) {
+            // An empty mail has room for any column, so no column waits forever.
+            assert(published.light_mail.count != 0);
+            self.light_edit_counts.waited.add(1);
+            return false;
+        }
+        self.light_mailed = true;
+        return true;
     }
 
     /// Simulation thread, from the lighting service. No patch could follow an edit, so the
