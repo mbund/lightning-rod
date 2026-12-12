@@ -206,20 +206,6 @@ pub const Domains = struct {
         try self.view.force(column);
     }
 
-    pub fn unforce(self: *Domains, column: Column) !void {
-        try self.simulation.unforce(column);
-        try self.view.unforce(column);
-    }
-
-    /// Whether a player's client shows a column: vanilla's view distance from the nearest edge of
-    /// the player's column, by strict squared distance.
-    pub fn viewed(self: *const Domains, slot: usize, column: Column) bool {
-        assert(slot < self.deps.players.records.len);
-        const player = self.deps.players.records[slot];
-        if (!player.inWorld() or player.world != column.world) return false;
-        return viewContains(self.deps.players.viewDistanceOf(player), playerColumn(player), .{ column.x, column.z });
-    }
-
     /// Players are positioned by the time plugins after Players tick, so the domains move first.
     pub fn tick(self: *Domains) void {
         const players = self.deps.players;
@@ -356,23 +342,6 @@ pub const Domains = struct {
 };
 fn playerColumn(player: Players.Player) [2]i32 {
     return .{ @intFromFloat(@floor(player.position.x / 16)), @intFromFloat(@floor(player.position.z / 16)) };
-}
-
-pub fn viewContains(radius: i32, center: [2]i32, at: [2]i32) bool {
-    assert(radius >= 0);
-    const x = @abs(@as(i64, at[0]) - center[0]);
-    const z = @abs(@as(i64, at[1]) - center[1]);
-    const r: u64 = @intCast(radius);
-    if (x > r or z > r) return false;
-    if (radius == 0) return true;
-    return (x -| 1) * (x -| 1) + (z -| 1) * (z -| 1) < r * r;
-}
-
-test "view containment measures from the nearest edge like vanilla" {
-    try std.testing.expect(viewContains(2, .{ 0, 0 }, .{ 2, 0 }));
-    try std.testing.expect(viewContains(2, .{ 0, 0 }, .{ 2, 2 }));
-    try std.testing.expect(!viewContains(2, .{ 0, 0 }, .{ 3, 0 }));
-    try std.testing.expect(viewContains(0, .{ 5, 5 }, .{ 5, 5 }));
 }
 
 test "columns run while reached and the columns around them are there, however they come and go" {
