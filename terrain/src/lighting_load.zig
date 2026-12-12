@@ -1237,7 +1237,8 @@ fn streamPlayers(workload: StreamingCase) !StreamingResult {
         try writer.interface.writeInt(u64, count, .little);
     }
     for (player_records, 0..) |*player, index| {
-        player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 65, .z = 8.5 }, .protocol = workload.protocol orelse catalog.values[index % catalog.values.len].number };
+        // A fast client asks for the most vanilla grants, 64 columns a tick.
+        player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 65, .z = 8.5 }, .chunks_per_tick = 64, .protocol = workload.protocol orelse catalog.values[index % catalog.values.len].number };
         service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
     }
     var players: Players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = radius }, .spawn_world = world, .records = player_records, .dig_handlers = &.{} };
