@@ -258,6 +258,8 @@ fn state(name: []const u8) u16 {
 }
 
 test "light in memory is the blocks' through edits, saves, baked frames and columns coming and going" {
+    // Some columns come back before those beside them went, with the light they went with.
+    var taken_back: u64 = 0;
     for ([_]u64{ 1, 2, 3 }) |seed| {
         var fixture: Fixture = undefined;
         try fixture.init(1 << 15);
@@ -296,11 +298,13 @@ test "light in memory is the blocks' through edits, saves, baked frames and colu
         try fixture.settle();
         try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
         try testing.expect(fixture.patched > 10);
+        taken_back += fixture.memory().counters.taken_back;
         // Nobody left, no light is kept.
         fixture.domains.simulation.move(0, null);
         for (0..40) |_| try fixture.tick();
         try testing.expectEqual(@as(usize, 0), fixture.memory().light.dense.len);
     }
+    try testing.expect(taken_back > 0);
 }
 
 test "light comes from frames baked for the blocks as saved, and never from one an edit made stale" {

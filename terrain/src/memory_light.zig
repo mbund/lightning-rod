@@ -5,6 +5,9 @@
 //!
 //! What an edit reaches that has no light yet is not patched: the columns around it are read again
 //! from frames made for their blocks as they are now.
+//!
+//! Frames go stale only by edits, and are made again from this light rather than solved, as a
+//! column and those beside it leave.
 
 const std = @import("std");
 const chunks = @import("chunks");
@@ -88,13 +91,27 @@ const Results = struct {
 };
 
 const Settled = enum { done, spent, waits };
-/// The light of a column gone from memory whose frame its edits left stale, handed to the terrain
-/// thread to make its frame from, as it is the light of its blocks as they are. Stale once an
-/// edit near it could change that light, which is then solved from blocks again.
-pub const Handed = struct { key: Key, shape: Shape, stamp: u64, stale: bool = false, dense: [2]u32 = .{ 0, 0 }, slots: [2][sections_max]u8 = undefined };
+/// The light of a column gone from memory, the light of its blocks as they are. A frame holds the
+/// revisions of the nine columns around it, so the one made from it is kept only once all nine are
+/// gone and no edit can come near it. Until then it waits, and is the light of the column if it
+/// comes back. Stale once an edit near it could change that light, which is then solved from blocks
+/// again.
+pub const Handed = struct {
+    key: Key,
+    shape: Shape,
+    stamp: u64,
+    stale: bool = false,
+    /// The frame kept is of other blocks, so one is made from this light.
+    dirty: bool,
+    /// None of the columns around it is in memory: the terrain thread makes its frame.
+    ready: bool = false,
+    dense: [2]u32 = .{ 0, 0 },
+    slots: [2][sections_max]u8 = undefined,
+};
 
-/// Room for the columns one player's readable area loses in a tick, as it moves a column across
-/// both axes: two of its sides. More at once are solved from their blocks when next needed.
+/// Room for the columns just outside one player's readable area, which wait for the columns beside
+/// them to go, and for those a move of a column across both axes readies at once. More are solved
+/// from their blocks when next needed.
 const Handover = struct {
     entries: []Handed,
     used: []bool,
@@ -102,7 +119,7 @@ const Handover = struct {
 
     fn slots(maximum_radius: i32) usize {
         const side: usize = @intCast(2 * (maximum_radius + 2) + 1);
-        return 2 * side - 1;
+        return 4 * (side + 1) + 2 * side - 1;
     }
 };
 const PendingEntry = system.Sorted(Pages, u64, void).Entry;
@@ -110,7 +127,7 @@ const PendingEntry = system.Sorted(Pages, u64, void).Entry;
 /// once a tile was kept since.
 const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, waiting: bool = false };
 
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0 };
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0 };
 
 pub const MemoryLight = struct {
     owner: *Lighting,
@@ -286,7 +303,6 @@ pub const MemoryLight = struct {
 
     /// As a tick ends: light comes in and goes with its columns, and the tick's edits are patched.
     pub fn finishTick(self: *MemoryLight) void {
-        const handed = self.counters.handed;
         {
             self.mutex.lockUncancelable(self.owner.deps.chunks.io);
             defer self.mutex.unlock(self.owner.deps.chunks.io);
@@ -311,8 +327,9 @@ pub const MemoryLight = struct {
                 self.unsent[change.row] = .{ 0, 0 };
                 self.tellUnlit(key);
             }
-            // Its frame is made again from the light it has, not solved from its blocks.
-            if (self.frame_stale.isSet(change.row)) self.hand(key, change.row);
+            // Its frame is made again from the light it has, not solved from its blocks, as is one
+            // an edit beside it may yet leave stale.
+            if (self.frame_stale.isSet(change.row) or self.besideMemory(key)) self.hand(key, change.row, self.frame_stale.isSet(change.row));
             self.frame_stale.unset(change.row);
             self.light.unload(change.row);
             self.relighting.unset(change.row);
@@ -326,14 +343,75 @@ pub const MemoryLight = struct {
         if (started.len > 0) for (0..furthest + 1) |distance| for (started) |change| {
             if (change.distance != distance) continue;
             // A world without light kept is never lit here, so its columns do not wait for it.
-            if (self.shapeOf(change.column.world) != null) self.want(change.row) else self.domains.lightCame(change.row);
+            if (self.shapeOf(change.column.world) == null) {
+                self.domains.lightCame(change.row);
+            } else if (!self.takeBack(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z }, change.row)) self.want(change.row);
         };
         self.takeResults();
         self.settle();
         self.offer();
         self.ask();
         // What was handed is made into frames on the terrain thread.
-        if (self.counters.handed != handed) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
+        if (self.readyHanded()) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
+    }
+
+    /// A column back before its frame was made takes the light it went with, if nothing near it
+    /// changed that light since. Answers whether it is lit.
+    fn takeBack(self: *MemoryLight, key: Key, row: u32) bool {
+        if (!self.handed_any) return false;
+        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+        defer self.mutex.unlock(self.owner.deps.chunks.io);
+        const handover = &self.handover;
+        const slot = for (handover.entries, handover.used, 0..) |entry, used, slot| {
+            if (used and !entry.ready and std.meta.eql(entry.key, key)) break slot;
+        } else return false;
+        handover.used[slot] = false;
+        const entry = &handover.entries[slot];
+        if (entry.stale or !std.meta.eql(self.shapeOf(key.world), entry.shape)) return false;
+        var sections: Sections = .{};
+        for (0..2) |layer| for (0..entry.shape.sections()) |section| {
+            const at = entry.slots[layer][section];
+            sections.light[layer][section] = if (entry.dense[layer] & (@as(u32, 1) << @intCast(section)) == 0) .{ .uniform = @intCast(at) } else .{ .dense = &handover.bytes[slot][at] };
+        };
+        self.light.load(row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
+        if (entry.dirty) self.frame_stale.set(row);
+        self.domains.lightCame(row);
+        self.counters.taken_back += 1;
+        return true;
+    }
+
+    /// Whether a column beside this one is in memory, where an edit may change its blocks.
+    fn besideMemory(self: *const MemoryLight, key: Key) bool {
+        for (0..9) |index| {
+            if (index == 4) continue;
+            const near = key.neighbour(index) orelse continue;
+            if (self.domains.simulation.reached(.{ .world = near.world, .x = near.x, .z = near.z }, .readable)) return true;
+        }
+        return false;
+    }
+
+    /// Readies the light handed for columns no column around is in memory any more. What no edit
+    /// left stale goes, as the frame kept is of its blocks. Answers whether any waits for the
+    /// terrain thread.
+    fn readyHanded(self: *MemoryLight) bool {
+        if (!self.handed_any) return false;
+        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+        defer self.mutex.unlock(self.owner.deps.chunks.io);
+        var waits = false;
+        for (self.handover.entries, self.handover.used) |*entry, *used| {
+            if (!used.* or entry.ready) {
+                waits = waits or used.*;
+                continue;
+            }
+            if (self.besideMemory(entry.key)) continue;
+            if (!entry.dirty) {
+                used.* = false;
+                continue;
+            }
+            entry.ready = true;
+            waits = true;
+        }
+        return waits;
     }
 
     fn want(self: *MemoryLight, row: u32) void {
@@ -411,11 +489,13 @@ pub const MemoryLight = struct {
         if (self.op_count > before) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
     }
 
-    /// Nothing is asked for, on its way or waiting to be patched. Any thread.
+    /// Nothing is asked for, on its way, waiting to be patched or made into a frame. Light that waits
+    /// for the columns beside it to go is not work. Any thread.
     pub fn isIdle(self: *MemoryLight) bool {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        return self.idle and self.op_count == 0 and self.results.count == 0 and std.mem.indexOfScalar(bool, self.handover.used, true) == null;
+        for (self.handover.entries, self.handover.used) |entry, used| if (used and entry.ready) return false;
+        return self.idle and self.op_count == 0 and self.results.count == 0;
     }
 
     fn takeResults(self: *MemoryLight) void {
@@ -677,31 +757,51 @@ pub const MemoryLight = struct {
     /// The frames of the columns around an edit are of other blocks.
     fn staleFrames(self: *MemoryLight, key: Key) void {
         for (0..9) |index| if (self.rowOf(key.neighbour(index) orelse continue)) |row| self.frame_stale.set(row);
+        if (!self.handed_any) return;
+        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+        defer self.mutex.unlock(self.owner.deps.chunks.io);
+        for (self.handover.entries, self.handover.used) |*entry, used| {
+            if (used and entry.key.near(key)) entry.dirty = true;
+        }
     }
 
     /// Hands the light of a column leaving memory to the terrain thread, for the frame its edits
-    /// left stale. Only light of its blocks as they are goes: none of its own is being solved again
-    /// and no edit around it waits to be patched. Without room it is not handed, and its tile is
-    /// solved from blocks when it is next needed.
-    fn hand(self: *MemoryLight, key: Key, row: u32) void {
-        if (!self.light.isLit(row) or self.relighting.isSet(row)) return;
-        for (0..9) |index| {
-            const near = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
-            if (self.pending_counts[near] != 0) return;
-        }
+    /// left stale or those beside it may yet. Only light of its blocks as they are goes: none of its
+    /// own is being solved again and no edit around it waits to be patched. Without room it is not
+    /// handed, and its tile is solved from blocks when it is next needed.
+    fn hand(self: *MemoryLight, key: Key, row: u32, dirty: bool) void {
+        const shape = self.handable(key, row) orelse return;
         for (self.leaving[0..self.leaving_count]) |leaving| if (leaving.near(key)) return;
-        const shape = self.shapeOf(key.world) orelse return;
-        var sections: Sections = .{};
-        self.light.view(row, &sections);
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
+        // Light it took back when it came is never left behind: it was taken with the column.
+        for (self.handover.entries, self.handover.used) |entry, used| assert(!used or entry.ready or !std.meta.eql(entry.key, key));
+        _ = self.store(key, row, shape, .{ .dirty = dirty });
+    }
+
+    /// The shape of a column's light if it is the light of its blocks as they are: none of its own is
+    /// being solved again and no edit around it waits to be patched.
+    fn handable(self: *const MemoryLight, key: Key, row: u32) ?Shape {
+        if (!self.light.isLit(row) or self.relighting.isSet(row)) return null;
+        for (0..9) |index| {
+            const near = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
+            if (self.pending_counts[near] != 0) return null;
+        }
+        return self.shapeOf(key.world);
+    }
+
+    /// Copies a row's light into a free slot of the handover. Under `mutex`. Answers whether there
+    /// was room.
+    fn store(self: *MemoryLight, key: Key, row: u32, shape: Shape, flags: struct { dirty: bool, ready: bool = false }) bool {
+        var sections: Sections = .{};
+        self.light.view(row, &sections);
         const handover = &self.handover;
         const slot = std.mem.indexOfScalar(bool, handover.used, false) orelse {
             self.counters.unhanded += 1;
-            return;
+            return false;
         };
         const entry = &handover.entries[slot];
-        entry.* = .{ .key = key, .shape = shape, .stamp = self.nextStamp() };
+        entry.* = .{ .key = key, .shape = shape, .stamp = self.nextStamp(), .dirty = flags.dirty, .ready = flags.ready };
         var used: u8 = 0;
         for (0..2) |layer| for (0..shape.sections()) |section| switch (sections.light[layer][section]) {
             .uniform => |value| entry.slots[layer][section] = value,
@@ -715,7 +815,9 @@ pub const MemoryLight = struct {
         handover.used[slot] = true;
         self.handed_any = true;
         self.counters.handed += 1;
+        return true;
     }
+
 
     /// An edit at a column changed light: what was handed around it is not the light of its blocks.
     fn staleHanded(self: *MemoryLight, key: Key) void {
@@ -733,7 +835,7 @@ pub const MemoryLight = struct {
         const handover = &self.handover;
         var oldest: ?usize = null;
         for (handover.entries, handover.used, 0..) |entry, used, slot| {
-            if (used and (oldest == null or entry.stamp < handover.entries[oldest.?].stamp)) oldest = slot;
+            if (used and entry.ready and (oldest == null or entry.stamp < handover.entries[oldest.?].stamp)) oldest = slot;
         }
         const slot = oldest orelse return null;
         const entry = handover.entries[slot];
@@ -758,13 +860,13 @@ pub const MemoryLight = struct {
         unreachable;
     }
 
-    /// Terrain thread. Whether light was handed for a column of the tile at this first column,
-    /// whose frame comes from it.
+    /// Terrain thread. Whether light handed for a column of the tile at this first column is ready,
+    /// whose frame comes from it next.
     pub fn handedIn(self: *MemoryLight, world: u32, x: i32, z: i32, side: i32) bool {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         for (self.handover.entries, self.handover.used) |entry, used| {
-            if (used and entry.key.world == world and entry.key.x - x >= 0 and entry.key.x - x < side and entry.key.z - z >= 0 and entry.key.z - z < side) return true;
+            if (used and entry.ready and entry.key.world == world and entry.key.x - x >= 0 and entry.key.x - x < side and entry.key.z - z >= 0 and entry.key.z - z < side) return true;
         }
         return false;
     }
