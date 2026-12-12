@@ -26,9 +26,6 @@ const Workload = struct {
     ticks: usize,
     warmup: usize,
     players: usize,
-    burst_slots: usize,
-    metrics_export: bool,
-    prefetch: u2,
     /// Keep columns until they leave client storage instead of the delivery radius.
     /// Blocks each player flies along +x before turning back. Zero bounces in a box.
     round_trip: u32,
@@ -74,23 +71,20 @@ const Process = host.Process(@TypeOf(plugins), Network);
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--server")) {
-        if (args.len != 21) return error.InvalidServerArguments;
+        if (args.len != 18) return error.InvalidServerArguments;
         return server(init, args[2], args[3], try std.fmt.parseInt(i32, args[4], 10), .{
             .ticks = try std.fmt.parseInt(usize, args[5], 10),
             .warmup = try std.fmt.parseInt(usize, args[6], 10),
             .players = try std.fmt.parseInt(usize, args[7], 10),
-            .burst_slots = try std.fmt.parseInt(usize, args[8], 10),
-            .metrics_export = try parseBoolean(args[9]),
-            .prefetch = try std.fmt.parseInt(u2, args[10], 10),
-            .round_trip = try std.fmt.parseInt(u32, args[11], 10),
-            .detailed_timers = try parseBoolean(args[12]),
-            .speed = try std.fmt.parseInt(u32, args[13], 10),
-            .columns = try std.fmt.parseInt(usize, args[14], 10),
-            .spacing = .{ try std.fmt.parseInt(u32, args[15], 10), try std.fmt.parseInt(u32, args[16], 10) },
-            .edit_interval = try std.fmt.parseInt(u32, args[17], 10),
-            .edit_lead = try std.fmt.parseInt(u32, args[18], 10),
-            .edit_size = try std.fmt.parseInt(u32, args[19], 10),
-            .edit_block = args[20],
+            .round_trip = try std.fmt.parseInt(u32, args[8], 10),
+            .detailed_timers = try parseBoolean(args[9]),
+            .speed = try std.fmt.parseInt(u32, args[10], 10),
+            .columns = try std.fmt.parseInt(usize, args[11], 10),
+            .spacing = .{ try std.fmt.parseInt(u32, args[12], 10), try std.fmt.parseInt(u32, args[13], 10) },
+            .edit_interval = try std.fmt.parseInt(u32, args[14], 10),
+            .edit_lead = try std.fmt.parseInt(u32, args[15], 10),
+            .edit_size = try std.fmt.parseInt(u32, args[16], 10),
+            .edit_block = args[17],
         });
     }
     var world: ?[]const u8 = null;
@@ -98,9 +92,6 @@ pub fn main(init: std.process.Init) !void {
     var ticks: usize = 600;
     var warmup: usize = 600;
     var player_count: usize = maximum;
-    var burst_slots: usize = 8;
-    var metrics_export = true;
-    var prefetch: u2 = 3;
     var round_trip: u32 = 0;
     var detailed_timers = false;
     var speed: u32 = 80;
@@ -113,7 +104,7 @@ pub fn main(init: std.process.Init) !void {
     var index: usize = 1;
     while (index < args.len) : (index += 2) {
         if (index + 1 == args.len) return error.MissingArgument;
-        if (std.mem.eql(u8, args[index], "--world")) world = args[index + 1] else if (std.mem.eql(u8, args[index], "--output")) directory = args[index + 1] else if (std.mem.eql(u8, args[index], "--ticks")) ticks = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--warmup-ticks")) warmup = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--players")) player_count = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--burst-slots")) burst_slots = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--metrics-export")) metrics_export = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--prefetch")) prefetch = try std.fmt.parseInt(u2, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--round-trip")) round_trip = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--detailed-timers")) detailed_timers = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--speed")) speed = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--columns")) columns = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-x")) spacing[0] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-z")) spacing[1] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-interval")) edit_interval = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-lead")) edit_lead = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-size")) edit_size = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-block")) edit_block = args[index + 1] else return error.UnknownArgument;
+        if (std.mem.eql(u8, args[index], "--world")) world = args[index + 1] else if (std.mem.eql(u8, args[index], "--output")) directory = args[index + 1] else if (std.mem.eql(u8, args[index], "--ticks")) ticks = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--warmup-ticks")) warmup = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--players")) player_count = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--round-trip")) round_trip = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--detailed-timers")) detailed_timers = try parseBoolean(args[index + 1]) else if (std.mem.eql(u8, args[index], "--speed")) speed = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--columns")) columns = try std.fmt.parseInt(usize, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-x")) spacing[0] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--spacing-z")) spacing[1] = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-interval")) edit_interval = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-lead")) edit_lead = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-size")) edit_size = try std.fmt.parseInt(u32, args[index + 1], 10) else if (std.mem.eql(u8, args[index], "--edit-block")) edit_block = args[index + 1] else return error.UnknownArgument;
     }
     if (speed == 0 or speed > 400) return error.InvalidSpeed;
     if (columns == 0 or columns > maximum) return error.InvalidGrid;
@@ -123,7 +114,6 @@ pub fn main(init: std.process.Init) !void {
     }
     if (ticks == 0 or ticks > 72000 or warmup > 72000) return error.InvalidDuration;
     if (player_count == 0 or player_count > maximum) return error.InvalidPlayerCount;
-    if (burst_slots == 0 or burst_slots > 8) return error.InvalidBurstCapacity;
     const source = world orelse return error.MissingWorld;
     const io = init.io;
     const allocator = init.arena.allocator();
@@ -154,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
     defer result.close(io);
     var executable: [std.fs.max_path_bytes]u8 = undefined;
     const name = executable[0..try std.process.executablePath(io, &executable)];
-    var child = try std.process.spawn(io, .{ .argv = &.{ name, "--server", copy, directory, fd, try std.fmt.allocPrint(allocator, "{d}", .{ticks}), try std.fmt.allocPrint(allocator, "{d}", .{warmup}), try std.fmt.allocPrint(allocator, "{d}", .{player_count}), try std.fmt.allocPrint(allocator, "{d}", .{burst_slots}), if (metrics_export) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{prefetch}), try std.fmt.allocPrint(allocator, "{d}", .{round_trip}), if (detailed_timers) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{speed}), try std.fmt.allocPrint(allocator, "{d}", .{columns}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[0]}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[1]}), try std.fmt.allocPrint(allocator, "{d}", .{edit_interval}), try std.fmt.allocPrint(allocator, "{d}", .{edit_lead}), try std.fmt.allocPrint(allocator, "{d}", .{edit_size}), edit_block }, .stdin = .ignore, .stdout = .{ .file = result }, .stderr = .{ .file = log }, .inherit_files = &.{.{ .handle = listener.socket.handle, .flags = .{ .nonblocking = false } }} });
+    var child = try std.process.spawn(io, .{ .argv = &.{ name, "--server", copy, directory, fd, try std.fmt.allocPrint(allocator, "{d}", .{ticks}), try std.fmt.allocPrint(allocator, "{d}", .{warmup}), try std.fmt.allocPrint(allocator, "{d}", .{player_count}), try std.fmt.allocPrint(allocator, "{d}", .{round_trip}), if (detailed_timers) "true" else "false", try std.fmt.allocPrint(allocator, "{d}", .{speed}), try std.fmt.allocPrint(allocator, "{d}", .{columns}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[0]}), try std.fmt.allocPrint(allocator, "{d}", .{spacing[1]}), try std.fmt.allocPrint(allocator, "{d}", .{edit_interval}), try std.fmt.allocPrint(allocator, "{d}", .{edit_lead}), try std.fmt.allocPrint(allocator, "{d}", .{edit_size}), edit_block }, .stdin = .ignore, .stdout = .{ .file = result }, .stderr = .{ .file = log }, .inherit_files = &.{.{ .handle = listener.socket.handle, .flags = .{ .nonblocking = false } }} });
     listener.deinit(io);
     listener_open = false;
     var clients: [maximum]client.Client = undefined;
@@ -242,9 +232,8 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     const ticks = workload.ticks;
     const warmup = workload.warmup;
     const player_count = workload.players;
-    const burst_slots = workload.burst_slots;
+    const burst_slots = 8;
     if (player_count == 0 or player_count > maximum) return error.InvalidPlayerCount;
-    if (burst_slots == 0 or burst_slots > 8) return error.InvalidBurstCapacity;
     if (workload.edit_size == 0 or workload.edit_size > Cube.side_max) return error.InvalidEditSize;
     var memory = lightning_rod.Memory.init(std.heap.page_allocator, init.io);
     defer memory.deinit();
@@ -257,7 +246,6 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
     const gameplay = lightning_rod.plugin.replace(plugins, .{
         lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = player_count, .spawn = .{ .x = 0.5, .y = 150, .z = 0.5 } }),
         lightning_rod.plugin.configured(Chunks, chunk_configuration),
-        lightning_rod.plugin.configured(Streaming, Streaming.Configuration{ .prefetch = workload.prefetch }),
     });
     const process = try Process.init(&memory, init, .{
         .plugins = gameplay,
@@ -275,7 +263,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
         .storage_path = world,
         .storage_readers = 2,
         .metrics = .{ .capacity = 512, .detailed_timers = workload.detailed_timers },
-        .metrics_export = if (workload.metrics_export) .{ .directory = directory } else null,
+        .metrics_export = .{ .directory = directory },
     }, .{});
     defer process.deinit();
     const simulation = process.simulation;
