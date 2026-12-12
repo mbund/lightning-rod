@@ -67,11 +67,6 @@ pub const Instance = struct {
         return self.isInfinite() or self.duration > 0;
     }
 
-    /// MobEffectInstance.endsWithin.
-    pub fn endsWithin(self: Instance, ticks: i32) bool {
-        return !self.isInfinite() and self.duration <= ticks;
-    }
-
     /// The flags byte the update packet carries: ambient, visible, icon, and blending for a new one.
     pub fn packetFlags(self: Instance, blend: bool) u8 {
         return @as(u8, @intFromBool(self.ambient)) | @as(u8, @intFromBool(self.visible)) << 1 | @as(u8, @intFromBool(self.show_icon)) << 2 | @as(u8, @intFromBool(blend)) << 3;

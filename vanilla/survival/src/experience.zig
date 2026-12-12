@@ -251,11 +251,6 @@ pub const Experience = struct {
         return self;
     }
 
-    /// How many orbs are in memory, gone ones not yet forgotten included.
-    pub fn orbCount(self: *const Experience) usize {
-        return self.orbs.count();
-    }
-
     /// The ids of the orbs near players, gone ones not yet forgotten included, by id. Good
     /// until an orb comes or goes, or this is asked again.
     pub fn ids(self: *Experience) []const entities.Id {
@@ -488,10 +483,6 @@ pub const Experience = struct {
         return true;
     }
 
-    pub fn award(self: *Experience, world: u32, position: [3]f64, amount: i32) !void {
-        return self.awardWithDirection(world, position, .{ 0, 0, 0 }, amount);
-    }
-
     /// The id clients know an orb in memory by.
     pub fn networkId(self: *const Experience, entity: u64) i32 {
         return self.deps.entities.networkOf(entity).?;
@@ -510,9 +501,8 @@ pub const Experience = struct {
         try self.places.space.eachWithin(world, .{ .low = low, .high = high }, kinds, self.nearby, context, visit);
     }
 
-    pub fn awardWithDirection(self: *Experience, world: u32, position: [3]f64, direction: [3]f64, amount: i32) !void {
+    pub fn award(self: *Experience, world: u32, position: [3]f64, amount: i32) !void {
         for (position) |component| assert(std.math.isFinite(component) and @abs(component) <= 30_000_000);
-        for (direction) |component| assert(std.math.isFinite(component));
         if (self.deps.players.deps.worlds.get(world) == null) return error.UnknownWorld;
         if (amount < 0) return error.InvalidExperience;
         errdefer self.deps.storage.fail();
@@ -551,17 +541,8 @@ pub const Experience = struct {
             }
             const random = self.random.random();
             const yaw = random.float(f32) * 360;
-            var velocity: [3]f64 = .{ (random.float(f64) * 0.2 - 0.1) * 2, random.float(f64) * 0.2 * 2, (random.float(f64) * 0.2 - 0.1) * 2 };
-            const length = @sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
-            var origin = position;
-            if (length > 0) {
-                const dot = direction[0] * velocity[0] + direction[1] * velocity[1] + direction[2] * velocity[2];
-                for (&origin, &velocity, direction) |*component, *motion, axis| {
-                    if (length >= 1e-4) component.* += axis / length * 0.25;
-                    if (dot < 0) motion.* = -motion.*;
-                }
-            }
-            try self.create(&level, world, origin, velocity, yaw, value);
+            const velocity: [3]f64 = .{ (random.float(f64) * 0.2 - 0.1) * 2, random.float(f64) * 0.2 * 2, (random.float(f64) * 0.2 - 0.1) * 2 };
+            try self.create(&level, world, position, velocity, yaw, value);
         }
     }
 

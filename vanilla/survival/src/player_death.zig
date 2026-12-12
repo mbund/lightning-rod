@@ -6,7 +6,6 @@ const std = @import("std");
 const lightning_rod = @import("lightning_rod");
 const inventories = @import("inventories");
 const entities = @import("entities");
-const sessions = @import("sessions");
 const Players = @import("players").players.Players;
 const player_ticks = @import("players").player_ticks;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
