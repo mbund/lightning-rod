@@ -179,12 +179,6 @@ pub const ItemEntities = struct {
     /// An item as it is: its body and its state, both copies.
     pub const View = struct { body: entities.State, metadata: Metadata };
 
-    /// Told as an item leaves memory, for those who keep anything of it.
-    pub const Leaving = struct {
-        context: *anyopaque,
-        function: *const fn (*anyopaque, entities.Id) void,
-    };
-
     deps: Dependencies,
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -217,7 +211,6 @@ pub const ItemEntities = struct {
     column_reads: *entities.durable.Prefetch(stored_bytes) = undefined,
     /// Items read, for measuring what each system looks at.
     reads: u64 = 0,
-    leaving: ?Leaving = null,
     /// The runs before this one, oldest first, and the tick this one began at.
     sessions: entities.durable.Runs,
     session_start: u64 = 0,
@@ -840,7 +833,6 @@ pub const ItemEntities = struct {
         }
         for (self.scratch[0..leaving_count]) |entity| {
             try self.catchUp(entity);
-            if (self.leaving) |hook| hook.function(hook.context, entity);
             const body = (try self.deps.entities.getById(entity)).?;
             const at = self.items.slotOf(entity).?;
             self.forgetSleep(at);
