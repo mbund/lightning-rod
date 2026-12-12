@@ -293,7 +293,7 @@ fn incrementalBench(io: std.Io, baker: *Baker, scenario: *const Scenario, masks:
             std.mem.doNotOptimizeAway(&details);
         }
         std.mem.sort(i96, &build_times, {}, std.sort.asc(i96));
-        try output.print("  section bake alone: median_CPU_us={d:.2}, components={d}, boundary_components={d}, prepared_bytes={d}\n", .{ @as(f64, @floatFromInt(build_times[3])) / std.time.ns_per_us, details.components, details.boundary_components, details.prepared_data.len });
+        try output.print("  section bake alone: median_CPU_us={d:.2}, components={d}, boundary_components={d}, prepared_bytes={d}\n", .{ @as(f64, @floatFromInt(build_times[3])) / std.time.ns_per_us, details.components, details.boundary_components, details.component_data.len });
         for (scenario.points, 0..) |_, index| @memcpy(scenario.expected[index * masks.len ..][0..masks.len], baker.geometry.views[index].masks);
         const reference_started = cpu(io);
         for (scenario.points, 0..) |point, index| {

@@ -66,7 +66,8 @@ pub const Workspace = struct {
     component_bits: [volume / 64]u64 = undefined,
     cuts: [3][15]?Bounds = undefined,
     reached: [64]u64 = undefined,
-    labels: [256]u64 = undefined,
+    /// Which entry faces reach each cell of the rows of one layer, by z, as a sweep goes.
+    rows: [side]@Vector(side, u8) = undefined,
     count: usize = 0,
 
     fn visit(self: *Workspace, word: usize, bits: u64, pending: *u64) void {
@@ -196,14 +197,8 @@ pub const Topology = struct {
 
 pub const Section = struct {
     // Each adjacent X pair contributes at most one component and one row run.
-    // Each octant maps 16 tiles on each incoming face to its three outgoing faces.
-    const transfer_prefix = 6 * (@sizeOf(u64) + @sizeOf(u16));
-    pub const transfer_bytes = transfer_prefix + 8 * 3 * 16 * 3 * @sizeOf(u16);
     pub const prefix_bytes = 5;
-    const fixed_bytes = prefix_bytes + 26;
-    const header_bytes = fixed_bytes + transfer_bytes;
-    const empty_transfers = makeEmptyTransfers();
-    const empty_transfer_groups = makeEmptyTransferGroups();
+    const header_bytes = prefix_bytes + 24;
     pub const prepared_bytes = header_bytes + (volume / 2) * (BakedComponent.header_bytes + 2) + 6 * side * side * 3;
     solid: [volume / 64]u64 = @splat(0),
     connections: [6]u6 = @splat(63),
@@ -219,21 +214,16 @@ pub const Section = struct {
     component_data: []const u8 = &.{},
     face_words: [6][4]u64 = undefined,
     apertures: [6]Aperture = undefined,
-    transfers: []const u8 = &.{},
-    prepared_data: []const u8 = &.{},
 
     pub fn retainPrepared(self: *Section, destination: []u8) void {
-        assert(self.kind == .mixed and destination.len == self.prepared_data.len and destination.len >= transfer_prefix);
-        if (destination.ptr != self.prepared_data.ptr) @memcpy(destination, self.prepared_data);
-        const size = self.transfers.len;
-        self.prepared_data = destination;
-        self.transfers = destination[0..size];
-        self.component_data = destination[size..];
+        assert(self.kind == .mixed and destination.len == self.component_data.len);
+        if (destination.ptr != self.component_data.ptr) @memcpy(destination, self.component_data);
+        self.component_data = destination;
     }
 
     pub fn writePrepared(self: *const Section, output: []u8) !usize {
         assert(self.kind == .mixed);
-        const length = fixed_bytes + self.prepared_data.len;
+        const length = header_bytes + self.component_data.len;
         assert(length <= prepared_bytes);
         if (output.len < length) return error.BufferTooSmall;
         std.mem.writeInt(u40, output[0..prefix_bytes], self.topology.paths, .little);
@@ -246,13 +236,12 @@ pub const Section = struct {
         std.mem.writeInt(u16, header[19..21], self.boundary_components, .little);
         std.mem.writeInt(u16, header[21..23], self.first, .little);
         header[23] = @intFromBool(self.boundary_open);
-        std.mem.writeInt(u16, header[24..26], @intCast(self.transfers.len), .little);
-        if (output[fixed_bytes..].ptr != self.prepared_data.ptr) @memcpy(output[fixed_bytes..length], self.prepared_data);
+        if (output[header_bytes..].ptr != self.component_data.ptr) @memcpy(output[header_bytes..length], self.component_data);
         return length;
     }
 
     pub fn preparedTopology(input: []const u8) !Topology {
-        if (input.len < fixed_bytes + transfer_prefix or input.len > prepared_bytes) return error.Corrupt;
+        if (input.len < header_bytes or input.len > prepared_bytes) return error.Corrupt;
         return prefixTopology(input[0..prefix_bytes]);
     }
 
@@ -274,19 +263,11 @@ pub const Section = struct {
 
     /// Component records borrow input until this section is replaced.
     pub fn readPrepared(self: *Section, solid: *const [64]u64, input: []const u8) !void {
-        if (input.len < fixed_bytes + transfer_prefix or input.len > prepared_bytes) return error.Corrupt;
+        if (input.len < header_bytes or input.len > prepared_bytes) return error.Corrupt;
         const topology = try prefixTopology(input[0..prefix_bytes]);
         const header = input[prefix_bytes..];
         if (header[23] > 1) return error.Corrupt;
-        const transfer_length = std.mem.readInt(u16, header[24..26], .little);
-        if (transfer_length < transfer_prefix or transfer_length > transfer_bytes or transfer_length > input.len - fixed_bytes) return error.Corrupt;
-        const records_offset = fixed_bytes + @as(usize, transfer_length);
-        var transfer_end: usize = transfer_prefix;
-        for (0..6) |group| {
-            if (std.mem.readInt(u16, header[26 + 48 + group * 2 ..][0..2], .little) != transfer_end) return error.Corrupt;
-            transfer_end += @as(usize, @popCount(std.mem.readInt(u64, header[26 + group * 8 ..][0..8], .little))) * 6;
-        }
-        if (transfer_end != transfer_length) return error.Corrupt;
+        const records_offset = header_bytes;
         const components = std.mem.readInt(u16, header[17..19], .little);
         const boundary = std.mem.readInt(u16, header[19..21], .little);
         const first = std.mem.readInt(u16, header[21..23], .little);
@@ -301,8 +282,6 @@ pub const Section = struct {
             .first = @intCast(first),
             .boundary_open = header[23] != 0,
             .bounds = @bitCast(std.mem.readInt(u32, header[13..17], .little)),
-            .transfers = input[fixed_bytes..records_offset],
-            .prepared_data = input[fixed_bytes..],
             .component_data = input[records_offset..],
         };
         if (!validBounds(self.bounds) or self.blocked(self.first) or header[6] > 63) return error.Corrupt;
@@ -386,8 +365,6 @@ pub const Section = struct {
         self.solid = occupied_bits.*;
         self.first = 0;
         self.component_data = &.{};
-        self.transfers = &.{};
-        self.prepared_data = &.{};
         self.blocked_pairs = @splat(0);
         self.topology = .open;
         self.bounds = .{};
@@ -477,15 +454,69 @@ pub const Section = struct {
             }
         };
         assert((self.components == 0) == (self.kind == .solid));
-        if (self.kind == .mixed) {
-            const size = self.bakeTransfers(workspace, output[fixed_bytes..header_bytes]);
-            const records_offset = fixed_bytes + size;
-            const records_length = self.component_data.len;
-            if (records_length != 0 and records_offset != header_bytes) std.mem.copyForwards(u8, output[records_offset..][0..records_length], self.component_data);
-            self.component_data = output[records_offset..][0..records_length];
-            self.transfers = output[fixed_bytes..records_offset];
-            self.prepared_data = output[fixed_bytes .. records_offset + records_length];
+        if (self.kind == .mixed) self.topology = self.directionalTopology(workspace);
+    }
+
+    /// Which faces reach which along rays of the first four octants, the rest being their
+    /// reverses. A ray goes one way along each axis, so a cell is reached from an entry face
+    /// when a neighbour behind it along some axis is: one sweep per octant, every entry face's
+    /// open cells starting at once, a bit each.
+    fn directionalTopology(self: *const Section, workspace: *Workspace) Topology {
+        var permitted: [6]u6 = undefined;
+        for (&permitted, self.connections, self.blocked_pairs) |*pairs, connected, obstructed| pairs.* = connected & ~obstructed;
+        if (self.boundary_open) return .fromConnections(permitted);
+        var result: Topology = .{};
+        if (self.faces == 0) return result;
+        inline for (0..4) |octant| {
+            const exits = self.sweepOctant(octant, workspace);
+            for (0..3) |entry| for (0..3) |exit| {
+                const from = entry * 2 + 1 - ((octant >> @intCast(entry)) & 1);
+                const to = exit * 2 + ((octant >> @intCast(exit)) & 1);
+                if (permitted[from] & (@as(u6, 1) << @intCast(to)) == 0) continue;
+                if (exits[exit] & (@as(u8, 1) << @intCast(entry)) == 0) continue;
+                result.paths |= @as(u36, 1) << @intCast(Topology.index(octant, entry, exit));
+            };
         }
+        return result;
+    }
+
+    /// The entry faces, by bit, that reach each exit face along rays of this octant.
+    fn sweepOctant(self: *const Section, comptime octant: usize, workspace: *Workspace) [3]u8 {
+        const positive_x = octant & 1 != 0;
+        const positive_y = octant & 2 != 0;
+        const positive_z = octant & 4 != 0;
+        const zero: @Vector(side, u8) = @splat(0);
+        var exits: [3]u8 = @splat(0);
+        // Rows outside the open bounds are solid and reach nothing.
+        const low = [2]usize{ self.bounds.minimum_y, self.bounds.minimum_z };
+        const high = [2]usize{ @as(usize, self.bounds.maximum_y) + 1, @as(usize, self.bounds.maximum_z) + 1 };
+        for (0..high[0] - low[0]) |iy| {
+            const y = if (positive_y) low[0] + iy else high[0] - 1 - iy;
+            for (0..high[1] - low[1]) |iz| {
+                const z = if (positive_z) low[1] + iz else high[1] - 1 - iz;
+                const row = &workspace.rows[z];
+                const occupied: u16 = @truncate(self.solid[y * 4 + z / 4] >> @intCast(z % 4 * 16));
+                if (occupied == std.math.maxInt(u16)) {
+                    row.* = zero;
+                    continue;
+                }
+                var labels: @Vector(side, u8) = if (iy != 0) row.* else zero;
+                if (iz != 0) labels |= workspace.rows[if (positive_z) z - 1 else z + 1];
+                if (positive_x) labels[0] |= 1 else labels[side - 1] |= 1;
+                if (y == (if (positive_y) @as(usize, 0) else side - 1)) labels |= @splat(2);
+                if (z == (if (positive_z) @as(usize, 0) else side - 1)) labels |= @splat(4);
+                const reached = sweepLabels(positive_x, labels, occupied);
+                row.* = reached;
+                exits[0] |= if (positive_x) reached[side - 1] else reached[0];
+                const exit_y = y == (if (positive_y) side - 1 else @as(usize, 0));
+                const exit_z = z == (if (positive_z) side - 1 else @as(usize, 0));
+                if (!exit_y and !exit_z) continue;
+                const any = @reduce(.Or, reached);
+                if (exit_y) exits[1] |= any;
+                if (exit_z) exits[2] |= any;
+            }
+        }
+        return exits;
     }
 
     fn cutSeparates(entry: Bounds, exit: Bounds, axis: usize, plane: i32, middle: Bounds) bool {
@@ -509,84 +540,10 @@ pub const Section = struct {
         return false;
     }
 
-    fn coarseFace(words: [4]u64) u16 {
-        var rows: @Vector(4, u64) = words;
-        rows |= rows >> @splat(16);
-        rows |= rows >> @splat(32);
-        rows |= rows >> @splat(1);
-        rows |= rows >> @splat(2);
-        rows &= @splat(0x1111);
-        rows = (rows | (rows >> @splat(3))) & @as(@Vector(4, u64), @splat(0x0303));
-        rows = (rows | (rows >> @splat(6))) & @as(@Vector(4, u64), @splat(15));
-        return @intCast(rows[0] | (rows[1] << 4) | (rows[2] << 8) | (rows[3] << 12));
-    }
-
-    fn coarseWords(selected: u16) [4]u64 {
-        const rows = comptime blk: {
-            var result: [16]u64 = @splat(0);
-            for (&result, 0..) |*word, mask| for (0..4) |bit| {
-                if (mask & (@as(usize, 1) << bit) != 0) word.* |= @as(u64, 0x000f000f000f000f) << (bit * 4);
-            };
-            break :blk result;
-        };
-        var words: [4]u64 = undefined;
-        inline for (0..4) |group| words[group] = rows[@as(u4, @truncate(selected >> (group * 4)))];
-        return words;
-    }
-
-    fn makeEmptyTransfers() [8][3][16][3]u16 {
-        @setEvalBranchQuota(2000000);
-        var output: [8][3][16][3]u16 = @splat(@splat(@splat(@splat(0))));
-        for (0..8) |octant| for (0..3) |entry| for (0..16) |tile| for (0..3) |exit| for (0..16) |target| {
-            var source: [3]usize = undefined;
-            source[entry] = if (octant & (@as(usize, 1) << entry) != 0) 0 else 3;
-            source[if (entry == 0) 2 else 0] = tile % 4;
-            source[if (entry == 1) 2 else 1] = tile / 4;
-            var destination: [3]usize = undefined;
-            destination[exit] = if (octant & (@as(usize, 1) << exit) != 0) 3 else 0;
-            destination[if (exit == 0) 2 else 0] = target % 4;
-            destination[if (exit == 1) 2 else 1] = target / 4;
-            var possible = true;
-            for (0..3) |axis| possible = possible and (if (octant & (@as(usize, 1) << axis) != 0) destination[axis] >= source[axis] else destination[axis] <= source[axis]);
-            if (possible) output[octant][entry][tile][exit] |= @as(u16, 1) << target;
-        };
-        return output;
-    }
-
-    fn makeEmptyTransferGroups() [8][3][4][16][3]u16 {
-        @setEvalBranchQuota(100000);
-        var output: [8][3][4][16][3]u16 = undefined;
-        for (&output, 0..) |*directions, octant| for (directions, 0..) |*groups, axis| for (groups, 0..) |*masks, group| for (masks, 0..) |*result, mask| {
-            result.* = @splat(0);
-            for (0..4) |bit| if (mask & (@as(usize, 1) << bit) != 0) {
-                for (result, empty_transfers[octant][axis][group * 4 + bit]) |*value, reached| value.* |= reached;
-            };
-        };
-        return output;
-    }
-
-    fn transferMany(self: *const Section, octant: u3, axis: usize, tiles: u16) [3]u16 {
-        const row = (@as(usize, octant) * 3 + axis) * 16;
-        const mask = std.mem.readInt(u64, self.transfers[(row / 64) * 8 ..][0..8], .little);
-        const shift: u6 = @intCast(row % 64);
-        const exceptions = tiles & @as(u16, @truncate(mask >> shift));
-        const defaults = tiles & ~exceptions;
-        var result: [3]u16 = @splat(0);
-        inline for (0..4) |group| {
-            const selected: u4 = @truncate(defaults >> (group * 4));
-            for (&result, empty_transfer_groups[octant][axis][group][selected]) |*value, reached| value.* |= reached;
-        }
-        var pending = exceptions;
-        while (pending != 0) : (pending &= pending - 1) {
-            for (&result, self.transfer(octant, axis, @intCast(@ctz(pending)))) |*value, reached| value.* |= reached;
-        }
-        return result;
-    }
-
-    fn sweepLabels(comptime positive: bool, initial: @Vector(16, u64), occupied: u16) @Vector(16, u64) {
+    fn sweepLabels(comptime positive: bool, initial: @Vector(16, u8), occupied: u16) @Vector(16, u8) {
         const occupied_lanes: @Vector(16, bool) = @bitCast(occupied);
-        const zero: @Vector(16, u64) = @splat(0);
-        var permitted = @select(u64, occupied_lanes, zero, @as(@Vector(16, u64), @splat(std.math.maxInt(u64))));
+        const zero: @Vector(16, u8) = @splat(0);
+        var permitted = @select(u8, occupied_lanes, zero, @as(@Vector(16, u8), @splat(std.math.maxInt(u8))));
         var reached = initial & permitted;
         inline for ([_]usize{ 1, 2, 4, 8 }) |distance| {
             const offsets = comptime indices: {
@@ -594,248 +551,10 @@ pub const Section = struct {
                 for (&result, 0..) |*value, index| value.* = if (positive) (if (index >= distance) @intCast(index - distance) else -1) else (if (index + distance < 16) @intCast(index + distance) else -1);
                 break :indices result;
             };
-            reached |= @shuffle(u64, reached, zero, offsets) & permitted;
-            permitted &= @shuffle(u64, permitted, zero, offsets);
+            reached |= @shuffle(u8, reached, zero, offsets) & permitted;
+            permitted &= @shuffle(u8, permitted, zero, offsets);
         }
         return reached;
-    }
-
-    fn labelSeeds(comptime base: usize) [4]@Vector(16, u64) {
-        var result: [4]@Vector(16, u64) = undefined;
-        for (&result, 0..) |*row, group| for (0..16) |x| {
-            row.*[x] = @as(u64, 1) << @intCast(base + group * 4 + x / 4);
-        };
-        return result;
-    }
-
-    fn directionalTransfers(self: *const Section, octant: usize, workspace: *Workspace) [3][16][3]u16 {
-        const from_y = comptime labelSeeds(16);
-        const from_z = comptime labelSeeds(32);
-        const zero: @Vector(16, u64) = @splat(0);
-        var boundary: [3][16]u64 = @splat(@splat(0));
-        const positive_x = octant & 1 != 0;
-        const positive_y = octant & 2 != 0;
-        const positive_z = octant & 4 != 0;
-        const low = [2]usize{ self.bounds.minimum_y, self.bounds.minimum_z };
-        const high = [2]usize{ @as(usize, self.bounds.maximum_y) + 1, @as(usize, self.bounds.maximum_z) + 1 };
-        for (0..high[0] - low[0]) |iy| {
-            const y = if (positive_y) low[0] + iy else high[0] - 1 - iy;
-            for (0..high[1] - low[1]) |iz| {
-                const z = if (positive_z) low[1] + iz else high[1] - 1 - iz;
-                const row = workspace.labels[z * 16 ..][0..16];
-                const occupied: u16 = @truncate(self.solid[y * 4 + z / 4] >> @intCast(z % 4 * 16));
-                if (occupied == std.math.maxInt(u16)) {
-                    @memset(row, 0);
-                    continue;
-                }
-                var labels: @Vector(16, u64) = if (iy != 0) row.* else zero;
-                if (iz != 0) labels |= @as(@Vector(16, u64), workspace.labels[(if (positive_z) z - 1 else z + 1) * 16 ..][0..16].*);
-                if (positive_x) labels[0] |= @as(u64, 1) << @intCast(y / 4 * 4 + z / 4) else labels[15] |= @as(u64, 1) << @intCast(y / 4 * 4 + z / 4);
-                if (y == (if (positive_y) @as(usize, 0) else 15)) labels |= from_y[z / 4];
-                if (z == (if (positive_z) @as(usize, 0) else 15)) labels |= from_z[y / 4];
-                const reached = if (positive_x) sweepLabels(true, labels, occupied) else sweepLabels(false, labels, occupied);
-                row.* = reached;
-                boundary[0][y / 4 * 4 + z / 4] |= if (positive_x) reached[15] else reached[0];
-                const exit_y = y == (if (positive_y) @as(usize, 15) else 0);
-                const exit_z = z == (if (positive_z) @as(usize, 15) else 0);
-                if (!exit_y and !exit_z) continue;
-                inline for (0..4) |group| {
-                    const collapsed = @reduce(.Or, @shuffle(u64, reached, zero, @as(@Vector(4, i32), .{ group * 4, group * 4 + 1, group * 4 + 2, group * 4 + 3 })));
-                    if (exit_y) boundary[1][z / 4 * 4 + group] |= collapsed;
-                    if (exit_z) boundary[2][y / 4 * 4 + group] |= collapsed;
-                }
-            }
-        }
-        var output: [3][16][3]u16 = undefined;
-        for (0..3) |exit| {
-            const lanes: @Vector(16, u64) = boundary[exit];
-            for (0..3) |axis| for (0..16) |tile| {
-                const bit: @Vector(16, u64) = @splat(@as(u64, 1) << @intCast(axis * 16 + tile));
-                output[axis][tile][exit] = @bitCast(lanes & bit != zero);
-            };
-        }
-        return output;
-    }
-
-    // A bit identifies one incoming face tile. All 48 starts share one monotone sweep.
-    fn bakeTransfers(self: *Section, workspace: *Workspace, output: []u8) usize {
-        assert(output.len == transfer_bytes);
-        @memset(output[0..transfer_prefix], 0);
-        var masks: [6]u64 = @splat(0);
-        var cursor: usize = transfer_prefix;
-        for (0..8) |octant| {
-            const computed = if (!self.boundary_open and self.faces != 0) self.directionalTransfers(octant, workspace) else undefined;
-            if (octant < 4) {
-                for (0..3) |entry| for (0..3) |exit| {
-                    const from = entry * 2 + 1 - ((octant >> @intCast(entry)) & 1);
-                    const to = exit * 2 + ((octant >> @intCast(exit)) & 1);
-                    if (self.connections[from] & ~self.blocked_pairs[from] & (@as(u6, 1) << @intCast(to)) == 0) continue;
-                    var reached: u16 = 0;
-                    if (self.boundary_open) {
-                        reached = 1;
-                    } else {
-                        for (computed[entry]) |tiles| reached |= tiles[exit];
-                    }
-                    if (reached != 0) self.topology.paths |= @as(u36, 1) << @intCast(Topology.index(octant, entry, exit));
-                };
-            }
-            var face_masks: [3]u16 = undefined;
-            for (&face_masks, 0..) |*mask, axis| mask.* = coarseFace(self.faceWords(axis * 2 + ((octant >> @intCast(axis)) & 1)));
-            for (0..3) |incoming_axis| for (0..16) |tile| {
-                const row = (octant * 3 + incoming_axis) * 16 + tile;
-                if (row % 64 == 0) std.mem.writeInt(u16, output[48 + (row / 64) * 2 ..][0..2], @intCast(cursor), .little);
-                if (self.boundary_open or self.faces == 0) continue;
-                const face = incoming_axis * 2 + 1 - ((octant >> @intCast(incoming_axis)) & 1);
-                const words = self.faceWords(face);
-                var selected = coarseWords(@as(u16, 1) << @intCast(tile));
-                for (&selected, words) |*word, open| word.* &= open;
-                if (@reduce(.Or, @as(@Vector(4, u64), selected)) == 0) continue;
-                var actual = computed[incoming_axis][tile];
-                if (self.bounds.rectangular and std.mem.eql(u64, &selected, &words)) actual = face_masks;
-                var different = false;
-                for (actual, face_masks, 0..) |value, open, axis| different = different or value != empty_transfers[octant][incoming_axis][tile][axis] & open;
-                if (!different) continue;
-                masks[row / 64] |= @as(u64, 1) << @intCast(row % 64);
-                for (actual) |mask| {
-                    std.mem.writeInt(u16, output[cursor..][0..2], mask, .little);
-                    cursor += 2;
-                }
-            };
-        }
-        for (masks, 0..) |mask, index| std.mem.writeInt(u64, output[index * 8 ..][0..8], mask, .little);
-        return cursor;
-    }
-
-    fn transfer(self: *const Section, octant: u3, axis: usize, tile: u4) [3]u16 {
-        const row = (@as(usize, octant) * 3 + axis) * 16 + tile;
-        const mask = std.mem.readInt(u64, self.transfers[(row / 64) * 8 ..][0..8], .little);
-        const bit = @as(u64, 1) << @intCast(row % 64);
-        if (mask & bit == 0) return empty_transfers[octant][axis][tile];
-        const base = std.mem.readInt(u16, self.transfers[48 + (row / 64) * 2 ..][0..2], .little);
-        const offset = base + @as(usize, @popCount(mask & (bit - 1))) * 6;
-        var result: [3]u16 = undefined;
-        for (&result, 0..) |*value, index| value.* = std.mem.readInt(u16, self.transfers[offset + index * 2 ..][0..2], .little);
-        return result;
-    }
-
-    fn restrictBaked(self: *const Section, portals: *[6][4]u64, incoming: u6, entries: *const [3]Entry, octant: u3, camera: ?Bounds, bounds: ComponentBounds, workspace: *Workspace) void {
-        if (self.boundary_open) return;
-        if (camera != null) return self.restrictPortals(portals, incoming, entries, octant, camera, bounds, workspace);
-        var reached: [3]u16 = @splat(0);
-        for (0..3) |axis| {
-            const face = axis * 2 + 1 - @as(usize, (octant >> @intCast(axis)) & 1);
-            if (incoming & (@as(u6, 1) << @intCast(face)) == 0) continue;
-            var words = portals[face];
-            entries[axis].restrict(&words);
-            for (&reached, self.transferMany(octant, axis, coarseFace(words))) |*mask, value| mask.* |= value;
-        }
-        for (0..3) |axis| {
-            const face = axis * 2 + @as(usize, (octant >> @intCast(axis)) & 1);
-            for (&portals[face], coarseWords(reached[axis])) |*word, permitted| word.* &= permitted;
-        }
-    }
-
-    fn restrictPortals(self: *const Section, portals: *[6][4]u64, incoming: u6, entries: *const [3]Entry, octant: u3, camera: ?Bounds, bounds: ComponentBounds, workspace: *Workspace) void {
-        // Every straight ray is monotone in each coordinate. Reachability may overdisclose but cannot reject such a ray.
-        // Open boundaries use the coarse model, so their interior edits cannot change visibility.
-        if (self.boundary_open) return;
-        if (camera) |region| {
-            for (0..3) |axis| assert(region.minimum[axis] >= 0 and region.minimum[axis] < region.maximum[axis] and region.maximum[axis] <= side);
-            const extent = bounds.geometry();
-            var contained = true;
-            for (0..3) |axis| contained = contained and region.minimum[axis] <= extent.minimum[axis] and region.maximum[axis] >= extent.maximum[axis];
-            if (contained) return;
-        }
-        var starts: [3][4]u64 = @splat(@splat(0));
-        for (&starts, 0..) |*words, axis| {
-            const face = axis * 2 + (1 - @as(usize, (octant >> @intCast(axis)) & 1));
-            if (incoming & (@as(u6, 1) << @intCast(face)) == 0) continue;
-            words.* = portals[face];
-            entries[axis].restrict(words);
-            if (bounds.rectangular and @reduce(.Or, @as(@Vector(4, u64), words.*)) != 0 and std.mem.eql(u64, words, &portals[face])) return;
-        }
-        const positive_x = octant & 1 != 0;
-        const positive_y = octant & 2 != 0;
-        const positive_z = octant & 4 != 0;
-        var camera_words: [4]u64 = @splat(0);
-        var camera_minimum: usize = 0;
-        var camera_maximum: usize = 0;
-        if (camera) |region| {
-            camera_words = @splat(std.math.maxInt(u64));
-            Aperture.init(2, region).restrict(&camera_words);
-            camera_minimum = @intCast(region.minimum[1]);
-            camera_maximum = @intCast(region.maximum[1]);
-        }
-        @memset(&workspace.reached, 0);
-        const minimum_y: usize = bounds.minimum_y;
-        const maximum_y: usize = @as(usize, bounds.maximum_y) + 1;
-        const minimum_z: usize = bounds.minimum_z / 4;
-        const maximum_z: usize = @as(usize, bounds.maximum_z) / 4 + 1;
-        for (0..maximum_y - minimum_y) |iy| {
-            const y = if (positive_y) minimum_y + iy else maximum_y - 1 - iy;
-            for (0..maximum_z - minimum_z) |iz| {
-                const z = if (positive_z) minimum_z + iz else maximum_z - 1 - iz;
-                const index = y * 4 + z;
-                const open = ~self.solid[index];
-                if (open == 0) {
-                    workspace.reached[index] = 0;
-                    continue;
-                }
-                const nibble = (starts[0][y / 4] >> @intCast(y % 4 * 16 + z * 4)) & 15;
-                var bits = (nibble | (nibble << 30)) & 0x0000000300000003;
-                bits = (bits | (bits << 15)) & 0x0001000100010001;
-                if (!positive_x) bits <<= 15;
-                if (y >= camera_minimum and y < camera_maximum) bits |= camera_words[z];
-                if (iy == 0) bits |= starts[1][z];
-                if (iz == 0) {
-                    const row = (starts[2][y / 4] >> @intCast(y % 4 * 16)) & 0xffff;
-                    bits |= if (positive_z) row else row << 48;
-                }
-                if (iy != 0) bits |= workspace.reached[(if (positive_y) y - 1 else y + 1) * 4 + z];
-                if (iz != 0) {
-                    const previous = workspace.reached[y * 4 + (if (positive_z) z - 1 else z + 1)];
-                    bits |= if (positive_z) previous >> 48 else previous << 48;
-                }
-                bits &= open;
-                if (bits == 0 or bits == open) {
-                    workspace.reached[index] = bits;
-                    continue;
-                }
-                if (open == std.math.maxInt(u64)) {
-                    if (positive_x) {
-                        bits |= (bits << 1) & 0xfffefffefffefffe;
-                        bits |= (bits << 2) & 0xfffcfffcfffcfffc;
-                        bits |= (bits << 4) & 0xfff0fff0fff0fff0;
-                        bits |= (bits << 8) & 0xff00ff00ff00ff00;
-                    } else {
-                        bits |= (bits >> 1) & 0x7fff7fff7fff7fff;
-                        bits |= (bits >> 2) & 0x3fff3fff3fff3fff;
-                        bits |= (bits >> 4) & 0x0fff0fff0fff0fff;
-                        bits |= (bits >> 8) & 0x00ff00ff00ff00ff;
-                    }
-                    if (positive_z) {
-                        bits |= bits << 16;
-                        bits |= bits << 32;
-                    } else {
-                        bits |= bits >> 16;
-                        bits |= bits >> 32;
-                    }
-                    workspace.reached[index] = bits;
-                    continue;
-                }
-                bits = sweepRows(bits, open, positive_x);
-                for (0..3) |_| {
-                    const expanded = bits | ((if (positive_z) bits << 16 else bits >> 16) & open);
-                    if (expanded == bits) break;
-                    bits = sweepRows(expanded, open, positive_x);
-                }
-                workspace.reached[index] = bits;
-            }
-        }
-        for (0..3) |axis| {
-            const face = axis * 2 + @as(usize, (octant >> @intCast(axis)) & 1);
-            for (&portals[face], extractFace(&workspace.reached, face, false)) |*word, reached| word.* &= reached;
-        }
     }
 
     pub fn component(self: *const Section, index: u12, workspace: *Workspace) ?Component {
@@ -963,26 +682,6 @@ test "compact directional prefixes round trip paths and reject incorrect lengths
     try std.testing.expectError(error.Corrupt, Section.prefixTopology(&@as([Section.prefix_bytes + 1]u8, @splat(0))));
 }
 
-fn sweepRows(bits: u64, open: u64, positive: bool) u64 {
-    assert(bits & ~open == 0);
-    if (positive) {
-        // The cleared high bit absorbs each row's carry before it can reach the next row.
-        const lanes = open & 0x7fff7fff7fff7fff;
-        const filled = lanes & (bits | ((lanes +% (bits & 0x7fff7fff7fff7fff)) ^ lanes));
-        return filled | (open & (bits | (filled << 1)) & 0x8000800080008000);
-    }
-    var result = bits;
-    var pass = open & 0x7fff7fff7fff7fff;
-    result |= (result >> 1) & pass;
-    pass &= pass >> 1;
-    result |= (result >> 2) & pass;
-    pass &= pass >> 2;
-    result |= (result >> 4) & pass;
-    pass &= pass >> 4;
-    result |= (result >> 8) & pass;
-    return result;
-}
-
 test "prepared topology preserves connectivity partitions and occlusion proofs" {
     var random = std.Random.DefaultPrng.init(0x9aa74c);
     for (0..12) |shape| {
@@ -1023,7 +722,6 @@ test "prepared topology preserves connectivity partitions and occlusion proofs" 
         try std.testing.expectEqual(original.bounds, restored.bounds);
         try std.testing.expectEqual(original.boundary_open, restored.boundary_open);
         try std.testing.expectEqualSlices(u8, original.component_data, restored.component_data);
-        try std.testing.expectEqualSlices(u8, original.transfers, restored.transfers);
         try std.testing.expectEqualDeep(original.face_words, restored.face_words);
         if (restored.components > 1) {
             var reference: Workspace = undefined;
@@ -1047,6 +745,62 @@ test "prepared topology preserves connectivity partitions and occlusion proofs" 
         encoded[Section.prefix_bytes + 23] |= 0x80;
         try std.testing.expectError(error.Corrupt, restored.readPrepared(&solid, encoded[0..length]));
     }
+}
+
+test "topology is what rays going one way along each axis reach, cell by cell" {
+    var random = std.Random.DefaultPrng.init(0x70b0);
+    var checked: usize = 0;
+    var reaching: usize = 0;
+    for (0..400) |round| {
+        // Sparse to dense, so that some sections are open at the boundary and most are not.
+        const density = 1 + round % 9;
+        var solid: [64]u64 = @splat(0);
+        for (0..volume) |index| if (random.random().uintLessThan(u8, 10) < density) {
+            solid[index / 64] |= @as(u64, 1) << @intCast(index % 64);
+        };
+        var section: Section = .{};
+        var workspace: Workspace = undefined;
+        var prepared: [Section.prepared_bytes]u8 = undefined;
+        section.build(&solid, &workspace, &prepared);
+        if (section.kind != .mixed) continue;
+        for (0..4) |octant| {
+            // Cells in the order rays of this octant pass them: each one's neighbours behind it come first.
+            var reached: [3][volume]bool = @splat(@splat(false));
+            for (0..side) |step_y| for (0..side) |step_z| for (0..side) |step_x| {
+                const steps = [3]usize{ step_x, step_y, step_z };
+                var at: [3]usize = undefined;
+                for (&at, steps, 0..) |*coordinate, step, axis| coordinate.* = if ((octant >> @intCast(axis)) & 1 != 0) step else side - 1 - step;
+                const index = at[1] * 256 + at[2] * 16 + at[0];
+                if (solid[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) continue;
+                for (0..3) |entry| {
+                    var hit = steps[entry] == 0;
+                    for (0..3) |axis| if (steps[axis] != 0) {
+                        var behind = at;
+                        behind[axis] = if ((octant >> @intCast(axis)) & 1 != 0) at[axis] - 1 else at[axis] + 1;
+                        hit = hit or reached[entry][behind[1] * 256 + behind[2] * 16 + behind[0]];
+                    };
+                    reached[entry][index] = hit;
+                }
+            };
+            for (0..3) |entry| for (0..3) |exit| {
+                const from = entry * 2 + 1 - ((octant >> @intCast(entry)) & 1);
+                const to = exit * 2 + ((octant >> @intCast(exit)) & 1);
+                var through = false;
+                for (0..volume) |index| {
+                    const at = [3]usize{ index % 16, index / 256, index / 16 % 16 };
+                    const last: usize = if ((octant >> @intCast(exit)) & 1 != 0) side - 1 else 0;
+                    through = through or (reached[entry][index] and at[exit] == last);
+                }
+                const permitted = section.connections[from] & ~section.blocked_pairs[from] & (@as(u6, 1) << @intCast(to)) != 0;
+                const expected = permitted and through;
+                const actual = section.topology.paths & (@as(u36, 1) << @intCast(Topology.index(octant, entry, exit))) != 0;
+                try std.testing.expectEqual(expected, actual);
+                checked += 1;
+                reaching += @intFromBool(expected);
+            };
+        }
+    }
+    try std.testing.expect(checked > 10000 and reaching > 1000 and checked - reaching > 1000);
 }
 
 const Aperture = packed struct(u16) {
@@ -1286,41 +1040,6 @@ const ComponentIterator = struct {
     }
 };
 
-const Entry = struct {
-    words: [4]u64,
-
-    fn init(face: usize, bounds: Bounds, words: [4]u64) Entry {
-        var result: Entry = .{ .words = words };
-        Aperture.init(face, bounds).restrict(&result.words);
-        assert(@reduce(.Or, @as(@Vector(4, u64), result.words)) != 0);
-        return result;
-    }
-
-    fn merge(self: *Entry, other: Entry) void {
-        for (&self.words, other.words) |*word, additional| word.* |= additional;
-    }
-
-    fn restrict(self: Entry, words: *[4]u64) void {
-        for (words, self.words) |*word, permitted| word.* &= permitted;
-    }
-};
-
-test "incoming portal entries preserve exact openings within and across tiles" {
-    for (0..6) |face| for ([_]usize{ 34, 238 }) |other| {
-        var first: [4]u64 = @splat(0);
-        first[0] = @as(u64, 1) << 17;
-        var last: [4]u64 = @splat(0);
-        last[other / 64] = @as(u64, 1) << @intCast(other % 64);
-        const first_bounds = Section.portalBounds(face, first).?;
-        const last_bounds = Section.portalBounds(face, last).?;
-        var entry = Entry.init(face, first_bounds, first);
-        entry.merge(Entry.init(face, last_bounds, last));
-        var selected: [4]u64 = @splat(std.math.maxInt(u64));
-        entry.restrict(&selected);
-        for (first, last, selected) |a, b, actual| try std.testing.expectEqual(a | b, actual);
-    };
-}
-
 test "aperture vectors preserve every rectangular row and column mask" {
     var random = std.Random.DefaultPrng.init(0xc672c945);
     for (0..16) |minimum_u| for (minimum_u..16) |maximum_u| for (0..16) |minimum_v| for (minimum_v..16) |maximum_v| {
@@ -1334,21 +1053,6 @@ test "aperture vectors preserve every rectangular row and column mask" {
         aperture.restrict(&words);
         try std.testing.expectEqualSlices(u64, &expected, &words);
     };
-}
-
-test "coarse face vectors match every voxel and deterministic mixed openings" {
-    var random = std.Random.DefaultPrng.init(0x412d391);
-    for (0..1024) |pass| {
-        var words: [4]u64 = @splat(0);
-        if (pass < 256) {
-            words[pass / 64] = @as(u64, 1) << @intCast(pass % 64);
-        } else for (&words) |*word| word.* = random.random().int(u64);
-        var expected: u16 = 0;
-        for (0..256) |bit| {
-            if (words[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0) expected |= @as(u16, 1) << @intCast((bit / 16 / 4) * 4 + bit % 16 / 4);
-        }
-        try std.testing.expectEqual(expected, Section.coarseFace(words));
-    }
 }
 
 fn coordinates(index: u12) [3]i32 {
@@ -1427,92 +1131,6 @@ fn extractSlice(data: *const [64]u64, axis: usize, edge: usize, comptime invert:
 fn localIndex(point: [3]i32) u12 {
     for (point) |coordinate| assert(coordinate >= 0 and coordinate < 16);
     return @intCast(point[1] * 256 + point[2] * 16 + point[0]);
-}
-
-test "directional row closure matches scalar reachability without crossing row boundaries" {
-    var random = std.Random.DefaultPrng.init(0x731fa);
-    for (0..4096) |pattern| {
-        const open = if (pattern == 0) @as(u64, 0) else if (pattern == 1) std.math.maxInt(u64) else random.random().int(u64);
-        const bits = random.random().int(u64) & open;
-        for ([_]bool{ false, true }) |positive| {
-            var expected: u64 = 0;
-            for (0..4) |row| {
-                var reached = false;
-                for (0..16) |index| {
-                    const x = if (positive) index else 15 - index;
-                    const bit = @as(u64, 1) << @intCast(row * 16 + x);
-                    reached = open & bit != 0 and (reached or bits & bit != 0);
-                    if (reached) expected |= bit;
-                }
-            }
-            try std.testing.expectEqual(expected, sweepRows(bits, open, positive));
-        }
-    }
-}
-
-test "directional section sweeps preserve scalar voxel reachability in every octant" {
-    var random = std.Random.DefaultPrng.init(0x8137ab);
-    var workspace: Workspace = undefined;
-    var prepared: [Section.prepared_bytes]u8 = undefined;
-    var section: Section = .{};
-    for (0..32) |pattern| {
-        var solid: [64]u64 = undefined;
-        for (&solid) |*word| word.* = if (pattern == 0) 0 else if (pattern == 1) std.math.maxInt(u64) else random.random().int(u64);
-        if (pattern == 2 or pattern == 3) for (0..4096) |local| {
-            const point = coordinates(@intCast(local));
-            const bit = @as(u64, 1) << @intCast(local % 64);
-            const inside = point[1] >= 4 and point[1] < 12 and point[2] >= 2 and point[2] < 14;
-            if (!inside) solid[local / 64] |= bit else if (pattern == 2) solid[local / 64] &= ~bit;
-        };
-        section.build(&solid, &workspace, &prepared);
-        for (0..8) |octant| {
-            var entries: [3]Entry = undefined;
-            for (&entries) |*entry| {
-                for (&entry.words) |*word| word.* = if (pattern == 2) std.math.maxInt(u64) else random.random().int(u64);
-            }
-            const incoming: u6 = if (pattern < 4) 63 else random.random().int(u6);
-            const camera: ?Bounds = if (pattern % 2 == 0) .{ .minimum = .{ 3, 5, 6 }, .maximum = .{ 9, 11, 12 } } else null;
-            var portals: [6][4]u64 = undefined;
-            for (&portals, 0..) |*words, face| words.* = section.faceWords(face);
-            section.restrictPortals(&portals, incoming, &entries, @intCast(octant), camera, section.bounds, &workspace);
-            var reached: [4096]bool = undefined;
-            for (0..16) |iy| for (0..16) |iz| for (0..16) |ix| {
-                const point = [3]i32{ @intCast(if (octant & 1 != 0) ix else 15 - ix), @intCast(if (octant & 2 != 0) iy else 15 - iy), @intCast(if (octant & 4 != 0) iz else 15 - iz) };
-                const local = localIndex(point);
-                reached[local] = false;
-                if (section.blocked(local)) continue;
-                if (camera) |bounds| reached[local] = point[0] >= bounds.minimum[0] and point[0] < bounds.maximum[0] and point[1] >= bounds.minimum[1] and point[1] < bounds.maximum[1] and point[2] >= bounds.minimum[2] and point[2] < bounds.maximum[2];
-                for (0..3) |axis| {
-                    const positive = octant & (@as(usize, 1) << @intCast(axis)) != 0;
-                    if (point[axis] == (if (positive) @as(i32, 0) else 15)) {
-                        const face = axis * 2 + @intFromBool(!positive);
-                        if (incoming & (@as(u6, 1) << @intCast(face)) == 0) continue;
-                        const u: usize = if (axis == 0) 2 else 0;
-                        const v: usize = if (axis == 1) 2 else 1;
-                        const bit: usize = @intCast(point[v] * 16 + point[u]);
-                        reached[local] = reached[local] or entries[axis].words[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
-                    } else {
-                        var previous = point;
-                        previous[axis] += if (positive) @as(i32, -1) else 1;
-                        reached[local] = reached[local] or reached[localIndex(previous)];
-                    }
-                }
-            };
-            for (0..3) |axis| {
-                const face = axis * 2 + (octant >> @intCast(axis) & 1);
-                const u: usize = if (axis == 0) 2 else 0;
-                const v: usize = if (axis == 1) 2 else 1;
-                for (0..256) |bit| {
-                    var point: [3]i32 = undefined;
-                    point[axis] = if (face % 2 == 0) 0 else 15;
-                    point[u] = @intCast(bit % 16);
-                    point[v] = @intCast(bit / 16);
-                    const actual = portals[face][bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
-                    if (section.boundary_open) try std.testing.expect(!reached[localIndex(point)] or actual) else try std.testing.expectEqual(reached[localIndex(point)], actual);
-                }
-            }
-        }
-    }
 }
 
 test "interior slices match scalar occupancy on every axis and plane" {
@@ -1833,88 +1451,6 @@ test "entry apertures retain exactly their boundary cells on every face" {
                 try std.testing.expectEqual(included, words[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0);
             }
         }
-    }
-}
-
-test "baked portal transfers contain every exact directional boundary path" {
-    var random = std.Random.DefaultPrng.init(0x461239b7);
-    var workspace: Workspace = undefined;
-    var prepared: [Section.prepared_bytes]u8 = undefined;
-    var data: Section = .{};
-    for (0..12) |pattern| {
-        var solid: [64]u64 = undefined;
-        for (&solid) |*word| word.* = random.random().int(u64) & random.random().int(u64);
-        if (pattern == 0) @memset(&solid, 0);
-        if (pattern == 1) @memset(&solid, std.math.maxInt(u64));
-        data.build(&solid, &workspace, &prepared);
-        if (data.kind != .mixed) continue;
-        for (0..8) |direction| for (0..8) |_| {
-            for (0..3) |axis| {
-                const tiles = random.random().int(u16);
-                var expected: [3]u16 = @splat(0);
-                var pending = tiles;
-                while (pending != 0) : (pending &= pending - 1) {
-                    for (&expected, data.transfer(@intCast(direction), axis, @intCast(@ctz(pending)))) |*value, reached| value.* |= reached;
-                }
-                try std.testing.expectEqualDeep(expected, data.transferMany(@intCast(direction), axis, tiles));
-            }
-            var entries: [3]Entry = undefined;
-            for (&entries) |*entry| for (&entry.words) |*word| {
-                word.* = random.random().int(u64);
-            };
-            const incoming = random.random().int(u6);
-            var expected: [6][4]u64 = undefined;
-            for (&expected, 0..) |*words, face| words.* = data.faceWords(face);
-            var actual = expected;
-            data.restrictPortals(&expected, incoming, &entries, @intCast(direction), null, data.bounds, &workspace);
-            data.restrictBaked(&actual, incoming, &entries, @intCast(direction), null, data.bounds, &workspace);
-            for (0..3) |axis| {
-                const face = axis * 2 + ((direction >> @intCast(axis)) & 1);
-                for (expected[face], actual[face]) |required, disclosed| try std.testing.expectEqual(@as(u64, 0), required & ~disclosed);
-            }
-        };
-    }
-}
-
-test "baked portal transfers match scalar sweeps for every incoming tile" {
-    var workspace: Workspace = undefined;
-    var prepared: [Section.prepared_bytes]u8 = undefined;
-    var random = std.Random.DefaultPrng.init(0x7e915ca2);
-    for (0..8) |pattern| {
-        var solid: [64]u64 = @splat(std.math.maxInt(u64));
-        for (0..4096) |local| {
-            const x = local % 16;
-            const z = local / 16 % 16;
-            const y = local / 256;
-            const open = switch (pattern) {
-                0 => y >= 8,
-                1 => x < 4 and z >= 12,
-                2 => y == 9 and z == 7,
-                3 => x >= 3 and x < 11 and y >= 2 and y < 13 and z >= 4 and z < 15,
-                4 => y == 4 and z == 4 or y == 12 and z == 12,
-                5 => x > 0 and x < 15 and y > 0 and y < 15 and z > 0 and z < 15,
-                else => random.random().uintLessThan(u8, 4) != 0,
-            };
-            if (open) solid[local / 64] &= ~(@as(u64, 1) << @intCast(local % 64));
-        }
-        var data: Section = .{};
-        data.build(&solid, &workspace, &prepared);
-        for (0..8) |octant| for (0..3) |incoming_axis| for (0..16) |tile| {
-            const face = incoming_axis * 2 + 1 - ((octant >> @intCast(incoming_axis)) & 1);
-            var selected = Section.coarseWords(@as(u16, 1) << @intCast(tile));
-            for (&selected, data.faceWords(face)) |*word, open| word.* &= open;
-            if (@reduce(.Or, @as(@Vector(4, u64), selected)) == 0) continue;
-            var portals: [6][4]u64 = undefined;
-            for (&portals, 0..) |*words, direction| words.* = data.faceWords(direction);
-            var entries: [3]Entry = undefined;
-            entries[incoming_axis] = .{ .words = selected };
-            data.restrictPortals(&portals, @as(u6, 1) << @intCast(face), &entries, @intCast(octant), null, data.bounds, &workspace);
-            const actual = data.transfer(@intCast(octant), incoming_axis, @intCast(tile));
-            for (0..3) |axis| {
-                const exit = axis * 2 + ((octant >> @intCast(axis)) & 1);
-                try std.testing.expectEqual(Section.coarseFace(portals[exit]), actual[axis] & Section.coarseFace(data.faceWords(exit)));
-            }
-        };
     }
 }
 

@@ -13,7 +13,7 @@ const assert = std.debug.assert;
 pub const occluder_property: u8 = 1;
 const column_metadata_bytes = (5 + 36) * @sizeOf(u32);
 pub const prepared_codec: chunks.classification.Codec = .{
-    .identity = "lightning_rod:section_visibility:7",
+    .identity = "lightning_rod:section_visibility:8",
     .maximum = visibility.Section.prepared_bytes,
     .prefix_bytes = visibility.Section.prefix_bytes,
     .encode = prepareSection,
@@ -896,6 +896,8 @@ pub const World = struct {
     builds: u64 = 0,
     rebuilds: u64 = 0,
     unchanged: u64 = 0,
+    /// Edits that changed a section yet left every view of it as it was.
+    views_kept: u64 = 0,
     evictions: u64 = 0,
     working_evictions: u64 = 0,
     visits: u64 = 0,
@@ -1117,7 +1119,7 @@ pub const World = struct {
     }
 
     fn storeMetadata(self: *World, index: usize, input: *const visibility.Section) *const visibility.Section {
-        const length = @sizeOf(visibility.Section) + input.prepared_data.len;
+        const length = @sizeOf(visibility.Section) + input.component_data.len;
         while (!self.prepared_pool.reserve(index, length)) {
             const victim = self.oldest_mixed.?;
             assert(victim != index);
@@ -1492,7 +1494,8 @@ pub const World = struct {
         const bits: @Vector(64, u64) = solid.*;
         const open = @reduce(.Or, bits) == 0;
         const closed = @reduce(.And, bits) == std.math.maxInt(u64);
-        var notified = false;
+        const shape_changed = initialized and ((tile.open & bit != 0) != open or (tile.closed & bit != 0) != closed);
+        const before = tile.topology.get(offset);
         const data: *const visibility.Section = if (open) &open_section else if (closed) &closed_section else mixed: {
             if (initialized and !occupancy_changed) {
                 self.touchMixed(tile.sections[offset]);
@@ -1503,17 +1506,18 @@ pub const World = struct {
                 try decoded.readPrepared(solid, bytes);
                 self.restored += 1;
             } else decoded.build(solid, &self.workspace, &self.prepared_scratch);
-            if (occupancy_changed or flags_changed) {
-                self.invalidateViews(column.world, .{ .minimum = .{ column.x * 16, (column.minimum + @as(i32, @intCast(offset))) * 16, column.z * 16 }, .maximum = .{ column.x * 16 + 16, (column.minimum + @as(i32, @intCast(offset)) + 1) * 16, column.z * 16 + 16 } });
-                self.refreshSources(column.world, .{ .minimum = .{ column.x * 16, (column.minimum + @as(i32, @intCast(offset))) * 16, column.z * 16 }, .maximum = .{ column.x * 16 + 16, (column.minimum + @as(i32, @intCast(offset)) + 1) * 16, column.z * 16 + 16 } });
-                notified = true;
-            }
             const index = self.acquireMixed(tile, offset);
             break :mixed self.storeMetadata(index, &decoded);
         };
-        if ((occupancy_changed or flags_changed) and !notified) {
-            self.invalidateViews(column.world, .{ .minimum = .{ column.x * 16, (column.minimum + @as(i32, @intCast(offset))) * 16, column.z * 16 }, .maximum = .{ column.x * 16 + 16, (column.minimum + @as(i32, @intCast(offset)) + 1) * 16, column.z * 16 + 16 } });
-            self.refreshSources(column.world, .{ .minimum = .{ column.x * 16, (column.minimum + @as(i32, @intCast(offset))) * 16, column.z * 16 }, .maximum = .{ column.x * 16 + 16, (column.minimum + @as(i32, @intCast(offset)) + 1) * 16, column.z * 16 + 16 } });
+        if (occupancy_changed or flags_changed) {
+            const box = sectionBox(column, offset);
+            // Views flood over each section's topology and read whether it is all air or all
+            // stone, nothing else of it: blocks that move within a section and leave those as
+            // they were change no view. Sources near it read its cells, so they are made again.
+            if (flags_changed or shape_changed or before.paths != data.topology.paths) {
+                self.invalidateViews(column.world, box);
+            } else self.views_kept += 1;
+            self.refreshSources(column.world, box);
         }
         if (!initialized or occupancy_changed) {
             self.builds += 1;
@@ -3225,6 +3229,96 @@ test "incremental edits and cache eviction match fresh visibility" {
     try std.testing.expect(!bounded.has_induced_failure);
 }
 
+test "seeded edits keep views equal to fresh visibility, sweeping again only when topology changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const radius = 2;
+    const height = 3;
+    const area: visibility.Grid = .{ .minimum = .{ -radius, 0, -radius }, .size = .{ 2 * radius + 1, height, 2 * radius + 1 } };
+    const states = try allocator.alloc([4096]u16, area.count());
+    const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
+    var random = std.Random.DefaultPrng.init(0x5ee7);
+    // Stone with tunnels through every section, and a room around the source.
+    for (states, 0..) |*blocks, node| {
+        const at = area.position(node);
+        @memset(blocks, stone);
+        for (0..3) |_| {
+            const axis = random.random().uintLessThan(usize, 3);
+            const first = random.random().uintLessThan(usize, 15);
+            const second = random.random().uintLessThan(usize, 15);
+            for (0..16) |along| for (0..2) |a| for (0..2) |b| {
+                var cell: [3]usize = undefined;
+                cell[axis] = along;
+                cell[(axis + 1) % 3] = first + a;
+                cell[(axis + 2) % 3] = second + b;
+                blocks[cell[1] * 256 + cell[2] * 16 + cell[0]] = 0;
+            };
+        }
+        if (at[0] == 0 and at[1] == 1 and at[2] == 0) for (2..14) |y| for (2..14) |z| for (2..14) |x| {
+            blocks[y * 256 + z * 16 + x] = 0;
+        };
+    }
+    var incremental = try World.init(allocator, .{ .columns = 25, .views = 1, .radius = radius, .mixed_sections = area.count() });
+    var fresh = try World.init(allocator, .{ .columns = 25, .views = 1, .radius = radius, .mixed_sections = area.count() });
+    for ([_]*World{ &incremental, &fresh }) |world| {
+        for (states, 0..) |*blocks, node| {
+            const at = area.position(node);
+            world.learnSection(.{ .world = 0, .x = at[0], .z = at[2], .minimum = 0 }, height, @intCast(at[1]), .{ .dense = blocks });
+        }
+        var origin: Source = undefined;
+        const source = world.source(0, 0, height, .{ 8, 24, 8 }, &origin).?;
+        world.begin(0, source, 0, height, radius);
+        try finishView(world, 0);
+    }
+    var kept: usize = 0;
+    var swept: usize = 0;
+    for (0..300) |_| {
+        // Away from the source's sections, whose edits prepare the source again.
+        var node: usize = undefined;
+        while (true) {
+            node = random.random().uintLessThan(usize, states.len);
+            const at = area.position(node);
+            if (@abs(at[0]) > 1 or @abs(at[2]) > 1) break;
+        }
+        const at = area.position(node);
+        // A block, or a wall across the section along one axis.
+        const local = random.random().uintLessThan(usize, 4096);
+        const block: u16 = if (random.random().boolean()) stone else 0;
+        var low: [3]usize = .{ local % 16, local / 256, local / 16 % 16 };
+        var high: [3]usize = .{ low[0] + 1, low[1] + 1, low[2] + 1 };
+        if (random.random().uintLessThan(u8, 4) == 0) {
+            const axis = random.random().uintLessThan(usize, 3);
+            for (0..3) |other| if (other != axis) {
+                low[other] = 0;
+                high[other] = 16;
+            };
+        }
+        for (low[1]..high[1]) |y| for (low[2]..high[2]) |z| for (low[0]..high[0]) |x| {
+            states[node][y * 256 + z * 16 + x] = block;
+        };
+        const origin = [3]i32{ at[0] * 16, at[1] * 16, at[2] * 16 };
+        const box: geometry.Box = .{
+            .minimum = .{ origin[0] + @as(i32, @intCast(low[0])), origin[1] + @as(i32, @intCast(low[1])), origin[2] + @as(i32, @intCast(low[2])) },
+            .maximum = .{ origin[0] + @as(i32, @intCast(high[0])), origin[1] + @as(i32, @intCast(high[1])), origin[2] + @as(i32, @intCast(high[2])) },
+        };
+        const before = incremental.views_kept;
+        for ([_]*World{ &incremental, &fresh }) |world| {
+            world.changed(0, 0, box, world == &incremental);
+            world.learnSection(.{ .world = 0, .x = at[0], .z = at[2], .minimum = 0 }, height, @intCast(at[1]), .{ .dense = &states[node] });
+        }
+        if (incremental.views_kept != before) {
+            try std.testing.expect(incremental.ready(0));
+            kept += 1;
+        } else swept += @intFromBool(!incremental.ready(0));
+        fresh.invalidateView(0);
+        try finishView(&incremental, 0);
+        try finishView(&fresh, 0);
+        try std.testing.expectEqualSlices(u32, fresh.views[0].masks, incremental.views[0].masks);
+    }
+    try std.testing.expect(kept > 50 and swept > 20);
+}
+
 test "column topology batches match voxel construction before and after a portal edit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3432,10 +3526,20 @@ test "an edit that changes no occlusion leaves completed views ready" {
     world.changed(0, 0, cell, true);
     world.learnSection(.{ .world = 0, .x = 1, .z = 0, .minimum = 0 }, 1, 0, .{ .dense = &states });
     try std.testing.expect(world.ready(0));
-    // Stone does, and every view that may see it is out of date.
+    // Stone does, yet a block floating in open air leaves every face reaching the faces it did.
+    // The section is beside the source, which is prepared again either way.
+    const kept = world.views_kept;
     states[local] = stone;
     world.changed(0, 0, cell, true);
     world.learnSection(.{ .world = 0, .x = 1, .z = 0, .minimum = 0 }, 1, 0, .{ .dense = &states });
+    try std.testing.expectEqual(kept + 1, world.views_kept);
+    try finishView(&world, 0);
+    // A ceiling across the top closes it to every face, and every view that may see it is
+    // out of date.
+    for (0..256) |column| states[15 * 256 + column] = stone;
+    world.changed(0, 0, .{ .minimum = .{ 16, 15, 0 }, .maximum = .{ 32, 16, 16 } }, true);
+    world.learnSection(.{ .world = 0, .x = 1, .z = 0, .minimum = 0 }, 1, 0, .{ .dense = &states });
+    try std.testing.expectEqual(kept + 1, world.views_kept);
     try std.testing.expect(!world.ready(0));
     try finishView(&world, 0);
     // An edit beside the source prepares the source again when it changes occlusion.
