@@ -77,13 +77,6 @@ fn demandBesidePrefetchProbe(output: *std.Io.Writer) !void {
     }
 }
 
-pub fn benchmarkDemandBesidePrefetch() !void {
-    var buffer: [1024]u8 = undefined;
-    var output = std.Io.File.stdout().writerStreaming(std.testing.io, &buffer);
-    try demandBesidePrefetchProbe(&output.interface);
-    try output.interface.flush();
-}
-
 test "demand within its budget never cancels another client's prefetch" {
     var buffer: [256]u8 = undefined;
     var output = std.Io.Writer.Discarding.init(&buffer);
@@ -1147,74 +1140,6 @@ test "checkpoint releases its dirty snapshot across multiple batches and failure
         try std.testing.expect(!terrain.checkpointing);
         for (terrain.writing) |writing| try std.testing.expect(!writing);
     }
-}
-
-pub fn benchmarkDemandBatches() !void {
-    const Source = struct {
-        calls: usize = 0,
-        sections: usize = 0,
-        maximum: usize = 0,
-
-        fn read(self: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
-            self.calls += 1;
-            self.sections += batch.requests.len;
-            self.maximum = @max(self.maximum, batch.requests.len);
-            for (batch.requests) |*request| {
-                std.debug.assert(request.section.x < 100);
-                request.result = chunks.uniform(7, request.output);
-            }
-        }
-    };
-    var output_buffer: [1024]u8 = undefined;
-    var output = std.Io.File.stdout().writerStreaming(std.testing.io, &output_buffer);
-    try output.interface.writeAll("required sections | source calls | maximum source batch | retained prefetch\n");
-    for ([_]usize{ 8, 24, 96 }) |count| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const allocator = arena.allocator();
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
-        const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/generation-batch", .{temporary.sub_path});
-        var registry = try metrics.Registry.init(allocator, std.testing.io, .{ .enabled = false });
-        defer registry.deinit();
-        var store = try storage.Store.init(allocator, std.testing.io, .{ .path = path });
-        defer store.deinit();
-        const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 192, .cache_groups = 32 }, .{
-            .metrics = &registry,
-            .storage = try store.openSpace("chunks"),
-            .record_workspaces = try records.Workspaces.init(allocator, std.testing.io, .{}),
-        });
-        const reader = try terrain.client(.{ .name = "test", .sections = @min(192, terrain.unbudgeted()) });
-        var source: Source = .{};
-        terrain.setSource(chunks.Source.init(&source, Source.read));
-        terrain.attach();
-        defer terrain.stop();
-        const prefetch: chunks.Section = .{ .world = 0, .x = 100, .y = 4, .z = 0 };
-        var prepared: [1]chunks.Lease = undefined;
-        var complete: [1]bool = undefined;
-        try reader.prepareMany(&.{.{ .sections = &.{prefetch}, .leases = &prepared, .priority = .{ .player = 1 } }}, &complete);
-        try std.testing.expect(!complete[0]);
-        var sections: [96]chunks.Section = undefined;
-        var leases: [96]chunks.Lease = undefined;
-        for (sections[0..count], 0..) |*section, index| section.* = .{
-            .world = 0,
-            .x = @intCast(index / 24),
-            .y = @as(i32, @intCast(index % 24)) - 4,
-            .z = 0,
-        };
-        try reader.acquireMany(sections[0..count], leases[0..count]);
-        for (leases[0..count]) |lease| try std.testing.expectEqual(@as(u16, 7), lease.get(0));
-        terrain.releaseMany(leases[0..count]);
-        try std.testing.expectEqual(count, source.sections);
-        try std.testing.expectEqual((count + chunks.Source.batch_max - 1) / chunks.Source.batch_max, source.calls);
-        try std.testing.expectEqual(chunks.Source.batch_max, source.maximum);
-        try std.testing.expect(terrain.generation.index.contains(prefetch));
-        try std.testing.expectEqual(@as(usize, 1), terrain.generation.queued_count);
-        try output.interface.print("{d:17} | {d:12} | {d:20} | {d}\n", .{ count, source.calls, source.maximum, terrain.generation.queued_count });
-        terrain.generation.update(1, null);
-        try terrain.poll();
-    }
-    try output.interface.flush();
 }
 
 test "read windows release optional leases to fit their budget and ignore other clients" {

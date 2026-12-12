@@ -2115,45 +2115,6 @@ pub const Store = struct {
         };
     }
 
-    /// Deletes patched light records, a batch at a time. True while more may remain.
-    /// Patched light describes blocks that may never have been saved, so what an earlier
-    /// process left behind is deleted at startup.
-    pub fn clearPatchedLights(self: *Store) bool {
-        var keys: [patched_batch_max][64]u8 = undefined;
-        var entries: [patched_batch_max]records.ScanKey = undefined;
-        for (&keys, &entries) |*key, *entry| entry.* = .{ .key = key };
-        // The scan leaves the last key it saw here, and keys of other kinds are longer.
-        var after: [64]u8 = undefined;
-        const kind = (light.Column{ .world = 0, .x = 0, .z = 0 }).key(.patched)[0];
-        after[0] = kind;
-        var cursor: records.ScanCursor = .{ .after = &after, .after_len = 1 };
-        self.derived_tables.lockUncancelable(self.io);
-        defer self.derived_tables.unlock(self.io);
-        const use = self.beginDerivedWrite() orelse return false;
-        defer use.end();
-        const result = self.lights.scanKeys(&cursor, &entries) catch |err| {
-            self.failDerived(use, err);
-            return false;
-        };
-        var writes: [patched_batch_max]records.Write = undefined;
-        var count: usize = 0;
-        for (entries[0..result.count]) |entry| {
-            if (entry.key[0] != kind) break;
-            writes[count] = .{ .key = entry.key[0..entry.key_len], .value = null };
-            count += 1;
-        }
-        if (count == 0) {
-            self.commitDerived(use);
-            return false;
-        }
-        self.lights.putBatch(writes[0..count]) catch |err| {
-            self.failDerived(use, err);
-            return false;
-        };
-        self.commitDerived(use);
-        return use.ready() and count == result.count and result.more;
-    }
-
     pub const Snapshot = struct { generations: []u64, overlay_bytes: usize = 0 };
 
     pub fn discoveryRevision(self: *Store) ?u64 {

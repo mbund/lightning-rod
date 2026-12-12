@@ -27,10 +27,9 @@ pub const Column = struct {
     x: i32,
     z: i32,
 
-    /// Patched light is the copy of light that block edits changed after its frame was
-    /// baked. Only the process that wrote it can use it.
+    /// Key byte 2 named patched light, which nothing writes now. It stays unused.
     /// Layer records hold what a layer counts in the column, stamped with its neighbourhood.
-    pub const Kind = enum(u8) { revision = 0, light = 1, patched = 2, metadata = 3, layer = 4 };
+    pub const Kind = enum(u8) { revision = 0, light = 1, metadata = 3, layer = 4 };
 
     pub fn key(self: Column, kind: Kind) [13]u8 {
         var bytes: [13]u8 = undefined;
