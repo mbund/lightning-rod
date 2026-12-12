@@ -846,15 +846,15 @@ pub const Lighting = struct {
         }
     }
 
-    /// Whether the batch read found a usable stored frame for this column, so delivering it
-    /// needs no neighbourhood solve.
-    pub fn deliveryStored(self: *const Lighting, world: u32, x: i32, z: i32) bool {
+    /// What the batch read found of this column's stored frame.
+    pub fn deliveryStored(self: *const Lighting, world: u32, x: i32, z: i32) DeliveryStatus {
         for (&self.prepared) |*entry| {
             const region = entry.region orelse continue;
             if (region.world != world or region.x != x or region.z != z) continue;
-            return entry.complete and entry.view != null;
+            if (!entry.complete) return .reading;
+            return if (entry.view != null) .ready else .missing;
         }
-        return false;
+        return .missing;
     }
 
     pub fn includeClassification(self: *Lighting, index: *const chunks.classification.Index) void {
@@ -880,8 +880,13 @@ pub const Lighting = struct {
             std.mem.eql(u8, &view.header.rules, &self.rules);
     }
 
-    /// Deferred: the column has no frame kept for its blocks as they are, which its tile brings.
-    pub const DeliveryStatus = enum { ready, deferred };
+    pub const DeliveryStatus = enum {
+        ready,
+        /// The read of its frame is still on its way.
+        reading,
+        /// The column has no frame kept for its blocks as they are, which its tile brings.
+        missing,
+    };
 
     pub const TileStatus = enum {
         /// Every column of the tile has its frame kept.
@@ -1032,7 +1037,7 @@ pub const Lighting = struct {
             var prepared: ?*Prepared = null;
             for (&self.prepared) |*entry| {
                 if (entry.region == null or !std.meta.eql(entry.region.?, region) or !entry.watch.unchanged()) continue;
-                if (!entry.complete) return .deferred;
+                if (!entry.complete) return .reading;
                 self.stored_watch = entry.watch;
                 prepared = entry;
                 break;
@@ -1049,7 +1054,7 @@ pub const Lighting = struct {
         }
         if (!valid) {
             self.stored_misses.add(1);
-            return .deferred;
+            return .missing;
         }
         const view = self.stored_view.?;
         var uniform = view.header.uniform;
@@ -1245,6 +1250,19 @@ pub const Lighting = struct {
     /// Terrain thread. Reads the light the tick asked for. Answers whether it did any.
     pub fn pollMemory(self: *Lighting) !bool {
         return if (self.memory) |memory| try memory.poll() else false;
+    }
+
+    /// Terrain thread. A read found no frame kept for this column. Whether its frame comes from light
+    /// in memory by the end of the tick, which wakes the terrain thread, or its tile is to be solved.
+    pub fn frameComing(self: *Lighting, world: u32, x: i32, z: i32) bool {
+        const memory = self.memory orelse return false;
+        return memory.askFrame(.{ .world = world, .x = x, .z = z }) == .coming;
+    }
+
+    /// Terrain thread. Whether a column's frame is on its way from light in memory.
+    pub fn frameAwaited(self: *Lighting, world: u32, x: i32, z: i32) bool {
+        const memory = self.memory orelse return false;
+        return memory.awaited(.{ .world = world, .x = x, .z = z });
     }
 
     /// Terrain thread. Whether the frame of a column of the tile at this first column is to be made
@@ -2246,7 +2264,7 @@ const LightingWorker = struct {
                         .selected => try fixture.service.tiles.prepareInputs(fixture.terrain, command.world, command.x, 0, dimension, 0),
                         .delivery => switch (try fixture.service.prepareDelivery(command.world, command.x, 0, dimension)) {
                             .ready => fixture.service.validateDelivery(),
-                            .deferred => return error.NoKeptFrame,
+                            .reading, .missing => return error.NoKeptFrame,
                         },
                         else => try fixture.service.tiles.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
                     };

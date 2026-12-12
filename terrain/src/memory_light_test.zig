@@ -145,6 +145,20 @@ const Fixture = struct {
         return error.TestHandedDidNotSettle;
     }
 
+    /// Checks every frame made from handed light equals the one its tile solves. Answers how many.
+    fn expectHandedSolved(self: *Fixture, allocator: std.mem.Allocator, read: *chunks.Light.Workspace) !usize {
+        // Read first: a solve keeps the frames of every column of its tile.
+        const made = try allocator.alloc([]const u8, self.handed_count);
+        for (made, self.handed[0..self.handed_count]) |*bytes, column| bytes.* = try allocator.dupe(u8, try self.frameOf(read, column.x, column.z));
+        for (made, self.handed[0..self.handed_count]) |bytes, column| {
+            try testing.expect(try self.bake(column.x, column.z));
+            const solved = try self.frameOf(read, column.x, column.z);
+            try testing.expectEqual(try chunks.Light.Prefix.revisions(solved), try chunks.Light.Prefix.revisions(bytes));
+            try testing.expectEqualSlices(u8, solved, bytes);
+        }
+        return self.handed_count;
+    }
+
     /// The bytes of the frame kept for a column, in the workspace given.
     fn frameOf(self: *Fixture, workspace: *chunks.Light.Workspace, x: i32, z: i32) ![]const u8 {
         var frames: [1]?[]const u8 = undefined;
@@ -614,6 +628,7 @@ test "edits a column leaves with unpatched are relit into the columns around it 
 
 test "a frame made from the light a column had as it went equals one solved from its blocks" {
     var compared: usize = 0;
+    var asked: usize = 0;
     for ([_]u64{ 1, 2, 3, 4 }) |seed| {
         var fixture: Fixture = undefined;
         try fixture.init(1 << 15);
@@ -649,17 +664,13 @@ test "a frame made from the light a column had as it went equals one solved from
                 fixture.baking = true;
             }
             try fixture.settle();
-            // Read first: a solve keeps the frames of every column of its tile.
-            const made = try allocator.alloc([]const u8, fixture.handed_count);
-            for (made, fixture.handed[0..fixture.handed_count]) |*bytes, column| bytes.* = try allocator.dupe(u8, try fixture.frameOf(&read, column.x, column.z));
-            for (made, fixture.handed[0..fixture.handed_count]) |bytes, column| {
-                try testing.expect(try fixture.bake(column.x, column.z));
-                const solved = try fixture.frameOf(&read, column.x, column.z);
-                try testing.expectEqual(try chunks.Light.Prefix.revisions(solved), try chunks.Light.Prefix.revisions(bytes));
-                try testing.expectEqualSlices(u8, solved, bytes);
-                compared += 1;
-            }
+            compared += try fixture.expectHandedSolved(allocator, &read);
+            // A read that found no frame asks for one made from the light in memory as it is now.
+            fixture.handed_count = 0;
+            for (0..3) |_| _ = fixture.memory().askFrame(.{ .world = 0, .x = at[0] + random.intRangeAtMost(i32, -1, 1), .z = at[1] + random.intRangeAtMost(i32, -1, 1) });
+            try fixture.settle();
+            asked += try fixture.expectHandedSolved(allocator, &read);
         }
     }
-    try testing.expect(compared > 0);
+    try testing.expect(compared > 0 and asked > 0);
 }

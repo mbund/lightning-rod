@@ -6,8 +6,8 @@
 //! What an edit reaches that has no light yet is not patched: the columns around it are read again
 //! from frames made for their blocks as they are now.
 //!
-//! Frames go stale only by edits, and are made again from this light rather than solved, as a
-//! column and those beside it leave.
+//! Frames go stale only by edits, and are made again from this light rather than solved: as a
+//! column and those beside it leave, or when a read finds none for a column still here.
 
 const std = @import("std");
 const chunks = @import("chunks");
@@ -109,9 +109,20 @@ pub const Handed = struct {
     slots: [2][sections_max]u8 = undefined,
 };
 
+/// Whether a frame no read found comes from light in memory, or from its tile solved.
+pub const Coming = enum { coming, solve };
+
+/// A column the terrain thread found no frame for, asked of memory. Under `mutex`.
+const Request = struct {
+    key: Key,
+    answer: Answer = .asked,
+
+    const Answer = enum { asked, handed, declined };
+};
+
 /// Room for the columns just outside one player's readable area, which wait for the columns beside
-/// them to go, and for those a move of a column across both axes readies at once. More are solved
-/// from their blocks when next needed.
+/// them to go, for those a move of a column across both axes readies at once, and for a delivery
+/// batch of columns asked for. More are solved from their blocks when next needed.
 const Handover = struct {
     entries: []Handed,
     used: []bool,
@@ -119,7 +130,7 @@ const Handover = struct {
 
     fn slots(maximum_radius: i32) usize {
         const side: usize = @intCast(2 * (maximum_radius + 2) + 1);
-        return 4 * (side + 1) + 2 * side - 1;
+        return 4 * (side + 1) + 2 * side - 1 + lighting_module.Lighting.delivery_batch_max;
     }
 };
 const PendingEntry = system.Sorted(Pages, u64, void).Entry;
@@ -192,6 +203,9 @@ pub const MemoryLight = struct {
     /// The columns going this tick with edits still to patch.
     leaving: []Key,
     leaving_count: usize = 0,
+    /// Columns the terrain thread found no frame for, a delivery batch of them at the most.
+    requests: [lighting_module.Lighting.delivery_batch_max]Request = undefined,
+    request_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, owner: *Lighting, blocks: *WorldBlocks, patch_cells: usize, patch_steps: u64) !*MemoryLight {
         assert(patch_steps != 0);
@@ -351,8 +365,10 @@ pub const MemoryLight = struct {
         self.settle();
         self.offer();
         self.ask();
-        // What was handed is made into frames on the terrain thread.
-        if (self.readyHanded()) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
+        // Asked for after this tick's edits are patched, so the light handed is of its blocks.
+        const answered = self.answerRequests();
+        // What was handed is made into frames on the terrain thread, and what was not into tiles.
+        if (self.readyHanded() or answered) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
     }
 
     /// A column back before its frame was made takes the light it went with, if nothing near it
@@ -818,6 +834,74 @@ pub const MemoryLight = struct {
         return true;
     }
 
+    /// Terrain thread. Whether a column's frame is on its way: asked for and not answered yet, or
+    /// its light handed and the frame not made yet.
+    pub fn awaited(self: *MemoryLight, key: Key) bool {
+        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+        defer self.mutex.unlock(self.owner.deps.chunks.io);
+        for (self.requests[0..self.request_count]) |request| {
+            if (request.answer == .asked and std.meta.eql(request.key, key)) return true;
+        }
+        if (!self.handed_any) return false;
+        for (self.handover.entries, self.handover.used) |entry, used| {
+            if (used and entry.ready and std.meta.eql(entry.key, key)) return true;
+        }
+        return false;
+    }
+
+    /// Terrain thread. A read found no frame kept for this column. Answers whether its frame comes
+    /// from light in memory, readied at the end of the tick, or its tile is to be solved.
+    pub fn askFrame(self: *MemoryLight, key: Key) Coming {
+        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+        defer self.mutex.unlock(self.owner.deps.chunks.io);
+        for (self.handover.entries, self.handover.used) |entry, used| {
+            if (used and entry.ready and std.meta.eql(entry.key, key)) return .coming;
+        }
+        for (self.requests[0..self.request_count], 0..) |request, at| {
+            if (!std.meta.eql(request.key, key)) continue;
+            if (request.answer == .asked) return .coming;
+            self.request_count -= 1;
+            self.requests[at] = self.requests[self.request_count];
+            return if (request.answer == .handed) .coming else .solve;
+        }
+        if (self.request_count == self.requests.len) return .solve;
+        self.requests[self.request_count] = .{ .key = key };
+        self.request_count += 1;
+        return .coming;
+    }
+
+    /// Hands the light of the columns asked for that memory has, as it is now, for frames made at
+    /// once. What was answered a tick ago and not taken goes.
+    fn answerRequests(self: *MemoryLight) bool {
+        self.mutex.lockUncancelable(self.owner.deps.chunks.io);
+        defer self.mutex.unlock(self.owner.deps.chunks.io);
+        var kept: usize = 0;
+        var answered = false;
+        for (self.requests[0..self.request_count]) |request| {
+            if (request.answer != .asked) continue;
+            self.requests[kept] = .{ .key = request.key, .answer = self.answerFor(request.key) };
+            kept += 1;
+            answered = true;
+        }
+        self.request_count = kept;
+        return answered;
+    }
+
+    /// Under `mutex`.
+    fn answerFor(self: *MemoryLight, key: Key) Request.Answer {
+        // Light gone with the column is made into its frame now, not once those beside it are gone.
+        for (self.handover.entries, self.handover.used) |*entry, used| {
+            if (!used or entry.ready or !std.meta.eql(entry.key, key)) continue;
+            if (entry.stale) return .declined;
+            entry.ready = true;
+            entry.dirty = true;
+            return .handed;
+        }
+        const row = self.rowOf(key) orelse return .declined;
+        if (!self.domains.simulation.reachedRow(row, .readable)) return .declined;
+        const shape = self.handable(key, row) orelse return .declined;
+        return if (self.store(key, row, shape, .{ .dirty = true, .ready = true })) .handed else .declined;
+    }
 
     /// An edit at a column changed light: what was handed around it is not the light of its blocks.
     fn staleHanded(self: *MemoryLight, key: Key) void {
