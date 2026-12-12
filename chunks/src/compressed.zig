@@ -4,7 +4,7 @@ const zstandard = @import("zstandard");
 const metrics = @import("metrics");
 
 pub const Backend = struct {
-    pub const Configuration = struct { maximum: usize, batch_groups: usize, read_bytes: usize, write_bytes: ?usize = null, patch_bytes: usize = 0, metrics: ?*metrics.Registry = null };
+    pub const Configuration = struct { maximum: usize, batch_groups: usize, read_bytes: usize, patch_bytes: usize = 0, metrics: ?*metrics.Registry = null };
     pub const write_batch_size = records.Table.write_batch_size;
     const Reader = struct { busy: bool = false, codec: zstandard.Decompressor, bytes: []u8, reads: []records.Get, frames: []?[]const u8, complete: []bool };
     table: records.Table,
@@ -30,8 +30,7 @@ pub const Backend = struct {
         if (maximum == 0 or count == 0) return error.InvalidArgument;
         const stride = zstandard.bound(maximum);
         // Tail room for a maximum frame lets short frames share a batch without recompression.
-        const write_bytes = config.write_bytes orelse try std.math.mul(usize, @min(count, 2), stride);
-        if (write_bytes < stride) return error.InvalidArgument;
+        const write_bytes = try std.math.mul(usize, @min(count, 2), stride);
         const staging = try allocator.alloc(u8, @max(write_bytes, config.patch_bytes));
         errdefer allocator.free(staging);
         const writes = try allocator.alloc(records.Write, count);

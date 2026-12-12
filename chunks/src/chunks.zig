@@ -293,10 +293,8 @@ pub const Chunks = struct {
         /// Clients that may register a budget.
         clients: usize = 32,
         cache_groups: usize = 8,
-        /// Maximum groups per storage read batch. Write bytes and prepared results are independent.
+        /// Maximum groups per storage read batch.
         storage_batch_groups: usize = 8,
-        storage_write_bytes: ?usize = null,
-        storage_prepared_groups: usize = 2,
         generation_work: storage.system.work.Limits = Generation.default_work,
         /// Side length of each persisted base group, measured in sections.
         storage_group_side: u8 = 4,
@@ -504,8 +502,6 @@ pub const Chunks = struct {
             .cache = try Cache.init(allocator, io, .{ .store = try ChunkStore.allocate(allocator, io, deps.storage, configuration.cache_groups, deps.metrics, deps.record_workspaces.resources, .{
                 .side = configuration.storage_group_side,
                 .batch_groups = configuration.storage_batch_groups,
-                .write_bytes = configuration.storage_write_bytes,
-                .prepared_groups = configuration.storage_prepared_groups,
             }) }, .{
                 .metrics = deps.metrics,
                 .metrics_namespace = "chunks.cache",

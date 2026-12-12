@@ -71,7 +71,7 @@ test "packed write staging retains small batches and drains incompressible frame
     var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
     const maximum = 10 + encoding.maximum_decoded_bytes;
     const stride = zstandard.bound(maximum);
-    var store = try ChunkStore.init(allocator, io, try database.openSpace(chunks.Chunks.id), 8, &registry, try records.Resources.init(allocator, io, .{}), .{ .side = 1, .batch_groups = 8, .write_bytes = 2 * stride });
+    var store = try ChunkStore.init(allocator, io, try database.openSpace(chunks.Chunks.id), 8, &registry, try records.Resources.init(allocator, io, .{}), .{ .side = 1, .batch_groups = 8 });
     try std.testing.expectEqual(@as(usize, 8), store.bases.backend.capacity);
     try std.testing.expectEqual(2 * stride, store.bases.backend.frame_bytes);
     try std.testing.expectEqual(@as(usize, 2), store.merger.slots.len);

@@ -40,7 +40,9 @@ const OverlayHeader = packed struct(u8) {
 };
 
 pub const Store = struct {
-    pub const Options = struct { side: u8, batch_groups: usize = 8, write_bytes: ?usize = null, prepared_groups: usize = 2 };
+    pub const Options = struct { side: u8, batch_groups: usize = 8 };
+    /// Groups the merger prepares at once.
+    const prepared_groups = 2;
     const LoadWorkspace = struct {
         victims: [192]GroupCache.Lease,
         keys: [192][]const u8,
@@ -205,7 +207,7 @@ pub const Store = struct {
     }
 
     pub fn allocate(allocator: std.mem.Allocator, io: std.Io, space: storage.Space, capacity: usize, registry: *metrics.Registry, table_resources: *records.Resources, options: Options) !Store {
-        if (capacity == 0 or options.batch_groups == 0 or options.batch_groups > 192 or options.prepared_groups == 0 or options.prepared_groups > 192 or (options.side != 1 and options.side != 2 and options.side != 4)) return error.InvalidArgument;
+        if (capacity == 0 or options.batch_groups == 0 or options.batch_groups > 192 or (options.side != 1 and options.side != 2 and options.side != 4)) return error.InvalidArgument;
         const batch_groups = @min(capacity, options.batch_groups);
         const section_count = @as(usize, options.side) * options.side * options.side;
         const header = 8 + section_count * 2;
@@ -234,7 +236,6 @@ pub const Store = struct {
         const layouts = try allocator.alloc(Layout, try records.PooledValues.slots(capacity));
         errdefer allocator.free(layouts);
         @memset(layouts, .{});
-        if (options.write_bytes) |bytes| if (bytes < zstandard.bound(maximum)) return error.InvalidArgument;
         const scratch = try allocator.alloc(u8, maximum);
         errdefer allocator.free(scratch);
         const writer = try allocator.create(WriteWorkspace);
@@ -272,7 +273,7 @@ pub const Store = struct {
             .light_reading = try registry.timer(.{ .name = "chunks.light.read.cpu", .description = "Read stored lighting or bake dependency revisions", .clock = .thread_cpu, .detailed = true }),
             .classification_decoded_bytes = try registry.counter(.{ .name = "chunks.classifications.decoded_bytes", .description = "Decompressed prepared classification bytes", .unit = .bytes }),
             .classification_header_reads = try registry.counter(.{ .name = "chunks.classifications.header_reads", .description = "Classification column summaries read from the record index" }),
-            .merger = try Merger.init(allocator, maximum, section_count, @min(batch_groups, options.prepared_groups)),
+            .merger = try Merger.init(allocator, maximum, section_count, @min(batch_groups, prepared_groups)),
             .side = options.side,
             .section_count = section_count,
             .layouts = layouts,
@@ -295,7 +296,7 @@ pub const Store = struct {
             // Tables of an unplaced store are never rooted, so the space they name is never used.
             .lights = .{ .space = cache_space orelse space, .directory = derived_unrooted, .root_offset = 32, .resources = derived_resources, .value_cache = .stream },
             .classifications = .{ .space = cache_space orelse space, .directory = derived_unrooted, .root_offset = classification_root_offset, .resources = derived_resources },
-            .bases = try GroupCache.init(allocator, io, try compressed.Backend.init(allocator, io, .{ .space = space, .root_offset = base_root_offset, .resources = table_resources, .value_cache = .stream }, .{ .maximum = maximum, .batch_groups = batch_groups, .read_bytes = window * overlay_bytes, .write_bytes = options.write_bytes, .patch_bytes = window * overlay_bytes, .metrics = registry }), .{
+            .bases = try GroupCache.init(allocator, io, try compressed.Backend.init(allocator, io, .{ .space = space, .root_offset = base_root_offset, .resources = table_resources, .value_cache = .stream }, .{ .maximum = maximum, .batch_groups = batch_groups, .read_bytes = window * overlay_bytes, .patch_bytes = window * overlay_bytes, .metrics = registry }), .{
                 .slots = capacity,
                 .key_bytes = 16,
                 .value_bytes = @max(maximum, zstandard.bound(maximum)),
