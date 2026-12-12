@@ -36,7 +36,7 @@ pub const Backend = struct {
         errdefer allocator.free(staging);
         const writes = try allocator.alloc(records.Write, count);
         errdefer allocator.free(writes);
-        var compressor = try zstandard.Compressor.init(allocator, 6, maximum);
+        var compressor = try zstandard.Compressor.init(allocator, maximum);
         errdefer compressor.deinit();
         const readers = try allocator.alloc(Reader, table.resources.readers.slots.len);
         errdefer allocator.free(readers);

@@ -50,7 +50,7 @@ pub const Merger = struct {
         errdefer allocator.free(raw);
         const sections = try allocator.alloc(u8, section_count * (patch.maximum + 1));
         errdefer allocator.free(sections);
-        self.* = .{ .slots = slots, .frames = frames, .stride = stride, .raw = raw, .sections = sections, .codec = try zstandard.Compressor.init(allocator, 6, maximum) };
+        self.* = .{ .slots = slots, .frames = frames, .stride = stride, .raw = raw, .sections = sections, .codec = try zstandard.Compressor.init(allocator, maximum) };
         for (&self.scan_entries, &self.scan_keys) |*entry, *key| entry.* = .{ .key = key };
         return self;
     }

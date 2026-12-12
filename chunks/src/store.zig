@@ -533,8 +533,8 @@ pub const Store = struct {
         }
         const raw_bytes = try std.math.add(usize, 8 + classification.bytes, if (codec) |extra| extra.maximum else @as(usize, 0));
         const compressor = try allocator.create(zstandard.Compressor);
-        compressor.* = try .init(allocator, 6, raw_bytes);
-        const encoder = try compressor.borrow(6, raw_bytes);
+        compressor.* = try .init(allocator, raw_bytes);
+        const encoder = try compressor.borrow(raw_bytes);
         std.debug.assert(encoder.owner != &self.bases.backend.compressor);
         const stride = @max(classification.Header.size(if (codec) |extra| extra.prefix_bytes else 0), try std.math.add(usize, 1, zstandard.bound(raw_bytes)));
         if (stride > self.classification_bytes) {

@@ -301,12 +301,12 @@ test "column headers preserve sparse sections and batch independently of terrain
 test "prepared records bind their complete payload to their source key" {
     const allocator = std.testing.allocator;
     const properties = [_]u8{ 0, 1 };
-    var compressor = try zstandard.Compressor.init(allocator, 6, bytes + 8);
+    var compressor = try zstandard.Compressor.init(allocator, bytes + 8);
     defer compressor.deinit();
     var scratch: [bytes + 8]u8 = undefined;
     const output = try allocator.alloc(u8, 1 + zstandard.bound(scratch.len));
     defer allocator.free(output);
-    const index: Index = .{ .identity = Index.fingerprint(&properties, 1, null), .properties = &properties, .selected = 1, .codec = null, .table = undefined, .encoder = try compressor.borrow(6, scratch.len), .scratch = &scratch };
+    const index: Index = .{ .identity = Index.fingerprint(&properties, 1, null), .properties = &properties, .selected = 1, .codec = null, .table = undefined, .encoder = try compressor.borrow(scratch.len), .scratch = &scratch };
     const first: [key_bytes]u8 = @splat(0);
     var second = first;
     second[16] = 1;

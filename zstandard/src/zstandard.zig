@@ -1,6 +1,9 @@
 const std = @import("std");
 pub const Error = error{ OutOfMemory, Corrupt, BufferTooSmall, InvalidArgument };
 
+/// Every frame is compressed at this level.
+const level = 6;
+
 pub const Compressor = struct {
     memory: []align(64) u8,
     context: *CCtx,
@@ -10,8 +13,8 @@ pub const Compressor = struct {
     current: Parameters,
     active: std.atomic.Value(bool) = .init(false),
 
-    pub fn init(allocator: std.mem.Allocator, level: c_int, maximum: usize) Error!Compressor {
-        if (level < 1 or level > 22 or maximum == 0) return error.InvalidArgument;
+    pub fn init(allocator: std.mem.Allocator, maximum: usize) Error!Compressor {
+        if (maximum == 0) return error.InvalidArgument;
         const parameters = ZSTD_getCParams(level, maximum, 0);
         const length = try check(ZSTD_estimateCCtxSize_usingCParams(parameters));
         const memory = try allocator.alignedAlloc(u8, .@"64", length);
@@ -45,8 +48,8 @@ pub const Compressor = struct {
         }
     };
 
-    pub fn borrow(self: *Compressor, level: c_int, maximum: usize) Error!Encoder {
-        if (level < 1 or level > 22 or maximum == 0 or maximum > self.maximum) return error.InvalidArgument;
+    pub fn borrow(self: *Compressor, maximum: usize) Error!Encoder {
+        if (maximum == 0 or maximum > self.maximum) return error.InvalidArgument;
         const parameters = ZSTD_getCParams(level, maximum, 0);
         if (try check(ZSTD_estimateCCtxSize_usingCParams(parameters)) > self.memory.len) return error.InvalidArgument;
         return .{ .owner = self, .parameters = parameters, .maximum = maximum };

@@ -2,7 +2,7 @@ const std = @import("std");
 const zstandard = @import("zstandard");
 
 test "static contexts reuse bounded memory and reject corrupt frames" {
-    var encoder = try zstandard.Compressor.init(std.testing.allocator, 6, 32768);
+    var encoder = try zstandard.Compressor.init(std.testing.allocator, 32768);
     defer encoder.deinit();
     var decoder = try zstandard.Decompressor.init(std.testing.allocator);
     defer decoder.deinit();
@@ -35,7 +35,7 @@ test "static contexts reuse bounded memory and reject corrupt frames" {
 test "compression never allocates after context initialization" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const allocator = failing.allocator();
-    var encoder = try zstandard.Compressor.init(allocator, 6, 32768);
+    var encoder = try zstandard.Compressor.init(allocator, 32768);
     defer encoder.deinit();
     var decoder = try zstandard.Decompressor.init(allocator);
     defer decoder.deinit();
@@ -56,11 +56,11 @@ test "borrowed encoders alternate parameters without changing frames or allocati
     const allocator = failing.allocator();
     const maximum = 534000;
     const smaller = 177000;
-    var owner = try zstandard.Compressor.init(allocator, 6, maximum);
+    var owner = try zstandard.Compressor.init(allocator, maximum);
     defer owner.deinit();
-    var reference = try zstandard.Compressor.init(allocator, 6, smaller);
+    var reference = try zstandard.Compressor.init(allocator, smaller);
     defer reference.deinit();
-    const shared = try owner.borrow(6, smaller);
+    const shared = try owner.borrow(smaller);
     const source = try allocator.alloc(u8, maximum);
     defer allocator.free(source);
     const encoded = try allocator.alloc(u8, zstandard.bound(maximum));
@@ -93,8 +93,7 @@ test "borrowed encoders alternate parameters without changing frames or allocati
         try std.testing.expectEqualSlices(u8, independent, try shared.encode(source[0..smaller], encoded));
     }
     try std.testing.expectError(error.InvalidArgument, shared.encode(source, encoded));
-    try std.testing.expectError(error.InvalidArgument, owner.borrow(6, maximum + 1));
-    try std.testing.expectError(error.InvalidArgument, owner.borrow(0, smaller));
+    try std.testing.expectError(error.InvalidArgument, owner.borrow(maximum + 1));
     try std.testing.expect(!failing.has_induced_failure);
 }
 
@@ -102,7 +101,7 @@ test "suffix decompression uses overlap space and falls back for dense frames wi
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const allocator = failing.allocator();
     const maximum = 32768;
-    var encoder = try zstandard.Compressor.init(allocator, 6, maximum);
+    var encoder = try zstandard.Compressor.init(allocator, maximum);
     defer encoder.deinit();
     var decoder = try zstandard.Decompressor.init(allocator);
     defer decoder.deinit();
