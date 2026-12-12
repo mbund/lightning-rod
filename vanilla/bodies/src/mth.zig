@@ -74,14 +74,6 @@ pub fn wrapDegrees(value: f32) f32 {
     return wrapped;
 }
 
-pub fn wrapDegreesDouble(value: f64) f64 {
-    // Java % keeps the sign of the dividend, as @rem does.
-    var wrapped = @rem(value, 360.0);
-    if (wrapped >= 180.0) wrapped -= 360.0;
-    if (wrapped < -180.0) wrapped += 360.0;
-    return wrapped;
-}
-
 pub fn degreesDifference(from: f32, to: f32) f32 {
     return wrapDegrees(to - from);
 }

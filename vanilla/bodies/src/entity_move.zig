@@ -4,7 +4,6 @@
 //! checkFallDamage has run, turns its motion back where it was blocked, bounces off what it
 //! landed on, and is slowed by the block it is on. Mobs, boats and primed TNT share it.
 
-const std = @import("std");
 const game_data = @import("game_data");
 const body = @import("body.zig");
 const clip = @import("clip.zig");
