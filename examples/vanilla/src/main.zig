@@ -102,7 +102,9 @@ pub fn main(init: std.process.Init) !void {
     const gameplay_plugins = lightning_rod.plugin.compose(.{
         // Every player is an operator here, instead of those vanilla's plugin lists.
         lightning_rod.plugin.replace(lightning_rod.plugin.remove(vanilla.plugins(), Operators), .{
-            lightning_rod.plugin.configured(Streaming, .{ .prefetch = prefetch }),
+            // Every column ready goes out each tick, not vanilla's 64 at most. As in vanilla, no more go
+            // while ten ticks of batches wait for the client's acknowledgement.
+            lightning_rod.plugin.configured(Streaming, .{ .prefetch = prefetch, .column_rate = .unlimited }),
             lightning_rod.plugin.configured(Players, Players.Configuration{ .maximum = max_players, .render_distance = render_distance, .simulation_distance = simulation_distance }),
             lightning_rod.plugin.configured(Chunks, chunk_configuration),
             lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(max_players)),
