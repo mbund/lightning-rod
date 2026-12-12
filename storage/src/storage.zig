@@ -748,8 +748,6 @@ pub const Store = struct {
         maximum_pages: u64 = 1 << 32,
         checkpoint_bytes: u64 = 64 * 1024 * 1024,
         maintenance_work: system.work.Limits = default_maintenance_work,
-        /// Deferred recovery leaves complete commits unacknowledged until an explicit durability wait.
-        recovery: enum { durable, deferred } = .durable,
     };
     const CachedPage = struct {
         token: u64 = 0,
@@ -1085,7 +1083,7 @@ pub const Store = struct {
         if (disposable) {
             if (!valid_database or self.metadata.sequence != 0 or self.metadata.pages > options.maximum_pages) return error.Corrupt;
             if ((try database.stat(io)).size != self.metadata.pages * format.block_size) return error.Corrupt;
-        } else try self.recover(valid_database, options.metrics, options.recovery == .durable);
+        } else try self.recover(valid_database, options.metrics);
         recovery_started.end();
         if (options.metrics) |registry| {
             self.wal_bytes = try registry.counter(.{ .namespace = "storage", .name = "wal_bytes", .description = "Page images and transaction markers submitted to the WAL", .unit = .bytes });
@@ -1124,7 +1122,7 @@ pub const Store = struct {
         file.close(io);
     }
 
-    fn recover(self: *Store, valid_database: bool, registry: ?*metrics.Registry, durable: bool) !void {
+    fn recover(self: *Store, valid_database: bool, registry: ?*metrics.Registry) !void {
         const read_timer = try initializationTimer(registry, "recovery.read", "Read sequential WAL frame batches");
         const validate_timer = try initializationTimer(registry, "recovery.validate", "Validate frames and commits including index publication");
         const index_timer = try initializationTimer(registry, "recovery.index", "Publish validated transaction descriptors into the page index");
@@ -1216,11 +1214,9 @@ pub const Store = struct {
         const sync_started = sync_timer.start();
         defer sync_started.end();
         if (size != end) try self.wal.setLength(self.io, end);
-        if (durable or size != end) {
-            try self.wal.sync(self.io);
-            self.durable_sequence = self.saved.sequence;
-            self.durable_tick = self.saved.tick;
-        }
+        try self.wal.sync(self.io);
+        self.durable_sequence = self.saved.sequence;
+        self.durable_tick = self.saved.tick;
     }
 
     pub const MaintenanceStatus = struct { checkpointed: CommitId, pending: bool };

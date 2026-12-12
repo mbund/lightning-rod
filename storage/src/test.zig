@@ -288,38 +288,6 @@ test "recovery and WAL recycling reuse startup memory after allocation is sealed
     }
 }
 
-test "deferred recovery preserves submitted commits without acknowledging durability" {
-    const io = std.testing.io;
-    for ([_]bool{ false, true }) |wait| {
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
-        var path_bytes: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/deferred", .{temporary.sub_path});
-        var options: storage.Store.Options = .{ .io_mode = .standard, .path = path, .maximum_wal_pages = 32 };
-        var store = try storage.Store.init(std.testing.allocator, io, options);
-        var disk = try fault.Disk.init(std.testing.allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), false);
-        defer disk.deinit();
-        const modeled = disk.interface();
-        store.bindIo(modeled);
-        _ = try store.commit(7);
-        store.deinit();
-        try std.testing.expectEqual(@as(usize, 0), disk.syncs);
-        options.recovery = .deferred;
-        store = try storage.Store.init(std.testing.allocator, modeled, options);
-        try std.testing.expectEqual(@as(u64, 7), store.lastTick());
-        try std.testing.expectEqual(@as(u64, 0), store.durableTick());
-        try std.testing.expectEqual(@as(usize, 0), disk.syncs);
-        if (wait) try store.waitDurable(store.lastCommit());
-        store.deinit();
-        disk.detach();
-        disk.crash(.discard);
-        store = try storage.Store.init(std.testing.allocator, disk.interface(), options);
-        try std.testing.expectEqual(@as(u64, if (wait) 7 else 0), store.lastTick());
-        store.deinit();
-        disk.detach();
-    }
-}
-
 test "new database refuses unavailable secure entropy" {
     const Entropy = struct {
         fn unavailable(_: ?*anyopaque, _: []u8) std.Io.RandomSecureError!void {
