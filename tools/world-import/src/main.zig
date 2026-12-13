@@ -12,15 +12,13 @@ const help =
     \\and inventories, recipe books, chests, furnaces, campfires, signs, dropped items,
     \\XP orbs, cows, sheep, skeletons, pending fluid ticks, world time, and weather.
     \\The source must be offline. It is never modified.
+    \\Lighting and delivery caches are baked as the server bakes them.
     \\
     \\  --skip-unsupported  Skip unsupported entities, containers, and item components.
     \\                      Every omission is counted in import.json.
     \\  --player UUID=NAME  Map a saved player to NAME's offline-mode UUID.
     \\                      May be repeated. Otherwise original UUIDs are preserved.
     \\  --help             Show this message.
-    \\  --prewarm          Build disposable lighting and delivery caches after import.
-    \\  --prewarm-existing DATABASE
-    \\                     Build those caches for an already imported database, then exit.
     \\
     \\POIs, non-recipe advancements, statistics,
     \\and other game rules are not represented by the current native world format.
@@ -40,7 +38,6 @@ pub fn main(init: std.process.Init) !void {
     var input: ?[]const u8 = null;
     var output: ?[]const u8 = null;
     var skip = false;
-    var bake_lighting = false;
     var mappings: std.ArrayList(world_import.Mapping) = .empty;
     while (args.next()) |flag| {
         if (std.mem.eql(u8, flag, "--help")) {
@@ -52,14 +49,6 @@ pub fn main(init: std.process.Init) !void {
         }
         if (std.mem.eql(u8, flag, "--skip-unsupported")) {
             skip = true;
-            continue;
-        }
-        if (std.mem.eql(u8, flag, "--prewarm-existing")) {
-            const database = args.next() orelse return error.MissingArgument;
-            return prewarmExisting(allocator, init.io, database);
-        }
-        if (std.mem.eql(u8, flag, "--prewarm")) {
-            bake_lighting = true;
             continue;
         }
         const value = args.next() orelse return error.MissingArgument;
@@ -85,7 +74,6 @@ pub fn main(init: std.process.Init) !void {
         .output = output orelse return error.MissingOutput,
         .skip_unsupported = skip,
         .players = mappings.items,
-        .lighting = bake_lighting,
     };
     try run(allocator, init.io, options);
 }
@@ -177,15 +165,4 @@ test {
 fn syncDirectory(io: std.Io, directory: std.Io.Dir) !void {
     const file: std.Io.File = .{ .handle = directory.handle, .flags = .{ .nonblocking = false } };
     try file.sync(io);
-}
-
-/// Fills the disposable caches of an imported database in place. The database stays readable
-/// by the server, and its terrain is only read.
-pub fn prewarmExisting(allocator: std.mem.Allocator, io: std.Io, database: []const u8) !void {
-    var metrics = try lightning_rod.metrics.Registry.init(allocator, io, .{ .capacity = 256, .enabled = false });
-    defer metrics.deinit();
-    var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = database });
-    defer store.deinit();
-    var importer = try world_import.Import.init(allocator, io, .{ .input = database, .output = database, .lighting = true }, &store, &metrics);
-    try importer.prewarmExisting();
 }

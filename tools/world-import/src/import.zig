@@ -47,7 +47,6 @@ pub const Options = struct {
     output: []const u8,
     skip_unsupported: bool = false,
     players: []const Mapping = &.{},
-    lighting: bool = false,
 };
 pub const Counts = struct {
     columns: usize = 0,
@@ -131,7 +130,7 @@ pub const Import = struct {
         const terrain = try Chunks.init(allocator, io, chunk_configuration, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(Chunks.id) });
         const spawn = try vanilla.Spawn.init(allocator, .{}, .{ .record_workspaces = workspace, .storage = try store.openSpace(vanilla.Spawn.id), .worlds = worlds, .chunks = terrain, .blocks = content.blocks, .dimensions = content.dimensions });
         const lighting = try Lighting.init(allocator, .{}, .{ .metrics = metrics, .blocks = &content.blocks.published, .chunks = terrain, .worlds = worlds });
-        if (options.lighting) lighting.includeClassification(try Streaming.prepareMetadata(allocator, terrain));
+        lighting.includeClassification(try Streaming.prepareMetadata(allocator, terrain));
         return .{
             .allocator = allocator,
             .io = io,
@@ -230,79 +229,7 @@ pub const Import = struct {
         try player_import.all(self);
         try self.ticks.finish();
         try self.save();
-        if (self.options.lighting) try self.bakeLighting();
-    }
-
-    /// Bakes caches for a database imported without them. Columns are discovered from stored
-    /// terrain groups, and a column counts only when every section of its dimension is stored.
-    pub fn prewarmExisting(self: *Import) !void {
-        assert(self.options.lighting and self.columns.count() == 0);
-        const index = self.lighting.classification.?;
-        const store = self.chunks.cache.backend.store;
-        const side: i32 = store.side;
-        var footprints: std.AutoArrayHashMapUnmanaged([12]u8, void) = .empty;
-        defer footprints.deinit(self.allocator);
-        var after: [64]u8 = undefined;
-        var cursor: records.ScanCursor = .{ .after = &after };
-        while (true) {
-            var keys: [records.Table.read_batch_size][64]u8 = undefined;
-            var entries: [records.Table.read_batch_size]records.ScanKey = undefined;
-            for (&keys, &entries) |*key, *entry| entry.* = .{ .key = key };
-            const result = try store.bases.backend.table.scanKeys(&cursor, &entries);
-            for (entries[0..result.count]) |entry| {
-                if (entry.key_len != 16) return error.UnexpectedTerrainKey;
-                try footprints.put(self.allocator, entry.key[0..12].*, {});
-            }
-            if (!result.more) break;
-        }
-        const partial = try self.discoverStored(footprints.keys(), side, index);
-        std.log.info("event=prewarm_discovered footprints={d} columns={d} partial={d}", .{ footprints.count(), self.columns.count(), partial });
         try self.bakeLighting();
-    }
-
-    /// Summaries record which sections are stored. Returns how many columns were partial.
-    fn discoverStored(self: *Import, footprints: []const [12]u8, side: i32, index: *const chunks.classification.Index) !usize {
-        self.chunks.attach();
-        defer self.chunks.stop();
-        var partial: usize = 0;
-        var candidates: [chunks.classification.column_batch_max]chunks.classification.Column = undefined;
-        var summaries: [chunks.classification.column_batch_max]chunks.classification.ColumnSummary = undefined;
-        var pending: usize = 0;
-        for (footprints) |key| {
-            const world = std.mem.readInt(u32, key[0..4], .big);
-            const dimension = (self.worlds.get(world) orelse return error.UnknownWorld).dimension;
-            const base_x = std.mem.readInt(i32, key[4..8], .big) * side;
-            const base_z = std.mem.readInt(i32, key[8..12], .big) * side;
-            for (0..@intCast(side * side)) |offset| {
-                candidates[pending] = .{ .world = world, .x = base_x + @as(i32, @intCast(offset % @as(usize, @intCast(side)))), .z = base_z + @as(i32, @intCast(offset / @as(usize, @intCast(side)))), .minimum = dimension.minimumSection(), .count = @intCast(dimension.sectionCount()) };
-                pending += 1;
-                if (pending == candidates.len) {
-                    partial += try self.keepStored(candidates[0..pending], summaries[0..pending], index);
-                    pending = 0;
-                }
-            }
-        }
-        if (pending != 0) partial += try self.keepStored(candidates[0..pending], summaries[0..pending], index);
-        return partial;
-    }
-
-    /// Returns how many candidates had only some of their sections stored.
-    fn keepStored(self: *Import, candidates: []const chunks.classification.Column, summaries: []chunks.classification.ColumnSummary, index: *const chunks.classification.Index) !usize {
-        assert(candidates.len == summaries.len);
-        try self.chunks.summarize(candidates, summaries, index.properties, index.selected);
-        var partial: usize = 0;
-        for (candidates, summaries) |candidate, summary| {
-            const all: u32 = @truncate((@as(u64, 1) << @intCast(candidate.count)) - 1);
-            // A section is stored only once classified. An unclassified absent section is not
-            // yet marked missing, which once admitted columns the import never wrote.
-            if (summary.known & all == 0) continue;
-            if (summary.missing & all != 0 or summary.known & all != all) {
-                partial += 1;
-                continue;
-            }
-            try self.columns.put(self.allocator, .{ .world = candidate.world, .x = candidate.x, .z = candidate.z }, {});
-        }
-        return partial;
     }
 
     /// The server's own way: each storage tile is prepared once, in row order, and the frames of
