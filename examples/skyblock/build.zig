@@ -85,13 +85,6 @@ pub fn build(b: *std.Build) void {
     for (module.import_table.keys(), module.import_table.values()) |name, dependency|
         island_module.addImport(name, dependency);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = island_module })).step);
-    const pipeline_module = b.createModule(.{ .root_source_file = b.path("src/pipeline_bench.zig"), .target = target, .optimize = optimize });
-    for (module.import_table.keys(), module.import_table.values()) |name, dependency|
-        pipeline_module.addImport(name, dependency);
-    const pipeline_bench = b.addTest(.{ .filters = &.{"operation counts"}, .root_module = pipeline_module });
-    const run_pipeline = std.Build.Step.Run.create(b, "worker pipeline operations");
-    run_pipeline.addArtifactArg(pipeline_bench);
-    b.step("bench-pipeline", "Count worker pause requests before waiting without threads or timing").dependOn(&run_pipeline.step);
     const chat_module = b.createModule(.{ .root_source_file = b.path("src/global_chat_test.zig"), .target = target, .optimize = optimize });
     for (module.import_table.keys(), module.import_table.values()) |name, dependency|
         chat_module.addImport(name, dependency);

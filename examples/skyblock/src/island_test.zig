@@ -15,9 +15,7 @@ const chunk_delivery = @import("terrain").delivery_cache;
 const game_data = @import("game_data");
 const chunks = @import("chunks");
 
-const PauseCounts = struct { requested: usize, waits: usize };
-
-fn pauseCounts(count: usize) !PauseCounts {
+fn pauseCounts(count: usize) !usize {
     const Probe = struct {
         threaded: std.Io.Threaded,
         vtable: std.Io.VTable,
@@ -68,24 +66,12 @@ fn pauseCounts(count: usize) !PauseCounts {
         try std.testing.expect(worker.background_mode.load(.acquire) == .paused);
         try std.testing.expect(worker.background_parked.isSet() and worker.done.isSet());
     }
-    return .{ .requested = probe.requested_at_first_wait, .waits = probe.waits };
-}
-
-pub fn benchmarkPause() !void {
-    var buffer: [1024]u8 = undefined;
-    var output = std.Io.File.stdout().writer(std.testing.io, &buffer);
-    try output.interface.writeAll("workers | pause requests before first wait | pause waits\n");
-    for ([_]usize{ 1, 2, 4 }) |count| {
-        const measured = try pauseCounts(count);
-        try output.interface.print("{d:7} | {d:32} | {d}\n", .{ count, measured.requested, measured.waits });
-    }
-    try output.interface.flush();
+    return probe.requested_at_first_wait;
 }
 
 test "all background workers receive their pause before waiting for any acknowledgment" {
     for ([_]usize{ 1, 2, 4 }) |count| {
-        const measured = try pauseCounts(count);
-        try std.testing.expectEqual(count, measured.requested);
+        try std.testing.expectEqual(count, try pauseCounts(count));
     }
 }
 
