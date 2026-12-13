@@ -201,13 +201,6 @@ fn itemPhysicsProbe(output: *std.Io.Writer) !void {
     }
 }
 
-pub fn benchmarkItemPhysics() !void {
-    var buffer: [1024]u8 = undefined;
-    var output = std.Io.File.stdout().writer(std.testing.io, &buffer);
-    try itemPhysicsProbe(&output.interface);
-    try output.interface.flush();
-}
-
 test "item physics reads its blocks once and keeps collision resolution" {
     var buffer: [256]u8 = undefined;
     var output = std.Io.Writer.Discarding.init(&buffer);
@@ -389,69 +382,6 @@ test "items read by id see earlier writes, moves and retirement" {
         const replacement = try dropped.create(world, .{ 32, 65, 0 }, @splat(0), stack);
         try std.testing.expectEqualSlices(entities.Id, &.{replacement}, found[0..try inColumn(dropped, world, 2, &found)]);
     }
-}
-
-pub fn benchmarkItemPhysicsWindow() !void {
-    const Source = struct {
-        generated: usize = 0,
-        fn read(self: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
-            for (batch.requests) |*request| {
-                self.generated += 1;
-                if (request.section.y == 4) {
-                    request.output[0] = 1;
-                    for (0..4096) |at| std.mem.writeInt(u16, request.output[1 + at * 2 ..][0..2], if (at < 256) game_data.registry.block_stone_default_state else 0, .little);
-                    request.result = 8193;
-                } else request.result = chunks.uniform(if (request.section.y < 4) game_data.registry.block_stone_default_state else 0, request.output);
-            }
-        }
-    };
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/physics", .{temporary.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-    defer store.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 128 });
-    defer registry.deinit();
-    const terrain = try chunks.Chunks.init(arena.allocator(), io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 64, .cache_groups = 2 }, .{
-        .metrics = &registry,
-        .storage = try store.openSpace(chunks.Chunks.id),
-        .record_workspaces = try persistent_records.Workspaces.init(arena.allocator(), io, .{}),
-    });
-    var source: Source = .{};
-    terrain.setSource(chunks.Source.init(&source, Source.read));
-    const physics = try test_levels.itemPhysics(arena.allocator(), try vanilla_content.blocks(arena.allocator()), terrain, try test_levels.testWorlds(arena.allocator(), try store.openSpace("worlds")));
-    const level = physics.level(0);
-    const body: entities.State = .{ .uuid = 1, .kind = 1, .world = 0, .position = .{ 15.875, 65, 8 }, .velocity = .{ 0.1, 0, 0.1 } };
-    // The first step copies the four sections about the item; every step after finds them copied.
-    _ = try physics.step(&level, 1, 1, body, true, false);
-    var buffer: [1024]u8 = undefined;
-    var output = std.Io.File.stdout().writer(io, &buffer);
-    try output.interface.writeAll("moving items | section acquisitions | acquisition batches | storage reads\n");
-    for ([_]usize{ 1, 64, 1024 }) |count| {
-        const before = terrain.cache.metrics.acquired.value();
-        const batches = terrain.cache.metrics.batches.value();
-        const reads = terrain.cache.metrics.reads.value();
-        const generated = source.generated;
-        for (0..count) |at| {
-            const result = try physics.step(&level, @intCast(at + 1), 1, body, true, false);
-            try std.testing.expect(result.ground.on);
-            try std.testing.expectApproxEqAbs(@as(f64, 15.975), result.body.position[0], 0.000001);
-            try std.testing.expectApproxEqAbs(@as(f64, 65), result.body.position[1], 0.000001);
-        }
-        try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-        try std.testing.expectEqual(reads, terrain.cache.metrics.reads.value());
-        try std.testing.expectEqual(generated, source.generated);
-        const acquired = terrain.cache.metrics.acquired.value() - before;
-        const calls = terrain.cache.metrics.batches.value() - batches;
-        try std.testing.expectEqual(@as(u64, 0), acquired);
-        try std.testing.expectEqual(@as(u64, 0), calls);
-        try output.interface.print("{d:12} | {d:20} | {d:19} | 0\n", .{ count, acquired, calls });
-    }
-    try output.interface.flush();
 }
 
 fn nearbyMask(query: Players.Nearby) usize {
