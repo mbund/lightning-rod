@@ -1904,10 +1904,6 @@ pub fn localIndex(pos: Position) u12 {
     return @intCast(@mod(pos.y, 16) * 256 + @mod(pos.z, 16) * 16 + @mod(pos.x, 16));
 }
 
-pub fn decodeKey(key: *const [16]u8) Section {
-    return .{ .world = std.mem.readInt(u32, key[0..4], .big), .x = std.mem.readInt(i32, key[4..8], .big), .z = std.mem.readInt(i32, key[8..12], .big), .y = std.mem.readInt(i32, key[12..16], .big) };
-}
-
 pub fn encodeKey(section: Section) [16]u8 {
     var key: [16]u8 = undefined;
     std.mem.writeInt(u32, key[0..4], section.world, .big);
