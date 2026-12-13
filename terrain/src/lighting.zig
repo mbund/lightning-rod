@@ -165,11 +165,6 @@ pub const Workspace = struct {
         @memset(&self.copied, false);
     }
 
-    /// Snapshots are borrowed until the next prepare. Lighting is not computed here.
-    pub fn prepareInputs(self: *Workspace, terrain: *chunks.Chunks, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, player: usize) !bool {
-        return self.prepareInputsMode(terrain, world, x, z, dimension, .{ .player = player }, .window);
-    }
-
     /// What of the window is read: all of it, for a solve, or the column at x, z and those around
     /// it, for a frame made from light kept elsewhere.
     pub const Extent = enum { window, around };
@@ -2254,7 +2249,7 @@ const LightingWorker = struct {
                     fixture.terrain.ready().reset();
                     const complete = switch (command.mode) {
                         .snapshot => try fixture.service.tiles.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
-                        .selected => try fixture.service.tiles.prepareInputs(fixture.terrain, command.world, command.x, 0, dimension, 0),
+                        .selected => try fixture.service.tiles.prepareInputsMode(fixture.terrain, command.world, command.x, 0, dimension, .{ .player = 0 }, .window),
                         .delivery => switch (try fixture.service.prepareDelivery(command.world, command.x, 0, dimension)) {
                             .ready => fixture.service.validateDelivery(),
                             .reading, .missing => return error.NoKeptFrame,
