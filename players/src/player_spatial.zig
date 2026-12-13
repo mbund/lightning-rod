@@ -368,30 +368,6 @@ test "queries clip safely at coordinate limits and support an empty index" {
     try std.testing.expectEqual(null, query.next());
 }
 
-pub fn benchmark() !void {
-    const io = std.testing.io;
-    var buffer: [2048]u8 = undefined;
-    var output = std.Io.File.stdout().writer(io, &buffer);
-    for ([_]usize{ 32, 256, 1024, 4096 }) |count| {
-        var index = try Index.init(std.testing.allocator, count);
-        defer index.deinit(std.testing.allocator);
-        for (0..count) |slot| index.update(slot, .{ .world = 0, .x = 7, .z = 0 });
-        const before = index.revision;
-        for (0..count) |slot| index.update(slot, .{ .world = 0, .x = 8, .z = 0 });
-        try std.testing.expectEqual(count, index.revision - before);
-        var query = index.query(.{ .world = 0, .x = 7, .z = 0 }, 0);
-        try std.testing.expectEqual(null, query.next());
-        query = index.query(.{ .world = 0, .x = 8, .z = 0 }, 0);
-        var found: usize = 0;
-        while (query.next()) |_| found += 1;
-        try std.testing.expectEqual(count, found);
-        try output.interface.print("spatial clustered_players={d} member_updates={d} shifted_indices=0\n", .{ count, index.revision - before });
-    }
-    const streaming = try streamingGrids();
-    try output.interface.print("spatial separated_players=32 horizon_radius=32 queries=4128 small_cell_visits={d} horizon_cell_visits={d}\n", .{ streaming[0], streaming[1] });
-    try output.interface.flush();
-}
-
 test "streaming grids preserve exhaustive audiences across horizon boundaries" {
     _ = try streamingGrids();
 }

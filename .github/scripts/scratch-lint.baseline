@@ -94,7 +94,6 @@ occlusion/src/section_hull.zig	var states: [4096]u16 = undefined;
 occlusion/src/section_visibility_world.zig	var bytes: [8193]u8 = undefined;
 occlusion/src/section_visibility_world.zig	var states: [4096]u16 = undefined;
 occlusion/src/section_visibility.zig	var reached: [4096]bool = undefined;
-players/src/player_spatial.zig	var buffer: [2048]u8 = undefined;
 players/src/player_spatial.zig	var members: [257]usize = undefined;
 players/src/player_spatial.zig	var positions: [257]Index.Position = undefined;
 players/src/players.zig	var component: [256]u8 = undefined;
