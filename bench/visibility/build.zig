@@ -15,11 +15,6 @@ pub fn build(b: *std.Build) void {
     root.addImport("occlusion", occlusion);
     for ([_][]const u8{ "oracle", "topology" }) |name| root.addAnonymousImport(name, .{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})) });
     const executable = b.addExecutable(.{ .name = "visibility-bench", .root_module = root });
-    const incremental_executable = b.addExecutable(.{ .name = "visibility-incremental-bench", .root_module = b.createModule(.{ .root_source_file = b.path("src/visibility_incremental_bench.zig"), .target = target, .optimize = optimize }) });
-    for (root.import_table.keys(), root.import_table.values()) |name, dependency| incremental_executable.root_module.addImport(name, dependency);
-    const incremental_run = b.addRunArtifact(incremental_executable);
-    incremental_run.addPassthruArgs();
-    b.step("incremental", "Measure cached visibility against fresh proofs").dependOn(&incremental_run.step);
     b.installArtifact(executable);
     const run = b.addRunArtifact(executable);
     run.addPassthruArgs();
