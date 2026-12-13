@@ -39,27 +39,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&lighting_bench_run.step);
     const lighting_load_module = b.createModule(.{ .root_source_file = b.path("src/lighting_load.zig"), .target = target, .optimize = optimize });
     for (lighting_bench_module.import_table.keys(), lighting_bench_module.import_table.values()) |name, dependency| lighting_load_module.addImport(name, dependency);
-    const movement_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"streaming movement"} }));
-    b.step("test-streaming-movement", "Verify moving observers while chunk delivery catches up").dependOn(&movement_tests.step);
-    test_step.dependOn(&movement_tests.step);
-    const view_distance_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"view distance it asks for"} }));
-    b.step("test-streaming-view-distance", "Verify streams send each player its own view distance").dependOn(&view_distance_tests.step);
-    test_step.dependOn(&view_distance_tests.step);
-    const cold_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"cold lighting streams"} }));
-    b.step("test-streaming-cold", "Verify cold lighting progress with separated observers and constrained caches").dependOn(&cold_tests.step);
-    test_step.dependOn(&cold_tests.step);
-    const edit_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"edited light"} }));
-    b.step("test-streaming-edits", "Verify light updates after block edits against a client model").dependOn(&edit_tests.step);
-    test_step.dependOn(&edit_tests.step);
-    const large_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"a column larger than a page"} }));
-    b.step("test-streaming-large", "Verify a column past a page reaches its player").dependOn(&large_tests.step);
-    test_step.dependOn(&large_tests.step);
-    const truth_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"a column within reach"} }));
-    b.step("test-streaming-truth", "Verify a column within reach carries its true blocks").dependOn(&truth_tests.step);
-    test_step.dependOn(&truth_tests.step);
-    const falling_tests = b.addRunArtifact(b.addTest(.{ .root_module = lighting_load_module, .filters = &.{"a player falling through"} }));
-    b.step("test-streaming-falling", "Verify a falling player holds every section around its eyes").dependOn(&falling_tests.step);
-    test_step.dependOn(&falling_tests.step);
+    // The streaming tests over a client model, apart from the tests of the files they import.
+    const streaming_tests = b.addTest(.{ .root_module = lighting_load_module, .filters = if (filter) |value| &.{value} else &.{ "cold lighting streams", "edited light", "a column larger than a page", "a column within reach", "a player falling through", "streaming movement", "view distance it asks for" } });
+    test_step.dependOn(&b.addRunArtifact(streaming_tests).step);
     const benchmark_lighting = b.step("bench-lighting", "Measure deterministic lighting pipeline operation counts");
     benchmark_lighting.dependOn(&lighting_bench_run.step);
 }

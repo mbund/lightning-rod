@@ -124,7 +124,6 @@ terrain/src/chunk_encoding.zig	var path_buffer: [256]u8 = undefined;
 terrain/src/chunk_encoding.zig	var scratch: [256]u8 = undefined;
 terrain/src/chunk_encoding.zig	var short: [640]u8 = undefined;
 terrain/src/chunk_encoding.zig	var states: [258]i32 = undefined;
-terrain/src/lighting_load.zig	var buffer: [256]u8 = undefined;
 terrain/src/lighting_load.zig	var path: [256]u8 = undefined;
 terrain/src/lighting_load.zig	var path_buffer: [256]u8 = undefined;
 terrain/src/lighting.zig	var after: [2048]u8 = undefined;

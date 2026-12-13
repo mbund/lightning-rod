@@ -115,12 +115,6 @@ const Sink = struct {
     }
 };
 
-test "cold lighting streams progress across separated player groups" {
-    var buffer: [256]u8 = undefined;
-    var output: std.Io.Writer.Discarding = .init(&buffer);
-    try lightingLoad(.{ .players = 8, .spread = true, .sections = 24 }, &output.writer);
-}
-
 test "cold lighting streams do not block a ready player behind a paused generator" {
     // The solver holds two windows of these one-section worlds, so one waiting on the paused
     // generator leaves room for the other.
@@ -210,13 +204,11 @@ test "cold lighting streams do not block a ready player behind a paused generato
     }
 }
 
-const LightingLoad = struct { players: usize, spread: bool, sections: u16 };
-
-fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
+test "cold lighting streams progress across separated player groups" {
     const io = std.testing.io;
-    const count = scenario.players;
-    const spread = scenario.spread;
-    const section_count = scenario.sections;
+    // Four groups of two players, 256 blocks apart.
+    const count = 8;
+    const groups = 4;
     var directory = std.testing.tmpDir(.{});
     defer directory.cleanup();
     var path_buffer: [256]u8 = undefined;
@@ -225,13 +217,13 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
     defer arena.deinit();
     var bounded = std.testing.FailingAllocator.init(arena.allocator(), .{});
     const allocator = bounded.allocator();
-    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256, .detailed_timers = true });
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
     const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
-    const world = try dimensions.create(.{ .name = "test:lighting", .dimension = .{ .name = "test:dimension", .minimum_section = if (section_count == 1) 4 else -4, .section_count = section_count, .skylight = true } });
+    const world = try dimensions.create(.{ .name = "test:lighting", .dimension = .{ .name = "test:dimension", .minimum_section = -4, .section_count = 24, .skylight = true } });
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
@@ -243,7 +235,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     const player_records = try allocator.alloc(Players.Player, count);
     for (player_records, 0..) |*player, index| {
-        const group = if (spread) index % 4 else 0;
+        const group = index % groups;
         player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = @as(f64, @floatFromInt(group * 256)), .y = 65, .z = 0 }, .protocol = catalog.values[index % catalog.values.len].number };
         service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
     }
@@ -263,10 +255,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
     defer background.stop();
     bounded.fail_index = bounded.alloc_index;
     bounded.resize_fail_index = bounded.resize_index;
-    const started = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
     var passes: usize = 0;
-    var packet_count: usize = 0;
-    var deliveries: usize = 0;
     for (0..2) |phase| {
         if (phase != 0) {
             for (player_records) |*player| player.position.x += 16;
@@ -276,7 +265,6 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
         for (0..1024) |_| {
             passes += 1;
             service.beginTick();
-            const groups = if (spread) @min(count, 4) else 1;
             for (0..groups) |group| try terrain.setBlock(world, .{ .x = @intCast(group * 256 + 8), .y = 72, .z = 8 }, if (passes % 2 == 0) 0 else @intCast(game_data.registry.block_glowstone_default_state));
             streaming.endTick(true);
             blocks.endTick(true);
@@ -287,11 +275,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
                 while (try terrain.generation.processOne(io)) {}
                 try terrain.poll();
                 var output_batch = service.outputBatch();
-                while (output_batch.next()) |packet| {
-                    streaming.clientsTook(packet);
-                    packet_count += 1;
-                    deliveries += packet.recipients.len;
-                }
+                while (output_batch.next()) |packet| streaming.clientsTook(packet);
                 try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
             }
             complete = true;
@@ -302,7 +286,7 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
             if (complete) break;
         }
         if (!complete) {
-            std.debug.print("stream stalled players={d} spread={} sections={d} phase={d} cursor={d} queued={d} copied={d} decoded={d}\n", .{ count, spread, section_count, phase, streaming.streams[0].cursor, terrain.generation.queued_count, std.mem.count(bool, &streaming.deps.lighting.tiles.copied, &.{true}), streaming.deps.lighting.tiles.work.decoded_sections });
+            std.debug.print("stream stalled phase={d} cursor={d} queued={d} copied={d} decoded={d}\n", .{ phase, streaming.streams[0].cursor, terrain.generation.queued_count, std.mem.count(bool, &streaming.deps.lighting.tiles.copied, &.{true}), streaming.deps.lighting.tiles.work.decoded_sections });
             return error.LightingStreamStalled;
         }
     }
@@ -317,20 +301,12 @@ fn lightingLoad(scenario: LightingLoad, output: *std.Io.Writer) !void {
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
         var output_batch = service.outputBatch();
-        while (output_batch.next()) |packet| {
-            streaming.clientsTook(packet);
-            packet_count += 1;
-            deliveries += packet.recipients.len;
-        }
+        while (output_batch.next()) |packet| streaming.clientsTook(packet);
         settled = streaming.lightSettled();
         if (settled) break;
     }
     try std.testing.expect(settled);
     try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-    const elapsed = std.Io.Clock.now(.cpu_thread, io).nanoseconds - started;
-    const work = streaming.deps.lighting.tiles.work;
-    try output.print("{d:>7} {s:<9} {d:>8} {d:>6} {d:>7} {d:>10} {d:>8} {d:>7} {d:>8} {d:>6.2}\n", .{ count, if (spread) "spread" else "clustered", section_count, passes, packet_count, deliveries, work.relights, work.decoded_sections, work.retained_columns, @as(f64, @floatFromInt(elapsed)) / 1_000_000 });
-    try output.flush();
 }
 
 /// What one client holds for a column, by layer and light section. Section zero is the
