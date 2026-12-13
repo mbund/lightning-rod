@@ -25,11 +25,10 @@ pub const HeldItems = struct {
     };
 
     deps: Dependencies,
-    scratch: std.heap.FixedBufferAllocator,
 
     pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*HeldItems {
         const self = try allocator.create(HeldItems);
-        self.* = .{ .deps = deps, .scratch = .init(try allocator.alloc(u8, 1024)) };
+        self.* = .{ .deps = deps };
         return self;
     }
 
@@ -48,13 +47,10 @@ pub const HeldItems = struct {
         const at = self.slot(player, hand);
         const held = try self.deps.inventories.get(at);
         const stack = held.stack orelse return;
-        self.scratch.reset();
         const worn = try self.deps.durability.wear(stack, .{
             .amount = amount,
             .slot = if (hand == .off) 1 else 0,
-            .actor = player,
             .random = self.deps.levels.stdRandom(),
-            .scratch = &self.scratch,
         });
         if (std.meta.eql(worn, held.stack)) return;
         const committed = try self.deps.inventories.set(at, held.revision, worn);

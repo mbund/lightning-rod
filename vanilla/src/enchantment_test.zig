@@ -29,8 +29,6 @@ test "unbreaking follows vanilla tool and armor probabilities without runtime al
     defer context.deinit();
     const fixture = context.fixture;
     const durability = try Durability.init(sealed.allocator(), .{ .items = fixture.items, .inventories = fixture.ownership, .enchantments = fixture.definitions.enchantments });
-    var scratch_bytes: [1024]u8 = undefined;
-    var scratch: std.heap.FixedBufferAllocator = .init(&scratch_bytes);
     const cases = [_]struct { name: []const u8, slot: u3 }{
         .{ .name = "minecraft:iron_pickaxe", .slot = 0 },
         .{ .name = "minecraft:iron_chestplate", .slot = 3 },
@@ -47,11 +45,10 @@ test "unbreaking follows vanilla tool and armor probabilities without runtime al
         var prevented: usize = 0;
         for (0..1000) |_| {
             const expected = oracle.random().float(f32) < probability;
-            const worn = (try durability.wear(stack, .{ .amount = 1, .slot = case.slot, .actor = &fixture.players.records[0], .random = random.random(), .scratch = &scratch })).?;
+            const worn = (try durability.wear(stack, .{ .amount = 1, .slot = case.slot, .random = random.random() })).?;
             const unchanged = inventories.Stack.sameItem(stack, worn);
             try std.testing.expectEqual(expected, unchanged);
             prevented += @intFromBool(unchanged);
-            try std.testing.expectEqual(@as(usize, 0), scratch.end_index);
         }
         try std.testing.expect(prevented > 100 and prevented < 900);
     };
@@ -122,51 +119,26 @@ test "fall damage combines armor protection caps it and excludes unrelated sourc
     try std.testing.expectEqual(@as(f32, 20), state.health);
 }
 
-const Custom = struct {
-    calls: usize = 0,
-    const Parameters = struct { player: u128, amount: f32, label: []const u8 };
-    fn apply(self: *Custom, parameters: *const Parameters, context: *const effects.Context) !f32 {
-        try std.testing.expectEqualStrings("owned", parameters.label);
-        try std.testing.expectEqual(@as(u32, 3), context.level);
-        try std.testing.expectEqual(@as(usize, 7), context.scratch.end_index);
-        _ = try context.scratch.allocator().alloc(u8, 32);
-        self.calls += 1;
-        return if (context.player == parameters.player) parameters.amount else context.input;
-    }
-};
-
-test "custom enchantments own callback parameters restore scratch and roll back invalid effects" {
+test "an invalid enchantment effect rolls back the whole registration" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var context = try Test.init(arena.allocator());
     defer context.deinit();
     const fixture = context.fixture;
-    var owner: Custom = .{};
-    var label = "owned".*;
-    const binding = try effects.Handler(Custom, Custom.Parameters, Custom.apply).define(arena.allocator(), &owner, .{ .player = 1, .amount = 17.5, .label = &label });
     try fixture.definitions.enchantments.addEnchantments(&.{.{
-        .name = "test:custom",
-        .description = "Custom Enchantment",
+        .name = "test:sturdy",
+        .description = "Sturdy",
         .supported_items = &.{"minecraft:iron_pickaxe"},
         .maximum_level = 3,
-        .effects = .{ .slots = .{ .mainhand = true }, .item_damage = &.{.{ .custom = binding }} },
+        .effects = .{ .slots = .{ .mainhand = true }, .item_damage = &.{.{ .set = .{ .constant = 17.5 } }} },
     }});
-    @memset(&label, 'x');
-    const stack = try context.item("minecraft:iron_pickaxe", &.{.{ .name = "test:custom", .level = 3 }});
+    const stack = try context.item("minecraft:iron_pickaxe", &.{.{ .name = "test:sturdy", .level = 3 }});
     const pinned = try fixture.items.acquire(stack);
     defer pinned.release();
-    var bytes: [1024]u8 = undefined;
-    var scratch: std.heap.FixedBufferAllocator = .init(&bytes);
-    _ = try scratch.allocator().alloc(u8, 7);
     var random = std.Random.Xoshiro256.init(0);
-    var request: effects.Request = .{ .item = pinned.view, .slot = 0, .amount = 2, .channel = .item_damage, .random = random.random(), .scratch = &scratch, .player = 1 };
+    const request: effects.Request = .{ .item = pinned.view, .slot = 0, .amount = 2, .channel = .item_damage, .random = random.random() };
     try std.testing.expectEqual(@as(f32, 17.5), try fixture.definitions.enchantments.effects.modifyFloat(request));
-    try std.testing.expectEqual(@as(usize, 7), scratch.end_index);
-    request.player = 2;
-    try std.testing.expectEqual(@as(f32, 2), try fixture.definitions.enchantments.effects.modifyFloat(request));
-    try std.testing.expectEqual(@as(usize, 2), owner.calls);
-    try std.testing.expectError(error.InvalidEnchantmentValue, fixture.definitions.enchantments.addDefinitions(.{ .effects = &.{.{ .name = "test:custom", .definition = .{ .slots = .{ .mainhand = true }, .item_damage = &.{.{ .set = .{ .constant = std.math.nan(f32) } }} } }} }));
-    request.player = 1;
+    try std.testing.expectError(error.InvalidEnchantmentValue, fixture.definitions.enchantments.addDefinitions(.{ .effects = &.{.{ .name = "test:sturdy", .definition = .{ .slots = .{ .mainhand = true }, .item_damage = &.{.{ .set = .{ .constant = std.math.nan(f32) } }} } }} }));
     try std.testing.expectEqual(@as(f32, 17.5), try fixture.definitions.enchantments.effects.modifyFloat(request));
 }
 
@@ -380,18 +352,14 @@ test "vanilla's weapon enchantments shape a hit by the target's type" {
     var context = try Test.init(arena.allocator());
     defer context.deinit();
     const fixture = context.fixture;
-    var scratch_bytes: [4096]u8 = undefined;
-    var scratch: std.heap.FixedBufferAllocator = .init(&scratch_bytes);
     var random: std.Random.DefaultPrng = .init(1);
     const attack = try attack_effects.Attack.start(.{
         .effects = &fixture.definitions.enchantments.effects,
         .item_tags = &fixture.items.deps.definitions.tags,
         .registries = &fixture.definitions.client.client,
         .damage_type = "minecraft:player_attack",
-        .attacker = &fixture.players.records[0],
         .direct_type = @intCast(game_data.registry.entityId("minecraft:player").?),
         .random = random.random(),
-        .scratch = &scratch,
     });
     const cow: u32 = @intCast(game_data.registry.entityId("minecraft:cow").?);
     const zombie: u32 = @intCast(game_data.registry.entityId("minecraft:zombie").?);
@@ -440,18 +408,14 @@ test "armor and its toughness take a player's hurt, wear for it, and Breach pier
     // Breach IV takes 60% of the armor's effectiveness away.
     damage.living[0].invulnerable_time = 0;
     state.health = 20;
-    var scratch_bytes: [4096]u8 = undefined;
-    var scratch: std.heap.FixedBufferAllocator = .init(&scratch_bytes);
     var random: std.Random.DefaultPrng = .init(1);
     const attack = try attack_effects.Attack.start(.{
         .effects = &fixture.definitions.enchantments.effects,
         .item_tags = &fixture.items.deps.definitions.tags,
         .registries = &fixture.definitions.client.client,
         .damage_type = "minecraft:player_attack",
-        .attacker = &fixture.players.records[1],
         .direct_type = @intCast(game_data.registry.entityId("minecraft:player").?),
         .random = random.random(),
-        .scratch = &scratch,
     });
     const mace = try fixture.items.acquire(try context.item("minecraft:mace", &.{.{ .name = "minecraft:breach", .level = 4 }}));
     defer mace.release();

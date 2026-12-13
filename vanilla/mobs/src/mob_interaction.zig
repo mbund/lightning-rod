@@ -58,7 +58,6 @@ pub const MobInteraction = struct {
     sound_seeds: std.Random.DefaultPrng,
     /// The random tools wear by, as the level's would draw for unbreaking.
     random: std.Random.DefaultPrng,
-    scratch: std.heap.FixedBufferAllocator,
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*MobInteraction {
         const self = try allocator.create(MobInteraction);
@@ -67,7 +66,6 @@ pub const MobInteraction = struct {
             .effects = try .init(allocator, deps.players),
             .sound_seeds = .init(0x696e7465726163),
             .random = .init(0x7368656172),
-            .scratch = .init(try allocator.alloc(u8, 16 * 1024)),
         };
         try deps.input.on(.interact, self, .{ onUse, onUseModern });
         inline for (protocols.implementations) |Version| {
@@ -237,8 +235,7 @@ pub const MobInteraction = struct {
         const held_slot = self.heldSlot(slot, hand);
         const held = try self.deps.inventories.get(held_slot);
         const stack = held.stack orelse return;
-        self.scratch.reset();
-        const worn = try self.deps.durability.wear(stack, .{ .amount = 1, .slot = if (hand == .off) 1 else 0, .actor = player, .random = self.random.random(), .scratch = &self.scratch });
+        const worn = try self.deps.durability.wear(stack, .{ .amount = 1, .slot = if (hand == .off) 1 else 0, .random = self.random.random() });
         if (std.meta.eql(worn, held.stack)) return;
         const committed = try self.deps.inventories.set(held_slot, held.revision, worn);
         assert(committed);

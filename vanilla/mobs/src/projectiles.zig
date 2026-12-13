@@ -421,7 +421,6 @@ pub const Projectiles = struct {
     landed_at: u64 = 0,
     effects: world_effects.Effects,
     random: std.Random.DefaultPrng,
-    scratch: std.heap.FixedBufferAllocator,
     /// Block effects work in it.
     effects_work: block_effects.Scratch = .{},
     /// Entity.random, which block effects draw from: one for all projectiles, as the rest of
@@ -490,7 +489,6 @@ pub const Projectiles = struct {
             .moved = try .initEmpty(allocator, players),
             .effects = try .init(allocator, deps.players),
             .random = .init(configuration.seed),
-            .scratch = .init(try allocator.alloc(u8, 16 * 1024)),
             .entity_types = .{ try entityType("minecraft:arrow"), try entityType("minecraft:spectral_arrow"), try entityType("minecraft:trident") },
             .player_type = try entityType("minecraft:player"),
             .watery = try wetStates(allocator),
@@ -2129,18 +2127,14 @@ pub const Projectiles = struct {
         const weapon = (try self.deps.inventories.get(.{ .owner = projectile.uuid, .index = 1 })).stack orelse return error.Corrupt;
         const pinned = try self.deps.items.acquire(weapon);
         defer pinned.release();
-        self.scratch.reset();
         const attack = try attack_effects.Attack.start(.{
             .effects = &self.deps.enchantments.effects,
             .item_tags = &self.deps.items.deps.definitions.tags,
             .registries = &self.deps.client.client,
             .damage_type = if (projectile.kind == .trident) "minecraft:trident" else "minecraft:arrow",
-            .attacker = if (projectile.owner_mob == 0) &self.deps.players.records[projectile.owner] else null,
-            .location = if (projectile.owner_mob == 0) null else self.mobOwnerLocation(projectile),
             .direct_type = self.entity_types[@backingInt(projectile.kind)],
             .direct = false,
             .random = self.random.random(),
-            .scratch = &self.scratch,
         });
         return hook(&attack, pinned.view, target_type, amount);
     }
@@ -2200,13 +2194,6 @@ pub const Projectiles = struct {
         if (projectile.owner_mob == 0) return null;
         const mob = (self.deps.mobs.byId(projectile.owner_mob) catch return null) orelse return null;
         return if (mob.motion.world == projectile.world) mob else null;
-    }
-
-    /// Where the mob that shot a projectile is, for effects that read it, or the projectile where
-    /// the mob is gone.
-    fn mobOwnerLocation(self: *Projectiles, projectile: *const Projectile) enchantment_effects.Location {
-        const at = if (self.mobOwner(projectile)) |mob| mob.motion.position else projectile.position;
-        return .{ .world = projectile.world, .position = .{ .x = at[0], .y = at[1], .z = at[2] } };
     }
 
     /// ProjectileEntity.getOwner: the player who threw it, while in its world.

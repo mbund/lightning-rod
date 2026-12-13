@@ -45,8 +45,6 @@ const RecordWorkspaces = records.Workspaces;
 
 pub const smelting = @import("vanilla_crafting").smelting;
 pub const enchantment_effects = @import("vanilla_items").enchantment_effects;
-pub const placement_behavior = @import("vanilla_blocks").placement_behavior;
-pub const mining_behavior = @import("vanilla_blocks").mining_behavior;
 pub const fuel = @import("vanilla_crafting").fuel;
 pub const Datapacks = @import("vanilla_definitions").datapacks.Datapacks;
 pub const tags = @import("vanilla_content").content_tags;

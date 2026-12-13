@@ -7,7 +7,6 @@ const components = @import("item_components.zig");
 const data = @import("item_data.zig");
 const Items = @import("items.zig").Items;
 const EnchantmentRegistry = @import("enchantment_registry.zig").EnchantmentRegistry;
-const Players = @import("players").players.Players;
 
 const Integer = wire.TypedDataComponent.cases.value.max_stack_size.Payload;
 const Text = wire.TypedDataComponent.cases.value.custom_name.Payload;
@@ -122,9 +121,7 @@ pub const Durability = struct {
     pub const Wear = struct {
         amount: i32,
         slot: u3,
-        actor: *const Players.Player,
         random: std.Random,
-        scratch: *std.heap.FixedBufferAllocator,
     };
 
     pub fn wear(self: *Durability, stack: inventories.Stack, context: Wear) !?inventories.Stack {
@@ -144,10 +141,6 @@ pub const Durability = struct {
                 .amount = @floatFromInt(amount),
                 .channel = .item_damage,
                 .random = context.random,
-                .player = context.actor.uuid,
-                .actor = context.actor,
-                .location = .{ .world = context.actor.world, .position = context.actor.position },
-                .scratch = context.scratch,
                 .item_tags = &self.deps.items.deps.definitions.tags,
             });
             if (modified < 0.5) return stack;

@@ -246,7 +246,6 @@ pub const Mobs = struct {
     /// The projectiles, which mobs shoot, once they start.
     projectiles: ?*@import("projectiles.zig").Projectiles = null,
     /// Attacks' enchantment hooks: their scratch, and the random their effects draw from.
-    attack_scratch: std.heap.FixedBufferAllocator,
     attack_random: std.Random.DefaultPrng,
     /// What hears of mobs that go, as the vehicles they ride.
     release_listeners: [4]ReleaseListener = undefined,
@@ -347,7 +346,6 @@ pub const Mobs = struct {
             .present = try allocator.alloc(herd_state.Audience.Player, deps.players.records.len),
             .holders = undefined,
             .dirt_state = @intCast(game_data.registry.blockStateId("minecraft:dirt").?),
-            .attack_scratch = .init(try allocator.alloc(u8, 16 * 1024)),
             .attack_random = .init(config.seed ^ 0x61747461636b),
             .overlay = try .init(allocator, &deps.world_blocks.pool),
         };
@@ -1477,15 +1475,12 @@ pub const Mobs = struct {
             const stack = (try self.deps.inventories.get(.{ .owner = mob.entity.uuid, .index = @intCast(at) })).stack orelse continue;
             const pinned = try self.deps.items.acquire(stack);
             defer pinned.release();
-            self.attack_scratch.reset();
             protection = try self.deps.enchantment_registry.effects.modifyFloat(.{
                 .item = pinned.view,
                 .slot = @intCast(at),
                 .amount = protection,
                 .channel = .damage_protection,
                 .random = self.attackRandom(),
-                .location = .{ .world = mob.motion.world, .position = .{ .x = mob.motion.position[0], .y = mob.motion.position[1], .z = mob.motion.position[2] } },
-                .scratch = &self.attack_scratch,
                 .item_tags = &self.deps.items.deps.definitions.tags,
                 .damage_source = .{ .registry = registry, .id = type_id },
             });

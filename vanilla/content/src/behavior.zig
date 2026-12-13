@@ -10,20 +10,6 @@ pub fn Binding(comptime Context: type, comptime Result: type) type {
             call: *const fn (*anyopaque, *const Context) anyerror!Result,
             copy: *const fn (*anyopaque, std.mem.Allocator) anyerror!Self,
         };
-        pub const Selection = union(enum) {
-            inherit,
-            declarative,
-            custom: Self,
-
-            pub fn resolve(self: *const @This(), previous: ?*const Self) ?*const Self {
-                return switch (self.*) {
-                    .inherit => previous,
-                    .declarative => null,
-                    .custom => |*binding| binding,
-                };
-            }
-        };
-
         pub fn call(self: Self, context: *const Context) !Result {
             return self.vtable.call(self.context, context);
         }

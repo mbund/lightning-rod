@@ -52,7 +52,6 @@ pub const Ranged = struct {
     deps: Dependencies,
     effects: world_effects.Effects,
     random: std.Random.DefaultPrng,
-    scratch: std.heap.FixedBufferAllocator,
     bow: u32,
     trident: u32,
     arrow: u32,
@@ -64,7 +63,6 @@ pub const Ranged = struct {
             .deps = deps,
             .effects = try .init(allocator, deps.players),
             .random = .init(configuration.seed),
-            .scratch = .init(try allocator.alloc(u8, 16 * 1024)),
             .bow = try item("minecraft:bow"),
             .trident = try item("minecraft:trident"),
             .arrow = try item("minecraft:arrow"),
@@ -174,8 +172,7 @@ pub const Ranged = struct {
         const riptide = try self.modify(stack, .trident_spin_attack_strength, 0);
         if (riptide > 0) return self.launchHolder(slot, use_, riptide);
         // hurtWithoutBreaking, then the thrown trident takes the stack.
-        self.scratch.reset();
-        const worn = if (creative) stack else (try self.deps.durability.wear(stack, .{ .amount = 1, .slot = if (use_.hand == .off) 1 else 0, .actor = player, .random = self.random.random(), .scratch = &self.scratch })) orelse return;
+        const worn = if (creative) stack else (try self.deps.durability.wear(stack, .{ .amount = 1, .slot = if (use_.hand == .off) 1 else 0, .random = self.random.random() })) orelse return;
         const loyalty = try self.modify(stack, .trident_return_acceleration, 0);
         const pinned = try self.deps.items.acquire(stack);
         const foil = pinned.view.value(.enchantments) != null;
@@ -242,16 +239,14 @@ pub const Ranged = struct {
     fn ammoUse(self: *Ranged, weapon: inventories.Stack, ammo_kind: u32) !i32 {
         const pinned = try self.deps.items.acquire(weapon);
         defer pinned.release();
-        self.scratch.reset();
-        const value = try self.deps.enchantments.effects.modifyFloat(.{ .item = pinned.view, .slot = 0, .any_slot = true, .amount = 1, .channel = .ammo_use, .random = self.random.random(), .scratch = &self.scratch, .item_tags = &self.deps.items.deps.definitions.tags, .tool = ammo_kind });
+        const value = try self.deps.enchantments.effects.modifyFloat(.{ .item = pinned.view, .slot = 0, .any_slot = true, .amount = 1, .channel = .ammo_use, .random = self.random.random(), .item_tags = &self.deps.items.deps.definitions.tags, .tool = ammo_kind });
         return @intFromFloat(@max(0, value));
     }
 
     fn modify(self: *Ranged, weapon: inventories.Stack, channel: enchantment_effects.Channel, amount: f32) !f32 {
         const pinned = try self.deps.items.acquire(weapon);
         defer pinned.release();
-        self.scratch.reset();
-        return self.deps.enchantments.effects.modifyFloat(.{ .item = pinned.view, .slot = 0, .any_slot = true, .amount = amount, .channel = channel, .random = self.random.random(), .scratch = &self.scratch, .item_tags = &self.deps.items.deps.definitions.tags });
+        return self.deps.enchantments.effects.modifyFloat(.{ .item = pinned.view, .slot = 0, .any_slot = true, .amount = amount, .channel = channel, .random = self.random.random(), .item_tags = &self.deps.items.deps.definitions.tags });
     }
 
     /// Flame: the ticks alight a projectile from the weapon starts with.
@@ -274,8 +269,7 @@ pub const Ranged = struct {
         const at = self.handSlot(slot, hand);
         const held = try self.deps.inventories.get(at);
         const stack = held.stack orelse return;
-        self.scratch.reset();
-        const worn = try self.deps.durability.wear(stack, .{ .amount = amount, .slot = if (hand == .off) 1 else 0, .actor = player, .random = self.random.random(), .scratch = &self.scratch });
+        const worn = try self.deps.durability.wear(stack, .{ .amount = amount, .slot = if (hand == .off) 1 else 0, .random = self.random.random() });
         if (std.meta.eql(worn, held.stack)) return;
         const committed = try self.deps.inventories.set(at, held.revision, worn);
         assert(committed);

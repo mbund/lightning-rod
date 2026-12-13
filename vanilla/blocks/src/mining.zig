@@ -48,7 +48,7 @@ pub const Mining = struct {
     pub const Registry = MiningRegistry;
     pub const id = "minecraft:mining";
 
-    pub const Configuration = struct { loot_scratch_bytes: usize = 64 * 1024 };
+    pub const Configuration = struct {};
 
     pub const Dependencies = struct {
         enchantments: *EnchantmentRegistry,
@@ -120,7 +120,6 @@ pub const Mining = struct {
     observer_checks: metrics.Counter,
     pair_checks: metrics.Counter,
     audience_checks: metrics.Counter,
-    loot_scratch: std.heap.FixedBufferAllocator,
     selections: bit_sets.Matrix,
     scratch: bit_sets.Matrix,
     targets: []sessions.Service.Target,
@@ -133,7 +132,7 @@ pub const Mining = struct {
         return allocate(allocator, configuration, deps);
     }
 
-    pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Mining {
+    pub fn allocate(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Mining {
         const self = try allocator.create(Mining);
         const states = try allocator.alloc(State, deps.players.records.len);
         @memset(states, .{});
@@ -163,7 +162,6 @@ pub const Mining = struct {
             .observer_checks = try deps.metrics.counter(.{ .name = "mining.replication.observers", .description = "Player snapshots examined for mining audience changes" }),
             .pair_checks = try deps.metrics.counter(.{ .name = "mining.replication.pairs", .description = "Pending mining recipient states examined" }),
             .audience_checks = try deps.metrics.counter(.{ .name = "mining.replication.audience", .description = "Spatial candidates examined for mining audience changes" }),
-            .loot_scratch = .init(try allocator.alloc(u8, configuration.loot_scratch_bytes)),
             .effects = try .init(allocator, deps.players),
             .fires = .{ state_names.block("minecraft:fire") orelse return error.UnknownBlock, state_names.block("minecraft:soul_fire") orelse return error.UnknownBlock },
         };
@@ -223,16 +221,8 @@ pub const Mining = struct {
             std.debug.panic("invalid server packet: {s}", .{@errorName(err)});
     }
 
-    fn evaluateBlock(self: *Mining, player: *const Players.Player, state: *State, block: u16, position: minecraft.BlockPosition, tool: ?inventories.Stack) !Registry.Result {
-        self.loot_scratch.reset();
-        var result = try self.deps.definitions.evaluateContext(self.deps.items, .{
-            .actor = player,
-            .world = player.world,
-            .position = position,
-            .state = block,
-            .tool = tool,
-            .tick = self.deps.players.ticks,
-        }, (try state.tool.resolve(self.deps.items, tool)).kind, &self.loot_scratch);
+    fn evaluateBlock(self: *Mining, player: *const Players.Player, state: *State, block: u16, tool: ?inventories.Stack) !Registry.Result {
+        var result = self.deps.definitions.evaluate(block, (try state.tool.resolve(self.deps.items, tool)).kind);
         const player_index = player.handle.?.index;
         if (result.speed > 1) result.speed += @floatCast(try self.deps.attributes.value(player_index, "minecraft:mining_efficiency"));
         // MobEffectUtil.hasDigSpeed: haste or conduit power, the stronger, quicken digging, and
@@ -296,7 +286,7 @@ pub const Mining = struct {
         if (block == 0 or block >= game_data.registry.block_state_to_block.len) return;
         const slot: inventories.Slot = .{ .owner = player.uuid, .index = 36 + @as(u16, status.selected_slot) };
         const held = try self.deps.inventories.get(slot);
-        const evaluation = try self.evaluateBlock(&player, state, block, position, held.stack);
+        const evaluation = try self.evaluateBlock(&player, state, block, held.stack);
         if (!evaluation.diggable or evaluation.hardness < 0) return;
         const delta = if (evaluation.hardness == 0) std.math.inf(f32) else evaluation.speed / evaluation.hardness / @as(f32, if (evaluation.harvest) 30 else 100) / @as(f32, if (player.on_ground) 1 else 5);
         const current_tick = players.ticks + 1;
@@ -335,7 +325,6 @@ pub const Mining = struct {
         const fire = std.mem.indexOfScalar(u16, &self.fires, game_data.registry.block_state_to_block[block]) != null;
         // BaseFireBlock.playerWillDestroy: the fire goes out with a sound everyone near hears.
         if (fire) self.effects.worldEvent(player.world, position, 1009, 0);
-        self.loot_scratch.reset();
         const removed = try self.deps.actions.apply(.{
             .action = .remove,
             .player = &player,
@@ -346,7 +335,7 @@ pub const Mining = struct {
             try self.deps.blocks.correct(player.world, position);
             return;
         }
-        if (removed == .pass or evaluation.replacement != 0) try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = evaluation.replacement }}, .{});
+        if (removed == .pass) try self.deps.world_blocks.set(player.world, &.{.{ .position = position, .state = 0 }}, .{});
         var worn = held.stack;
 
         if (!creative) {
@@ -354,12 +343,10 @@ pub const Mining = struct {
             defer if (tool) |prepared| prepared.release();
             // ItemStack.mineBlock.
             if (held.stack) |stack| {
-                if (evaluation.hardness != 0 and evaluation.tool_damage > 0) worn = try self.deps.durability.wear(stack, .{
-                    .amount = @intCast(evaluation.tool_damage),
+                if (evaluation.hardness != 0) worn = try self.deps.durability.wear(stack, .{
+                    .amount = 1,
                     .slot = 0,
-                    .actor = &player,
                     .random = self.deps.levels.stdRandom(),
-                    .scratch = &self.loot_scratch,
                 });
             }
             if (evaluation.harvest and evaluation.diggable) {
@@ -378,10 +365,6 @@ pub const Mining = struct {
                         .amount = @floatFromInt(experience),
                         .channel = .block_experience,
                         .random = self.deps.levels.stdRandom(),
-                        .player = player.uuid,
-                        .actor = &player,
-                        .location = .{ .world = player.world, .position = .{ .x = @floatFromInt(position.x), .y = @floatFromInt(position.y), .z = @floatFromInt(position.z) } },
-                        .scratch = &self.loot_scratch,
                     }));
                 }
                 try self.deps.loot.award(player.world, position, experience);
@@ -471,7 +454,7 @@ pub const Mining = struct {
                 const block = (try self.deps.world_blocks.read(1, player.world, .{position}))[0];
 
                 if (block == 0) state.active = false else {
-                    const evaluation = try self.evaluateBlock(&player, state, block, state.position, held.stack);
+                    const evaluation = try self.evaluateBlock(&player, state, block, held.stack);
                     if (!evaluation.diggable or evaluation.hardness < 0) state.active = false;
                     const progress = if (!evaluation.diggable or evaluation.hardness < 0) @as(f32, 0) else if (evaluation.hardness == 0) @as(f32, 1) else evaluation.speed / evaluation.hardness / @as(f32, if (evaluation.harvest) 30 else 100) / @as(f32, if (player.on_ground) 1 else 5) * @as(f32, @floatFromInt(players.ticks - state.started + 1));
                     stage = if (state.active) @intFromFloat(@min(9, @floor(progress * 10))) else -1;

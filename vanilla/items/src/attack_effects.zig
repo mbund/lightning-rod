@@ -3,7 +3,6 @@
 //! attack shares are looked up once, when it starts; each hook then reads the item in place.
 
 const std = @import("std");
-const Player = @import("players").player_state.Player;
 const Registries = @import("vanilla_content").content_registries.Registries;
 const Tags = @import("vanilla_content").content_tags.Tags;
 const effects = @import("enchantment_effects.zig");
@@ -16,29 +15,20 @@ pub const Attack = struct {
     item_tags: *const Tags,
     entity_types: *const Registries.Registry,
     damage_source: effects.DamageSource,
-    /// The player the attack is from, for effects that read who it is: none for a mob's.
-    attacker: ?*const Player,
-    /// Where the attacker is, for effects that read it.
-    location: effects.Location,
     /// What dealt the damage, by entity type: the attacker, or its projectile.
     direct_type: u32,
     /// Whether the attacker dealt the damage itself.
     direct: bool,
     random: std.Random,
-    scratch: *std.heap.FixedBufferAllocator,
 
     pub const Start = struct {
         effects: *const effects.Effects,
         item_tags: *const Tags,
         registries: *const Registries,
         damage_type: []const u8,
-        attacker: ?*const Player,
-        /// Where a mob attacking is: a player's own place goes without saying.
-        location: ?effects.Location = null,
         direct_type: u32,
         direct: bool = true,
         random: std.Random,
-        scratch: *std.heap.FixedBufferAllocator,
     };
 
     pub fn start(begin: Start) !Attack {
@@ -50,12 +40,9 @@ pub const Attack = struct {
             .item_tags = begin.item_tags,
             .entity_types = entity_types,
             .damage_source = .{ .registry = damage_types, .id = damage_types.id(begin.damage_type) orelse return error.UnknownDamageType },
-            .attacker = begin.attacker,
-            .location = begin.location orelse .{ .world = begin.attacker.?.world, .position = begin.attacker.?.position },
             .direct_type = begin.direct_type,
             .direct = begin.direct,
             .random = begin.random,
-            .scratch = begin.scratch,
         };
     }
 
@@ -106,10 +93,6 @@ pub const Attack = struct {
             .amount = amount,
             .channel = channel,
             .random = self.random,
-            .player = if (self.attacker) |attacker| attacker.uuid else null,
-            .actor = self.attacker,
-            .location = self.location,
-            .scratch = self.scratch,
             .item_tags = self.item_tags,
             .damage_source = self.damage_source,
             .entity_types = self.entity_types,

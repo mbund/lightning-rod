@@ -48,7 +48,6 @@ pub const PlayerDamage = struct {
         /// The server.properties pvp setting: whether players can hurt each other.
         pvp: bool = true,
         seed: u64 = 0,
-        scratch_bytes: usize = 16 * 1024,
     };
     pub const Dependencies = struct {
         players: *Players,
@@ -174,7 +173,6 @@ pub const PlayerDamage = struct {
     configuration: Configuration,
     living: []Living,
     random: std.Random.DefaultPrng,
-    scratch: std.heap.FixedBufferAllocator,
     effects: world_effects.Effects,
     entity: entity_effects.EntityEffects,
     player_type: u32,
@@ -183,7 +181,6 @@ pub const PlayerDamage = struct {
     status_effects: ?EffectsHook = null,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*PlayerDamage {
-        if (configuration.scratch_bytes == 0) return error.InvalidConfiguration;
         const self = try allocator.create(PlayerDamage);
         const living = try allocator.alloc(Living, deps.players.records.len);
         @memset(living, .{});
@@ -192,7 +189,6 @@ pub const PlayerDamage = struct {
             .configuration = configuration,
             .living = living,
             .random = .init(configuration.seed),
-            .scratch = .init(try allocator.alloc(u8, configuration.scratch_bytes)),
             .effects = try .init(allocator, deps.players),
             .entity = try .init(allocator, deps.players),
             .player_type = @intCast(game_data.registry.entityId("minecraft:player").?),
@@ -327,8 +323,7 @@ pub const PlayerDamage = struct {
         const at: inventories.Slot = .{ .owner = player.uuid, .index = index };
         const held = try self.deps.inventories.get(at);
         const stack = held.stack orelse return;
-        self.scratch.reset();
-        const worn = try self.deps.durability.wear(stack, .{ .amount = amount, .slot = if (hand == .off) 1 else 0, .actor = player, .random = self.random.random(), .scratch = &self.scratch });
+        const worn = try self.deps.durability.wear(stack, .{ .amount = amount, .slot = if (hand == .off) 1 else 0, .random = self.random.random() });
         if (std.meta.eql(worn, held.stack)) return;
         const committed = try self.deps.inventories.set(at, held.revision, worn);
         assert(committed);
@@ -405,17 +400,12 @@ pub const PlayerDamage = struct {
             const stack = (try self.deps.inventories.get(.{ .owner = player.uuid, .index = index })).stack orelse continue;
             const pinned = try self.deps.items.acquire(stack);
             defer pinned.release();
-            self.scratch.reset();
             protection = try self.deps.enchantments.effects.modifyFloat(.{
                 .item = pinned.view,
                 .slot = @intCast(index - 3),
                 .amount = protection,
                 .channel = .damage_protection,
                 .random = self.random.random(),
-                .player = player.uuid,
-                .actor = player,
-                .location = .{ .world = player.world, .position = player.position },
-                .scratch = &self.scratch,
                 .item_tags = &self.deps.items.deps.definitions.tags,
                 .damage_source = .{ .registry = registry, .id = type_id },
             });
@@ -441,8 +431,7 @@ pub const PlayerDamage = struct {
             if (kind == self.elytra or self.deps.items.deps.definitions.properties[kind].equipment != 10 - index) continue;
             // DamageResistant: netherite shrugs off fire.
             if (flags.fire and resistsFire(kind)) continue;
-            self.scratch.reset();
-            const worn = try self.deps.durability.wear(stack, .{ .amount = wear, .slot = @intCast(index - 3), .actor = player, .random = self.random.random(), .scratch = &self.scratch });
+            const worn = try self.deps.durability.wear(stack, .{ .amount = wear, .slot = @intCast(index - 3), .random = self.random.random() });
             if (std.meta.eql(worn, held.stack)) continue;
             const committed = try self.deps.inventories.set(at, held.revision, worn);
             assert(committed);

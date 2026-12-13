@@ -1,6 +1,4 @@
 const behavior = @import("vanilla_content").behavior;
-const minecraft = @import("minecraft_model");
-const Player = @import("players").player_state.Player;
 const std = @import("std");
 const Registries = @import("vanilla_content").content_registries.Registries;
 const Enchantments = @import("enchantments.zig").Enchantments;
@@ -75,17 +73,12 @@ pub const Condition = union(enum) {
         };
     }
 };
-pub const Location = struct { world: u32, position: minecraft.Position };
 pub const Request = struct {
     item: item_data.View,
     slot: u3,
     amount: f32,
     channel: Channel,
     random: std.Random,
-    player: ?u128 = null,
-    actor: ?*const Player = null,
-    location: ?Location = null,
-    scratch: *std.heap.FixedBufferAllocator,
     item_tags: ?*const Tags = null,
     damage_tags: []const []const u8 = &.{},
     damage_source: ?DamageSource = null,
@@ -126,22 +119,6 @@ pub const EntityType = struct {
         return types.tags.contains(tag, kind);
     }
 };
-pub const Context = struct {
-    item: item_data.View,
-    slot: u3,
-    level: u32,
-    input: f32,
-    channel: Channel,
-    random: std.Random,
-    player: ?u128,
-    actor: ?*const Player,
-    location: ?Location,
-    scratch: *std.heap.FixedBufferAllocator,
-    damage_tags: []const []const u8,
-    damage_source: ?DamageSource,
-};
-pub const Binding = behavior.Binding(Context, f32);
-pub const Handler = Binding.Handler;
 pub const UseContext = struct { action: *const item_actions.Context, level: u32 };
 pub const UseBinding = behavior.Binding(UseContext, item_actions.Result);
 pub const UseHandler = UseBinding.Handler;
@@ -258,7 +235,6 @@ pub const Effect = union(enum) {
     set: LevelValue,
     all: []const Effect,
     remove_binomial: LevelValue,
-    custom: Binding,
     conditional: struct { condition: Condition, effect: *const Effect },
 
     fn validate(self: Effect, depth: usize) anyerror!void {
@@ -267,7 +243,6 @@ pub const Effect = union(enum) {
             .add, .multiply, .set, .remove_binomial => |value| try value.validate(depth + 1),
             .all => |effects| for (effects) |effect| try effect.validate(depth + 1),
             .conditional => |value| try value.effect.validate(depth + 1),
-            .custom => {},
         }
     }
 
@@ -282,24 +257,6 @@ pub const Effect = union(enum) {
                 var result = input;
                 for (values) |value| result = try value.apply(result, level, request);
                 break :blk result;
-            },
-            .custom => |callback| blk: {
-                const value = try callback.call(&.{
-                    .item = request.item,
-                    .slot = request.slot,
-                    .level = level,
-                    .input = input,
-                    .channel = request.channel,
-                    .random = random,
-                    .player = request.player,
-                    .actor = request.actor,
-                    .location = request.location,
-                    .scratch = request.scratch,
-                    .damage_tags = request.damage_tags,
-                    .damage_source = request.damage_source,
-                });
-                if (std.math.isNan(value)) return error.InvalidEnchantmentEffect;
-                break :blk value;
             },
             .remove_binomial => |chance| blk: {
                 var result: f32 = 0;
@@ -386,8 +343,6 @@ pub const Effects = struct {
 
     pub fn modifyFloat(self: *const Effects, request: Request) !f32 {
         std.debug.assert(std.math.isFinite(request.amount));
-        const start = request.scratch.end_index;
-        defer request.scratch.end_index = start;
         var entries = try Enchantments.Iterator.init(request.item.value(.enchantments) orelse return request.amount);
         var value = request.amount;
         while (try entries.next()) |entry| {

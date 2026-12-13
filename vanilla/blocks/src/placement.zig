@@ -1,5 +1,3 @@
-const placement_behavior = @import("placement_behavior.zig");
-const item_data = @import("vanilla_items").item_data;
 const PlacementRegistry = @import("placement_registry.zig").PlacementRegistry;
 const game_data = @import("game_data");
 const std = @import("std");
@@ -144,34 +142,8 @@ pub const Placement = struct {
         if (held.stack) |stack| {
             const pinned = try self.deps.items.acquire(stack);
             defer pinned.release();
-            var plan: placement_behavior.Plan = .{ .state = self.deps.definitions.states[pinned.view.kind] };
-            if (self.deps.definitions.callbacks[pinned.view.kind]) |callback| {
-                self.deps.menus.scratch.reset();
-                const context: placement_behavior.Context = .{
-                    .player = player.uuid,
-                    .actor = &player,
-                    .world = player.world,
-                    .position = position,
-                    .previous = previous,
-                    .hit = place,
-                    .item = .{ .stack = stack, .view = pinned.view },
-                    .standard = plan,
-                    .scratch = &self.deps.menus.scratch,
-                };
-                plan = try callback.call(&context) orelse .{ .state = 0 };
-                try placement_behavior.validate(plan, stack.count);
-            }
-            block = fluids.placedIn(plan.state, previous);
-            switch (plan.replacement) {
-                .normal => if (state.gamemode != .creative) {
-                    remaining = if (stack.count == plan.consume) null else .{ .item = stack.item, .count = stack.count - plan.consume };
-                },
-                .clear => remaining = null,
-                .stack => |draft| {
-                    if (draft.count > try self.deps.items.maximumDefinition(draft.kind, draft.components)) return error.InvalidPlacementPlan;
-                    remaining = .{ .item = try item_data.define(self.deps.inventories, draft.kind, draft.components), .count = draft.count };
-                },
-            }
+            block = fluids.placedIn(self.deps.definitions.states[pinned.view.kind], previous);
+            if (state.gamemode != .creative) remaining = if (stack.count == 1) null else .{ .item = stack.item, .count = stack.count - 1 };
         }
 
         var allowed = block != 0 and replaceable.canReplace(previous, game_data.registry.block_state_to_block[block], player.flags.sneaking) and state.health > 0 and (state.gamemode == .creative or state.gamemode == .survival);

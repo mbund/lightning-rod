@@ -71,17 +71,13 @@ pub fn attack(mobs: *Mobs, mob: Mob, target: Target) !void {
     const pinned = if (weapon) |held| try mobs.deps.items.acquire(held) else null;
     defer if (pinned) |value| value.release();
     const target_type = targetType(mobs, target);
-    mobs.attack_scratch.reset();
     const effects = try attack_effects.Attack.start(.{
         .effects = &mobs.deps.enchantment_registry.effects,
         .item_tags = &mobs.deps.items.deps.definitions.tags,
         .registries = &mobs.deps.client.client,
         .damage_type = "minecraft:mob_attack",
-        .attacker = null,
-        .location = .{ .world = mob.motion.world, .position = .{ .x = mob.motion.position[0], .y = mob.motion.position[1], .z = mob.motion.position[2] } },
         .direct_type = mobs.traits(mob.entity.species).entity_type,
         .random = mobs.attackRandom(),
-        .scratch = &mobs.attack_scratch,
     });
     const view = if (pinned) |value| value.view else null;
     damage = try effects.damage(view, target_type, damage);

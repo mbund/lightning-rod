@@ -87,7 +87,6 @@ pub const Melee = struct {
         player_ticks: *player_ticks.PlayerTicks,
     };
     /// What enchantment effects may allocate while working out one attack.
-    const scratch_bytes = 16 * 1024;
     /// Most consequences one item's post-attack enchantments have.
     const consequences_max = 16;
 
@@ -111,7 +110,6 @@ pub const Melee = struct {
     sound_seeds: std.Random.DefaultPrng,
     /// Enchantment and durability randomness, as the level's and the attacker's random sources.
     random: std.Random.DefaultPrng,
-    scratch: std.heap.FixedBufferAllocator,
     player_type: u32,
     mace: u32,
 
@@ -126,7 +124,6 @@ pub const Melee = struct {
             .entity = try .init(allocator, deps.players),
             .sound_seeds = .init(0x696e7465726163),
             .random = .init(0x6d656c6565),
-            .scratch = .init(try allocator.alloc(u8, scratch_bytes)),
             .player_type = @intCast(game_data.registry.entityId("minecraft:player").?),
             .mace = @intCast(game_data.registry.itemId("minecraft:mace").?),
         };
@@ -187,16 +184,13 @@ pub const Melee = struct {
     /// if it hurt the target, for the weapon to wear.
     fn strike(self: *Melee, slot: usize, weapon: ?item_data.View, target: Target) !?u32 {
         const player = &self.deps.players.records[slot];
-        self.scratch.reset();
         const effects = try Attack.start(.{
             .effects = &self.deps.enchantments.effects,
             .item_tags = &self.deps.items.deps.definitions.tags,
             .registries = &self.deps.client.client,
             .damage_type = "minecraft:player_attack",
-            .attacker = player,
             .direct_type = self.player_type,
             .random = self.random.random(),
-            .scratch = &self.scratch,
         });
         const hit = try self.prepare(slot, weapon, &effects, target) orelse return null;
         const health = self.healthOf(target);
@@ -497,9 +491,8 @@ pub const Melee = struct {
         if (self.deps.player_states.of(player).gamemode == .creative) return;
         const held = try self.deps.inventories.get(at);
         const stack = held.stack orelse return;
-        self.scratch.reset();
         const code: u3 = if (at.index == 45) 1 else if (at.index >= 36) 0 else @intCast(at.index - 3);
-        const worn = try self.deps.durability.wear(stack, .{ .amount = amount, .slot = code, .actor = player, .random = self.random.random(), .scratch = &self.scratch });
+        const worn = try self.deps.durability.wear(stack, .{ .amount = amount, .slot = code, .random = self.random.random() });
         if (std.meta.eql(worn, held.stack)) return;
         const committed = try self.deps.inventories.set(at, held.revision, worn);
         assert(committed);
@@ -513,13 +506,10 @@ pub const Melee = struct {
         const weapon = game_data.physics.itemWeapon(kind) orelse return;
         if (weapon.damage_per_attack == 0 or self.deps.player_states.of(player).gamemode == .creative) return;
         const stack = held.stack.?;
-        self.scratch.reset();
         const worn = try self.deps.durability.wear(stack, .{
             .amount = weapon.damage_per_attack,
             .slot = 0,
-            .actor = player,
             .random = self.random.random(),
-            .scratch = &self.scratch,
         });
         if (std.meta.eql(worn, held.stack)) return;
         const committed = try self.deps.inventories.set(held_slot, held.revision, worn);

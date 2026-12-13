@@ -1052,10 +1052,6 @@ pub const Experience = struct {
                     .amount = @floatFromInt(left),
                     .channel = .repair,
                     .random = self.random.random(),
-                    .player = player.uuid,
-                    .actor = &player,
-                    .location = .{ .world = player.world, .position = player.position },
-                    .scratch = &self.deps.inventory.scratch,
                 }));
             };
             if (repairable == 0) {
