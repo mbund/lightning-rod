@@ -81,7 +81,7 @@ fn pendingOutput(comptime Version: type) !void {
     const transport: Transport = .{ .context = &paused, .vtable = undefined, .inheritance = Inheritance.init(PausedTransport, &paused) };
     var catalog: Endpoint.Protocols = .{ .values = .{.{ .number = Version.protocol_number }} };
     var observer: Observer = .{};
-    const config: Engine.Configuration = .{ .connections = 1, .buffer_bytes = 1024, .max_packet = 1021, .max_pending_wire_bytes = 64 * 1024, .protocols = &catalog, .observer = &observer };
+    const config: Engine.Configuration = .{ .connections = 1, .settings = .{ .buffer_bytes = 1024, .max_pending_wire_bytes = 64 * 1024 }, .protocols = &catalog, .observer = &observer };
     const old = try Engine.init(std.testing.allocator, transport, config);
     defer {
         old.setHandle(0, null);

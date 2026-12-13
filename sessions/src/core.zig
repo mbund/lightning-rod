@@ -38,16 +38,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             pending_connections: usize = 8,
             input_work: lightning_rod.system.work.Limits = sessions.Service.default_input_work,
             compression_threshold: ?usize = 256,
-            /// Per-player output credit and maximum input buffer capacity.
-            buffer_bytes: usize = 512 * 1024,
-            /// Resident capacity for each input, decoded input, output, and control buffer.
-            connection_bytes: usize = 8 * 1024,
-            input_burst_slots: usize = 2,
-            /// Each connection's ring of Play output, see `Engine.Configuration.output_bytes`.
-            output_bytes: usize = 64 * 1024,
-            configuration_slots: usize = 8,
-            decode_slots: usize = 2,
-            max_pending_wire_bytes: usize = 1024 * 1024,
+            settings: sessions.Settings = .{},
             endpoints: []const EndpointConfiguration,
             /// Threads that tick a simulation, and that work in the background for one (terrain), each
             /// writing its packets in a lane of its own: one each, but where simulations share
@@ -86,7 +77,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
         reload_intent: std.atomic.Value(bool) = .init(false),
 
         pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, options: Options) !*Self {
-            if (config.max_players == 0 or config.pending_connections == 0 or config.max_players > std.math.maxInt(usize) - config.pending_connections or config.endpoints.len == 0 or config.buffer_bytes < 512) return error.InvalidSessionCapacity;
+            if (config.max_players == 0 or config.pending_connections == 0 or config.max_players > std.math.maxInt(usize) - config.pending_connections or config.endpoints.len == 0 or config.settings.buffer_bytes < 512) return error.InvalidSessionCapacity;
             const connections = config.max_players + config.pending_connections;
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
@@ -141,7 +132,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
                 endpoint.* = try sessions.Service.init(owned, io, self.transport.transport(), .{
                     .connections = endpoint_config.connections,
                     .input_work = config.input_work,
-                    .max_input_bytes = config.buffer_bytes - 3,
+                    .max_input_bytes = config.settings.maxPacket(),
                     .metrics = options.metrics,
                     .protocols = &config.protocols.values,
                     .staging = &self.staging,
@@ -157,13 +148,7 @@ pub fn Core(comptime Endpoint: type, comptime Plugins: type, comptime Router: ty
             self.worker = try Worker.init(owned, self.transport.transport(), .{
                 .connections = connections,
                 .max_players = config.max_players,
-                .buffer_bytes = config.buffer_bytes,
-                .connection_bytes = config.connection_bytes,
-                .input_burst_slots = config.input_burst_slots,
-                .output_bytes = config.output_bytes,
-                .configuration_slots = config.configuration_slots,
-                .decode_slots = config.decode_slots,
-                .max_pending_wire_bytes = config.max_pending_wire_bytes,
+                .settings = config.settings,
                 .protocols = config.protocols,
                 .hooks = self.hooks,
                 .router = &self.router,

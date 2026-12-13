@@ -23,6 +23,7 @@ pub const packet_bytes_max = service.packet_bytes_max;
 pub const Event = service.Event;
 pub const Handle = networking.Handle;
 pub const Protocol = engine.Protocol;
+pub const Settings = engine.Settings;
 
 pub const Staging = @import("staging.zig").Staging;
 pub const shared_headroom = framing.headroom;

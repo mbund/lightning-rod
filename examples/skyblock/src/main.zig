@@ -105,7 +105,6 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
         .protocols = &selected,
         .router = .{ .catalog = &catalog },
         .max_players = catalog_api.maximum_players,
-        .max_pending_wire_bytes = 1024 * 1024,
         .endpoints = endpoints[0..catalog_count],
         // Islands tick and work in the background on the pool's workers.
         .tick_threads = pool_size,

@@ -29,6 +29,26 @@ pub const Instrumentation = struct {
     }
 };
 
+/// What each connection is sized by, set once for a server: Core, Worker and Engine read the same.
+pub const Settings = struct {
+    /// Per-player output credit and the largest input a connection buffers.
+    buffer_bytes: usize = 512 * 1024,
+    /// Resident capacity for each input, decoded input, output, and control buffer.
+    connection_bytes: usize = 8 * 1024,
+    input_burst_slots: usize = 2,
+    /// Each connection's ring of Play output: framed packets, encrypted in place before they are
+    /// sent. Producers can publish only what fits it, so it never fills.
+    output_bytes: usize = 64 * 1024,
+    configuration_slots: usize = 8,
+    decode_slots: usize = 2,
+    max_pending_wire_bytes: usize = 1024 * 1024,
+
+    /// The largest packet a connection reads: its buffer less the longest length prefix.
+    pub fn maxPacket(self: Settings) usize {
+        return self.buffer_bytes - 3;
+    }
+};
+
 pub const Protocol = protocol_api.Protocol;
 
 pub const Profile = protocol_api.Profile;
@@ -74,16 +94,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         pub const Configuration = struct {
             connections: usize,
             max_players: ?usize = null,
-            buffer_bytes: usize = 128 * 1024,
-            connection_bytes: usize = 8 * 1024,
-            input_burst_slots: usize = 2,
-            /// Each connection's ring of Play output: framed packets, encrypted in place before
-            /// they are sent. Producers can publish only what fits it, so it never fills.
-            output_bytes: usize = 64 * 1024,
-            configuration_slots: usize = 8,
-            decode_slots: usize = 2,
-            max_packet: usize = 128 * 1024 - 3,
-            max_pending_wire_bytes: usize = 4 * 1024 * 1024,
+            settings: Settings = .{},
             protocols: *const Endpoint.Protocols,
             observer: *Observer,
             /// What login and configuration said of each player, carried across a reload.
@@ -231,21 +242,21 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         active_count: usize = 0,
 
         pub fn init(allocator: std.mem.Allocator, networking: network.Transport, config: Configuration) !*Self {
-            if (config.protocols.values.len == 0 or config.decode_slots == 0 or config.connection_bytes < 512 or config.input_burst_slots == 0 or config.configuration_slots == 0) return error.InvalidConfiguration;
+            if (config.protocols.values.len == 0 or config.settings.decode_slots == 0 or config.settings.connection_bytes < 512 or config.settings.input_burst_slots == 0 or config.settings.configuration_slots == 0) return error.InvalidConfiguration;
             // The ring holds whole packets' frames only in part, a large one passing through it in
             // pieces, but a pass must be able to move at least a send's worth.
-            if (config.output_bytes < 4096 or config.output_bytes > std.math.maxInt(u32) / 4) return error.InvalidConfiguration;
+            if (config.settings.output_bytes < 4096 or config.settings.output_bytes > std.math.maxInt(u32) / 4) return error.InvalidConfiguration;
             if ((config.max_players orelse config.connections) == 0 or (config.max_players orelse config.connections) > config.connections)
                 return error.InvalidConfiguration;
-            if (config.connections == 0 or config.buffer_bytes < 512 or config.buffer_bytes > std.math.maxInt(u32) / 4 or
-                config.max_packet == 0 or config.max_packet > config.buffer_bytes - 3 or config.max_pending_wire_bytes < config.buffer_bytes + 2 * control_bytes_max or config.max_pending_wire_bytes > std.math.maxInt(u32) - 2 * config.buffer_bytes - 57 or
-                (config.compression_threshold != null and config.compression_threshold.? > config.max_packet)) return error.InvalidConfiguration;
+            if (config.connections == 0 or config.settings.buffer_bytes < 512 or config.settings.buffer_bytes > std.math.maxInt(u32) / 4 or
+                config.settings.max_pending_wire_bytes < config.settings.buffer_bytes + 2 * control_bytes_max or config.settings.max_pending_wire_bytes > std.math.maxInt(u32) - 2 * config.settings.buffer_bytes - 57 or
+                (config.compression_threshold != null and config.compression_threshold.? > config.settings.maxPacket())) return error.InvalidConfiguration;
 
             for (config.protocols.values, 0..) |protocol, i| {
                 for (config.protocols.values[0..i]) |previous| if (protocol.number == previous.number) return error.InvalidConfiguration;
             }
 
-            const small = @min(config.connection_bytes, config.buffer_bytes);
+            const small = @min(config.settings.connection_bytes, config.settings.buffer_bytes);
             const bytes = try std.math.mul(usize, config.connections, small);
             const instrumentation = try Instrumentation.init(config.metrics, "session.engine");
             const self = try allocator.create(Self);
@@ -260,33 +271,33 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             errdefer unsealed.deinit(allocator);
             const input = try allocator.alignedAlloc(u8, .@"64", bytes);
             errdefer allocator.free(input);
-            const output = try allocator.alignedAlloc(u8, .@"64", try std.math.mul(usize, config.connections, config.output_bytes));
+            const output = try allocator.alignedAlloc(u8, .@"64", try std.math.mul(usize, config.connections, config.settings.output_bytes));
             errdefer allocator.free(output);
             const decoded_storage = try allocator.alignedAlloc(u8, .@"64", bytes);
             errdefer allocator.free(decoded_storage);
             const events = try allocator.alloc(network.Event, config.connections * 3);
             errdefer allocator.free(events);
-            const decode_slots = if (Endpoint.needsDecoded(config.compression_threshold)) @min(config.decode_slots, config.connections) else 0;
-            const input_slots = if (small == config.buffer_bytes) 0 else @min(config.input_burst_slots, config.connections);
+            const decode_slots = if (Endpoint.needsDecoded(config.compression_threshold)) @min(config.settings.decode_slots, config.connections) else 0;
+            const input_slots = if (small == config.settings.buffer_bytes) 0 else @min(config.settings.input_burst_slots, config.connections);
             const packet_slots = @max(decode_slots, input_slots);
-            const control_slots = @min(config.configuration_slots, config.connections);
+            const control_slots = @min(config.settings.configuration_slots, config.connections);
             const packet_bursts = try allocator.create(Buffers);
             errdefer allocator.destroy(packet_bursts);
-            packet_bursts.* = try Buffers.init(allocator, .{ .slots = packet_slots - @min(packet_slots, 1), .bytes = config.buffer_bytes });
+            packet_bursts.* = try Buffers.init(allocator, .{ .slots = packet_slots - @min(packet_slots, 1), .bytes = config.settings.buffer_bytes });
             errdefer packet_bursts.deinit(allocator);
             const control_bursts = try allocator.create(Buffers);
             errdefer allocator.destroy(control_bursts);
             // One private control slot progresses configuration while another serves status and login.
             const control_guaranteed = @min(control_slots, 2);
-            control_bursts.* = try Buffers.init(allocator, .{ .slots = control_slots - control_guaranteed, .bytes = config.max_pending_wire_bytes });
+            control_bursts.* = try Buffers.init(allocator, .{ .slots = control_slots - control_guaranteed, .bytes = config.settings.max_pending_wire_bytes });
             errdefer control_bursts.deinit(allocator);
-            var decoded = try Buffers.init(allocator, .{ .slots = decode_slots, .bytes = config.buffer_bytes, .guaranteed = @min(decode_slots, 1), .overflow = packet_bursts });
+            var decoded = try Buffers.init(allocator, .{ .slots = decode_slots, .bytes = config.settings.buffer_bytes, .guaranteed = @min(decode_slots, 1), .overflow = packet_bursts });
             errdefer decoded.deinit(allocator);
-            var input_bursts = try Buffers.init(allocator, .{ .slots = input_slots, .bytes = config.buffer_bytes, .guaranteed = @min(input_slots, 1), .overflow = packet_bursts });
+            var input_bursts = try Buffers.init(allocator, .{ .slots = input_slots, .bytes = config.settings.buffer_bytes, .guaranteed = @min(input_slots, 1), .overflow = packet_bursts });
             errdefer input_bursts.deinit(allocator);
-            var configurations = try Buffers.init(allocator, .{ .slots = control_slots, .bytes = config.max_pending_wire_bytes, .guaranteed = control_guaranteed, .overflow = control_bursts });
+            var configurations = try Buffers.init(allocator, .{ .slots = control_slots, .bytes = config.settings.max_pending_wire_bytes, .guaranteed = control_guaranteed, .overflow = control_bursts });
             errdefer configurations.deinit(allocator);
-            var control_raw = try Buffers.init(allocator, .{ .slots = control_slots, .bytes = config.max_pending_wire_bytes, .guaranteed = control_guaranteed, .overflow = control_bursts });
+            var control_raw = try Buffers.init(allocator, .{ .slots = control_slots, .bytes = config.settings.max_pending_wire_bytes, .guaranteed = control_guaranteed, .overflow = control_bursts });
             errdefer control_raw.deinit(allocator);
             try packet_bursts.instrument(config.metrics, "session.buffers.packet_shared");
             try control_bursts.instrument(config.metrics, "session.buffers.control_shared");
@@ -294,7 +305,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             try input_bursts.instrument(config.metrics, "session.buffers.input_bursts");
             try configurations.instrument(config.metrics, "session.buffers.configurations");
             try control_raw.instrument(config.metrics, "session.buffers.control_raw");
-            const scratch = try allocator.alignedAlloc(u8, .@"64", config.buffer_bytes);
+            const scratch = try allocator.alignedAlloc(u8, .@"64", config.settings.buffer_bytes);
             errdefer allocator.free(scratch);
             const control_storage = try allocator.alloc(u8, try std.math.mul(usize, config.connections, small));
             errdefer allocator.free(control_storage);
@@ -635,17 +646,17 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                 name_tag => connection.state.name_len = @intCast((try list.bytes(field, &connection.state.name)).len),
                 input_tag => {
                     const handle = adopted orelse return error.InvalidResume;
-                    if (has_input or field.len > self.config.buffer_bytes) return error.InvalidResume;
+                    if (has_input or field.len > self.config.settings.buffer_bytes) return error.InvalidResume;
                     has_input = true;
                     if (field.len <= self.smallBytes()) {
                         try list.in.readSliceAll(self.inputBuffer(handle.index)[0..field.len]);
                         connection.input_end = field.len;
-                    } else connection.saved_input = try self.captureSpan(io, list.in, file_reader, self.spoolBase(handle.index) + self.config.max_pending_wire_bytes, field.len);
+                    } else connection.saved_input = try self.captureSpan(io, list.in, file_reader, self.spoolBase(handle.index) + self.config.settings.max_pending_wire_bytes, field.len);
                     std.log.info("event=reload_input_restored bytes={d}", .{field.len});
                 },
                 output_tag => {
                     const handle = adopted orelse return error.InvalidResume;
-                    if (has_output or field.len > self.config.max_pending_wire_bytes) return error.InvalidResume;
+                    if (has_output or field.len > self.config.settings.max_pending_wire_bytes) return error.InvalidResume;
                     has_output = true;
                     if (field.len <= connection.control_output.capacity) {
                         connection.control_output.items.len = field.len;
@@ -719,10 +730,10 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             const connection = &self.connections[handle.index];
             if (connection.handle == null or !std.meta.eql(connection.handle.?, handle) or connection.closing or self.stopping or connection.disconnect_deadline != null or connection.state.phase != .play)
                 return null;
-            if (connection.spooling) return self.config.max_pending_wire_bytes - connection.saved_output.length;
+            if (connection.spooling) return self.config.settings.max_pending_wire_bytes - connection.saved_output.length;
             const used = connection.output_write -% connection.output_read;
-            assert(used <= self.config.output_bytes);
-            return self.config.output_bytes - used;
+            assert(used <= self.config.settings.output_bytes);
+            return self.config.settings.output_bytes - used;
         }
 
         /// Appends Play output as it goes on the wire, before encryption, no more than `playRoom`
@@ -994,7 +1005,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         }
 
         fn smallBytes(self: *const Self) usize {
-            return @min(self.config.connection_bytes, self.config.buffer_bytes);
+            return @min(self.config.settings.connection_bytes, self.config.settings.buffer_bytes);
         }
 
         fn inputBuffer(self: *Self, index: usize) []u8 {
@@ -1004,7 +1015,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         }
 
         fn ringBuffer(self: *Self, index: usize) []u8 {
-            const stride = self.config.output_bytes;
+            const stride = self.config.settings.output_bytes;
             return self.output[index * stride ..][0..stride];
         }
 
@@ -1133,7 +1144,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         }
 
         fn spoolBase(self: *const Self, index: usize) u64 {
-            return @as(u64, index) * (self.config.max_pending_wire_bytes + self.config.buffer_bytes);
+            return @as(u64, index) * (self.config.settings.max_pending_wire_bytes + self.config.settings.buffer_bytes);
         }
 
         fn appendSpool(self: *Self, io: std.Io, index: usize, bytes: []const u8) !void {
@@ -1147,7 +1158,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             const span = &connection.saved_output;
             var length: usize = 0;
             for (parts) |bytes| length += bytes.len;
-            if (length > self.config.max_pending_wire_bytes - span.length) return error.ConfigurationTooLarge;
+            if (length > self.config.settings.max_pending_wire_bytes - span.length) return error.ConfigurationTooLarge;
             if (length == 0) return;
             const file = try self.spool(io);
             var part: usize = 0;
@@ -1569,12 +1580,12 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                         continue;
                     }
 
-                    const frame = Endpoint.frame(if (connection.lifecycle) |*lifecycle| lifecycle else null, input[connection.input_start..connection.input_end], self.config.max_packet) catch |err| {
+                    const frame = Endpoint.frame(if (connection.lifecycle) |*lifecycle| lifecycle else null, input[connection.input_start..connection.input_end], self.config.settings.maxPacket()) catch |err| {
                         if (err == error.Incomplete) frame_incomplete = true else markClosing(connection, .invalid_frame);
                         break;
                     };
-                    if (frame.body.len == 0 or frame.length > self.config.buffer_bytes or frame.body.len > self.config.max_packet) {
-                        std.log.warn("event=session_invalid_frame connection={d}:{d} phase={s} length={d} limit={d}", .{ handle.index, handle.generation, @tagName(connection.state.phase), frame.body.len, self.config.max_packet });
+                    if (frame.body.len == 0 or frame.length > self.config.settings.buffer_bytes or frame.body.len > self.config.settings.maxPacket()) {
+                        std.log.warn("event=session_invalid_frame connection={d}:{d} phase={s} length={d} limit={d}", .{ handle.index, handle.generation, @tagName(connection.state.phase), frame.body.len, self.config.settings.maxPacket() });
                         markClosing(connection, .invalid_frame);
                         break;
                     }
@@ -1595,7 +1606,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                             break;
                         }
                     }
-                    const small = @min(self.config.connection_bytes, self.config.buffer_bytes);
+                    const small = @min(self.config.settings.connection_bytes, self.config.settings.buffer_bytes);
                     const decoded: []u8 = if (connection.decoded) |lease| lease.bytes else self.decoded_storage[index * small ..][0..small];
                     if (connection.lifecycle != null and connection.state.phase != .play) {
                         const result = Decoding.decode(&self.workspaces, .{ .connection = &connection.lifecycle.?, .bytes = body, .output = decoded, .threshold = self.config.compression_threshold }) catch |err| {
@@ -1616,7 +1627,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
 
                     if (connection.state.phase == .play) {
                         if (!borrowed) {
-                            const result = Decoding.decodeBatch(&self.workspaces, .{ .connection = &connection.lifecycle.?, .bytes = input[connection.input_start..connection.input_end], .output = decoded, .packets = &connection.input_packets, .threshold = self.config.compression_threshold, .maximum = self.config.max_packet }) catch {
+                            const result = Decoding.decodeBatch(&self.workspaces, .{ .connection = &connection.lifecycle.?, .bytes = input[connection.input_start..connection.input_end], .output = decoded, .packets = &connection.input_packets, .threshold = self.config.compression_threshold, .maximum = self.config.settings.maxPacket() }) catch {
                                 markClosing(connection, .decode_rejected);
                                 break;
                             };
@@ -1650,11 +1661,11 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                         var batch_end = connection.input_start + frame.length;
 
                         while (batch_end < connection.input_end) {
-                            const next = Endpoint.frame(&connection.lifecycle.?, input[batch_end..connection.input_end], self.config.max_packet) catch |err| {
+                            const next = Endpoint.frame(&connection.lifecycle.?, input[batch_end..connection.input_end], self.config.settings.maxPacket()) catch |err| {
                                 if (err != error.Incomplete) markClosing(connection, .invalid_frame);
                                 break;
                             };
-                            if (next.body.len == 0 or next.body.len > self.config.max_packet) {
+                            if (next.body.len == 0 or next.body.len > self.config.settings.maxPacket()) {
                                 markClosing(connection, .invalid_frame);
                                 break;
                             }
@@ -1812,7 +1823,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
 
         fn recordControl(self: *Self, connection: *Connection, bytes: []const u8) !void {
             if (bytes.len == 0) return;
-            if (connection.control_write == control_packets_max or bytes.len > self.config.max_pending_wire_bytes - 2 * control_bytes_max - connection.control_wire) return error.ConfigurationTooLarge;
+            if (connection.control_write == control_packets_max or bytes.len > self.config.settings.max_pending_wire_bytes - 2 * control_bytes_max - connection.control_wire) return error.ConfigurationTooLarge;
             connection.control_wire += bytes.len;
             const raw = self.rawControl(connection);
             const address = @intFromPtr(bytes.ptr);
@@ -1859,7 +1870,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
             connection.control_read = 0;
             connection.control_write = 0;
             connection.control_wire = 0;
-            try self.appendControl(connection, packet, self.config.max_pending_wire_bytes - 2 * control_bytes_max);
+            try self.appendControl(connection, packet, self.config.settings.max_pending_wire_bytes - 2 * control_bytes_max);
             try self.buildControl(io, connection);
         }
 
@@ -1873,7 +1884,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                     connection.control_more = false;
                     break;
                 };
-                try self.appendControl(connection, packet, self.config.max_pending_wire_bytes - 2 * control_bytes_max);
+                try self.appendControl(connection, packet, self.config.settings.max_pending_wire_bytes - 2 * control_bytes_max);
                 connection.control_more = connection.state.phase == .negotiating;
             }
             try self.publishControl(io, connection);
@@ -1967,7 +1978,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
         }
 
         fn decodedBuffer(self: *Self, index: usize, connection: *const Connection) []u8 {
-            const small = @min(self.config.connection_bytes, self.config.buffer_bytes);
+            const small = @min(self.config.settings.connection_bytes, self.config.settings.buffer_bytes);
             return if (connection.decoded) |lease| lease.bytes else self.decoded_storage[index * small ..][0..small];
         }
 
@@ -2017,7 +2028,7 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                         .output = decoded[held.decoded..],
                         .packets = connection.input_packets[held.count..],
                         .threshold = self.config.compression_threshold,
-                        .maximum = self.config.max_packet,
+                        .maximum = self.config.settings.maxPacket(),
                     }) catch {
                         // Left for the batch after this one, which rejects it.
                         connection.growing = null;
@@ -2042,8 +2053,8 @@ pub fn Engine(comptime Endpoint: type, comptime Observer: type) type {
                     assert(held.end == connection.input_start);
                     var end = connection.input_start;
                     while (end < connection.input_end) {
-                        const next = Endpoint.frame(&connection.lifecycle.?, input[end..connection.input_end], self.config.max_packet) catch break;
-                        if (next.body.len == 0 or next.body.len > self.config.max_packet) break;
+                        const next = Endpoint.frame(&connection.lifecycle.?, input[end..connection.input_end], self.config.settings.maxPacket()) catch break;
+                        if (next.body.len == 0 or next.body.len > self.config.settings.maxPacket()) break;
                         end += next.length;
                     }
                     if (end == connection.input_start) return;

@@ -158,8 +158,7 @@ fn createWorker(allocator: std.mem.Allocator, hooks: *Hooks, router: *router_mod
     return Worker.init(allocator, transport(hooks), .{
         .connections = 2,
         .max_players = 1,
-        .buffer_bytes = 512,
-        .max_pending_wire_bytes = 1024,
+        .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 },
         .protocols = &protocols,
         .compression_threshold = null,
         .hooks = hooks,
@@ -196,8 +195,7 @@ test "typed destinations survive endpoint growth and reordering" {
         const worker = try TypedWorker.init(std.testing.allocator, transport(&hooks), .{
             .connections = 2,
             .max_players = 1,
-            .buffer_bytes = 512,
-            .max_pending_wire_bytes = 1024,
+            .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 },
             .protocols = &protocols,
             .compression_threshold = null,
             .hooks = &hooks,
@@ -429,8 +427,7 @@ test "endpoint readiness coalesces publication across bitmap words and rolls bac
     const worker = try Worker.init(allocator, transport(&hooks), .{
         .connections = 2,
         .max_players = 1,
-        .buffer_bytes = 512,
-        .max_pending_wire_bytes = 1024,
+        .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 },
         .protocols = &protocols,
         .compression_threshold = null,
         .hooks = &hooks,

@@ -250,7 +250,7 @@ test "closed play connections cannot enqueue disconnect work during shutdown" {
         const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
         var observer: Observer = .{};
         var catalog: Endpoint.Protocols = .{};
-        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
         defer owner.deinit();
         owner.setHandle(0, .{ .index = 0, .generation = 1 });
         const connection = &owner.connections[0];
@@ -277,7 +277,7 @@ test "control output goes out from its raw buffer and advances the cipher once" 
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
     defer {
         owner.connections[0].receiving = false;
         owner.connections[0].sending = false;
@@ -348,7 +348,7 @@ test "connection records skip fields from newer builds and require their identit
         const transport: network.Transport = .{ .context = &native, .vtable = undefined, .inheritance = network.Inheritance.init(Native, &native) };
         var observer: Observer = .{};
         var catalog: Endpoint.Protocols = .{};
-        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer, .profiles = &profiles });
+        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer, .profiles = &profiles });
         defer {
             owner.setHandle(0, null);
             owner.deinit();
@@ -375,9 +375,7 @@ fn expectFrozenRecord(comptime frozen: []const u8, comptime profiled: bool) !voi
     var catalog: Endpoint.Protocols = .{};
     const owner = try Engine.init(std.testing.allocator, transport, .{
         .connections = 1,
-        .buffer_bytes = 512,
-        .max_packet = 509,
-        .max_pending_wire_bytes = 1024,
+        .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 },
         .protocols = &catalog,
         .observer = &observer,
         .profiles = &profiles,
@@ -424,13 +422,7 @@ test "wire spill seals ring output and spools later output encrypted, and restor
     var catalog: Endpoint.Protocols = .{};
     const config: Engine.Configuration = .{
         .connections = 2,
-        .buffer_bytes = 4096,
-        .connection_bytes = 512,
-        .max_packet = 4093,
-        .max_pending_wire_bytes = 8192,
-        .input_burst_slots = 1,
-        .output_bytes = 4096,
-        .configuration_slots = 1,
+        .settings = .{ .buffer_bytes = 4096, .connection_bytes = 512, .max_pending_wire_bytes = 8192, .input_burst_slots = 1, .output_bytes = 4096, .configuration_slots = 1 },
         .protocols = &catalog,
         .observer = &observer,
     };
@@ -511,12 +503,7 @@ test "partial encrypted input waits for burst capacity and retains borrowed byte
     var fixed: std.heap.FixedBufferAllocator = .init(&memory);
     const owner = try Engine.init(fixed.allocator(), transport, .{
         .connections = 2,
-        .buffer_bytes = 4096,
-        .connection_bytes = 512,
-        .max_packet = 4093,
-        .input_burst_slots = 1,
-        .output_bytes = 4096,
-        .max_pending_wire_bytes = 8192,
+        .settings = .{ .buffer_bytes = 4096, .connection_bytes = 512, .input_burst_slots = 1, .output_bytes = 4096, .max_pending_wire_bytes = 8192 },
         .protocols = &catalog,
         .observer = &observer,
     });
@@ -604,11 +591,7 @@ test "a fragmented packet outgrows the resident buffer and retains its burst unt
     var catalog: Endpoint.Protocols = .{};
     const owner = try Engine.init(std.testing.allocator, transport, .{
         .connections = 1,
-        .buffer_bytes = 4096,
-        .connection_bytes = 512,
-        .input_burst_slots = 1,
-        .max_packet = 4093,
-        .max_pending_wire_bytes = 8192,
+        .settings = .{ .buffer_bytes = 4096, .connection_bytes = 512, .input_burst_slots = 1, .max_pending_wire_bytes = 8192 },
         .protocols = &catalog,
         .observer = &observer,
     });
@@ -672,7 +655,7 @@ test "wrapped output submits both ring spans and resumes after a partial send" {
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .output_bytes = 4096, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024, .output_bytes = 4096 }, .protocols = &catalog, .observer = &observer });
     defer {
         owner.connections[0].receiving = false;
         owner.connections[0].sending = false;
@@ -725,7 +708,7 @@ test "sealing encrypts every byte once, in order, wherever the ring wraps" {
         const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
         var observer: Observer = .{};
         var catalog: Endpoint.Protocols = .{};
-        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .output_bytes = 4096, .protocols = &catalog, .observer = &observer });
+        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024, .output_bytes = 4096 }, .protocols = &catalog, .observer = &observer });
         defer {
             owner.connections[0].receiving = false;
             owner.connections[0].sending = false;
@@ -761,7 +744,7 @@ test "the ring and the spool keep their own copy of output whose source is reuse
         var observer: Observer = .{};
         var catalog: Endpoint.Protocols = .{};
         const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .output_bytes = 4096, .protocols = &catalog, .observer = &observer });
+        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024, .output_bytes = 4096 }, .protocols = &catalog, .observer = &observer });
         defer {
             owner.connections[0].sending = false;
             owner.connections[0].receiving = false;
@@ -807,7 +790,7 @@ test "network progress only revisits signaled or due connections" {
         var observer: Observer = .{};
         var catalog: Endpoint.Protocols = .{};
         const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = capacity, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = capacity, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
         defer owner.deinit();
         for (0..128) |_| owner.progress(std.testing.io);
         try std.testing.expect(owner.drained());
@@ -843,7 +826,7 @@ test "idle play connections retain timers without protocol polls on unrelated wa
         var observer: Observer = .{};
         var catalog: Endpoint.Protocols = .{};
         const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = capacity, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = capacity, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
         defer owner.deinit();
         defer for (owner.connections, 0..) |*connection, index| {
             connection.receiving = false;
@@ -884,7 +867,7 @@ test "multishot ciphertext arriving while input is lent is decrypted exactly onc
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
     defer owner.deinit();
     const connection = &owner.connections[0];
     defer {
@@ -928,7 +911,7 @@ test "a poll that comes due while input is lent is answered then, each answer on
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
     defer owner.deinit();
     const connection = &owner.connections[0];
     defer {
@@ -975,7 +958,7 @@ test "reload drains ciphertext without waiting for a gameplay decode buffer" {
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .decode_slots = 1, .compression_threshold = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .decode_slots = 1, .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .compression_threshold = 1, .protocols = &catalog, .observer = &observer });
     defer owner.deinit();
     const held = owner.decoded.acquire().?;
     defer held.release();
@@ -1013,7 +996,7 @@ test "admission identities reject duplicates and return capacity on slot release
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-    const owner = try Engine.init(failing.allocator(), transport, .{ .connections = 2, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(failing.allocator(), transport, .{ .connections = 2, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
     defer {
         for (owner.connections, 0..) |*connection, index| {
             connection.receiving = false;
@@ -1052,7 +1035,7 @@ test "resume rejects duplicate identities and preserves ownership of preceding r
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native), .inheritance = network.Inheritance.init(Native, &native) };
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 2, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 2, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
     defer {
         for (0..2) |index| {
             owner.releaseBuffers(index);
@@ -1073,7 +1056,7 @@ test "resume rejects duplicate identities and preserves ownership of preceding r
 /// Puts a whole play frame in a connection's resident input, as if it had arrived and been
 /// decrypted, and marks it receiving so the engine queues no receive for it.
 fn pendFrame(owner: anytype, index: usize, frame: []const u8) void {
-    const stride = @min(owner.config.connection_bytes, owner.config.buffer_bytes);
+    const stride = @min(owner.config.settings.connection_bytes, owner.config.settings.buffer_bytes);
     @memcpy(owner.input[index * stride ..][0..frame.len], frame);
     owner.connections[index].input_end = frame.len;
     owner.connections[index].receiving = true;
@@ -1086,7 +1069,7 @@ test "exhausted decode pools retain waiters and wake only available capacity" {
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 64, .decode_slots = 1, .compression_threshold = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 64, .settings = .{ .decode_slots = 1, .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .compression_threshold = 1, .protocols = &catalog, .observer = &observer });
     defer owner.deinit();
     defer for (owner.connections, 0..) |*connection, index| {
         connection.receiving = false;
@@ -1125,7 +1108,7 @@ test "transport capacity wakes outbound delivery while inbound decoding stays bl
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .decode_slots = 1, .compression_threshold = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .decode_slots = 1, .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .compression_threshold = 1, .protocols = &catalog, .observer = &observer });
     defer owner.deinit();
     defer {
         const connection = &owner.connections[0];
@@ -1167,7 +1150,7 @@ test "resident decode capacity remains available when every shared decode buffer
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 2, .decode_slots = 1, .compression_threshold = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 2, .settings = .{ .decode_slots = 1, .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .compression_threshold = 1, .protocols = &catalog, .observer = &observer });
     defer owner.deinit();
     defer for (owner.connections, 0..) |*connection, index| {
         connection.receiving = false;
@@ -1236,7 +1219,7 @@ test "coalesced handshake and login wait for both control leases before consumin
         var observer: Observer = .{ .handshakes = true };
         var catalog: Endpoint.Protocols = .{};
         const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
-        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .configuration_slots = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .protocols = &catalog, .observer = &observer });
+        const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .configuration_slots = 1, .buffer_bytes = 512, .max_pending_wire_bytes = 1024 }, .protocols = &catalog, .observer = &observer });
         defer owner.deinit();
         defer {
             owner.connections[0].receiving = false;
@@ -1275,7 +1258,7 @@ test "control output waits while the play ring ends partway through a frame" {
     const transport: network.Transport = .{ .context = &native, .vtable = network.Transport.adapter(Native) };
     var observer: Observer = .{};
     var catalog: Endpoint.Protocols = .{};
-    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .buffer_bytes = 512, .max_packet = 509, .max_pending_wire_bytes = 1024, .output_bytes = 4096, .protocols = &catalog, .observer = &observer });
+    const owner = try Engine.init(std.testing.allocator, transport, .{ .connections = 1, .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024, .output_bytes = 4096 }, .protocols = &catalog, .observer = &observer });
     defer {
         owner.connections[0].receiving = false;
         owner.connections[0].sending = false;

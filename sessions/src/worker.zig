@@ -51,14 +51,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
         pub const Configuration = struct {
             connections: usize = 40,
             max_players: usize = 32,
-            buffer_bytes: usize = 512 * 1024,
-            connection_bytes: usize = 8 * 1024,
-            input_burst_slots: usize = 2,
-            /// Each connection's ring of Play output, see `Engine.Configuration.output_bytes`.
-            output_bytes: usize = 64 * 1024,
-            configuration_slots: usize = 8,
-            decode_slots: usize = 2,
-            max_pending_wire_bytes: usize = 4 * 1024 * 1024,
+            settings: engine.Settings = .{},
             protocols: *const Endpoint.Protocols,
             compression_threshold: ?usize = 256,
             /// Profiles the session plugins fill in, handed to the endpoint a player joins.
@@ -213,14 +206,7 @@ pub fn Worker(comptime Endpoint: type, comptime Hooks: type, comptime Router: ty
             self.engine = try Engine.init(allocator, transport, .{
                 .connections = config.connections,
                 .max_players = config.max_players,
-                .buffer_bytes = config.buffer_bytes,
-                .connection_bytes = config.connection_bytes,
-                .input_burst_slots = config.input_burst_slots,
-                .output_bytes = config.output_bytes,
-                .configuration_slots = config.configuration_slots,
-                .decode_slots = config.decode_slots,
-                .max_packet = config.buffer_bytes - 3,
-                .max_pending_wire_bytes = config.max_pending_wire_bytes,
+                .settings = config.settings,
                 .protocols = config.protocols,
                 .compression_threshold = config.compression_threshold,
                 .metrics = config.metrics,
@@ -1189,10 +1175,7 @@ const OutputTest = struct {
         self.owner = try Owner.init(std.testing.allocator, transport, .{
             .connections = connections,
             .max_players = connections,
-            .buffer_bytes = 16 * 1024,
-            .connection_bytes = 512,
-            .output_bytes = ring_bytes,
-            .max_pending_wire_bytes = 32 * 1024,
+            .settings = .{ .buffer_bytes = 16 * 1024, .connection_bytes = 512, .output_bytes = ring_bytes, .max_pending_wire_bytes = 32 * 1024 },
             .compression_threshold = null,
             .protocols = &self.protocols,
             .hooks = &self.hooks,
