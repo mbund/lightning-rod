@@ -203,7 +203,7 @@ jobs:
           retention-days: 7
 
   tick-benchmark:
-    name: Simulation tick scaling
+    name: Simulation against vanilla traces
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -211,15 +211,19 @@ jobs:
       - uses: ./.github/actions/dependencies
         with:
           registries: 'true'
-      - name: Measure steady-state tick workloads
-        working-directory: bench/tick
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe bench -- --ticks=1000 --samples=3 | tee results.txt
-      - name: Preserve tick benchmark
+      - name: Hold TNT and fire scenes to seeded vanilla tick by tick
+        env:
+          BENCH_CPUS: 0-3
+          BUILD_CPUS: 0-3
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" bench/tick/check.sh --out "$RUNNER_TEMP/check" traces
+      - name: Preserve traces
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: tick-benchmark
-          path: bench/tick/results.txt
+          name: vanilla-traces
+          path: |
+            ${{ runner.temp }}/check/report.txt
+            ${{ runner.temp }}/check/trace-*.txt
           if-no-files-found: ignore
           retention-days: 7
 

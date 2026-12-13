@@ -2,15 +2,17 @@
 # The standard check for a change to the simulation: the working tree against a git ref, the
 # same way every time.
 #
-#   bench/tick/check.sh [--ref REF] [--out DIR] [--rounds N] [--cases a,b,...] [all|digests|oracle|matrix|wire|bandwidth]
+#   bench/tick/check.sh [--ref REF] [--out DIR] [--rounds N] [--cases a,b,...] [all|traces|digests|oracle|matrix|wire|bandwidth]
 #
+#   traces   Scenes against seeded vanilla, tick by tick: TNT in water and a TNT chain, and the fire
+#            room, held to what vanilla printed (oracles/vanilla/golden). No REF is built for it.
 #   digests  Sleeping entities' state matches every tick: with sleep and without, and against REF;
 #            and idle mobs, sheep among them, as the herd and in full, and skeletons shooting at
 #            night, their arrows asleep and awake, and items on the ground, merging and not.
 #   oracle   Tracking holds to the brute-force rule every tick (--check-tracking) in mixed scenes.
 #   matrix   Per tick, by alternating rounds: CPU and wall time, and instructions, loads, L1 and
 #            L2 misses when perf can count them. No kind may get slower than REF.
-#   all      The three, then bandwidth (the default).
+#   all      Traces, digests, oracle and matrix, then bandwidth (the default).
 #   wire     What every client receives matches REF byte for byte, tick for tick: for a change that
 #            must not alter replication. Not part of all, as many changes alter it on purpose.
 #   bandwidth  What clients receive of item scenes is no more than vanilla's ServerEntity would
@@ -38,8 +40,8 @@ while [ $# -gt 0 ]; do
         --out) out=$2; shift 2 ;;
         --rounds) rounds=$2; shift 2 ;;
         --cases) only=$2; shift 2 ;;
-        all | digests | oracle | matrix | wire | bandwidth) mode=$1; shift ;;
-        -h | --help) sed -n '2,23p' "$0"; exit 0 ;;
+        all | traces | digests | oracle | matrix | wire | bandwidth) mode=$1; shift ;;
+        -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -60,7 +62,8 @@ build() { # source tree, prefix
 commit=$(git -C "$root" rev-parse "$ref")
 say "check: working tree against $ref ($commit)"
 build "$root" "$out/new"
-if [ ! -x "$out/ref-$commit/bin/tick-bench" ]; then
+# Only digests, wire and matrix compare with REF.
+if [ "$mode" != traces ] && [ "$mode" != oracle ] && [ "$mode" != bandwidth ] && [ ! -x "$out/ref-$commit/bin/tick-bench" ]; then
     rm -rf "$out/ref-source"
     git -C "$root" worktree prune
     git -C "$root" worktree add --detach "$out/ref-source" "$commit" > /dev/null
@@ -71,6 +74,28 @@ new="$out/new/bin/tick-bench"
 old="$out/ref-$commit/bin/tick-bench"
 bench() { taskset -c "$bench_cpus" "$@"; }
 failed=0
+
+# Scenes against seeded vanilla 26.2, reduced by oracles/vanilla/digest.pl to one line per tick. Chains
+# keep only what HotSpot's sin and cos leave exact. Regenerate a golden with oracles/vanilla/run.sh.
+trace_scenes=(
+    "tnt-water-64-1||--tnt-water=64 --ticks=300 --tnt-trace=1"
+    "tnt-chain-512-1|--exact|--tnt-chain=512 --ticks=300 --tnt-trace=1"
+    "fire-2||--ticks=3000 --fire-trace=2"
+)
+if [ "$mode" = all ] || [ "$mode" = traces ]; then
+    for entry in "${trace_scenes[@]}"; do
+        IFS='|' read -r name reduce args <<< "$entry"
+        # shellcheck disable=SC2086
+        bench "$new" --players=1 --mode=idle --stream --warm=800 --samples=1 $args 2>&1 |
+            "$root/oracles/vanilla/digest.pl" $reduce > "$out/trace-$name.txt"
+        golden="$root/oracles/vanilla/golden/$name.trace"
+        lines=$(wc -l < "$out/trace-$name.txt")
+        differ=$(diff "$out/trace-$name.txt" "$golden" | grep -c '^<' || true)
+        first=$(diff "$out/trace-$name.txt" "$golden" | grep -m1 -o '^< trace tick=[0-9]*' | cut -d= -f2 || true)
+        say "traces $name: $lines ticks of $(wc -l < "$golden"), $differ differ from vanilla${first:+, first at tick $first}"
+        if [ "$lines" -ne "$(wc -l < "$golden")" ] || [ "$differ" -ne 0 ]; then failed=1; fi
+    done
+fi
 
 # Every kind at once, sleeping and woken, with digests every tick.
 digest_scene=(--players=8 --mode=moving --cows=256 --orbs=256 --drops=256 --arrows=200 --volley-interval=40 --boats=64 --stream --digest --ticks=400)
