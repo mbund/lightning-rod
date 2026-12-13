@@ -76,11 +76,4 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "networking", .module = networking }, .{ .name = "metrics", .module = metrics }, .{ .name = "system", .module = system }, .{ .name = "reload", .module = reload } },
     }) });
     test_step.dependOn(&b.addRunArtifact(threaded_tests).step);
-    const endpoint_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/endpoint_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "networking", .module = networking }},
-    }) });
-    test_step.dependOn(&b.addRunArtifact(endpoint_tests).step);
 }

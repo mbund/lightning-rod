@@ -2,10 +2,6 @@ const std = @import("std");
 const network = @import("networking");
 const framing = @import("framing.zig");
 
-pub fn Encryption(comptime Connection: type) type {
-    return struct { connection: *Connection, first: []u8, second: []u8 = &.{} };
-}
-
 pub const Packets = union(enum) {
     framed: []const u8,
     packets: []const []const u8,

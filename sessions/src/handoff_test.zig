@@ -39,18 +39,6 @@ const frozen_profiled_connection = connections(frozen_fields ++ "\x09\x00\x25\x0
 
 const Endpoint = struct {
     pub const Connection = u8;
-    pub const Encryption = protocol.Encryption(Connection);
-    pub const maximum_encryption_batch_size = 4;
-    pub fn encryptionBatchSize(_: i32) usize {
-        return maximum_encryption_batch_size;
-    }
-
-    pub fn encryptBatch(_: i32, source: []const u8, targets: []const Encryption) void {
-        for (targets) |target| {
-            encrypt(target.connection, source[0..target.first.len], target.first);
-            encrypt(target.connection, source[target.first.len..], target.second);
-        }
-    }
     pub const Protocols = struct { values: [1]protocol.Protocol = .{.{ .number = 772 }} };
     pub const Workspaces = struct { failure: ?anyerror = null, framed_length: ?usize = null };
     pub fn initWorkspaces(_: std.mem.Allocator) !Workspaces {

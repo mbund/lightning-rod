@@ -80,16 +80,8 @@ pub fn Connection(comptime Protocol: type) type {
             self.wire.send(bytes);
         }
 
-        pub fn encrypt(self: *Self, source: []const u8, destination: []u8) void {
-            self.wire.encrypt(source, destination);
-        }
-
         pub fn sendStream(self: *Self, bytes: []u8) ?Wire.Stream {
             return self.wire.sendStream(bytes);
-        }
-
-        pub fn encryption(self: *Self, first: []u8, second: []u8) Wire.Encryption {
-            return self.wire.encryption(first, second);
         }
 
         pub fn clear(self: *Self) void {

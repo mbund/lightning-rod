@@ -5,42 +5,7 @@ pub const Cipher = struct {
     feedback: [16]u8,
     secret: [16]u8,
 
-    pub const Encryption = struct { cipher: *Cipher, first: []u8, second: []u8 = &.{} };
-    pub const batch_size = if (std.crypto.core.aes.has_hardware_support)
-        std.math.ceilPowerOfTwo(usize, std.crypto.core.aes.Block.parallel.optimal_parallel_blocks) catch unreachable
-    else
-        1;
-
-    /// Destinations are exclusive and disjoint from the shared plaintext. Each cipher occurs once.
-    pub fn encryptBatch(source: []const u8, targets: []const Encryption) void {
-        std.debug.assert(targets.len <= batch_size);
-        for (targets, 0..) |target, index| {
-            std.debug.assert(target.first.len + target.second.len == source.len);
-            assertDisjoint(target.first, target.second);
-            for ([_][]u8{ target.first, target.second }) |destination| {
-                assertDisjoint(source, destination);
-                for (targets[0..index]) |previous| {
-                    assertDisjoint(previous.first, destination);
-                    assertDisjoint(previous.second, destination);
-                }
-            }
-            for (targets[0..index]) |previous| std.debug.assert(previous.cipher != target.cipher);
-        }
-        if (source.len == 0 or targets.len == 0) return;
-        if (comptime std.crypto.core.aes.has_hardware_support) {
-            inline for (1..batch_size + 1) |count| {
-                if (targets.len == count) {
-                    encryptParallel(count, source, targets[0..count].*);
-                    return;
-                }
-            }
-            unreachable;
-        }
-        for (targets) |target| {
-            target.cipher.transform(.encrypt, source[0..target.first.len], target.first);
-            target.cipher.transform(.encrypt, source[target.first.len..], target.second);
-        }
-    }
+    const Encryption = struct { cipher: *Cipher, first: []u8, second: []u8 = &.{} };
 
     fn assertDisjoint(a: []const u8, b: []const u8) void {
         std.debug.assert(a.len == 0 or b.len == 0 or @intFromPtr(a.ptr) + a.len <= @intFromPtr(b.ptr) or @intFromPtr(b.ptr) + b.len <= @intFromPtr(a.ptr));

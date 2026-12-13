@@ -10,9 +10,6 @@ pub const Wire = struct {
     /// A frame that does not compress adds its length, three bytes at most, and the zero length
     /// that says it is not compressed; encryption keeps every length.
     pub const frame_bound: sessions.protocol.Protocol.FrameBound = .{ .plain_overhead = 4 };
-    pub const Encryption = Cipher.Encryption;
-    pub const encryption_batch_size = Cipher.batch_size;
-    pub const encryptBatch = Cipher.encryptBatch;
 
     compressed: bool = false,
     receive_cipher: ?Cipher = null,
@@ -47,10 +44,6 @@ pub const Wire = struct {
     pub fn sendStream(self: *Wire, bytes: []u8) ?Stream {
         const cipher = if (self.send_cipher) |*value| value else return null;
         return .{ .cipher = cipher, .bytes = bytes };
-    }
-
-    pub fn encryption(self: *Wire, first: []u8, second: []u8) Encryption {
-        return .{ .cipher = &self.send_cipher.?, .first = first, .second = second };
     }
 
     // Released tags of the wire in a saved connection; the connection's phase is tag 1.

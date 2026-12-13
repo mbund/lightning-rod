@@ -1014,19 +1014,6 @@ const TestEndpoint = struct {
     pub const versions = .{};
     pub const Protocols = struct { values: [2]session_protocol.Protocol = .{ .{ .number = 1 }, .{ .number = 2 } } };
     pub const Connection = usize;
-    pub const Encryption = session_protocol.Encryption(Connection);
-    pub const maximum_encryption_batch_size = 8;
-    pub fn encryptionBatchSize(number: i32) usize {
-        return if (number == 2) 8 else 4;
-    }
-
-    pub fn encryptBatch(number: i32, source: []const u8, targets: []const Encryption) void {
-        std.debug.assert(targets.len <= encryptionBatchSize(number));
-        for (targets) |target| {
-            encrypt(target.connection, source[0..target.first.len], target.first);
-            encrypt(target.connection, source[target.first.len..], target.second);
-        }
-    }
     pub const Workspaces = struct { headers: bool = false };
     pub fn initWorkspaces(_: std.mem.Allocator) !Workspaces {
         return .{};
@@ -1041,10 +1028,6 @@ const TestEndpoint = struct {
     }
     pub fn encrypted(connection: *const Connection) bool {
         return connection.* != std.math.maxInt(usize);
-    }
-    pub fn encrypt(connection: *Connection, source: []const u8, destination: []u8) void {
-        @memcpy(destination, source);
-        connection.* += source.len;
     }
     pub fn send(connection: *Connection, bytes: []u8) void {
         connection.* += bytes.len;
