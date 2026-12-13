@@ -14,7 +14,8 @@ pub const Disk = struct {
         release: std.Io.Event = .unset,
     };
     pub const Mode = enum { discard, persist, alternating, alternating_inverse, torn, torn_inverse, metadata_first, metadata_first_inverse };
-    const capacity = 1024 * 1024;
+    /// Room beyond what a file held when modeling began.
+    const room = 1024 * 1024;
     const sector_bytes = 512;
     const File = struct {
         inode: std.Io.File.INode,
@@ -22,6 +23,7 @@ pub const Disk = struct {
         working: []u8,
         durable_len: usize,
         working_len: usize,
+        capacity: usize,
     };
 
     allocator: std.mem.Allocator,
@@ -51,16 +53,16 @@ pub const Disk = struct {
             allocator.free(file.working);
         };
         for (files, self.files) |file, *image| {
+            const stat = try file.stat(io);
+            const len: usize = @intCast(stat.size);
+            const capacity = len + room;
             const durable = try allocator.alloc(u8, capacity);
             errdefer allocator.free(durable);
             const working = try allocator.alloc(u8, capacity);
             errdefer allocator.free(working);
-            const stat = try file.stat(io);
-            const len = stat.size;
-            if (len > capacity) return error.NoSpaceLeft;
             if (try file.readPositionalAll(io, durable[0..len], 0) != len) return error.EndOfStream;
             @memcpy(working[0..len], durable[0..len]);
-            image.* = .{ .inode = stat.inode, .durable = durable, .working = working, .durable_len = @intCast(len), .working_len = @intCast(len) };
+            image.* = .{ .inode = stat.inode, .durable = durable, .working = working, .durable_len = len, .working_len = len, .capacity = capacity };
             count += 1;
         }
         self.vtable.fileWritePositional = write;
@@ -122,7 +124,7 @@ pub const Disk = struct {
         // Persist one vector at a time, exercising short writes across scatter/gather boundaries.
         const bytes = if (header.len != 0) header else data[0];
         const len = if (self.short_writes) @min(bytes.len, 1021) else bytes.len;
-        if (offset + len > capacity) return error.NoSpaceLeft;
+        if (offset + len > image.capacity) return error.NoSpaceLeft;
         const n = len;
         if (offset > image.working_len) @memset(image.working[image.working_len..offset], 0);
         @memcpy(image.working[offset..][0..n], bytes[0..n]);
@@ -185,9 +187,18 @@ pub const Disk = struct {
         defer self.mutex.unlock(self.underlying);
         const image = self.find(file) orelse return file.setLength(self.underlying, len);
         if (!self.event()) return error.InputOutput;
-        if (len > capacity) return error.FileTooBig;
+        if (len > image.capacity) return error.FileTooBig;
         if (len > image.working_len) @memset(image.working[image.working_len..len], 0);
         image.working_len = @intCast(len);
+    }
+
+    /// Puts what the given files hold now on the real disk, so work can go on without the model.
+    pub fn writeBack(self: *Disk, files: []const std.Io.File) !void {
+        for (files) |file| {
+            const image = self.find(file) orelse return error.FileNotModeled;
+            try file.setLength(self.underlying, image.working_len);
+            try file.writePositionalAll(self.underlying, image.working[0..image.working_len], 0);
+        }
     }
 
     /// Drain pending I/O before crashing. Inodes identify files reopened during recovery.

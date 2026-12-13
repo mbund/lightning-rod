@@ -1,1358 +1,952 @@
+//! The records model: a table, a cache over another range of its keys, a single value and the
+//! store beneath, against sorted rows as of each commit. Table keys are read and written through
+//! the table, cached keys only through the cache, as the server does. Capacities are drawn small:
+//! writes run out of WAL room, the cache runs out of unpinned slots and value bytes, and power is
+//! lost at any write or sync of a window of work.
 const std = @import("std");
 const records = @import("records");
 const storage = @import("storage");
-const metrics = @import("metrics");
-const structure = @import("structure_test.zig");
-const testing = @import("storage_testing");
 const fault = @import("fault_disk");
+const structure = @import("structure_test.zig");
+const model = storage.system.model;
 
-const Row = struct { bytes: [8193]u8 = undefined, length: usize = 0, present: bool = false };
+const table_keys = 1000;
+const cache_keys = 24;
+const keys_total = table_keys + cache_keys;
+const cache_value_bytes = 1300;
+const value_max = 140_000;
+const batch_max = 24;
+const bulk_max = 400;
+const key_max = 64;
+const reads_max = 8;
+const held_max = 3;
+const commits_max = 12;
+const table_lengths = [_]u32{ 0, 0, 3, 3, 42, 42, 519, 519, 1035, 1035, 1277, 1278, 1900, 3000, 4064, 4065, 4065, 5964, 7064, 8193, 8193, 20000, 66000, value_max };
+const cache_lengths = [_]u32{ 0, 1, 3, 42, 200, 519, 1035, 1299, cache_value_bytes };
 
-test "record prefixes preserve bounds and ordering across inline direct and indexed overflow" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/prefixes", .{temporary.sub_path});
-    var bounded = std.testing.FailingAllocator.init(allocator, .{});
-    const large = try allocator.alloc(u8, 1400000);
-    defer allocator.free(large);
-    const recovered = try allocator.alloc(u8, large.len);
-    defer allocator.free(recovered);
-    for (large, 0..) |*byte, index| byte.* = @truncate(index * 37 + index / 4096);
-    var store = try storage.Store.init(bounded.allocator(), io, .{ .path = path });
-    defer store.deinit();
-    const resources = try records.Resources.init(bounded.allocator(), io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    const table = records.Table.init(try store.openSpace("records"), resources);
-    bounded.fail_index = bounded.alloc_index;
-    bounded.resize_fail_index = bounded.resize_index;
-    const sizes = [_]usize{ 0, 1, 31, 1234, 4096, 8192 + 777, 1024 * 1024 + 173, 1400000 };
-    var keys: [sizes.len][2]u8 = undefined;
-    var writes: [sizes.len]records.Write = undefined;
-    for (&keys, &writes, sizes, 0..) |*key, *write, size, index| {
-        std.mem.writeInt(u16, key, @intCast(index), .big);
-        write.* = .{ .key = key, .value = large[0..size] };
+/// The tallest tree any seed grew, for the test to know its seeds split branches too.
+var deepest: usize = 0;
+
+/// Values are cut from noise at an offset, so values of one length still differ.
+var noise: [value_max + 256]u8 = undefined;
+
+const Row = struct {
+    present: bool = false,
+    fill: u8 = 0,
+    length: u32 = 0,
+
+    fn bytes(self: Row) []const u8 {
+        return noise[self.fill..][0..self.length];
     }
-    var output: [sizes.len + 1][8195]u8 = undefined;
-    var requests: [sizes.len + 1]records.Get = undefined;
-    var lengths: [sizes.len + 1]?usize = undefined;
-    try table.putBatch(&writes);
-    for ([_]usize{ 0, 1, 17, 335, 336, 337, 1199, 1200, 1201, 4095, 4096, 8193 }) |capacity| {
-        @memset(std.mem.asBytes(&output), 0x97);
-        for (&requests, &output, 0..) |*request, *bytes, index| request.* = .{ .key = if (index == sizes.len) "missing" else &keys[sizes.len - index - 1], .destination = bytes[1..][0..capacity], .placement = if (index % 2 == 0) .start else .end };
-        try table.prefixesBatch(&requests, &lengths);
-        for (output, lengths, 0..) |bytes, length, index| {
-            if (index == sizes.len) {
-                try std.testing.expectEqual(null, length);
-                try std.testing.expect(std.mem.allEqual(u8, &bytes, 0x97));
+};
+
+const State = struct { rows: [keys_total]Row = @splat(.{}), value: ?Row = null };
+const Commit = struct { tick: u64, state: State };
+const Held = struct { id: usize, index: usize, generation: u64 };
+
+/// Table keys sort by the id in their second and third bytes, and most run as long as the longest a table takes, so few fit
+/// a branch and trees grow deep. Cached keys are two bytes, as the cache holds them.
+const Key = struct {
+    bytes: [key_max]u8 = undefined,
+    len: u8 = 0,
+
+    fn slice(self: *const Key) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    fn equals(self: Key, bytes: []const u8) bool {
+        return std.mem.eql(u8, self.bytes[0..self.len], bytes);
+    }
+};
+
+fn tableKey(id: usize) Key {
+    const pads = [_]u8{ 0, key_max - 3, key_max - 3, key_max - 3 };
+    var key: Key = .{ .len = 3 + pads[id % pads.len] };
+    key.bytes[0] = 0;
+    std.mem.writeInt(u16, key.bytes[1..3], @intCast(id), .big);
+    @memset(key.bytes[3..key.len], @truncate(id));
+    return key;
+}
+
+fn cachedKey(id: usize) Key {
+    var key: Key = .{ .len = 2 };
+    key.bytes[0] = 1;
+    key.bytes[1] = @intCast(id - table_keys);
+    return key;
+}
+
+const Fixed = records.Cache;
+const Pooled = records.CacheWithValues(records.Table, records.PooledValues);
+const Cache = union(enum) { fixed: Fixed, pooled: Pooled };
+
+/// Some values go through the encoded buffer, the others are borrowed, and both are the input.
+fn encodeCopy(input: []const u8, output: []u8) storage.Error![]const u8 {
+    if (input.len % 2 == 0 or input.len > output.len) return input;
+    @memcpy(output[0..input.len], input);
+    return output[0..input.len];
+}
+
+const Records = struct {
+    environment: model.Environment,
+    options: storage.Store.Options,
+    resources_configuration: records.Resources.Configuration,
+    cache_configuration: records.Configuration,
+    pooled: bool,
+    stream: bool,
+    memory: storage.system.Memory = undefined,
+    store: storage.Store = undefined,
+    resources: *records.Resources = undefined,
+    table: records.Table = undefined,
+    value: records.Value = undefined,
+    cache: Cache = undefined,
+    open: bool = false,
+    current: State = .{},
+    durable: Commit = .{ .tick = 0, .state = .{} },
+    commits: [commits_max]Commit = undefined,
+    commits_count: usize = 0,
+    /// Cached keys changed since the cache was last flushed: they may be dirty in it.
+    changed: [cache_keys]bool = @splat(false),
+    /// Table keys written since the last check, whose bytes it reads again.
+    touched: [table_keys]bool = @splat(true),
+    held: [held_max]Held = undefined,
+    held_count: usize = 0,
+    /// Read destinations, one apart from the next, with room for guards around them.
+    buffers: []u8,
+
+    fn driven(self: *Records) model.Model {
+        return .{ .name = "records", .context = self, .begin = begin, .step = step, .check = check, .end = end };
+    }
+
+    fn of(context: *anyopaque) *Records {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn buffer(self: *Records, index: usize) []u8 {
+        return self.buffers[index * (value_max + 64) ..][0 .. value_max + 64];
+    }
+
+    fn begin(context: *anyopaque, environment: model.Environment, source: *model.Source) !void {
+        const self = of(context);
+        var prng: std.Random.DefaultPrng = .init(0x7265636f726473);
+        prng.random().bytes(&noise);
+        self.* = .{
+            .environment = environment,
+            .options = .{
+                .path = environment.path,
+                .io_mode = .standard,
+                .maximum_wal_pages = source.pick(u32, &.{ 64, 128, 256, 512 }),
+                .checkpoint_bytes = source.pick(u64, &.{ 64, 256 * 1024 }),
+            },
+            .resources_configuration = .{
+                .readers = 1,
+                .writers = 1,
+                .navigation_pages = source.pick(usize, &.{ 1, 2, 64 }),
+                .cached_locations = source.pick(usize, &.{ 0, 1, 5, 4096 }),
+            },
+            .cache_configuration = .{
+                .slots = source.pick(usize, &.{ 2, 3, 5, 16 }),
+                .key_bytes = 2,
+                .value_bytes = cache_value_bytes,
+                .scan_batch = reads_max,
+                .codec = if (source.chance(50)) .{ .encode = encodeCopy } else null,
+            },
+            .pooled = source.chance(50),
+            .stream = source.chance(30),
+            .buffers = try std.testing.allocator.alloc(u8, reads_max * (value_max + 64)),
+        };
+        errdefer std.testing.allocator.free(self.buffers);
+        try self.reopen(environment.io);
+    }
+
+    fn end(context: *anyopaque) void {
+        const self = of(context);
+        if (self.open) self.close();
+        std.testing.allocator.free(self.buffers);
+    }
+
+    /// Opens the store, finds which commit it holds, and starts an empty cache. Nothing is
+    /// allocated after: tables, the cache and the store work in what they were given.
+    fn reopen(self: *Records, io: std.Io) !void {
+        if (self.open) self.close();
+        try self.openParts(io);
+        self.open = true;
+        const tick = self.store.lastTick();
+        if (tick != self.durable.tick) {
+            self.durable = for (self.commits[0..self.commits_count]) |commit| {
+                if (commit.tick == tick) break commit;
+            } else {
+                std.debug.print("records reopened at tick {d}, durable {d}, {d} commits after\n", .{ tick, self.durable.tick, self.commits_count });
+                return error.LostDurableCommit;
+            };
+        }
+        self.commits_count = 0;
+        self.current = self.durable.state;
+        self.changed = @splat(false);
+        self.touched = @splat(true);
+    }
+
+    fn openParts(self: *Records, io: std.Io) !void {
+        self.memory = .init(std.testing.allocator, io);
+        errdefer self.memory.deinit();
+        const allocator = self.memory.allocator("records");
+        self.store = try storage.Store.init(allocator, io, self.options);
+        errdefer self.store.deinit();
+        self.resources = try records.Resources.init(allocator, io, self.resources_configuration);
+        self.table = records.Table.init(try self.store.openSpace("model"), self.resources);
+        if (self.stream) self.table.value_cache = .stream;
+        self.value = records.Value.init(try self.store.openSpace("value"));
+        self.cache = if (self.pooled)
+            .{ .pooled = try Pooled.init(allocator, io, self.table, self.cache_configuration) }
+        else
+            .{ .fixed = try Fixed.init(allocator, io, self.table, self.cache_configuration) };
+        self.memory.seal();
+    }
+
+    fn close(self: *Records) void {
+        self.releaseHeld();
+        self.resources.deinit();
+        self.store.deinit();
+        self.memory.deinit();
+        self.open = false;
+    }
+
+    fn releaseHeld(self: *Records) void {
+        switch (self.cache) {
+            inline else => |*cache| for (self.held[0..self.held_count]) |held| {
+                (@TypeOf(cache.*).Lease{ .cache = cache, .index = held.index, .generation = held.generation }).release();
+            },
+        }
+        self.held_count = 0;
+    }
+
+    fn lastTick(self: *const Records) u64 {
+        return if (self.commits_count == 0) self.durable.tick else self.commits[self.commits_count - 1].tick;
+    }
+
+    fn drawRow(source: *model.Source, lengths: []const u32) Row {
+        if (source.chance(20)) return .{};
+        return .{ .present = true, .fill = @intCast(source.below(256)), .length = source.pick(u32, lengths) };
+    }
+
+    const Operation = enum {
+        put,
+        put_batch,
+        bulk,
+        get,
+        prefixes,
+        lengths,
+        packed_get,
+        scan,
+        scan_keys,
+        value,
+        cache_edit,
+        cache_hold,
+        cache_release,
+        cache_reserve,
+        cache_flush,
+        cache_scan,
+        cache_invalidate,
+        cache_drain,
+        commit,
+        durable,
+        maintenance,
+        reopen,
+        crash,
+    };
+    const weights = [_]struct { Operation, u8 }{
+        .{ .put, 10 },          .{ .put_batch, 12 }, .{ .bulk, 3 },  .{ .get, 8 },              .{ .prefixes, 4 },     .{ .lengths, 3 },
+        .{ .packed_get, 4 },    .{ .scan, 5 },        .{ .scan_keys, 3 },        .{ .value, 4 },        .{ .cache_edit, 14 },
+        .{ .cache_hold, 4 },    .{ .cache_release, 4 }, .{ .cache_reserve, 7 },  .{ .cache_flush, 5 },  .{ .cache_scan, 4 },
+        .{ .cache_invalidate, 3 }, .{ .cache_drain, 2 }, .{ .commit, 10 },  .{ .durable, 3 },          .{ .maintenance, 8 },  .{ .reopen, 3 },
+        .{ .crash, 2 },
+    };
+
+    /// What runs while power may be lost: no holding, no reopening.
+    fn windowed(operation: Operation) bool {
+        return switch (operation) {
+            .cache_hold, .cache_release, .reopen, .crash => false,
+            else => true,
+        };
+    }
+
+    fn draw(source: *model.Source, comptime window: bool) Operation {
+        var total: u64 = 0;
+        for (weights) |weight| total += if (window and !windowed(weight[0])) 0 else weight[1];
+        var at = source.below(total);
+        for (weights) |weight| {
+            if (window and !windowed(weight[0])) continue;
+            if (at < weight[1]) return weight[0];
+            at -= weight[1];
+        }
+        unreachable;
+    }
+
+    fn step(context: *anyopaque, source: *model.Source, note: *model.Note) !model.Outcome {
+        const self = of(context);
+        const operation = draw(source, false);
+        note.print("{t}", .{operation});
+        switch (operation) {
+            .reopen => {
+                try self.reopen(self.environment.io);
+                return .done;
+            },
+            .crash => return self.crash(source, note),
+            else => return self.apply(operation, source, note) catch |err| switch (err) {
+                // The store refuses the transaction: it reopens at a commit it made.
+                error.NoSpace => {
+                    note.print(" no space", .{});
+                    // Nothing of a refused transaction is committed.
+                    if (source.chance(50)) {
+                        if (self.store.commit(self.lastTick() + 1)) |_| return error.CommittedRefused else |failure| if (failure != error.FailedTransaction) return failure;
+                    }
+                    try self.reopen(self.environment.io);
+                    return .exhausted;
+                },
+                else => return err,
+            },
+        }
+    }
+
+    fn apply(self: *Records, operation: Operation, source: *model.Source, note: *model.Note) !model.Outcome {
+        switch (operation) {
+            .put => {
+                const id = source.below(table_keys);
+                const row = drawRow(source, &table_lengths);
+                note.print(" {d}={d}/{d}", .{ id, row.fill, if (row.present) row.length else 0 });
+                const key = tableKey(id);
+                try self.table.put(key.slice(), if (row.present) row.bytes() else null);
+                self.current.rows[id] = row;
+                self.touched[id] = true;
+            },
+            .put_batch => {
+                var keys: [batch_max]Key = undefined;
+                var writes: [batch_max]records.Write = undefined;
+                var rows: [batch_max]Row = undefined;
+                var ids: [batch_max]usize = undefined;
+                const count = 1 + source.below(batch_max);
+                // Duplicates are allowed: the last write of a key wins.
+                const start = source.below(table_keys);
+                const stride = source.below(4);
+                for (0..count) |index| {
+                    ids[index] = if (source.chance(70)) (start + index * stride) % table_keys else source.below(table_keys);
+                    rows[index] = drawRow(source, &table_lengths);
+                    keys[index] = tableKey(ids[index]);
+                    writes[index] = .{ .key = keys[index].slice(), .value = if (rows[index].present) rows[index].bytes() else null };
+                }
+                note.print(" count={d} start={d} stride={d}", .{ count, start, stride });
+                try self.table.putBatch(writes[0..count]);
+                for (ids[0..count], rows[0..count]) |id, row| {
+                    self.current.rows[id] = row;
+                    self.touched[id] = true;
+                }
+            },
+            .bulk => {
+                // More keys than one sorted window holds, in small values, many of them written twice.
+                var keys: [bulk_max]Key = undefined;
+                var writes: [bulk_max]records.Write = undefined;
+                var rows: [bulk_max]Row = undefined;
+                var ids: [bulk_max]usize = undefined;
+                const count = bulk_max / 4 + source.below(bulk_max * 3 / 4);
+                for (0..count) |index| {
+                    ids[index] = source.below(table_keys);
+                    rows[index] = drawRow(source, &.{ 0, 3, 42, 300, 1035 });
+                    keys[index] = tableKey(ids[index]);
+                    writes[index] = .{ .key = keys[index].slice(), .value = if (rows[index].present) rows[index].bytes() else null };
+                }
+                note.print(" count={d}", .{count});
+                try self.table.putBatch(writes[0..count]);
+                for (ids[0..count], rows[0..count]) |id, row| {
+                    self.current.rows[id] = row;
+                    self.touched[id] = true;
+                }
+            },
+            .get => try self.get(source, note),
+            .prefixes => try self.prefixes(source, note),
+            .lengths => {
+                var keys: [reads_max]Key = undefined;
+                var slices: [reads_max][]const u8 = undefined;
+                var lengths: [reads_max]?usize = undefined;
+                var ids: [reads_max]usize = undefined;
+                const count = 1 + source.below(reads_max);
+                for (keys[0..count], slices[0..count], ids[0..count]) |*key, *slice, *id| {
+                    id.* = source.below(table_keys + 4);
+                    key.* = tableKey(id.*);
+                    slice.* = key.slice();
+                }
+                try self.table.lengthsBatch(slices[0..count], lengths[0..count]);
+                for (ids[0..count], lengths[0..count]) |id, length| {
+                    const row: Row = if (id < table_keys) self.current.rows[id] else .{};
+                    if (length != (if (row.present) @as(?usize, row.length) else null)) return error.LengthDiffers;
+                }
+            },
+            .packed_get => try self.packedGet(source, note),
+            .scan => try self.scan(source, note, false),
+            .scan_keys => try self.scan(source, note, true),
+            .value => {
+                if (source.chance(40)) {
+                    const destination = self.buffer(0);
+                    const length = try self.value.read(destination);
+                    const expected = self.current.value;
+                    if ((length == null) != (expected == null)) return error.ValueDiffers;
+                    if (expected) |row| if (!std.mem.eql(u8, row.bytes(), destination[0..length.?])) return error.ValueDiffers;
+                    return .done;
+                }
+                var row = drawRow(source, &.{ 0, 18, storage.page_size - 24, storage.page_size - 23, 9000, 66000, value_max });
+                row.present = true;
+                note.print(" write {d}/{d}", .{ row.fill, row.length });
+                try self.value.write(row.bytes());
+                self.current.value = row;
+            },
+            .cache_edit, .cache_hold, .cache_release, .cache_reserve, .cache_flush, .cache_scan, .cache_invalidate, .cache_drain => switch (self.cache) {
+                inline else => |*cache| return self.cacheOperation(@TypeOf(cache.*), cache, operation, source, note),
+            },
+            .commit => {
+                try self.flush();
+                if (self.commits_count == commits_max) {
+                    try self.store.waitDurable(self.store.lastCommit());
+                    self.durable = self.commits[self.commits_count - 1];
+                    self.commits_count = 0;
+                }
+                const next = self.lastTick() + 1;
+                // Recorded before asking: a commit that fails partway may still be on disk.
+                self.commits[self.commits_count] = .{ .tick = next, .state = self.current };
+                self.commits_count += 1;
+                note.print(" tick={d}", .{next});
+                const commit = try self.store.commit(next);
+                // Every page is the tree's, a value's or free: the inspection reads the files beneath
+                // the store, which mean what they say between checkpoints.
+                if (self.store.phase == .idle) deepest = @max(deepest, (try structure.inspect(self.table)).height);
+                try self.verify(true);
+                if (source.chance(40)) {
+                    try self.store.waitDurable(commit);
+                    self.durable = self.commits[self.commits_count - 1];
+                    self.commits_count = 0;
+                }
+            },
+            .durable => {
+                try self.store.waitDurable(self.store.lastCommit());
+                if (self.commits_count != 0) self.durable = self.commits[self.commits_count - 1];
+                self.commits_count = 0;
+            },
+            .maintenance => {
+                const polls = 1 + source.below(16);
+                const budget: storage.MaintenanceBudget = .{ .index_entries = source.pick(usize, &.{ 1, 4, 64 }), .pages = source.pick(usize, &.{ 1, 4, 32 }) };
+                note.print(" polls={d}", .{polls});
+                for (0..polls) |_| _ = try self.store.pollMaintenance(budget);
+            },
+            .reopen, .crash => unreachable,
+        }
+        return .done;
+    }
+
+    /// Flushing writes what is dirty, which no lease may hold.
+    fn flush(self: *Records) !void {
+        self.releaseHeld();
+        switch (self.cache) {
+            inline else => |*cache| try cache.flush(),
+        }
+        self.changed = @splat(false);
+    }
+
+    fn get(self: *Records, source: *model.Source, note: *model.Note) !void {
+        var keys: [reads_max]Key = undefined;
+        var requests: [reads_max]records.Get = undefined;
+        var lengths: [reads_max]?usize = undefined;
+        var ids: [reads_max]usize = undefined;
+        const count = 1 + source.below(reads_max);
+        var too_small = false;
+        for (0..count) |index| {
+            const id = source.below(table_keys + 4);
+            ids[index] = id;
+            keys[index] = tableKey(id);
+            const row: Row = if (id < table_keys) self.current.rows[id] else .{};
+            const room = if (source.chance(5)) source.below(value_max + 1) else @max(row.length, source.below(value_max + 1));
+            too_small = too_small or (row.present and room < row.length);
+            requests[index] = .{ .key = keys[index].slice(), .destination = self.buffer(index)[0..room], .placement = if (source.chance(50)) .start else .end };
+        }
+        note.print(" count={d}", .{count});
+        self.table.getBatch(requests[0..count], lengths[0..count]) catch |err| switch (err) {
+            error.BufferTooSmall => return if (too_small) {} else err,
+            else => return err,
+        };
+        if (too_small) return error.ExpectedBufferTooSmall;
+        for (ids[0..count], requests[0..count], lengths[0..count]) |id, request, length| {
+            const row: Row = if (id < table_keys) self.current.rows[id] else .{};
+            if (length != (if (row.present) @as(?usize, row.length) else null)) return error.LengthDiffers;
+            if (!row.present) continue;
+            const at = if (request.placement == .start) 0 else request.destination.len - row.length;
+            if (!std.mem.eql(u8, row.bytes(), request.destination[at..][0..row.length])) return error.ValueDiffers;
+        }
+    }
+
+    /// Prefixes fill no more than their room, and touch nothing around it.
+    fn prefixes(self: *Records, source: *model.Source, note: *model.Note) !void {
+        var keys: [reads_max]Key = undefined;
+        var requests: [reads_max]records.Get = undefined;
+        var lengths: [reads_max]?usize = undefined;
+        var ids: [reads_max]usize = undefined;
+        const count = 1 + source.below(reads_max);
+        for (0..count) |index| {
+            ids[index] = source.below(table_keys + 2);
+            keys[index] = tableKey(ids[index]);
+            const room = source.pick(usize, &.{ 0, 1, 17, 336, 1200, 4096, 8193 });
+            const whole = self.buffer(index)[0 .. room + 2];
+            @memset(whole, 0x97);
+            requests[index] = .{ .key = keys[index].slice(), .destination = whole[1..][0..room], .placement = if (source.chance(50)) .start else .end };
+        }
+        note.print(" count={d}", .{count});
+        try self.table.prefixesBatch(requests[0..count], lengths[0..count]);
+        for (ids[0..count], requests[0..count], lengths[0..count], 0..) |id, request, length, index| {
+            const row: Row = if (id < table_keys) self.current.rows[id] else .{};
+            const whole = self.buffer(index)[0 .. request.destination.len + 2];
+            if (!row.present) {
+                if (length != null or !std.mem.allEqual(u8, whole, 0x97)) return error.PrefixDiffers;
                 continue;
             }
-            const count = @min(capacity, sizes[sizes.len - index - 1]);
-            try std.testing.expectEqual(@as(?usize, count), length);
-            const offset = 1 + if (index % 2 == 0) @as(usize, 0) else capacity - count;
-            try std.testing.expect(std.mem.allEqual(u8, bytes[0..offset], 0x97));
-            try std.testing.expectEqualSlices(u8, large[0..count], bytes[offset..][0..count]);
-            try std.testing.expect(std.mem.allEqual(u8, bytes[offset + count ..], 0x97));
+            const copied = @min(row.length, request.destination.len);
+            if (length != copied) return error.PrefixDiffers;
+            const at = 1 + if (request.placement == .start) 0 else request.destination.len - copied;
+            if (!std.mem.eql(u8, row.bytes()[0..copied], whole[at..][0..copied])) return error.PrefixDiffers;
+            if (!std.mem.allEqual(u8, whole[0..at], 0x97) or !std.mem.allEqual(u8, whole[at + copied ..], 0x97)) return error.PrefixOverran;
         }
     }
-    for (keys, sizes) |key, size| {
-        try std.testing.expectEqual(@as(?usize, size), try table.get(&key, recovered));
-        try std.testing.expectEqualSlices(u8, large[0..size], recovered[0..size]);
-    }
-    _ = try structure.inspect(table);
-    var too_small: [1]u8 = undefined;
-    try std.testing.expectError(error.BufferTooSmall, table.get(&keys[sizes.len - 1], &too_small));
-    for (&writes) |*write| write.* = .{ .key = write.key, .value = null };
-    try table.putBatch(&writes);
-    try std.testing.expectEqual(@as(usize, 0), (try structure.inspect(table)).records);
-}
 
-test "record length batches preserve ordering without reading overflow payloads" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/lengths", .{temporary.sub_path});
-    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 64 });
-    defer registry.deinit();
-    const pages = try storage.Resources.init(std.testing.allocator, io, .{ .cache_pages = 1 });
-    defer pages.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .metrics = &registry, .resources = pages });
-    defer store.deinit();
-    const resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    var table = records.Table.init(try store.openSpace("records"), resources);
-    table.value_cache = .stream;
-    const large: [16384]u8 = @splat(7);
-    try table.putBatch(&.{ .{ .key = "large", .value = &large }, .{ .key = "small", .value = "abc" } });
-    const keys = [_][]const u8{ "large", "absent", "small", "large" };
-    var lengths: [4]?usize = undefined;
-    try table.lengthsBatch(&keys, &lengths);
-    try std.testing.expectEqual([4]?usize{ large.len, null, 3, large.len }, lengths);
-    const reads = store.read_pages.value();
-    try table.lengthsBatch(&keys, &lengths);
-    try std.testing.expectEqual(reads, store.read_pages.value());
-    var bytes: [large.len]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, large.len), try table.get("large", &bytes));
-    try std.testing.expectEqualSlices(u8, &large, &bytes);
-    try std.testing.expect(store.read_pages.value() > reads);
-    var guarded: [large.len + 39]u8 = @splat(0xa7);
-    var small: [17]u8 = @splat(0xa7);
-    try table.getBatch(&.{
-        .{ .key = "large", .destination = guarded[16 .. guarded.len - 16], .placement = .end },
-        .{ .key = "small", .destination = &small, .placement = .end },
-        .{ .key = "absent", .destination = &.{}, .placement = .end },
-    }, lengths[0..3]);
-    try std.testing.expectEqual([3]?usize{ large.len, 3, null }, lengths[0..3].*);
-    try std.testing.expect(std.mem.allEqual(u8, guarded[0..23], 0xa7));
-    try std.testing.expectEqualSlices(u8, &large, guarded[23 .. guarded.len - 16]);
-    try std.testing.expect(std.mem.allEqual(u8, guarded[guarded.len - 16 ..], 0xa7));
-    try std.testing.expect(std.mem.allEqual(u8, small[0..14], 0xa7));
-    try std.testing.expectEqualStrings("abc", small[14..]);
-}
-
-test "record workspaces remain bounded after initialization across splits and deletion" {
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/workspace", .{temporary.sub_path});
-    var memory = storage.system.Memory.init(std.testing.allocator, std.testing.io);
-    defer memory.deinit();
-    const allocator = memory.allocator("records");
-    const table_resources = try records.Resources.init(allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    var store = try storage.Store.init(allocator, std.testing.io, .{ .path = path, .maximum_wal_pages = 256 });
-    defer store.deinit();
-    const table = records.Table.init(try store.openSpace("records"), table_resources);
-    const reserved = memory.assigned_bytes;
-    memory.seal();
-    var keys: [256][2]u8 = undefined;
-    var writes: [256]records.Write = undefined;
-    const value: [700]u8 = @splat(17);
-    for (&keys, &writes, 0..) |*key, *write, index| {
-        std.mem.writeInt(u16, key, @intCast(index), .big);
-        write.* = .{ .key = key, .value = &value };
-    }
-    try table.putBatch(&writes);
-    try store.waitDurable(try store.commit(1));
-    var output: [700]u8 = undefined;
-    for (keys) |key| {
-        try std.testing.expectEqual(@as(?usize, value.len), try table.get(&key, &output));
-        try std.testing.expectEqualSlices(u8, &value, &output);
-    }
-    for (&writes) |*write| write.value = null;
-    try table.putBatch(&writes);
-    try store.waitDurable(try store.commit(2));
-    try std.testing.expectEqual(null, try table.space.getRoot());
-    try std.testing.expectEqual(reserved, memory.assigned_bytes);
-    try std.testing.expectEqual(@as(usize, 0), table_resources.borrowed.load(.acquire));
-}
-
-test "overflow remainders share a leaf and recover across representation changes" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/prefix", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path };
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), table_resources);
-    var keys: [2][64]u8 = @splat(@splat(0));
-    keys[1][0] = 1;
-    var payload: [7064]u8 = undefined;
-    for (&payload, 0..) |*byte, index| byte.* = @truncate(index *% 31);
-    try table.putBatch(&.{ .{ .key = &keys[0], .value = payload[0..5964] }, .{ .key = &keys[1], .value = payload[0..5964] } });
-    try std.testing.expectEqual(@as(u64, 4), store.metadata.pages);
-    try std.testing.expectEqual(@as(usize, 1), (try structure.inspect(table)).pages);
-    try store.waitDurable(try store.commit(1));
-    store.deinit();
-    store = try storage.Store.init(std.testing.allocator, io, options);
-    table = records.Table.init(try store.openSpace("records"), table_resources);
-    var output: [7064]u8 = undefined;
-    for (&keys) |key| {
-        try std.testing.expectEqual(@as(?usize, 5964), try table.get(&key, &output));
-        try std.testing.expectEqualSlices(u8, payload[0..5964], output[0..5964]);
-    }
-    try table.putBatch(&.{ .{ .key = &keys[0], .value = payload[0..1500] }, .{ .key = &keys[1], .value = &payload } });
-    try store.waitDurable(try store.commit(2));
-    store.deinit();
-    store = try storage.Store.init(std.testing.allocator, io, options);
-    table = records.Table.init(try store.openSpace("records"), table_resources);
-    for (&keys, [_]usize{ 1500, payload.len }) |key, length| {
-        try std.testing.expectEqual(@as(?usize, length), try table.get(&key, &output));
-        try std.testing.expectEqualSlices(u8, payload[0..length], output[0..length]);
-    }
-    _ = try structure.inspect(table);
-    try table.putBatch(&.{ .{ .key = &keys[0], .value = null }, .{ .key = &keys[1], .value = null } });
-    try std.testing.expectEqual(null, try table.space.getRoot());
-    _ = try structure.inspect(table);
-}
-
-test "record decoding rejects invalid inline prefixes and older node versions" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/prefix", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path };
-    {
-        var store = try storage.Store.init(std.testing.allocator, io, options);
-        defer store.deinit();
-        const table = records.Table.init(try store.openSpace("records"), table_resources);
-        const value: [5964]u8 = @splat(17);
-        try table.put("key", &value);
-        try store.waitDurable(try store.commit(1));
-    }
-    const Invalid = struct { representation: u16, length: u32 = 5964, version: u8 = 2 };
-    const cases = [_]Invalid{
-        .{ .representation = 3 | (5000 << 2) },
-        .{ .representation = 3 | (6000 << 2) },
-        .{ .representation = 1 | (1 << 2) },
-        .{ .representation = 0 | (1 << 2) },
-        .{ .representation = 3 | (1900 << 2), .length = 1900 },
-        .{ .representation = 3 | (1900 << 2), .version = 1 },
-    };
-    for (cases) |invalid| {
-        var store = try storage.Store.init(std.testing.allocator, io, options);
-        defer store.deinit();
-        const space = try store.openSpace("records");
-        const root = (try space.getRoot()).?;
-        var page: storage.Page = undefined;
-        try space.readPages(&.{.{ .id = root, .destination = &page }});
-        page[5] = invalid.version;
-        std.mem.writeInt(u16, page[18..20], invalid.representation, .little);
-        std.mem.writeInt(u32, page[20..24], invalid.length, .little);
-        try space.writePages(&.{.{ .id = root, .source = &page }});
-        var value: [5964]u8 = undefined;
-        try std.testing.expectError(error.Corrupt, records.Table.init(space, table_resources).get("key", &value));
-    }
-}
-
-test "overflow reads share submissions across records and preserve caller ordering" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/batch", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 64 });
-    defer registry.deinit();
-    const page_resources = try storage.Resources.init(std.testing.allocator, io, .{ .cache_pages = 1 });
-    defer page_resources.deinit();
-    const options: storage.Store.Options = .{ .path = path, .metrics = &registry, .resources = page_resources };
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), table_resources);
-    const count = 64;
-    const values = try std.testing.allocator.alloc([8193]u8, count);
-    defer std.testing.allocator.free(values);
-    var keys: [count][2]u8 = undefined;
-    var writes: [count]records.Write = undefined;
-    for (&keys, values, &writes, 0..) |*key, *value, *write, i| {
-        std.mem.writeInt(u16, key, @intCast(i), .big);
-        @memset(value, @intCast(i));
-        write.* = .{ .key = key, .value = value };
-    }
-    try table.putBatch(&writes);
-    try store.waitDurable(try store.commit(1));
-    store.deinit();
-    store = try storage.Store.init(std.testing.allocator, io, options);
-    table = records.Table.init(try store.openSpace("records"), table_resources);
-    var reads: [count]records.Get = undefined;
-    var lengths: [count]?usize = undefined;
-    for (&reads, values, 0..) |*read, *value, i| read.* = .{ .key = &keys[count - 1 - i], .destination = value };
-    const before = store.read_batches.value();
-    try table.getBatch(&reads, &lengths);
-    try std.testing.expect(store.read_batches.value() - before < count / 4);
-    for (lengths, values, 0..) |length, *value, i| {
-        try std.testing.expectEqual(@as(?usize, 8193), length);
-        for (value) |byte| try std.testing.expectEqual(@as(u8, @intCast(count - 1 - i)), byte);
-    }
-}
-
-test "record trees reclaim sparse leaves and branches through shrink growth and aborted saves" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path, .maximum_wal_pages = 8192 };
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), table_resources);
-    const count = 2048;
-    const values = try std.testing.allocator.alloc([8193]u8, 192);
-    defer std.testing.allocator.free(values);
-    var keys: [192][16]u8 = undefined;
-    var writes: [192]records.Write = undefined;
-    var full_pages: usize = 0;
-    var high_water: u64 = 0;
-    for (0..7) |phase| {
-        for (0..2) |attempt| {
-            var begin: usize = 0;
-            while (begin < count) {
-                const length = @min(writes.len, count - begin);
-                for (keys[0..length], values[0..length], writes[0..length], begin..) |*key, *value, *write, id| {
-                    std.mem.writeInt(u128, key, id, .big);
-                    const size = churnLength(phase, id);
-                    @memset(value[0..size], @truncate(id * 17 + phase));
-                    write.* = .{ .key = key, .value = if (size == 0) null else value[0..size] };
-                }
-                try table.putBatch(writes[0..length]);
-                begin += length;
+    /// Packed reads fill one buffer in order, leave out what does not fit for another batch,
+    /// and refuse a value larger than the whole buffer.
+    fn packedGet(self: *Records, source: *model.Source, note: *model.Note) !void {
+        var keys: [reads_max]Key = undefined;
+        var slices: [reads_max][]const u8 = undefined;
+        var values: [reads_max]?[]const u8 = undefined;
+        var complete: [reads_max]bool = undefined;
+        var ids: [reads_max]usize = undefined;
+        const count = 1 + source.below(reads_max);
+        const prefix: ?usize = if (source.chance(25)) source.below(64) else null;
+        const room = source.pick(usize, &.{ 64, 2048, 9000, 40000, value_max });
+        var too_large = false;
+        for (0..count) |index| {
+            ids[index] = source.below(table_keys + 2);
+            keys[index] = tableKey(ids[index]);
+            slices[index] = keys[index].slice();
+            const row: Row = if (ids[index] < table_keys) self.current.rows[ids[index]] else .{};
+            too_large = too_large or (row.present and @min(row.length, prefix orelse row.length) > room);
+        }
+        note.print(" count={d} room={d} prefix={?d}", .{ count, room, prefix });
+        var output: records.PackedRead = .{ .bytes = self.buffer(0)[0..room], .values = values[0..count], .complete = complete[0..count], .prefix_bytes = prefix };
+        self.table.getPacked(slices[0..count], &output) catch |err| switch (err) {
+            error.BufferTooSmall => return if (too_large) {} else err,
+            else => return err,
+        };
+        var completed: usize = 0;
+        for (ids[0..count], values[0..count], complete[0..count]) |id, value, done| {
+            if (!done) {
+                if (value != null) return error.PackedDiffers;
+                continue;
             }
-            const shape = try structure.inspect(table);
-            if (phase == 0) full_pages = shape.pages;
-            if (phase == 1) try std.testing.expect(shape.pages * 3 < full_pages * 2);
-            if (phase == 5) {
-                try std.testing.expectEqual(@as(usize, 1), shape.pages);
-                try std.testing.expectEqual(@as(usize, 1), shape.height);
+            completed += 1;
+            const row: Row = if (id < table_keys) self.current.rows[id] else .{};
+            if (!row.present) {
+                if (value != null) return error.PackedDiffers;
+                continue;
             }
-            if (phase == 4) high_water = store.metadata.pages;
-            if (phase == 6) try std.testing.expect(store.metadata.pages <= high_water);
-            if (phase == 3 and attempt == 0) {
-                store.deinit();
-                store = try storage.Store.init(std.testing.allocator, io, options);
-                table = records.Table.init(try store.openSpace("records"), table_resources);
+            const expected = row.bytes()[0..@min(row.length, prefix orelse row.length)];
+            const actual = value orelse return error.PackedDiffers;
+            if (!std.mem.eql(u8, expected, actual)) return error.PackedDiffers;
+            if (expected.len != 0 and (@intFromPtr(actual.ptr) < @intFromPtr(output.bytes.ptr) or @intFromPtr(actual.ptr) + actual.len > @intFromPtr(output.bytes.ptr) + output.used)) return error.PackedOutside;
+        }
+        if (completed == 0 or too_large) return error.PackedStalled;
+    }
+
+    /// Scans of the table's keys, from a random key to a random bound, in random batch sizes.
+    /// A batch whose buffers are too small fails and leaves the cursor for a retry.
+    fn scan(self: *Records, source: *model.Source, note: *model.Note, comptime keys_only: bool) !void {
+        var after: [key_max]u8 = undefined;
+        var cursor: records.ScanCursor = .{ .after = &after };
+        var first: usize = 0;
+        if (source.chance(60)) {
+            first = source.below(table_keys);
+            const key = tableKey(first);
+            @memcpy(after[0..key.len], key.slice());
+            cursor.after_len = key.len;
+            first += 1;
+        }
+        const last = if (source.chance(40)) source.below(table_keys + 1) else table_keys;
+        const before = tableKey(last);
+        cursor.before = before.slice();
+        const batch = 1 + source.below(reads_max);
+        note.print(" from={d} to={d} batch={d}", .{ first, last, batch });
+        var id = first;
+        var key_bytes: [reads_max][key_max]u8 = undefined;
+        var rounds: usize = 0;
+        while (true) : (rounds += 1) {
+            if (rounds > 3 * table_keys + 8) return error.ScanDidNotEnd;
+            var result: records.ScanResult = undefined;
+            var entries: [reads_max]records.ScanEntry = undefined;
+            var names: [reads_max]records.ScanKey = undefined;
+            if (keys_only) {
+                for (&names, &key_bytes) |*name, *bytes| name.* = .{ .key = bytes };
+                result = try self.table.scanKeys(&cursor, names[0..batch]);
             } else {
-                try store.waitDurable(try store.commit(phase + 1));
-                store.deinit();
-                store = try storage.Store.init(std.testing.allocator, io, options);
-                table = records.Table.init(try store.openSpace("records"), table_resources);
+                const small = source.chance(10);
+                for (&entries, &key_bytes, 0..) |*entry, *bytes, index| entry.* = .{ .key = bytes, .value = self.buffer(index)[0 .. if (small) 64 else value_max] };
+                const kept = cursor.after_len;
+                result = self.table.scan(&cursor, entries[0..batch]) catch |err| switch (err) {
+                    error.BufferTooSmall => {
+                        if (!small or cursor.after_len != kept) return error.ScanDiffers;
+                        continue;
+                    },
+                    else => return err,
+                };
             }
-            _ = try structure.inspect(table);
-            const expected_phase = if (phase == 3 and attempt == 0) phase - 1 else phase;
-            for (0..count) |id| {
-                var key: [16]u8 = undefined;
-                std.mem.writeInt(u128, &key, id, .big);
-                const expected = churnLength(expected_phase, id);
-                const actual = try table.get(&key, &values[0]);
-                try std.testing.expectEqual(@as(?usize, if (expected == 0) null else expected), actual);
-                for (values[0][0..expected]) |byte| try std.testing.expectEqual(@as(u8, @truncate(id * 17 + expected_phase)), byte);
+            for (0..result.count) |index| {
+                while (id < last and !self.current.rows[id].present) id += 1;
+                if (id >= last) return error.ScanPastBound;
+                const name = if (keys_only) names[index].key[0..names[index].key_len] else entries[index].key[0..entries[index].key_len];
+                if (!tableKey(id).equals(name)) return error.ScanDiffers;
+                if (!keys_only and !std.mem.eql(u8, self.current.rows[id].bytes(), entries[index].value[0..entries[index].value_len])) return error.ScanDiffers;
+                id += 1;
             }
-            if (phase != 3 or attempt != 0) break;
+            if (!result.more) break;
         }
+        while (id < last and !self.current.rows[id].present) id += 1;
+        if (id < last) return error.ScanStoppedShort;
     }
-}
 
-fn churnLength(phase: usize, id: usize) usize {
-    return switch (phase) {
-        0, 6 => 519,
-        1 => if (id % 2 == 0) 0 else 519,
-        2 => if (id % 7 == 0) 8193 else if (id % 5 == 0) 768 else 519,
-        3 => 3,
-        4 => 1035,
-        5 => if (id == 0) 3 else 0,
-        else => unreachable,
-    };
-}
-
-test "structural inspection rejects lost pages and scanning rejects cyclic leaf links" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-    defer store.deinit();
-    const table = records.Table.init(try store.openSpace("records"), table_resources);
-    try table.put("key", "value");
-    var leaked: [1]storage.PageId = undefined;
-    try table.space.allocatePages(&leaked);
-    const zero: storage.Page = @splat(0);
-    try table.space.writePages(&.{.{ .id = leaked[0], .source = &zero }});
-    try std.testing.expectError(error.Corrupt, structure.inspect(table));
-    try table.space.freePages(&leaked);
-    _ = try structure.inspect(table);
-    const root = (try table.space.getRoot()).?;
-    var page: storage.Page = undefined;
-    try table.space.readPages(&.{.{ .id = root, .destination = &page }});
-    std.mem.writeInt(u64, page[8..16], @backingInt(root), .little);
-    try table.space.writePages(&.{.{ .id = root, .source = &page }});
-    try std.testing.expectError(error.Corrupt, structure.inspect(table));
-    var after: [16]u8 = undefined;
-    var key: [16]u8 = undefined;
-    var value: [16]u8 = undefined;
-    var cursor: records.ScanCursor = .{ .after = &after };
-    var entries: [2]records.ScanEntry = @splat(.{ .key = &key, .value = &value });
-    try std.testing.expectError(error.Corrupt, table.scan(&cursor, &entries));
-}
-
-test "a failed scan batch preserves its cursor for retry" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-    defer store.deinit();
-    const table = records.Table.init(try store.openSpace("records"), table_resources);
-    try table.putBatch(&.{ .{ .key = "a", .value = "first" }, .{ .key = "b", .value = "second" }, .{ .key = "c", .value = "third" } });
-    var after: [16]u8 = undefined;
-    var cursor: records.ScanCursor = .{ .after = &after, .after_len = 1 };
-    after[0] = 'a';
-    var keys: [2][16]u8 = undefined;
-    var values: [2][16]u8 = undefined;
-    var entries: [2]records.ScanEntry = .{ .{ .key = &keys[0], .value = &values[0] }, .{ .key = &keys[1], .value = values[1][0..1] } };
-    try std.testing.expectError(error.BufferTooSmall, table.scan(&cursor, &entries));
-    try std.testing.expectEqualStrings("a", cursor.after[0..cursor.after_len]);
-    entries[1].value = &values[1];
-    const result = try table.scan(&cursor, &entries);
-    try std.testing.expectEqual(@as(usize, 2), result.count);
-    try std.testing.expect(!result.more);
-    try std.testing.expectEqualStrings("b", entries[0].key[0..entries[0].key_len]);
-    try std.testing.expectEqualStrings("second", entries[0].value[0..entries[0].value_len]);
-    try std.testing.expectEqualStrings("c", entries[1].key[0..entries[1].key_len]);
-    try std.testing.expectEqualStrings("third", entries[1].value[0..entries[1].value_len]);
-}
-
-test "an overflowing leaf uses space on its left before allocating another page" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path };
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("sections"), table_resources);
-    var keys: [21][16]u8 = undefined;
-    var writes: [21]records.Write = undefined;
-    const value: [519]u8 = @splat(17);
-    for (&keys, &writes, 0..) |*key, *write, index| {
-        std.mem.writeInt(u128, key, index * 2, .big);
-        write.* = .{ .key = key, .value = &value };
-    }
-    try table.putBatch(&writes);
-    for (writes[0..3]) |*write| write.value = null;
-    try table.putBatch(writes[0..3]);
-    try store.waitDurable(try store.commit(1));
-    const pages_before = store.metadata.pages;
-    var inserted: [16]u8 = undefined;
-    std.mem.writeInt(u128, &inserted, 17, .big);
-    try table.put(&inserted, &value);
-    try std.testing.expectEqual(pages_before, store.metadata.pages);
-    try store.waitDurable(try store.commit(2));
-    store.deinit();
-    store = try storage.Store.init(std.testing.allocator, io, options);
-    table = records.Table.init(try store.openSpace("sections"), table_resources);
-    var buffer: [value.len]u8 = undefined;
-    for (keys, 0..) |key, index| {
-        const length = try table.get(&key, &buffer);
-        try std.testing.expectEqual(@as(?usize, if (index < 3) null else value.len), length);
-        if (length != null) try std.testing.expectEqualSlices(u8, &value, &buffer);
-    }
-    try std.testing.expectEqual(@as(?usize, value.len), try table.get(&inserted, &buffer));
-    try std.testing.expectEqualSlices(u8, &value, &buffer);
-    var after: [16]u8 = undefined;
-    var cursor: records.ScanCursor = .{ .after = &after };
-    var entry: [1]records.ScanEntry = .{.{ .key = &inserted, .value = &buffer }};
-    var count: usize = 0;
-    while (true) {
-        const result = try table.scan(&cursor, &entry);
-        if (result.count != 0) {
-            const expected = if (count < 6) (count + 3) * 2 else if (count == 6) 17 else (count + 2) * 2;
-            try std.testing.expectEqual(@as(u128, expected), std.mem.readInt(u128, &inserted, .big));
-            try std.testing.expectEqualSlices(u8, &value, &buffer);
-            count += 1;
-        }
-        if (!result.more) break;
-    }
-    try std.testing.expectEqual(@as(usize, keys.len - 3 + 1), count);
-}
-
-test "one record batch writes a shared parent only once" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 64 });
-    defer registry.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .metrics = &registry });
-    defer store.deinit();
-    const table = records.Table.init(try store.openSpace("sections"), table_resources);
-    var keys: [192][16]u8 = undefined;
-    var writes: [192]records.Write = undefined;
-    const value: [519]u8 = @splat(17);
-    for (&keys, &writes, 0..) |*key, *write, index| {
-        std.mem.writeInt(u128, key, index, .big);
-        write.* = .{ .key = key, .value = &value };
-    }
-    try table.putBatch(&writes);
-    try store.waitDurable(try store.commit(1));
-    const leaf_capacity = (storage.page_size - 16) / (8 + keys[0].len + value.len);
-    const leaves = 16;
-    for (writes[0..leaves], 0..) |*write, index| write.* = .{ .key = &keys[(index + 1) * leaf_capacity - 1], .value = null };
-    const before = store.wal_bytes.value();
-    try table.putBatch(writes[0..leaves]);
-    const frame_bytes = storage.page_size + 64;
-    try std.testing.expectEqual(@as(u64, (leaves + 1) * frame_bytes), store.wal_bytes.value() - before);
-    try store.waitDurable(try store.commit(2));
-    for (writes[0..leaves]) |write| {
-        var buffer: [value.len]u8 = undefined;
-        try std.testing.expectEqual(null, try table.get(write.key, &buffer));
-    }
-}
-
-test "fresh section indexes stay shallow and packed for every insertion order and batch size" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const count = 2048;
-    const Order = enum { ascending, descending, shuffled };
-    const io = std.testing.io;
-    for ([_]Order{ .ascending, .descending, .shuffled }) |pattern| {
-        for ([_]usize{ 1, 32, 192 }) |batch_size| {
-            errdefer std.debug.print("section index order={t} batch_size={d}\n", .{ pattern, batch_size });
-            var temporary = std.testing.tmpDir(.{});
-            defer temporary.cleanup();
-            const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-            defer std.testing.allocator.free(path);
-            const options: storage.Store.Options = .{ .path = path, .maximum_wal_pages = 4096 };
-            var store = try storage.Store.init(std.testing.allocator, io, options);
-            defer store.deinit();
-            var table = records.Table.init(try store.openSpace("sections"), table_resources);
-            var order: [count]u16 = undefined;
-            for (&order, 0..) |*id, index| id.* = @intCast(if (pattern == .descending) count - 1 - index else index);
-            if (pattern == .shuffled) {
-                var random = std.Random.DefaultPrng.init(0x73656374696f6e73);
-                random.random().shuffle(u16, &order);
-            }
-            var keys: [192][16]u8 = undefined;
-            var values: [192][519]u8 = undefined;
-            var writes: [192]records.Write = undefined;
-            var begin: usize = 0;
-            while (begin < order.len) {
-                const length = @min(batch_size, order.len - begin);
-                for (keys[0..length], values[0..length], writes[0..length], order[begin..][0..length]) |*key, *value, *write, id| {
-                    std.mem.writeInt(u128, key, id, .big);
-                    @memset(value, @truncate(id));
-                    std.mem.writeInt(u16, value[0..2], id, .little);
-                    write.* = .{ .key = key, .value = value };
+    fn cacheOperation(self: *Records, comptime C: type, cache: *C, operation: Operation, source: *model.Source, note: *model.Note) !model.Outcome {
+        switch (operation) {
+            .cache_edit => {
+                var keys: [4]Key = undefined;
+                var slices: [4][]const u8 = undefined;
+                var leases: [4]C.Lease = undefined;
+                var ids: [4]usize = undefined;
+                const count = 1 + source.below(@min(keys.len, cache.capacity));
+                for (0..count) |index| {
+                    ids[index] = table_keys + source.below(cache_keys);
+                    keys[index] = cachedKey(ids[index]);
+                    slices[index] = keys[index].slice();
                 }
-                try table.putBatch(writes[0..length]);
-                begin += length;
-            }
-            const shape = try structure.inspect(table);
-            try std.testing.expectEqual(@as(usize, count), shape.records);
-            try std.testing.expect(shape.height <= 3);
-            try std.testing.expect(shape.used_bytes * 3 >= shape.pages * storage.page_size * 2);
-            try store.waitDurable(try store.commit(1));
-            store.deinit();
-            store = try storage.Store.init(std.testing.allocator, io, options);
-            table = records.Table.init(try store.openSpace("sections"), table_resources);
-            var after: [16]u8 = undefined;
-            var cursor: records.ScanCursor = .{ .after = &after };
-            var entries: [192]records.ScanEntry = undefined;
-            for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-            var index: usize = 0;
-            while (true) {
-                const result = try table.scan(&cursor, &entries);
-                for (entries[0..result.count]) |entry| {
-                    try std.testing.expectEqual(@as(usize, 16), entry.key_len);
-                    try std.testing.expectEqual(@as(u128, index), std.mem.readInt(u128, entry.key[0..16], .big));
-                    try std.testing.expectEqual(@as(usize, 519), entry.value_len);
-                    try std.testing.expectEqual(@as(u16, @intCast(index)), std.mem.readInt(u16, entry.value[0..2], .little));
-                    for (entry.value[2..entry.value_len]) |byte| try std.testing.expectEqual(@as(u8, @truncate(index)), byte);
-                    index += 1;
-                }
-                var reads: [192]records.Get = undefined;
-                var lengths: [192]?usize = undefined;
-                for (entries[0..result.count], reads[0..result.count]) |entry, *read| read.* = .{ .key = entry.key[0..entry.key_len], .destination = entry.value };
-                try table.getBatch(reads[0..result.count], lengths[0..result.count]);
-                for (entries[0..result.count], lengths[0..result.count]) |entry, length| {
-                    try std.testing.expectEqual(@as(?usize, entry.value_len), length);
-                    const id: u16 = @intCast(std.mem.readInt(u128, entry.key[0..16], .big));
-                    try std.testing.expectEqual(id, std.mem.readInt(u16, entry.value[0..2], .little));
-                }
-                if (!result.more) break;
-            }
-            try std.testing.expectEqual(@as(usize, count), index);
-        }
-    }
-}
-
-fn verify(table: records.Table, expected: *const [64]Row) !void {
-    _ = try structure.inspect(table);
-    var after: [2]u8 = undefined;
-    var cursor: records.ScanCursor = .{ .after = &after };
-    var keys: [8][2]u8 = undefined;
-    var values: [8][8193]u8 = undefined;
-    var entries: [8]records.ScanEntry = undefined;
-    for (&entries, &keys, &values) |*entry, *key, *value| entry.* = .{ .key = key, .value = value };
-    var index: usize = 0;
-    while (true) {
-        const result = try table.scan(&cursor, &entries);
-        for (entries[0..result.count]) |entry| {
-            while (index < expected.len and !expected[index].present) index += 1;
-            try std.testing.expect(index < expected.len);
-            try std.testing.expectEqual(@as(usize, 2), entry.key_len);
-            try std.testing.expectEqual(index, std.mem.readInt(u16, entry.key[0..2], .big));
-            try std.testing.expectEqualSlices(u8, expected[index].bytes[0..expected[index].length], entry.value[0..entry.value_len]);
-            index += 1;
-        }
-        if (!result.more) break;
-    }
-    while (index < expected.len and !expected[index].present) index += 1;
-    try std.testing.expectEqual(expected.len, index);
-}
-
-pub fn run(input: []const u8) !void {
-    const io = std.testing.io;
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    try runAt(io, path, input);
-}
-
-pub fn runAt(io: std.Io, path: []const u8, input: []const u8) !void {
-    const table_resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const options: storage.Store.Options = .{ .path = path, .maximum_wal_pages = 4096, .checkpoint_bytes = 64, .io_mode = .standard };
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    try std.testing.expectEqual(@as(u64, 0), store.lastTick());
-    var table = records.Table.init(try store.openSpace("model"), table_resources);
-    var expected: [64]Row = @splat(.{});
-    var saved = expected;
-    var tick: u64 = 0;
-    var step: usize = 0;
-    while (step + 2 < input.len) : (step += 3) {
-        errdefer std.debug.print("records step={d} op={d} target={d} tick={d} phase={t}\n", .{ step / 3, input[step] % 8, input[step + 1] % expected.len, store.lastTick(), store.phase });
-        const id = input[step + 1] % expected.len;
-        var key: [2]u8 = undefined;
-        std.mem.writeInt(u16, &key, @intCast(id), .big);
-        switch (input[step] % 8) {
-            0, 1 => {
-                const lengths = [_]usize{ 0, 3, 42, 519, 1035, 8193 };
-                const length = lengths[input[step + 2] % lengths.len];
-                for (expected[id].bytes[0..length], 0..) |*byte, index| byte.* = @truncate(id * 7 + step + index);
-                expected[id].length = length;
-                expected[id].present = true;
-                try table.put(&key, expected[id].bytes[0..length]);
-            },
-            2 => {
-                try table.put(&key, null);
-                expected[id].present = false;
-            },
-            3 => {
-                var bytes: [8193]u8 = undefined;
-                const length = try table.get(&key, &bytes);
-                try std.testing.expectEqual(expected[id].present, length != null);
-                if (length) |size| try std.testing.expectEqualSlices(u8, expected[id].bytes[0..expected[id].length], bytes[0..size]);
-            },
-            4 => {
-                tick += 1;
-                try store.waitDurable(try store.commit(tick));
-                saved = expected;
-                for (0..input[step + 2] % 8) |_| _ = try store.pollMaintenance(.{ .index_entries = 4, .pages = 4 });
-            },
-            5 => {
-                store.deinit();
-                store = try storage.Store.init(std.testing.allocator, io, options);
-                table = records.Table.init(try store.openSpace("model"), table_resources);
-                expected = saved;
-                try verify(table, &expected);
-            },
-            6 => try verify(table, &expected),
-            7 => {
-                const count = 1 + input[step + 2] % 8;
-                var keys: [8][2]u8 = undefined;
-                var values: [8][8193]u8 = undefined;
-                var writes: [8]records.Write = undefined;
-                for (keys[0..count], values[0..count], writes[0..count], 0..) |*batch_key, *value, *write, index| {
-                    const target = (id + index * (input[step + 2] % 3)) % expected.len;
-                    std.mem.writeInt(u16, batch_key, @intCast(target), .big);
-                    const lengths = [_]usize{ 0, 42, 1277, 1278, 1900, 3000, 4064, 4065, 5964, 7064, 8193 };
-                    const length = lengths[(index + input[step + 2]) % lengths.len];
-                    const remove = (index + input[step + 2]) % 5 == 0;
-                    for (value[0..length], 0..) |*byte, offset| byte.* = @truncate(target * 7 + step + index + offset);
-                    write.* = .{ .key = batch_key, .value = if (remove) null else value[0..length] };
-                    expected[target].present = !remove;
-                    if (!remove) {
-                        expected[target].length = length;
-                        @memcpy(expected[target].bytes[0..length], value[0..length]);
+                note.print(" count={d}", .{count});
+                cache.acquireMany(slices[0..count], leases[0..count]) catch |err| switch (err) {
+                    error.CachePinned => return .exhausted,
+                    else => return err,
+                };
+                defer for (leases[0..count]) |lease| lease.release();
+                for (ids[0..count], leases[0..count], 0..) |id, lease, index| {
+                    try expectLease(C, lease, self.current.rows[id]);
+                    // A key leased twice in one batch is edited once.
+                    if (for (leases[0..index]) |other| {
+                        if (other.index == lease.index) break true;
+                    } else false) continue;
+                    switch (source.below(3)) {
+                        0 => {},
+                        1 => {
+                            lease.remove();
+                            self.current.rows[id] = .{};
+                            self.changed[id - table_keys] = true;
+                            note.print(" {d}=removed", .{id});
+                        },
+                        else => {
+                            var row = drawRow(source, &cache_lengths);
+                            row.present = true;
+                            if (C == Pooled) {
+                                // A value grows only under its one lease.
+                                if (cache.entries[lease.index].pins != 1) continue;
+                                if (!try self.reserveValue(C, cache, lease, row.length)) return .exhausted;
+                            }
+                            const bytes = lease.edit();
+                            @memcpy(bytes[0..row.length], row.bytes());
+                            lease.commit(row.length);
+                            self.current.rows[id] = row;
+                            self.changed[id - table_keys] = true;
+                            note.print(" {d}={d}/{d}", .{ id, row.fill, row.length });
+                        },
                     }
                 }
-                try table.putBatch(writes[0..count]);
+            },
+            .cache_hold => {
+                if (self.held_count == held_max) return .done;
+                const id = table_keys + source.below(cache_keys);
+                const key = cachedKey(id);
+                const lease = cache.acquire(key.slice()) catch |err| switch (err) {
+                    error.CachePinned => return .exhausted,
+                    else => return err,
+                };
+                self.held[self.held_count] = .{ .id = id, .index = lease.index, .generation = lease.generation };
+                self.held_count += 1;
+                note.print(" {d}", .{id});
+            },
+            .cache_release => {
+                if (self.held_count == 0) return .done;
+                const at = source.below(self.held_count);
+                (C.Lease{ .cache = cache, .index = self.held[at].index, .generation = self.held[at].generation }).release();
+                self.held[at] = self.held[self.held_count - 1];
+                self.held_count -= 1;
+            },
+            .cache_reserve => return self.cacheReserve(C, cache, source, note),
+            .cache_flush => try self.flush(),
+            .cache_scan => {
+                // From past every table key, so only cached keys, whose values fit the cache's buffers.
+                var after: [2]u8 = .{ 0, 0xff };
+                var cursor: records.ScanCursor = .{ .after = &after, .after_len = 2 };
+                // Up to a bound or to the end, as on disk: keys at or past it are left out.
+                const last = if (source.chance(40)) table_keys + source.below(cache_keys) else keys_total;
+                const before = if (last < keys_total) cachedKey(last) else Key{};
+                cursor.before = before.slice();
+                const batch = 1 + source.below(reads_max);
+                note.print(" to={d} batch={d}", .{ last, batch });
+                var id: usize = table_keys;
+                var key_bytes: [reads_max][2]u8 = undefined;
+                var entries: [reads_max]records.ScanEntry = undefined;
+                for (&entries, &key_bytes, 0..) |*entry, *bytes, index| entry.* = .{ .key = bytes, .value = self.buffer(index)[0..cache_value_bytes] };
+                for (0..keys_total + 1) |_| {
+                    const result = try cache.scan(&cursor, entries[0..batch]);
+                    for (entries[0..result.count]) |entry| {
+                        while (id < last and !self.current.rows[id].present) id += 1;
+                        if (id >= last or !cachedKey(id).equals(entry.key[0..entry.key_len])) return error.CacheScanDiffers;
+                        if (!std.mem.eql(u8, self.current.rows[id].bytes(), entry.value[0..entry.value_len])) return error.CacheScanDiffers;
+                        id += 1;
+                    }
+                    if (!result.more) break;
+                } else return error.ScanDidNotEnd;
+                while (id < last and !self.current.rows[id].present) id += 1;
+                if (id != last) return error.CacheScanStoppedShort;
+            },
+            .cache_drain => {
+                // With nothing held and nothing dirty, every slot can be had at once: no pin or
+                // value byte is lost to a path that forgot to give it back.
+                try self.flush();
+                var keys: [16]Key = undefined;
+                var slices: [16][]const u8 = undefined;
+                var leases: [16]C.Lease = undefined;
+                const count = @min(cache.capacity, keys.len);
+                const first = source.below(cache_keys);
+                for (keys[0..count], slices[0..count], 0..) |*key, *slice, at| {
+                    key.* = cachedKey(table_keys + (first + at) % cache_keys);
+                    slice.* = key.slice();
+                }
+                cache.acquireMany(slices[0..count], leases[0..count]) catch |err| switch (err) {
+                    error.CachePinned => return error.CacheLeaked,
+                    else => return err,
+                };
+                defer for (leases[0..count]) |lease| lease.release();
+                for (leases[0..count], 0..) |lease, at| try expectLease(C, lease, self.current.rows[table_keys + (first + at) % cache_keys]);
+            },
+            .cache_invalidate => {
+                const id = table_keys + source.below(cache_keys);
+                note.print(" {d}", .{id});
+                if (self.changed[id - table_keys]) return .done;
+                const key = cachedKey(id);
+                cache.invalidate(key.slice());
             },
             else => unreachable,
         }
+        return .done;
     }
-    try verify(table, &expected);
-}
 
-test "record pages match a reference model through splits deletion reuse and reopen" {
-    var input: [3072]u8 = undefined;
-    var random = std.Random.DefaultPrng.init(0xe848f71d);
-    random.random().bytes(&input);
-    try run(&input);
-    for (0..64) |index| {
-        input[index * 3] = 0;
-        input[index * 3 + 1] = @intCast(index);
-        input[index * 3 + 2] = 3;
-        input[192 + index * 3] = 2;
-        input[192 + index * 3 + 1] = @intCast(index);
-        input[192 + index * 3 + 2] = 0;
-    }
-    try run(input[0..384]);
-}
-
-test "single values cross page boundaries and reuse their overflow pages" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path, .maximum_wal_pages = 1024 };
-    var payload: [65536]u8 = undefined;
-    for (&payload, 0..) |*byte, index| byte.* = @truncate(index *% 31);
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    for ([_]usize{ 0, 18, storage.page_size - 24, storage.page_size - 23, 65536, 42, 0 }, 0..) |length, tick| {
-        const value = records.Value.init(try store.openSpace("value"));
-        try value.write(payload[0..length]);
-        try store.waitDurable(try store.commit(tick + 1));
-        store.deinit();
-        store = try storage.Store.init(std.testing.allocator, io, options);
-        const restored = records.Value.init(try store.openSpace("value"));
-        var destination: [65536]u8 = undefined;
-        try std.testing.expectEqual(@as(?usize, length), try restored.read(&destination));
-        try std.testing.expectEqualSlices(u8, payload[0..length], destination[0..length]);
-    }
-    try std.testing.expect(store.metadata.pages < 24);
-}
-
-test "batched records preserve ordering through a three-level tree and complete deletion" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path, .maximum_wal_pages = 4096 };
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), table_resources);
-    var order: [2048]u16 = undefined;
-    for (&order, 0..) |*id, index| id.* = @intCast(index);
-    var random = std.Random.DefaultPrng.init(0xb8532a96);
-    random.random().shuffle(u16, &order);
-    var keys: [128][16]u8 = undefined;
-    var values: [128][1035]u8 = undefined;
-    var writes: [128]records.Write = undefined;
-    for (0..16) |batch| {
-        for (&keys, &values, &writes, order[batch * 128 ..][0..128]) |*key, *value, *write, id| {
-            std.mem.writeInt(u128, key, id, .big);
-            @memset(value, @truncate(id));
-            std.mem.writeInt(u32, value[0..4], id, .little);
-            write.* = .{ .key = key, .value = value };
-        }
-        try table.putBatch(&writes);
-    }
-    try store.waitDurable(try store.commit(1));
-    const high_water = store.metadata.pages;
-    for (0..15) |batch| {
-        for (&keys, &writes, 0..) |*key, *write, index| {
-            std.mem.writeInt(u128, key, batch * 128 + index, .big);
-            write.* = .{ .key = key, .value = null };
-        }
-        try table.putBatch(&writes);
-    }
-    try store.waitDurable(try store.commit(2));
-    store.deinit();
-    store = try storage.Store.init(std.testing.allocator, io, options);
-    table = records.Table.init(try store.openSpace("records"), table_resources);
-    var reads: [128]records.Get = undefined;
-    var lengths: [128]?usize = undefined;
-    for (&keys, &values, &reads, 0..) |*key, *value, *read, index| {
-        std.mem.writeInt(u128, key, 1920 + index, .big);
-        read.* = .{ .key = key, .destination = value };
-    }
-    try table.getBatch(&reads, &lengths);
-    for (lengths, &values, 0..) |length, *value, index| {
-        try std.testing.expectEqual(@as(?usize, value.len), length);
-        try std.testing.expectEqual(@as(u32, @intCast(1920 + index)), std.mem.readInt(u32, value[0..4], .little));
-    }
-    for (&keys, &writes) |*key, *write| write.* = .{ .key = key, .value = null };
-    try table.putBatch(&writes);
-    try std.testing.expectEqual(null, try table.space.getRoot());
-    for (&keys, &values, &writes) |*key, *value, *write| write.* = .{ .key = key, .value = value };
-    try table.putBatch(&writes);
-    try std.testing.expect(store.metadata.pages <= high_water);
-}
-
-test "one batch grows multiple tree levels and changes overflow representations" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path, .maximum_wal_pages = 1024 };
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), table_resources);
-    var keys: [192][64]u8 = @splat(@splat(0));
-    const value: [1277]u8 = @splat(17);
-    var writes: [192]records.Write = undefined;
-    for (&keys, &writes, 0..) |*key, *write, index| {
-        std.mem.writeInt(u64, key[0..8], index, .big);
-        write.* = .{ .key = key, .value = &value };
-    }
-    try table.putBatch(&writes);
-    try store.waitDurable(try store.commit(1));
-    store.deinit();
-    store = try storage.Store.init(std.testing.allocator, io, options);
-    table = records.Table.init(try store.openSpace("records"), table_resources);
-    var destination: [1277]u8 = undefined;
-    for (&keys) |*key| {
-        try std.testing.expectEqual(@as(?usize, value.len), try table.get(key, &destination));
-        try std.testing.expectEqualSlices(u8, &value, &destination);
-    }
-    for (&writes) |*write| write.value = null;
-    try table.putBatch(&writes);
-    try std.testing.expectEqual(null, try table.space.getRoot());
-    const payload = try std.testing.allocator.alloc(u8, 2100000);
-    defer std.testing.allocator.free(payload);
-    const restored = try std.testing.allocator.alloc(u8, payload.len);
-    defer std.testing.allocator.free(restored);
-    for (payload, 0..) |*byte, index| byte.* = @truncate(index *% 31);
-    for ([_]usize{ 1277, 1278, 2626, 2627, 3976, 3977, 4064, 4065, 65536, 700000, 2100000, 8193, 0 }, 0..) |length, tick| {
-        try table.put(&keys[0], payload[0..length]);
-        try store.waitDurable(try store.commit(tick + 2));
-        store.deinit();
-        store = try storage.Store.init(std.testing.allocator, io, options);
-        table = records.Table.init(try store.openSpace("records"), table_resources);
-        try std.testing.expectEqual(@as(?usize, length), try table.get(&keys[0], restored));
-        try std.testing.expectEqualSlices(u8, payload[0..length], restored[0..length]);
-        _ = try structure.inspect(table);
-    }
-}
-
-test "bulk sorting bounds writes and preserves last writes across sorting windows" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/bulk", .{temporary.sub_path});
-    defer allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path };
-    var registry = try metrics.Registry.init(allocator, io, .{ .capacity = 64 });
-    defer registry.deinit();
-    var store = try storage.Store.init(allocator, io, .{ .path = path, .metrics = &registry });
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), table_resources);
-    const keys = try allocator.alloc([16]u8, 4096);
-    defer allocator.free(keys);
-    const writes = try allocator.alloc(records.Write, 8192);
-    defer allocator.free(writes);
-    var order: [4096]u16 = undefined;
-    const value: [519]u8 = @splat(17);
-    for (keys, &order, 0..) |*key, *id, at| {
-        std.mem.writeInt(u128, key, at, .big);
-        id.* = @intCast(at);
-    }
-    var prng = std.Random.DefaultPrng.init(0x6261746368);
-    prng.random().shuffle(u16, &order);
-    for (writes[0..4096], order) |*write, id| write.* = .{ .key = &keys[id], .value = &value };
-    try table.putBatch(writes[0..4096]);
-    try std.testing.expect(store.wal_bytes.value() < 4096 * value.len * 2);
-    for (writes[4096..], order) |*write, id| write.* = .{ .key = &keys[id], .value = if (id % 3 == 0) null else "last" };
-    try table.putBatch(writes);
-    _ = try structure.inspect(table);
-    try store.waitDurable(try store.commit(1));
-    store.deinit();
-    store = try storage.Store.init(allocator, io, options);
-    table = records.Table.init(try store.openSpace("records"), table_resources);
-    _ = try structure.inspect(table);
-    var bytes: [519]u8 = undefined;
-    for (keys, 0..) |*key, id| {
-        const length = try table.get(key, &bytes);
-        if (id % 3 == 0) {
-            try std.testing.expectEqual(null, length);
-        } else {
-            try std.testing.expectEqual(@as(?usize, 4), length);
-            try std.testing.expectEqualStrings("last", bytes[0..length.?]);
-        }
-    }
-}
-
-test "batched multi-index blobs survive reopen deletion and page reuse" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    const resources = try records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/large", .{temporary.sub_path});
-    const options: storage.Store.Options = .{ .path = path };
-    var store = try storage.Store.init(allocator, io, options);
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), resources);
-    const size = 1400000;
-    const source = try allocator.alloc(u8, size);
-    defer allocator.free(source);
-    const destination = try allocator.alloc(u8, size * 2);
-    defer allocator.free(destination);
-    for (source, 0..) |*byte, index| byte.* = @truncate(index *% 31);
-    const writes = [_]records.Write{ .{ .key = "a", .value = source }, .{ .key = "b", .value = source[0 .. size - 17] } };
-    try table.putBatch(&writes);
-    try store.waitDurable(try store.commit(1));
-    const pages = store.metadata.pages;
-    store.deinit();
-    store = try storage.Store.init(allocator, io, options);
-    table = records.Table.init(try store.openSpace("records"), resources);
-    const requests = [_]records.Get{ .{ .key = "b", .destination = destination[0..size] }, .{ .key = "a", .destination = destination[size..] } };
-    var lengths: [2]?usize = undefined;
-    try table.getBatch(&requests, &lengths);
-    try std.testing.expectEqual(@as(?usize, size - 17), lengths[0]);
-    try std.testing.expectEqual(@as(?usize, size), lengths[1]);
-    try std.testing.expectEqualSlices(u8, source[0 .. size - 17], destination[0 .. size - 17]);
-    try std.testing.expectEqualSlices(u8, source, destination[size..]);
-    try table.putBatch(&.{ .{ .key = "a", .value = null }, .{ .key = "b", .value = null } });
-    try table.putBatch(&writes);
-    try std.testing.expectEqual(pages, store.metadata.pages);
-    try store.waitDurable(try store.commit(2));
-    _ = try structure.inspect(table);
-}
-
-test "independent lookups and mutations progress around a paused read on small stacks" {
-    const Actor = struct {
-        table: records.Table,
-        length: usize,
-        expected: u8,
-        write: bool = false,
-        gate: ?*fault.Disk.IoGate = null,
-        bytes: [8193]u8 = undefined,
-        done: std.Io.Event = .unset,
-        result: anyerror!void = {},
-        fn run(self: *@This()) void {
-            if (self.gate) |gate| gate.thread.store(std.Thread.getCurrentId(), .release);
-            self.result = self.execute();
-            self.done.set(std.testing.io);
-        }
-        fn execute(self: *@This()) !void {
-            if (self.write) {
-                @memset(self.bytes[0..self.length], self.expected);
-                try self.table.put("key", self.bytes[0..self.length]);
+    /// Room for a pooled value: dirty victims are written back first. False when every byte is pinned.
+    fn reserveValue(self: *Records, comptime C: type, cache: *C, lease: C.Lease, length: usize) !bool {
+        _ = self;
+        var victims: [8]C.Lease = undefined;
+        for (0..cache.entries.len + 1) |_| {
+            switch (try cache.reserveValue(lease, length, &victims)) {
+                .ready => return true,
+                .blocked => return false,
+                .writeback => |dirty| try writeBack(C, cache, dirty),
             }
-            try std.testing.expectEqual(@as(?usize, self.length), try self.table.get("key", &self.bytes));
-            try std.testing.expect(std.mem.allEqual(u8, self.bytes[0..self.length], self.expected));
         }
-    };
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/readers", .{temporary.sub_path});
-    defer allocator.free(path);
-    const pages = try storage.Resources.init(allocator, io, .{ .cache_pages = 1, .readers = 2, .io_mode = .standard });
-    defer pages.deinit();
-    var store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard, .resources = pages, .maximum_wal_pages = 128 });
-    defer store.deinit();
-    const resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 1 });
-    defer resources.deinit();
-    const a = try store.openSpace("a");
-    const b = try store.openSpace("b");
-    const c = try store.openSpace("c");
-    const first = records.Table.init(a, resources);
-    const second = records.Table.init(b, resources);
-    const third = records.Table.init(c, resources);
-    const large: [8193]u8 = @splat(31);
-    const small: [32]u8 = @splat(22);
-    try first.put("key", &large);
-    try second.put("key", &small);
-    const root = (try a.getRoot()).?;
-    const offset = store.locations.get(@backingInt(root)).?.current;
-    var disk = try fault.Disk.init(allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), false);
-    defer disk.deinit();
-    const modeled = disk.interface();
-    defer disk.detach();
-    store.bindIo(modeled);
-    var gate: fault.Disk.IoGate = .{ .file = store.wal, .offset = offset + 32 };
-    disk.read_gate = &gate;
-    var paused: Actor = .{ .table = first, .length = large.len, .expected = 31, .gate = &gate };
-    const background = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Actor.run, .{&paused});
-    defer background.join();
-    defer gate.release.set(io);
-    try gate.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    var lookup: Actor = .{ .table = second, .length = small.len, .expected = 22 };
-    const reader = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Actor.run, .{&lookup});
-    defer reader.join();
-    defer gate.release.set(io);
-    try lookup.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    try lookup.result;
-    var mutation: Actor = .{ .table = third, .length = 32, .expected = 17, .write = true };
-    const writer = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Actor.run, .{&mutation});
-    defer writer.join();
-    defer gate.release.set(io);
-    try mutation.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    try mutation.result;
-    try std.testing.expect(!paused.done.isSet());
-    gate.release.set(io);
-    try paused.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    try paused.result;
-}
+        return error.ReservationDidNotEnd;
+    }
 
-test "batched checkpoint retains upcoming leaves and recovers complete replacements" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/prefetch", .{temporary.sub_path});
-    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 128 });
-    defer registry.deinit();
-    const resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .metrics = &registry });
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), resources);
-    const count = 512;
-    const values = try std.testing.allocator.alloc([2048]u8, count);
-    defer std.testing.allocator.free(values);
-    var keys: [count][8]u8 = undefined;
-    var writes: [count]records.Write = undefined;
-    for (&keys, values, &writes, 0..) |*key, *value, *write, index| {
-        std.mem.writeInt(u64, key, index, .big);
-        @memset(value, @truncate(index));
-        write.* = .{ .key = key, .value = value };
+    fn writeBack(comptime C: type, cache: *C, dirty: []const C.Lease) !void {
+        defer for (dirty) |victim| victim.release();
+        var writes: [records.Table.write_batch_size]records.Write = undefined;
+        for (dirty, writes[0..dirty.len]) |victim, *write| write.* = .{ .key = victim.key(), .value = victim.read() };
+        try cache.writeBack(writes[0..dirty.len]);
+        for (dirty) |victim| victim.markWritten();
     }
-    try table.putBatch(&writes);
-    try store.waitDurable(try store.commit(1));
-    const shape = try structure.inspect(table);
-    try std.testing.expectEqual(@as(usize, count), shape.records);
-    for (values, 0..) |*value, index| @memset(value, @truncate(index + 1));
-    const before = store.read_batches.value();
-    try table.putBatch(&writes);
-    const windows = try std.math.divCeil(usize, count, storage.batch_size);
-    try std.testing.expect(store.read_batches.value() - before <= windows * (shape.height + 1));
-    try store.waitDurable(try store.commit(2));
-    store.deinit();
-    store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-    try std.testing.expectEqual(@as(u64, 2), store.lastTick());
-    table = records.Table.init(try store.openSpace("records"), resources);
-    var bytes: [2048]u8 = undefined;
-    for (keys, values) |key, value| {
-        try std.testing.expectEqual(@as(?usize, bytes.len), try table.get(&key, &bytes));
-        try std.testing.expectEqualSlices(u8, &value, &bytes);
-    }
-    try std.testing.expectEqual(@as(usize, count), (try structure.inspect(table)).records);
-}
 
-test "sparse record batches preserve duplicate missing and caller ordered results" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/audit", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .maximum_wal_pages = 16384 });
-    defer store.deinit();
-    var table = records.Table.init(try store.openSpace("records"), resources);
-    var keys: [192][16]u8 = undefined;
-    var values: [192][1035]u8 = undefined;
-    var writes: [192]records.Write = undefined;
-    var start: usize = 0;
-    while (start < 2048) {
-        const count = @min(writes.len, 2048 - start);
-        for (keys[0..count], values[0..count], writes[0..count], 0..) |*key, *value, *write, index| {
-            std.mem.writeInt(u128, key, start + index, .big);
-            @memset(value, 0);
-            std.mem.writeInt(u32, value[0..4], @intCast(start + index), .little);
-            write.* = .{ .key = key, .value = value };
+    /// Reserving without reading: misses are filled by the caller, from the table or anew.
+    fn cacheReserve(self: *Records, comptime C: type, cache: *C, source: *model.Source, note: *model.Note) !model.Outcome {
+        var keys: [3]Key = undefined;
+        var slices: [3][]const u8 = undefined;
+        var leases: [3]C.Lease = undefined;
+        var victims: [3]C.Lease = undefined;
+        var ids: [3]usize = undefined;
+        const count = 1 + source.below(@min(keys.len, cache.capacity));
+        for (0..count) |index| {
+            ids[index] = table_keys + source.below(cache_keys);
+            keys[index] = cachedKey(ids[index]);
+            slices[index] = keys[index].slice();
         }
-        try table.putBatch(writes[0..count]);
-        start += count;
-    }
-    _ = try store.commit(1);
-    for ([_]usize{ 1, 24, 96, 192 }) |count| {
-        var reads: [192]records.Get = undefined;
-        var lengths: [192]?usize = undefined;
-        for (keys[0..count], values[0..count], reads[0..count], 0..) |*key, *value, *read, index| {
-            const id = if (index % 11 == 0) 3000 + index else if (index % 7 == 0) 0 else index * 2048 / count;
-            std.mem.writeInt(u128, key, id, .big);
-            read.* = .{ .key = key, .destination = value };
+        const limit = cache.entries.len - source.below(2);
+        note.print(" count={d} limit={d}", .{ count, limit });
+        for (0..cache.entries.len + 1) |attempt| {
+            if (attempt == cache.entries.len) return error.ReservationDidNotEnd;
+            switch (try cache.reserveMany(slices[0..count], leases[0..count], &victims, limit)) {
+                .ready => break,
+                .blocked => return .exhausted,
+                .writeback => |dirty| try writeBack(C, cache, dirty),
+            }
         }
-        try table.getBatch(reads[0..count], lengths[0..count]);
-        for (lengths[0..count], values[0..count], 0..) |length, value, index| {
-            if (index % 11 == 0) {
-                try std.testing.expectEqual(null, length);
+        defer for (leases[0..count]) |lease| lease.release();
+        for (ids[0..count], leases[0..count], 0..) |id, lease, index| {
+            const entry = &cache.entries[lease.index];
+            if (entry.loaded or entry.filling) continue;
+            var fill = lease.reserve();
+            if (C == Pooled) {
+                var held: [8]C.Lease = undefined;
+                const prepared = for (0..cache.entries.len + 1) |_| {
+                    switch (try fill.prepare(cache_value_bytes, &held)) {
+                        .ready => break true,
+                        .blocked => break false,
+                        .writeback => |dirty| try writeBack(C, cache, dirty),
+                    }
+                } else return error.ReservationDidNotEnd;
+                if (!prepared) {
+                    // Nothing was read: the slot is given up, and the key is read again when asked.
+                    fill.cancel();
+                    for (leases[0..count]) |other| if (cache.entries[other.index].occupied and !cache.entries[other.index].loaded and !cache.entries[other.index].filling) cache.invalidate(other.key());
+                    return .exhausted;
+                }
+            }
+            if (source.chance(50)) {
+                // Read from the table, as the chunk store loads a section.
+                const length = try self.table.get(keys[index].slice(), fill.bytes);
+                fill.load(length);
+                note.print(" {d} loaded", .{id});
             } else {
-                const id = if (index % 7 == 0) 0 else index * 2048 / count;
-                try std.testing.expectEqual(@as(?usize, 1035), length);
-                try std.testing.expectEqual(@as(u32, @intCast(id)), std.mem.readInt(u32, value[0..4], .little));
+                var row = drawRow(source, &cache_lengths);
+                row.present = true;
+                @memcpy(fill.bytes[0..row.length], row.bytes());
+                fill.publish(row.length);
+                self.current.rows[id] = row;
+                self.changed[id - table_keys] = true;
+                note.print(" {d} published {d}/{d}", .{ id, row.fill, row.length });
             }
         }
+        for (ids[0..count], leases[0..count]) |id, lease| try expectLease(C, lease, self.current.rows[id]);
+        return .done;
     }
-}
 
-test "record navigation survives page eviction and invalidates only changed content" {
-    for ([_]usize{ 1, 2 }) |readers| {
-        const io = std.testing.io;
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/navigation-eviction", .{temporary.sub_path});
-        var registry = try metrics.Registry.init(std.testing.allocator, io, .{});
-        defer registry.deinit();
-        const pages = try storage.Resources.init(std.testing.allocator, io, .{ .cache_pages = 1, .readers = 1 });
-        defer pages.deinit();
-        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .resources = pages });
-        defer store.deinit();
-        const resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = readers, .writers = 1, .navigation_pages = 1, .metrics = &registry });
-        defer resources.deinit();
-        const space = try store.openSpace("records");
-        const table = records.Table.init(space, resources);
-        try table.put("key", "first");
-        var value: [16]u8 = undefined;
-        try std.testing.expectEqual(@as(?usize, 5), try table.get("key", &value));
-        const decoded = resources.navigation_decoded.value();
-        for (0..8) |_| {
-            try std.testing.expectEqual(@as(?usize, 5), try table.get("key", &value));
-            try std.testing.expectEqualStrings("first", value[0..5]);
-        }
-        try std.testing.expectEqual(@as(u64, 1), decoded);
-        try std.testing.expectEqual(decoded, resources.navigation_decoded.value());
-        var ids: [1]storage.PageId = undefined;
-        try space.allocatePages(&ids);
-        const other: storage.Page = @splat(0x37);
-        try space.writePages(&.{.{ .id = ids[0], .source = &other }});
-        try std.testing.expectEqual(@as(?usize, 5), try table.get("key", &value));
-        try std.testing.expectEqualStrings("first", value[0..5]);
-        try std.testing.expectEqual(decoded, resources.navigation_decoded.value());
-        try std.testing.expectEqual(@as(u64, 1), resources.navigation_reused.value());
-        try std.testing.expectEqual(@as(u64, 8), resources.locations_reused.value());
-        try table.put("key", "second");
-        try std.testing.expectEqual(@as(?usize, 6), try table.get("key", &value));
-        try std.testing.expectEqualStrings("second", value[0..6]);
-        try std.testing.expectEqual(decoded + 1, resources.navigation_decoded.value());
+    fn expectLease(comptime C: type, lease: C.Lease, row: Row) !void {
+        const value = lease.read();
+        if ((value == null) == row.present) return error.CacheDiffers;
+        if (value) |bytes| if (!std.mem.eql(u8, row.bytes(), bytes)) return error.CacheDiffers;
     }
-}
 
-test "cached record locations preserve collisions deletion and root replacement" {
-    const io = std.testing.io;
-    for ([_]usize{ 0, 1, 5 }) |capacity| {
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/locations", .{temporary.sub_path});
-        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-        defer store.deinit();
-        const resources = try records.Resources.init(std.testing.allocator, io, .{ .cached_locations = capacity });
-        defer resources.deinit();
-        const space = try store.openSpace("records");
-        const table = records.Table.init(space, resources);
-        try table.putBatch(&.{ .{ .key = "first", .value = "one" }, .{ .key = "second", .value = "two" } });
-        var bytes: [4][32]u8 = undefined;
-        var requests: [4]records.Get = undefined;
-        var lengths: [4]?usize = undefined;
-        for ([_][]const u8{ "first", "second", "first", "missing" }, &bytes, &requests) |key, *output, *request| request.* = .{ .key = key, .destination = output };
-        for (0..4) |_| {
-            try table.prefixesBatch(&requests, &lengths);
-            try std.testing.expectEqual([4]?usize{ 3, 3, 3, null }, lengths);
-            try std.testing.expectEqualStrings("one", bytes[0][0..3]);
-            try std.testing.expectEqualStrings("two", bytes[1][0..3]);
-            try std.testing.expectEqualStrings("one", bytes[2][0..3]);
+    /// Power is lost at a write or sync of a window of work, or just after it.
+    fn crash(self: *Records, source: *model.Source, note: *model.Note) !model.Outcome {
+        const io = self.environment.io;
+        // Opened afresh, so no I/O is under way as the disk is put beneath the store.
+        try self.reopen(io);
+        const directory = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(self.environment.path).?, .{});
+        defer directory.close(io);
+        var name: [64]u8 = undefined;
+        const staging = try directory.createFile(io, try std.fmt.bufPrint(&name, "{s}.wal.next", .{std.fs.path.basename(self.environment.path)}), .{ .read = true });
+        defer staging.close(io);
+        const cut = 1 + source.below(300);
+        const short = source.chance(50);
+        const mode = source.pick(fault.Disk.Mode, std.enums.values(fault.Disk.Mode));
+        note.print(" cut={d} short={} mode={t}:", .{ cut, short, mode });
+        var disk = try fault.Disk.init(std.heap.page_allocator, io, &.{ self.store.database, self.store.wal, staging }, cut, short);
+        var attached = true;
+        defer {
+            // On a failure, the store goes back to the real disk before the model is let go.
+            if (attached) {
+                if (self.open) self.store.bindIo(io);
+                disk.detach();
+            }
+            disk.deinit();
         }
-        if (capacity == 1) {
-            try std.testing.expectEqual(@as(?usize, 3), try table.get("first", &bytes[0]));
-            resources.locations[0].hash = std.hash.Wyhash.hash(0, "second");
-            try std.testing.expectEqual(@as(?usize, 3), try table.get("second", &bytes[1]));
-            try std.testing.expectEqualStrings("two", bytes[1][0..3]);
-        }
-        const root = try space.getRoot();
-        try space.setRoot(null);
-        try table.getBatch(&requests, &lengths);
-        try std.testing.expectEqual([4]?usize{ null, null, null, null }, lengths);
-        try space.setRoot(root);
-        try table.getBatch(&requests, &lengths);
-        try std.testing.expectEqual([4]?usize{ 3, 3, 3, null }, lengths);
-        try table.putBatch(&.{ .{ .key = "first", .value = null }, .{ .key = "second", .value = "replacement" } });
-        for (0..4) |_| {
-            try table.getBatch(&requests, &lengths);
-            try std.testing.expectEqual([4]?usize{ null, 11, null, null }, lengths);
-            try std.testing.expectEqualStrings("replacement", bytes[1][0..11]);
-        }
-        try table.put("first", "new");
-        try table.getBatch(&requests, &lengths);
-        try std.testing.expectEqual([4]?usize{ 3, 11, 3, null }, lengths);
-        try std.testing.expectEqualStrings("new", bytes[0][0..3]);
-        try std.testing.expectEqualStrings("new", bytes[2][0..3]);
-    }
-}
-
-test "borrowed node navigation invalidates after page rewrite and detects new corruption" {
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/navigation", .{temporary.sub_path});
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const resources = try records.Resources.init(allocator, std.testing.io, .{ .readers = 1, .writers = 1, .navigation_pages = 1 });
-    defer resources.deinit();
-    var store = try storage.Store.init(allocator, std.testing.io, .{ .path = path });
-    defer store.deinit();
-    const space = try store.openSpace("records");
-    const table = records.Table.init(space, resources);
-    var value: [16]u8 = undefined;
-    try table.put("key", "first");
-    try std.testing.expectEqual(@as(?usize, 5), try table.get("key", &value));
-    try std.testing.expectEqualSlices(u8, "first", value[0..5]);
-    const root = (try space.getRoot()).?;
-    var held: [1]storage.PageLease = undefined;
-    try space.borrowPages(&.{root}, &held);
-    defer held[0].release();
-    try table.put("key", "second");
-    try std.testing.expectEqual(@as(?usize, 6), try table.get("key", &value));
-    try std.testing.expectEqualSlices(u8, "second", value[0..6]);
-    var page: storage.Page = undefined;
-    try space.readPages(&.{.{ .id = (try space.getRoot()).?, .destination = &page }});
-    std.mem.writeInt(u16, page[16..18], 0, .little);
-    try space.writePages(&.{.{ .id = (try space.getRoot()).?, .source = &page }});
-    try std.testing.expectError(error.Corrupt, table.get("key", &value));
-}
-
-test "compound record changes exclude concurrent commits" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_bytes: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/compound", .{temporary.sub_path});
-    const io = std.testing.io;
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 128 });
-    var closed = false;
-    defer if (!closed) store.deinit();
-    const resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1 });
-    defer resources.deinit();
-    const space = try store.openSpace("test");
-    const table = records.Table.init(space, resources);
-    const Commit = struct {
-        store: *storage.Store,
-        started: std.Io.Event = .unset,
-        result: anyerror!void = error.CommitNotRun,
-        fn run(self: *@This()) void {
-            self.started.set(self.store.io);
-            self.result = blk: {
-                _ = self.store.commit(1) catch |err| break :blk err;
-                break :blk {};
+        self.store.bindIo(disk.interface());
+        // The window ends once the WAL is replaced: the next replacement would be a file the
+        // disk does not model. The storage model loses power across replacements.
+        const inode = (try self.store.wal.stat(io)).inode;
+        for (0..1 + source.below(12)) |_| {
+            const operation = draw(source, true);
+            note.print(" {t}", .{operation});
+            _ = self.apply(operation, source, note) catch |err| switch (err) {
+                error.IoFailure, error.FailedTransaction, error.NoSpace, error.CachePinned => break,
+                else => return err,
             };
+            if (disk.failed or (try self.store.wal.stat(io)).inode != inode) break;
         }
-    };
-    var commit: Commit = .{ .store = &store };
-    var thread: ?std.Thread = null;
-    defer if (thread) |active| active.join();
-    {
-        const mutation = space.mutate();
-        defer mutation.end();
-        try table.putBatch(&.{.{ .key = "block", .value = "moved" }});
-        thread = try std.Thread.spawn(.{}, Commit.run, .{&commit});
-        commit.started.waitUncancelable(io);
-        try table.putBatch(&.{.{ .key = "inventory", .value = "moved" }});
+        self.close();
+        disk.detach();
+        attached = false;
+        disk.crash(mode);
+        disk.cut = std.math.maxInt(usize);
+        disk.failed = false;
+        attached = true;
+        try self.reopen(disk.interface());
+        try disk.writeBack(&.{ self.store.database, self.store.wal });
+        return .crashed;
     }
-    thread.?.join();
-    thread = null;
-    try commit.result;
-    try store.waitDurable(store.lastCommit());
-    try std.testing.expectEqual(@as(u64, 1), store.lastTick());
-    store.deinit();
-    closed = true;
-    var reopened = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 128 });
-    defer reopened.deinit();
-    const persisted = records.Table.init(try reopened.openSpace("test"), resources);
-    var block: [16]u8 = undefined;
-    var inventory: [16]u8 = undefined;
-    var lengths: [2]?usize = undefined;
-    try persisted.getBatch(&.{ .{ .key = "block", .destination = &block }, .{ .key = "inventory", .destination = &inventory } }, &lengths);
-    try std.testing.expectEqualStrings("moved", block[0..lengths[0].?]);
-    try std.testing.expectEqualStrings("moved", inventory[0..lengths[1].?]);
+
+    fn check(context: *anyopaque) !void {
+        const self = of(context);
+        try self.verify(false);
+        switch (self.cache) {
+            inline else => |*cache| for (self.held[0..self.held_count]) |held| {
+                try expectLease(@TypeOf(cache.*), .{ .cache = cache, .index = held.index, .generation = held.generation }, self.current.rows[held.id]);
+            },
+        }
+    }
+
+    /// The bytes and lengths of the table keys written since the last look, and every length
+    /// when asked. A reopening marks every key written.
+    fn verify(self: *Records, every_length: bool) !void {
+        const lengths_max = 160;
+        var keys: [lengths_max]Key = undefined;
+        var slices: [lengths_max][]const u8 = undefined;
+        var lengths: [lengths_max]?usize = undefined;
+        var ids: [lengths_max]usize = undefined;
+        var count: usize = 0;
+        for (0..table_keys + 1) |id| {
+            if (count == lengths_max or (id == table_keys and count != 0)) {
+                try self.table.lengthsBatch(slices[0..count], lengths[0..count]);
+                for (ids[0..count], lengths[0..count]) |at, length| {
+                    const row = self.current.rows[at];
+                    if (length != (if (row.present) @as(?usize, row.length) else null)) return error.TableDiffers;
+                }
+                count = 0;
+            }
+            if (id == table_keys) break;
+            if (!every_length and !self.touched[id]) continue;
+            keys[count] = tableKey(id);
+            slices[count] = keys[count].slice();
+            ids[count] = id;
+            count += 1;
+        }
+        var requests: [reads_max]records.Get = undefined;
+        for (0..table_keys + 1) |id| {
+            if (count == reads_max or (id == table_keys and count != 0)) {
+                try self.table.getBatch(requests[0..count], lengths[0..count]);
+                for (ids[0..count], requests[0..count]) |at, request| {
+                    const row = self.current.rows[at];
+                    if (!std.mem.eql(u8, row.bytes(), request.destination[0..row.length])) return error.TableDiffers;
+                }
+                count = 0;
+            }
+            if (id == table_keys) break;
+            if (!self.current.rows[id].present or !self.touched[id]) continue;
+            keys[count] = tableKey(id);
+            requests[count] = .{ .key = keys[count].slice(), .destination = self.buffer(count)[0..value_max] };
+            ids[count] = id;
+            count += 1;
+        }
+        self.touched = @splat(false);
+    }
+};
+
+test "records hold what each commit held through the cache, exhaustion and power loss" {
+    var state: Records = undefined;
+    deepest = 0;
+    try model.seeds(state.driven(), .{ .seeds = 24, .steps = 300 });
+    if (std.testing.environ.getPosix("LR_SEED") == null and deepest < 3) return error.TreesStayedShallow;
 }
 
-test "key scans paginate without requiring value buffers" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/keys", .{directory.sub_path});
-    const io = std.testing.io;
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
-    defer store.deinit();
-    const resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    const table = records.Table.init(try store.openSpace("keys"), resources);
-    const large: [32 * 1024]u8 = @splat(9);
-    try table.putBatch(&.{ .{ .key = "a", .value = &large }, .{ .key = "b", .value = &large } });
-    var after: [16]u8 = undefined;
-    var cursor: records.ScanCursor = .{ .after = &after };
-    var key: [16]u8 = undefined;
-    var rows: [1]records.ScanKey = .{.{ .key = &key }};
-    const first = try table.scanKeys(&cursor, &rows);
-    try std.testing.expectEqual(@as(usize, 1), first.count);
-    try std.testing.expect(first.more);
-    try std.testing.expectEqualStrings("a", key[0..rows[0].key_len]);
-    const second = try table.scanKeys(&cursor, &rows);
-    try std.testing.expectEqual(@as(usize, 1), second.count);
-    try std.testing.expect(!second.more);
-    try std.testing.expectEqualStrings("b", key[0..rows[0].key_len]);
-}
-
-test "a scan stops before its bound, on disk and in the cache alike" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/bounded", .{directory.sub_path});
-    const io = std.testing.io;
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
-    defer store.deinit();
-    const resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1, .writers = 1 });
-    defer resources.deinit();
-    const table = records.Table.init(try store.openSpace("bounded"), resources);
-    // Past the bound lie values too large for the scan's buffers, which it must not touch.
-    const large: [64]u8 = @splat(9);
-    try table.putBatch(&.{ .{ .key = "a1", .value = "x" }, .{ .key = "a3", .value = "y" }, .{ .key = "b1", .value = &large } });
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 32 });
-    defer registry.deinit();
-    var cache = try records.Cache.init(arena.allocator(), io, table, .{ .metrics = &registry, .slots = 8, .key_bytes = 4, .value_bytes = 4, .scan_batch = 8 });
-    // Cached, on either side of the bound.
-    for ([_][]const u8{ "a2", "b0" }) |key| {
-        const lease = try cache.acquire(key);
-        lease.edit()[0] = 'z';
-        lease.commit(1);
-        lease.release();
-    }
-    var after: [4]u8 = undefined;
-    var cursor: records.ScanCursor = .{ .after = &after, .before = "b" };
-    var row_bytes: [8][2][4]u8 = undefined;
-    var rows: [8]records.ScanEntry = undefined;
-    for (&rows, &row_bytes) |*row, *bytes| row.* = .{ .key = &bytes[0], .value = &bytes[1] };
-    const result = try cache.scan(&cursor, &rows);
-    try std.testing.expect(!result.more);
-    try std.testing.expectEqual(@as(usize, 3), result.count);
-    for (rows[0..3], [_][]const u8{ "a1", "a2", "a3" }) |row, expected| try std.testing.expectEqualStrings(expected, row.key[0..row.key_len]);
+/// The fuzz target's body: fuzzer bytes drive the same model.
+pub fn fuzz(environment: model.Environment, bytes: []const u8) !void {
+    var state: Records = undefined;
+    try model.fuzz(state.driven(), environment, bytes);
 }

@@ -9,18 +9,17 @@ pub fn build(b: *std.Build) void {
     const storage = b.dependency("storage", .{ .target = target, .optimize = optimize });
     const records = b.dependency("records", .{ .target = target, .optimize = optimize });
     const chunks = b.dependency("chunks", .{ .target = target, .optimize = optimize });
-    const metrics = b.dependency("metrics", .{ .target = target, .optimize = optimize }).module("metrics");
     const system = b.dependency("system", .{ .target = target, .optimize = optimize }).module("system");
-    const storage_testing = b.createModule(.{ .root_source_file = storage.path("src/testing.zig"), .target = target, .optimize = optimize });
-    const model = b.createModule(.{
+    const storage_model = b.createModule(.{ .root_source_file = storage.path("src/model_test.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "storage", .module = storage.module("storage") }} });
+    const fault = b.createModule(.{ .root_source_file = storage.path("src/fault_disk.zig"), .target = target, .optimize = optimize });
+    const records_model = b.createModule(.{
         .root_source_file = records.path("src/model_test.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "records", .module = records.module("records") },
             .{ .name = "storage", .module = storage.module("storage") },
-            .{ .name = "metrics", .module = metrics },
-            .{ .name = "storage_testing", .module = storage_testing },
+            .{ .name = "fault_disk", .module = fault },
         },
     });
     const encoding = b.createModule(.{
@@ -42,8 +41,8 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "storage", .module = storage.module("storage") },
                     .{ .name = "lighting", .module = lighting },
-                    .{ .name = "storage_testing", .module = storage_testing },
-                    .{ .name = "model", .module = model },
+                    .{ .name = "records_model", .module = records_model },
+                    .{ .name = "storage_model", .module = storage_model },
                     .{ .name = "encoding", .module = encoding },
                     .{ .name = "system", .module = system },
                 },

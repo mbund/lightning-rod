@@ -11,6 +11,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const io_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/io_test.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "system", .module = system }} }), .filters = if (filter) |value| &.{value} else &.{} });
     test_step.dependOn(&b.addRunArtifact(io_tests).step);
-    const index_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/index_test.zig"), .target = target, .optimize = optimize }), .filters = if (filter) |value| &.{value} else &.{} });
-    test_step.dependOn(&b.addRunArtifact(index_tests).step);
+    const model_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/model_test.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "storage", .module = module }} }), .filters = if (filter) |value| &.{value} else &.{} });
+    test_step.dependOn(&b.addRunArtifact(model_tests).step);
 }
