@@ -7,7 +7,7 @@ const sessions = @import("sessions.zig");
 const handoff = @import("handoff.zig");
 const framing = @import("framing.zig");
 const output_log = @import("output_log.zig");
-const Transport = @import("transport.zig").Transport;
+const Transport = @import("transport_ring.zig").Ring;
 const Runtime = @import("plugins.zig").Runtime;
 
 const Routing = @import("plugin.zig").Routing;

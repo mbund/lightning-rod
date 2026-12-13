@@ -57,4 +57,3 @@ pub const Threaded = @import("threaded.zig").Threaded;
 pub const Embedded = @import("embedded.zig").Embedded;
 pub const World = @import("plugin.zig").World;
 pub const Routing = @import("plugin.zig").Routing;
-pub const IoTransport = @import("transport.zig").Transport;

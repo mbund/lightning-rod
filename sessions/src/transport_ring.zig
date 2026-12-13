@@ -9,7 +9,6 @@ const assert = std.debug.assert;
 pub const Configuration = struct {
     address: std.Io.net.IpAddress,
     connections: usize,
-    connections_per_ring: usize = @as(usize, std.math.maxInt(u16)) + 1,
     backlog: u32 = 128,
     ring_entries: u16 = 256,
     inherited_listener: ?i32 = null,
@@ -344,16 +343,6 @@ pub const Ring = struct {
         }
         assert(count <= out.len);
         return count;
-    }
-
-    pub fn pollReady(self: *Self, io: std.Io, out: []network.Event) !struct { count: usize, completed: usize } {
-        assert(out.len != 0);
-        var count = self.takeEvents(out);
-        self.stage();
-        try self.exchange(io, null, false);
-        const completed = try self.reap();
-        if (count < out.len) count += self.takeEvents(out[count..]);
-        return .{ .count = count, .completed = completed };
     }
 
     fn exchange(self: *Self, io: std.Io, deadline: ?std.Io.Timeout, wait: bool) !void {
