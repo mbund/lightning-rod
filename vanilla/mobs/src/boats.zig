@@ -1,7 +1,7 @@
-//! Boats and rafts, each a record of its own beside its body, kept with its column: they tick in
-//! the tick list's order where the domains tick, are found by the area index, and collide with and
-//! push what is around them as vanilla's do. Their tick is boat.zig's; this keeps them, hurts and
-//! breaks them, and answers for the world around them.
+//! Boats and rafts, each a row of its body, vanilla's Entity and its own, kept with its column:
+//! they tick in the tick list's order where the domains tick, are found by the area index, and
+//! collide with and push what is around them as vanilla's do. Their tick is boat.zig's, and this
+//! keeps them, hurts and breaks them, and answers for the world around them.
 
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
@@ -121,12 +121,12 @@ pub const Boats = struct {
         }
     };
 
-    /// A boat in memory, and where its record in the store lies.
-    pub const Stored = struct {
-        boat: Boat,
+    /// A boat in memory: its body, vanilla's Entity, its tick's own, and what this keeps beside.
+    pub const Row = struct { body: entities.Body, entity: bodies.Entity, boat: Boat, vessel: Vessel };
+
+    /// What a boat has beside its tick: its model, who rides it, and how its rider steers it.
+    pub const Vessel = struct {
         model: Model,
-        stored: ?entities.Column = null,
-        dirty: bool = true,
         /// Who rides it, in AbstractBoat's order: the first steers.
         riders: Riders = .{},
         /// AbstractBoat.DATA_ID_PADDLE_LEFT and DATA_ID_PADDLE_RIGHT, as its rider's client says.
@@ -189,9 +189,9 @@ pub const Boats = struct {
         on_ground: bool = false,
         model: Model,
 
-        pub fn of(stored: Stored) Saved {
-            const boat = stored.boat;
-            return .{ .fall_distance = boat.fall_distance, .fire_ticks = @intCast(std.math.clamp(boat.fire_ticks, std.math.minInt(i16), std.math.maxInt(i16))), .ticks_frozen = boat.ticks_frozen, .on_ground = boat.on_ground, .model = stored.model };
+        pub fn of(row: Row) Saved {
+            const entity = row.entity;
+            return .{ .fall_distance = entity.fall_distance, .fire_ticks = @intCast(std.math.clamp(entity.fire_ticks, std.math.minInt(i16), std.math.maxInt(i16))), .ticks_frozen = entity.ticks_frozen, .on_ground = row.body.on_ground, .model = row.vessel.model };
         }
 
         pub fn encode(self: Saved) [encoded_size]u8 {
@@ -230,7 +230,7 @@ pub const Boats = struct {
     types: [Model.count]u32,
     /// What lookups of boats are after, among every kind in the space.
     kinds: entities.Kinds,
-    boats: entities.BodyTable(Stored),
+    boats: entities.KindTable(Row),
     places: *entities.Places,
     /// Room to copy ids into, for passes that change what they pass over.
     scratch: []entities.Id,
@@ -279,7 +279,7 @@ pub const Boats = struct {
             .allocator = allocator,
             .types = types,
             .kinds = kinds,
-            .boats = try .init(allocator, deps.entities, kinds),
+            .boats = try .init(allocator, &deps.entities.pool, &deps.entities.directory, kinds),
             .places = &deps.entities.places,
             .scratch = try allocator.alloc(entities.Id, bound),
             .seeds = .init(config.seed),
@@ -310,7 +310,7 @@ pub const Boats = struct {
         try deps.entities.addTicker(.init(Boats, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Boats, self, loadColumns, unloadColumns));
-        try self.boats.register();
+        try self.boats.register(deps.entities);
         // AbstractBoat: canBeCollidedWith, isPushable and isPickable while it is in the world, and
         // its own push.
         try deps.collisions.registerRule(kinds, .{ .context = self, .solid = boatBox, .pushable = boatBox, .pickable = boatBox, .position = boatPosition, .nudge = boatNudge, .pushes = boatPushes });
@@ -337,12 +337,12 @@ pub const Boats = struct {
     }
 
     pub fn count(self: *const Boats) usize {
-        return self.boats.count();
+        return self.boats.standingCount();
     }
 
     /// The ids of the boats in memory, gone ones not yet forgotten included, by id.
     pub fn ids(self: *Boats) []const entities.Id {
-        return self.boats.ids(self.scratch);
+        return self.boats.idsInto(self.scratch);
     }
 
     pub fn shapeOf(kind: u32) entities.Shape {
@@ -364,13 +364,17 @@ pub const Boats = struct {
         errdefer self.deps.storage.fail();
         const entity = self.deps.entities.next_id;
         const kind = self.types[request.model.index()];
-        const state: entities.State = .{ .uuid = self.uuidOf(entity), .kind = kind, .world = request.world, .position = request.position, .velocity = request.velocity, .yaw = request.yaw };
+        const state: entities.Body = .{ .uuid = self.uuidOf(entity), .world = request.world, .position = request.position, .velocity = request.velocity, .yaw = request.yaw };
         if (!entities.valid(state)) return error.InvalidEntity;
         const created = try self.deps.entities.reserveIds(1);
         assert(created == entity);
-        const boat: Boat = .{ .random = JavaRandom.init(@bitCast(self.seeds.next())), .old_position = request.position };
-        try self.boats.add(entity, state, .{ .boat = boat, .model = request.model }, shapeOf(kind));
-        self.sync.mark(self.boats.slotOf(entity).?);
+        const slot = try self.boats.enter(self.deps.entities, entity, shapeOf(kind), .{
+            .body = state,
+            .entity = .{ .random = JavaRandom.init(@bitCast(self.seeds.next())), .old_position = request.position },
+            .boat = .{},
+            .vessel = .{ .model = request.model },
+        });
+        self.sync.mark(slot);
         return entity;
     }
 
@@ -384,12 +388,6 @@ pub const Boats = struct {
         return uuid;
     }
 
-    /// A boat as it is, for tests and for whoever looks at one at a time.
-    pub fn get(self: *Boats, entity: entities.Id) !?struct { stored: Stored, body: ?entities.State } {
-        const stored = try self.boats.getById(entity) orelse return null;
-        return .{ .stored = stored, .body = try self.deps.entities.getById(entity) };
-    }
-
     /// Who hurt a boat, as VehicleEntity.hurtServer reads the damage source: a player, and whether
     /// in creative, or the world.
     pub const Attacker = bodies.hits.Attacker;
@@ -398,14 +396,15 @@ pub const Boats = struct {
     /// or at once for a player in creative, who takes nothing from it.
     pub fn hurt(self: *Boats, slot: u32, amount: f32, attacker: Attacker) !bool {
         self.rouse(slot);
-        const stored = self.boats.ptr(slot);
-        const boat = &stored.boat;
-        if (boat.removed) return true;
+        const row = self.boats.ref(slot);
+        const state = row.field("body");
+        if (state.removed) return true;
+        const boat = row.field("boat");
         boat.hurt_dir = -boat.hurt_dir;
         boat.hurt_time = 10;
-        boat.hurt_marked = true;
+        state.changes.hurt_marked = true;
         boat.damage += amount * 10;
-        stored.dirty = true;
+        state.changes.dirty = true;
         self.sync.mark(slot);
         const creative = attacker == .player and attacker.player.creative;
         if (!creative and boat.damage > 40) {
@@ -419,13 +418,13 @@ pub const Boats = struct {
     /// VehicleEntity.destroy: the boat goes, and its item drops where it was, as
     /// Entity.spawnAtLocation drops one.
     fn destroy(self: *Boats, slot: u32) !void {
-        const stored = self.boats.ptr(slot);
-        const state = self.deps.entities.body(slot).?.*;
+        const state = self.boats.group(slot, "body").*;
+        const model = self.boats.group(slot, "vessel").model;
         try self.discard(slot);
         const random = self.deps.mobs.levelRandom();
         const dx = random.nextDouble() * 0.2 - 0.1;
         const dz = random.nextDouble() * 0.2 - 0.1;
-        const kind: u32 = @intCast(game_data.registry.itemId(stored.model.name()) orelse return error.UnknownItem);
+        const kind: u32 = @intCast(game_data.registry.itemId(model.name()) orelse return error.UnknownItem);
         const stack: inventories.Stack = .{ .item = try item_data.define(self.deps.inventories, kind, &.{}), .count = 1 };
         _ = try self.deps.dropped.create(state.world, state.position, .{ dx, 0.2, dz }, stack);
     }
@@ -433,14 +432,11 @@ pub const Boats = struct {
     /// Entity.discard: the boat is removed, its body and place at the tick's end, and its riders
     /// get off, as Entity.setRemoved has them stop riding.
     fn discard(self: *Boats, slot: u32) !void {
-        const stored = self.boats.ptr(slot);
-        if (stored.boat.removed) return;
+        const state = self.boats.group(slot, "body");
+        if (state.removed) return;
         // AbstractChestBoat.remove drops the chest's contents before the boat goes.
-        if (stored.model.chest) {
-            const state = self.deps.entities.body(slot).?;
-            try self.deps.containers.dropContents(state.world, state.position, Containers.EntityContainer.ownerOf(state.uuid), Containers.chest_slots);
-        }
-        stored.boat.removed = true;
+        if (self.boats.group(slot, "vessel").model.chest) try self.deps.containers.dropContents(state.world, state.position, Containers.EntityContainer.ownerOf(state.uuid), Containers.chest_slots);
+        state.removed = true;
         self.retired[self.retired_count] = self.deps.entities.directory.entry(slot).id;
         self.retired_count += 1;
         try self.eject(slot);
@@ -449,12 +445,11 @@ pub const Boats = struct {
     /// Entity.push(x, y, z) on a boat: its velocity changes, and replication sends it.
     fn nudge(self: *Boats, slot: u32, by: [2]f64) void {
         self.rouse(slot);
-        const state = self.deps.entities.body(slot).?;
+        const state = self.boats.group(slot, "body");
         state.velocity[0] += by[0];
         state.velocity[2] += by[1];
-        const stored = self.boats.ptr(slot);
-        stored.boat.impulse = true;
-        stored.dirty = true;
+        state.changes.impulse = true;
+        state.changes.dirty = true;
         self.sync.mark(slot);
     }
 
@@ -465,7 +460,7 @@ pub const Boats = struct {
 
     fn boatPosition(context: *anyopaque, slot: u32) [3]f64 {
         const self: *Boats = @ptrCast(@alignCast(context));
-        return self.deps.entities.body(slot).?.position;
+        return self.boats.group(slot, "body").position;
     }
 
     /// AbstractBoat.push(Entity): another boat counts only from below this one's top, anything
@@ -479,21 +474,20 @@ pub const Boats = struct {
     /// Entity.push(x, y, z) from a hit: the boat's velocity changes, and replication sends it.
     pub fn knock(self: *Boats, slot: u32, by: [3]f64) void {
         self.rouse(slot);
-        const state = self.deps.entities.body(slot).?;
+        const state = self.boats.group(slot, "body");
         for (&state.velocity, by) |*component, add| component.* += add;
-        const stored = self.boats.ptr(slot);
-        stored.boat.impulse = true;
-        stored.dirty = true;
+        state.changes.impulse = true;
+        state.changes.dirty = true;
         self.sync.mark(slot);
     }
 
     /// Entity.igniteForSeconds, from Fire Aspect: it burns for at least that long.
     pub fn ignite(self: *Boats, slot: u32, seconds: f32) void {
         self.rouse(slot);
-        const stored = self.boats.ptr(slot);
+        const entity = self.boats.group(slot, "entity");
         const ticks = mth.floorFloat(seconds * 20.0);
-        if (stored.boat.fire_ticks < ticks) stored.boat.fire_ticks = ticks;
-        stored.dirty = true;
+        if (entity.fire_ticks < ticks) entity.fire_ticks = ticks;
+        self.boats.group(slot, "body").changes.dirty = true;
         self.sync.mark(slot);
     }
 
@@ -506,13 +500,14 @@ pub const Boats = struct {
 
     fn boatBox(context: *anyopaque, slot: u32) anyerror!?Box {
         const self: *Boats = @ptrCast(@alignCast(context));
-        if (self.boats.ptr(slot).boat.removed) return null;
-        return boat_module.boxAt(self.deps.entities.body(slot).?.position);
+        const state = self.boats.group(slot, "body");
+        if (state.removed) return null;
+        return boat_module.boxAt(state.position);
     }
 
     /// Whether the boat in the slot is still in the world, as what collides with and pushes others.
     pub fn solid(self: *const Boats, slot: u32) bool {
-        return !self.boats.ptr(slot).boat.removed;
+        return !self.boats.group(slot, "body").removed;
     }
 
     /// Whether a pickable entity but `except` whose box meets `query` holds the point, as
@@ -566,46 +561,51 @@ pub const Boats = struct {
     }
 
     fn tickOne(self: *Boats, slot: u32) !void {
-        const stored = self.boats.ptr(slot);
-        if (stored.boat.removed) return;
-        const state = self.deps.entities.body(slot) orelse return error.CorruptBoat;
+        const row = self.boats.ref(slot);
+        const state = row.field("body");
+        if (state.removed) return;
+        const entity = row.field("entity");
+        const boat = row.field("boat");
+        const vessel = row.field("vessel");
         // Visited but not ticked: moved this tick where nothing ticks.
         if (!self.places.ticks(entities.space.columnOf(state.world, state.position))) return;
         const before = state.*;
-        const boat_before = stored.boat;
+        const entity_before = entity.*;
+        const boat_before = boat.*;
         const level_random = self.deps.mobs.levelRandom().*;
         const sound_seeds = self.deps.mobs.sound_seeds;
-        const replicated_before = replicatedOf(stored.boat);
+        const replicated_before = replicatedOf(entity, boat);
         const level = self.deps.mobs.level(state.world);
         self.ticking = .{ .slot = slot };
         defer self.ticking = null;
         // A boat a player steers is moved by its client: its tick traces the moves since the last.
-        self.steering = .{ .steered = self.steeredBy(slot) != null, .movements = stored.steer.moves[0..stored.steer.move_count] };
-        try boat_module.tick(&level, self.around(state.world, slot), state, &stored.boat, &self.work, &self.steering);
-        stored.steer.move_count = 0;
+        self.steering = .{ .steered = self.steeredBy(slot) != null, .movements = vessel.steer.moves[0..vessel.steer.move_count] };
+        try boat_module.tick(&level, self.around(state.world, slot), state, entity, boat, &self.work, &self.steering);
+        vessel.steer.move_count = 0;
         // AbstractBoat.tick: paddles turn only under a player.
-        if (stored.riders.count == 0 and (stored.paddles[0] or stored.paddles[1])) stored.paddles = .{ false, false };
-        if (stored.boat.removed and !self.isRetired(slot)) {
+        if (vessel.riders.count == 0 and (vessel.paddles[0] or vessel.paddles[1])) vessel.paddles = .{ false, false };
+        if (state.removed and !self.isRetired(slot)) {
             // Gone below the world, as Entity.onBelowWorld discards it.
-            stored.boat.removed = false;
+            state.removed = false;
             try self.discard(slot);
         }
-        const pushed = if (!stored.boat.removed) try self.pushAround(slot) else false;
+        const pushed = if (!state.removed) try self.pushAround(slot) else false;
         // ServerLevel.tickPassenger: its riders tick after it.
         try self.rideTicks(slot);
-        stored.steer.first_good = state.position;
-        stored.steer.last_good = state.position;
-        if (!std.meta.eql(before, state.*)) {
-            stored.dirty = true;
+        vessel.steer.first_good = state.position;
+        vessel.steer.last_good = state.position;
+        // Moved or turned, as its record keeps it.
+        if (before.world != state.world or !std.meta.eql(before.position, state.position) or !std.meta.eql(before.velocity, state.velocity) or before.yaw != state.yaw or before.pitch != state.pitch) {
+            state.changes.dirty = true;
             try self.places.move(slot, state.world, state.position);
             if (!std.meta.eql(before.position, state.position)) try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
         }
-        if (!std.meta.eql(replicated_before, replicatedOf(stored.boat))) self.sync.mark(slot);
+        if (!std.meta.eql(replicated_before, replicatedOf(entity, boat))) self.sync.mark(slot);
         // A tick that changed nothing of an empty boat, met nothing to push and drew nothing
         // shared is the same tick from then on, until something near it changes.
-        if (!self.config.sleep or pushed or stored.riders.count != 0 or stored.boat.removed or self.isRetired(slot)) return;
-        if (!same(entities.State, before, state.*) or !same(boat_module.Boat, boat_before, stored.boat)) return;
-        if (stored.boat.impulse or stored.boat.hurt_marked) return;
+        if (!self.config.sleep or pushed or vessel.riders.count != 0 or state.removed or self.isRetired(slot)) return;
+        if (!same(entities.Body, before, state.*) or !same(bodies.Entity, entity_before, entity.*) or !same(Boat, boat_before, boat.*)) return;
+        if (state.changes.impulse or state.changes.hurt_marked) return;
         if (!std.meta.eql(level_random, self.deps.mobs.levelRandom().*) or !std.meta.eql(sound_seeds.s, self.deps.mobs.sound_seeds.s)) return;
         if (nearBorder(&level, state.position)) return;
         try self.deps.entities.sleeping.rest(slot, std.math.maxInt(u64), .{ .blocks = true, .bodies = true, .pushers = true });
@@ -666,8 +666,8 @@ pub const Boats = struct {
     }
 
     /// What of a boat replication sends beside its body.
-    fn replicatedOf(boat: Boat) [5]i64 {
-        return .{ boat.hurt_time, boat.hurt_dir, @as(i32, @bitCast(boat.damage)), boat.bubble_time, @intFromBool(boat.fire_ticks > 0) };
+    fn replicatedOf(entity: *const bodies.Entity, boat: *const Boat) [5]i64 {
+        return .{ boat.hurt_time, boat.hurt_dir, @as(i32, @bitCast(boat.damage)), boat.bubble_time, @intFromBool(entity.fire_ticks > 0) };
     }
 
     /// AbstractBoat.tick's end: what is pushable in the box a little wider and a little lower than
@@ -675,7 +675,7 @@ pub const Boats = struct {
     /// boat has room for and no player steers it, and is pushed away otherwise. What rides it is
     /// passed over.
     fn pushAround(self: *Boats, slot: u32) !bool {
-        const state = self.deps.entities.body(slot).?.*;
+        const state = self.boats.group(slot, "body").*;
         const box = boat_module.boxAt(state.position).inflate(@as(f32, 0.2), @as(f32, -0.01), @as(f32, 0.2));
         const Around = struct {
             boats: *Boats,
@@ -688,7 +688,7 @@ pub const Boats = struct {
                 reach.met = true;
                 const boats = reach.boats;
                 const owned = boats.deps.entities;
-                const carrier = boats.boats.ptr(reach.slot);
+                const carrier = boats.boats.group(reach.slot, "vessel");
                 // A small living thing that rides nothing, not a player, boards a boat no player
                 // steers that has room.
                 const width = found.max[0] - found.min[0];
@@ -730,7 +730,7 @@ pub const Boats = struct {
 
     fn sound(context: *anyopaque, name: []const u8, volume: f32, pitch: f32) void {
         const self: *Boats = @ptrCast(@alignCast(context));
-        const state = self.deps.entities.body(self.ticking.?.slot).?;
+        const state = self.boats.group(self.ticking.?.slot, "body");
         const mobs = self.deps.mobs;
         mobs.effects.sound(state.world, .{ .x = state.position[0], .y = state.position[1], .z = state.position[2] }, name, .neutral, volume, pitch, @bitCast(mobs.sound_seeds.next()), null);
     }
@@ -758,11 +758,11 @@ pub const Boats = struct {
     /// AbstractChestBoat.interact: one that did not board opens the chest, sneaking or with the
     /// boat full.
     pub fn interact(self: *Boats, player_slot: usize, slot: u32) !void {
-        const stored = self.boats.ptr(slot);
-        if (stored.boat.removed) return;
+        const vessel = self.boats.group(slot, "vessel");
+        if (self.boats.group(slot, "body").removed) return;
         const sneaking = self.deps.players.records[player_slot].flags.sneaking;
-        if (!sneaking and stored.boat.out_of_control < boat_module.out_of_control_limit) if (try self.mount(player_slot, slot)) return;
-        if (!stored.model.chest) return;
+        if (!sneaking and self.boats.group(slot, "boat").out_of_control < boat_module.out_of_control_limit) if (try self.mount(player_slot, slot)) return;
+        if (!vessel.model.chest) return;
         if (self.roomFor(slot) and !sneaking) return;
         try self.openChest(player_slot, slot);
     }
@@ -772,19 +772,19 @@ pub const Boats = struct {
         const self: *Boats = @ptrCast(@alignCast(context));
         const slot = self.deps.players.vehicleOf(player_slot) orelse return;
         if (!self.isBoat(slot)) return;
-        if (self.boats.ptr(slot).model.chest) try self.openChest(player_slot, slot);
+        if (self.boats.group(slot, "vessel").model.chest) try self.openChest(player_slot, slot);
     }
 
     /// Player.openMenu with the chest boat's ChestMenu.threeRows, titled with its name.
     fn openChest(self: *Boats, player_slot: usize, slot: u32) !void {
-        const stored = self.boats.ptr(slot);
-        const state = self.deps.entities.body(slot).?;
+        const vessel = self.boats.group(slot, "vessel");
+        const state = self.boats.group(slot, "body");
         try self.deps.containers.openEntity(player_slot, .{
             .context = self,
             .entity = self.deps.entities.directory.entry(slot).id,
             .world = state.world,
             .owner = Containers.EntityContainer.ownerOf(state.uuid),
-            .title = stored.model.title(),
+            .title = vessel.model.title(),
             .still_valid = chestStillValid,
         });
     }
@@ -794,8 +794,8 @@ pub const Boats = struct {
     fn chestStillValid(context: *anyopaque, entity: u64, player_slot: usize) anyerror!bool {
         const self: *Boats = @ptrCast(@alignCast(context));
         const slot = self.boats.slotOf(entity) orelse return false;
-        if (self.boats.ptr(slot).boat.removed) return false;
-        const state = self.deps.entities.body(slot).?;
+        const state = self.boats.group(slot, "body");
+        if (state.removed) return false;
         const player = &self.deps.players.records[player_slot];
         if (player.world != state.world) return false;
         return canInteractWithEntity(self.deps.attributes, player, player_slot, boat_module.boxAt(state.position), 4.0);
@@ -832,25 +832,25 @@ pub const Boats = struct {
 
     /// AbstractBoat.canAddPassenger: room for one more, its eyes out of the water.
     fn roomFor(self: *Boats, slot: u32) bool {
-        const stored = self.boats.ptr(slot);
-        return stored.riders.count < stored.model.capacity() and !stored.boat.eye_in_water;
+        const vessel = self.boats.group(slot, "vessel");
+        return vessel.riders.count < vessel.model.capacity() and !self.boats.group(slot, "boat").eye_in_water;
     }
 
     /// Entity.addPassenger: a player goes first, unless one is first already; where it went.
     fn board(self: *Boats, slot: u32, rider: Rider) usize {
         self.rouse(slot);
-        const stored = self.boats.ptr(slot);
-        const first = rider == .player and (stored.riders.count == 0 or stored.riders.list[0] != .player);
-        const at: usize = if (first) 0 else stored.riders.count;
-        std.mem.copyBackwards(Rider, stored.riders.list[at + 1 .. stored.riders.count + 1], stored.riders.list[at..stored.riders.count]);
-        stored.riders.list[at] = rider;
-        stored.riders.count += 1;
+        const vessel = self.boats.group(slot, "vessel");
+        const first = rider == .player and (vessel.riders.count == 0 or vessel.riders.list[0] != .player);
+        const at: usize = if (first) 0 else vessel.riders.count;
+        std.mem.copyBackwards(Rider, vessel.riders.list[at + 1 .. vessel.riders.count + 1], vessel.riders.list[at..vessel.riders.count]);
+        vessel.riders.list[at] = rider;
+        vessel.riders.count += 1;
         self.sync.mark(slot);
         return at;
     }
 
     fn riderIndex(self: *Boats, slot: u32, rider: Rider) ?usize {
-        return self.boats.ptr(slot).riders.indexOf(rider);
+        return self.boats.group(slot, "vessel").riders.indexOf(rider);
     }
 
     /// A mob whose slot is freed rides nothing, so what next takes the slot does not.
@@ -870,11 +870,11 @@ pub const Boats = struct {
     }
 
     fn struckBox(context: *anyopaque, slot: u32) Box {
-        return boat_module.boxAt(boatsOf(context).deps.entities.body(slot).?.position);
+        return boat_module.boxAt(boatsOf(context).boats.group(slot, "body").position);
     }
 
     fn struckOnGround(context: *anyopaque, slot: u32) bool {
-        return boatsOf(context).boats.ptr(slot).boat.on_ground;
+        return boatsOf(context).boats.group(slot, "body").on_ground;
     }
 
     fn struckHurt(context: *anyopaque, slot: u32, amount: f32, attacker: Attacker) anyerror!bool {
@@ -900,7 +900,7 @@ pub const Boats = struct {
     fn explosionLook(context: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
         const self = boatsOf(context);
         if (!self.solid(slot)) return null;
-        const position = self.deps.entities.body(slot).?.position;
+        const position = self.boats.group(slot, "body").position;
         return .{ .position = position, .box = boat_module.boxAt(position), .eye_y = position[1] + @as(f64, boat_module.box_height) };
     }
 
@@ -916,8 +916,8 @@ pub const Boats = struct {
     pub fn forgetMob(self: *Boats, mob: u32) void {
         const slot = self.deps.entities.vehicleOf(mob) orelse return;
         if (!self.isBoat(slot)) return;
-        const stored = self.boats.ptr(slot);
-        for (stored.riders.list[0..stored.riders.count], 0..) |rider, at| if (rider == .mob and rider.mob.slot == mob) {
+        const vessel = self.boats.group(slot, "vessel");
+        for (vessel.riders.list[0..vessel.riders.count], 0..) |rider, at| if (rider == .mob and rider.mob.slot == mob) {
             self.letGo(slot, at);
             return;
         };
@@ -934,14 +934,14 @@ pub const Boats = struct {
     /// none and a fifth of a block forward when it has company; one alone in a chest boat sits
     /// before the chest.
     fn seatOf(self: *Boats, slot: u32, index: usize) [3]f64 {
-        const stored = self.boats.ptr(slot);
-        const state = self.deps.entities.body(slot).?;
-        const rider = stored.riders.list[index];
+        const vessel = self.boats.group(slot, "vessel");
+        const state = self.boats.group(slot, "body");
+        const rider = vessel.riders.list[index];
         // Boat.rideHeight and Raft.rideHeight, in floats.
-        const ride_height: f64 = if (stored.model.variant == .bamboo) boat_module.box_height * @as(f32, 0.8888889) else boat_module.box_height / 3.0;
+        const ride_height: f64 = if (vessel.model.variant == .bamboo) boat_module.box_height * @as(f32, 0.8888889) else boat_module.box_height / 3.0;
         // AbstractChestBoat.getSinglePassengerXOffset: forward of the chest.
-        var offset: f32 = if (stored.model.chest) 0.15 else 0;
-        if (stored.riders.count > 1) {
+        var offset: f32 = if (vessel.model.chest) 0.15 else 0;
+        if (vessel.riders.count > 1) {
             offset = if (index == 0) 0.2 else -0.6;
             if (rider == .mob) offset += 0.2;
         }
@@ -957,12 +957,12 @@ pub const Boats = struct {
     /// After the boat's tick, its riders' ride ticks, in their order: one gone is let go, a player
     /// sneaking gets off, and the rest tick and are seated.
     fn rideTicks(self: *Boats, slot: u32) !void {
-        const stored = self.boats.ptr(slot);
-        const held = stored.riders;
+        const vessel = self.boats.group(slot, "vessel");
+        const held = vessel.riders;
         for (held.list[0..held.count]) |rider| {
-            if (stored.riders.indexOf(rider) == null) continue;
+            if (vessel.riders.indexOf(rider) == null) continue;
             if (!try self.present(rider, slot)) {
-                self.letGo(slot, stored.riders.indexOf(rider).?);
+                self.letGo(slot, vessel.riders.indexOf(rider).?);
                 continue;
             }
             switch (rider) {
@@ -970,13 +970,13 @@ pub const Boats = struct {
                     const player = &self.deps.players.records[who.slot];
                     // Player.rideTick: one sneaking gets off, and stops sneaking.
                     if (player.flags.sneaking) {
-                        try self.dismount(slot, stored.riders.indexOf(rider).?);
+                        try self.dismount(slot, vessel.riders.indexOf(rider).?);
                         player.flags.sneaking = false;
                         continue;
                     }
-                    try self.deps.players.placeRider(who.slot, toPosition(self.seatOf(slot, stored.riders.indexOf(rider).?)));
+                    try self.deps.players.placeRider(who.slot, toPosition(self.seatOf(slot, vessel.riders.indexOf(rider).?)));
                     // AbstractBoat.clampRotation.
-                    const yaw = self.deps.entities.body(slot).?.yaw;
+                    const yaw = self.boats.group(slot, "body").yaw;
                     const off = mth.wrapDegrees(player.rotation.yaw - yaw);
                     const kept = mth.clamp(off, -105.0, 105.0);
                     player.rotation.yaw += kept - off;
@@ -985,12 +985,12 @@ pub const Boats = struct {
                     try self.deps.mobs.rideTick(carried.slot);
                     // Its tick may have ended it.
                     if (!try self.present(rider, slot)) {
-                        if (stored.riders.indexOf(rider)) |at| self.letGo(slot, at);
+                        if (vessel.riders.indexOf(rider)) |at| self.letGo(slot, at);
                         continue;
                     }
-                    const at = stored.riders.indexOf(rider).?;
-                    const state = self.deps.entities.body(slot).?;
-                    try self.deps.mobs.seatRider(carried.slot, self.seatOf(slot, at), state.yaw, stored.riders.count == stored.model.capacity());
+                    const at = vessel.riders.indexOf(rider).?;
+                    const state = self.boats.group(slot, "body");
+                    try self.deps.mobs.seatRider(carried.slot, self.seatOf(slot, at), state.yaw, vessel.riders.count == vessel.model.capacity());
                 },
             }
         }
@@ -1004,7 +1004,7 @@ pub const Boats = struct {
                 const player = &self.deps.players.records[who.slot];
                 const handle = player.handle orelse return false;
                 return handle.generation == who.generation and player.life == who.life and player.inWorld() and self.deps.players.vehicleOf(who.slot) == slot and
-                    player.world == self.deps.entities.body(slot).?.world and self.deps.player_states.of(player).health > 0;
+                    player.world == self.boats.group(slot, "body").world and self.deps.player_states.of(player).health > 0;
             },
             .mob => |carried| {
                 const mobs = self.deps.mobs;
@@ -1017,9 +1017,9 @@ pub const Boats = struct {
 
     /// A rider gone from the world, or riding no more, is let go without being moved.
     fn letGo(self: *Boats, slot: u32, at: usize) void {
-        const stored = self.boats.ptr(slot);
-        const rider = stored.riders.list[at];
-        stored.riders.remove(at);
+        const vessel = self.boats.group(slot, "vessel");
+        const rider = vessel.riders.list[at];
+        vessel.riders.remove(at);
         self.sync.mark(slot);
         switch (rider) {
             .player => |who| {
@@ -1034,10 +1034,10 @@ pub const Boats = struct {
     /// Entity.stopRiding for the rider at `at`: off the boat, kept from boarding for 60 ticks, and
     /// set down where LivingEntity.dismountVehicle puts it; a player is told it rides nothing.
     fn dismount(self: *Boats, slot: u32, at: usize) !void {
-        const stored = self.boats.ptr(slot);
-        const rider = stored.riders.list[at];
+        const vessel = self.boats.group(slot, "vessel");
+        const rider = vessel.riders.list[at];
         // Where it goes is found with the rider off the boat, as removeVehicle comes first.
-        stored.riders.remove(at);
+        vessel.riders.remove(at);
         self.sync.mark(slot);
         switch (rider) {
             .player => |who| {
@@ -1061,10 +1061,10 @@ pub const Boats = struct {
 
     /// Entity.ejectPassengers: the last first.
     fn eject(self: *Boats, slot: u32) !void {
-        const stored = self.boats.ptr(slot);
-        while (stored.riders.count > 0) {
-            const at = stored.riders.count - 1;
-            if (try self.present(stored.riders.list[at], slot)) {
+        const vessel = self.boats.group(slot, "vessel");
+        while (vessel.riders.count > 0) {
+            const at = vessel.riders.count - 1;
+            if (try self.present(vessel.riders.list[at], slot)) {
                 try self.dismount(slot, at);
             } else self.letGo(slot, at);
         }
@@ -1074,9 +1074,8 @@ pub const Boats = struct {
     /// rider of the width and the heights of its poses, else where the rider is, no lower than
     /// the boat.
     fn dismountLocation(self: *Boats, slot: u32, at: [3]f64, yaw: f32, width: f32, heights: []const f32) ![3]f64 {
-        const stored = self.boats.ptr(slot);
-        const state = self.deps.entities.body(slot).?;
-        if (stored.boat.removed) return .{ at[0], @max(at[1], state.position[1]), at[2] };
+        const state = self.boats.group(slot, "body");
+        if (state.removed) return .{ at[0], @max(at[1], state.position[1]), at[2] };
         // AbstractBoat.getDismountLocationForPassenger, from Entity.getCollisionHorizontalEscapeVector.
         const reach = (@as(f64, boat_module.box_width * std.math.sqrt2) + @as(f64, width) + @as(f64, @as(f32, 1.0e-5))) / 2.0;
         const turn = yaw * 0.017453292;
@@ -1136,9 +1135,9 @@ pub const Boats = struct {
 
     /// What a boat carries, by network id, in its order: players' ids are their slots plus one.
     pub fn passengersOf(self: *Boats, slot: u32) entity_sync.Passengers {
-        const stored = self.boats.ptr(slot);
+        const vessel = self.boats.group(slot, "vessel");
         var carried: entity_sync.Passengers = .{};
-        for (stored.riders.list[0..stored.riders.count]) |rider| {
+        for (vessel.riders.list[0..vessel.riders.count]) |rider| {
             carried.ids[carried.count] = switch (rider) {
                 .player => |who| @intCast(who.slot + 1),
                 .mob => |mob| entities.Entities.networkOfSlot(mob.slot),
@@ -1150,9 +1149,9 @@ pub const Boats = struct {
 
     /// The player that steers the boat, if its first rider is one: AbstractBoat.getControllingPassenger.
     fn steeredBy(self: *Boats, slot: u32) ?usize {
-        const stored = self.boats.ptr(slot);
-        if (stored.riders.count == 0) return null;
-        return switch (stored.riders.list[0]) {
+        const vessel = self.boats.group(slot, "vessel");
+        if (vessel.riders.count == 0) return null;
+        return switch (vessel.riders.list[0]) {
             .player => |who| who.slot,
             .mob => null,
         };
@@ -1164,9 +1163,9 @@ pub const Boats = struct {
         const right, const done = try a.right();
         try done.finish();
         const slot = self.steered(handle) orelse return;
-        const stored = self.boats.ptr(slot);
-        if (stored.paddles[0] == left and stored.paddles[1] == right) return;
-        stored.paddles = .{ left, right };
+        const vessel = self.boats.group(slot, "vessel");
+        if (vessel.paddles[0] == left and vessel.paddles[1] == right) return;
+        vessel.paddles = .{ left, right };
         self.sync.mark(slot);
     }
 
@@ -1194,22 +1193,23 @@ pub const Boats = struct {
         if (!std.math.isFinite(x) or !std.math.isFinite(y) or !std.math.isFinite(z) or !std.math.isFinite(yaw) or !std.math.isFinite(pitch)) return self.deps.players.refuse(player, "multiplayer.disconnect.invalid_vehicle_movement");
         if (!player.loaded) return;
         const slot = self.steered(handle) orelse return;
-        const stored = self.boats.ptr(slot);
-        const state = self.deps.entities.body(slot).?;
+        const row = self.boats.ref(slot);
+        const vessel = row.field("vessel");
+        const state = row.field("body");
         const was = state.position;
         const to: [3]f64 = .{ std.math.clamp(x, -3.0e7, 3.0e7), std.math.clamp(y, -2.0e7, 2.0e7), std.math.clamp(z, -3.0e7, 3.0e7) };
         const turned: [2]f32 = .{ mth.wrapDegrees(yaw), mth.wrapDegrees(pitch) };
         // Moved too quickly: farther from where the tick began than its speed explains.
         const v = state.velocity;
         var travelled: f64 = 0;
-        for (to, stored.steer.first_good) |now, first| travelled += (now - first) * (now - first);
+        for (to, vessel.steer.first_good) |now, first| travelled += (now - first) * (now - first);
         if (travelled - (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) > 100.0) return self.correctVehicle(handle, slot);
         const old_box = boat_module.boxAt(was);
         const level = self.deps.mobs.level(state.world);
         self.ticking = .{ .slot = slot };
         defer self.ticking = null;
-        const step: [3]f64 = .{ to[0] - stored.steer.last_good[0], to[1] - stored.steer.last_good[1], to[2] - stored.steer.last_good[2] };
-        const kept = try boat_module.moveBy(&level, self.around(state.world, slot), state, &stored.boat, step);
+        const step: [3]f64 = .{ to[0] - vessel.steer.last_good[0], to[1] - vessel.steer.last_good[1], to[2] - vessel.steer.last_good[2] };
+        const kept = try boat_module.move(&level, self.around(state.world, slot), state, row.field("entity"), row.field("boat"), step);
         // Moved wrongly: the move fell short of where the client says by more than a quarter
         // block across. Up and down never count.
         const off_x = to[0] - state.position[0];
@@ -1224,22 +1224,22 @@ pub const Boats = struct {
         state.position = to;
         state.yaw = @rem(turned[0], 360.0);
         state.pitch = @rem(std.math.clamp(turned[1], -90.0, 90.0), 360.0);
-        if (kept) |movement| stored.steer.record(movement);
+        if (kept) |movement| vessel.steer.record(movement);
         try self.places.move(slot, state.world, state.position);
         if (!std.meta.eql(was, state.position)) try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
-        stored.dirty = true;
+        state.changes.dirty = true;
         self.sync.mark(slot);
         const moved: [3]f64 = .{ to[0] - was[0], to[1] - was[1], to[2] - was[2] };
         // ServerPlayer.handlePlayerKnownMovement: what its vehicle moved, it moved.
         player.known_movement = moved;
         player.moved = true;
-        try boat_module.landBy(&level, self.around(state.world, slot), state, &stored.boat, moved, on_ground);
-        stored.steer.last_good = state.position;
+        try boat_module.landBy(&level, self.around(state.world, slot), state, row.field("entity"), row.field("boat"), moved, on_ground);
+        vessel.steer.last_good = state.position;
     }
 
     /// ClientboundMoveVehiclePacket: the boat where the server has it, which the client takes.
     fn correctVehicle(self: *Boats, handle: sessions.Handle, slot: u32) void {
-        const state = self.deps.entities.body(slot).?;
+        const state = self.boats.group(slot, "body");
         const player = &self.deps.players.records[handle.index];
         _ = self.deps.players.sendPacket(writeVehicleMove, player.protocol, handle, .{ state.position, state.yaw, state.pitch });
     }
@@ -1247,12 +1247,12 @@ pub const Boats = struct {
     /// isEntityCollidingWithAnythingNew: a shape the boat's box meets where the client put it that
     /// it did not meet where it was.
     fn newlyColliding(self: *Boats, slot: u32, old_box: Box, to: [3]f64) !bool {
-        const state = self.deps.entities.body(slot).?;
+        const state = self.boats.group(slot, "body");
         const level = self.deps.mobs.level(state.world);
         const deflate = @as(f64, @as(f32, 1.0e-5));
         const was = old_box.inflate(-deflate, -deflate, -deflate);
         const now = boat_module.boxAt(to).inflate(-deflate, -deflate, -deflate);
-        var shapes: body.Shapes = try .init(&level, now, .{ .bottom = old_box.min[1], .fall_distance = self.boats.ptr(slot).boat.fall_distance });
+        var shapes: body.Shapes = try .init(&level, now, .{ .bottom = old_box.min[1], .fall_distance = self.boats.group(slot, "entity").fall_distance });
         while (try shapes.next()) |shape| for (0..shape.boxes.count) |index| {
             const piece = shape.get(index);
             if (piece.intersects(now) and !piece.intersects(was)) return true;
@@ -1269,8 +1269,9 @@ pub const Boats = struct {
     /// The records of boats that went go too, and their bodies and places with them.
     fn forgetRetired(self: *Boats) !void {
         for (self.retired[0..self.retired_count]) |entity| {
-            const stored = try self.boats.takeById(entity) orelse continue;
-            if (stored.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            const slot = self.boats.slotOf(entity) orelse continue;
+            if (self.boats.group(slot, "body").stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            self.boats.leave(self.deps.entities, slot);
         }
         self.retired_count = 0;
     }
@@ -1281,25 +1282,28 @@ pub const Boats = struct {
     fn visit(self: *Boats, slots: []const u32) !void {
         for (slots) |slot| {
             if (self.boats.slotOf(self.deps.entities.directory.entry(slot).id) != slot) continue;
-            const stored = self.boats.ptr(slot);
-            const boat = &stored.boat;
-            if (boat.removed) continue;
+            const row = self.boats.ref(slot);
+            const state = row.field("body");
+            if (state.removed) continue;
+            const entity = row.field("entity");
+            const boat = row.field("boat");
+            const vessel = row.field("vessel");
             try self.sync.update(slot, .{
-                .impulse = boat.impulse,
-                .hurt_marked = boat.hurt_marked,
+                .impulse = state.changes.impulse,
+                .hurt_marked = state.changes.hurt_marked,
                 .data = .{
-                    .burning = boat.fire_ticks > 0,
-                    .ticks_frozen = boat.ticks_frozen,
+                    .burning = entity.fire_ticks > 0,
+                    .ticks_frozen = entity.ticks_frozen,
                     .hurt_time = boat.hurt_time,
                     .hurt_dir = boat.hurt_dir,
                     .damage = boat.damage,
                     .bubble_time = boat.bubble_time,
-                    .paddle_left = stored.paddles[0],
-                    .paddle_right = stored.paddles[1],
+                    .paddle_left = vessel.paddles[0],
+                    .paddle_right = vessel.paddles[1],
                 },
             });
-            boat.impulse = false;
-            boat.hurt_marked = false;
+            state.changes.impulse = false;
+            state.changes.hurt_marked = false;
         }
     }
 
@@ -1322,13 +1326,13 @@ pub const Boats = struct {
     }
 
     fn identity(self: *Boats, slot: u32) Sync.Identity {
-        const state = self.deps.entities.body(slot).?;
-        return .{ .uuid = state.uuid, .entity_type = state.kind };
+        const state = self.boats.group(slot, "body");
+        return .{ .uuid = state.uuid, .entity_type = self.deps.entities.directory.entry(slot).kind };
     }
 
     fn syncBody(self: *Boats, slot: u32) Sync.Body {
-        const state = self.deps.entities.body(slot).?;
-        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = self.boats.ptr(slot).boat.on_ground };
+        const state = self.boats.group(slot, "body");
+        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = state.on_ground };
     }
 
     /// What vanilla synchronizes for a boat, in its entries' order: Entity's flags and frost,
@@ -1349,12 +1353,14 @@ pub const Boats = struct {
     pub fn digest(self: *Boats) !u64 {
         var sum: u64 = 0;
         for (self.ids()) |entity| {
-            const stored = (try self.boats.getById(entity)).?;
+            const slot = self.boats.slotOf(entity).?;
+            const row = self.boats.ref(slot).get();
             var hasher = std.hash.Wyhash.init(entity);
-            const boat = stored.boat;
-            inline for (.{ "hurt_time", "hurt_dir", "damage", "bubble_time", "out_of_control", "water_level", "land_friction", "last_yd", "fall_distance", "fire_ticks", "ticks_frozen", "on_ground", "removed" }) |name| hasher.update(std.mem.asBytes(&@field(boat, name)));
-            hasher.update(std.mem.asBytes(&boat.random.seed));
-            if (try self.deps.entities.getById(entity)) |state| inline for (@typeInfo(entities.State).@"struct".field_names) |name| hasher.update(std.mem.asBytes(&@field(state, name)));
+            inline for (.{ "hurt_time", "hurt_dir", "damage", "bubble_time", "out_of_control", "water_level", "land_friction", "last_yd" }) |name| hasher.update(std.mem.asBytes(&@field(row.boat, name)));
+            inline for (.{ "fall_distance", "fire_ticks", "ticks_frozen" }) |name| hasher.update(std.mem.asBytes(&@field(row.entity, name)));
+            inline for (.{ "on_ground", "removed" }) |name| hasher.update(std.mem.asBytes(&@field(row.body, name)));
+            hasher.update(std.mem.asBytes(&row.entity.random.seed));
+            entities.hashBody(&hasher, self.deps.entities.directory.entry(slot).kind, row.body);
             sum +%= hasher.final();
         }
         return sum;
@@ -1371,15 +1377,16 @@ pub const Boats = struct {
         for (self.scratch[0..leaving_count]) |entity| {
             // Its riders stay behind, each kept on its own: vanilla would keep them in its record.
             const slot = self.boats.slotOf(entity).?;
-            const riders = &self.boats.ptr(slot).riders;
+            const riders = &self.boats.group(slot, "vessel").riders;
+            const kind = self.deps.entities.directory.entry(slot).kind;
             while (riders.count > 0) self.letGo(slot, riders.count - 1);
-            const state = (try self.deps.entities.getById(entity)).?;
-            const stored = (try self.boats.takeById(entity)).?;
-            if (stored.boat.removed) {
-                if (stored.stored) |was| try batch.delete(entities.durable.key(record_prefix, was, entity));
+            const row = self.boats.ref(slot).get();
+            self.boats.leave(self.deps.entities, slot);
+            if (row.body.removed) {
+                if (row.body.stored) |was| try batch.delete(entities.durable.key(record_prefix, was, entity));
                 continue;
             }
-            try save(&batch, entity, state, stored);
+            try save(&batch, kind, entity, row);
         }
         try batch.flush();
     }
@@ -1393,37 +1400,44 @@ pub const Boats = struct {
     }
 
     fn loadColumn(self: *Boats, column: entities.Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
-        var rows: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
+        var records_read: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
         while (true) {
-            const found = try reader.next(&rows);
+            const found = try reader.next(&records_read);
             if (found.len == 0) break;
-            for (found) |row| {
+            for (found) |record| {
                 // Still in memory, moved to another column since it was saved: its record was left behind.
-                if (self.boats.contains(row.id)) continue;
-                if (row.value.len != record_bytes) return error.CorruptBoat;
-                const state = try entities.decode(row.value[0..entities.encoded_bytes]);
-                const saved = try Saved.decode(row.value[entities.encoded_bytes..]);
-                if (!std.meta.eql(self.modelOf(state.kind), saved.model)) return error.CorruptBoat;
+                if (self.boats.contains(record.id)) continue;
+                if (record.value.len != record_bytes) return error.CorruptBoat;
+                const decoded = try entities.decode(record.value[0..entities.encoded_bytes]);
+                const saved = try Saved.decode(record.value[entities.encoded_bytes..]);
+                if (!std.meta.eql(self.modelOf(decoded.kind), saved.model)) return error.CorruptBoat;
+                var state = decoded.body;
                 if (!entities.valid(state)) return error.InvalidEntity;
-                const boat: Boat = .{
-                    .random = JavaRandom.init(@bitCast(self.seeds.next())),
-                    .old_position = state.position,
-                    .fall_distance = saved.fall_distance,
-                    .fire_ticks = saved.fire_ticks,
-                    .ticks_frozen = saved.ticks_frozen,
-                    .on_ground = saved.on_ground,
-                };
-                try self.boats.add(row.id, state, .{ .boat = boat, .model = saved.model, .stored = column, .dirty = false }, shapeOf(state.kind));
+                state.on_ground = saved.on_ground;
+                state.stored = column;
+                state.changes.dirty = false;
+                _ = try self.boats.enter(self.deps.entities, record.id, shapeOf(decoded.kind), .{
+                    .body = state,
+                    .entity = .{
+                        .random = JavaRandom.init(@bitCast(self.seeds.next())),
+                        .old_position = state.position,
+                        .fall_distance = saved.fall_distance,
+                        .fire_ticks = saved.fire_ticks,
+                        .ticks_frozen = saved.ticks_frozen,
+                    },
+                    .boat = .{},
+                    .vessel = .{ .model = saved.model },
+                });
             }
         }
     }
 
-    fn save(batch: *entities.durable.Batch(record_bytes), entity: entities.Id, state: entities.State, stored: Stored) !void {
-        const here = entities.space.columnOf(state.world, state.position);
-        if (stored.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
+    fn save(batch: *entities.durable.Batch(record_bytes), kind: u32, entity: entities.Id, row: Row) !void {
+        const here = entities.space.columnOf(row.body.world, row.body.position);
+        if (row.body.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
         var value: [record_bytes]u8 = undefined;
-        entities.encode(state, value[0..entities.encoded_bytes]);
-        @memcpy(value[entities.encoded_bytes..], &Saved.of(stored).encode());
+        entities.encode(kind, row.body, value[0..entities.encoded_bytes]);
+        @memcpy(value[entities.encoded_bytes..], &Saved.of(row).encode());
         try batch.put(entities.durable.key(record_prefix, here, entity), &value);
     }
 
@@ -1431,12 +1445,13 @@ pub const Boats = struct {
         errdefer space.fail();
         var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
         for (self.ids()) |entity| {
-            const stored = (try self.boats.ptrById(entity)).?;
-            if (stored.boat.removed or !stored.dirty) continue;
-            const state = (try self.deps.entities.getById(entity)).?;
-            try save(&batch, entity, state, stored.*);
-            stored.stored = entities.space.columnOf(state.world, state.position);
-            stored.dirty = false;
+            const slot = self.boats.slotOf(entity).?;
+            const row = self.boats.ref(slot);
+            const state = row.field("body");
+            if (state.removed or !state.changes.dirty) continue;
+            try save(&batch, self.deps.entities.directory.entry(slot).kind, entity, row.get());
+            state.stored = entities.space.columnOf(state.world, state.position);
+            state.changes.dirty = false;
         }
         try batch.flush();
     }

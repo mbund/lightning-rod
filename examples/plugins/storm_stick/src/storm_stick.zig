@@ -2,7 +2,8 @@ const std = @import("std");
 const vanilla = @import("vanilla");
 const Entities = @import("entities").Entities;
 const EntityId = @import("entities").Id;
-const EntityState = @import("entities").State;
+const EntityState = @import("entities").Body;
+const lightning_bolt: u32 = @intCast(game_data.registry.entityId("minecraft:lightning_bolt").?);
 const Packets = @import("minecraft_packets").Packets;
 const Players = @import("players").players.Players;
 const entity_packets = @import("replication").entity_packets;
@@ -59,7 +60,7 @@ pub const StormStick = struct {
         } else return .denied;
         const entity = self.deps.entities.next_id;
         if (entity > std.math.maxInt(i32)) return error.EntityIdExhausted;
-        const body: EntityState = .{ .uuid = @as(u128, entity) | (@as(u128, 0x5702) << 64), .kind = @intCast(game_data.registry.entityId("minecraft:lightning_bolt").?), .world = player.world, .position = hit.location };
+        const body: EntityState = .{ .uuid = @as(u128, entity) | (@as(u128, 0x5702) << 64), .world = player.world, .position = hit.location };
         const created = try self.deps.entities.reserveIds(1);
         std.debug.assert(created == entity);
         self.strikes[index] = .{ .entity = entity, .expires = self.deps.players.ticks + 40, .body = body };
@@ -91,7 +92,7 @@ pub const StormStick = struct {
                 count += 1;
             }
             const network_id = -@as(i32, @intCast(strike.entity));
-            if (expired) try self.deps.packets.fanout(remove, self.targets[0..count], .{network_id}, 32, self.deliveries[0..count]) else try self.deps.packets.fanout(entity_packets.spawn, self.targets[0..count], .{ network_id, strike.body }, 128, self.deliveries[0..count]);
+            if (expired) try self.deps.packets.fanout(remove, self.targets[0..count], .{network_id}, 32, self.deliveries[0..count]) else try self.deps.packets.fanout(entity_packets.spawn, self.targets[0..count], .{ network_id, lightning_bolt, strike.body }, 128, self.deliveries[0..count]);
             for (self.targets[0..count], self.deliveries[0..count]) |target, delivery| switch (delivery) {
                 .queued => known[target.handle.index] = if (expired) 0 else target.handle.generation,
                 .unsupported => return error.UnsupportedLightningProtocol,

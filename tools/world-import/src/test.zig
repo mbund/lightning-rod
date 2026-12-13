@@ -549,7 +549,7 @@ test "Java world import reopens terrain players containers items and orbs throug
     const orb_key = entity_store.durable.key(0x30, .{ .world = world, .x = -1, .z = -1 }, 2);
     try std.testing.expectEqual(@as(?usize, orb_bytes.len), try records.Table.init(try store.openSpace(vanilla.Experience.id), native.workspace.resources).get(&orb_key, &orb_bytes));
     const body = try entity_store.decode(orb_bytes[0..entity_store.encoded_bytes]);
-    try std.testing.expectEqual(@as(u128, 1001), body.uuid);
+    try std.testing.expectEqual(@as(u128, 1001), body.body.uuid);
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.entityId("minecraft:experience_orb").?)), body.kind);
     // The mobs are kept as the mobs' store keeps them, under their column: a record's uuid from
     // its third byte and its first kin byte at 136.

@@ -343,7 +343,7 @@ pub const Projectiles = struct {
 
     deps: Dependencies,
     /// Every projectile. Read and written as copies, but for the batch in hand.
-    records: Records,
+    records: Rows,
     index: store.Index,
     /// The one tick order every entity of every kind keeps a place in, and the kinds that are
     /// projectiles.
@@ -462,7 +462,7 @@ pub const Projectiles = struct {
         const bound = deps.entities.directory.capacity();
         self.* = .{
             .deps = deps,
-            .records = try .init(allocator, deps.entities),
+            .records = try .init(allocator, &deps.entities.pool, &deps.entities.directory, .{}),
             .index = try store.Index.init(allocator, &deps.entities.pool),
             .frozen_columns = try .init(allocator, &deps.entities.pool),
             .tick_order = &deps.entities.places.order,
@@ -517,7 +517,8 @@ pub const Projectiles = struct {
         });
         self.column_reads = try allocator.create(entities.durable.Prefetch(@sizeOf(Projectile)));
         try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumns, unloadColumns));
-        try self.records.register(&self.entity_types);
+        self.records.kinds = self.kinds;
+        try self.records.register(self.deps.entities);
         try deps.mobs.deps.world_blocks.follow(.init(Projectiles, self, blocksChanged));
         try deps.explosions.registerTarget(self.kinds, .{ .context = self, .look = lookExploded, .hit = hitExploded });
         // Mobs shoot through the projectiles once they start.
@@ -675,14 +676,14 @@ pub const Projectiles = struct {
                 if (projectile.asleep) wakeAs(projectile, self.now);
                 if (self.op_count + keys_per_projectile > self.ops.len) try self.applyIndex();
                 self.restoreEntries(projectile);
-                try self.records.add(row.id, self.entity_types[@backingInt(projectile.kind)], kept);
+                try self.addRecord(row.id, self.entity_types[@backingInt(projectile.kind)], kept);
                 const slot = self.records.slotOf(row.id).?;
                 try self.locate(slot, &self.present(projectile.*, self.now));
                 // Parked, it rests until it goes, or where its time came frozen, until its column
                 // ticks again.
                 if (projectile.parked) try self.deps.entities.sleeping.rest(slot, if (despawnAt(projectile) <= self.now) std.math.maxInt(u64) else despawnAt(projectile), .{});
                 // Its record is of an earlier run, or out of memory: this run keeps it again.
-                self.touch(row.id, &(try self.records.ptr(row.id)).?.bytes);
+                self.touch(row.id, &self.records.group(self.records.slotOf(row.id).?, "record").bytes);
             }
         }
         try self.applyIndex();
@@ -699,7 +700,7 @@ pub const Projectiles = struct {
             var ids: [batch_max]u64 = undefined;
             var count: usize = 0;
             while (at < all.len and count < ids.len) : (at += 1) {
-                const kept = (try self.records.get(all[at])) orelse continue;
+                const kept = self.recordOf(all[at]) orelse continue;
                 const projectile: *const Projectile = @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
                 if (!std.meta.eql(entities.space.columnOf(projectile.world, projectile.position), column)) continue;
                 ids[count] = all[at];
@@ -722,7 +723,7 @@ pub const Projectiles = struct {
                 held.projectile.kept_as = .unloaded;
                 try batch.put(entities.durable.key(record_prefix, column, entity), held.bytes[0..@sizeOf(Projectile)]);
                 try self.forgetEntries(held, .keep);
-                self.records.remove(entity);
+                self.removeRecord(entity);
             }
         }
         try self.applyIndex();
@@ -744,7 +745,7 @@ pub const Projectiles = struct {
         const columns = self.restart_columns;
         var column_count: usize = 0;
         for (self.recordIds()) |entity| {
-            const kept = (try self.records.get(entity)).?;
+            const kept = self.recordOf(entity).?;
             const projectile: *const Projectile = @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
             const column = entities.space.columnOf(projectile.world, projectile.position);
             for (columns[0..column_count]) |known| {
@@ -756,7 +757,7 @@ pub const Projectiles = struct {
             }
         }
         try self.checkpoint(self.deps.storage);
-        self.records.clear();
+        self.clearRecords();
         self.index.clear();
         self.frozen_columns.clear();
         @memset(self.cells, 0);
@@ -818,14 +819,14 @@ pub const Projectiles = struct {
 
     /// The ids of every projectile, sorted, for passes that may change which there are.
     fn recordIds(self: *Projectiles) []u64 {
-        return self.records.ids(self.id_scratch);
+        return self.records.idsInto(self.id_scratch);
     }
 
     /// A copy of a projectile's record, to write back once changed. One in hand is not read
     /// this way: the batch holds what it is.
     fn loadRecord(self: *Projectiles, entity: u64) !?Record {
         if (std.debug.runtime_safety) for (self.held[self.held_settled..self.held_count]) |held| assert(held.projectile.id != entity);
-        return self.records.get(entity);
+        return self.recordOf(entity);
     }
 
     /// A projectile's record goes, as its record in hand says it was saved; the checkpoint
@@ -836,7 +837,7 @@ pub const Projectiles = struct {
             self.gone[self.gone_count] = .{ .column = stored.column(), .id = entity };
             self.gone_count += 1;
         }
-        self.records.remove(entity);
+        self.removeRecord(entity);
     }
 
     fn cellIndex(world_id: u32, x: i32, z: i32) usize {
@@ -878,7 +879,7 @@ pub const Projectiles = struct {
             projectile.kept_as = .resident;
             try batch.put(entities.durable.key(record_prefix, here, entity), bytes[0..@sizeOf(Projectile)]);
             stored.* = .{ .world = here.world, .x = here.x, .z = here.z, .stored = true };
-            try self.records.put(entity, kept);
+            self.records.group(self.records.slotOf(entity) orelse return error.Corrupt, "record").* = kept;
         }
         self.dirty_count = 0;
         if (self.frozen_changed) {
@@ -955,7 +956,7 @@ pub const Projectiles = struct {
         const bytes: []align(16) u8 = &kept.bytes;
         @memcpy(bytes[0..@sizeOf(Projectile)], std.mem.asBytes(&projectile));
         self.touch(entity, bytes);
-        try self.records.add(entity, self.entity_types[@backingInt(projectile.kind)], kept);
+        try self.addRecord(entity, self.entity_types[@backingInt(projectile.kind)], kept);
         try self.locate(self.records.slotOf(entity).?, &projectile);
         try self.applyIndex();
         self.count += 1;
@@ -1076,7 +1077,7 @@ pub const Projectiles = struct {
         if (projectile.loose) return;
         projectile.loose = true;
         self.touch(entity, bytes);
-        try self.records.put(entity, kept);
+        self.records.group(self.records.slotOf(entity) orelse return error.Corrupt, "record").* = kept;
         if (projectile.parked) try self.deps.entities.sleeping.wake(&.{self.records.slotOf(entity) orelse return error.Corrupt});
     }
 
@@ -1106,7 +1107,7 @@ pub const Projectiles = struct {
     /// Where a sleeping projectile is now, along its plan: side effects none.
     fn sleeperPresent(context: *anyopaque, slot: u32) anyerror![3]f64 {
         const self: *Projectiles = @ptrCast(@alignCast(context));
-        const kept = (try self.records.get(self.deps.entities.directory.entry(slot).id)) orelse return error.Corrupt;
+        const kept = self.recordOf(self.deps.entities.directory.entry(slot).id) orelse return error.Corrupt;
         var stored: Projectile = undefined;
         @memcpy(std.mem.asBytes(&stored), kept.bytes[0..@sizeOf(Projectile)]);
         return self.present(stored, self.now).position;
@@ -1232,7 +1233,7 @@ pub const Projectiles = struct {
     fn holdSlots(self: *Projectiles, ids: []const u64, slots: []const u32) !void {
         assert(self.held_count == 0 and ids.len <= batch_max);
         for (ids, slots, self.held[0..ids.len]) |entity, slot, *held| {
-            const kept = self.records.table.ref(slot).field("record");
+            const kept = self.records.ref(slot).field("record");
             const bytes: []align(16) u8 = &kept.bytes;
             self.touch(entity, bytes);
             const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
@@ -1581,7 +1582,7 @@ pub const Projectiles = struct {
 
     /// The record of a projectile in a slot, as memory keeps it.
     fn recordAt(self: *Projectiles, slot: u32) *Projectile {
-        const kept = self.records.table.ref(slot).field("record");
+        const kept = self.records.ref(slot).field("record");
         return @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
     }
 
@@ -1806,7 +1807,7 @@ pub const Projectiles = struct {
     /// A copy of the projectile with a uuid, if it is in memory.
     pub fn find(self: *Projectiles, uuid: u128) !?Projectile {
         for (self.recordIds()) |entity| {
-            const kept = (try self.records.get(entity)).?;
+            const kept = self.recordOf(entity).?;
             var projectile: Projectile = undefined;
             @memcpy(std.mem.asBytes(&projectile), kept.bytes[0..@sizeOf(Projectile)]);
             if (projectile.uuid == uuid) return projectile;
@@ -1819,7 +1820,7 @@ pub const Projectiles = struct {
         var count: usize = 0;
         for (self.recordIds()) |entity| {
             if (count == output.len) break;
-            const kept = (try self.records.get(entity)).?;
+            const kept = self.recordOf(entity).?;
             const projectile: *const Projectile = @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
             output[count] = projectile.uuid;
             count += 1;
@@ -1841,7 +1842,7 @@ pub const Projectiles = struct {
         var hasher = std.hash.Wyhash.init(0);
         {
             for (self.recordIds()) |entity| {
-                const kept = (try self.records.get(entity)).?;
+                const kept = self.recordOf(entity).?;
                 var projectile: Projectile = undefined;
                 @memcpy(std.mem.asBytes(&projectile), kept.bytes[0..@sizeOf(Projectile)]);
                 // A sleeper holds the state it wakes in; before then, it is on its way there.
@@ -2431,7 +2432,7 @@ pub const Projectiles = struct {
 
     pub fn shown(self: *Projectiles, slot: u32) !?Shown {
         const entity = self.deps.entities.directory.entry(slot).id;
-        const kept = (try self.records.get(entity)) orelse return null;
+        const kept = self.recordOf(entity) orelse return null;
         var stored: Projectile = undefined;
         @memcpy(std.mem.asBytes(&stored), kept.bytes[0..@sizeOf(Projectile)]);
         const projectile = self.present(stored, self.now);
@@ -2451,7 +2452,8 @@ pub const Projectiles = struct {
 
     /// Whether a slot holds a projectile, for replication's visits.
     pub fn holds(self: *const Projectiles, slot: u32) bool {
-        return self.records.ours(slot);
+        const entry = self.deps.entities.directory.entry(slot);
+        return entry.block != entities.directory.none and self.records.kinds.has(entry.kind);
     }
 
     /// How many projectiles are in the world, flying or stuck.
@@ -2797,6 +2799,46 @@ pub const Projectiles = struct {
     }
 
     /// One block, as every body reads it.
+    /// A projectile's record, if it is in memory.
+    fn recordOf(self: *const Projectiles, entity: u64) ?Record {
+        return self.records.group(self.records.slotOf(entity) orelse return null, "record").*;
+    }
+
+    /// A projectile comes into memory and joins the tick order last, awake, placed by `locate`.
+    fn addRecord(self: *Projectiles, entity: u64, kind: u32, value: Record) !void {
+        const slot = try self.deps.entities.enter(entity, kind);
+        errdefer self.deps.entities.leave(slot);
+        _ = try self.deps.entities.places.order.joinSlot(slot);
+        try self.records.add(slot, .{ .record = value });
+    }
+
+    /// A projectile leaves memory: its place or its sweep, and its row.
+    fn removeRecord(self: *Projectiles, entity: u64) void {
+        const slot = self.records.slotOf(entity) orelse return;
+        self.unplace(slot, entity);
+        self.records.remove(slot);
+        self.deps.entities.leave(slot);
+    }
+
+    fn unplace(self: *Projectiles, slot: u32, entity: u64) void {
+        _ = self.deps.entities.places.space.unbox(slot);
+        self.deps.entities.places.space.remove(entity);
+    }
+
+    /// Every projectile leaves memory.
+    fn clearRecords(self: *Projectiles) void {
+        var at: usize = 0;
+        while (at < self.deps.entities.directory.high()) : (at += 1) {
+            const slot: u32 = @intCast(at);
+            const entry = self.deps.entities.directory.entry(slot);
+            if (entry.id == 0 or entry.block == entities.directory.none or !self.records.kinds.has(entry.kind)) continue;
+            self.unplace(slot, entry.id);
+            self.records.remove(slot);
+            self.deps.entities.leave(slot);
+        }
+        self.records.clear();
+    }
+
     fn blockAt(self: *Projectiles, world: u32, at: [3]f64) !u16 {
         const level = self.deps.levels.level(world);
         return level.state(mth.floor(at[0]), mth.floor(at[1]), mth.floor(at[2]));
@@ -2860,95 +2902,8 @@ fn along(from: [3]f64, to: [3]f64, fraction: f64) [3]f64 {
     return .{ from[0] + (to[0] - from[0]) * fraction, from[1] + (to[1] - from[1]) * fraction, from[2] + (to[2] - from[2]) * fraction };
 }
 
-/// Projectiles' records: a row each in the arrows' table, in the tick order's sequence. Read and
-/// written through the directory by id.
-const Records = struct {
-    entities: *entities.Entities,
-    table: Table,
-
-    const Row = struct { record: Projectiles.Record };
-    const Table = entities.KindTable(Row);
-
-    fn init(allocator: std.mem.Allocator, owner: *entities.Entities) !Records {
-        return .{ .entities = owner, .table = try .init(allocator, &owner.pool, &owner.directory) };
-    }
-
-    /// Walked by the tick order and maintained at the end of each tick, for every kind of
-    /// projectile. Called once it is where it stays.
-    fn register(self: *Records, kinds: []const u32) !void {
-        for (kinds) |kind| try self.entities.addTable(kind, &self.table.core);
-    }
-
-    fn ours(self: *const Records, slot: u32) bool {
-        const entry = self.entities.directory.entry(slot);
-        return entry.block != entities.directory.none and self.entities.places.order.cores[entry.kind] == &self.table.core;
-    }
-
-    fn slotOf(self: *const Records, entity: u64) ?u32 {
-        const slot = self.entities.directory.slotOf(entity) orelse return null;
-        return if (self.ours(slot)) slot else null;
-    }
-
-    fn contains(self: *const Records, entity: u64) bool {
-        return self.slotOf(entity) != null;
-    }
-
-    fn count(self: *const Records) usize {
-        return self.table.standingCount();
-    }
-
-    /// A projectile's record where it lies, good until the tick's end.
-    fn ptr(self: *const Records, entity: u64) !?*Projectiles.Record {
-        return self.table.ref(self.slotOf(entity) orelse return null).field("record");
-    }
-
-    fn get(self: *const Records, entity: u64) !?Projectiles.Record {
-        return (try self.ptr(entity) orelse return null).*;
-    }
-
-    /// A record kept again, for a projectile that has one.
-    fn put(self: *Records, entity: u64, value: Projectiles.Record) !void {
-        (try self.ptr(entity) orelse return error.Corrupt).* = value;
-    }
-
-    /// A projectile comes into memory and joins the tick order last, awake.
-    fn add(self: *Records, entity: u64, kind: u32, value: Projectiles.Record) !void {
-        const slot = try self.entities.enter(entity, kind);
-        errdefer self.entities.leave(slot);
-        _ = try self.entities.places.order.joinSlot(slot);
-        try self.table.add(slot, .{ .record = value });
-    }
-
-    fn remove(self: *Records, entity: u64) void {
-        const slot = self.slotOf(entity) orelse return;
-        self.unplace(slot, entity);
-        self.table.remove(slot);
-        self.entities.leave(slot);
-    }
-
-    /// A projectile leaving memory leaves its place, or its sweep.
-    fn unplace(self: *Records, slot: u32, entity: u64) void {
-        _ = self.entities.places.space.unbox(slot);
-        self.entities.places.space.remove(entity);
-    }
-
-    fn ids(self: *const Records, output: []u64) []u64 {
-        return self.table.idsInto(output);
-    }
-
-    /// Every projectile leaves memory.
-    fn clear(self: *Records) void {
-        var at: usize = 0;
-        while (at < self.entities.directory.high()) : (at += 1) {
-            const slot: u32 = @intCast(at);
-            if (self.entities.directory.entry(slot).id == 0 or !self.ours(slot)) continue;
-            self.unplace(slot, self.entities.directory.entry(slot).id);
-            self.table.remove(slot);
-            self.entities.leave(slot);
-        }
-        self.table.clear();
-    }
-};
+/// Projectiles' rows: their records, in the tick order's sequence.
+const Rows = entities.KindTable(struct { record: Projectiles.Record });
 
 test "a frozen column's key gives the column back and sorts by world, x and z" {
     const columns = [_]DomainColumn{

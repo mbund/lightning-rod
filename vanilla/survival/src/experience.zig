@@ -140,9 +140,9 @@ pub const Experience = struct {
         /// Its directory slot, found once by its id: the rest of its holding goes by it.
         slot: u32,
         orb: Orb,
-        body: ?entities.State,
+        body: ?entities.Body,
         /// Where its body was when taken, for its place to follow it.
-        was: ?entities.State,
+        was: ?entities.Body,
     };
 
     /// An orb in memory, and where its record in the store lies.
@@ -154,6 +154,9 @@ pub const Experience = struct {
         /// `lie` does.
         slept: ?Slept = null,
     };
+
+    /// Orbs' rows: each its body and the rest of it.
+    pub const Table = entities.KindTable(struct { body: entities.Body, stored: Stored });
 
     /// When an orb lay down, and what the block it lies on does to its slide.
     pub const Slept = struct { at: u64, drag: ItemPhysics.Rest };
@@ -168,8 +171,8 @@ pub const Experience = struct {
 
     /// An orb as the store keeps it, for tools that write worlds: its key under its column,
     /// and its body and state.
-    pub fn storeRecord(entity: entities.Id, body: entities.State, orb: Orb, value: *[record_bytes]u8) entities.durable.Key {
-        entities.encode(body, value[0..entities.encoded_bytes]);
+    pub fn storeRecord(entity: entities.Id, body: entities.Body, orb: Orb, value: *[record_bytes]u8) entities.durable.Key {
+        entities.encode(kind, body, value[0..entities.encoded_bytes]);
         @memcpy(value[entities.encoded_bytes..], &orb.encode());
         return entities.durable.key(record_prefix, entities.space.columnOf(body.world, body.position), entity);
     }
@@ -183,7 +186,7 @@ pub const Experience = struct {
     config: Configuration,
     allocator: std.mem.Allocator,
     /// Every orb near players, gone ones not yet forgotten included.
-    orbs: entities.BodyTable(Stored),
+    orbs: Table,
     /// Where every entity in memory is, and the order they tick in, shared by every kind.
     places: *entities.Places,
     /// Room to copy ids and name columns into, for passes that change what they pass over.
@@ -226,7 +229,7 @@ pub const Experience = struct {
             .deps = deps,
             .config = config,
             .allocator = allocator,
-            .orbs = try .init(allocator, deps.entities, kinds),
+            .orbs = try .init(allocator, &deps.entities.pool, &deps.entities.directory, kinds),
             .places = &deps.entities.places,
             .scratch = try allocator.alloc(entities.Id, bound),
             .deaths = try allocator.alloc(Death, deps.players.records.len),
@@ -265,7 +268,7 @@ pub const Experience = struct {
         try deps.entities.addTicker(.init(Experience, self, kinds, batch_max));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Experience, self, loadColumns, unloadColumns));
-        try self.orbs.register();
+        try self.orbs.register(self.deps.entities);
         return self;
     }
 
@@ -278,7 +281,7 @@ pub const Experience = struct {
     /// The ids of the orbs near players, gone ones not yet forgotten included, by id. Good
     /// until an orb comes or goes, or this is asked again.
     pub fn ids(self: *Experience) []const entities.Id {
-        return self.orbs.ids(self.scratch);
+        return self.orbs.idsInto(self.scratch);
     }
 
     /// Takes orbs in hand, at most 16: copies, written back as each is let go.
@@ -289,15 +292,15 @@ pub const Experience = struct {
         for (wanted, output) |entity, *held| {
             const at = self.orbs.slotOf(entity) orelse return error.UnknownExperienceOrb;
             try self.awaken(at, if (ticking) self.now - 1 else self.lastTick(at));
-            const stored = self.orbs.ptr(at);
-            const body: ?entities.State = if (self.deps.entities.body(at)) |found| found.* else null;
+            const stored = self.orbs.group(at, "stored");
+            const body: ?entities.Body = if (self.deps.entities.body(at)) |found| found.* else null;
             held.* = .{ .id = entity, .slot = at, .orb = stored.orb, .body = body, .was = body };
         }
     }
 
     /// Writes back what changed of an orb in hand and lets it go.
     pub fn settle(self: *Experience, held: *Held) !void {
-        const stored = self.orbs.ptr(held.slot);
+        const stored = self.orbs.group(held.slot, "stored");
         assert(self.deps.entities.directory.entry(held.slot).id == held.id);
         if (!std.meta.eql(stored.orb, held.orb)) {
             if (stored.orb.revision != held.orb.revision or (stored.orb.fire > 0) != (held.orb.fire > 0)) self.sync.mark(held.slot);
@@ -315,16 +318,16 @@ pub const Experience = struct {
         if (std.meta.eql(body, was)) return;
         const kept = self.deps.entities.body(held.slot) orelse return error.UnknownExperienceOrb;
         kept.* = body;
-        self.orbs.ptr(held.slot).dirty = true;
+        self.orbs.group(held.slot, "stored").dirty = true;
         try self.places.move(held.slot, body.world, body.position);
         held.was = body;
     }
 
     /// An orb as it is, for tests and for whoever looks at one at a time.
-    pub fn get(self: *Experience, entity: entities.Id) !?struct { orb: Orb, body: ?entities.State } {
+    pub fn get(self: *Experience, entity: entities.Id) !?struct { orb: Orb, body: ?entities.Body } {
         const at = self.orbs.slotOf(entity) orelse return null;
         self.catchUp(at, self.lastTick(at));
-        const stored = self.orbs.ptr(at);
+        const stored = self.orbs.group(at, "stored");
         return .{ .orb = stored.orb, .body = try self.deps.entities.getById(entity) };
     }
 
@@ -341,7 +344,7 @@ pub const Experience = struct {
         const self: *Experience = @ptrCast(@alignCast(context));
         for (slots) |at| {
             self.catchUp(at, self.lastTick(at));
-            self.orbs.ptr(at).slept = null;
+            self.orbs.group(at, "stored").slept = null;
         }
     }
 
@@ -355,7 +358,7 @@ pub const Experience = struct {
 
     /// A resting orb's state through a tick: each tick since it lay down lay as `lie` does.
     fn catchUp(self: *Experience, at: u32, through: u64) void {
-        const stored = self.orbs.ptr(at);
+        const stored = self.orbs.group(at, "stored");
         const since = (stored.slept orelse return).at;
         assert(through >= since);
         const elapsed = through - since;
@@ -371,7 +374,7 @@ pub const Experience = struct {
     /// One tick of an orb lying still, as ExperienceOrb.tick and advanceBody go with no one to
     /// follow and nothing in its cells: its fall builds and the block stops it, and its slide,
     /// too slow to move it, wears off.
-    fn lie(body: *entities.State, drag: ItemPhysics.Rest) void {
+    fn lie(body: *entities.Body, drag: ItemPhysics.Rest) void {
         body.velocity[1] -= 0.03;
         body.velocity[1] *= 0;
         body.velocity[0] *= drag.speed;
@@ -383,9 +386,9 @@ pub const Experience = struct {
 
     /// A resting orb is caught up and wakes, to tick from its next turn.
     fn awaken(self: *Experience, at: u32, through: u64) !void {
-        if (self.orbs.ptr(at).slept == null) return;
+        if (self.orbs.group(at, "stored").slept == null) return;
         self.catchUp(at, through);
-        self.orbs.ptr(at).slept = null;
+        self.orbs.group(at, "stored").slept = null;
         if (self.deps.entities.sleeping.asleep(at)) try self.deps.entities.sleeping.wake(&.{at});
     }
 
@@ -430,7 +433,7 @@ pub const Experience = struct {
 
     /// An orb's body as the ticks it has been through left it, resting or not: for whoever
     /// shows it, as a resting one's slide has worn on since it lay down.
-    pub fn current(self: *Experience, slot: u32) entities.State {
+    pub fn current(self: *Experience, slot: u32) entities.Body {
         self.catchUp(slot, self.lastTick(slot));
         return self.deps.entities.body(slot).?.*;
     }
@@ -447,7 +450,7 @@ pub const Experience = struct {
     }
 
     /// Changes an orb as given: its body moves its place with it.
-    pub fn put(self: *Experience, entity: entities.Id, orb: Orb, body: ?entities.State) !void {
+    pub fn put(self: *Experience, entity: entities.Id, orb: Orb, body: ?entities.Body) !void {
         var held: [1]Held = undefined;
         try self.hold(&.{entity}, &held, false);
         held[0].orb = orb;
@@ -459,7 +462,7 @@ pub const Experience = struct {
     pub fn totalValue(self: *Experience) !i64 {
         var total: i64 = 0;
         for (self.ids()) |entity| {
-            const stored = (try self.orbs.getById(entity)).?;
+            const stored = self.orbs.group(self.orbs.slotOf(entity).?, "stored").*;
             if (stored.orb.alive) total += @as(i64, stored.orb.value) * stored.orb.count;
         }
         return total;
@@ -471,7 +474,7 @@ pub const Experience = struct {
     fn visit(self: *Experience, slots: []const u32) !void {
         for (slots) |slot| {
             if (self.orbs.slotOf(self.deps.entities.directory.entry(slot).id) != slot) continue;
-            const stored = self.orbs.ptr(slot);
+            const stored = self.orbs.group(slot, "stored");
             if (!stored.orb.alive) continue;
             try self.sync.update(slot, .{ .data = .{ .burning = stored.orb.fire > 0, .value = stored.orb.value }, .impulse = self.impulsed.contains(slot) });
         }
@@ -484,12 +487,12 @@ pub const Experience = struct {
 
     fn identity(self: *Experience, slot: u32) Sync.Identity {
         const state = self.deps.entities.body(slot).?;
-        return .{ .uuid = state.uuid, .entity_type = state.kind };
+        return .{ .uuid = state.uuid, .entity_type = self.deps.entities.directory.entry(slot).kind };
     }
 
     fn syncBody(self: *Experience, slot: u32) Sync.Body {
         const state = self.current(slot);
-        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = self.orbs.ptr(slot).orb.on_ground };
+        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = self.orbs.group(slot, "stored").orb.on_ground };
     }
 
     /// What an orb synchronizes: its flags, of which only burning changes, and its value.
@@ -569,12 +572,12 @@ pub const Experience = struct {
         for (self.ids()) |entity| {
             const at = self.orbs.slotOf(entity).?;
             self.catchUp(at, self.lastTick(at));
-            const stored = self.orbs.ptr(at).*;
+            const stored = self.orbs.group(at, "stored").*;
             var hasher = std.hash.Wyhash.init(entity);
             var encoded = stored.orb.encode();
             encoded[0] = 2;
             hasher.update(&encoded);
-            if (try self.deps.entities.getById(entity)) |body| inline for (@typeInfo(entities.State).@"struct".field_names) |name| hasher.update(std.mem.asBytes(&@field(body, name)));
+            if (try self.deps.entities.getById(entity)) |body| entities.hashBody(&hasher, kind, body);
             sum +%= hasher.final();
         }
         return sum;
@@ -584,7 +587,7 @@ pub const Experience = struct {
     pub fn live(self: *Experience, output: []entities.Id) ![]entities.Id {
         var live_count: usize = 0;
         for (self.ids()) |entity| {
-            const stored = (try self.orbs.getById(entity)).?;
+            const stored = self.orbs.group(self.orbs.slotOf(entity).?, "stored").*;
             if (!stored.orb.alive) continue;
             if (live_count == output.len) return error.WorkingSetTooLarge;
             output[live_count] = entity;
@@ -683,19 +686,19 @@ pub const Experience = struct {
 
     fn create(self: *Experience, level: *const Level, world: u32, position: [3]f64, velocity: [3]f64, yaw: f32, value: i32) !void {
         const expected = self.deps.entities.next_id;
-        var body: entities.State = .{ .uuid = @as(u128, expected) | (@as(u128, 0xe000) << 64), .kind = kind, .world = world, .position = position, .velocity = velocity, .yaw = yaw };
+        var body: entities.Body = .{ .uuid = @as(u128, expected) | (@as(u128, 0xe000) << 64), .world = world, .position = position, .velocity = velocity, .yaw = yaw };
         try self.deps.physics.placeOrb(level, &body);
         if (!entities.valid(body)) return error.InvalidEntity;
         const created = try self.deps.entities.reserveIds(1);
         assert(created == expected);
-        try self.orbs.add(expected, body, .{ .orb = .{ .value = value } }, shape);
+        _ = try self.orbs.enter(self.deps.entities, expected, shape, .{ .body = body, .stored = .{ .orb = .{ .value = value } } });
     }
 
     /// An orb went: its body and place go now, its record when no client knows of it.
     fn retire(self: *Experience, held: *Held) !void {
         assert(held.orb.alive);
         errdefer self.deps.storage.fail();
-        self.orbs.dropBodyById(held.id);
+        if (self.orbs.slotOf(held.id)) |gone| self.orbs.ref(gone).field("body").removed = true;
         self.places.remove(held.id);
         held.orb.alive = false;
         held.body = null;
@@ -730,7 +733,7 @@ pub const Experience = struct {
 
     /// Whether the orb in a slot is in the world, as an explosion finds it.
     pub fn present(self: *const Experience, slot: u32) bool {
-        return self.orbs.ptr(slot).orb.alive;
+        return self.orbs.group(slot, "stored").orb.alive;
     }
 
     fn hurt(self: *Experience, held: *Held, amount: f32) !bool {
@@ -743,7 +746,9 @@ pub const Experience = struct {
     /// Lets go of a gone orb's record. Its slot, and with it the id clients know it by, stays
     /// until every client that had it was told it went.
     pub fn forget(self: *Experience, entity: entities.Id) !void {
-        const stored = try self.orbs.takeById(entity) orelse return error.UnknownExperienceOrb;
+        const at = self.orbs.slotOf(entity) orelse return error.UnknownExperienceOrb;
+        const stored = self.orbs.group(at, "stored").*;
+        self.orbs.leave(self.deps.entities, at);
         assert(!stored.orb.alive);
         if (stored.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
         self.places.remove(entity);
@@ -791,7 +796,7 @@ pub const Experience = struct {
             if (!orb.orb.alive) continue;
             const ticks = restTicks(orb.orb);
             if (ticks < 2) continue;
-            self.orbs.ptr(orb.slot).slept = .{ .at = self.now, .drag = drag };
+            self.orbs.group(orb.slot, "stored").slept = .{ .at = self.now, .drag = drag };
             try self.deps.entities.sleeping.rest(orb.slot, self.now + ticks, .{ .blocks = true, .bodies = true, .players = true });
         }
     }
@@ -824,7 +829,8 @@ pub const Experience = struct {
             const at = self.orbs.slotOf(entity).?;
             self.catchUp(at, self.lastTick(at));
             const body = (try self.deps.entities.getById(entity)).?;
-            const stored = (try self.orbs.takeById(entity)).?;
+            const stored = self.orbs.group(at, "stored").*;
+            self.orbs.leave(self.deps.entities, at);
             try save(&batch, entity, body, stored);
             self.places.remove(entity);
         }
@@ -848,20 +854,21 @@ pub const Experience = struct {
                 // Still in memory, moved to another column since it was saved: its record was left behind.
                 if (self.orbs.contains(row.id)) continue;
                 if (row.value.len != record_bytes) return error.CorruptExperienceOrb;
-                const body = try entities.decode(row.value[0..entities.encoded_bytes]);
+                const decoded = try entities.decode(row.value[0..entities.encoded_bytes]);
+                const body = decoded.body;
                 const orb = try Orb.decode(row.value[entities.encoded_bytes..]);
-                if (body.kind != kind) return error.CorruptExperienceOrb;
+                if (decoded.kind != kind) return error.CorruptExperienceOrb;
                 if (!entities.valid(body)) return error.InvalidEntity;
-                try self.orbs.add(row.id, body, .{ .orb = orb, .stored = column, .dirty = false }, shape);
+                _ = try self.orbs.enter(self.deps.entities, row.id, shape, .{ .body = body, .stored = .{ .orb = orb, .stored = column, .dirty = false } });
             }
         }
     }
 
-    fn save(batch: *entities.durable.Batch(record_bytes), entity: entities.Id, body: entities.State, stored: Stored) !void {
+    fn save(batch: *entities.durable.Batch(record_bytes), entity: entities.Id, body: entities.Body, stored: Stored) !void {
         const here = entities.space.columnOf(body.world, body.position);
         if (stored.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
         var value: [record_bytes]u8 = undefined;
-        entities.encode(body, value[0..entities.encoded_bytes]);
+        entities.encode(kind, body, value[0..entities.encoded_bytes]);
         @memcpy(value[entities.encoded_bytes..], &stored.orb.encode());
         try batch.put(entities.durable.key(record_prefix, here, entity), &value);
     }
@@ -982,7 +989,7 @@ pub const Experience = struct {
         const drag = try self.deps.physics.restOrb(&level, after) orelse return null;
         var lain = body_before;
         lie(&lain, drag);
-        return if (same(entities.State, lain, after)) drag else null;
+        return if (same(entities.Body, lain, after)) drag else null;
     }
 
     /// Whether two values are the same to the bit, as a digest sees them: -0.0 is not 0.0.
@@ -1212,12 +1219,12 @@ pub const Experience = struct {
         for (self.ids()) |entity| {
             const at = self.orbs.slotOf(entity).?;
             self.catchUp(at, self.lastTick(at));
-            var stored = self.orbs.ptr(at).*;
+            var stored = self.orbs.group(at, "stored").*;
             if (!stored.orb.alive) {
                 // Gone but not yet forgotten: its record goes now, and nothing comes back.
                 if (stored.stored) |column| try batch.delete(entities.durable.key(record_prefix, column, entity));
                 stored.stored = null;
-                try self.orbs.putById(entity, stored);
+                self.orbs.group(self.orbs.slotOf(entity).?, "stored").* = stored;
                 continue;
             }
             if (!stored.dirty) continue;
@@ -1225,7 +1232,7 @@ pub const Experience = struct {
             try save(&batch, entity, body, stored);
             stored.stored = entities.space.columnOf(body.world, body.position);
             stored.dirty = false;
-            try self.orbs.putById(entity, stored);
+            self.orbs.group(self.orbs.slotOf(entity).?, "stored").* = stored;
         }
         try batch.flush();
         const random_bytes = self.random.encode();

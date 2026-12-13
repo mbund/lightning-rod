@@ -99,7 +99,7 @@ test "pickup batches preserve player priority item order and partial collection"
             });
             const pickup = try ItemPickup.init(allocator, .{ .players = &players, .player_states = &player_states, .menus = menu, .inventories = ownership, .entities = bodies, .items = items, .dropped = dropped });
             var ids: [3]entities.Id = undefined;
-            var item_bodies: [3]entities.State = undefined;
+            var item_bodies: [3]entities.Body = undefined;
             for (&ids, &item_bodies, 0..) |*id, *body, index| {
                 id.* = try dropped.create(world, .{ 0, 65, 0 }, @splat(0), .{ .item = if (index == 1) stone else bread, .count = if (index == 2) 1 else 2 });
                 body.* = (try bodies.getById(id.*)).?;

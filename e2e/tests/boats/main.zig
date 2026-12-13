@@ -53,7 +53,7 @@ const Scene = struct {
         if (boats.count() == 0) return;
         self.waited += 1;
         if (self.config.arrival == .diamond and self.waited < 100) return;
-        const boat = (try boats.get(boats.ids()[0])).?.body orelse return;
+        const boat = (try boats.deps.entities.getById(boats.ids()[0])) orelse return;
         self.spawned = true;
         switch (self.config.arrival) {
             .nothing => unreachable,

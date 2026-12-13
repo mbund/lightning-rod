@@ -352,7 +352,7 @@ const Fixture = struct {
     fn init(self: *Fixture, allocator: std.mem.Allocator) !void {
         self.pool = try .init(allocator, 32 * pool_module.page_bytes);
         self.directory = try .init(allocator, &self.pool, 256);
-        self.table = try .init(allocator, &self.pool, &self.directory);
+        self.table = try .init(allocator, &self.pool, &self.directory, .all);
         self.order = try .init(allocator, &self.pool, &self.directory);
         try self.order.addTable(0, &self.table.core);
     }
@@ -584,7 +584,7 @@ test "random joins, leaves, sleeps and wakes keep the pass in place order and th
     var pool = try pool_module.Pool.init(allocator, 256 * pool_module.page_bytes);
     var directory = try Directory.init(allocator, &pool, 4096);
     const Wide = kind_table.Table(struct { value: u64, wide: [300]u8 });
-    var table = try Wide.init(allocator, &pool, &directory);
+    var table = try Wide.init(allocator, &pool, &directory, .all);
     var order = try Order.init(allocator, &pool, &directory);
     try order.addTable(0, &table.core);
     var prng = std.Random.DefaultPrng.init(7);

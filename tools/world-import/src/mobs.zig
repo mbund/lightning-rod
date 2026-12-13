@@ -31,7 +31,7 @@ const default_drop_chance: f32 = 0.085;
 const unkept = [_][]const u8{ "CustomName", "leash", "DeathLootTable", "home_pos", "active_effects", "Tags", "Invulnerable", "Silent", "NoGravity", "Glowing", "TicksFrozen", "HasVisualFire" };
 
 /// A mob read from its NBT, its held stacks put in the inventories under its uuid.
-pub fn read(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.Document, entity: nbt.Node, name: []const u8, world: u32, body: entities.State) !Mobs.Imported {
+pub fn read(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.Document, entity: nbt.Node, name: []const u8, world: u32, kind: u32, body: entities.Body) !Mobs.Imported {
     for (unkept) |field| if (entity.childNamed(doc.nodes, field)) |value| {
         if (!defaultValue(value)) try owner.unsupported("mob field", field);
     };
@@ -40,7 +40,7 @@ pub fn read(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.Do
     if (health < 0) return error.InvalidMob;
     var imported: Mobs.Imported = .{
         .entity = 0,
-        .entity_type = body.kind,
+        .entity_type = kind,
         .uuid = body.uuid,
         .world = world,
         .position = body.position,

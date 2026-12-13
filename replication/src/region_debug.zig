@@ -182,8 +182,8 @@ pub const RegionDebug = struct {
             if (std.meta.eql(drawn.*, desired)) continue;
             const entity = self.first_entity + @as(i32, @intCast(index));
             if (desired) |edge| {
-                const body: entities.State = .{ .uuid = (@as(u128, 0x726567696f6e) << 64) | @as(u32, @intCast(entity)), .kind = game_data.entities.block_display, .world = viewer.world, .position = edge.position };
-                try self.deps.packets.fanoutGroup(.{ writeRemove, entity_packets.spawn, writeDisplay }, &target, .{ .{entity}, .{ entity, body }, .{ entity, edge } }, &.{ 16, 128, 256 }, &delivery);
+                const body: entities.Body = .{ .uuid = (@as(u128, 0x726567696f6e) << 64) | @as(u32, @intCast(entity)), .world = viewer.world, .position = edge.position };
+                try self.deps.packets.fanoutGroup(.{ writeRemove, entity_packets.spawn, writeDisplay }, &target, .{ .{entity}, .{ entity, game_data.entities.block_display, body }, .{ entity, edge } }, &.{ 16, 128, 256 }, &delivery);
             } else {
                 try self.deps.packets.fanout(writeRemove, &target, .{entity}, 16, &delivery);
             }

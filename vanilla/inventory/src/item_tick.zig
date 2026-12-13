@@ -358,7 +358,7 @@ pub const ItemTick = struct {
     /// Steps an item's models, each as the clients holding it step the item, and has them judged
     /// against the item as it now is. Clients whose steps would differ, by their release's rules or
     /// by whether their own tick count moves an item at rest this tick, are stepped apart.
-    fn stepModels(self: *ItemTick, models: *Models, level: *const Level, entity: entities.Id, slot: u32, body: entities.State, on_ground: bool) !void {
+    fn stepModels(self: *ItemTick, models: *Models, level: *const Level, entity: entities.Id, slot: u32, body: entities.Body, on_ground: bool) !void {
         const entries = (try models.begin(slot, entity)) orelse return;
         const given = self.deps.dropped.givenIdAt(slot);
         const warm = try self.ultrawarm(body.world);
@@ -410,11 +410,11 @@ pub const ItemTick = struct {
 
     /// ItemEntity.mergeWithNeighbours: the items in its box grown by 0.5 sideways, in vanilla's
     /// order, merge into it or it into them while its stack has room.
-    fn mergeWithNeighbours(self: *ItemTick, entity: entities.Id, body: *entities.State, metadata: *ItemEntities.Metadata) !void {
+    fn mergeWithNeighbours(self: *ItemTick, entity: entities.Id, body: *entities.Body, metadata: *ItemEntities.Metadata) !void {
         // A full stack finds out when its stack is read, once there is something to merge with.
         // Only those within it merge: the rest are passed over before they are put in order.
         const within: entities.Feet = .{ .low = .{ body.position[0] - 0.75, body.position[1] - 0.25, body.position[2] - 0.75 }, .high = .{ body.position[0] + 0.75, body.position[1] + 0.25, body.position[2] + 0.75 } };
-        var merging: struct { tick: *ItemTick, entity: entities.Id, body: *entities.State, metadata: *ItemEntities.Metadata, own: ?Own = null } = .{ .tick = self, .entity = entity, .body = body, .metadata = metadata };
+        var merging: struct { tick: *ItemTick, entity: entities.Id, body: *entities.Body, metadata: *ItemEntities.Metadata, own: ?Own = null } = .{ .tick = self, .entity = entity, .body = body, .metadata = metadata };
         try self.deps.dropped.places.space.eachWithin(body.world, within, ItemEntities.kinds, self.nearby, &merging, struct {
             fn visit(context: *@TypeOf(merging), candidate: entities.space.Entry) anyerror!bool {
                 if (candidate.id == context.entity) return false;
@@ -437,7 +437,7 @@ pub const ItemTick = struct {
     const Own = struct { contents: inventories.Contents, maximum: u16 };
 
     /// One neighbour, as ItemEntity.tryToMerge takes it.
-    fn mergeWith(self: *ItemTick, entity: entities.Id, body: entities.State, metadata: *ItemEntities.Metadata, own: *?Own, candidate: entities.space.Entry) !Merge {
+    fn mergeWith(self: *ItemTick, entity: entities.Id, body: entities.Body, metadata: *ItemEntities.Metadata, own: *?Own, candidate: entities.space.Entry) !Merge {
         const dropped = self.deps.dropped;
         const other_id = candidate.id;
         // The space gave its slot: it is not found again by its id.

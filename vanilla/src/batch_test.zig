@@ -52,7 +52,7 @@ fn itemPhysicsProbe(output: *std.Io.Writer) !void {
     warm.release();
     const physics = try test_levels.itemPhysics(arena.allocator(), try vanilla_content.blocks(arena.allocator()), terrain, try test_levels.testWorlds(arena.allocator(), try store.openSpace("worlds")));
     const level = physics.level(0);
-    const body: entities.State = .{ .uuid = 1, .kind = 1, .world = 0, .position = .{ 8, 70, 8 }, .velocity = .{ 0.1, 0, 0.1 } };
+    const body: entities.Body = .{ .uuid = 1, .world = 0, .position = .{ 8, 70, 8 }, .velocity = .{ 0.1, 0, 0.1 } };
     try output.writeAll("moving items | section acquisitions | storage reads | generated sections\n");
     for ([_]usize{ 1, 64, 1024 }) |count| {
         const before = terrain.cache.metrics.acquired.value();
@@ -97,7 +97,7 @@ fn itemPhysicsProbe(output: *std.Io.Writer) !void {
         const at: chunks.Position = .{ .x = 2 + @as(i32, @intCast(id)) * 2, .y = 69, .z = 3 };
         try terrain.setBlock(0, at, game_data.registry.block_stone_default_state);
         try terrain.setBlock(0, at, game_data.registry.block_air_default_state);
-        var resting: entities.State = .{ .uuid = 2 + id, .kind = 1, .world = 0, .position = .{ @as(f64, @floatFromInt(at.x)) + 0.5, 70, 3.5 }, .velocity = .{ 0, 0, 0 } };
+        var resting: entities.Body = .{ .uuid = 2 + id, .world = 0, .position = .{ @as(f64, @floatFromInt(at.x)) + 0.5, 70, 3.5 }, .velocity = .{ 0, 0, 0 } };
         var ground = true;
         for (1..9) |tick| {
             const result = try physics.step(&level, @intCast(id), @intCast(tick), resting, ground, false);

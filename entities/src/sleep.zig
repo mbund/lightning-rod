@@ -341,7 +341,7 @@ test "sleepers are passed over until due or woken by what they listen for, and t
     var pool = try pool_module.Pool.init(allocator, 64 * pool_module.page_bytes);
     var directory = try directory_module.Directory.init(allocator, &pool, 16);
     var places = try Places.init(allocator, &pool, &directory);
-    var table = try TestTable.init(allocator, &pool, &directory);
+    var table = try TestTable.init(allocator, &pool, &directory, .all);
     const shape: space_module.Shape = .{ .kind = 1, .half_width = 0.125, .height = 0.25 };
     try places.order.addTable(shape.kind, &table.core);
     var sleep = try Sleep.init(allocator, &places, directory.capacity());

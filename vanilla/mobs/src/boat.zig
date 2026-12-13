@@ -26,8 +26,8 @@ pub const out_of_control_limit: f32 = 60;
 /// AbstractBoat.Status, in vanilla's order.
 pub const Status = enum(u8) { in_water, under_water, under_flowing_water, on_land, in_air };
 
-/// What a boat's tick changes that is not its body: VehicleEntity's and AbstractBoat's own, and
-/// the Entity fields their tick reads.
+/// What a boat's tick changes beyond its body and vanilla's Entity: VehicleEntity's and
+/// AbstractBoat's own.
 pub const Boat = struct {
     /// VehicleEntity.DATA_ID_HURT, DATA_ID_HURTDIR and DATA_ID_DAMAGE.
     hurt_time: i32 = 0,
@@ -44,33 +44,9 @@ pub const Boat = struct {
     last_yd: f64 = 0,
     above_bubble_column: bool = false,
     bubble_column_down: bool = false,
-    /// Where the tick began, Entity.xo, yo and zo.
-    old_position: [3]f64 = .{ 0, 0, 0 },
-    on_ground: bool = false,
-    on_ground_no_blocks: bool = false,
-    supporting: ?[3]i32 = null,
-    fall_distance: f64 = 0,
-    stuck: [3]f64 = .{ 0, 0, 0 },
-    /// Entity.remainingFireTicks, -getFireImmuneTicks to start, which is none for a boat.
-    fire_ticks: i32 = 0,
-    ticks_frozen: i32 = 0,
-    in_powder_snow: bool = false,
-    was_touching_water: bool = false,
     lava_height: f64 = 0,
     /// Entity.isEyeInFluid(WATER), as the last tick left it.
     eye_in_water: bool = false,
-    first_tick: bool = true,
-    removed: bool = false,
-    /// Entity.hasImpulse and hurtMarked, for replication to send its motion now.
-    impulse: bool = false,
-    hurt_marked: bool = false,
-    /// The entity's own RandomSource.
-    random: JavaRandom,
-
-    /// Entity.isInLava.
-    pub fn inLava(self: *const Boat) bool {
-        return !self.first_tick and self.lava_height > 0;
-    }
 
     /// AbstractBoat.isUnderWater.
     pub fn underWater(self: *const Boat) bool {
@@ -79,7 +55,6 @@ pub const Boat = struct {
     }
 };
 
-/// The sounds a boat's tick makes.
 /// What a boat ticks against besides the blocks, answered by whoever keeps it.
 pub const Around = struct {
     context: *anyopaque,
@@ -122,8 +97,8 @@ pub const Steering = struct {
 
 /// AbstractBoat.tick on the server: its body and state move on a tick, by itself unless a player
 /// steers it. The owner pushes and picks up what is around it after, and places its riders.
-pub fn tick(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat, scratch: *Scratch, steering: *const Steering) !void {
-    boat.old_position = state.position;
+pub fn tick(level: *const body.Level, around: Around, state: *entities.Body, entity: *bodies.Entity, boat: *Boat, scratch: *Scratch, steering: *const Steering) !void {
+    entity.old_position = state.position;
     boat.old_status = boat.status;
     const status = try statusOf(level, state.position, boat);
     boat.status = status;
@@ -132,19 +107,19 @@ pub fn tick(level: *const body.Level, around: Around, state: *entities.State, bo
     if (boat.hurt_time > 0) boat.hurt_time -= 1;
     if (boat.damage > 0) boat.damage -= 1;
     // A boat removed on the way finishes its tick as vanilla's does: the block effects pass it by.
-    try baseTick(level, around, state, boat);
+    try baseTick(level, around, state, entity, boat);
     // AbstractBoat.tick applies the block effects twice: the first takes the movements the moves
     // kept, and the second, finding none left, walks from where the tick began.
     if (steering.steered) {
         // Not the server's to move: its client's packets did.
         state.velocity = .{ 0, 0, 0 };
-        try applyEffects(level, around, state, boat, scratch, steering.movements);
+        try applyEffects(level, around, state, entity, boat, scratch, steering.movements);
     } else {
-        try floatBoat(level, around, state, boat);
-        const kept = try move(level, around, state, boat, state.velocity);
-        try applyEffects(level, around, state, boat, scratch, if (kept) |movement| &.{movement} else &.{});
+        try floatBoat(level, around, state, entity, boat);
+        const kept = try move(level, around, state, entity, boat, state.velocity);
+        try applyEffects(level, around, state, entity, boat, scratch, if (kept) |movement| &.{movement} else &.{});
     }
-    try applyEffects(level, around, state, boat, scratch, &.{});
+    try applyEffects(level, around, state, entity, boat, scratch, &.{});
     if (tickBubbleColumn(state, boat)) try around.eject(around.context);
 }
 
@@ -274,28 +249,33 @@ fn waterLevelAbove(level: *const body.Level, box: Box, last_yd: f64) !f32 {
 }
 
 /// Entity.baseTick as it reaches a boat on the server: fire, fluids and the world's floor.
-fn baseTick(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat) !void {
-    boat.in_powder_snow = false;
-    try updateFluids(level, around, state, boat);
-    if (boat.fire_ticks > 0) {
-        if (@mod(boat.fire_ticks, 20) == 0 and !boat.inLava()) _ = try around.hurt(around.context, 1.0);
-        boat.fire_ticks -= 1;
+fn baseTick(level: *const body.Level, around: Around, state: *entities.Body, entity: *bodies.Entity, boat: *Boat) !void {
+    entity.in_powder_snow = false;
+    try updateFluids(level, around, state, entity, boat);
+    if (entity.fire_ticks > 0) {
+        if (@mod(entity.fire_ticks, 20) == 0 and !inLava(entity, boat)) _ = try around.hurt(around.context, 1.0);
+        entity.fire_ticks -= 1;
     }
-    if (boat.inLava()) boat.fall_distance *= 0.5;
+    if (inLava(entity, boat)) entity.fall_distance *= 0.5;
     // Entity.checkBelowWorld.
-    if (state.position[1] < @as(f64, @floatFromInt(level.minimum_y - 64))) boat.removed = true;
-    boat.first_tick = false;
+    if (state.position[1] < @as(f64, @floatFromInt(level.minimum_y - 64))) state.removed = true;
+    entity.first_tick = false;
+}
+
+/// Entity.isInLava.
+fn inLava(entity: *const bodies.Entity, boat: *const Boat) bool {
+    return !entity.first_tick and boat.lava_height > 0;
 }
 
 /// Entity.updateInWaterStateAndDoFluidPushing for a boat, which water and lava push.
-fn updateFluids(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat) !void {
+fn updateFluids(level: *const body.Level, around: Around, state: *entities.Body, entity: *bodies.Entity, boat: *Boat) !void {
     const box = boxAt(state.position);
     const water = try fluids.heightAndPush(level, box, &state.velocity, .water, 0.014);
     if (water.touching) {
-        if (!boat.was_touching_water and !boat.first_tick) splash(around, state, boat);
-        boat.fall_distance = 0;
-        boat.was_touching_water = true;
-    } else boat.was_touching_water = false;
+        if (!entity.touching_water and !entity.first_tick) splash(around, state, entity);
+        entity.fall_distance = 0;
+        entity.touching_water = true;
+    } else entity.touching_water = false;
     boat.lava_height = (try fluids.heightAndPush(level, box, &state.velocity, .lava, if (around.ultrawarm) 0.007 else 0.0023333333333333335)).height;
     // Entity.updateFluidOnEyes: water over its eyes, at the top of its box.
     const eye = state.position[1] + @as(f64, box_height);
@@ -306,28 +286,29 @@ fn updateFluids(level: *const body.Level, around: Around, state: *entities.State
 
 /// Entity.doWaterSplashEffect for a boat that is its own controller: the sound, and the draws its
 /// particles take, which the server makes though it shows none.
-fn splash(around: Around, state: *const entities.State, boat: *Boat) void {
+fn splash(around: Around, state: *const entities.Body, entity: *bodies.Entity) void {
     const velocity = state.velocity;
     const strength: f32 = @min(1.0, @as(f32, @floatCast(@sqrt(velocity[0] * velocity[0] * @as(f64, @as(f32, 0.2)) + velocity[1] * velocity[1] + velocity[2] * velocity[2] * @as(f64, @as(f32, 0.2))))) * 0.2);
-    const pitch = 1.0 + (boat.random.nextFloat() - boat.random.nextFloat()) * 0.4;
+    const random = &entity.random;
+    const pitch = 1.0 + (random.nextFloat() - random.nextFloat()) * 0.4;
     around.sound(around.context, "minecraft:entity.generic.splash", strength, pitch);
     const count = 1.0 + box_width * 20.0;
     var index: f32 = 0;
     while (index < count) : (index += 1) {
-        _ = boat.random.nextDouble();
-        _ = boat.random.nextDouble();
-        _ = boat.random.nextDouble();
+        _ = random.nextDouble();
+        _ = random.nextDouble();
+        _ = random.nextDouble();
     }
     index = 0;
     while (index < count) : (index += 1) {
-        _ = boat.random.nextDouble();
-        _ = boat.random.nextDouble();
+        _ = random.nextDouble();
+        _ = random.nextDouble();
     }
 }
 
 /// AbstractBoat.floatBoat: gravity, buoyancy and friction by where the boat is, a boat landing on
 /// water out of the air set at its surface.
-fn floatBoat(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat) !void {
+fn floatBoat(level: *const body.Level, around: Around, state: *entities.Body, entity: *const bodies.Entity, boat: *Boat) !void {
     var fall: f64 = -gravity;
     var buoyancy: f64 = 0;
     var friction: f32 = 0.05;
@@ -337,7 +318,7 @@ fn floatBoat(level: *const body.Level, around: Around, state: *entities.State, b
         boat.water_level = state.position[1] + @as(f64, box_height);
         const settled = @as(f64, try waterLevelAbove(level, boxAt(state.position), boat.last_yd) - box_height) + 0.101;
         const box = boxAt(state.position);
-        if (try body.noCollision(level, box.move(.{ 0, settled - state.position[1], 0 }), contextOf(around, state, boat))) {
+        if (try body.noCollision(level, box.move(.{ 0, settled - state.position[1], 0 }), contextOf(around, state, entity))) {
             state.position[1] = settled;
             // Vec3.multiply(1, 0, 1), which keeps the sign of what it zeroes.
             state.velocity[1] *= 0;
@@ -368,76 +349,101 @@ fn floatBoat(level: *const body.Level, around: Around, state: *entities.State, b
 }
 
 /// The boat as collisions take it: a vehicle, AbstractBoat.canCollideWith.
-fn contextOf(around: Around, state: *const entities.State, boat: *const Boat) body.Context {
-    return .{ .bottom = state.position[1], .fall_distance = boat.fall_distance, .slot = around.slot, .vehicle = true };
+fn contextOf(around: Around, state: *const entities.Body, entity: *const bodies.Entity) body.Context {
+    return .{ .bottom = state.position[1], .fall_distance = entity.fall_distance, .slot = around.slot, .vehicle = true };
 }
 
 /// A boat as Entity.move takes it, never stepping up.
-fn mover(around: Around, state: *entities.State, boat: *Boat) entity_move.Mover {
+fn mover(around: Around, state: *entities.Body, entity: *bodies.Entity) entity_move.Mover {
     return .{
         .position = &state.position,
         .velocity = &state.velocity,
-        .stuck = &boat.stuck,
-        .on_ground = &boat.on_ground,
-        .on_ground_no_blocks = &boat.on_ground_no_blocks,
-        .supporting = &boat.supporting,
-        .fall_distance = &boat.fall_distance,
+        .stuck = &entity.stuck,
+        .on_ground = &state.on_ground,
+        .on_ground_no_blocks = &entity.on_ground_no_blocks,
+        .supporting = &entity.supporting,
+        .fall_distance = &entity.fall_distance,
         .width = box_width,
         .height = box_height,
-        .context = contextOf(around, state, boat),
+        .context = contextOf(around, state, entity),
     };
 }
 
-/// Entity.move for a boat moving itself: the movement it keeps for the block effects, if it
-/// moved. Boats emit only game events from their movement, which this server has none of.
-fn move(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat, requested: [3]f64) !?block_effects.Movement {
-    const moving = mover(around, state, boat);
+/// Entity.move for a boat moving itself, or MoverType.PLAYER for one its rider's client moved, as
+/// handleMoveVehicle moves it: the movement it keeps for the block effects, if it moved. Boats
+/// emit only game events from their movement, which this server has none of.
+pub fn move(level: *const body.Level, around: Around, state: *entities.Body, entity: *bodies.Entity, boat: *Boat, requested: [3]f64) !?block_effects.Movement {
+    const moving = mover(around, state, entity);
     const moved = try entity_move.begin(level, moving, requested);
-    try checkFallDamage(level, state, boat, moved.moved[1]);
-    if (boat.removed) return moved.kept;
+    try checkFallDamage(level, state, entity, boat, moved.moved[1]);
+    if (state.removed) return moved.kept;
     // AbstractBoat.getAirDrag is 1: a boat slows by its own friction.
     try entity_move.finish(level, moving, moved, .{ .gravity = gravity, .air_drag = 1 });
     return moved.kept;
 }
 
-/// Entity.move for a boat its rider's client moved, MoverType.PLAYER as handleMoveVehicle moves
-/// it: what the move kept for the block effects, if it moved.
-pub fn moveBy(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat, movement: [3]f64) !?block_effects.Movement {
-    return move(level, around, state, boat, movement);
-}
-
 /// Entity.setOnGroundWithMovement then doCheckFallDamage, each finding its support again, as
 /// handleMoveVehicle takes what the rider's client said of the boat.
-pub fn landBy(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat, moved: [3]f64, on_ground: bool) !void {
-    boat.on_ground = on_ground;
-    const moving = mover(around, state, boat);
+pub fn landBy(level: *const body.Level, around: Around, state: *entities.Body, entity: *bodies.Entity, boat: *Boat, moved: [3]f64, on_ground: bool) !void {
+    state.on_ground = on_ground;
+    const moving = mover(around, state, entity);
     try entity_move.checkSupportingBlock(level, moving, moved);
-    if (boat.removed) return;
+    if (state.removed) return;
     try entity_move.checkSupportingBlock(level, moving, moved);
-    try checkFallDamage(level, state, boat, moved[1]);
+    try checkFallDamage(level, state, entity, boat, moved[1]);
 }
 
 /// AbstractBoat.checkFallDamage: it keeps how fast it fell, and how far it fell out of water.
-fn checkFallDamage(level: *const body.Level, state: *const entities.State, boat: *Boat, moved_y: f64) !void {
+fn checkFallDamage(level: *const body.Level, state: *const entities.Body, entity: *bodies.Entity, boat: *Boat, moved_y: f64) !void {
     boat.last_yd = state.velocity[1];
-    if (boat.on_ground) {
-        boat.fall_distance = 0;
+    if (state.on_ground) {
+        entity.fall_distance = 0;
         return;
     }
     const at = blockPosition(state.position);
-    if ((try level.fluid(at[0], at[1] - 1, at[2])).fluid != .water and moved_y < 0) boat.fall_distance -= @as(f64, @as(f32, @floatCast(moved_y)));
+    if ((try level.fluid(at[0], at[1] - 1, at[2])).fluid != .water and moved_y < 0) entity.fall_distance -= @as(f64, @as(f32, @floatCast(moved_y)));
 }
 
 /// Entity.applyEffectsFromBlocks over the movements recorded, or from where the tick began when none.
-fn applyEffects(level: *const body.Level, around: Around, state: *entities.State, boat: *Boat, scratch: *Scratch, recorded: []const block_effects.Movement) !void {
-    const context: EffectsContext = .{ .level = level, .around = around, .held = boat, .position = state.position };
-    const host = effectsHost(&context, scratch);
-    _ = try block_effects.apply(*const EffectsContext, &host, effectsSubject(state, boat), recorded);
+fn applyEffects(level: *const body.Level, around: Around, state: *entities.Body, entity: *bodies.Entity, boat: *Boat, scratch: *Scratch, recorded: []const block_effects.Movement) !void {
+    const context: EffectsContext = .{ .level = level, .around = around, .state = state, .entity = entity, .boat = boat, .position = state.position };
+    const host: EffectsHost = .{
+        .context = &context,
+        .level = level,
+        .scratch = &scratch.effects,
+        .random = &entity.random,
+        .level_random = around.level_random,
+        .mob_griefing = around.mob_griefing,
+        .rain = around.rain,
+        .alive = EffectsAnswers.alive,
+        .fire_immune = EffectsAnswers.fireImmune,
+        .on_position = EffectsAnswers.onPosition,
+        .hurt = EffectsAnswers.hurt,
+        .play_sound = EffectsAnswers.playSound,
+        .destroy_block = EffectsAnswers.destroyBlock,
+        .above_bubble_column = EffectsAnswers.aboveBubbleColumn,
+        .break_block = EffectsAnswers.breakBlock,
+    };
+    _ = try block_effects.apply(*const EffectsContext, &host, .{
+        .world = state.world,
+        .position = state.position,
+        .old_position = entity.old_position,
+        .on_ground = state.on_ground,
+        .removed = state.removed,
+        .width = box_width,
+        .height = box_height,
+        .velocity = &state.velocity,
+        .fall_distance = &entity.fall_distance,
+        .stuck = &entity.stuck,
+        .fire_ticks = &entity.fire_ticks,
+        .ticks_frozen = &entity.ticks_frozen,
+        .in_powder_snow = &entity.in_powder_snow,
+    }, recorded);
 }
 
 /// AbstractBoat.tickBubbleColumn on the server: a boat over a bubble column long enough is thrown
 /// up out of it, or pulled down into it, and then its riders are thrown out.
-fn tickBubbleColumn(state: *entities.State, boat: *Boat) bool {
+fn tickBubbleColumn(state: *entities.Body, boat: *Boat) bool {
     var pulled = false;
     if (!boat.above_bubble_column) boat.bubble_time = 0;
     var time = boat.bubble_time;
@@ -460,75 +466,24 @@ fn tickBubbleColumn(state: *entities.State, boat: *Boat) bool {
     return pulled;
 }
 
-/// AbstractBoat.onAboveBubbleColumn on the server.
-fn aboveBubbleColumn(boat: *Boat, drag: bool) void {
-    boat.above_bubble_column = true;
-    boat.bubble_column_down = drag;
-    if (boat.bubble_time == 0) boat.bubble_time = 60;
-    if (boat.underWater()) return;
-    if (boat.random.nextIntBounded(100) != 0) return;
-    // The splash sound, played on clients alone, and its particle, whose draws the server makes.
-    _ = boat.random.nextFloat();
-    _ = boat.random.nextFloat();
-    _ = boat.random.nextFloat();
-}
-
 /// BlockPos.containing.
 pub fn blockPosition(position: [3]f64) [3]i32 {
     return .{ mth.floor(position[0]), mth.floor(position[1]), mth.floor(position[2]) };
 }
 
 /// The boat as the shared block effects' host sees it: not living, and not immune to fire.
-const EffectsContext = struct { level: *const body.Level, around: Around, held: *Boat, position: [3]f64 };
+const EffectsContext = struct { level: *const body.Level, around: Around, state: *const entities.Body, entity: *bodies.Entity, boat: *Boat, position: [3]f64 };
 const EffectsHost = block_effects.Host(*const EffectsContext);
-
-fn effectsSubject(state: *entities.State, boat: *Boat) block_effects.Subject {
-    return .{
-        .world = state.world,
-        .position = state.position,
-        .old_position = boat.old_position,
-        .on_ground = boat.on_ground,
-        .removed = boat.removed,
-        .width = box_width,
-        .height = box_height,
-        .velocity = &state.velocity,
-        .fall_distance = &boat.fall_distance,
-        .stuck = &boat.stuck,
-        .fire_ticks = &boat.fire_ticks,
-        .ticks_frozen = &boat.ticks_frozen,
-        .in_powder_snow = &boat.in_powder_snow,
-    };
-}
-
-fn effectsHost(context: *const EffectsContext, scratch: *Scratch) EffectsHost {
-    return .{
-        .context = context,
-        .level = context.level,
-        .scratch = &scratch.effects,
-        .random = &context.held.random,
-        .level_random = context.around.level_random,
-        .mob_griefing = context.around.mob_griefing,
-        .rain = context.around.rain,
-        .alive = EffectsAnswers.alive,
-        .fire_immune = EffectsAnswers.fireImmune,
-        .on_position = EffectsAnswers.onPosition,
-        .hurt = EffectsAnswers.hurt,
-        .play_sound = EffectsAnswers.playSound,
-        .destroy_block = EffectsAnswers.destroyBlock,
-        .above_bubble_column = EffectsAnswers.aboveBubbleColumn,
-        .break_block = EffectsAnswers.breakBlock,
-    };
-}
 
 const EffectsAnswers = struct {
     fn alive(context: *const EffectsContext) bool {
-        return !context.held.removed;
+        return !context.state.removed;
     }
     fn fireImmune(_: *const EffectsContext) anyerror!bool {
         return false;
     }
     fn onPosition(context: *const EffectsContext, depth: f32) anyerror![3]i32 {
-        return body.onPos(context.level, context.held.supporting, context.position, depth);
+        return body.onPos(context.level, context.entity.supporting, context.position, depth);
     }
     /// What kind of damage it is counts for nothing to a boat.
     fn hurt(context: *const EffectsContext, _: bodies.damage_types.DamageType, amount: f32) anyerror!bool {
@@ -543,9 +498,18 @@ const EffectsAnswers = struct {
     fn breakBlock(context: *const EffectsContext, position: [3]i32) anyerror!void {
         return context.around.break_block(context.around.context, context.level.world, position);
     }
+    /// AbstractBoat.onAboveBubbleColumn on the server.
     fn aboveBubbleColumn(context: *const EffectsContext, drag: bool, _: [3]i32) anyerror!void {
-        aboveBubbleColumnOf(context.held, drag);
+        const boat = context.boat;
+        boat.above_bubble_column = true;
+        boat.bubble_column_down = drag;
+        if (boat.bubble_time == 0) boat.bubble_time = 60;
+        if (boat.underWater()) return;
+        const random = &context.entity.random;
+        if (random.nextIntBounded(100) != 0) return;
+        // The splash sound, played on clients alone, and its particle, whose draws the server makes.
+        _ = random.nextFloat();
+        _ = random.nextFloat();
+        _ = random.nextFloat();
     }
 };
-
-const aboveBubbleColumnOf = aboveBubbleColumn;

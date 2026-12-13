@@ -1939,7 +1939,7 @@ test "items drift with water currents and float in water and lava, as vanilla's 
     try terrain.setBlock(world, .{ .x = 5, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:water[level=4]").?));
     try terrain.setBlock(world, .{ .x = 10, .y = 8, .z = 4 }, @intCast(game_data.registry.blockStateId("minecraft:lava[level=0]").?));
     const window = physics.level(world);
-    const resting: entities.State = .{ .uuid = 1, .kind = 1, .world = world, .position = .{ 4.5, 8, 4.5 }, .velocity = .{ 0, 0, 0 } };
+    const resting: entities.Body = .{ .uuid = 1, .world = world, .position = .{ 4.5, 8, 4.5 }, .velocity = .{ 0, 0, 0 } };
     // 26.2's drag, ItemEntity.tick's getAirDrag, across and down alike.
     const drag: f64 = @as(f32, 0.98);
     const lift: f64 = @as(f32, 5.0e-4);

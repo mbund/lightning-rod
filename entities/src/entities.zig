@@ -35,20 +35,35 @@ pub const Directory = directory.Directory;
 pub const Handle = directory.Handle;
 pub const kind_table = @import("kind_table.zig");
 pub const KindTable = kind_table.Table;
-pub const BodyTable = @import("body_table.zig").BodyTable;
 
 pub const Id = u64;
 
-/// What every entity has: who it is, what kind, and where it is and goes.
-pub const State = struct {
+/// What every entity has, the first group of its row in its kind's table: who it is, and where
+/// it is and goes. Its kind is its directory entry's.
+pub const Body = struct {
     uuid: u128,
-    kind: u32,
     world: u32,
     position: [3]f64,
     velocity: [3]f64 = @splat(0),
     yaw: f32 = 0,
     pitch: f32 = 0,
-    flags: u8 = 0,
+    on_ground: bool = false,
+    /// Entity.isRemoved: it left the world, its row kept until no client knows it.
+    removed: bool = false,
+    /// What replication and persistence read of it, set by its kind.
+    changes: Changes = .{},
+    /// The column its record lies under in the store, if it has one there.
+    stored: ?Column = null,
+
+    pub const Changes = packed struct(u8) {
+        data: bool = false,
+        impulse: bool = false,
+        hurt_marked: bool = false,
+        uncertain: bool = false,
+        /// Its record no longer holds it.
+        dirty: bool = true,
+        _: u3 = 0,
+    };
 };
 
 pub const Entities = struct {
@@ -110,12 +125,6 @@ pub const Entities = struct {
     /// Memory each entity takes at the least, across its directory entry, its row and its place.
     const min_entity_bytes = 256;
 
-    /// A kind's bodies, a column of its table.
-    pub const BodyColumn = struct {
-        context: *anyopaque,
-        body: *const fn (*anyopaque, u32) ?*State,
-    };
-
     /// A kind's traits, applied wherever the substrate keeps them. The same declared again is
     /// nothing new; another is an error.
     pub fn declare(self: *Entities, spec: KindSpec) !void {
@@ -150,19 +159,15 @@ pub const Entities = struct {
 
     const Declared = struct { sleeps: std.meta.Tag(sleep.Sleeping), turns_own: bool, log_moves: bool, stored: bool, near_index: bool, tracked: ?Tracked };
 
-    pub fn addBodyColumn(self: *Entities, kind: u32, column: BodyColumn) !void {
-        if (self.body_columns[kind] != null) return error.BodyColumnTaken;
-        self.body_columns[kind] = column;
-    }
-
-    /// An entity's body where it lies, by slot, if it has one.
-    pub fn body(self: *Entities, slot: u32) ?*State {
+    /// An entity's body where it lies, by slot, while it is in the world: the first group of its
+    /// row, good until the tick's end. A removed one has none.
+    pub fn body(self: *Entities, slot: u32) ?*Body {
         const entry = self.directory.entry(slot);
-        if (self.body_columns[entry.kind]) |column| {
-            if (entry.block == directory.none) return null;
-            return column.body(column.context, slot);
-        }
-        return null;
+        if (entry.block == directory.none) return null;
+        const core = self.places.order.cores[entry.kind] orelse return null;
+        if (!core.layout.body) return null;
+        const found = core.bodyAt(self.pool.bytes(entry.block), entry.row);
+        return if (found.removed) null else found;
     }
 
     /// A kind's entities have their rows in a table: walked by the tick order, maintained with the
@@ -193,8 +198,6 @@ pub const Entities = struct {
     /// The memory every component's records live in, and where each entity's lie.
     pool: Pool,
     directory: Directory,
-    /// Where each kind keeping its bodies in its own table has them.
-    body_columns: [Kinds.max_kinds]?BodyColumn = @splat(null),
     /// Each kind's traits, as its owner declared them.
     declared: [Kinds.max_kinds]?Declared = @splat(null),
     /// Why the server should stop after this tick: a bound nearly reached.
@@ -455,18 +458,18 @@ pub const Entities = struct {
     }
 
     /// A copy of an entity's body, if it has one.
-    pub fn getById(self: *Entities, entity: Id) !?State {
+    pub fn getById(self: *Entities, entity: Id) !?Body {
         const slot = self.directory.slotOf(entity) orelse return null;
         return (self.body(slot) orelse return null).*;
     }
 
     /// An entity's body where it lies, good until the tick's end.
-    pub fn bodyById(self: *Entities, entity: Id) !?*State {
+    pub fn bodyById(self: *Entities, entity: Id) !?*Body {
         return self.body(self.directory.slotOf(entity) orelse return null);
     }
 
     /// Replaces the body of an entity that has one.
-    pub fn setById(self: *Entities, entity: Id, state: State) !void {
+    pub fn setById(self: *Entities, entity: Id, state: Body) !void {
         ((try self.bodyById(entity)) orelse unreachable).* = state;
     }
 
@@ -635,48 +638,58 @@ pub const Entities = struct {
 
 pub const encoded_bytes = 81;
 
-pub fn valid(state: State) bool {
+pub fn valid(state: Body) bool {
     var finite = std.math.isFinite(state.yaw) and std.math.isFinite(state.pitch);
     for (state.position ++ state.velocity) |value| finite = finite and std.math.isFinite(value);
     return finite;
 }
 
-/// A body as kept in a kind's record.
-pub fn encode(state: State, bytes: []u8) void {
+/// A body as kept in a kind's record, beside its kind.
+pub fn encode(kind: u32, state: Body, bytes: []u8) void {
     assert(bytes.len == encoded_bytes);
     assert(valid(state));
     std.mem.writeInt(u128, bytes[0..16], state.uuid, .little);
-    std.mem.writeInt(u32, bytes[16..20], state.kind, .little);
+    std.mem.writeInt(u32, bytes[16..20], kind, .little);
     std.mem.writeInt(u32, bytes[20..24], state.world, .little);
     for (state.position ++ state.velocity, 0..) |value, i| std.mem.writeInt(u64, bytes[24 + i * 8 ..][0..8], @bitCast(value), .little);
     std.mem.writeInt(u32, bytes[72..76], @bitCast(state.yaw), .little);
     std.mem.writeInt(u32, bytes[76..80], @bitCast(state.pitch), .little);
-    bytes[80] = state.flags;
+    bytes[80] = 0;
 }
 
-pub fn decode(bytes: []const u8) !State {
+/// A body read back from a record, and the kind it was kept with.
+pub const Decoded = struct { kind: u32, body: Body };
+
+pub fn decode(bytes: []const u8) !Decoded {
     if (bytes.len != encoded_bytes) return error.Corrupt;
-    var state: State = .{
+    var state: Body = .{
         .uuid = std.mem.readInt(u128, bytes[0..16], .little),
-        .kind = std.mem.readInt(u32, bytes[16..20], .little),
         .world = std.mem.readInt(u32, bytes[20..24], .little),
         .position = undefined,
         .velocity = undefined,
         .yaw = @bitCast(std.mem.readInt(u32, bytes[72..76], .little)),
         .pitch = @bitCast(std.mem.readInt(u32, bytes[76..80], .little)),
-        .flags = bytes[80],
     };
     for (&state.position, 0..) |*value, i| value.* = @bitCast(std.mem.readInt(u64, bytes[24 + i * 8 ..][0..8], .little));
     for (&state.velocity, 0..) |*value, i| value.* = @bitCast(std.mem.readInt(u64, bytes[48 + i * 8 ..][0..8], .little));
     if (!valid(state)) return error.Corrupt;
-    return state;
+    return .{ .kind = std.mem.readInt(u32, bytes[16..20], .little), .body = state };
+}
+
+/// A body into a digest as the bench has always hashed one: its identity, kind, place, motion and
+/// look, and a byte of flags no body has.
+pub fn hashBody(hasher: *std.hash.Wyhash, kind: u32, state: Body) void {
+    hasher.update(std.mem.asBytes(&state.uuid));
+    hasher.update(std.mem.asBytes(&kind));
+    inline for (.{ "world", "position", "velocity", "yaw", "pitch" }) |name| hasher.update(std.mem.asBytes(&@field(state, name)));
+    hasher.update(&[_]u8{0});
 }
 
 test "a body round trips through its encoding" {
-    const original: State = .{ .uuid = 7, .kind = 3, .world = 1, .position = .{ 1.5, 64, -2 }, .velocity = .{ 0, -0.08, 0.25 }, .yaw = 90, .pitch = -5, .flags = 2 };
+    const original: Body = .{ .uuid = 7, .world = 1, .position = .{ 1.5, 64, -2 }, .velocity = .{ 0, -0.08, 0.25 }, .yaw = 90, .pitch = -5 };
     var bytes: [encoded_bytes]u8 = undefined;
-    encode(original, &bytes);
-    try std.testing.expectEqual(original, try decode(&bytes));
+    encode(3, original, &bytes);
+    try std.testing.expectEqual(Decoded{ .kind = 3, .body = original }, try decode(&bytes));
 }
 
 /// Where in the tick entities take their turns: placed after what players do and the world's

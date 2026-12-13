@@ -219,7 +219,7 @@ test "entities join in their columns' order, keep their place while passed over,
     var pool = try pool_module.Pool.init(arena.allocator(), 64 * pool_module.page_bytes);
     var directory = try directory_module.Directory.init(arena.allocator(), &pool, 16);
     var places = try Places.init(arena.allocator(), &pool, &directory);
-    var table = try TestTable.init(arena.allocator(), &pool, &directory);
+    var table = try TestTable.init(arena.allocator(), &pool, &directory, .all);
     try places.order.addTable(item.kind, &table.core);
     var reach: TestReach = .{};
     places.reaching = .{ .context = &reach, .function = TestReach.of };

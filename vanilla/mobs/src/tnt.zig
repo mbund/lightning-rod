@@ -1,7 +1,7 @@
 //! TNT: the block, which a redstone signal, flint and steel, a fire charge or an explosion primes,
-//! and PrimedTnt, which falls, counts its fuse down and explodes. Primed TNT is kept as boats are,
-//! a record beside its body kept with its column, ticked in the tick list's order. Explosions
-//! reach mobs and boats through what this registers for them.
+//! and PrimedTnt, which falls, counts its fuse down and explodes. Primed TNT is a row of its
+//! body, vanilla's Entity and its own, kept with its column, ticked in the tick list's order.
+//! Explosions reach mobs and boats through what this registers for them.
 
 const std = @import("std");
 const game_data = @import("game_data");
@@ -45,30 +45,16 @@ pub const default_fuse = 80;
 /// PrimedTnt.DEFAULT_EXPLOSION_POWER.
 const default_power: f32 = 4.0;
 
-/// A primed TNT in memory, and where its record in the store lies.
+/// PrimedTnt's own: what it has beyond vanilla's Entity.
 pub const Primed = struct {
     fuse: i16 = default_fuse,
     /// PrimedTnt.owner, the living entity that lit it, by uuid.
     owner: ?u128 = null,
     power: f32 = default_power,
-    /// Entity.random, which only block effects draw from.
-    random: JavaRandom,
-    old_position: [3]f64,
-    on_ground: bool = false,
-    on_ground_no_blocks: bool = false,
-    supporting: ?[3]i32 = null,
-    fall_distance: f64 = 0,
-    stuck: [3]f64 = .{ 0, 0, 0 },
-    fire_ticks: i32 = 0,
-    ticks_frozen: i32 = 0,
-    in_powder_snow: bool = false,
-    was_touching_water: bool = false,
-    removed: bool = false,
-    /// Entity.needsSync: an explosion pushed it.
-    impulse: bool = false,
-    stored: ?entities.Column = null,
-    dirty: bool = true,
 };
+
+/// A primed TNT in memory: its body, vanilla's Entity, and its own.
+pub const Row = struct { body: entities.Body, entity: bodies.Entity, tnt: Primed };
 
 /// What TNT keeps in the store beside its body, as PrimedTnt saves its fuse, owner and power,
 /// and Entity its fall, fire, frost and ground.
@@ -82,15 +68,15 @@ pub const Saved = struct {
     ticks_frozen: i32,
     on_ground: bool,
 
-    pub fn of(primed: Primed) Saved {
+    pub fn of(row: Row) Saved {
         return .{
-            .fuse = primed.fuse,
-            .owner = primed.owner,
-            .power = primed.power,
-            .fall_distance = primed.fall_distance,
-            .fire_ticks = @intCast(std.math.clamp(primed.fire_ticks, std.math.minInt(i16), std.math.maxInt(i16))),
-            .ticks_frozen = primed.ticks_frozen,
-            .on_ground = primed.on_ground,
+            .fuse = row.tnt.fuse,
+            .owner = row.tnt.owner,
+            .power = row.tnt.power,
+            .fall_distance = row.entity.fall_distance,
+            .fire_ticks = @intCast(std.math.clamp(row.entity.fire_ticks, std.math.minInt(i16), std.math.maxInt(i16))),
+            .ticks_frozen = row.entity.ticks_frozen,
+            .on_ground = row.body.on_ground,
         };
     }
 
@@ -180,7 +166,7 @@ pub const Tnt = struct {
     config: Configuration,
     kind: u32,
     kinds: entities.Kinds,
-    primed: entities.BodyTable(Primed),
+    primed: entities.KindTable(Row),
     places: *entities.Places,
     scratch: []entities.Id,
     seeds: std.Random.DefaultPrng,
@@ -212,7 +198,7 @@ pub const Tnt = struct {
             .config = config,
             .kind = kind,
             .kinds = kinds,
-            .primed = try .init(allocator, deps.entities, kinds),
+            .primed = try .init(allocator, &deps.entities.pool, &deps.entities.directory, kinds),
             .places = &deps.entities.places,
             .scratch = try allocator.alloc(entities.Id, bound),
             .seeds = .init(config.seed),
@@ -242,7 +228,7 @@ pub const Tnt = struct {
         try deps.entities.addTicker(.init(Tnt, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Tnt, self, loadColumns, unloadColumns));
-        try self.primed.register();
+        try self.primed.register(deps.entities);
         // PrimedTnt.isPickable: what projectiles hit and bounce off, and where no boat is placed.
         try deps.mobs.deps.collisions.registerRule(kinds, .{ .context = self, .pickable = pickableBox });
         try deps.explosions.registerTarget(kinds, .{ .context = self, .look = lookPrimed, .hit = hitPrimed });
@@ -276,11 +262,11 @@ pub const Tnt = struct {
     }
 
     pub fn count(self: *const Tnt) usize {
-        return self.primed.count();
+        return self.primed.standingCount();
     }
 
     pub fn ids(self: *Tnt) []const entities.Id {
-        return self.primed.ids(self.scratch);
+        return self.primed.idsInto(self.scratch);
     }
 
     pub fn shape(self: *const Tnt) entities.Shape {
@@ -329,18 +315,16 @@ pub const Tnt = struct {
         for (request.position) |component| assert(std.math.isFinite(component) and @abs(component) <= 30_000_000);
         errdefer self.deps.storage.fail();
         const entity = self.deps.entities.next_id;
-        const state: entities.State = .{ .uuid = self.uuidOf(entity), .kind = self.kind, .world = request.world, .position = request.position, .velocity = velocity };
+        const state: entities.Body = .{ .uuid = self.uuidOf(entity), .world = request.world, .position = request.position, .velocity = velocity };
         if (!entities.valid(state)) return error.InvalidEntity;
         const created = try self.deps.entities.reserveIds(1);
         assert(created == entity);
-        const primed: Primed = .{
-            .fuse = request.fuse orelse default_fuse,
-            .owner = request.owner,
-            .random = JavaRandom.init(@bitCast(self.seeds.next())),
-            .old_position = request.position,
-        };
-        try self.primed.add(entity, state, primed, self.shape());
-        self.sync.mark(self.primed.slotOf(entity).?);
+        const slot = try self.primed.enter(self.deps.entities, entity, self.shape(), .{
+            .body = state,
+            .entity = .{ .random = JavaRandom.init(@bitCast(self.seeds.next())), .old_position = request.position },
+            .tnt = .{ .fuse = request.fuse orelse default_fuse, .owner = request.owner },
+        });
+        self.sync.mark(slot);
         return entity;
     }
 
@@ -352,20 +336,14 @@ pub const Tnt = struct {
         return uuid;
     }
 
-    pub fn get(self: *Tnt, entity: entities.Id) !?struct { primed: Primed, body: ?entities.State } {
-        const primed = try self.primed.getById(entity) orelse return null;
-        return .{ .primed = primed, .body = try self.deps.entities.getById(entity) };
-    }
-
     // The block.
 
     /// TntBlock.prime: TNT in its place, lit by whoever lit it, with the sound of its fuse.
     fn prime(self: *Tnt, world: u32, position: chunks.Position, owner: ?u128) !void {
         const at: [3]f64 = .{ @as(f64, @floatFromInt(position.x)) + 0.5, @floatFromInt(position.y), @as(f64, @floatFromInt(position.z)) + 0.5 };
-        const entity = try self.spawn(.{ .world = world, .position = at, .owner = owner });
-        const placed_at = (try self.deps.entities.getById(entity)).?.position;
+        _ = try self.spawn(.{ .world = world, .position = at, .owner = owner });
         const mobs = self.deps.mobs;
-        mobs.effects.sound(world, .{ .x = placed_at[0], .y = placed_at[1], .z = placed_at[2] }, "minecraft:entity.tnt.primed", .blocks, 1.0, 1.0, @bitCast(mobs.sound_seeds.next()), null);
+        mobs.effects.sound(world, .{ .x = at[0], .y = at[1], .z = at[2] }, "minecraft:entity.tnt.primed", .blocks, 1.0, 1.0, @bitCast(mobs.sound_seeds.next()), null);
     }
 
     /// Level.hasNeighborSignal, as far as weak signals go: a neighbour that gives one this way.
@@ -459,34 +437,36 @@ pub const Tnt = struct {
     /// passed, slows, and on its fuse's last tick goes and explodes. Until then water and lava
     /// push it.
     fn tickOne(self: *Tnt, slot: u32) !void {
-        const primed = self.primed.ptr(slot);
-        if (primed.removed) return;
-        const state = self.deps.entities.body(slot) orelse return error.CorruptTnt;
+        const row = self.primed.ref(slot);
+        const state = row.field("body");
+        if (state.removed) return;
+        const entity = row.field("entity");
+        const primed = row.field("tnt");
         if (!self.places.ticks(entities.space.columnOf(state.world, state.position))) return;
-        const before = state.*;
+        const before = state.position;
         const level = self.deps.mobs.level(state.world);
-        primed.old_position = state.position;
+        entity.old_position = state.position;
         // Entity.applyGravity adds (0, -gravity, 0), which turns a zero along x or z positive.
         state.velocity = .{ state.velocity[0] + 0.0, state.velocity[1] - gravity, state.velocity[2] + 0.0 };
-        const movement = try self.move(&level, slot, state, primed);
-        try self.applyEffects(&level, slot, state, primed, if (movement) |kept| &.{kept} else &.{});
+        const movement = try self.move(&level, slot, state, entity);
+        try self.applyEffects(&level, slot, state, entity, if (movement) |kept| &.{kept} else &.{});
         // Entity.getAirDrag, the float 0.98, from 26.2.
         for (&state.velocity) |*axis| axis.* *= @as(f64, @as(f32, 0.98));
-        if (primed.on_ground) state.velocity = .{ state.velocity[0] * 0.7, state.velocity[1] * -0.5, state.velocity[2] * 0.7 };
+        if (state.on_ground) state.velocity = .{ state.velocity[0] * 0.7, state.velocity[1] * -0.5, state.velocity[2] * 0.7 };
         primed.fuse -= 1;
-        primed.dirty = true;
+        state.changes.dirty = true;
         self.sync.mark(slot);
         if (primed.fuse <= 0) {
             self.discard(slot);
             try self.explode(slot, state.*, primed.*);
         } else {
-            try self.updateFluids(&level, state, primed);
+            try self.updateFluids(&level, state, entity);
         }
-        if (!std.meta.eql(before.position, state.position)) try self.places.move(slot, state.world, state.position);
+        if (!std.meta.eql(before, state.position)) try self.places.move(slot, state.world, state.position);
     }
 
     /// PrimedTnt.explode: from a sixteenth of the way up its box, TNT's interaction.
-    fn explode(self: *Tnt, slot: u32, state: entities.State, primed: Primed) !void {
+    fn explode(self: *Tnt, slot: u32, state: entities.Body, primed: Primed) !void {
         const center: [3]f64 = .{ state.position[0], state.position[1] + @as(f64, box_size) * 0.0625, state.position[2] };
         try self.deps.explosions.explode(.{
             .world = state.world,
@@ -500,67 +480,67 @@ pub const Tnt = struct {
 
     /// Entity.discard: gone at once to the world, its record let go after the tick.
     fn discard(self: *Tnt, slot: u32) void {
-        const primed = self.primed.ptr(slot);
-        if (primed.removed) return;
-        primed.removed = true;
+        const state = self.primed.group(slot, "body");
+        if (state.removed) return;
+        state.removed = true;
         self.retired[self.retired_count] = self.deps.entities.directory.entry(slot).id;
         self.retired_count += 1;
     }
 
     /// Primed TNT as Entity.move takes it, never stepping up.
-    fn mover(slot: u32, state: *entities.State, primed: *Primed) entity_move.Mover {
+    fn mover(slot: u32, state: *entities.Body, entity: *bodies.Entity) entity_move.Mover {
         return .{
             .position = &state.position,
             .velocity = &state.velocity,
-            .stuck = &primed.stuck,
-            .on_ground = &primed.on_ground,
-            .on_ground_no_blocks = &primed.on_ground_no_blocks,
-            .supporting = &primed.supporting,
-            .fall_distance = &primed.fall_distance,
+            .stuck = &entity.stuck,
+            .on_ground = &state.on_ground,
+            .on_ground_no_blocks = &entity.on_ground_no_blocks,
+            .supporting = &entity.supporting,
+            .fall_distance = &entity.fall_distance,
             .width = box_size,
             .height = box_size,
-            .context = .{ .bottom = state.position[1], .fall_distance = primed.fall_distance, .slot = slot },
+            .context = .{ .bottom = state.position[1], .fall_distance = entity.fall_distance, .slot = slot },
         };
     }
 
     /// Entity.move(MoverType.SELF) for TNT, which emits nothing: the movement it keeps for the
     /// block effects, if it moved.
-    fn move(self: *Tnt, level: *const body.Level, slot: u32, state: *entities.State, primed: *Primed) !?block_effects.Movement {
-        const moving = mover(slot, state, primed);
+    fn move(self: *Tnt, level: *const body.Level, slot: u32, state: *entities.Body, entity: *bodies.Entity) !?block_effects.Movement {
+        const moving = mover(slot, state, entity);
         const moved = try entity_move.begin(level, moving, state.velocity);
-        self.checkFallDamage(level, primed, moved.moved[1], moved.on_state);
+        self.checkFallDamage(level, state, entity, moved.moved[1], moved.on_state);
         try entity_move.finish(level, moving, moved, .{ .gravity = gravity, .air_drag = 0.98 });
         return moved.kept;
     }
 
     /// Entity.checkFallDamage: it falls further out of water, and lands. Of the blocks it may land
     /// on, only farmland draws from the level's random for what is not living.
-    fn checkFallDamage(self: *Tnt, level: *const body.Level, primed: *Primed, moved_y: f64, on_state: u16) void {
-        if (!primed.was_touching_water and moved_y < 0) primed.fall_distance -= @as(f64, @as(f32, @floatCast(moved_y)));
-        if (!primed.on_ground) return;
-        if (primed.fall_distance > 0 and level.blocks.get(on_state).kind == .farmland) _ = self.deps.mobs.levelRandom().nextFloat();
-        primed.fall_distance = 0;
+    fn checkFallDamage(self: *Tnt, level: *const body.Level, state: *const entities.Body, entity: *bodies.Entity, moved_y: f64, on_state: u16) void {
+        if (!entity.touching_water and moved_y < 0) entity.fall_distance -= @as(f64, @as(f32, @floatCast(moved_y)));
+        if (!state.on_ground) return;
+        if (entity.fall_distance > 0 and level.blocks.get(on_state).kind == .farmland) _ = self.deps.mobs.levelRandom().nextFloat();
+        entity.fall_distance = 0;
     }
 
     /// Entity.updateInWaterStateAndDoFluidPushing. TNT is never past its first tick, as it never
     /// runs baseTick, so it never splashes.
-    fn updateFluids(self: *Tnt, level: *const body.Level, state: *entities.State, primed: *Primed) !void {
+    fn updateFluids(self: *Tnt, level: *const body.Level, state: *entities.Body, entity: *bodies.Entity) !void {
         const box = boxAt(state.position);
         const water = try fluids.heightAndPush(level, box, &state.velocity, .water, 0.014);
         if (water.touching) {
-            primed.fall_distance = 0;
-            primed.was_touching_water = true;
-        } else primed.was_touching_water = false;
+            entity.fall_distance = 0;
+            entity.touching_water = true;
+        } else entity.touching_water = false;
         _ = try fluids.heightAndPush(level, box, &state.velocity, .lava, if (self.deps.mobs.ultrawarm(state.world)) 0.007 else 0.0023333333333333335);
     }
 
-    fn applyEffects(self: *Tnt, level: *const body.Level, slot: u32, state: *entities.State, primed: *Primed, recorded: []const block_effects.Movement) !void {
-        const effects_context: EffectsContext = .{ .tnt = self, .level = level, .slot = slot, .primed = primed, .position = state.position };
+    fn applyEffects(self: *Tnt, level: *const body.Level, slot: u32, state: *entities.Body, entity: *bodies.Entity, recorded: []const block_effects.Movement) !void {
+        const effects_context: EffectsContext = .{ .tnt = self, .level = level, .slot = slot, .state = state, .entity = entity };
         const host: EffectsHost = .{
             .context = &effects_context,
             .level = level,
             .scratch = &self.work,
-            .random = &primed.random,
+            .random = &entity.random,
             .level_random = self.deps.mobs.levelRandom(),
             .mob_griefing = self.deps.mobs.mobGriefing(),
             .rain = self.deps.mobs.deps.rain,
@@ -574,33 +554,33 @@ pub const Tnt = struct {
         _ = try block_effects.apply(*const EffectsContext, &host, .{
             .world = state.world,
             .position = state.position,
-            .old_position = primed.old_position,
-            .on_ground = primed.on_ground,
-            .removed = primed.removed,
+            .old_position = entity.old_position,
+            .on_ground = state.on_ground,
+            .removed = state.removed,
             .width = box_size,
             .height = box_size,
             .velocity = &state.velocity,
-            .fall_distance = &primed.fall_distance,
-            .stuck = &primed.stuck,
-            .fire_ticks = &primed.fire_ticks,
-            .ticks_frozen = &primed.ticks_frozen,
-            .in_powder_snow = &primed.in_powder_snow,
+            .fall_distance = &entity.fall_distance,
+            .stuck = &entity.stuck,
+            .fire_ticks = &entity.fire_ticks,
+            .ticks_frozen = &entity.ticks_frozen,
+            .in_powder_snow = &entity.in_powder_snow,
         }, recorded);
     }
 
-    const EffectsContext = struct { tnt: *Tnt, level: *const body.Level, slot: u32, primed: *Primed, position: [3]f64 };
+    const EffectsContext = struct { tnt: *Tnt, level: *const body.Level, slot: u32, state: *const entities.Body, entity: *const bodies.Entity };
     const EffectsHost = block_effects.Host(*const EffectsContext);
 
     const EffectsAnswers = struct {
         fn alive(at: *const EffectsContext) bool {
-            return !at.primed.removed;
+            return !at.state.removed;
         }
         /// EntityType.TNT is fireImmune.
         fn fireImmune(_: *const EffectsContext) anyerror!bool {
             return true;
         }
         fn onPosition(at: *const EffectsContext, depth: f32) anyerror![3]i32 {
-            return body.onPos(at.level, at.primed.supporting, at.position, depth);
+            return body.onPos(at.level, at.entity.supporting, at.state.position, depth);
         }
         /// PrimedTnt.hurtServer: nothing hurts it.
         fn hurt(_: *const EffectsContext, _: bodies.damage_types.DamageType, _: f32) anyerror!bool {
@@ -608,7 +588,8 @@ pub const Tnt = struct {
         }
         fn playSound(at: *const EffectsContext, name: []const u8, volume: f32, pitch: f32) void {
             const mobs = at.tnt.deps.mobs;
-            mobs.effects.sound(at.level.world, .{ .x = at.position[0], .y = at.position[1], .z = at.position[2] }, name, .neutral, volume, pitch, @bitCast(mobs.sound_seeds.next()), null);
+            const position = at.state.position;
+            mobs.effects.sound(at.level.world, .{ .x = position[0], .y = position[1], .z = position[2] }, name, .neutral, volume, pitch, @bitCast(mobs.sound_seeds.next()), null);
         }
         fn destroyBlock(at: *const EffectsContext, position: [3]i32) anyerror!void {
             return at.tnt.deps.mobs.deps.block_edits.destroyBlock(at.level.world, position);
@@ -619,43 +600,45 @@ pub const Tnt = struct {
 
     fn pickableBox(raw: *anyopaque, slot: u32) anyerror!?Box {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        if (self.primed.ptr(slot).removed) return null;
-        return boxAt(self.deps.entities.body(slot).?.position);
+        const state = self.primed.group(slot, "body");
+        if (state.removed) return null;
+        return boxAt(state.position);
     }
 
     fn lookPrimed(raw: *anyopaque, slot: u32) anyerror!?explosions_module.Look {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        if (self.primed.ptr(slot).removed) return null;
-        const position = self.deps.entities.body(slot).?.position;
+        const state = self.primed.group(slot, "body");
+        if (state.removed) return null;
         // ServerExplosion pushes primed TNT from its feet.
-        return .{ .position = position, .box = boxAt(position), .eye_y = position[1] };
+        return .{ .position = state.position, .box = boxAt(state.position), .eye_y = state.position[1] };
     }
 
     /// PrimedTnt.hurtServer takes nothing: the push alone moves it.
     fn hitPrimed(raw: *anyopaque, slot: u32, hit: explosions_module.Hit) anyerror!?[3]f64 {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        const state = self.deps.entities.body(slot).?;
+        const state = self.primed.group(slot, "body");
+        assert(!state.removed);
         for (&state.velocity, hit.direction) |*axis, direction| axis.* += direction * hit.strength;
-        const primed = self.primed.ptr(slot);
-        primed.impulse = true;
-        primed.dirty = true;
+        // Entity.needsSync.
+        state.changes.impulse = true;
+        state.changes.dirty = true;
         self.sync.mark(slot);
         return null;
     }
 
     fn struckSolid(raw: *anyopaque, slot: u32) bool {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        return !self.primed.ptr(slot).removed;
+        return !self.primed.group(slot, "body").removed;
     }
 
     fn struckBox(raw: *anyopaque, slot: u32) Box {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        return boxAt(self.deps.entities.body(slot).?.position);
+        return boxAt(self.primed.group(slot, "body").position);
     }
 
     fn struckOnGround(raw: *anyopaque, slot: u32) bool {
         const self: *Tnt = @ptrCast(@alignCast(raw));
-        return self.primed.ptr(slot).on_ground;
+        return self.primed.group(slot, "body").on_ground;
     }
 
     fn struckHurt(raw: *anyopaque, _: u32, _: f32, _: hits_module.Attacker) anyerror!bool {
@@ -678,11 +661,11 @@ pub const Tnt = struct {
     /// told every client, as a slot taken again before then would be another entity to them.
     fn forgetRetired(self: *Tnt) !void {
         for (self.retired[0..self.retired_count]) |entity| {
-            const retired = try self.primed.ptrById(entity) orelse continue;
-            if (retired.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
-            retired.stored = null;
+            const state = self.primed.group(self.primed.slotOf(entity) orelse continue, "body");
+            assert(state.removed);
+            if (state.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            state.stored = null;
             self.deps.entities.places.remove(entity);
-            self.primed.dropBodyById(entity);
         }
         self.retired_count = 0;
     }
@@ -693,9 +676,9 @@ pub const Tnt = struct {
     /// again.
     fn release(self: *Tnt, slot: u32) !void {
         if (self.sync.viewed(slot)) return;
-        if (self.primed.slotOf(self.deps.entities.directory.entry(slot).id) != slot or !self.primed.ptr(slot).removed) return;
+        if (self.primed.slotOf(self.deps.entities.directory.entry(slot).id) != slot or !self.primed.group(slot, "body").removed) return;
         try self.sync.forget(slot);
-        self.primed.removeById(self.deps.entities.directory.entry(slot).id);
+        self.primed.leave(self.deps.entities, slot);
     }
 
     fn gone(self: *Tnt, slot: u32) !void {
@@ -706,14 +689,15 @@ pub const Tnt = struct {
     fn visit(self: *Tnt, slots: []const u32) !void {
         for (slots) |slot| {
             if (self.primed.slotOf(self.deps.entities.directory.entry(slot).id) != slot) continue;
-            const primed = self.primed.ptr(slot);
+            const row = self.primed.ref(slot);
+            const state = row.field("body");
             // Removed: its removal goes with tracking's changes, and the slot once no client has it.
-            if (primed.removed) {
+            if (state.removed) {
                 try self.release(slot);
                 continue;
             }
-            try self.sync.update(slot, .{ .impulse = primed.impulse, .data = .{ .burning = primed.fire_ticks > 0, .fuse = primed.fuse } });
-            primed.impulse = false;
+            try self.sync.update(slot, .{ .impulse = state.changes.impulse, .data = .{ .burning = row.field("entity").fire_ticks > 0, .fuse = row.field("tnt").fuse } });
+            state.changes.impulse = false;
         }
     }
 
@@ -723,13 +707,12 @@ pub const Tnt = struct {
     }
 
     fn identity(self: *Tnt, slot: u32) Sync.Identity {
-        const state = self.deps.entities.body(slot).?;
-        return .{ .uuid = state.uuid, .entity_type = state.kind };
+        return .{ .uuid = self.primed.group(slot, "body").uuid, .entity_type = self.deps.entities.directory.entry(slot).kind };
     }
 
     fn syncBody(self: *Tnt, slot: u32) Sync.Body {
-        const state = self.deps.entities.body(slot).?;
-        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = self.primed.ptr(slot).on_ground };
+        const state = self.primed.group(slot, "body");
+        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = state.on_ground };
     }
 
     /// What vanilla synchronizes for primed TNT that changes: Entity's flags and PrimedTnt's fuse.
@@ -744,10 +727,13 @@ pub const Tnt = struct {
     pub fn digest(self: *Tnt) !u64 {
         var sum: u64 = 0;
         for (self.ids()) |entity| {
-            const primed = (try self.primed.getById(entity)).?;
+            const row = self.primed.ref(self.primed.slotOf(entity).?).get();
             var hasher = std.hash.Wyhash.init(entity);
-            inline for (.{ "fuse", "owner", "power", "on_ground", "fall_distance", "stuck", "fire_ticks", "was_touching_water", "removed" }) |name| hasher.update(std.mem.asBytes(&@field(primed, name)));
-            if (try self.deps.entities.getById(entity)) |state| inline for (@typeInfo(entities.State).@"struct".field_names) |name| hasher.update(std.mem.asBytes(&@field(state, name)));
+            inline for (.{ "fuse", "owner", "power" }) |name| hasher.update(std.mem.asBytes(&@field(row.tnt, name)));
+            hasher.update(std.mem.asBytes(&row.body.on_ground));
+            inline for (.{ "fall_distance", "stuck", "fire_ticks", "touching_water" }) |name| hasher.update(std.mem.asBytes(&@field(row.entity, name)));
+            hasher.update(std.mem.asBytes(&row.body.removed));
+            if (!row.body.removed) entities.hashBody(&hasher, self.kind, row.body);
             sum +%= hasher.final();
         }
         return sum;
@@ -762,13 +748,14 @@ pub const Tnt = struct {
             leaving_count += 1;
         }
         for (self.scratch[0..leaving_count]) |entity| {
-            const state = (try self.deps.entities.getById(entity)).?;
-            const primed = (try self.primed.takeById(entity)).?;
-            if (primed.removed) {
-                if (primed.stored) |was| try batch.delete(entities.durable.key(record_prefix, was, entity));
+            const slot = self.primed.slotOf(entity).?;
+            const row = self.primed.ref(slot).get();
+            self.primed.leave(self.deps.entities, slot);
+            if (row.body.removed) {
+                if (row.body.stored) |was| try batch.delete(entities.durable.key(record_prefix, was, entity));
                 continue;
             }
-            try save(&batch, entity, state, primed);
+            try save(&batch, self.kind, entity, row);
         }
         try batch.flush();
     }
@@ -782,41 +769,42 @@ pub const Tnt = struct {
     }
 
     fn loadColumn(self: *Tnt, column: entities.Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
-        var rows: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
+        var records_read: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
         while (true) {
-            const found = try reader.next(&rows);
+            const found = try reader.next(&records_read);
             if (found.len == 0) break;
-            for (found) |row| {
-                if (self.primed.contains(row.id)) continue;
-                if (row.value.len != record_bytes) return error.CorruptTnt;
-                const state = try entities.decode(row.value[0..entities.encoded_bytes]);
-                if (state.kind != self.kind) return error.CorruptTnt;
-                const saved = try Saved.decode(row.value[entities.encoded_bytes..]);
+            for (found) |record| {
+                if (self.primed.contains(record.id)) continue;
+                if (record.value.len != record_bytes) return error.CorruptTnt;
+                const decoded = try entities.decode(record.value[0..entities.encoded_bytes]);
+                if (decoded.kind != self.kind) return error.CorruptTnt;
+                const saved = try Saved.decode(record.value[entities.encoded_bytes..]);
+                var state = decoded.body;
                 if (!entities.valid(state)) return error.InvalidEntity;
-                const primed: Primed = .{
-                    .fuse = saved.fuse,
-                    .owner = saved.owner,
-                    .power = saved.power,
-                    .random = JavaRandom.init(@bitCast(self.seeds.next())),
-                    .old_position = state.position,
-                    .fall_distance = saved.fall_distance,
-                    .fire_ticks = saved.fire_ticks,
-                    .ticks_frozen = saved.ticks_frozen,
-                    .on_ground = saved.on_ground,
-                    .stored = column,
-                    .dirty = false,
-                };
-                try self.primed.add(row.id, state, primed, self.shape());
+                state.on_ground = saved.on_ground;
+                state.stored = column;
+                state.changes.dirty = false;
+                _ = try self.primed.enter(self.deps.entities, record.id, self.shape(), .{
+                    .body = state,
+                    .entity = .{
+                        .random = JavaRandom.init(@bitCast(self.seeds.next())),
+                        .old_position = state.position,
+                        .fall_distance = saved.fall_distance,
+                        .fire_ticks = saved.fire_ticks,
+                        .ticks_frozen = saved.ticks_frozen,
+                    },
+                    .tnt = .{ .fuse = saved.fuse, .owner = saved.owner, .power = saved.power },
+                });
             }
         }
     }
 
-    fn save(batch: *entities.durable.Batch(record_bytes), entity: entities.Id, state: entities.State, primed: Primed) !void {
-        const here = entities.space.columnOf(state.world, state.position);
-        if (primed.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
+    fn save(batch: *entities.durable.Batch(record_bytes), kind: u32, entity: entities.Id, row: Row) !void {
+        const here = entities.space.columnOf(row.body.world, row.body.position);
+        if (row.body.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
         var value: [record_bytes]u8 = undefined;
-        entities.encode(state, value[0..entities.encoded_bytes]);
-        @memcpy(value[entities.encoded_bytes..], &Saved.of(primed).encode());
+        entities.encode(kind, row.body, value[0..entities.encoded_bytes]);
+        @memcpy(value[entities.encoded_bytes..], &Saved.of(row).encode());
         try batch.put(entities.durable.key(record_prefix, here, entity), &value);
     }
 
@@ -824,12 +812,12 @@ pub const Tnt = struct {
         errdefer space.fail();
         var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
         for (self.ids()) |entity| {
-            const primed = (try self.primed.ptrById(entity)).?;
-            if (primed.removed or !primed.dirty) continue;
-            const state = (try self.deps.entities.getById(entity)).?;
-            try save(&batch, entity, state, primed.*);
-            primed.stored = entities.space.columnOf(state.world, state.position);
-            primed.dirty = false;
+            const row = self.primed.ref(self.primed.slotOf(entity).?);
+            const state = row.field("body");
+            if (state.removed or !state.changes.dirty) continue;
+            try save(&batch, self.kind, entity, row.get());
+            state.stored = entities.space.columnOf(state.world, state.position);
+            state.changes.dirty = false;
         }
         try batch.flush();
     }

@@ -174,7 +174,7 @@ pub const ItemPickup = struct {
             const batch = reached[next..][0..@min(16, reached.len - next)];
             next += batch.len;
             var metadata: [16]ItemEntities.Metadata = undefined;
-            var bodies: [16]entities.State = undefined;
+            var bodies: [16]entities.Body = undefined;
             for (0..17) |row| self.audiences.row(row).clear();
             const players = self.audiences.row(16);
             for (batch, 0..) |entity, at| {

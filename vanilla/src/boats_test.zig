@@ -13,7 +13,8 @@ const body = mobs.body;
 const boat_module = mobs.boat;
 const mob_blocks = mobs.mob_blocks;
 const JavaRandom = mobs.java_random.JavaRandom;
-const clip = @import("vanilla_bodies").clip;
+const bodies = @import("vanilla_bodies");
+const clip = bodies.clip;
 
 const size_x = 20;
 const size_y = 10;
@@ -113,7 +114,7 @@ const Quiet = struct {
 
 /// BoatOracle.state: FNV-1a over the position's and velocity's bits, the status and whether the
 /// boat is on the ground.
-fn hash(state: entities.State, boat: *const boat_module.Boat) u64 {
+fn hash(state: entities.Body, boat: *const boat_module.Boat) u64 {
     var value: u64 = 0xcbf29ce484222325;
     for (state.position ++ state.velocity) |component| {
         const bits: u64 = @bitCast(component);
@@ -124,7 +125,7 @@ fn hash(state: entities.State, boat: *const boat_module.Boat) u64 {
     }
     value ^= if (boat.status) |status| @backingInt(status) else 0xff;
     value *%= 0x100000001b3;
-    value ^= @intFromBool(boat.on_ground);
+    value ^= @intFromBool(state.on_ground);
     value *%= 0x100000001b3;
     return value;
 }
@@ -160,17 +161,18 @@ test "boats float, drift and slide as vanilla's on random terrain" {
         // Placed where it is clear, raised a block at a time, as the oracle places it.
         var start_y = y;
         while (!try body.noCollision(&level, boat_module.boxAt(.{ x, start_y, z }), .{ .bottom = start_y })) start_y += 1;
-        var state: entities.State = .{ .uuid = 1, .kind = 0, .world = 0, .position = .{ x, start_y, z }, .velocity = velocity };
-        var boat: boat_module.Boat = .{ .random = JavaRandom.init(seed) };
+        var state: entities.Body = .{ .uuid = 1, .world = 0, .position = .{ x, start_y, z }, .velocity = velocity };
+        var entity: bodies.Entity = .{ .random = JavaRandom.init(seed), .old_position = state.position };
+        var boat: boat_module.Boat = .{};
         var tick: usize = 0;
         line = lines.next();
         while (line) |expected| : (line = lines.next()) {
             if (std.mem.startsWith(u8, expected, "seed ")) break;
-            try boat_module.tick(&level, quiet.around(), &state, &boat, scratch, &.{});
+            try boat_module.tick(&level, quiet.around(), &state, &entity, &boat, scratch, &.{});
             const want = try std.fmt.parseInt(u64, expected, 16);
             const got = hash(state, &boat);
             if (want != got) {
-                std.debug.print("seed {d} tick {d}: vanilla {x}, port {x} falling {d}: {x} {x} {x} {x} {x} {x} {d} {d}\n", .{ seed, tick, want, got, boat.fall_distance, @as(u64, @bitCast(state.position[0])), @as(u64, @bitCast(state.position[1])), @as(u64, @bitCast(state.position[2])), @as(u64, @bitCast(state.velocity[0])), @as(u64, @bitCast(state.velocity[1])), @as(u64, @bitCast(state.velocity[2])), if (boat.status) |status| @as(i32, @backingInt(status)) else -1, @intFromBool(boat.on_ground) });
+                std.debug.print("seed {d} tick {d}: vanilla {x}, port {x} falling {d}: {x} {x} {x} {x} {x} {x} {d} {d}\n", .{ seed, tick, want, got, entity.fall_distance, @as(u64, @bitCast(state.position[0])), @as(u64, @bitCast(state.position[1])), @as(u64, @bitCast(state.position[2])), @as(u64, @bitCast(state.velocity[0])), @as(u64, @bitCast(state.velocity[1])), @as(u64, @bitCast(state.velocity[2])), if (boat.status) |status| @as(i32, @backingInt(status)) else -1, @intFromBool(state.on_ground) });
                 const box = boat_module.boxAt(state.position);
                 var bx = @as(i32, @intFromFloat(@floor(box.min[0]))) - 1;
                 while (bx <= @as(i32, @intFromFloat(@floor(box.max[0]))) + 1) : (bx += 1) {
@@ -186,7 +188,7 @@ test "boats float, drift and slide as vanilla's on random terrain" {
                 return error.BoatStrayed;
             }
             tick += 1;
-            if (boat.removed) {
+            if (state.removed) {
                 line = lines.next();
                 break;
             }

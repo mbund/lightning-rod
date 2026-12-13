@@ -28,6 +28,9 @@ const Directory = directory_module.Directory;
 const Id = directory_module.Id;
 const page_bytes = pool_module.page_bytes;
 const none = directory_module.none;
+const entities_module = @import("entities.zig");
+const Body = entities_module.Body;
+const Kinds = @import("space.zig").Kinds;
 
 pub const Page = *align(page_bytes) [page_bytes]u8;
 
@@ -41,6 +44,8 @@ pub const Layout = struct {
     slot: usize,
     sequence: usize,
     columns: []const ColumnAt,
+    /// Whether every row starts with its body, which the entities reach any kind's rows by.
+    body: bool,
 
     pub const ColumnAt = struct { offset: usize, size: usize };
 
@@ -65,7 +70,7 @@ pub const Layout = struct {
             at += count * @sizeOf(T);
         }
         const final = columns;
-        return .{ .rows = count, .words = words, .alive = alive, .awake = awake, .moving = moving, .slot = slot, .sequence = sequence, .columns = &final };
+        return .{ .rows = count, .words = words, .alive = alive, .awake = awake, .moving = moving, .slot = slot, .sequence = sequence, .columns = &final, .body = fields.len > 0 and fields[0] == Body and std.mem.eql(u8, @typeInfo(Row).@"struct".field_names[0], "body") };
     }
 
     fn bytesFor(comptime Row: type, count: usize) usize {
@@ -144,6 +149,13 @@ pub const Core = struct {
 
     pub fn sequences(self: *const Core, block: Page) [*]u64 {
         return @ptrCast(@alignCast(block[self.layout.sequence..]));
+    }
+
+    /// The body of the row at `row`: every row's first group.
+    pub fn bodyAt(self: *const Core, block: Page, row: u32) *Body {
+        assert(self.layout.body);
+        const bodies: [*]Body = @ptrCast(@alignCast(block[self.layout.columns[0].offset..]));
+        return &bodies[row];
     }
 
     pub fn word(_: *const Core, block: Page, offset: usize, at: usize) *u64 {
@@ -679,9 +691,67 @@ pub fn Table(comptime Row: type) type {
         pub const word_count = layout.words;
 
         core: Core,
+        /// The kinds whose rows it holds.
+        kinds: Kinds,
 
-        pub fn init(allocator: std.mem.Allocator, pool: *Pool, directory: *Directory) !Self {
-            return .{ .core = try .init(allocator, pool, directory, &layout) };
+        pub fn init(allocator: std.mem.Allocator, pool: *Pool, directory: *Directory, kinds: Kinds) !Self {
+            return .{ .core = try .init(allocator, pool, directory, &layout), .kinds = kinds };
+        }
+
+        /// The slot of one of its entities with a row, by id.
+        pub fn slotOf(self: *const Self, entity: Id) ?u32 {
+            const slot = self.core.directory.slotOf(entity) orelse return null;
+            const entry = self.core.directory.entry(slot);
+            return if (!self.kinds.has(entry.kind) or entry.block == none) null else slot;
+        }
+
+        pub fn contains(self: *const Self, entity: Id) bool {
+            return self.slotOf(entity) != null;
+        }
+
+        /// One group of the row in a slot, which must be one of its kinds': good until the tick's end.
+        pub fn group(self: *const Self, slot: u32, comptime name: []const u8) *@FieldType(Row, name) {
+            return self.ref(slot).field(name);
+        }
+
+        /// An entity comes into memory with its row: placed where its body is, in the tick order
+        /// last if its column ticks. Its slot.
+        pub fn enter(self: *Self, owner: *entities_module.Entities, entity: Id, shape: entities_module.Shape, value: Row) !u32 {
+            assert(self.kinds.has(shape.kind));
+            const slot = try owner.enter(entity, shape.kind);
+            errdefer owner.leave(slot);
+            try owner.places.insert(entity, value.body.world, value.body.position, shape);
+            errdefer owner.places.remove(entity);
+            try self.add(slot, value);
+            return slot;
+        }
+
+        /// The entity in a slot goes from memory: out of its place and the tick order, its row with it.
+        pub fn leave(self: *Self, owner: *entities_module.Entities, slot: u32) void {
+            owner.places.remove(self.core.directory.entry(slot).id);
+            self.remove(slot);
+            owner.leave(slot);
+        }
+
+        /// Every one of its entities goes from memory.
+        pub fn leaveAll(self: *Self, owner: *entities_module.Entities) void {
+            var at: usize = 0;
+            while (at < self.core.directory.high()) : (at += 1) {
+                const slot: u32 = @intCast(at);
+                const entry = self.core.directory.entry(slot);
+                if (entry.id == 0 or !self.kinds.has(entry.kind) or entry.block == none) continue;
+                owner.places.remove(entry.id);
+                entry.block = none;
+                owner.leave(slot);
+            }
+            self.clear();
+        }
+
+        /// Walked by the tick order and maintained at the end of each tick, for each of its kinds.
+        /// Called once the table is where it stays.
+        pub fn register(self: *Self, owner: *entities_module.Entities) !void {
+            var each = self.kinds.bits.iterator(.{});
+            while (each.next()) |kind| try owner.addTable(@intCast(kind), &self.core);
         }
 
         /// Where one entity's row lies, good until the next `maintain`.
@@ -741,7 +811,10 @@ pub fn Table(comptime Row: type) type {
             return .{ .block = block, .first = first, .len = @intCast(len) };
         }
 
+        /// The row in a slot, which must be one of its kinds': good until the next `maintain`.
         pub fn ref(self: *const Self, slot: u32) Ref {
+            // Checked where checks cost nothing, as a release build reads the directory for it on every call.
+            if (@import("builtin").mode == .debug) assert(self.kinds.has(self.core.directory.entry(slot).kind));
             const at = self.core.spot(slot);
             return .{ .block = at.block, .row = at.row };
         }

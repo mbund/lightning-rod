@@ -578,16 +578,16 @@ fn traceTnt(simulation: *Simulation, allocator: std.mem.Allocator, world: u32, b
     const tnt = simulation.get(vanilla.Tnt);
     var ids: std.ArrayList(u64) = .empty;
     defer ids.deinit(allocator);
-    for (tnt.ids()) |id| if (!(try tnt.primed.getById(id)).?.removed) try ids.append(allocator, id);
+    for (tnt.ids()) |id| if (tnt.deps.entities.hasById(id)) try ids.append(allocator, id);
     std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
     try writer.print("trace tick={d} random={x} tnt={d} blocks={x}\n", .{ tick, simulation.get(vanilla.Levels).random.state(), ids.items.len, hash });
     for (ids.items) |id| {
-        const primed = (try tnt.primed.getById(id)).?;
-        const at = (try tnt.deps.entities.getById(id)).?;
+        const row = tnt.primed.ref(tnt.primed.slotOf(id).?);
+        const at = row.field("body");
         try writer.print(" {x} {x} {x} {x} {x} {x} {d}\n", .{
             @as(u64, @bitCast(at.position[0])), @as(u64, @bitCast(at.position[1])), @as(u64, @bitCast(at.position[2])),
             @as(u64, @bitCast(at.velocity[0])), @as(u64, @bitCast(at.velocity[1])), @as(u64, @bitCast(at.velocity[2])),
-            primed.fuse,
+            row.field("tnt").fuse,
         });
     }
 }

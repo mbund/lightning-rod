@@ -126,7 +126,7 @@ pub const ItemReplication = struct {
         for (dropped.changes.values()) |at| {
             const slot: u32 = @intCast(at);
             self.sync.mark(slot);
-            const item = dropped.items.ptr(slot);
+            const item = dropped.items.group(slot, "item");
             try self.collections.ensureFilled(@as(usize, slot) + 1, 0);
             const seen = self.collections.at(slot);
             if (item.metadata.collection != seen.*) {

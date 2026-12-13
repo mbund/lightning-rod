@@ -35,11 +35,11 @@ pub const ItemEntities = struct {
     /// What lookups of items are after, among every kind in the space.
     pub const kinds: entities.Kinds = .of(&.{kind});
 
-    pub fn columnOf(body: entities.State) Column {
+    pub fn columnOf(body: entities.Body) Column {
         return entities.space.columnOf(body.world, body.position);
     }
 
-    fn sectionOf(body: entities.State) i32 {
+    fn sectionOf(body: entities.Body) i32 {
         return entities.space.coordinate(body.position[1]);
     }
 
@@ -176,14 +176,17 @@ pub const ItemEntities = struct {
         sleep: ?Sleep = null,
     };
 
+    /// Items' rows: each its body and the rest of it.
+    pub const Table = entities.KindTable(struct { body: entities.Body, item: Item });
+
     /// An item as it is: its body and its state, both copies.
-    pub const View = struct { body: entities.State, metadata: Metadata };
+    pub const View = struct { body: entities.Body, metadata: Metadata };
 
     deps: Dependencies,
     allocator: std.mem.Allocator,
     io: std.Io,
     /// Every item near players, gone ones not yet forgotten included.
-    items: entities.BodyTable(Item),
+    items: Table,
     /// The slots of items replication must look at in full, and of those whose only change is
     /// their revision, as a resting item's motion changes every tick: replication need only
     /// note them until they are due to send. Room for every slot, so none goes unnoted.
@@ -261,8 +264,8 @@ pub const ItemEntities = struct {
     /// A run's span of the clock: the ticks after `start` through `end`, its last checkpoint's.
     /// An item as the store keeps it, for tools that write worlds: its key under its column,
     /// and its body and state.
-    pub fn storeRecord(entity: entities.Id, body: entities.State, metadata: Metadata, value: *[record_bytes]u8) entities.durable.Key {
-        entities.encode(body, value[0..entities.encoded_bytes]);
+    pub fn storeRecord(entity: entities.Id, body: entities.Body, metadata: Metadata, value: *[record_bytes]u8) entities.durable.Key {
+        entities.encode(kind, body, value[0..entities.encoded_bytes]);
         metadata.encode(value[entities.encoded_bytes..]);
         return entities.durable.key(record_prefix, columnOf(body), entity);
     }
@@ -284,7 +287,7 @@ pub const ItemEntities = struct {
             .moved = try .init(allocator, bound),
             .dirty_slots = try .init(allocator, bound),
             .needs_sync = try .init(allocator, bound),
-            .items = try .init(allocator, deps.entities, kinds),
+            .items = try .init(allocator, &deps.entities.pool, &deps.entities.directory, kinds),
             .scratch = try allocator.alloc(entities.Id, bound),
             .merge_nearby = try allocator.alloc(entities.space.Entry, 1024),
             .restart_columns = try .init(allocator, &deps.entities.pool),
@@ -297,7 +300,7 @@ pub const ItemEntities = struct {
         try self.places.watchStopping(kinds, .{ .context = self, .function = stoppedTicking });
         self.column_reads = try allocator.create(entities.durable.Prefetch(stored_bytes));
         try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));
-        try self.items.register();
+        try self.items.register(self.deps.entities);
         return self;
     }
 
@@ -363,18 +366,18 @@ pub const ItemEntities = struct {
         const first = self.deps.entities.next_id;
         for (requests, 0..) |request, index| {
             const entity = first + index;
-            const body: entities.State = .{ .uuid = @as(u128, 0x4c524954454d40008000000000000000) | entity, .kind = kind, .world = request.world, .position = request.position, .velocity = request.velocity };
+            const body: entities.Body = .{ .uuid = @as(u128, 0x4c524954454d40008000000000000000) | entity, .world = request.world, .position = request.position, .velocity = request.velocity };
             edits[index] = .{ .slot = slot(body), .revision = 0, .stack = request.stack };
         }
         const stored = try self.deps.inventories.editMany(edits[0..requests.len]);
         if (!stored) return error.Corrupt;
         for (requests, output, 0..) |request, *entity, index| {
-            const body: entities.State = .{ .uuid = @as(u128, 0x4c524954454d40008000000000000000) | (first + index), .kind = kind, .world = request.world, .position = request.position, .velocity = request.velocity };
+            const body: entities.Body = .{ .uuid = @as(u128, 0x4c524954454d40008000000000000000) | (first + index), .world = request.world, .position = request.position, .velocity = request.velocity };
             if (!entities.valid(body)) return error.InvalidEntity;
             entity.* = try self.deps.entities.reserveIds(1);
             assert(entity.* == first + index);
             // Made in a ticking chunk, it ticks from the next tick on.
-            try self.items.add(entity.*, body, .{ .metadata = request.metadata }, shape);
+            _ = try self.items.enter(self.deps.entities, entity.*, shape, .{ .body = body, .item = .{ .metadata = request.metadata } });
             self.markDirty(self.items.slotOf(entity.*).?);
             self.changes.insert(self.items.slotOf(entity.*).?);
             try self.arrived(entity.*, request.world, request.position, request.metadata);
@@ -397,13 +400,13 @@ pub const ItemEntities = struct {
     }
 
     /// Whether an item's stack is full, as merging passes over one that is.
-    pub fn fullStack(self: *ItemEntities, body: entities.State) !bool {
+    pub fn fullStack(self: *ItemEntities, body: entities.Body) !bool {
         const held = (try self.deps.inventories.get(slot(body))).stack orelse return error.Corrupt;
         return held.count >= try self.stackLimit(held);
     }
 
     pub fn count(self: *const ItemEntities) usize {
-        return self.items.count();
+        return self.items.standingCount();
     }
 
     pub const Row = struct { id: entities.Id, metadata: Metadata };
@@ -412,7 +415,7 @@ pub const ItemEntities = struct {
     /// included, in id order, for tests and tools to look over. Good until an item comes or
     /// goes.
     pub fn rows(self: *ItemEntities) Rows {
-        return .{ .owner = self, .ids = self.items.ids(self.scratch) };
+        return .{ .owner = self, .ids = self.items.idsInto(self.scratch) };
     }
 
     pub const Rows = struct {
@@ -424,7 +427,7 @@ pub const ItemEntities = struct {
             if (self.at == self.ids.len) return null;
             defer self.at += 1;
             const entity = self.ids[self.at];
-            return .{ .id = entity, .metadata = (try self.owner.items.getById(entity)).?.metadata };
+            return .{ .id = entity, .metadata = self.owner.items.group(self.owner.items.slotOf(entity).?, "item").*.metadata };
         }
     };
 
@@ -438,7 +441,7 @@ pub const ItemEntities = struct {
     pub fn readAt(self: *ItemEntities, at: u32) !View {
         self.reads += 1;
         try self.catchUpAt(at);
-        const item = self.items.ptr(at).*;
+        const item = self.items.group(at, "item").*;
         const body = self.deps.entities.body(at) orelse return .{ .body = undefined, .metadata = item.metadata };
         return .{ .body = body.*, .metadata = item.metadata };
     }
@@ -457,7 +460,7 @@ pub const ItemEntities = struct {
     /// As `put`, for an item whose slot is known.
     pub fn putAt(self: *ItemEntities, entity: entities.Id, at: u32, metadata: Metadata) !void {
         try self.catchUpAt(at);
-        const before = self.items.ptr(at).metadata;
+        const before = self.items.group(at, "item").metadata;
         if (self.deps.entities.sleeping.asleep(at)) try self.deps.entities.sleeping.wake(&.{at});
         self.writeAt(at, metadata);
         // Made mergeable where it lies, it is new to the merge checks near it, as one come there.
@@ -470,13 +473,13 @@ pub const ItemEntities = struct {
 
     /// An item's record no longer holds it: the next checkpoint writes it.
     fn markDirty(self: *ItemEntities, at: u32) void {
-        self.items.ptr(at).dirty = true;
+        self.items.group(at, "item").dirty = true;
         self.dirty_slots.insert(at);
     }
 
     /// Its state written where it is kept.
     fn writeAt(self: *ItemEntities, at: u32, metadata: Metadata) void {
-        const item = self.items.ptr(at);
+        const item = self.items.group(at, "item");
         const previous = item.metadata;
         const Change = enum { none, revision, other };
         const change: Change = if (previous.on_ground != metadata.on_ground or previous.alive != metadata.alive or
@@ -502,7 +505,7 @@ pub const ItemEntities = struct {
         const sleep = self.sleepAt(at) orelse return;
         const target = @min(self.clock.through(sleep.sequence), sleep.until);
         if (target != sleep.since) {
-            const item = self.items.ptr(at);
+            const item = self.items.group(at, "item");
             const body = self.deps.entities.body(at) orelse return error.Corrupt;
             restFor(body, &item.metadata, self.givenIdAt(at), sleep.speed, sleep.friction, target - sleep.since);
             self.markDirty(at);
@@ -517,7 +520,7 @@ pub const ItemEntities = struct {
     /// `ticks` ticks of a resting item, as `rest` goes each. Only its velocity changes, by its
     /// tick count's phase of four, so once its slide is gone it comes back to the same bits every
     /// four ticks: whole rounds of four past that are counted, not gone through.
-    pub fn restFor(body: *entities.State, metadata: *Metadata, given: u32, speed: f64, friction: f64, ticks: u64) void {
+    pub fn restFor(body: *entities.Body, metadata: *Metadata, given: u32, speed: f64, friction: f64, ticks: u64) void {
         var left = ticks;
         while (left >= 8) {
             const start = body.velocity;
@@ -538,7 +541,7 @@ pub const ItemEntities = struct {
 
     /// One tick of a resting item, as ItemTick and ItemPhysics.advance go with nothing to move
     /// it: its fall builds and stops, its slide wears off on its move ticks, and it ages.
-    pub fn rest(body: *entities.State, metadata: *Metadata, given: u32, speed: f64, friction: f64) void {
+    pub fn rest(body: *entities.Body, metadata: *Metadata, given: u32, speed: f64, friction: f64) void {
         metadata.ticks +%= 1;
         if (metadata.pickup_delay > 0 and metadata.pickup_delay != 32767) metadata.pickup_delay -= 1;
         var next = body.*;
@@ -569,7 +572,7 @@ pub const ItemEntities = struct {
         const listed = self.rows();
         var hasher = std.hash.Wyhash.init(0);
         for (listed.ids) |entity| {
-            var metadata = (try self.items.getById(entity)).?.metadata;
+            var metadata = self.items.group(self.items.slotOf(entity).?, "item").*.metadata;
             var body = try self.deps.entities.getById(entity) orelse continue;
             if (self.sleepOf(entity)) |sleep| {
                 restFor(&body, &metadata, self.givenId(entity), sleep.speed, sleep.friction, @min(self.clock.through(sleep.sequence), sleep.until) - sleep.since);
@@ -579,7 +582,7 @@ pub const ItemEntities = struct {
             encoded[0] = 2;
             hasher.update(std.mem.asBytes(&entity));
             hasher.update(&encoded);
-            inline for (@typeInfo(entities.State).@"struct".field_names) |name| hasher.update(std.mem.asBytes(&@field(body, name)));
+            entities.hashBody(&hasher, kind, body);
         }
         return hasher.final();
     }
@@ -591,7 +594,7 @@ pub const ItemEntities = struct {
 
     /// The sleep of the item in a slot, while its state is behind.
     fn sleepAt(self: *const ItemEntities, at: u32) ?*Sleep {
-        const item = self.items.ptr(at);
+        const item = self.items.group(at, "item");
         return if (item.sleep) |*sleep| sleep else null;
     }
 
@@ -603,7 +606,7 @@ pub const ItemEntities = struct {
     fn forgetSleep(self: *ItemEntities, at: u32) void {
         // A record kept of it asleep replays a sleep it no longer has.
         self.markDirty(at);
-        self.items.ptr(at).sleep = null;
+        self.items.group(at, "item").sleep = null;
     }
 
     pub fn asleep(self: *const ItemEntities, entity: entities.Id) ?Sleep {
@@ -618,13 +621,13 @@ pub const ItemEntities = struct {
 
     /// Lets an item sleep from the end of the tick it just had: it leaves the awake order and
     /// looks again when due to merge or to despawn.
-    pub fn lull(self: *ItemEntities, entity: entities.Id, sequence: u64, body: entities.State, metadata: Metadata, speed: f64, friction: f64) !void {
+    pub fn lull(self: *ItemEntities, entity: entities.Id, sequence: u64, body: entities.Body, metadata: Metadata, speed: f64, friction: f64) !void {
         const at = self.items.slotOf(entity).?;
         assert(self.sleepAt(at) == null);
         const section: chunks.Section = .{ .world = body.world, .x = columnOf(body).x, .y = sectionOf(body), .z = columnOf(body).z };
         // Whether its stack is full is read by its first look at something near enough to merge with.
         const mergeable = canMerge(metadata);
-        self.items.ptr(at).sleep = .{ .since = self.clock.tick, .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
+        self.items.group(at, "item").sleep = .{ .since = self.clock.tick, .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
         self.markDirty(at);
         // Awake, it heard of no arrivals: it looks once more, at its next merge check.
         try self.schedule(at, metadata.ticks, metadata.age, true);
@@ -664,7 +667,7 @@ pub const ItemEntities = struct {
         const at = self.deps.entities.directory.slotOf(entity) orelse return;
         self.places.space.touch(at);
         const body = self.deps.entities.body(at) orelse return;
-        try self.arrived(entity, body.world, body.position, self.items.ptr(at).metadata);
+        try self.arrived(entity, body.world, body.position, self.items.group(at, "item").metadata);
     }
 
     /// Whether a sleeper's merge check would merge it with anything: an item in its merge box,
@@ -725,14 +728,14 @@ pub const ItemEntities = struct {
 
     fn anyMergeable(self: *ItemEntities, entity: entities.Id, world: u32, position: [3]f64) !bool {
         const at = self.items.slotOf(entity).?;
-        const own = self.items.ptr(at).metadata;
+        const own = self.items.group(at, "item").metadata;
         if (!own.alive) return false;
         const body = self.deps.entities.body(at) orelse return error.Corrupt;
         const Search = struct {
             items: *ItemEntities,
             entity: entities.Id,
             position: [3]f64,
-            body: entities.State,
+            body: entities.Body,
             metadata: Metadata,
             /// Its stack, read once an item is near enough to merge with, as an item in the tick does.
             own: ?item_state.State = null,
@@ -775,13 +778,13 @@ pub const ItemEntities = struct {
     }
 
     /// Moves an item's body: its place follows, and replication hears of a new place.
-    pub fn move(self: *ItemEntities, entity: entities.Id, before: entities.State, after: entities.State) !void {
+    pub fn move(self: *ItemEntities, entity: entities.Id, before: entities.Body, after: entities.Body) !void {
         // Found once: the rest goes by its slot.
         return self.moveAt(entity, self.items.slotOf(entity) orelse return error.UnknownItemEntity, before, after);
     }
 
     /// As `move`, for an item whose slot is known.
-    pub fn moveAt(self: *ItemEntities, entity: entities.Id, at: u32, before: entities.State, after: entities.State) !void {
+    pub fn moveAt(self: *ItemEntities, entity: entities.Id, at: u32, before: entities.Body, after: entities.Body) !void {
         if (self.deps.worlds.get(after.world) == null) return error.UnknownWorld;
         (self.deps.entities.body(at) orelse return error.UnknownItemEntity).* = after;
         self.markDirty(at);
@@ -789,10 +792,10 @@ pub const ItemEntities = struct {
         // Motion alone, as a resting item's every tick, comes to replication as a new revision.
         self.changes.insert(at);
         try self.places.move(at, after.world, after.position);
-        try self.arrived(entity, after.world, after.position, self.items.ptr(at).metadata);
+        try self.arrived(entity, after.world, after.position, self.items.group(at, "item").metadata);
     }
 
-    pub fn retire(self: *ItemEntities, entity: entities.Id, body: entities.State, metadata: *Metadata) !void {
+    pub fn retire(self: *ItemEntities, entity: entities.Id, body: entities.Body, metadata: *Metadata) !void {
         assert(metadata.alive);
         errdefer self.deps.storage.fail();
         try self.deps.inventories.retire(slot(body));
@@ -800,7 +803,7 @@ pub const ItemEntities = struct {
         if (self.items.slotOf(entity)) |at| self.forgetSleep(at);
         // Removed, it leaves its section at once, as vanilla's does: no lookup finds it.
         self.places.remove(entity);
-        self.items.dropBodyById(entity);
+        if (self.items.slotOf(entity)) |gone| self.items.ref(gone).field("body").removed = true;
         metadata.alive = false;
         metadata.revision += 1;
         try self.writeQuietly(entity, metadata.*);
@@ -812,7 +815,8 @@ pub const ItemEntities = struct {
         self.changes.remove(at);
         self.moved.remove(at);
         self.dirty_slots.remove(at);
-        const item = try self.items.takeById(entity) orelse return error.UnknownItemEntity;
+        const item = self.items.group(at, "item").*;
+        self.items.leave(self.deps.entities, at);
         assert(!item.metadata.alive);
         if (item.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
     }
@@ -839,7 +843,8 @@ pub const ItemEntities = struct {
             self.changes.remove(at);
             self.moved.remove(at);
             self.dirty_slots.remove(at);
-            const item = (try self.items.takeById(entity)).?;
+            const item = self.items.group(at, "item").*;
+            self.items.leave(self.deps.entities, at);
             // Caught up and its sleep forgotten, it is kept as it is now.
             if (kept) try save(&batch, entity, body, item, 0);
             self.places.remove(entity);
@@ -885,7 +890,8 @@ pub const ItemEntities = struct {
                 if (self.items.contains(row.id)) continue;
                 const slept = row.value.len == stored_bytes;
                 if (!slept and row.value.len != record_bytes) return error.Corrupt;
-                var body = try entities.decode(row.value[0..entities.encoded_bytes]);
+                const decoded = try entities.decode(row.value[0..entities.encoded_bytes]);
+                var body = decoded.body;
                 var metadata = try decode(row.value[entities.encoded_bytes..record_bytes]);
                 if (slept) {
                     // Kept asleep: it slept on to where its run last checkpointed, or stopped.
@@ -895,7 +901,7 @@ pub const ItemEntities = struct {
                     restFor(&body, &metadata, tail.given, tail.speed, tail.friction, through - tail.since);
                 }
                 if (!entities.valid(body)) return error.InvalidEntity;
-                try self.items.add(row.id, body, .{ .metadata = metadata, .stored = column, .dirty = false }, shape);
+                _ = try self.items.enter(self.deps.entities, row.id, shape, .{ .body = body, .item = .{ .metadata = metadata, .stored = column, .dirty = false } });
                 self.changes.insert(self.items.slotOf(row.id).?);
                 try self.arrived(row.id, body.world, body.position, metadata);
             }
@@ -904,11 +910,11 @@ pub const ItemEntities = struct {
 
     /// An item's record put where it is now, and the one it left behind removed. A sleeper's is
     /// its state as of falling asleep, with how it replays: `given` is the id it rests by.
-    fn save(batch: *entities.durable.Batch(stored_bytes), entity: entities.Id, body: entities.State, item: Item, given: u32) !void {
+    fn save(batch: *entities.durable.Batch(stored_bytes), entity: entities.Id, body: entities.Body, item: Item, given: u32) !void {
         const here = columnOf(body);
         if (item.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
         var value: [stored_bytes]u8 = undefined;
-        entities.encode(body, value[0..entities.encoded_bytes]);
+        entities.encode(kind, body, value[0..entities.encoded_bytes]);
         item.metadata.encode(value[entities.encoded_bytes..record_bytes]);
         const sleep = item.sleep orelse return batch.put(entities.durable.key(record_prefix, here, entity), value[0..record_bytes]);
         const tail: Tail = .{ .since = sleep.since, .until = sleep.until, .speed = sleep.speed, .friction = sleep.friction, .given = given };
@@ -924,7 +930,7 @@ pub const ItemEntities = struct {
         for (self.dirty_slots.values()) |index| {
             const at: u32 = @intCast(index);
             const entity = self.deps.entities.directory.entry(at).id;
-            const item = self.items.ptr(at);
+            const item = self.items.group(at, "item");
             if (!item.metadata.alive) {
                 // Gone but not yet forgotten: its record goes now, and nothing comes back.
                 if (item.stored) |column| try batch.delete(entities.durable.key(record_prefix, column, entity));
@@ -957,8 +963,7 @@ pub const ItemEntities = struct {
         self.session_start = last;
     }
 
-    pub fn slot(body: entities.State) inventories.Slot {
-        assert(body.kind == kind);
+    pub fn slot(body: entities.Body) inventories.Slot {
         return .{ .owner = body.uuid, .index = 0 };
     }
 
@@ -1038,7 +1043,7 @@ test "a resting item's rounds of four counted come out as each tick gone through
     const starts = [_][3]f64{ @splat(0), .{ 0.1, -0.04, -0.07 }, .{ -0.0, -0.12, 0.0 }, .{ 1e-300, 0, -3e-310 } };
     for (starts) |velocity| for ([_]u32{ 1, 2, 3, 4 }) |given| for ([_]u64{ 0, 5, 8, 9, 63, 1000, 7001 }) |count| {
         for ([_]ItemEntities.Metadata{ .{ .ticks = 3, .age = -32767, .pickup_delay = 40 }, .{ .ticks = std.math.maxInt(u32) - 2, .age = -32768, .pickup_delay = 32767 } }) |metadata| {
-            var slow_body: entities.State = .{ .uuid = 1, .kind = 0, .world = 0, .position = .{ 0.5, 64, 0.5 }, .velocity = velocity };
+            var slow_body: entities.Body = .{ .uuid = 1, .world = 0, .position = .{ 0.5, 64, 0.5 }, .velocity = velocity };
             var fast_body = slow_body;
             var slow = metadata;
             var fast = metadata;

@@ -23,9 +23,9 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
             try owner.unsupported("entity", name);
             continue;
         }
-        var body: entities.State = .{
+        const kind = @as(u32, @intCast(game_data.registry.entityId(name) orelse return error.UnknownEntity));
+        var body: entities.Body = .{
             .uuid = try fields.uuid(try fields.field(doc, entity, "UUID")),
-            .kind = @as(u32, @intCast(game_data.registry.entityId(name) orelse return error.UnknownEntity)),
             .world = world,
             .position = try fields.vector(doc, try fields.field(doc, entity, "Pos")),
             .velocity = try fields.vector(doc, try fields.field(doc, entity, "Motion")),
@@ -39,14 +39,12 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
             body.yaw = @floatCast(@mod(yaw + 180, 360) - 180);
             body.pitch = @floatCast(std.math.clamp(pitch, -90, 90));
         }
-        if (try fields.optionalInt(doc, entity, "Fire", 0) > 0) body.flags |= 1;
-        if (try fields.optionalInt(doc, entity, "Glowing", 0) != 0) body.flags |= 64;
         const entry = try owner.entity_ids.getOrPut(body.uuid);
         if (entry.found_existing) return error.DuplicateEntityUuid;
         if (entity.childNamed(doc.nodes, "Passengers")) |passengers| if (passengers.child_count != 0) try owner.unsupported("entity field", "Passengers");
         if (mob) {
             if (!entities.valid(body)) return error.InvalidMob;
-            var read = try mobs.read(owner, scratch, doc, entity, name, world, body);
+            var read = try mobs.read(owner, scratch, doc, entity, name, world, kind, body);
             read.entity = try owner.entities.reserveIds(1);
             try imported.append(scratch, read);
             owner.counts.mobs += 1;

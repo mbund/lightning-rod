@@ -32,7 +32,7 @@ pub const ItemPhysics = struct {
     pub const Ground = struct { on: bool = false, no_blocks: bool = false, supporting: ?[3]i32 = null };
 
     pub const Result = struct {
-        body: entities.State,
+        body: entities.Body,
         ground: Ground,
         crossed_block: bool,
         /// Whether it moved this tick, which takes what held it back.
@@ -43,7 +43,7 @@ pub const ItemPhysics = struct {
     /// crossed, answered by whoever keeps its hazards, given where the body stands after the move.
     pub const Hook = struct {
         context: *anyopaque,
-        apply: *const fn (context: *anyopaque, state: *entities.State, ground: Ground, from: [3]f64, original: ?[3]f64) anyerror!void,
+        apply: *const fn (context: *anyopaque, state: *entities.Body, ground: Ground, from: [3]f64, original: ?[3]f64) anyerror!void,
     };
 
     deps: Dependencies,
@@ -87,12 +87,12 @@ pub const ItemPhysics = struct {
 
     /// The start of an item's Entity.baseTick: pushed by the currents it is in. How deep it is
     /// in each fluid decides what it does next.
-    pub fn push(_: *ItemPhysics, at: *const Level, state: *entities.State, ultrawarm: bool) !Fluids {
+    pub fn push(_: *ItemPhysics, at: *const Level, state: *entities.Body, ultrawarm: bool) !Fluids {
         return pushFluids(at, itemBox(state.position), state, ultrawarm);
     }
 
     /// The start of an orb's Entity.baseTick, as `push` for items.
-    pub fn pushOrb(_: *ItemPhysics, at: *const Level, state: *entities.State, ultrawarm: bool) !Fluids {
+    pub fn pushOrb(_: *ItemPhysics, at: *const Level, state: *entities.Body, ultrawarm: bool) !Fluids {
         return pushFluids(at, orbBox(state.position), state, ultrawarm);
     }
 
@@ -101,7 +101,7 @@ pub const ItemPhysics = struct {
 
     /// Entity.updateInWaterStateAndDoFluidPushing: pushed by the water around it, then by the
     /// lava, as Entity.updateFluidHeightAndDoFluidPushing does with each.
-    fn pushFluids(at: *const Level, box: Box, state: *entities.State, ultrawarm: bool) !Fluids {
+    fn pushFluids(at: *const Level, box: Box, state: *entities.Body, ultrawarm: bool) !Fluids {
         const water = try fluids.heightAndPush(at, box, &state.velocity, .water, 0.014);
         const lava = try fluids.heightAndPush(at, box, &state.velocity, .lava, if (ultrawarm) 0.007 else 0.0023333333333333335);
         return .{ .water = water.height, .lava = lava.height };
@@ -111,13 +111,13 @@ pub const ItemPhysics = struct {
     /// tenth deep and falling otherwise, then moved, held back by what `stuck` holds it in, and
     /// slowed. Moving, it goes through `hook`, which does what the blocks it crossed do to it, as
     /// Entity.applyEffectsFromBlocks. A stuck item stays stuck until it moves.
-    pub fn advance(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, pushed: entities.State, ground: Ground, fluid: Fluids, stuck: [3]f64, hook: ?Hook) !Result {
+    pub fn advance(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, pushed: entities.Body, ground: Ground, fluid: Fluids, stuck: [3]f64, hook: ?Hook) !Result {
         return self.advanceRandomly(at, entity_id, ticks, pushed, ground, fluid, stuck, hook, null);
     }
 
     /// As `advance`, with the random an item inside a block is pushed out by: ItemEntity.tick's
     /// noPhysics, then Entity.moveTowardsClosestSpace. Without one, an item inside stays as it is.
-    pub fn advanceRandomly(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, pushed: entities.State, ground: Ground, fluid: Fluids, stuck: [3]f64, hook: ?Hook, random: ?std.Random) !Result {
+    pub fn advanceRandomly(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, pushed: entities.Body, ground: Ground, fluid: Fluids, stuck: [3]f64, hook: ?Hook, random: ?std.Random) !Result {
         assert(entity_id > 0);
         var next = pushed;
         afloat(&next.velocity, fluid);
@@ -132,7 +132,7 @@ pub const ItemPhysics = struct {
     /// ItemEntity.tick's move with noPhysics set: Entity.move only adds the motion, touching
     /// neither what holds the item back nor where it stands; the slowing after is as ever, by the
     /// block it stood on.
-    fn advanceThrough(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, state: entities.State, ground: Ground, hook: ?Hook) !Result {
+    fn advanceThrough(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, state: entities.Body, ground: Ground, hook: ?Hook) !Result {
         var next = state;
         const on_ground = ground.on;
         const moved = !on_ground or next.velocity[0] * next.velocity[0] + next.velocity[2] * next.velocity[2] > @as(f64, @as(f32, 0.00001)) or movesOnPhase(ticks, entity_id);
@@ -155,7 +155,7 @@ pub const ItemPhysics = struct {
 
     /// An item's movement alone, `push` then `advance`, with nothing holding it back and no
     /// block effects.
-    pub fn step(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, state: entities.State, on_ground: bool, ultrawarm: bool) !Result {
+    pub fn step(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, state: entities.Body, on_ground: bool, ultrawarm: bool) !Result {
         var pushed = state;
         const fluid = try self.push(at, &pushed, ultrawarm);
         return self.advance(at, entity_id, ticks, pushed, .{ .on = on_ground }, fluid, .{ 0, 0, 0 }, null);
@@ -163,7 +163,7 @@ pub const ItemPhysics = struct {
 
     /// ExperienceOrb.tick's move, through `hook` every tick, as Entity.applyEffectsFromBlocks.
     /// An orb always moves, so the block it stands on is found anew each tick.
-    pub fn advanceOrb(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, state: entities.State, ground: Ground, stuck: [3]f64, hook: ?Hook) !Result {
+    pub fn advanceOrb(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, state: entities.Body, ground: Ground, stuck: [3]f64, hook: ?Hook) !Result {
         return self.advanceBody(true, .server, .latest, at, entity_id, ticks, state, ground, stuck, hook);
     }
 
@@ -171,7 +171,7 @@ pub const ItemPhysics = struct {
 
     /// ExperienceOrb.tick's look about it: inside something it collides with, as
     /// Level.noCollision(box) asks with no entity; its eyes under water; in lava at its feet.
-    pub fn orbEnvironment(self: *ItemPhysics, at: *const Level, state: entities.State) !OrbEnvironment {
+    pub fn orbEnvironment(self: *ItemPhysics, at: *const Level, state: entities.Body) !OrbEnvironment {
         const eye = state.position[1] + @as(f64, @as(f32, 0.425));
         const x = mth.floor(state.position[0]);
         const z = mth.floor(state.position[2]);
@@ -188,7 +188,7 @@ pub const ItemPhysics = struct {
 
     /// Whether an orb's box holds a block shape or a solid entity: Level.noCollision(box), with
     /// no entity, inverted.
-    pub fn orbCollides(_: *ItemPhysics, at: *const Level, state: entities.State) !bool {
+    pub fn orbCollides(_: *ItemPhysics, at: *const Level, state: entities.Body) !bool {
         return !try body.noCollision(at, orbBox(state.position), .{ .empty = true });
     }
 
@@ -216,16 +216,16 @@ pub const ItemPhysics = struct {
         return true;
     }
 
-    pub fn rest(self: *ItemPhysics, at: *const Level, state: entities.State) !?Rest {
+    pub fn rest(self: *ItemPhysics, at: *const Level, state: entities.Body) !?Rest {
         return self.restIn(false, at, state);
     }
 
     /// As `rest`, for an orb, its box 0.5 wide and high.
-    pub fn restOrb(self: *ItemPhysics, at: *const Level, state: entities.State) !?Rest {
+    pub fn restOrb(self: *ItemPhysics, at: *const Level, state: entities.Body) !?Rest {
         return self.restIn(true, at, state);
     }
 
-    fn restIn(self: *ItemPhysics, comptime orb: bool, at: *const Level, state: entities.State) !?Rest {
+    fn restIn(self: *ItemPhysics, comptime orb: bool, at: *const Level, state: entities.Body) !?Rest {
         const p = state.position;
         const box = if (orb) orbBox(p) else itemBox(p);
         // The cells the box is in, standing on the block below.
@@ -257,13 +257,13 @@ pub const ItemPhysics = struct {
         return .{ .speed = speed, .friction = friction };
     }
 
-    pub fn escapeOrb(_: *ItemPhysics, at: *const Level, state: *entities.State, random: std.Random) !void {
+    pub fn escapeOrb(_: *ItemPhysics, at: *const Level, state: *entities.Body, random: std.Random) !void {
         return escape(at, state, random, orb_height / 2);
     }
 
     /// Entity.moveTowardsClosestSpace from the middle of the body's box, `half_height` above its
     /// feet: towards the nearest side, of four and the top, that is not a full block.
-    fn escape(at: *const Level, state: *entities.State, random: std.Random, comptime half_height: f64) !void {
+    fn escape(at: *const Level, state: *entities.Body, random: std.Random, comptime half_height: f64) !void {
         const center: [3]f64 = .{ state.position[0], state.position[1] + half_height, state.position[2] };
         const directions = [_][3]i32{ .{ 0, 0, -1 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 } };
         var selected: usize = 4;
@@ -288,7 +288,7 @@ pub const ItemPhysics = struct {
 
     /// ExperienceOrb's place as it comes into the world, out of the blocks it would be in: the
     /// nearest point where its box meets no block shape.
-    pub fn placeOrb(self: *ItemPhysics, at: *const Level, state: *entities.State) !void {
+    pub fn placeOrb(self: *ItemPhysics, at: *const Level, state: *entities.Body) !void {
         if (!try self.orbCollides(at, state.*)) return;
         const center: [3]f64 = .{ state.position[0], state.position[1] + 0.25, state.position[2] };
         var minimum: [3]f64 = undefined;
@@ -359,7 +359,7 @@ pub const ItemPhysics = struct {
     /// Entity.canSimulateMovement false, so no landing reaction keeps a fall from turning into a
     /// bounce, and never pushed out of the block it is in. `ticks` is the client's own tick count,
     /// and `release` how its release steps it.
-    pub fn advanceClient(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, pushed: entities.State, ground: Ground, fluid: Fluids, release: Release) !Result {
+    pub fn advanceClient(self: *ItemPhysics, at: *const Level, entity_id: u32, ticks: u32, pushed: entities.Body, ground: Ground, fluid: Fluids, release: Release) !Result {
         var next = pushed;
         afloat(&next.velocity, fluid);
         return self.advanceBody(false, .client, release, at, entity_id, ticks, next, ground, .{ 0, 0, 0 }, null);
@@ -410,7 +410,7 @@ pub const ItemPhysics = struct {
         } else velocity[1] -= 0.04;
     }
 
-    fn advanceBody(self: *ItemPhysics, comptime orb: bool, comptime moving: Side, release: Release, at: *const Level, entity_id: u32, ticks: u32, state: entities.State, ground: Ground, stuck: [3]f64, hook: ?Hook) !Result {
+    fn advanceBody(self: *ItemPhysics, comptime orb: bool, comptime moving: Side, release: Release, at: *const Level, entity_id: u32, ticks: u32, state: entities.Body, ground: Ground, stuck: [3]f64, hook: ?Hook) !Result {
         assert(entity_id > 0);
         var next = state;
         const on_ground = ground.on;

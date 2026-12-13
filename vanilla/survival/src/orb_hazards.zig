@@ -63,7 +63,7 @@ pub const Hook = struct {
         return .{ .context = self, .apply = applyHook };
     }
 
-    fn applyHook(context: *anyopaque, body: *entities.State, ground: ItemPhysics.Ground, from: [3]f64, original: ?[3]f64) anyerror!void {
+    fn applyHook(context: *anyopaque, body: *entities.Body, ground: ItemPhysics.Ground, from: [3]f64, original: ?[3]f64) anyerror!void {
         const self: *Hook = @ptrCast(@alignCast(context));
         const subject = self.subject;
         // The move took what held it back.
