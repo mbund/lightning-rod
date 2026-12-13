@@ -8,7 +8,6 @@
         .game_data = .{ .path = "../../game_data" },
         .lighting = .{ .path = "../../lighting" },
         .metrics = .{ .path = "../../metrics" },
-        .minecraft_java = .{ .path = "../../minecraft_java" },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },
         .occlusion = .{ .path = "../../occlusion" },
         .protocols = .{ .path = "../../protocols" },

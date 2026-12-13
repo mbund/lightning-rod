@@ -8,6 +8,7 @@ const chunk_horizon = @import("occlusion").chunk_horizon;
 const lighting = @import("terrain").lighting;
 const light_engine = @import("lighting");
 const chunk_encoding = @import("terrain").chunk_encoding;
+const delivery_cache = @import("terrain").delivery_cache;
 const game_data = @import("game_data");
 const chunks = @import("chunks");
 const records = @import("records");
@@ -17,7 +18,6 @@ const worlds = @import("worlds");
 const protocols = @import("minecraft_packets").protocols;
 const sessions = @import("sessions");
 const packets = @import("minecraft_packets");
-const minecraft_java = @import("minecraft_java");
 
 pub const Options = struct {
     world: ?[]const u8 = null,
@@ -195,29 +195,57 @@ pub const Wire = struct {
     engine: light_engine.Engine,
     workspace: *chunk_encoding.Workspace,
     catalog: protocols.Default,
-    compression: minecraft_java.Wire.Workspace,
+    frame: chunks.Light.Workspace,
+    baker: *chunks.Prepared.Baker,
+    cache: *delivery_cache.Workspace,
+    view: chunks.Light.View = undefined,
     bytes: []u8,
-    compressed: []u8,
 
     pub fn init(allocator: std.mem.Allocator, height: usize) !Wire {
         const catalog = try protocols.Default.init(allocator);
-        return .{ .engine = try light_engine.Engine.init(allocator, .{ .x = section_views.side, .y = (height + 2) * 16, .z = section_views.side }, try game_data.lighting.init(allocator)), .workspace = try chunk_encoding.Workspace.init(allocator, (1 << 21) - 1, &catalog.values, try @import("terrain").test_blocks.vanilla(allocator)), .catalog = catalog, .compression = try minecraft_java.Wire.Workspace.init(allocator), .bytes = try allocator.alloc(u8, 1 << 21), .compressed = try allocator.alloc(u8, (1 << 21) + sessions.shared_headroom) };
+        const delivery = try allocator.create(delivery_cache.Catalog);
+        delivery.* = try chunk_encoding.Workspace.initDeliveryCatalog(allocator, &catalog.values);
+        const cache = try delivery_cache.Workspace.init(allocator);
+        _ = try cache.begin(delivery, &.{.{ .column = .{ .world = 0, .x = 0, .z = 0 }, .protocol = catalog.values[0].number }});
+        return .{ .engine = try light_engine.Engine.init(allocator, .{ .x = section_views.side, .y = (height + 2) * 16, .z = section_views.side }, try game_data.lighting.init(allocator)), .workspace = try chunk_encoding.Workspace.init(allocator, (1 << 21) - 1, &catalog.values, try @import("terrain").test_blocks.vanilla(allocator)), .catalog = catalog, .frame = try .init(allocator), .baker = try .init(allocator), .cache = cache, .bytes = try allocator.alloc(u8, 1 << 21) };
     }
 
-    fn size(self: *Wire, scene: Scene, column: usize, neighborhood: Neighborhood, mask: u32) !usize {
-        const Version = protocols.version(game_data.canonical_version);
-        const mapping: packets.Registry = .{ .entities = Version.Registry.canonical_entity_to_wire, .items = Version.Registry.canonical_item_to_wire, .blocks = Version.Registry.canonical_block_to_wire, .block_states = Version.Registry.canonical_block_state_to_wire, .block_state_bits = Version.Registry.block_state_bits, .sounds = Version.Registry.canonical_sound_to_wire, .effects = Version.Registry.canonical_effect_to_wire, .attributes = Version.Registry.canonical_attribute_to_wire };
-        const position = scene.grid.position(column * scene.grid.height);
-        var masks: [2]u32 = @splat(0);
-        for (0..scene.grid.height + 2) |section| {
-            if (self.engine.sectionNonempty(.block, .{ 1, section, 1 })) masks[0] |= @as(u32, 1) << @intCast(section);
-            if (self.engine.sectionNonempty(.sky, .{ 1, section, 1 })) masks[1] |= @as(u32, 1) << @intCast(section);
+    /// The frame of a column, from its blocks and the engine's light, as the server bakes it but
+    /// without the hull.
+    fn bake(self: *Wire, scene: Scene, column: usize) !void {
+        const height = scene.grid.height;
+        const all = (@as(u32, 1) << @intCast(height)) - 1;
+        self.frame.begin(.{ .rules = @splat(0), .minimum = scene.grid.position(column * height)[1], .count = @intCast(height), .skylight = true, .coverage = all, .revisions = @splat(0), .biomes = .{ 0, 0, 0, 0, all, 0, 0, 0, 0 } });
+        for (0..height) |y| self.frame.biome(&scene.biomes[column * height + y]);
+        for (0..height) |y| {
+            @memcpy(&self.baker.states, scene.blocks[(column * height + y) * 4096 ..][0..4096]);
+            switch (try self.baker.encode(self.workspace.properties, self.frame.terrainSection())) {
+                .uniform => |state| self.frame.commitUniformTerrain(state),
+                .section => |bytes| self.frame.commitTerrain(bytes.len),
+            }
         }
-        const chunk: chunk_encoding.Chunk = .{ .x = position[0], .z = position[2], .minimum_section = position[1], .sections = .{ .loaded = neighborhood.sections[4 * scene.grid.height ..][0..scene.grid.height] }, .workspace = self.workspace, .biome = game_data.registry.biomeId("minecraft:plains").?, .light = .{ .source = .{ .computed = &self.engine }, .count = scene.grid.height + 2, .masks = masks }, .disclosure = mask, .concealment = 0 };
-        const prepared = try self.workspace.prepare(chunk);
-        const encoded = try sessions.packet_api.encode(Version, chunk_encoding.write, self.bytes, .{ mapping, &prepared, &self.catalog.values[0] });
-        if (encoded.len >= 256) return (try self.compression.compress(encoded, self.compressed)).len;
-        return encoded.len + 1 + @as(usize, if (encoded.len + 1 < 128) 1 else 2);
+        for ([_]light_engine.Layer{ .block, .sky }) |layer| for (0..height + 2) |section| {
+            self.engine.packSection(layer, .{ 1, section, 1 }, self.frame.section());
+            try self.frame.commitSection();
+        };
+        self.view = try self.frame.decode(try self.frame.finish());
+    }
+
+    /// Bytes on the wire of the column last baked, sections outside `mask` hidden.
+    fn size(self: *Wire, scene: Scene, column: usize, mask: u32) !usize {
+        const Version = protocols.version(game_data.canonical_version);
+        const position = scene.grid.position(column * scene.grid.height);
+        const chunk: chunk_encoding.Chunk = .{ .x = position[0], .z = position[2], .minimum_section = position[1], .sections = .{ .baked = .{ .view = &self.view } }, .workspace = self.workspace, .biome = game_data.registry.biomeId("minecraft:plains").?, .light = .{ .source = .{ .stored = &self.view }, .count = scene.grid.height + 2, .masks = .{ @intCast(self.view.masks[0]), @intCast(self.view.masks[1]) } }, .disclosure = mask, .concealment = 0 };
+        const delivery = try self.workspace.prepareDelivery(self.cache, chunk);
+        const compressed = try sessions.packet_api.encode(Version, chunk_encoding.write_delivery, self.bytes, .{ packets.Registry.forVersion(Version), &delivery, &self.catalog.values[0] });
+        // Packet length, decoded length, then the compressed bytes.
+        const decoded = self.workspace.fragments.decoded;
+        const inner = varintBytes(decoded) + compressed.len;
+        return varintBytes(inner) + inner;
+    }
+
+    fn varintBytes(value: usize) usize {
+        return @max(1, (std.math.log2_int_ceil(usize, value + 1) + 6) / 7);
     }
 };
 
@@ -543,7 +571,7 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, scene: Scene, name:
     var wire = try Wire.init(allocator, scene.grid.height);
     defer wire.engine.deinit();
     defer wire.catalog.deinit(allocator);
-    defer wire.compression.deinit();
+    defer wire.frame.deinit();
     var total_wrong: usize = 0;
     const expected = try allocator.alloc(u32, scene.grid.side * scene.grid.side);
     for ([_]bool{ false, true }) |warm| {
@@ -598,11 +626,12 @@ fn run(init: std.process.Init, allocator: std.mem.Allocator, scene: Scene, name:
             _ = neighborhood.load(scene, scene.grid.position(column * scene.grid.height)[0], scene.grid.position(column * scene.grid.height)[2]);
             try wire.engine.load(.{ .dense = neighborhood.states });
             wire.engine.relight(true);
+            try wire.bake(scene, column);
             var masks: [3]u32 = .{ std.math.maxInt(u32), expected[column], 0 };
             for (0..scene.grid.height) |y| if (reference[column * scene.grid.height + y]) {
                 masks[2] |= @as(u32, 1) << @as(u5, @intCast(y));
             };
-            for (masks, &sizes) |mask, *bytes| bytes.* += try wire.size(scene, column, neighborhood, mask);
+            for (masks, &sizes) |mask, *bytes| bytes.* += try wire.size(scene, column, mask);
         }
         try output.print("{s:<15} {s:<4} {d:>6} {d:>6} {d:>6} {d:>5} {d:>9.2} {d:>9} {d:>9} {d:>9.3} {d:>9.3} {d:>9.3}\n", .{ name, if (warm) "warm" else "cold", count, visible, extra, wrong, @as(f64, @floatFromInt(solution.cpu_ns)) / std.time.ns_per_ms, solution.visits, solution.reads, @as(f64, @floatFromInt(sizes[0])) / (1024 * 1024), @as(f64, @floatFromInt(sizes[1])) / (1024 * 1024), @as(f64, @floatFromInt(sizes[2])) / (1024 * 1024) });
         try output.flush();

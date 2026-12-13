@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
     packets.addImport("protocols", protocols);
     const occlusion = b.dependency("occlusion", .{ .target = target, .optimize = optimize }).module("occlusion");
     const root = b.createModule(.{ .root_source_file = b.path("src/visibility_bench.zig"), .target = target, .optimize = optimize });
-    inline for (.{ "chunks", "game_data", "lighting", "metrics", "minecraft_java", "records", "sessions", "storage", "terrain", "worlds" }) |name|
+    inline for (.{ "chunks", "game_data", "lighting", "metrics", "records", "sessions", "storage", "terrain", "worlds" }) |name|
         root.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     root.addImport("minecraft_packets", packets);
     root.addImport("occlusion", occlusion);

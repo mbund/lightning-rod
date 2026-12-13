@@ -4,7 +4,6 @@ const metrics = @import("metrics");
 const std = @import("std");
 const section_views = @import("lighting").section_views;
 const deflate = @import("deflate");
-const builtin = @import("builtin");
 const chunks = @import("chunks");
 const delivery_cache = @import("delivery_cache.zig");
 const protocol_set = @import("minecraft_packets").protocols;
@@ -92,11 +91,6 @@ pub const Workspace = struct {
             self.baked = null;
         }
 
-        fn paletteState(self: *const Summary, rank: usize) u16 {
-            assert(rank < self.state.palette_len);
-            return if (self.baked) |section| section.state(rank) else self.palette[rank];
-        }
-
         /// Baked sections store packed heights, so they decode into the caller's buffer.
         fn heightValues(self: *const Summary, buffer: *[256]u8) *const [256]u8 {
             const section = self.baked orelse return &self.heights;
@@ -161,7 +155,7 @@ pub const Workspace = struct {
         var codecs: [protocol_set.implementations.len]delivery_cache.Codec = undefined;
         inline for (protocol_set.implementations, &codecs) |Version, *codec| codec.* = .{
             .number = Version.protocol_number,
-            .fluids = comptime switch (sessions.packet_api.select(Version, write)) {
+            .fluids = comptime switch (sessions.packet_api.select(Version, write_delivery)) {
                 0 => false,
                 // 26.3 writes its light masks apart, which no cached frame holds.
                 1, 2 => true,
@@ -208,26 +202,6 @@ pub const Workspace = struct {
             return entry;
         };
         return error.UnsupportedProtocol;
-    }
-
-    pub fn prepare(self: *Workspace, chunk: Chunk) !Prepared {
-        assert(chunk.workspace == self);
-        if (chunk.sections == .baked) {
-            const value = chunk.sections.baked;
-            var selected = chunk.disclosure & ~value.view.header.uniform & ((@as(u32, 1) << @intCast(value.view.header.count)) - 1);
-            while (selected != 0) : (selected &= selected - 1) assert(value.view.terrain[@ctz(selected)] != null);
-        }
-        self.baked = if (chunk.sections == .baked) chunk.sections.baked.view else null;
-        // Baked frames reach one workspace from more than one place, and no number those
-        // places keep is unique between them. The preparation that reads a frame is, and
-        // it is taken first so that one which fails is never reused.
-        assert(self.preparation < std.math.maxInt(u64));
-        self.preparation += 1;
-        self.baked_generation = self.preparation;
-        const sections = self.representation(chunk);
-        assert(chunk.light.count == sections.len + 2);
-        try self.prepareSections(sections);
-        return .{ .chunk = chunk, .sections = sections, .maximum_size = self.maximumSize(chunk, sections.len), .preparation = self.preparation };
     }
 
     /// Startup only: the store block entity data is read from as columns are prepared. Without one,
@@ -1037,8 +1011,6 @@ pub const Delivery = struct {
     }
 };
 
-pub const write = .{ writeLegacy, writeFluidCount, writeByteMasks };
-
 fn deliverySpace(cache: *const delivery_cache.Workspace) error{ DeliveryDeferred, DeliveryRecordTooLarge } {
     return if (cache.used == 0) error.DeliveryRecordTooLarge else error.DeliveryDeferred;
 }
@@ -1248,286 +1220,6 @@ fn writeUniformBlock(writer: *std.Io.Writer, registry: packets.Registry, state: 
     try varint(writer, try registry.blockState(state));
 }
 
-fn writeLegacy(packet: wire_1_21_5.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
-    return encode(packet._cursor, registry, prepared, protocol, false, .longs);
-}
-
-fn writeFluidCount(packet: wire_26_1.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
-    return encode(packet._cursor, registry, prepared, protocol, true, .longs);
-}
-
-fn writeByteMasks(packet: wire_26_3.play.toClient.packet_level_chunk_with_light.Writer, registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol) ![]u8 {
-    return encode(packet._cursor, registry, prepared, protocol, true, .bytes);
-}
-
-// The schema exposes chunkData as opaque bytes, so section encoding must handle the 26.1 fluid count.
-fn encode(cursor: support.cursor.State(.write), registry: packets.Registry, prepared: *const Prepared, protocol: *const sessions.Protocol, comptime write_fluid_count: bool, comptime masks: lighting.Masks) ![]u8 {
-    const chunk = prepared.chunk;
-    assert(chunk.workspace.preparation == prepared.preparation);
-    const x = chunk.x;
-    const z = chunk.z;
-    const sections = prepared.sections;
-    assert(chunk.light.count == sections.len + 2);
-    // Retention must describe the final disclosure encoded below.
-    assert((chunk.light.retained[0] | chunk.light.retained[1]) == 0 or
-        chunk.light.disclosure & ~chunk.disclosure & ((@as(u32, 1) << @intCast(sections.len)) - 1) == 0);
-    const biome = chunk.biome;
-    if (biome < 0 or biome >= game_data.registry.biome_names.len) return error.UnsupportedBiome;
-    const mapping = try chunk.workspace.mapping(protocol);
-    const wire_biome = try mapping.biome(protocol, @intCast(biome));
-    const output = cursor.buffer;
-    var plain: std.Io.Writer = .fixed(output);
-    plain.end = output.len - cursor.rest.len;
-    const writer = &plain;
-    try writer.writeInt(i32, x, .big);
-    try writer.writeInt(i32, z, .big);
-    const workspace = chunk.workspace;
-    const column = workspace.prepareColumn(sections);
-    try varint(writer, chunks.Prepared.Heightmap.kinds.len);
-    try writeHeightmaps(writer, sections.len, column.heightmap[0..column.heightmap_bytes]);
-
-    const length_offset = writer.end;
-    try writer.splatByteAll(0, 3);
-    const data_start = writer.end;
-    const palette_indices = &workspace.palette_indices;
-
-    var section_cursor: usize = 0;
-    while (section_cursor < sections.len) : (section_cursor += 1) {
-        const snapshot = &sections[section_cursor];
-        const summary = workspace.summaryAt(section_cursor);
-        const section: section_views.Section.View = if (summary.baked != null) .unavailable else snapshot.view;
-        const count = summary.state.count;
-        const fluid_count = summary.state.fluid_count;
-        const palette_len: usize = summary.state.palette_len;
-        const palette = &summary.palette;
-        const direct = summary.state.direct;
-        if (section == .uniform) {
-            const uniform_biome: ?u16 = if (snapshot.biomes) |values| if (values == .constant) values.constant else null else @intCast(biome);
-            if (uniform_biome) |value| {
-                var end = section_cursor + 1;
-                while (end < sections.len) : (end += 1) {
-                    const next = sections[end];
-                    if (next.view != .uniform or next.view.uniform != section.uniform) break;
-                    const next_biome: ?u16 = if (next.biomes) |values| if (values == .constant) values.constant else null else @intCast(biome);
-                    if (next_biome == null or next_biome.? != value) break;
-                }
-                if (end - section_cursor > 1) {
-                    var bytes: [16]u8 = undefined;
-                    var uniform: std.Io.Writer = .fixed(&bytes);
-                    try uniform.writeInt(u16, count, .big);
-                    if (write_fluid_count) try uniform.writeInt(u16, fluid_count, .big);
-                    try uniform.writeByte(0);
-                    try varint(&uniform, try registry.blockState(section.uniform));
-                    try uniform.writeByte(0);
-                    try varint(&uniform, try mapping.biome(protocol, value));
-                    try writer.splatBytesAll(uniform.buffered(), end - section_cursor);
-                    section_cursor = end - 1;
-                    continue;
-                }
-            }
-        }
-        const indexed = !direct and section != .unavailable and section != .uniform and !(section == .encoded and section.encoded.paletteCount() == palette_len);
-        if (indexed) for (palette[0..palette_len], 0..) |state, index| {
-            palette_indices[state] = @intCast(index);
-        };
-        defer if (indexed) {
-            for (palette[0..palette_len]) |state| palette_indices[state] = std.math.maxInt(u16);
-        };
-
-        try writer.writeInt(u16, count, .big);
-        if (write_fluid_count) try writer.writeInt(u16, fluid_count, .big);
-
-        if (palette_len == 1 and !direct) {
-            try writer.writeByte(0);
-            try varint(writer, try registry.blockState(section.get(0)));
-        } else {
-            const bits: u8 = if (direct) registry.block_state_bits else @intCast(@max(4, std.math.log2_int_ceil(usize, palette_len)));
-            try writer.writeByte(bits);
-
-            if (!direct) {
-                try varint(writer, @intCast(palette_len));
-
-                const bytes = try writer.writableSliceGreedy(palette_len * 5);
-                var used: usize = 0;
-                for (0..palette_len) |rank| {
-                    var number: u32 = @bitCast(try registry.blockState(summary.paletteState(rank)));
-                    while (number >= 128) : (number >>= 7) {
-                        bytes[used] = @as(u8, @truncate(number & 127)) | 128;
-                        used += 1;
-                    }
-                    bytes[used] = @intCast(number);
-                    used += 1;
-                }
-                writer.advance(used);
-            }
-
-            if (section == .unavailable) {
-                const baked = summary.baked.?.*;
-                if (!direct) {
-                    assert(bits == baked.bits);
-                    const destination = try writer.writableSlice(baked.words.decoded);
-                    _ = try workspace.word_decoder.decode(baked.words, destination);
-                } else {
-                    _ = try workspace.word_decoder.decode(baked.words, &workspace.direct_words);
-                    const per_word: usize = 64 / bits;
-                    for (0..(4096 + per_word - 1) / per_word) |word| {
-                        var value: u64 = 0;
-                        for (0..per_word) |lane| {
-                            const cell = word * per_word + lane;
-                            if (cell >= 4096) break;
-                            const state = std.mem.readInt(u16, workspace.direct_words[cell * 2 ..][0..2], .big);
-                            value |= @as(u64, @intCast(try registry.blockState(state))) << @intCast(lane * bits);
-                        }
-                        try writer.writeInt(u64, value, .big);
-                    }
-                }
-            } else if (section == .encoded and !direct and section.encoded.paletteCount() == palette_len) {
-                switch (bits) {
-                    inline 4, 5, 6, 7, 8 => |width| try writePacked(writer, section.encoded, width),
-                    else => unreachable,
-                }
-            } else if (bits == 4 and !direct) {
-                try writePaletted4(writer, section, palette_indices, @intCast(palette_len));
-            } else {
-                const per_word: usize = 64 / bits;
-                for (0..(4096 + per_word - 1) / per_word) |word| {
-                    var value: u64 = 0;
-
-                    for (0..per_word) |i| {
-                        const index = word * per_word + i;
-
-                        if (index < 4096) {
-                            const state = section.get(@intCast(index));
-                            const encoded: u32 = if (direct) @intCast(try registry.blockState(state)) else palette_indices[state];
-                            assert(direct or encoded < palette_len);
-                            value |= @as(u64, encoded) << @intCast(i * bits);
-                        }
-                    }
-
-                    try writer.writeInt(u64, value, .big);
-                }
-            }
-        }
-
-        if (snapshot.biomes) |values| {
-            try writeBiomes(writer, values, protocol, mapping, workspace);
-        } else {
-            try writer.writeByte(0);
-            try varint(writer, wire_biome);
-        }
-    }
-
-    const length: u32 = @intCast(writer.end - data_start);
-    var length_bytes: [3]u8 = undefined;
-    length_bytes[0] = @as(u8, @truncate(length & 127)) | 128;
-    length_bytes[1] = @as(u8, @truncate((length >> 7) & 127)) | 128;
-    length_bytes[2] = @intCast(length >> 14);
-    @memcpy(output[length_offset..][0..3], &length_bytes);
-    // Only those whose type the client's release has.
-    var entities: usize = 0;
-    for (sections, 0..) |section, section_index| {
-        const summary = workspace.summaryAt(section_index);
-        if (summary.state.block_entities == 0) continue;
-        if (summary.baked) |baked| {
-            for (0..baked.entities.len / 4) |entity| {
-                const state = std.mem.readInt(u16, baked.entities[entity * 4 + 2 ..][0..2], .little);
-                const name = workspace.blocks.entityName(state) orelse return error.UnsupportedBlockEntity;
-                entities += @intFromBool(blockEntityType(protocol, name) != null);
-            }
-            continue;
-        }
-        for (summary.entities, 0..) |word, at| {
-            var remaining = word;
-            while (remaining != 0) {
-                const index = at * 64 + @ctz(remaining);
-                remaining &= remaining - 1;
-                entities += @intFromBool(blockEntityType(protocol, workspace.blocks.entityName(section.view.get(@intCast(index))).?) != null);
-            }
-        }
-    }
-    try varint(writer, @intCast(entities));
-    for (sections, 0..) |section, section_index| {
-        const summary = workspace.summaryAt(section_index);
-        if (summary.state.block_entities == 0) continue;
-        if (summary.baked) |baked| {
-            for (0..baked.entities.len / 4) |entity| {
-                const index = std.mem.readInt(u16, baked.entities[entity * 4 ..][0..2], .little);
-                const state = std.mem.readInt(u16, baked.entities[entity * 4 + 2 ..][0..2], .little);
-                const name = workspace.blocks.entityName(state) orelse return error.UnsupportedBlockEntity;
-                const kind = blockEntityType(protocol, name) orelse continue;
-                try writer.writeByte(@intCast(((index % 16) << 4) | ((index / 16) % 16)));
-                try writer.writeInt(i16, @intCast((chunk.minimum_section + @as(i32, @intCast(section_index))) * 16 + @as(i32, @intCast(index / 256))), .big);
-                try varint(writer, kind);
-                try writer.writeAll(&.{ 10, 0 });
-            }
-            continue;
-        }
-        for (workspace.summaryAt(section_index).entities, 0..) |word, at| {
-            var remaining = word;
-            while (remaining != 0) {
-                const index = at * 64 + @ctz(remaining);
-                remaining &= remaining - 1;
-                const name = workspace.blocks.entityName(section.view.get(@intCast(index))).?;
-                const kind = blockEntityType(protocol, name) orelse continue;
-                try writer.writeByte(@intCast(((index % 16) << 4) | ((index / 16) % 16)));
-                try writer.writeInt(i16, @intCast((chunk.minimum_section + @as(i32, @intCast(section_index))) * 16 + @as(i32, @intCast(index / 256))), .big);
-                try varint(writer, kind);
-                try writer.writeAll(&.{ 10, 0 });
-            }
-        }
-    }
-    var light = chunk.light;
-    light.disclosure &= chunk.disclosure;
-    try light.write(writer, masks);
-    assert(writer.end <= prepared.maximum_size);
-    return output[0..writer.end];
-}
-
-fn writePaletted4(writer: *std.Io.Writer, view: section_views.Section.View, palette: *const [1 << game_data.registry.block_state_bits]u16, count: u16) !void {
-    assert(count >= 2 and count <= 16);
-    const output = try writer.writableSlice(256 * 8);
-    for (0..256) |row| {
-        const states = view.row(@intCast(row));
-        var ranks: @Vector(16, u16) = undefined;
-        inline for (0..16) |lane| ranks[lane] = palette[states[lane]];
-        assert(@reduce(.Max, ranks) < count);
-        var word: u64 = 0;
-        inline for (0..16) |lane| word |= @as(u64, ranks[lane]) << (4 * lane);
-        std.mem.writeInt(u64, output[row * 8 ..][0..8], word, .big);
-    }
-}
-
-fn writePacked(writer: *std.Io.Writer, view: chunks.encoding.Packed, comptime bits: u8) !void {
-    if (bits == 4) {
-        const output = try writer.writableSlice(2048);
-        for (0..64) |group| {
-            const words: @Vector(4, u64) = view.nibbles(@intCast(group));
-            const wire_words = if (builtin.cpu.arch.endian() == .little) @byteSwap(words) else words;
-            @memcpy(output[group * 32 ..][0..32], std.mem.asBytes(&wire_words));
-        }
-        return;
-    }
-    const per_word: usize = 64 / bits;
-    const count = (4096 + per_word - 1) / per_word;
-    const output = try writer.writableSlice(count * 8);
-    var row: usize = 128;
-    var ranks: [32]u16 = undefined;
-    for (0..count) |word| {
-        var value: u64 = 0;
-        inline for (0..per_word) |lane| {
-            const index = word * per_word + lane;
-            if (index < 4096) {
-                if (index / ranks.len != row) {
-                    row = index / ranks.len;
-                    ranks = view.ranks(@intCast(row));
-                }
-                value |= @as(u64, ranks[index % ranks.len]) << (lane * bits);
-            }
-        }
-        std.mem.writeInt(u64, output[word * 8 ..][0..8], value, .big);
-    }
-}
-
 fn varint(writer: *std.Io.Writer, value: i32) !void {
     var number: u32 = @bitCast(value);
 
@@ -1551,60 +1243,6 @@ fn testBlocks(allocator: std.mem.Allocator) !*BlockProperties {
     const blocks = try allocator.create(BlockProperties);
     blocks.* = .init(.{ .states = light, .faces = 1, .occlusion = &.{0} }, entities, try allocator.dupe(BlockProperties.EntityType, &.{ .{ .name = "minecraft:chest" }, .{ .name = "minecraft:furnace" } }));
     return blocks;
-}
-
-test "stored bitplanes produce protocol words without changing block states" {
-    var raw: [chunks.encoding.maximum_decoded_bytes]u8 = undefined;
-    var storage_bytes: [chunks.encoding.maximum_decoded_bytes]u8 = undefined;
-    var actual: [8192]u8 = undefined;
-    raw[0] = 1;
-    inline for (.{ 4, 5, 6, 7, 8 }) |bits| {
-        for ([_]usize{ (@as(usize, 1) << (bits - 1)) + 1, @as(usize, 1) << bits }) |count| {
-            for (0..4096) |index| std.mem.writeInt(u16, raw[1 + index * 2 ..][0..2], @intCast((index * 31 + index / 19) % count), .little);
-            const bytes = try chunks.encoding.encode(raw[0..chunks.encoding.dense_block_bytes], &storage_bytes);
-            const view = try chunks.encoding.Packed.init(bytes);
-            var writer: std.Io.Writer = .fixed(&actual);
-            try writePacked(&writer, view, bits);
-            const per_word = 64 / bits;
-            for (0..4096) |index| {
-                const word = std.mem.readInt(u64, actual[index / per_word * 8 ..][0..8], .big);
-                const rank = (word >> @intCast(index % per_word * bits)) & ((@as(u64, 1) << bits) - 1);
-                try std.testing.expectEqual(view.get(@intCast(index)), view.state(@intCast(rank)));
-            }
-        }
-    }
-}
-
-test "four bit packet words match scalar encoding for every section layout" {
-    const dense = try std.testing.allocator.alloc(u16, 4096);
-    defer std.testing.allocator.free(dense);
-    const strided = try std.testing.allocator.alloc(u16, 16 * section_views.side * section_views.side);
-    defer std.testing.allocator.free(strided);
-    const palette = try std.testing.allocator.create([1 << game_data.registry.block_state_bits]u16);
-    defer std.testing.allocator.destroy(palette);
-    @memset(palette, std.math.maxInt(u16));
-    var chunk: [8193]u8 = undefined;
-    chunk[0] = 1;
-    var actual: [2048]u8 = undefined;
-    var expected: [2048]u8 = undefined;
-    for ([_]u16{ 2, 3, 8, 16 }) |count| {
-        for (0..count) |rank| palette[200 + rank * 17] = count - 1 - @as(u16, @intCast(rank));
-        for (dense, 0..) |*value, index| {
-            value.* = @intCast(200 + ((index * 331 + index / 17) % count) * 17);
-            strided[index / 256 * section_views.side * section_views.side + index / 16 % 16 * section_views.side + index % 16] = value.*;
-            std.mem.writeInt(u16, chunk[1 + index * 2 ..][0..2], value.*, .little);
-        }
-        for ([_]section_views.Section.View{ .{ .dense = dense[0..4096] }, .{ .rows = strided }, .{ .chunk = .{ .dense = chunk[1..] } }, .{ .uniform = 200 } }) |view| {
-            for (0..256) |word| {
-                var encoded: u64 = 0;
-                for (0..16) |lane| encoded |= @as(u64, palette[view.get(@intCast(word * 16 + lane))]) << @intCast(lane * 4);
-                std.mem.writeInt(u64, expected[word * 8 ..][0..8], encoded, .big);
-            }
-            var writer: std.Io.Writer = .fixed(&actual);
-            try writePaletted4(&writer, view, palette, count);
-            try std.testing.expectEqualSlices(u8, &expected, writer.buffered());
-        }
-    }
 }
 
 test "biome padding preserves edges corners and vertical variation against exhaustive cell distances" {
@@ -1801,6 +1439,12 @@ test "baked frames from different places keep their own section summaries in one
         .{ .name = "minecraft:worldgen/biome", .entries = &.{"minecraft:plains"} },
         .{ .name = "minecraft:block_entity_type", .entries = &.{ "minecraft:chest", "minecraft:furnace" } },
     } };
+    const cache = try delivery_cache.Workspace.init(allocator);
+    var catalog: delivery_cache.Catalog = try .init(allocator, &.{protocol}, &.{.{ .number = 0, .fluids = false, .registry = registry }});
+    _ = try cache.begin(&catalog, &.{.{ .column = .{ .world = 0, .x = -17, .z = 33 }, .protocol = 0 }});
+    defer cache.cancel();
+    var inflater = try deflate.Decoder.init(allocator);
+    defer inflater.deinit();
     const biome: u16 = @intCast(game_data.registry.biomeId("minecraft:plains").?);
     const biomes: [64]u16 = @splat(biome);
     var codecs: [2]chunks.Light.Workspace = undefined;
@@ -1819,15 +1463,15 @@ test "baked frames from different places keep their own section summaries in one
         }
         view.* = try codec.decode(try codec.finish());
     }
-    const actual = try allocator.alloc(u8, 1 << 20);
-    const expected = try allocator.alloc(u8, actual.len);
+    var buffers: [4][]u8 = undefined;
+    for (&buffers) |*buffer| buffer.* = try allocator.alloc(u8, 1 << 20);
     // One frame arrives from a cold record and the next with the light of a delivery. What
     // the workspace learned about the first must not stand for the second.
     for (&views) |*view| {
         var chunk: Chunk = .{ .x = -17, .z = 33, .sections = .{ .baked = .{ .view = view } }, .biome = biome, .minimum_section = 0, .workspace = workspace, .light = .{ .source = .{ .stored = view }, .count = 3, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 1 }, .disclosure = 1, .biome_disclosure = 1 };
-        const shared = try encode(.init(actual), registry, &(try workspace.prepare(chunk)), &protocol, false, .longs);
+        const shared = try inflater.decode(try encodeDelivery(.init(buffers[0]), registry, &(try workspace.prepareDelivery(cache, chunk)), &protocol, false, .longs), buffers[1]);
         chunk.workspace = try Workspace.init(allocator, 1 << 20, &.{.{ .number = 0 }}, try testBlocks(allocator));
-        const alone = try encode(.init(expected), registry, &(try chunk.workspace.prepare(chunk)), &protocol, false, .longs);
+        const alone = try inflater.decode(try encodeDelivery(.init(buffers[2]), registry, &(try chunk.workspace.prepareDelivery(cache, chunk)), &protocol, false, .longs), buffers[3]);
         try std.testing.expectEqualSlices(u8, alone, shared);
     }
 }
@@ -1845,44 +1489,44 @@ test "uniform section runs preserve biomes counts and every wire layout" {
     const materials = [_]u16{ game_data.registry.block_air_default_state, game_data.registry.block_stone_default_state, game_data.registry.block_water_default_state };
     var column = try chunks.Light.Workspace.init(allocator);
     defer column.deinit();
-    const expected_bytes = try allocator.alloc(u8, 1 << 20);
-    const actual_bytes = try allocator.alloc(u8, expected_bytes.len);
-    var cells: [section_views.maximum_sections][64]u16 = undefined;
-    var sections: [section_views.maximum_sections]section_views.Section = undefined;
-    for ([_]usize{ 1, 2, 3, 8, section_views.maximum_sections }) |run| {
-        var header: chunks.Light.Header = .{ .rules = @splat(0), .minimum = -4, .count = sections.len, .skylight = false, .coverage = (1 << sections.len) - 1, .revisions = @splat(0), .biomes = @splat(0), .uniform = (1 << sections.len) - 1 };
-        for (&sections, &cells, 0..) |*section, *values, index| {
-            const state = materials[index / run % materials.len];
-            values.* = @splat(biomes[index / (run + 1) % biomes.len]);
-            section.* = .{ .stamp = .{ .constant = state }, .view = .{ .uniform = state }, .biomes = .{ .values = values } };
-            header.states[index] = state;
-        }
+    const cache = try delivery_cache.Workspace.init(allocator);
+    var catalog: delivery_cache.Catalog = try .init(allocator, &.{protocol}, &.{.{ .number = 0, .fluids = false, .registry = registry }});
+    _ = try cache.begin(&catalog, &.{.{ .column = .{ .world = 0, .x = -33, .z = 17 }, .protocol = 0 }});
+    defer cache.cancel();
+    var inflater = try deflate.Decoder.init(allocator);
+    defer inflater.deinit();
+    const wire = try allocator.alloc(u8, 1 << 20);
+    const inflated = try allocator.alloc(u8, wire.len);
+    const decoded = try allocator.create(Decoded);
+    const count = section_views.maximum_sections;
+    for ([_]usize{ 1, 2, 3, 8, count }) |run| {
+        var header: chunks.Light.Header = .{ .rules = @splat(0), .minimum = -4, .count = count, .skylight = false, .coverage = (1 << count) - 1, .revisions = @splat(0), .biomes = .{ 0, 0, 0, 0, (1 << count) - 1, 0, 0, 0, 0 }, .uniform = (1 << count) - 1 };
+        for (0..count) |index| header.states[index] = materials[index / run % materials.len];
         column.begin(header);
+        for (0..count) |index| column.biome(&@as([64]u16, @splat(biomes[index / (run + 1) % biomes.len])));
         var heights: [256]u16 = @splat(0);
-        for (sections, 0..) |section, index| {
+        for (header.states[0..count], 0..) |state, index| {
             _ = column.terrainSection();
-            column.commitUniformTerrain(section.view.uniform);
-            if (!isAir(section.view.uniform)) @memset(&heights, @intCast((index + 1) * 16));
+            column.commitUniformTerrain(state);
+            if (!isAir(state)) @memset(&heights, @intCast((index + 1) * 16));
         }
         try column.heightmap(&heights);
-        for (0..2 * (sections.len + 2)) |_| {
+        for (0..2 * (count + 2)) |_| {
             @memset(column.section(), 0);
             try column.commitSection();
         }
         const view = try column.decode(try column.finish());
-        var chunk: Chunk = .{ .x = -33, .z = 17, .sections = .{ .baked = .{ .view = &view } }, .biome = biomes[0], .minimum_section = -4, .workspace = workspace, .light = .{ .source = .{ .stored = &view }, .count = sections.len + 2, .masks = .{ 0, 0 }, .coverage = header.coverage } };
-        inline for (.{ false, true }) |fluids| for ([_]u16{ 0, game_data.registry.block_stone_default_state }) |cover| for ([_]u32{ header.coverage, 0, 1, 1 << (sections.len - 1), 0x555555 }) |disclosure| {
+        var chunk: Chunk = .{ .x = -33, .z = 17, .sections = .{ .baked = .{ .view = &view } }, .biome = biomes[0], .minimum_section = -4, .workspace = workspace, .light = .{ .source = .{ .stored = &view }, .count = count + 2, .masks = .{ 0, 0 }, .coverage = header.coverage } };
+        inline for (.{ false, true }) |fluids| for ([_]u16{ 0, game_data.registry.block_stone_default_state }) |cover| for ([_]u32{ header.coverage, 0, 1, 1 << (count - 1), 0x555555 }) |disclosure| {
             chunk.concealment = cover;
             chunk.disclosure = disclosure;
             chunk.biome_disclosure = disclosure;
-            for (&sections, &cells) |*section, *values| section.biomes = .{ .values = values };
-            const expected = try encode(.init(expected_bytes), registry, &(try workspace.prepare(chunk)), &protocol, fluids, .longs);
-            for (&sections, &cells) |*section, *values| section.biomes = .{ .constant = values[0] };
-            const actual = try encode(.init(actual_bytes), registry, &(try workspace.prepare(chunk)), &protocol, fluids, .longs);
-            try std.testing.expectEqualSlices(u8, expected, actual);
-            if (run == sections.len) for (&sections) |*section| {
-                section.biomes = null;
-            };
+            try decoded.decode(try inflater.decode(try encodeDelivery(.init(wire), registry, &(try workspace.prepareDelivery(cache, chunk)), &protocol, fluids, .longs), inflated), count, fluids, .longs);
+            try decoded.expectFrame(&view, &.{}, disclosure, cover, registry, null);
+            for (decoded.biomes[0..count], 0..) |cells, index| {
+                if (disclosure & (@as(u32, 1) << @intCast(index)) == 0) continue;
+                for (cells) |value| try std.testing.expectEqual(@as(u32, @intCast(index / (run + 1) % biomes.len)), value);
+            }
         };
     }
 }
@@ -1917,22 +1561,6 @@ test "section summaries invalidate on edits and slot reuse and recover after err
     try std.testing.expectEqual(@as(u16, 1), workspace.summaries[0].state.count);
     try std.testing.expectEqual(@as(u8, 16), workspace.summaries[0].heights[255]);
     try std.testing.expectEqual(@as(u16, 2), workspace.summaries[0].state.palette_len);
-    var states: [258]i32 = undefined;
-    for (&states, 0..) |*state, i| state.* = @intCast(i);
-    const registry: packets.Registry = .{
-        .entities = &.{},
-        .items = &.{},
-        .blocks = &.{},
-        .block_states = &states,
-        .block_state_bits = game_data.registry.block_state_bits,
-        .sounds = &.{},
-        .effects = &.{},
-        .attributes = &.{},
-    };
-    const protocol: sessions.Protocol = .{
-        .number = 0,
-        .registries = &.{.{ .name = "minecraft:worldgen/biome", .entries = &.{"minecraft:plains"} }},
-    };
     var column: Chunk = .{
         .x = 0,
         .z = 0,
@@ -1942,18 +1570,6 @@ test "section summaries invalidate on edits and slot reuse and recover after err
         .workspace = workspace,
         .light = snapshot.data(),
     };
-    var short: [640]u8 = undefined;
-    try std.testing.expectError(error.WriteFailed, encode(.init(&short), registry, &(try column.workspace.prepare(column)), &protocol, true, .longs));
-    for (workspace.palette_indices) |index| try std.testing.expectEqual(std.math.maxInt(u16), index);
-    var reused: [32 * 1024]u8 = undefined;
-    var fresh: [32 * 1024]u8 = undefined;
-    inline for (.{ false, true }) |fluid_count| {
-        column.workspace = workspace;
-        const actual = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, fluid_count, .longs);
-        column.workspace = try Workspace.init(arena.allocator(), 1 << 20, &.{.{ .number = 0 }}, try testBlocks(arena.allocator()));
-        const expected = try encode(.init(&fresh), registry, &(try column.workspace.prepare(column)), &protocol, fluid_count, .longs);
-        try std.testing.expectEqualSlices(u8, expected, actual);
-    }
     const revision = workspace.summaries[0].state.stamp;
     try workspace.prepareSections(snapshot.sections());
     try std.testing.expectEqual(revision, workspace.summaries[0].state.stamp);
@@ -1996,37 +1612,12 @@ test "section summaries invalidate on edits and slot reuse and recover after err
     column.workspace = workspace;
     column.disclosure = 0;
     column.concealment = 1;
-    const concealed = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, true, .longs);
-    var reader = std.Io.Reader.fixed(concealed);
-    _ = try reader.take(8);
-    try std.testing.expectEqual(@as(u32, 2), try readVarint(&reader));
-    for (0..2) |_| {
-        _ = try readVarint(&reader);
-        try std.testing.expectEqual(@as(u32, 22), try readVarint(&reader));
-        _ = try reader.take(22 * 8);
-    }
-    _ = try readVarint(&reader);
-    try std.testing.expectEqual(@as(u16, 4096), try reader.takeInt(u16, .big));
-    try std.testing.expectEqual(@as(u16, 0), try reader.takeInt(u16, .big));
-    try std.testing.expectEqual(@as(u8, 0), try reader.takeByte());
-    try std.testing.expectEqual(@as(u32, 1), try readVarint(&reader));
-    try std.testing.expectEqual(@as(u8, 0), try reader.takeByte());
-    _ = try readVarint(&reader);
-    try std.testing.expectEqual(@as(u32, 0), try readVarint(&reader));
-    for (0..2) |_| {
-        try std.testing.expectEqual(@as(u32, 1), try readVarint(&reader));
-        try std.testing.expectEqual(@as(u64, 0), (try reader.takeInt(u64, .big)) & 2);
-    }
+    try workspace.prepareSections(workspace.representation(column));
     try std.testing.expectEqual(@as(u16, 0), workspace.summaryAt(0).state.block_entities);
     column.disclosure = 1;
     const revealed = workspace.representation(column);
     try workspace.prepareSections(revealed);
     try std.testing.expectEqual(@as(u16, 4096), workspace.summaryAt(0).state.block_entities);
-    concealed_sections[0].view = .{ .uniform = 1 };
-    concealed_sections[0].stamp.revision += 1;
-    column.light.coverage = 0;
-    column.light.disclosure = 0;
-    _ = try encode(.init(&reused), registry, &(try column.workspace.prepare(column)), &protocol, true, .longs);
 }
 
 fn prepareSnapshot(snapshot: *lighting.Workspace, terrain: *chunks.Chunks, dimension: worlds.Worlds.Dimension, x: i32) !void {
