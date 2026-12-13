@@ -47,15 +47,9 @@ pub const BlockSynchronization = struct {
         life: u32 = 0,
         world: u32 = 0,
         pending: usize = 0,
-        /// Pending sections holding changes, which an acknowledgment follows, so the client
-        /// holds what its prediction became before it gives the prediction up. The rest only
-        /// disclose what was there all along, which nothing waits for.
-        changes: usize = 0,
-        sequence: i32 = -1,
         cursor: usize = 0,
         pending_bits: []u64 = &.{},
         full_bits: []u64 = &.{},
-        change_bits: []u64 = &.{},
         nonempty: std.DynamicBitSetUnmanaged = .{},
         /// The sections within reach when they were last gone through.
         near_reach: Streaming.Reach = .{ .min = @splat(0), .max = @splat(0) },
@@ -66,14 +60,10 @@ pub const BlockSynchronization = struct {
 
         const Selection = struct { bit: ?usize = null, examined: usize = 0 };
 
-        /// Queues the sections of `bits` in `word`, as changes or as disclosures.
-        fn queue(self: *Observer, word: usize, bits: u64, change: bool) void {
+        /// Queues the sections of `bits` in `word`.
+        fn queue(self: *Observer, word: usize, bits: u64) void {
             self.pending += @popCount(bits & ~self.pending_bits[word]);
             self.pending_bits[word] |= bits;
-            if (change) {
-                self.changes += @popCount(bits & ~self.change_bits[word]);
-                self.change_bits[word] |= bits;
-            }
             if (bits != 0) self.nonempty.set(word);
         }
 
@@ -86,10 +76,6 @@ pub const BlockSynchronization = struct {
             if (self.pending_bits[word] == 0) self.nonempty.unset(word);
             self.full_bits[word] &= ~flag;
             self.pending -= 1;
-            if (self.change_bits[word] & flag != 0) {
-                self.change_bits[word] &= ~flag;
-                self.changes -= 1;
-            }
         }
 
         fn select(self: *const Observer, excluded: []const usize) Selection {
@@ -130,7 +116,6 @@ pub const BlockSynchronization = struct {
 
     const Changes = struct {
         const State = struct { generation: u32 = 0, life: u32 = 0, world: u32 = 0 };
-        const Acknowledgment = struct { state: State, sequence: i32 };
         entries: []Delta,
         masks: [][64]u64,
         index: std.AutoHashMapUnmanaged(chunks.Section, usize),
@@ -140,8 +125,6 @@ pub const BlockSynchronization = struct {
         ticks: u64 = std.math.maxInt(u64),
         full_players: bit_sets.Matrix,
         full_states: []State,
-        acknowledgments: []Acknowledgment,
-        acknowledging: lightning_rod.system.IndexSet,
         full_bits: []u64,
         dirty_words: std.DynamicBitSetUnmanaged,
         words: usize,
@@ -157,14 +140,13 @@ pub const BlockSynchronization = struct {
             const full_bits = try allocator.alloc(u64, players * words);
             @memset(full_bits, 0);
             const dirty_words = try std.DynamicBitSetUnmanaged.initEmpty(allocator, full_bits.len);
-            return .{ .full_players = try bit_sets.Matrix.init(allocator, 1, players), .acknowledging = try lightning_rod.system.IndexSet.init(allocator, players), .entries = entries, .masks = masks, .index = index, .full_states = full_states, .acknowledgments = try allocator.alloc(Acknowledgment, players), .full_bits = full_bits, .dirty_words = dirty_words, .words = words };
+            return .{ .full_players = try bit_sets.Matrix.init(allocator, 1, players), .entries = entries, .masks = masks, .index = index, .full_states = full_states, .full_bits = full_bits, .dirty_words = dirty_words, .words = words };
         }
 
         fn clear(self: *Changes) void {
             if (self.count != 0) self.index.clearRetainingCapacity();
             self.count = 0;
             self.ticks = std.math.maxInt(u64);
-            self.acknowledging.clear();
             if (!self.full_players.row(0).view().any()) return;
             var dirty = self.dirty_words.iterator(.{});
             while (dirty.next()) |word| self.full_bits[word] = 0;
@@ -187,15 +169,6 @@ pub const BlockSynchronization = struct {
             self.count += 1;
             assert(self.index.count() == self.count);
             return true;
-        }
-
-        fn acknowledge(self: *Changes, player: usize, value: Acknowledgment) void {
-            assert(player < self.acknowledgments.len and value.state.generation != 0 and value.sequence >= 0);
-            const previous = &self.acknowledgments[player];
-            if (self.acknowledging.contains(player) and std.meta.eql(previous.state, value.state)) {
-                previous.sequence = @max(previous.sequence, value.sequence);
-            } else previous.* = value;
-            self.acknowledging.insert(player);
         }
 
         fn row(self: *Changes, player: usize, state: State) void {
@@ -240,7 +213,6 @@ pub const BlockSynchronization = struct {
                 self.full_bits[word] |= other.full_bits[word];
                 self.dirty_words.set(word);
             }
-            for (other.acknowledging.values()) |index| self.acknowledge(index, other.acknowledgments[index]);
         }
     };
     const Published = struct {
@@ -266,8 +238,6 @@ pub const BlockSynchronization = struct {
     observers: []Observer,
     pending: []u64,
     full: []u64,
-    /// Per observer, which pending sections hold changes, see `Observer.changes`.
-    changes: []u64,
     words: usize,
     side: i32,
     deltas: []CachedDelta,
@@ -281,8 +251,6 @@ pub const BlockSynchronization = struct {
     selections: bit_sets.Matrix,
     remaining: []usize,
     covered: []u8,
-    pending_acknowledgments: lightning_rod.system.IndexSet,
-    next_acknowledgment: usize = 0,
     next_delta: usize = 0,
     next_player: usize = 0,
     batch_limit: usize = 8,
@@ -311,7 +279,6 @@ pub const BlockSynchronization = struct {
         for (observers, deps.players.records) |*observer, player| observer.* = .{ .life = player.life, .nonempty = try .initEmpty(allocator, words) };
         const pending = try allocator.alloc(u64, words * observers.len);
         const full = try allocator.alloc(u64, pending.len);
-        const changes = try allocator.alloc(u64, pending.len);
         const deltas = try allocator.alloc(CachedDelta, config.delta_sections);
         for (deltas, 0..) |*delta, index| delta.* = .{ .next_free = if (index + 1 < deltas.len) index + 1 else null };
         var delta_index: std.AutoHashMapUnmanaged(chunks.Section, usize) = .empty;
@@ -327,7 +294,6 @@ pub const BlockSynchronization = struct {
         self.* = .{
             .io = io,
             .selections = try bit_sets.Matrix.init(allocator, 3, observers.len),
-            .pending_acknowledgments = try lightning_rod.system.IndexSet.init(allocator, observers.len),
             .remaining = try allocator.alloc(usize, observers.len),
             .covered = try allocator.alloc(u8, observers.len),
             .native_io = io,
@@ -347,7 +313,6 @@ pub const BlockSynchronization = struct {
             .observers = observers,
             .pending = pending,
             .full = full,
-            .changes = changes,
             .words = words,
             .side = side,
             .deltas = deltas,
@@ -365,12 +330,6 @@ pub const BlockSynchronization = struct {
 
     pub fn correct(self: *BlockSynchronization, world: u32, position: chunks.Position) void {
         changed(self, chunks.sectionAt(world, position), &.{.{ .index = chunks.localIndex(position), .state = 0 }}, &.{0});
-    }
-
-    pub fn acknowledge(self: *BlockSynchronization, player: *const Players.Player, sequence: i32) void {
-        if (sequence < 0) return;
-        const handle = player.handle.?;
-        self.staged.acknowledge(handle.index, .{ .state = .{ .generation = handle.generation, .life = player.life, .world = player.world }, .sequence = sequence });
     }
 
     fn changed(self: *BlockSynchronization, section: chunks.Section, edits: []const chunks.BlockEdit, _: []const u16) void {
@@ -510,7 +469,7 @@ pub const BlockSynchronization = struct {
         const bit = sectionBit(self.side, section);
         const word = bit / 64;
         const flag = @as(u64, 1) << @intCast(bit % 64);
-        observer.queue(word, flag, false);
+        observer.queue(word, flag);
         self.selections.row(0).insert(index);
     }
 
@@ -519,7 +478,7 @@ pub const BlockSynchronization = struct {
         assert(observer.generation != 0 and bit < self.words * 64);
         const word = bit / 64;
         const flag = @as(u64, 1) << @intCast(bit % 64);
-        observer.queue(word, flag, false);
+        observer.queue(word, flag);
         observer.full_bits[word] |= flag;
         self.selections.row(0).insert(index);
     }
@@ -546,7 +505,7 @@ pub const BlockSynchronization = struct {
             assert(player.world == section.world);
             // The tick sent it to this player, who held the column as far as it knew.
             if (told and self.deps.streaming.deliveredBy(index, .{ .x = section.x, .z = section.z }, ticks)) continue;
-            observer.queue(bit / 64, flag, true);
+            observer.queue(bit / 64, flag);
             self.selections.row(0).insert(index);
             interested = true;
         }
@@ -606,8 +565,8 @@ pub const BlockSynchronization = struct {
         defer published.mutex.unlock(self.native_io);
         // What the tick sent of these it sent to those its view, as of this many ticks, held.
         self.staged.ticks = self.deps.streaming.published.ticks;
-        var updated = self.staged.count != 0 or self.staged.full_players.row(0).view().any() or self.staged.acknowledging.count != 0;
-        if (published.changes.count == 0 and !published.changes.full_players.row(0).view().any() and published.changes.acknowledging.count == 0) {
+        var updated = self.staged.count != 0 or self.staged.full_players.row(0).view().any();
+        if (published.changes.count == 0 and !published.changes.full_players.row(0).view().any()) {
             std.mem.swap(Changes, &self.staged, &published.changes);
         } else {
             for (self.staged.entries[0..self.staged.count], self.staged.masks[0..self.staged.count]) |entry, *mask|
@@ -668,9 +627,8 @@ pub const BlockSynchronization = struct {
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         defer self.deps.sessions.retryBackground(self.epoch);
         const progressed = try self.sendBatch(io, self.batch_limit);
-        const acknowledged = try self.sendAcknowledgments();
-        if (progressed or acknowledged) self.changed_event.set(io);
-        return progressed or acknowledged;
+        if (progressed) self.changed_event.set(io);
+        return progressed;
     }
 
     fn sendBatch(self: *BlockSynchronization, _: std.Io, maximum_items: usize) !bool {
@@ -692,19 +650,11 @@ pub const BlockSynchronization = struct {
             if (observer.generation != handle.generation or observer.life != view.life or observer.world != view.world) self.resetObserver(index, handle.generation, view.life, view.world);
             const word = at % self.words;
             const bits = self.incoming.full_bits[at];
-            observer.queue(word, bits, true);
+            observer.queue(word, bits);
             observer.full_bits[word] |= bits;
             if (observer.pending != 0) self.selections.row(0).insert(index);
         }
         try self.requestNearSections();
-        for (self.incoming.acknowledging.values()) |index| {
-            const view = self.views[index];
-            const handle = view.handle orelse continue;
-            const acknowledgment = self.incoming.acknowledgments[index];
-            if (acknowledgment.state.generation != handle.generation or acknowledgment.state.life != view.life or acknowledgment.state.world != view.world) continue;
-            self.observers[index].sequence = @max(self.observers[index].sequence, acknowledgment.sequence);
-            self.pending_acknowledgments.insert(index);
-        }
         if (!self.selections.row(0).view().any()) return false;
         const service = self.deps.sessions;
         assert(maximum_items > 0 and maximum_items <= 8);
@@ -994,78 +944,16 @@ pub const BlockSynchronization = struct {
         return advanced;
     }
 
-    fn sendAcknowledgments(self: *BlockSynchronization) !bool {
-        const service = self.deps.sessions;
-        if (self.epoch != service.backgroundEpoch()) return false;
-        var indices: [8]usize = undefined;
-        var recipients: [8][1]sessions.Handle = undefined;
-        var count: usize = 0;
-        var remaining = self.pending_acknowledgments.count;
-        while (remaining != 0) {
-            remaining -= 1;
-            self.next_acknowledgment %= self.pending_acknowledgments.count;
-            const index = self.pending_acknowledgments.indices[self.next_acknowledgment];
-            const view = self.views[index];
-            const observer = &self.observers[index];
-            if (view.handle == null or !view.ready or observer.generation != view.handle.?.generation or observer.life != view.life or observer.world != view.world) {
-                self.pending_acknowledgments.remove(index);
-                observer.sequence = -1;
-                continue;
-            }
-            self.next_acknowledgment += 1;
-            assert(observer.sequence >= 0);
-            if (observer.changes != 0) continue;
-            indices[count] = index;
-            recipients[count] = .{view.handle.?};
-            count += 1;
-            if (count == indices.len) break;
-        }
-        if (count == 0) return false;
-        var output: [8]sessions.Service.Packet = undefined;
-        const capacities: [8]usize = @splat(16);
-        const reserved = service.reserveBatch(capacities[0..count], output[0..count]) catch |err| switch (err) {
-            error.Closed => return false,
-            else => return err,
-        };
-        defer for (output[0..reserved]) |*packet| packet.cancel();
-        var publications: [8]sessions.Service.Publication = undefined;
-        var accepted: [8]usize = undefined;
-        for (indices[0..reserved], output[0..reserved], 0..) |index, *packet, i| {
-            packet.epoch = self.epoch;
-            const bytes = try self.deps.packets.writePacket(writeAcknowledgment, self.views[index].protocol, packet.bytes, .{self.observers[index].sequence});
-            publications[i] = .{ .packet = packet, .length = bytes.len, .recipients = &recipients[i] };
-        }
-        service.publishManyReady(publications[0..reserved], accepted[0..reserved]);
-        var progressed = false;
-        for (indices[0..reserved], accepted[0..reserved]) |index, admitted| {
-            assert(admitted <= 1);
-            if (admitted == 0) continue;
-            assert(self.observers[index].changes == 0);
-            self.observers[index].sequence = -1;
-            self.pending_acknowledgments.remove(index);
-            progressed = true;
-        }
-        return progressed;
-    }
-
-    fn writeAcknowledgment(packet: wire_1_21_5.play.toClient.packet_block_changed_ack.Writer, sequence: i32) ![]u8 {
-        assert(sequence >= 0);
-        return (try packet.sequence(sequence)).finish();
-    }
-
     fn resetObserver(self: *BlockSynchronization, index: usize, generation: u32, life: u32, world: u32) void {
         self.selections.row(0).remove(index);
-        self.pending_acknowledgments.remove(index);
         const count = if (generation == 0) 0 else self.words;
         const pending = self.pending[index * self.words ..][0..count];
         const full = self.full[index * self.words ..][0..count];
-        const changes = self.changes[index * self.words ..][0..count];
         @memset(pending, 0);
         @memset(full, 0);
-        @memset(changes, 0);
         var nonempty = self.observers[index].nonempty;
         nonempty.unsetAll();
-        self.observers[index] = .{ .generation = generation, .life = life, .world = world, .pending_bits = pending, .full_bits = full, .change_bits = changes, .nonempty = nonempty };
+        self.observers[index] = .{ .generation = generation, .life = life, .world = world, .pending_bits = pending, .full_bits = full, .nonempty = nonempty };
     }
 
     /// After a section's update, what its recipients are sent of the block entities among the blocks
@@ -1148,53 +1036,24 @@ fn sectionBit(side: i32, section: chunks.Section) usize {
     return @as(usize, @intCast(@mod(section.z, side) * side + @mod(section.x, side))) * section_count + @as(usize, @intCast(section.y - section_minimum));
 }
 
-test "block acknowledgments coalesce within a player lifetime and discard aborted publications" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var changes = try BlockSynchronization.Changes.init(arena.allocator(), 1, 2, 1);
-    var following = try BlockSynchronization.Changes.init(arena.allocator(), 1, 2, 1);
-    const state: BlockSynchronization.Changes.State = .{ .generation = 1, .life = 2, .world = 3 };
-    changes.acknowledge(0, .{ .state = state, .sequence = 4 });
-    changes.acknowledge(0, .{ .state = state, .sequence = 2 });
-    try std.testing.expectEqual(@as(i32, 4), changes.acknowledgments[0].sequence);
-    following.acknowledge(0, .{ .state = state, .sequence = 6 });
-    changes.merge(&following);
-    try std.testing.expectEqual(@as(i32, 6), changes.acknowledgments[0].sequence);
-    try std.testing.expect(!changes.full_players.row(0).view().any());
-    following.clear();
-    try std.testing.expect(following.acknowledging.count == 0);
-    following.acknowledge(0, .{ .state = .{ .generation = 2 }, .sequence = 1 });
-    changes.merge(&following);
-    try std.testing.expectEqual(@as(i32, 1), changes.acknowledgments[0].sequence);
-    try std.testing.expectEqual(@as(u32, 2), changes.acknowledgments[0].state.generation);
-    changes.clear();
-    try std.testing.expect(changes.acknowledging.count == 0);
-}
-
-test "acknowledgments wait for pending changes but not for disclosures" {
+test "pending sections count once and clear when sent" {
     var pending: [2]u64 = @splat(0);
     var full: [2]u64 = @splat(0);
-    var changes: [2]u64 = @splat(0);
     var observer: BlockSynchronization.Observer = .{
         .pending_bits = &pending,
         .full_bits = &full,
-        .change_bits = &changes,
         .nonempty = try .initEmpty(std.testing.allocator, pending.len),
     };
     defer observer.nonempty.deinit(std.testing.allocator);
-    // Sections a moving player comes near, disclosed, then an edit in one of them and another.
-    observer.queue(0, 0b0111, false);
-    observer.queue(0, 0b0100, true);
-    observer.queue(1, 0b1, true);
+    observer.queue(0, 0b0111);
+    observer.queue(0, 0b0100);
+    observer.queue(1, 0b1);
     try std.testing.expectEqual(@as(usize, 4), observer.pending);
-    try std.testing.expectEqual(@as(usize, 2), observer.changes);
-    // Queuing a change again counts it once.
-    observer.queue(1, 0b1, true);
-    try std.testing.expectEqual(@as(usize, 2), observer.changes);
+    // Queuing a section again counts it once.
+    observer.queue(1, 0b1);
+    try std.testing.expectEqual(@as(usize, 4), observer.pending);
     observer.sent(64);
     observer.sent(2);
-    // Only disclosures remain, which the acknowledgment does not wait for.
-    try std.testing.expectEqual(@as(usize, 0), observer.changes);
     try std.testing.expectEqual(@as(usize, 2), observer.pending);
     try std.testing.expect(!observer.nonempty.isSet(1));
     observer.sent(0);
