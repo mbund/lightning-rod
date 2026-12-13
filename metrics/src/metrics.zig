@@ -5,7 +5,7 @@ const assert = std.debug.assert;
 
 pub const Exporter = @import("exporter.zig").Exporter;
 pub const Unit = enum { count, bytes, nanoseconds };
-pub const Kind = enum { counter, gauge, histogram, timer };
+pub const Kind = enum { counter, gauge, timer };
 pub const Clock = enum { wall, thread_cpu };
 pub const bucket_max = 16;
 pub const duration_buckets = &[_]u64{ 1_000, 5_000, 10_000, 50_000, 100_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 20_000_000, 50_000_000, 100_000_000, 500_000_000, 1_000_000_000 };
@@ -240,16 +240,6 @@ pub const Registry = struct {
         }) };
     }
 
-    pub fn histogram(self: *Registry, definition: Histogram.Definition) Error!Histogram {
-        return .{ .record = try self.register(.histogram, .{
-            .namespace = definition.namespace,
-            .name = definition.name,
-            .description = definition.description,
-            .unit = definition.unit,
-            .buckets = definition.buckets,
-        }) };
-    }
-
     pub fn timer(self: *Registry, definition: Timer.Definition) Error!Timer {
         if (self.sealed) return error.Sealed;
         if (definition.detailed and !self.detailed_timers) return .{};
@@ -310,7 +300,7 @@ pub const Registry = struct {
         for (definition.buckets, 0..) |bound, i| {
             if (i != 0 and bound <= definition.buckets[i - 1]) return error.InvalidDefinition;
         }
-        if (kind != .histogram and kind != .timer and definition.buckets.len != 0) return error.InvalidDefinition;
+        if (kind != .timer and definition.buckets.len != 0) return error.InvalidDefinition;
         if (!self.enabled) return null;
         var name_buffer: [128]u8 = undefined;
         const prefix = definition.namespace.len + @intFromBool(definition.namespace.len != 0);
@@ -376,23 +366,6 @@ pub const Gauge = struct {
     pub fn set(self: Gauge, value: u64) void {
         const record = self.record orelse return;
         record.scalar.store(value, .release);
-    }
-};
-
-pub const Histogram = struct {
-    pub const Definition = struct {
-        namespace: []const u8 = "",
-        name: []const u8,
-        description: []const u8,
-        unit: Unit = .count,
-        buckets: []const u64,
-    };
-
-    record: ?*Record = null,
-
-    pub fn observe(self: Histogram, value: u64) void {
-        const record = self.record orelse return;
-        recordObservation(record, value);
     }
 };
 
@@ -488,12 +461,6 @@ test "typed instruments share definitions, own names, and reject conflicts" {
     gauge.set(9);
     gauge.set(2);
     try std.testing.expectEqual(@as(u64, 2), registry.find("queue").?.value);
-    const histogram = try registry.histogram(.{ .name = "batch", .description = "Batch size", .buckets = &.{ 1, 4 } });
-    for ([_]u64{ 0, 1, 2, 4, 5 }) |value| histogram.observe(value);
-    const snapshot = registry.find("batch").?;
-    try std.testing.expectEqualSlices(u64, &.{ 2, 2, 1 }, snapshot.buckets[0..3]);
-    try std.testing.expectEqual(@as(u64, 12), snapshot.total);
-    try std.testing.expectEqual(@as(u64, 5), snapshot.maximum);
     registry.seal();
     try std.testing.expectError(error.Sealed, registry.counter(.{ .name = "late", .description = "Too late" }));
 }
@@ -604,7 +571,7 @@ test "disabled handles are inert, capacities bounded, and CPU timers supported" 
     disabled.start().end();
     var registry = try Registry.init(std.testing.allocator, std.testing.io, .{ .capacity = 1 });
     defer registry.deinit();
-    try std.testing.expectError(error.InvalidDefinition, registry.histogram(.{ .name = "bad", .description = "Unsorted", .buckets = &.{ 2, 1 } }));
+    try std.testing.expectError(error.InvalidDefinition, registry.timer(.{ .name = "bad", .description = "Unsorted", .buckets = &.{ 2, 1 } }));
     const timer = try registry.timer(.{ .name = "cpu", .description = "Thread CPU time", .clock = .thread_cpu });
     timer.start().end();
     try std.testing.expectEqual(@as(u64, 1), timer.read().?.count);
@@ -659,11 +626,11 @@ test "concurrent observations remain exact after writers join while snapshots ar
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     var registry = try Registry.init(std.testing.allocator, std.testing.io, .{ .capacity = 1 });
     defer registry.deinit();
-    const histogram = try registry.histogram(.{ .name = "concurrent", .description = "Concurrent observations", .buckets = &.{ 1, 4 } });
+    const timer = try registry.timer(.{ .name = "concurrent", .description = "Concurrent observations", .buckets = &.{ 1, 4 } });
     registry.seal();
     var completed: std.atomic.Value(usize) = .init(0);
     const Writer = struct {
-        fn run(handle: Histogram, done: *std.atomic.Value(usize)) void {
+        fn run(handle: Timer, done: *std.atomic.Value(usize)) void {
             for (0..10000) |_| handle.observe(3);
             _ = done.fetchAdd(1, .release);
         }
@@ -672,7 +639,7 @@ test "concurrent observations remain exact after writers join while snapshots ar
     var started: usize = 0;
     defer for (threads[0..started]) |thread| thread.join();
     for (&threads) |*thread| {
-        thread.* = try std.Thread.spawn(.{}, Writer.run, .{ histogram, &completed });
+        thread.* = try std.Thread.spawn(.{}, Writer.run, .{ timer, &completed });
         started += 1;
     }
     while (completed.load(.acquire) != threads.len) {
@@ -685,8 +652,8 @@ test "concurrent observations remain exact after writers join while snapshots ar
     try std.testing.expectEqual(@as(u64, 120000), snapshot.total);
     try std.testing.expectEqual(@as(u64, 3), snapshot.maximum);
     try std.testing.expectEqualSlices(u64, &.{ 0, 40000, 0 }, snapshot.buckets[0..3]);
-    histogram.observe(std.math.maxInt(u64));
-    histogram.observe(1);
+    timer.observe(std.math.maxInt(u64));
+    timer.observe(1);
     try std.testing.expectEqual(std.math.maxInt(u64), registry.at(0).total);
 }
 
