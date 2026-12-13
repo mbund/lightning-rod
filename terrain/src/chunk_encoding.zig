@@ -1724,12 +1724,11 @@ test "all vanilla air variants have empty section counts and heightmaps" {
     try std.testing.expectEqual(@as(u8, 1), workspace.summaries[0].heights[255]);
 }
 
-test "baked terrain produces identical packets through both section layouts and every palette width" {
+test "stitched packets decode to their frame through every palette width and wire layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const baker = try chunks.Prepared.Baker.init(allocator);
-    const native_workspace = try Workspace.init(allocator, 1 << 20, &.{.{ .number = 0 }}, try testBlocks(allocator));
     const baked_workspace = try Workspace.init(allocator, 1 << 20, &.{.{ .number = 0 }}, try testBlocks(allocator));
     var column_codec = try chunks.Light.Workspace.init(allocator);
     defer column_codec.deinit();
@@ -1748,26 +1747,22 @@ test "baked terrain produces identical packets through both section layouts and 
     }
     const biome: u16 = @intCast(game_data.registry.biomeId("minecraft:plains").?);
     const biomes: [64]u16 = @splat(biome);
-    const raw = try allocator.alloc(u8, chunks.encoding.dense_block_bytes);
-    const packed_section = try allocator.alloc(u8, chunks.encoding.maximum_decoded_bytes);
-    const loaded_output = try allocator.alloc(u8, 1 << 20);
-    const baked_output = try allocator.alloc(u8, loaded_output.len);
-    const wire_output = try allocator.alloc(u8, loaded_output.len);
-    const inflated_output = try allocator.alloc(u8, loaded_output.len);
+    const pink: u16 = @intCast(game_data.registry.blockStateId("minecraft:pink_terracotta").?);
+    const frontier_states: [4096]u16 = @splat(pink);
+    const wire_output = try allocator.alloc(u8, 1 << 20);
+    const inflated_output = try allocator.alloc(u8, wire_output.len);
+    const decoded = try allocator.create(Decoded);
     var inflater = try deflate.Decoder.init(allocator);
     defer inflater.deinit();
     for ([_]u16{ 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 300 }) |palette| {
-        raw[0] = 1;
+        var chests: u32 = 0;
         for (&baker.states, 0..) |*state, cell| {
             state.* = if (cell % 173 == 0) @intCast(game_data.registry.block_chest_default_state) else if (cell % 107 == 0) @intCast(game_data.registry.block_water_default_state) else @intCast(cell % palette);
-            std.mem.writeInt(u16, raw[1 + cell * 2 ..][0..2], state.*, .little);
+            chests += @intFromBool(state.* == game_data.registry.block_chest_default_state);
         }
-        const encoded = try chunks.encoding.encode(raw, packed_section);
-        const packed_view = try chunks.encoding.Packed.init(encoded);
-        var loaded = [_]section_views.Section{.{ .stamp = .{ .generation = palette }, .view = .{ .encoded = packed_view } }};
         column_codec.begin(.{ .rules = @splat(3), .minimum = 0, .count = 1, .skylight = false, .coverage = 1, .revisions = @splat(0), .biomes = .{ 0, 0, 0, 0, 1, 0, 0, 0, 0 } });
         column_codec.biome(&biomes);
-        const baked = try baker.encode(native_workspace.properties, column_codec.terrainSection());
+        const baked = try baker.encode(baked_workspace.properties, column_codec.terrainSection());
         column_codec.commitTerrain(baked.section.len);
         for (0..6) |layer| {
             const plane = column_codec.section();
@@ -1780,21 +1775,14 @@ test "baked terrain produces identical packets through both section layouts and 
             try baked_workspace.storeFrame(cache, .{ .world = 0, .x = -17, .z = 33 }, &view, null);
         }
         inline for (.{ false, true }) |fluids| for ([_]u32{ 0, 1 }) |disclosure| for ([_]u32{ 0, disclosure }) |frontier| {
-            var chunk: Chunk = .{ .x = -17, .z = 33, .sections = .{ .loaded = &loaded }, .biome = biome, .minimum_section = 0, .workspace = native_workspace, .light = .{ .source = .{ .stored = &view }, .count = 3, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 1 }, .disclosure = disclosure, .biome_disclosure = disclosure, .frontier = frontier };
-            const expected = try encode(.init(loaded_output), registry, &(try native_workspace.prepare(chunk)), &protocol, fluids, .longs);
-            chunk.sections = .{ .baked = .{ .view = &view } };
-            chunk.workspace = baked_workspace;
-            const actual = try encode(.init(baked_output), registry, &(try baked_workspace.prepare(chunk)), &protocol, fluids, .longs);
-            try std.testing.expectEqualSlices(u8, expected, actual);
-            const prepared = try baked_workspace.prepare(chunk);
-            if (frontier != 0) {
-                try std.testing.expectEqual(@as(u16, @intCast(game_data.registry.blockStateId("minecraft:pink_terracotta").?)), prepared.sections[0].view.uniform);
-                try std.testing.expectEqual(@as(u16, 0), baked_workspace.summaryAt(0).state.block_entities);
-            }
+            const chunk: Chunk = .{ .x = -17, .z = 33, .sections = .{ .baked = .{ .view = &view } }, .biome = biome, .minimum_section = 0, .workspace = baked_workspace, .light = .{ .source = .{ .stored = &view }, .count = 3, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 1 }, .disclosure = disclosure, .biome_disclosure = disclosure, .frontier = frontier };
             const compiled = try baked_workspace.prepareDelivery(caches[@intFromBool(fluids)], chunk);
-            const delivery_bytes = try encodeDelivery(.init(wire_output), registry, &compiled, &protocol, fluids, .longs);
-            const delivered = try inflater.decode(delivery_bytes, inflated_output);
-            try std.testing.expectEqualSlices(u8, expected, delivered);
+            try decoded.decode(try inflater.decode(try encodeDelivery(.init(wire_output), registry, &compiled, &protocol, fluids, .longs), inflated_output), 1, fluids, .longs);
+            try std.testing.expectEqual([2]i32{ -17, 33 }, [2]i32{ decoded.x, decoded.z });
+            // A frontier section is sent as pink terracotta.
+            try decoded.expectFrame(&view, if (frontier != 0) &frontier_states else &baker.states, disclosure, 0, registry, null);
+            try std.testing.expectEqual(if (disclosure != 0 and frontier == 0) chests else 0, decoded.entities);
+            for (decoded.biomes[0]) |value| try std.testing.expectEqual(@as(u32, 0), value);
         };
         for (caches) |cache| try cache.finish(null);
     }
@@ -2177,6 +2165,116 @@ fn readVarint(reader: *std.Io.Reader) !u32 {
     return error.InvalidVarint;
 }
 
+/// A chunk packet body as a client reads it, decoded plainly: what stitched packets are held to.
+const Decoded = struct {
+    x: i32,
+    z: i32,
+    /// Each section's block and fluid counts, then its block and biome ids.
+    counts: [section_views.maximum_sections][2]u16,
+    blocks: [section_views.maximum_sections][4096]u32,
+    biomes: [section_views.maximum_sections][64]u32,
+    entities: u32,
+    fluids: bool,
+    /// By layer, block then sky: the light sections sent with data, then those sent empty.
+    lit: [2]u32,
+    empty: [2]u32,
+    light: [2][section_views.maximum_sections + 2][2048]u8,
+
+    fn decode(self: *Decoded, body: []const u8, sections: usize, comptime fluids: bool, comptime masks: lighting.Masks) !void {
+        var reader: std.Io.Reader = .fixed(body);
+        self.fluids = fluids;
+        self.x = try reader.takeInt(i32, .big);
+        self.z = try reader.takeInt(i32, .big);
+        for (0..try readVarint(&reader)) |_| {
+            _ = try readVarint(&reader);
+            _ = try reader.take(8 * try readVarint(&reader));
+        }
+        var data: std.Io.Reader = .fixed(try reader.take(try readVarint(&reader)));
+        for (0..sections) |section| {
+            self.counts[section] = .{ try data.takeInt(u16, .big), if (fluids) try data.takeInt(u16, .big) else 0 };
+            try readContainer(&data, &self.blocks[section], 8);
+            try readContainer(&data, &self.biomes[section], 3);
+        }
+        if (data.seek != data.end) return error.TrailingSectionData;
+        self.entities = try readVarint(&reader);
+        for (0..self.entities) |_| {
+            _ = try reader.take(3);
+            _ = try readVarint(&reader);
+            if (!std.mem.eql(u8, try reader.take(2), &empty_compound)) return error.UnexpectedBlockEntityData;
+        }
+        // Sky first on the wire.
+        for ([_]*u32{ &self.lit[1], &self.lit[0], &self.empty[1], &self.empty[0] }) |mask| mask.* = switch (masks) {
+            .longs => if (try readVarint(&reader) != 1) return error.InvalidLightMask else @intCast(try reader.takeInt(u64, .big)),
+            .bytes => bytes: {
+                var value: [4]u8 = @splat(0);
+                const length = try readVarint(&reader);
+                if (length > value.len) return error.InvalidLightMask;
+                @memcpy(value[0..length], try reader.take(length));
+                break :bytes std.mem.readInt(u32, &value, .little);
+            },
+        };
+        for ([_]usize{ 1, 0 }) |layer| {
+            if (try readVarint(&reader) != @popCount(self.lit[layer])) return error.InvalidLightCount;
+            var bits = self.lit[layer];
+            while (bits != 0) : (bits &= bits - 1) {
+                if (try readVarint(&reader) != 2048) return error.InvalidLightArray;
+                @memcpy(&self.light[layer][@ctz(bits)], try reader.take(2048));
+            }
+        }
+        if (reader.seek != body.len) return error.TrailingPacketData;
+    }
+
+    /// A paletted container: one value, a palette up to `indirect` bits, or ids.
+    fn readContainer(reader: *std.Io.Reader, output: []u32, indirect: u8) !void {
+        const bits = try reader.takeByte();
+        if (bits == 0) return @memset(output, try readVarint(reader));
+        if (bits > 32) return error.InvalidContainer;
+        var palette: [256]u32 = @splat(0);
+        const length = if (bits <= indirect) try readVarint(reader) else 0;
+        if (length > palette.len) return error.InvalidContainer;
+        for (palette[0..length]) |*entry| entry.* = try readVarint(reader);
+        const per_word = 64 / bits;
+        var word: u64 = 0;
+        for (output, 0..) |*cell, index| {
+            if (index % per_word == 0) word = try reader.takeInt(u64, .big);
+            const value: u32 = @intCast(word >> @intCast(index % per_word * bits) & ((@as(u64, 1) << @intCast(bits)) - 1));
+            cell.* = if (bits > indirect) value else if (value < length) palette[value] else return error.InvalidContainer;
+        }
+    }
+
+    /// Holds the packet to a frame's sections and light: `states` stands for every disclosed
+    /// section with blocks, and a section not disclosed is the concealment.
+    fn expectFrame(self: *const Decoded, view: *const chunks.Light.View, states: []const u16, disclosure: u32, concealment: u16, registry: packets.Registry, selection: ?u32) !void {
+        const count = view.header.count;
+        for (0..count) |section| {
+            const shown = disclosure & (@as(u32, 1) << @intCast(section)) != 0;
+            const uniform = view.header.uniform & (@as(u32, 1) << @intCast(section)) != 0;
+            var expected: [2]u32 = @splat(0);
+            for (self.blocks[section], 0..) |actual, cell| {
+                const state = if (!shown) concealment else if (uniform) view.header.states[section] else states[cell];
+                try std.testing.expectEqual(@as(u32, @intCast(try registry.blockState(state))), actual);
+                expected[0] += @intFromBool(!isAir(state));
+                expected[1] += @intFromBool(game_data.registry.stateContainsFluid(state));
+            }
+            try std.testing.expectEqual(expected[0], self.counts[section][0]);
+            if (self.fluids) try std.testing.expectEqual(expected[1], self.counts[section][1]);
+        }
+        const all = (@as(u32, 1) << @intCast(count + 2)) - 1;
+        const visible = (disclosure << 1 | 1 | @as(u32, 1) << @intCast(count + 1)) & all;
+        for (0..2) |layer| {
+            const sent = selection orelse all;
+            try std.testing.expectEqual(@as(u32, @intCast(view.masks[layer])) & visible & sent, self.lit[layer]);
+            try std.testing.expectEqual(sent & ~self.lit[layer], self.empty[layer]);
+            var bits = self.lit[layer];
+            while (bits != 0) : (bits &= bits - 1) {
+                var expected: [2048]u8 = @splat(0);
+                try view.layer(layer, @ctz(bits)).write(&expected);
+                try std.testing.expectEqualSlices(u8, &expected, &self.light[layer][@ctz(bits)]);
+            }
+        }
+    }
+};
+
 test "packed biome palettes preserve protocol mappings and every rank without expansion" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2369,13 +2467,12 @@ test "concealed biome height intervals preserve exhaustive nearest cells across 
     }
 }
 
-test "deliveries from a stored frame match canonical encoding through every selected protocol" {
+test "deliveries from a stored frame decode to it through every selected protocol" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var selected = try protocol_set.Default.init(allocator);
     defer selected.deinit(allocator);
-    const native = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
     const compiled = try Workspace.init(allocator, 1 << 20, &selected.values, try testBlocks(allocator));
     var catalog = try Workspace.initDeliveryCatalog(allocator, &selected.values);
     const cache = try delivery_cache.Workspace.init(allocator);
@@ -2390,16 +2487,12 @@ test "deliveries from a stored frame match canonical encoding through every sele
     const desert: u16 = @intCast(game_data.registry.biomeId("minecraft:desert").?);
     var biomes: [64]u16 = undefined;
     for (&biomes, 0..) |*biome, index| biome.* = if (index % 3 == 0) desert else plains;
-    const loaded = [_]section_views.Section{
-        .{ .stamp = .{ .generation = 1 }, .view = .{ .dense = &baker.states }, .biomes = .{ .values = &biomes } },
-        .{ .stamp = .{ .constant = 0 }, .view = .{ .uniform = 0 }, .biomes = .{ .constant = plains } },
-    };
     var frame_writer = try chunks.Light.Workspace.init(allocator);
     defer frame_writer.deinit();
     frame_writer.begin(.{ .rules = @splat(5), .minimum = -4, .count = 2, .skylight = true, .coverage = 3, .revisions = @splat(0), .biomes = .{ 0, 0, 0, 0, 3, 0, 0, 0, 0 }, .uniform = 2 });
     frame_writer.biome(&biomes);
     frame_writer.biome(&@as([64]u16, @splat(plains)));
-    const baked = try baker.encode(native.properties, frame_writer.terrainSection());
+    const baked = try baker.encode(compiled.properties, frame_writer.terrainSection());
     frame_writer.commitTerrain(baked.section.len);
     _ = frame_writer.terrainSection();
     frame_writer.commitUniformTerrain(0);
@@ -2409,9 +2502,11 @@ test "deliveries from a stored frame match canonical encoding through every sele
         try frame_writer.commitSection();
     }
     const view = try frame_writer.decode(try frame_writer.finish());
-    const expected = try allocator.alloc(u8, 1 << 20);
-    const output = try allocator.alloc(u8, expected.len);
-    const inflated = try allocator.alloc(u8, expected.len);
+    const output = try allocator.alloc(u8, 1 << 20);
+    const inflated = try allocator.alloc(u8, output.len);
+    const decoded = try allocator.create(Decoded);
+    var chests: u32 = 0;
+    for (baker.states) |state| chests += @intFromBool(state == game_data.registry.block_chest_default_state);
     var decoder = try deflate.Decoder.init(allocator);
     defer decoder.deinit();
     inline for (protocol_set.implementations) |Version| {
@@ -2420,14 +2515,18 @@ test "deliveries from a stored frame match canonical encoding through every sele
         } else unreachable;
         const registry = packets.Registry.forVersion(Version);
         for ([_]u32{ 0, 1, 3 }) |mask| {
-            var chunk: Chunk = .{ .x = -2, .z = 3, .minimum_section = -4, .sections = .{ .loaded = &loaded }, .biome = plains, .workspace = native, .light = .{ .source = .{ .stored = &view }, .count = 4, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 3, .disclosure = mask, .selection = if (mask == 1) 2 else null }, .disclosure = mask, .biome_disclosure = mask };
-            const canonical = try native.prepare(chunk);
-            const reference = try sessions.packet_api.encode(Version, write, expected, .{ registry, &canonical, definition });
-            chunk.sections = .{ .baked = .{ .view = &view } };
-            chunk.workspace = compiled;
+            const chunk: Chunk = .{ .x = -2, .z = 3, .minimum_section = -4, .sections = .{ .baked = .{ .view = &view } }, .biome = plains, .workspace = compiled, .light = .{ .source = .{ .stored = &view }, .count = 4, .masks = .{ @intCast(view.masks[0]), @intCast(view.masks[1]) }, .coverage = 3, .disclosure = mask, .selection = if (mask == 1) 2 else null }, .disclosure = mask, .biome_disclosure = mask };
             const prepared = try compiled.prepareDelivery(cache, chunk);
-            const wire_bytes = try sessions.packet_api.encode(Version, write_delivery, output, .{ registry, &prepared, definition });
-            try std.testing.expectEqualSlices(u8, reference, try decoder.decode(wire_bytes, inflated));
+            const body = try decoder.decode(try sessions.packet_api.encode(Version, write_delivery, output, .{ registry, &prepared, definition }), inflated);
+            var id: std.Io.Reader = .fixed(body);
+            _ = try readVarint(&id);
+            const layout = comptime sessions.packet_api.select(Version, write_delivery);
+            try decoded.decode(body[id.seek..], 2, layout != 0, if (layout == 2) .bytes else .longs);
+            try decoded.expectFrame(&view, &baker.states, mask, 0, registry, if (mask == 1) 2 else null);
+            try std.testing.expectEqual(if (mask & 1 != 0) chests else 0, decoded.entities);
+            if (mask & 1 != 0) for (decoded.biomes[0], biomes) |actual, biome| {
+                try std.testing.expectEqual(try (try compiled.mapping(definition)).biome(definition, biome), @as(i32, @intCast(actual)));
+            };
         }
     }
     // Every protocol encoded from the frame, so nothing was compiled or written.
