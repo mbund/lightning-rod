@@ -1165,7 +1165,7 @@ const Fixture = struct {
     fn create(allocator: std.mem.Allocator, io: std.Io, config: PlayerChat.Configuration) !*Fixture {
         const self = try allocator.create(Fixture);
         self.* = .{};
-        const service = try sessions.Service.init(allocator, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 3, .pages = 64, .page_bytes = 64 * 1024, .protocols = &test_selected });
+        const service = try sessions.Service.init(allocator, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 3, .page_bytes = 64 * 1024, .protocols = &test_selected });
         const encoding = try minecraft_packets.Packets.init(allocator, .{ .sessions = service });
         for (&self.records, 0..) |*player, index| {
             player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .protocol = test_selected[0].number, .stage = .ready, .name_len = 1 };

@@ -38,7 +38,6 @@ pub const packet_bytes_max = 8 * 1024 * 1024;
 
 pub const Configuration = struct {
     connections: usize = 32,
-    pages: usize = 32,
     page_bytes: usize = 384 * 1024,
     /// Where packets are written before they go into the log, every endpoint of a core sharing
     /// one. Without it, an endpoint has its own: a tick lane of `tick_pages` pages and a
@@ -548,16 +547,6 @@ pub const Service = struct {
         return self.stopping.load(.acquire);
     }
 
-    /// How many of `wanted` packets the shared output pool can hold right now if each takes
-    /// one unit. A shortfall publishes pending output, as a failed reservation does, so the
-    /// pool can drain.
-    /// How many of these reservations, taken in order, the output pool has room for
-    /// now. Asked before the work a packet needs is done, so that none of it is done
-    /// for a packet that cannot be reserved.
-    pub fn outputFit(_: *Service, lengths: []const usize) usize {
-        return lengths.len;
-    }
-
     pub fn reserveBatch(self: *Service, lengths: []const usize, packets: []Packet) SendError!usize {
         assert(lengths.len == packets.len and packets.len <= batch_max);
         if (self.stopping.load(.acquire)) return error.Closed;
@@ -1060,12 +1049,6 @@ pub const Service = struct {
         }
     }
 
-    fn flushPressure(self: *Service) void {
-        self.publication.lockUncancelable(self.io);
-        defer self.publication.unlock(self.io);
-        self.flushLocked();
-    }
-
     pub fn flushLocked(self: *Service) void {
         if (self.published_since_flush.swap(0, .acq_rel) == 0) return;
         self.log.publish();
@@ -1458,19 +1441,10 @@ fn frameBound(protocols: []const engine.Protocol, length: usize) usize {
     return maximum;
 }
 
-/// The most a packet of `length` bytes takes on the wire: framed as it is below the compression
-/// threshold or without one, otherwise as compressing it may grow it.
-fn wireBound(config: Configuration, length: usize) usize {
-    const compresses = if (config.compression_threshold) |threshold| length >= threshold else false;
-    var maximum: usize = 0;
-    for (config.protocols) |protocol| maximum = @max(maximum, if (compresses) protocol.frame_bound.bytes(length) else protocol.frame_bound.plain(length));
-    return maximum;
-}
-
 test "a held slot stays taken after its player leaves until the game lets it go" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const service = try Service.init(arena.allocator(), std.testing.io, undefined, .{ .connections = 2, .pages = 4, .page_bytes = 4096, .protocols = &.{.{ .number = 772 }} });
+    const service = try Service.init(arena.allocator(), std.testing.io, undefined, .{ .connections = 2, .page_bytes = 4096, .protocols = &.{.{ .number = 772 }} });
     for (service.occupied) |*occupied| occupied.store(true, .release);
     // A slot nobody holds is free as soon as the departure is heard.
     service.vacate(0, service.held[0]);

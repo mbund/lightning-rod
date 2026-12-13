@@ -1267,7 +1267,7 @@ test "operation counts for shared player neighborhoods and local spatial invalid
             for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
             break :definitions result;
         };
-        const endpoint = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 16 * count, .page_bytes = 4096, .protocols = &selected });
+        const endpoint = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .page_bytes = 4096, .protocols = &selected });
         const encoding = try packets.Packets.init(allocator, .{ .sessions = endpoint });
         const rows = try allocator.alloc(Players.Player, count);
         for (rows, 0..) |*player, index| player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = (if (clustered) 0 else @as(f64, @floatFromInt(index * 128))) + 15.9, .y = 65, .z = 8 } };
@@ -1366,7 +1366,7 @@ test "players update every second tick with the movement that changed" {
         for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
         break :definitions result;
     };
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .pages = 64, .page_bytes = 4096, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .page_bytes = 4096, .protocols = &selected });
     const packet_service = try packets.Packets.init(allocator, .{ .sessions = service });
     var records: [2]Players.Player = undefined;
     for (&records, 0..) |*player, i| {
@@ -1442,7 +1442,7 @@ test "a teleport within the world spawns nobody again, for the one teleported or
         for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
         break :definitions result;
     };
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .pages = 128, .page_bytes = 4096, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .page_bytes = 4096, .protocols = &selected });
     defer service.deinit();
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     const records = try allocator.alloc(Players.Player, 3);

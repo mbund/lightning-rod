@@ -93,7 +93,6 @@ test "bounded worker batches reuse scratch and retire worlds before admitting de
     for (&endpoints, 0..) |*endpoint, index| {
         endpoint.* = try sessions.Service.init(allocator, std.testing.io, undefined, .{
             .connections = if (index == 0) catalog.maximum_players else catalog.island_connections,
-            .pages = 1,
             .page_bytes = 128 * 1024,
             .protocols = &selected.values,
         });

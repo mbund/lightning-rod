@@ -68,7 +68,6 @@ fn createEndpointWithInputWork(allocator: std.mem.Allocator, hooks: *Hooks, inpu
         .connections = 2,
         .output_bytes = 1024 * 1024,
         .output_reserve = 256 * 1024,
-        .pages = 4,
         .page_bytes = 128,
         .protocols = &protocols.values,
         .max_input_bytes = 509,
@@ -367,7 +366,6 @@ test "fanout batches protocols while preserving independent target arrival" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const endpoint = try service_module.Service.init(failing.allocator(), std.testing.io, transport(&hooks), .{
         .connections = 3,
-        .pages = 4,
         .page_bytes = 128,
         .protocols = &.{ .{ .number = 1 }, .{ .number = 2 } },
     });

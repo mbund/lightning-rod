@@ -82,7 +82,7 @@ const Fixture = struct {
             for (protocols.implementations, 0..) |Version, i| result[i] = .{ .number = Version.protocol_number };
             break :definitions result;
         };
-        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .pages = 256 * count, .page_bytes = 4096, .protocols = &selected });
+        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = count, .page_bytes = 4096, .protocols = &selected });
         const records = try allocator.alloc(Players.Player, count);
         for (records, 0..) |*player, index| {
             player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .protocol = selected[0].number, .name = @splat('a'), .name_len = 1, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = 0, .y = 64, .z = 0 } };

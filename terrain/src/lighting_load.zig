@@ -119,89 +119,87 @@ test "cold lighting streams do not block a ready player behind a paused generato
     // The solver holds two windows of these one-section worlds, so one waiting on the paused
     // generator leaves room for the other.
     const light_budget = 2 * section_views.window_columns * section_views.window_columns;
-    for ([_]usize{ 1, 16 }) |pages| {
-        const io = std.testing.io;
-        var directory = std.testing.tmpDir(.{});
-        defer directory.cleanup();
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var bounded = std.testing.FailingAllocator.init(arena.allocator(), .{});
-        const allocator = bounded.allocator();
-        var registry = try metrics.Registry.init(std.testing.allocator, io, .{});
-        defer registry.deinit();
-        var path: [256]u8 = undefined;
-        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/independent-streams", .{directory.sub_path}) });
-        defer store.deinit();
-        const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 2 }, .{ .storage = try store.openSpace("worlds") });
-        for ([_][]const u8{ "test:cold", "test:ready" }) |name| _ = try dimensions.create(.{ .name = name, .dimension = .{ .name = name, .minimum_section = 0, .section_count = 1, .skylight = false } });
-        var catalog = try protocols.Default.init(allocator);
-        defer catalog.deinit(allocator);
-        var sink: Sink = .{};
-        const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = pages, .page_bytes = 128 * 1024, .protocols = &catalog.values });
-        defer service.deinit();
-        var player_records: [2]Players.Player = undefined;
-        for (&player_records, 0..) |*player, index| {
-            player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = @intCast(index), .stage = .ready, .loaded = true, .position = .{ .x = 0.5, .y = 8, .z = 0.5 }, .protocol = catalog.values[0].number };
-            service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
-        }
-        var players: Players = .{ .deps = undefined, .config = .{ .maximum = player_records.len, .render_distance = 1 }, .spawn_world = 0, .records = &player_records, .dig_handlers = &.{} };
-        try players.initIndexes(allocator);
-        try players.rebuildIndexes();
-        const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache - load_budget + light_budget, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace(chunks.Chunks.id), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
-        // The ready world holds every column the tile windows of its player's view read.
-        for (0..100) |index| {
-            const position: chunks.Position = .{ .x = (@as(i32, @intCast(index % 10)) - 5) * 16, .y = 0, .z = (@as(i32, @intCast(index / 10)) - 5) * 16 };
-            try terrain.setBlock(1, position, game_data.registry.block_stone_default_state);
-            try terrain.setBlock(1, position, 0);
-        }
-        var source: Scene = .{ .empty = true };
-        terrain.setSource(chunks.Source.init(&source, Scene.read));
-        const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
-        const block_properties = try test_blocks.vanilla(allocator);
-        const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = light_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
-        defer service.unsubscribeOutput(streaming.changed);
-        defer terrain.unsubscribeReady(streaming.changed);
-        terrain.attach();
-        defer terrain.stop();
-        terrain.generation.parallel.store(true, .release);
-        bounded.fail_index = bounded.alloc_index;
-        bounded.resize_fail_index = bounded.resize_index;
-        service.beginTick();
-        streaming.endTick(true);
-        service.endTick(true);
-        var deliveries: [2]usize = @splat(0);
-        var chunk_id: ?i32 = null;
-        inline for (protocols.implementations) |Version| if (Version.protocol_number == catalog.values[0].number) {
-            chunk_id = Version.Protocol.play.toClient.packetId(.level_chunk_with_light);
-        };
-        for (0..2) |phase| {
-            if (phase == 1) terrain.generation.parallel.store(false, .release);
-            for (0..32) |_| {
-                if (phase == 1) {
-                    _ = try terrain.generation.processBatch(io);
-                    try terrain.poll();
-                }
-                service.beginTick();
-                streaming.endTick(true);
-                service.endTick(true);
-                _ = try streaming.poll(io);
-                var output = service.outputBatch();
-                while (output.next()) |packet| {
-                    streaming.clientsTook(packet);
-                    const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
-                    var recipients = packet.recipients.iterator();
-                    while (recipients.next()) |handle| {
-                        if (header.id == chunk_id.?) deliveries[handle.index] += 1;
-                    }
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var bounded = std.testing.FailingAllocator.init(arena.allocator(), .{});
+    const allocator = bounded.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{});
+    defer registry.deinit();
+    var path: [256]u8 = undefined;
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/independent-streams", .{directory.sub_path}) });
+    defer store.deinit();
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 2 }, .{ .storage = try store.openSpace("worlds") });
+    for ([_][]const u8{ "test:cold", "test:ready" }) |name| _ = try dimensions.create(.{ .name = name, .dimension = .{ .name = name, .minimum_section = 0, .section_count = 1, .skylight = false } });
+    var catalog = try protocols.Default.init(allocator);
+    defer catalog.deinit(allocator);
+    var sink: Sink = .{};
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+    defer service.deinit();
+    var player_records: [2]Players.Player = undefined;
+    for (&player_records, 0..) |*player, index| {
+        player.* = .{ .handle = .{ .index = index, .generation = 1 }, .uuid = index + 1, .world = @intCast(index), .stage = .ready, .loaded = true, .position = .{ .x = 0.5, .y = 8, .z = 0.5 }, .protocol = catalog.values[0].number };
+        service.credit[index].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+    }
+    var players: Players = .{ .deps = undefined, .config = .{ .maximum = player_records.len, .render_distance = 1 }, .spawn_world = 0, .records = &player_records, .dig_handlers = &.{} };
+    try players.initIndexes(allocator);
+    try players.rebuildIndexes();
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache - load_budget + light_budget, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace(chunks.Chunks.id), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    // The ready world holds every column the tile windows of its player's view read.
+    for (0..100) |index| {
+        const position: chunks.Position = .{ .x = (@as(i32, @intCast(index % 10)) - 5) * 16, .y = 0, .z = (@as(i32, @intCast(index / 10)) - 5) * 16 };
+        try terrain.setBlock(1, position, game_data.registry.block_stone_default_state);
+        try terrain.setBlock(1, position, 0);
+    }
+    var source: Scene = .{ .empty = true };
+    terrain.setSource(chunks.Source.init(&source, Scene.read));
+    const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
+    const block_properties = try test_blocks.vanilla(allocator);
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = block_properties, .lighting = try Lighting.init(allocator, .{ .chunk_sections = light_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions }) });
+    defer service.unsubscribeOutput(streaming.changed);
+    defer terrain.unsubscribeReady(streaming.changed);
+    terrain.attach();
+    defer terrain.stop();
+    terrain.generation.parallel.store(true, .release);
+    bounded.fail_index = bounded.alloc_index;
+    bounded.resize_fail_index = bounded.resize_index;
+    service.beginTick();
+    streaming.endTick(true);
+    service.endTick(true);
+    var deliveries: [2]usize = @splat(0);
+    var chunk_id: ?i32 = null;
+    inline for (protocols.implementations) |Version| if (Version.protocol_number == catalog.values[0].number) {
+        chunk_id = Version.Protocol.play.toClient.packetId(.level_chunk_with_light);
+    };
+    for (0..2) |phase| {
+        if (phase == 1) terrain.generation.parallel.store(false, .release);
+        for (0..32) |_| {
+            if (phase == 1) {
+                _ = try terrain.generation.processBatch(io);
+                try terrain.poll();
+            }
+            service.beginTick();
+            streaming.endTick(true);
+            service.endTick(true);
+            _ = try streaming.poll(io);
+            var output = service.outputBatch();
+            while (output.next()) |packet| {
+                streaming.clientsTook(packet);
+                const header = try wire.play.toClient.readHeader(try packetPrefix(packet));
+                var recipients = packet.recipients.iterator();
+                while (recipients.next()) |handle| {
+                    if (header.id == chunk_id.?) deliveries[handle.index] += 1;
                 }
             }
-            try std.testing.expectEqual(if (phase == 0) @as(usize, 0) else Streaming.Horizon.count(players.config.render_distance), deliveries[0]);
-            try std.testing.expectEqual(Streaming.Horizon.count(players.config.render_distance), deliveries[1]);
-            try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
-            if (phase == 0) try std.testing.expect(terrain.generation.queued_count > 0);
         }
-        try std.testing.expect(!bounded.has_induced_failure);
+        try std.testing.expectEqual(if (phase == 0) @as(usize, 0) else Streaming.Horizon.count(players.config.render_distance), deliveries[0]);
+        try std.testing.expectEqual(Streaming.Horizon.count(players.config.render_distance), deliveries[1]);
+        try std.testing.expectEqual(@as(usize, 0), terrain.borrowed_count);
+        if (phase == 0) try std.testing.expect(terrain.generation.queued_count > 0);
     }
+    try std.testing.expect(!bounded.has_induced_failure);
 }
 
 test "cold lighting streams progress across separated player groups" {
@@ -227,7 +225,7 @@ test "cold lighting streams progress across separated player groups" {
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .pages = 32, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .page_bytes = 128 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         service.deinit();
@@ -364,7 +362,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .pages = 32, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = count, .page_bytes = 128 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         service.deinit();
@@ -608,7 +606,7 @@ test "a column larger than a page goes alone with room for it, and its player st
     var sink: Sink = .{};
     // A page block changes still fit in, and the noisy column does not.
     const page_bytes = 20 * 1024;
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .pages = 16, .page_bytes = page_bytes, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .page_bytes = page_bytes, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();
@@ -671,7 +669,7 @@ test "a column within reach goes out with the true blocks the hull would hide" {
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .pages = 16, .page_bytes = 64 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .page_bytes = 64 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();
@@ -742,7 +740,7 @@ test "a player falling through an opened section holds every section around its 
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .pages = 16, .page_bytes = 64 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .page_bytes = 64 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();
@@ -832,7 +830,7 @@ test "streaming movement preserves planned owners while delivery catches up" {
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = 16, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .page_bytes = 128 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();
@@ -965,7 +963,7 @@ test "streams send each player the view distance it asks for, and follow changes
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
     var sink: Sink = .{};
-    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .pages = 16, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 2, .page_bytes = 128 * 1024, .protocols = &catalog.values });
     defer {
         if (service.tick_active) service.endTick(false);
         var remaining = service.outputBatch();

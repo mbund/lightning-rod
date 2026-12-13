@@ -67,7 +67,6 @@ const drop_spacing: usize = 2;
 
 const Options = struct {
     players: ?usize = null,
-    pages: usize = 1024,
     /// Columns players keep in view, and simulate, each way.
     view_distance: i32 = 8,
     simulation_distance: i32 = 8,
@@ -724,7 +723,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     defer catalog.deinit(backing);
     const selected = &catalog.values;
     const maximum = @max(32, count);
-    const service = try sessions.Service.init(backing, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .pages = options.pages, .page_bytes = 65536, .protocols = selected });
+    const service = try sessions.Service.init(backing, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .page_bytes = 65536, .protocols = selected });
     defer service.deinit();
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(vanilla.plugins(), .{
@@ -1298,8 +1297,6 @@ pub fn main(init: std.process.Init) !void {
             options.view_distance = try std.fmt.parseInt(i32, argument[16..], 10);
         } else if (std.mem.startsWith(u8, argument, "--simulation-distance=")) {
             options.simulation_distance = try std.fmt.parseInt(i32, argument[22..], 10);
-        } else if (std.mem.startsWith(u8, argument, "--pages=")) {
-            options.pages = try std.fmt.parseInt(usize, argument[8..], 10);
         } else if (std.mem.startsWith(u8, argument, "--mode=")) {
             options.mode = std.meta.stringToEnum(Mode, argument[7..]) orelse return error.InvalidMode;
         } else if (std.mem.startsWith(u8, argument, "--ticks=")) {
@@ -1452,7 +1449,7 @@ pub fn main(init: std.process.Init) !void {
             options.instrumentation = false;
         } else return error.InvalidArgument;
     }
-    if (options.pages == 0 or options.ticks == 0 or options.samples == 0 or options.samples > 99) return error.InvalidArgument;
+    if (options.ticks == 0 or options.samples == 0 or options.samples > 99) return error.InvalidArgument;
     if (options.edit_layout == .grid) {
         if (options.edit_sections == 0 or options.edit_sections > 289 or options.edit_per_section == 0 or options.edit_per_section > 4096) return error.InvalidArgument;
         options.block_edits = options.edit_sections * options.edit_per_section;

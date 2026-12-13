@@ -1096,7 +1096,7 @@ test "background work made from a tick that ended is done again" {
     defer arena.deinit();
     var hooks: TestHooks = .{};
     var protocols: TestEndpoint.Protocols = .{};
-    const service = try Service.init(arena.allocator(), std.testing.io, .{ .context = &hooks, .vtable = network.Transport.adapter(TestHooks) }, .{ .connections = 1, .pages = 2, .page_bytes = 1500, .protocols = &protocols.values });
+    const service = try Service.init(arena.allocator(), std.testing.io, .{ .context = &hooks, .vtable = network.Transport.adapter(TestHooks) }, .{ .connections = 1, .page_bytes = 1500, .protocols = &protocols.values });
     defer service.deinit();
     var changed: std.Io.Event = .unset;
     try service.subscribeOutput(&changed);
@@ -1184,7 +1184,7 @@ const OutputTest = struct {
         // Small packets pack, as they do for protocols whose frames add so little.
         for (&self.protocols.values) |*protocol| protocol.frame_bound = .{ .plain_overhead = 2 };
         const transport: network.Transport = .{ .context = &self.hooks, .vtable = network.Transport.adapter(TestHooks) };
-        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = connections, .pages = 8, .page_bytes = 12_000, .protocols = &self.protocols.values, .output_bytes = memory, .output_reserve = reserve });
+        self.endpoints[0] = try Service.init(std.testing.allocator, std.testing.io, transport, .{ .connections = connections, .page_bytes = 12_000, .protocols = &self.protocols.values, .output_bytes = memory, .output_reserve = reserve });
         errdefer self.endpoints[0].deinit();
         self.owner = try Owner.init(std.testing.allocator, transport, .{
             .connections = connections,

@@ -38,7 +38,7 @@ test "command visibility caches policy decisions and retries publication without
         _ = try leaf.add(&probe, commands.leaf(Probe, Probe.Args, .{ .name = "run", .description = "Test command", .handler = Probe.execute, .arguments = .{} }));
     }
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 64, .pages = 128, .page_bytes = 65536, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 64, .page_bytes = 65536, .protocols = &selected });
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     var records: [64]Players.Player = undefined;
     for (&records, 0..) |*player, i| {
@@ -126,7 +126,7 @@ test "input rejection cleanup visits only consumed inputs" {
     defer arena.deinit();
     const allocator = arena.allocator();
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 4096, .pages = 2, .page_bytes = 64, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 4096, .page_bytes = 64, .protocols = &selected });
     defer service.deinit();
     const input = try Input.init(allocator, .{ .sessions = service });
     for (input.rejected) |generation| try std.testing.expectEqual(@as(u32, 0), generation);

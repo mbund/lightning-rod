@@ -218,7 +218,6 @@ test "markers catch up after readiness backpressure and connection reuse" {
     const protocol: i32 = protocols.implementations[0].protocol_number;
     const service = try sessions.Service.init(std.testing.allocator, std.testing.io, undefined, .{
         .connections = 2,
-        .pages = 64,
         .page_bytes = 512,
         .protocols = &.{.{ .number = protocol }},
     });

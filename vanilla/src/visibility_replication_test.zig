@@ -96,7 +96,7 @@ test "visibility independently reconciles profiles tab listing and entities" {
     var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
     const allocator = failing.allocator();
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .pages = 128, .page_bytes = 4096, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .page_bytes = 4096, .protocols = &selected });
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     var records: [3]Players.Player = undefined;
     for (&records, 0..) |*player, index| {
@@ -185,7 +185,7 @@ test "announcements capture independent audiences and do not fabricate events on
     defer arena.deinit();
     const allocator = arena.allocator();
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .pages = 32, .page_bytes = 4096, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 3, .page_bytes = 4096, .protocols = &selected });
     const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
     var records: [3]Players.Player = undefined;
     for (&records, 0..) |*player, index| {

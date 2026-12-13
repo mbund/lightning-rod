@@ -16,7 +16,7 @@ test "every client is told of its environment at once" {
         .number = protocols.implementations[0].protocol_number,
         .registries = &.{.{ .name = "minecraft:world_clock", .entries = &.{ "minecraft:overworld", "minecraft:the_end" } }},
     }};
-    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .pages = 128, .page_bytes = 4096, .protocols = &selected });
+    const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .page_bytes = 4096, .protocols = &selected });
     const packets = try Packets.init(allocator, .{ .sessions = service });
     const worlds = try Worlds.allocate(allocator, .{ .maximum = 1 });
     const world = try worlds.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16, .skylight = true } });

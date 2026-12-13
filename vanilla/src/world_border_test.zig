@@ -34,7 +34,7 @@ const Fixture = struct {
 
     fn init(self: *Fixture, allocator: std.mem.Allocator, config: WorldBorder.Configuration) !void {
         const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
-        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .pages = 128, .page_bytes = 4096, .protocols = try allocator.dupe(sessions.Protocol, &selected) });
+        const service = try sessions.Service.init(allocator, std.testing.io, undefined, .{ .connections = 2, .page_bytes = 4096, .protocols = try allocator.dupe(sessions.Protocol, &selected) });
         const packets = try Packets.init(allocator, .{ .sessions = service });
         const prepared = try definitions.prepare(allocator);
         const worlds = try Worlds.allocate(allocator, .{ .maximum = 2 });
