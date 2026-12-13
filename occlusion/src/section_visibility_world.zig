@@ -898,12 +898,10 @@ pub const World = struct {
     evictions: u64 = 0,
     working_evictions: u64 = 0,
     visits: u64 = 0,
-    change_lookups: u64 = 0,
     acquisitions: u64 = 0,
     section_resolutions: u64 = 0,
     topology_reuses: u64 = 0,
     topology_lookups: u64 = 0,
-    traversal_batches: u64 = 0,
     restored: u64 = 0,
     /// Sections forgotten by `changed` that the caller learns again. A relearn compares
     /// what changed. One that cannot compare, its tile or record having gone in between,
@@ -2022,7 +2020,6 @@ pub const World = struct {
         self.recordMasks(index, self.query.masks[0..view.masks.len]);
         if (view.capture_frontier and self.query.capture_frontier) self.recordOutgoing(index, self.query.outgoing[0..view.outgoing.len]);
         self.visits += self.query.statistics.visits;
-        self.traversal_batches += 1;
         self.finish();
         return .{ .requests = &.{}, .progressed = true };
     }
@@ -2232,7 +2229,6 @@ pub const World = struct {
         while (z <= @divFloor(box.maximum[2] - 1, 16)) : (z += 1) {
             var x = @divFloor(box.minimum[0], 16);
             while (x <= @divFloor(box.maximum[0] - 1, 16)) : (x += 1) {
-                self.change_lookups += 1;
                 const column: Column = .{ .world = world, .x = x, .z = z, .minimum = minimum };
                 if (self.summaries.get(column)) |slot| {
                     const value = &self.summary_values[slot];

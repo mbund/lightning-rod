@@ -649,14 +649,6 @@ pub const Section = struct {
             self.apertures[face] = if (portalBounds(face, words)) |bounds| .init(face, bounds) else @bitCast(@as(u16, 0));
         }
     }
-
-    pub fn portal(self: *const Section, face: usize, adjacent: ?*const Section) ?Bounds {
-        var words = self.faceWords(face);
-        if (adjacent) |other| for (&words, other.faceWords(face ^ 1)) |*word, opposite| {
-            word.* &= opposite;
-        };
-        return portalBounds(face, words);
-    }
 };
 
 test "compact directional prefixes round trip paths and reject incorrect lengths and high bits" {
