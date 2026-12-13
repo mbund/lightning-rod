@@ -265,8 +265,6 @@ pub const PackedRead = struct {
     used: usize = 0,
     prefix_bytes: ?usize = null,
 };
-pub const PackedBatch = struct { keys: []const []const u8, output: *PackedRead };
-const PackedTarget = struct { output: *PackedRead, index: usize };
 pub const Write = struct {
     key: []const u8,
     value: ?[]const u8,
@@ -738,28 +736,15 @@ pub const Table = struct {
 
     /// Values borrow the buffer. Entries must fit individually. Remaining space bounds each batch.
     pub fn getPacked(self: Table, keys: []const []const u8, output: *PackedRead) storage.Error!void {
-        return self.getPackedMany(&.{.{ .keys = keys, .output = output }});
-    }
-
-    pub fn getPackedMany(self: Table, batches: []const PackedBatch) storage.Error!void {
+        if (keys.len != output.values.len or keys.len != output.complete.len or keys.len > maximum_batch) return error.InvalidArgument;
+        output.used = 0;
+        @memset(output.values, null);
+        @memset(output.complete, true);
         var requests: [maximum_batch]Get = undefined;
         var lengths: [maximum_batch]?usize = undefined;
-        var targets: [maximum_batch]PackedTarget = undefined;
-        var count: usize = 0;
-        for (batches) |batch| {
-            const output = batch.output;
-            if (batch.keys.len != output.values.len or batch.keys.len != output.complete.len or batch.keys.len > maximum_batch - count) return error.InvalidArgument;
-            output.used = 0;
-            @memset(output.values, null);
-            @memset(output.complete, true);
-            for (batch.keys, 0..) |key, index| {
-                requests[count] = .{ .key = key, .destination = &.{} };
-                targets[count] = .{ .output = output, .index = index };
-                count += 1;
-            }
-        }
-        try self.readBatch(requests[0..count], lengths[0..count], .packed_values, targets[0..count]);
-        for (batches) |batch| assert(batch.output.used <= batch.output.bytes.len);
+        for (keys, requests[0..keys.len]) |key, *request| request.* = .{ .key = key, .destination = &.{} };
+        try self.readBatch(requests[0..keys.len], lengths[0..keys.len], .packed_values, output);
+        assert(output.used <= output.bytes.len);
     }
 
     pub fn lengthsBatch(self: Table, keys: []const []const u8, lengths: []?usize) storage.Error!void {
@@ -769,7 +754,7 @@ pub const Table = struct {
         return self.readBatch(requests[0..keys.len], lengths, .lengths, null);
     }
 
-    fn readBatch(self: Table, requests: []const Get, lengths: []?usize, comptime mode: ReadMode, packed_targets: ?[]const PackedTarget) storage.Error!void {
+    fn readBatch(self: Table, requests: []const Get, lengths: []?usize, comptime mode: ReadMode, packed_output: ?*PackedRead) storage.Error!void {
         if (requests.len != lengths.len) return error.InvalidArgument;
         if (requests.len == 0) return;
         if (Keeper.of(self)) |keeper| {
@@ -777,15 +762,15 @@ pub const Table = struct {
                 table: Table,
                 requests: []const Get,
                 lengths: []?usize,
-                targets: ?[]const PackedTarget,
+                output: ?*PackedRead,
                 result: storage.Error!void = {},
 
                 fn run(context: *anyopaque) void {
                     const asked: *@This() = @ptrCast(@alignCast(context));
-                    asked.result = asked.table.readBatch(asked.requests, asked.lengths, mode, asked.targets);
+                    asked.result = asked.table.readBatch(asked.requests, asked.lengths, mode, asked.output);
                 }
             };
-            var asked: Asked = .{ .table = self, .requests = requests, .lengths = lengths, .targets = packed_targets };
+            var asked: Asked = .{ .table = self, .requests = requests, .lengths = lengths, .output = packed_output };
             var call: Keeper.Call = .{ .context = &asked, .run = Asked.run };
             keeper.call(&call);
             return asked.result;
@@ -803,9 +788,7 @@ pub const Table = struct {
             self.resources.locations_reused.add(locations_reused);
         }
         @memset(lengths, null);
-        if (mode == .packed_values) {
-            assert(packed_targets.?.len == requests.len);
-        }
+        assert((mode == .packed_values) == (packed_output != null));
         for (requests) |request| if (request.key.len == 0 or request.key.len > maximum_key) return error.InvalidArgument;
         const root = try lease.workspace.beginRead(self) orelse return;
         const values = &lease.workspace.values;
@@ -922,20 +905,19 @@ pub const Table = struct {
                                 lengths[begin + index] = cell.length;
                             } else {
                                 const destination = if (mode == .packed_values) target: {
-                                    const target = packed_targets.?[begin + index];
-                                    const output = target.output;
+                                    const output = packed_output.?;
                                     const length = if (output.prefix_bytes) |limit| @min(cell.length, limit) else cell.length;
                                     if (length > output.bytes.len) return error.BufferTooSmall;
                                     if (length > output.bytes.len - output.used) {
-                                        output.complete[target.index] = false;
+                                        output.complete[begin + index] = false;
                                         continue;
                                     }
                                     const bytes_out = output.bytes[output.used..][0..length];
                                     output.used += length;
-                                    output.values[target.index] = bytes_out;
+                                    output.values[begin + index] = bytes_out;
                                     break :target bytes_out;
                                 } else try request.destinationFor(if (mode == .prefixes) @min(cell.length, request.destination.len) else cell.length);
-                                lengths[begin + index] = if (mode == .packed_values and packed_targets.?[begin + index].output.prefix_bytes != null)
+                                lengths[begin + index] = if (mode == .packed_values and packed_output.?.prefix_bytes != null)
                                     try values.append(cell, destination, true)
                                 else
                                     try values.append(cell, destination, mode == .prefixes);

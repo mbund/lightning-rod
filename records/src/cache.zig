@@ -8,7 +8,6 @@ pub const Keeper = @import("keeper.zig").Keeper;
 pub const log = @import("log.zig");
 pub const Get = table.Get;
 pub const PackedRead = table.PackedRead;
-pub const PackedBatch = table.PackedBatch;
 pub const Write = table.Write;
 pub const ScanEntry = table.ScanEntry;
 pub const ScanKey = table.ScanKey;

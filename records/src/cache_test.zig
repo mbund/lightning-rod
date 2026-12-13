@@ -1065,10 +1065,8 @@ test "packed reads bound their buffer and distinguish missing from unfinished va
     var second_bytes: [medium.len + tail.len]u8 = undefined;
     var first_output: records.PackedRead = .{ .bytes = &first_bytes, .values = &first_values, .complete = &first_complete };
     var second_output: records.PackedRead = .{ .bytes = &second_bytes, .values = &second_values, .complete = &second_complete };
-    try table.getPackedMany(&.{
-        .{ .keys = &.{ "d", "b", "missing" }, .output = &first_output },
-        .{ .keys = &.{ "c", "e", "a" }, .output = &second_output },
-    });
+    try table.getPacked(&.{ "d", "b", "missing" }, &first_output);
+    try table.getPacked(&.{ "c", "e", "a" }, &second_output);
     try std.testing.expectEqualSlices(u8, &large, first_values[0].?);
     try std.testing.expectEqual([_]bool{ true, false, true }, first_complete);
     try std.testing.expectEqual(null, first_values[1]);
@@ -1079,10 +1077,8 @@ test "packed reads bound their buffer and distinguish missing from unfinished va
     try std.testing.expectEqual([_]bool{ true, true, true }, second_complete);
     first_output.prefix_bytes = 17;
     second_output.prefix_bytes = 0;
-    try table.getPackedMany(&.{
-        .{ .keys = &.{ "c", "d", "missing" }, .output = &first_output },
-        .{ .keys = &.{ "e", "b", "a" }, .output = &second_output },
-    });
+    try table.getPacked(&.{ "c", "d", "missing" }, &first_output);
+    try table.getPacked(&.{ "e", "b", "a" }, &second_output);
     try std.testing.expectEqualSlices(u8, medium[0..17], first_values[0].?);
     try std.testing.expectEqualSlices(u8, large[0..17], first_values[1].?);
     try std.testing.expectEqual(null, first_values[2]);
