@@ -12,7 +12,6 @@
         .e2e_control = .{ .path = "control" },
         .minecraft_java = .{ .path = "../minecraft_java" },
         .minecraft_model = .{ .path = "../minecraft_model" },
-        .protocol_1_21_5 = .{ .path = "../protocol_versions/v1_21_5" },
         .minecraft_packets = .{ .path = "../minecraft_packets" },
         .reload_execve = .{ .path = "../reload_execve" },
         .lightning_rod = .{ .path = ".." },

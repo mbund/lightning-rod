@@ -11,8 +11,6 @@
         .minecraft_model = .{ .path = "../../minecraft_model" },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },
         .players = .{ .path = "../../players" },
-        .protocol_1_21_5 = .{ .path = "../../protocol_versions/v1_21_5" },
-        .protocol_1_21_9 = .{ .path = "../../protocol_versions/v1_21_9" },
         .records = .{ .path = "../../records" },
         .replication = .{ .path = "../../replication" },
         .sessions = .{ .path = "../../sessions" },
@@ -20,7 +18,7 @@
         .vanilla_content = .{ .path = "../content" },
         .vanilla_world = .{ .path = "../world" },
         .worlds = .{ .path = "../../worlds" },
-        .protocols = .{ .path = "../../protocols", .lazy = true },
+        .protocols = .{ .path = "../../protocols" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

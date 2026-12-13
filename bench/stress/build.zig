@@ -1,11 +1,12 @@
 const std = @import("std");
+const protocols_build = @import("protocols");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const core = b.dependency("lightning_rod", .{ .target = target, .optimize = optimize });
     const vanilla = b.dependency("vanilla", .{ .target = target, .optimize = optimize }).module("lightning_rod_vanilla_1_21_6");
-    const protocols = b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("protocols");
+    const protocols = protocols_build.select(b, target, optimize, "");
     b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols);
     const module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .error_tracing = true });
     inline for (.{ "connection", "inventories", "players", "replication", "terrain" }) |name|

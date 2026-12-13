@@ -10,5 +10,7 @@ repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 )
 (
     cd "$repo_dir/registry_snapshotter"
-    ./gradlew --no-daemon eclipse "$@"
+    # The IDE sees the newest release in the catalog.
+    read -r release api < <(zig build releases | jq -r '.include[-1] | "\(.release) \(.api)"')
+    ./gradlew --no-daemon "-Pminecraft_version=$release" "-Pregistry_api=$api" eclipse "$@"
 )

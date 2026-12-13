@@ -1,5 +1,5 @@
 const std = @import("std");
-const game_data = @import("game_data");
+const protocols = @import("protocols");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -7,8 +7,8 @@ pub fn build(b: *std.Build) void {
     const module = b.addModule("chat", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
     inline for (.{ "lightning_rod", "minecraft_packets", "players", "sessions" }) |name|
         module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
-    module.addImport("wire_1_21_5", b.dependency("protocol_1_21_5", .{ .target = target, .optimize = optimize }).module("wire"));
-    module.addImport("wire_26_3", b.dependency("protocol_26_3", .{ .target = target, .optimize = optimize }).module("wire"));
+    module.addImport("wire_1_21_5", b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("wire_1_21_5"));
+    module.addImport("wire_26_3", b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("wire_26_3"));
     // The tests stand in a transport, of the network types sessions is built on.
     module.addImport("networking", b.dependency("sessions", .{ .target = target, .optimize = optimize }).module("sessions").import_table.get("networking").?);
 
@@ -16,13 +16,7 @@ pub fn build(b: *std.Build) void {
     // so encodings that differ between releases are always compiled and tested. Consumers
     // supply their own selection.
     if (b.dep_prefix.len == 0) {
-        const single = b.option(bool, "single-release", "Select only the gameplay baseline release, the smallest catalog a server can run") orelse false;
-        const releases = b.option([]const u8, "releases", "Comma-separated protocol releases, every supported one by default") orelse if (single) game_data.minecraft_version else "";
-        const selected = if (releases.len == 0)
-            b.lazyDependency("protocols", .{ .target = target, .optimize = optimize })
-        else
-            b.lazyDependency("protocols", .{ .target = target, .optimize = optimize, .releases = releases });
-        if (selected) |protocols| b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols.module("protocols"));
+        b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols.select(b, target, optimize, protocols.option(b)));
     }
 
     const filter = b.option([]const u8, "test-filter", "Run matching tests");

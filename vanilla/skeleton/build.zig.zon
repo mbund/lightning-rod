@@ -8,7 +8,7 @@
         .vanilla_difficulty = .{ .path = "../difficulty" },
         .vanilla_mobs = .{ .path = "../mobs" },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },
-        .protocols = .{ .path = "../../protocols", .lazy = true },
+        .protocols = .{ .path = "../../protocols" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

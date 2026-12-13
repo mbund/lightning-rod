@@ -12,9 +12,8 @@ pub fn build(b: *std.Build) void {
     baseline.addOption([]const u8, "version", game_data.minecraft_version);
     prepare.root_module.addOptions("baseline", baseline);
     const run_prepare = b.addRunArtifact(prepare);
-    const snapshotter = b.dependency("registry_snapshotter", .{ .@"minecraft-version" = game_data.minecraft_version });
-    const api = registry_snapshotter.apiForVersion(snapshotter.builder, game_data.minecraft_version);
-    const adapter = if (std.mem.eql(u8, api, "modern")) "current" else api;
+    const api = registry_snapshotter.catalog.versions[registry_snapshotter.catalog.releaseIndex(game_data.minecraft_version).?].api;
+    const adapter = if (api == .modern) "current" else @tagName(api);
     run_prepare.addFileArg(b.path("java/LightingOracle.java"));
     run_prepare.addFileArg(b.path(b.fmt("java/{s}/OracleApi.java", .{adapter})));
     run_prepare.addArg((b.root.joinString(b.allocator, ".zig-cache/oracle.bin") catch @panic("OOM")));

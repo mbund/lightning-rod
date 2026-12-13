@@ -14,7 +14,7 @@
         .world_blocks = .{ .path = "../world_blocks" },
         .worlds = .{ .path = "../worlds" },
         .storage = .{ .path = "../storage" },
-        .protocols = .{ .path = "../protocols", .lazy = true },
+        .protocols = .{ .path = "../protocols" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

@@ -4,5 +4,5 @@
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{ .encoding = .{ .path = "../protocol_encoding" } },
-    .paths = .{ "build.zig", "build.zig.zon", "codegen.zig", "java_version.zig", "contracts.zig", "src" },
+    .paths = .{ "build.zig", "build.zig.zon", "codegen.zig", "contracts.zig", "src" },
 }

@@ -17,8 +17,6 @@
         .nbt = .{ .path = "../../nbt" },
         .players = .{ .path = "../../players" },
         .random_ticks = .{ .path = "../../random_ticks" },
-        .protocol_1_21_5 = .{ .path = "../../protocol_versions/v1_21_5" },
-        .protocol_26_3 = .{ .path = "../../protocol_versions/v26_3" },
         .replication = .{ .path = "../../replication" },
         .sessions = .{ .path = "../../sessions" },
         .storage = .{ .path = "../../storage" },
@@ -35,7 +33,7 @@
         .vanilla_world = .{ .path = "../world" },
         .world_blocks = .{ .path = "../../world_blocks" },
         .worlds = .{ .path = "../../worlds" },
-        .protocols = .{ .path = "../../protocols", .lazy = true },
+        .protocols = .{ .path = "../../protocols" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

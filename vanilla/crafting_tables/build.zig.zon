@@ -11,7 +11,7 @@
         .vanilla_blocks = .{ .path = "../blocks" },
         .vanilla_containers = .{ .path = "../containers" },
         .minecraft_packets = .{ .path = "../../minecraft_packets" },
-        .protocols = .{ .path = "../../protocols", .lazy = true },
+        .protocols = .{ .path = "../../protocols" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

@@ -9,7 +9,7 @@
         .lightning_rod = .{ .path = ".." },
         .minecraft_packets = .{ .path = "../minecraft_packets" },
         .players = .{ .path = "../players" },
-        .protocols = .{ .path = "../protocols", .lazy = true },
+        .protocols = .{ .path = "../protocols" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

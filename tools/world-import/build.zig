@@ -1,4 +1,5 @@
 const std = @import("std");
+const protocols_build = @import("protocols");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -9,11 +10,7 @@ pub fn build(b: *std.Build) void {
     }
     // The server accepts every supported release unless told otherwise, and a client whose
     // encoding was not prepared here makes each column compile on first delivery.
-    const releases = b.option([]const u8, "releases", "Comma-separated Minecraft releases to prepare chunk delivery for (default: every supported release)") orelse "";
-    const protocols = (if (releases.len == 0)
-        b.dependency("protocols", .{ .target = target, .optimize = optimize })
-    else
-        b.dependency("protocols", .{ .target = target, .optimize = optimize, .releases = releases })).module("protocols");
+    const protocols = protocols_build.select(b, target, optimize, protocols_build.option(b));
     module.addImport("protocols", protocols);
     b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols);
     const executable = b.addExecutable(.{ .name = "world-import", .root_module = module });

@@ -8,7 +8,8 @@
 //!     _ = test_build.addServer(.{ .root_source_file = b.path("main.zig") });
 
 const std = @import("std");
-const protocol_catalog = @import("protocols").catalog;
+const protocols_build = @import("protocols");
+const protocol_catalog = protocols_build.catalog;
 const manifest = @import("../src/manifest.zig");
 const selection = @import("../src/selection.zig");
 const Clients = @import("clients.zig").Clients;
@@ -51,7 +52,7 @@ const standard_modules = [_]struct { name: []const u8, dependency: []const u8, m
     .{ .name = "sessions", .dependency = "sessions", .module = "sessions" },
     .{ .name = "terrain", .dependency = "terrain", .module = "terrain" },
     .{ .name = "vanilla", .dependency = "vanilla", .module = "lightning_rod_vanilla_1_21_6" },
-    .{ .name = "wire_1_21_5", .dependency = "protocol_1_21_5", .module = "wire" },
+    .{ .name = "wire_1_21_5", .dependency = "protocols", .module = "wire_1_21_5" },
     .{ .name = "worlds", .dependency = "worlds", .module = "worlds" },
 };
 
@@ -64,6 +65,7 @@ pub const Test = struct {
     manifest: manifest.Manifest,
     /// Comma-separated releases the selected scenarios need. Empty selects every release.
     releases: []const u8,
+    selected: ?*std.Build.Module = null,
     runs: []const *std.Build.Step.Run,
     server_step: *std.Build.Step,
     /// The test directory name, which names the server.
@@ -75,7 +77,7 @@ pub const Test = struct {
     /// A module of the standard set, built for this test's target.
     pub fn module(self: *Test, name: []const u8) *std.Build.Module {
         if (std.mem.eql(u8, name, "e2e")) return self.e2e.module("e2e");
-        if (std.mem.eql(u8, name, "protocols")) return self.protocols().module("protocols");
+        if (std.mem.eql(u8, name, "protocols")) return self.protocols();
         if (std.mem.eql(u8, name, "e2e_profile")) return self.e2e.builder.dependency("e2e_profile", .{
             .target = self.target,
             .optimize = self.optimize,
@@ -134,8 +136,10 @@ pub const Test = struct {
         executable.addStepDependencies(self.server_step);
     }
 
-    fn protocols(self: *Test) *std.Build.Dependency {
-        return self.e2e.builder.dependency("protocols", .{ .target = self.target, .optimize = self.optimize, .releases = self.releases });
+    /// The protocols module over the selected releases, made once.
+    fn protocols(self: *Test) *std.Build.Module {
+        if (self.selected == null) self.selected = protocols_build.select(self.e2e.builder, self.target, self.optimize, self.releases);
+        return self.selected.?;
     }
 };
 

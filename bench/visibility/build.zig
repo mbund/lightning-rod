@@ -1,10 +1,11 @@
 const std = @import("std");
 const game_data = @import("game_data");
+const protocols_build = @import("protocols");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const protocols = b.dependency("protocols", .{ .target = target, .optimize = optimize, .releases = game_data.minecraft_version }).module("protocols");
+    const protocols = protocols_build.select(b, target, optimize, game_data.minecraft_version);
     const packets = b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets");
     packets.addImport("protocols", protocols);
     const occlusion = b.dependency("occlusion", .{ .target = target, .optimize = optimize }).module("occlusion");

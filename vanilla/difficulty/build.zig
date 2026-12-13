@@ -1,5 +1,5 @@
 const std = @import("std");
-const game_data = @import("game_data");
+const protocols = @import("protocols");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -7,18 +7,12 @@ pub fn build(b: *std.Build) void {
     const module = b.addModule("vanilla_difficulty", .{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
     inline for (.{ "chat", "commands", "domains", "lightning_rod", "players", "records", "storage", "vanilla_player", "vanilla_world" }) |name|
         module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
-    module.addImport("wire_1_21_5", b.dependency("protocol_1_21_5", .{ .target = target, .optimize = optimize }).module("wire"));
-    module.addImport("wire_1_21_6", b.dependency("protocol_1_21_6", .{ .target = target, .optimize = optimize }).module("wire"));
+    module.addImport("wire_1_21_5", b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("wire_1_21_5"));
+    module.addImport("wire_1_21_6", b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("wire_1_21_6"));
 
     // Standalone development selects every supported release, as vanilla_world does.
     if (b.dep_prefix.len == 0) {
-        const single = b.option(bool, "single-release", "Select only the gameplay baseline release, the smallest catalog a server can run") orelse false;
-        const releases = b.option([]const u8, "releases", "Comma-separated protocol releases, every supported one by default") orelse if (single) game_data.minecraft_version else "";
-        const selected = if (releases.len == 0)
-            b.lazyDependency("protocols", .{ .target = target, .optimize = optimize })
-        else
-            b.lazyDependency("protocols", .{ .target = target, .optimize = optimize, .releases = releases });
-        if (selected) |protocols| b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols.module("protocols"));
+        b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols.select(b, target, optimize, protocols.option(b)));
     }
 
     const filter = b.option([]const u8, "test-filter", "Run matching tests");

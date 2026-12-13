@@ -3,10 +3,9 @@ plugins {
     id 'net.fabricmc.fabric-loom' version "${loom_version}" apply false
 }
 
-def versions = new groovy.json.JsonSlurper().parse(file('versions.json'))
-def minecraftVersion = providers.gradleProperty('minecraft_version').getOrElse(versions.last().release)
-def release = versions.find { it.release == minecraftVersion }
-def api = providers.gradleProperty('registry_api').getOrElse(release == null ? 'current' : release.api)
+// The release and its extractor come from catalog.zig, through build.zig or the CI matrix.
+def minecraftVersion = providers.gradleProperty('minecraft_version').get()
+def api = providers.gradleProperty('registry_api').get()
 if (!['legacy', 'input', 'network', 'modern', 'current', 'layered'].contains(api)) throw new GradleException("Unsupported registry API: ${api}")
 def modern = ['modern', 'current', 'layered'].contains(api)
 apply plugin: modern ? 'net.fabricmc.fabric-loom' : 'fabric-loom'

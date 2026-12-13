@@ -17,7 +17,7 @@
         .vanilla_content = .{ .path = "../content" },
         .vanilla_items = .{ .path = "../items" },
         .worlds = .{ .path = "../../worlds" },
-        .protocols = .{ .path = "../../protocols", .lazy = true },
+        .protocols = .{ .path = "../../protocols" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

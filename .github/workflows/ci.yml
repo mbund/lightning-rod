@@ -59,16 +59,18 @@ jobs:
 
   versions:
     name: Discover Java versions
+    needs: prepare-zig
     runs-on: ubuntu-24.04
     outputs:
       clients: ${{ steps.versions.outputs.clients }}
       registries: ${{ steps.versions.outputs.registries }}
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/dependencies
       - id: versions
         run: |
           echo "clients=$(jq -c '{include: .}' e2e/client/versions.json)" >> "$GITHUB_OUTPUT"
-          echo "registries=$(jq -c '{include: .}' registry_snapshotter/versions.json)" >> "$GITHUB_OUTPUT"
+          echo "registries=$(cd registry_snapshotter && bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build releases)" >> "$GITHUB_OUTPUT"
 
   prepare-jdk:
     name: Prepare JDK
@@ -310,7 +312,7 @@ jobs:
         id: server
         with:
           path: ${{ runner.temp }}/ci-prepared/previous.tar.zst
-          key: ci-previous-safe-x86_64-baseline-${{ steps.previous.outputs.sha }}-${{ hashFiles('protocols/catalog.zig', 'build.zig.zon') }}
+          key: ci-previous-safe-x86_64-baseline-${{ steps.previous.outputs.sha }}-${{ hashFiles('registry_snapshotter/catalog.zig', 'build.zig.zon') }}
       - uses: ./.github/actions/dependencies
         if: steps.server.outputs.cache-hit != 'true'
         with:

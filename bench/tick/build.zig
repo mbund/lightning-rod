@@ -1,11 +1,10 @@
 const std = @import("std");
+const protocols_build = @import("protocols");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const releases = b.option([]const u8, "releases", "Supported Minecraft releases") orelse "";
-    const selection = if (releases.len == 0) b.dependency("protocols", .{ .target = target, .optimize = optimize }) else b.dependency("protocols", .{ .target = target, .optimize = optimize, .releases = releases });
-    const protocols = selection.module("protocols");
+    const protocols = protocols_build.select(b, target, optimize, protocols_build.option(b));
     const vanilla = b.dependency("vanilla", .{ .target = target, .optimize = optimize }).module("lightning_rod_vanilla_1_21_6");
     b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols);
     const sessions = b.dependency("sessions", .{ .target = target, .optimize = optimize }).module("sessions");
