@@ -26,14 +26,7 @@ pub fn build(b: *std.Build) void {
     const filter = b.option([]const u8, "test-filter", "Run matching tests");
     const test_step = b.step("test", "Verify vanilla gameplay across its packages");
     const fault_disk = b.createModule(.{ .root_source_file = b.dependency("storage", .{ .target = target, .optimize = optimize }).path("src/fault_disk.zig"), .target = target, .optimize = optimize });
-    // Native content must compose without the datapack package, so these tests see a
-    // definitions module that has none.
-    const definitions = b.dependency("vanilla_definitions", .{ .target = target, .optimize = optimize });
-    const native_definitions = b.createModule(.{ .root_source_file = definitions.path("src/root.zig"), .target = target, .optimize = optimize });
-    const definitions_module = definitions.module("vanilla_definitions");
-    for (definitions_module.import_table.keys(), definitions_module.import_table.values()) |name, dependency|
-        if (!std.mem.eql(u8, name, "datapacks")) native_definitions.addImport(name, dependency);
-    const Root = struct { source: []const u8, step: ?[]const u8 = null, description: []const u8 = "", native: bool = false };
+    const Root = struct { source: []const u8, step: ?[]const u8 = null, description: []const u8 = "" };
     for ([_]Root{
         .{ .source = "batch_test" },
         .{ .source = "pickup_test" },
@@ -45,20 +38,16 @@ pub fn build(b: *std.Build) void {
         .{ .source = "world_border_test", .step = "test-world-border", .description = "Verify the world border, its packets and its command" },
         .{ .source = "spawn_test", .step = "test-spawn", .description = "Verify vanilla world and player spawn selection" },
         .{ .source = "enchantment_test", .step = "test-enchantments", .description = "Verify native and datapack enchantment behavior" },
-        .{ .source = "registry_test", .step = "test-registries", .description = "Verify independently owned gameplay definitions" },
         .{ .source = "menu_test", .step = "test-menus", .description = "Verify crafting and container ownership across persistence" },
         .{ .source = "recipe_book_test", .step = "test-recipe-book", .description = "Verify recipe book displays placement and persistence" },
-        .{ .source = "definition_provider_test", .step = "test-content", .description = "Verify loaded content and client registry configuration", .native = true },
-        .{ .source = "native_content_test", .step = "test-native-content", .description = "Verify gameplay composition without the datapack package", .native = true },
-        .{ .source = "datapacks_test", .step = "test-datapacks", .description = "Verify optional datapack adapters and native composition" },
+        .{ .source = "content_test", .step = "test-content", .description = "Verify content composition, datapacks and client registries" },
         .{ .source = "mobs_test", .step = "test-mobs", .description = "Verify mob path types and loot against vanilla" },
         .{ .source = "boats_test", .step = "test-boats", .description = "Verify boats against vanilla" },
         .{ .source = "player_moves_test", .step = "test-player-moves", .description = "Verify moves into blocks are put back" },
         .{ .source = "survival_test", .step = "test-survival", .description = "Verify hunger, eating and death against vanilla" },
     }) |root| {
         const test_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{root.source})), .target = target, .optimize = optimize });
-        for (module.import_table.keys(), module.import_table.values()) |name, dependency|
-            test_module.addImport(name, if (root.native and std.mem.eql(u8, name, "vanilla_definitions")) native_definitions else dependency);
+        for (module.import_table.keys(), module.import_table.values()) |name, dependency| test_module.addImport(name, dependency);
         test_module.addImport("fault_disk", fault_disk);
         const run = b.addRunArtifact(b.addTest(.{ .root_module = test_module, .filters = if (filter) |value| &.{value} else &.{} }));
         test_step.dependOn(&run.step);
