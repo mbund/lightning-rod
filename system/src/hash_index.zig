@@ -114,6 +114,7 @@ pub fn HashIndex(comptime P: type, comptime Key: type, comptime Value: type) typ
             const old = &self.tables[self.current];
             const new = &self.tables[self.current ^ 1];
             assert(new.len == 0);
+            errdefer new.clear();
             try new.ensureFilled(@max(first_room, 2 * old.len), .{ .key = 0, .value = undefined, .used = false });
             self.current ^= 1;
             for (0..old.len) |at| {
@@ -183,4 +184,24 @@ test "a hash index holds what a plain map would, through growth, removals and cl
         while (all.next()) |entry| : (seen += 1) try testing.expectEqual(model.get(entry.key).?, entry.value.*);
         try testing.expectEqual(model.count(), seen);
     }
+}
+
+test "running out of pages while doubling leaves a hash index as it was" {
+    // Three pages: the table that doubles to two pages fits, the one after takes a page and fails.
+    const P = pages.Pages(4096);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pool = try P.Pool.init(arena.allocator(), 3 * P.page_bytes);
+    var index = try HashIndex(P, u64, u32).init(arena.allocator(), &pool);
+    var count: u32 = 0;
+    while (index.getOrAdd(count)) |found| : (count += 1) {
+        found.value.* = count;
+    } else |err| try testing.expectEqual(error.MemoryExhausted, err);
+    const free = pool.freeCount();
+    try testing.expect(free > 0);
+    // Again, and nothing is lost or kept.
+    try testing.expectError(error.MemoryExhausted, index.getOrAdd(count));
+    try testing.expectEqual(free, pool.freeCount());
+    try testing.expectEqual(@as(usize, count), index.len);
+    for (0..count) |key| try testing.expectEqual(@as(u32, @intCast(key)), index.get(key).?.*);
 }
