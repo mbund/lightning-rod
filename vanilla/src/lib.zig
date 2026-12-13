@@ -29,6 +29,8 @@ const Visibility = @import("replication").visibility.Visibility;
 pub const Replication = @import("replication").replication.Replication;
 pub const Tracking = @import("replication").tracking.Tracking;
 pub const TrackingPass = @import("replication").tracking.TrackingPass;
+pub const EntitySyncs = @import("replication").entity_sync.EntitySyncs;
+pub const EntitySyncPass = @import("replication").entity_sync.EntitySyncPass;
 const Bossbars = @import("bossbars").bossbars.Bossbars;
 const Chat = @import("chat").chat.Chat;
 const PlayerChat = @import("chat").player_chat.PlayerChat;
@@ -125,9 +127,7 @@ pub const item_actions = @import("vanilla_items").item_actions;
 pub const Enchantments = @import("vanilla_items").enchantments.Enchantments;
 pub const ItemContent = @import("vanilla_items").item_content.ItemContent;
 pub const Experience = @import("vanilla_survival").experience.Experience;
-pub const ExperienceReplication = @import("vanilla_survival").experience_replication.ExperienceReplication;
 pub const ItemTick = @import("vanilla_inventory").item_tick.ItemTick;
-pub const ItemReplication = @import("vanilla_inventory").item_replication.ItemReplication;
 pub const BlockLoot = @import("vanilla_blocks").block_loot.BlockLoot;
 pub const Mining = @import("vanilla_blocks").mining.Mining;
 pub const Growth = @import("vanilla_blocks").growth.Growth;
@@ -151,23 +151,18 @@ pub const Difficulty = difficulty.Difficulty;
 pub const DifficultyCommands = difficulty.DifficultyCommands;
 pub const LocalDifficulty = difficulty.LocalDifficulty;
 pub const mob_goals = @import("vanilla_mobs").goals;
-pub const MobReplication = @import("vanilla_mobs").mob_replication.MobReplication;
 pub const SpawnEggs = @import("vanilla_mobs").spawn_eggs.SpawnEggs;
 pub const Melee = @import("vanilla_mobs").melee.Melee;
 pub const Projectiles = @import("vanilla_mobs").projectiles.Projectiles;
-pub const ProjectileReplication = @import("vanilla_mobs").projectile_replication.ProjectileReplication;
 pub const Ranged = @import("vanilla_mobs").ranged.Ranged;
 pub const MobInteraction = @import("vanilla_mobs").mob_interaction.MobInteraction;
 pub const Boats = @import("vanilla_mobs").boats.Boats;
 pub const BoatItems = @import("vanilla_mobs").boat_items.BoatItems;
-pub const BoatReplication = @import("vanilla_mobs").boat_replication.BoatReplication;
 pub const Explosions = @import("vanilla_blocks").explosions.Explosions;
 pub const Tnt = @import("vanilla_mobs").tnt.Tnt;
-pub const TntReplication = @import("vanilla_mobs").tnt_replication.TntReplication;
 pub const FallingBlocks = @import("vanilla_falling_blocks").falling_blocks.FallingBlocks;
 pub const ConcretePowder = @import("vanilla_falling_blocks").concrete_powder.ConcretePowder;
 pub const Anvils = @import("vanilla_falling_blocks").anvils.Anvils;
-pub const FallingBlockReplication = @import("vanilla_falling_blocks").falling_block_replication.FallingBlockReplication;
 pub const Placement = @import("vanilla_blocks").placement.Placement;
 pub const BlockWrites = @import("world_blocks").BlockWrites;
 pub const BlockEvents = @import("vanilla_blocks").block_events.BlockEvents;
@@ -225,6 +220,8 @@ const defaults = lightning_rod.plugin.compose(.{
     // Players are entities: they place themselves among them as they come and go.
     lightning_rod.plugin.configured(Entities, Entities.Configuration.forPlayers((Players.Configuration{}).maximum)),
     lightning_rod.plugin.configured(Players, Players.Configuration{}),
+    // What each kind sends of its entities, as it registers: run once entities ticked.
+    lightning_rod.plugin.configured(EntitySyncs, .{}),
     // What clients have applied, marked before and after what each tick sends them.
     lightning_rod.plugin.configured(Markers, .{}),
     // Players' turns: among entities, and as connections tick.
@@ -370,14 +367,9 @@ const defaults = lightning_rod.plugin.compose(.{
     // Connections after the worlds, as MinecraftServer.tickChildren ticks them.
     lightning_rod.plugin.configured(ConnectionTicks, .{}),
     lightning_rod.plugin.configured(TrackingPass, .{}),
-    lightning_rod.plugin.configured(ProjectileReplication, .{}),
-    lightning_rod.plugin.configured(ExperienceReplication, .{}),
-    lightning_rod.plugin.configured(MobReplication, MobReplication.Configuration{}),
-    lightning_rod.plugin.configured(BoatReplication, .{}),
-    lightning_rod.plugin.configured(TntReplication, .{}),
-    lightning_rod.plugin.configured(FallingBlockReplication, .{}),
     lightning_rod.plugin.configured(Equipment, Equipment.Configuration{}),
-    lightning_rod.plugin.configured(ItemReplication, ItemReplication.Configuration{}),
+    // After every plugin that adds a turn.
+    lightning_rod.plugin.configured(EntitySyncPass, .{}),
     // Last, so what the tick changed is in the store as it ends.
     lightning_rod.plugin.configured(BlockWrites, .{}),
     // The terrain thread is handed what the tick made once it is all written.

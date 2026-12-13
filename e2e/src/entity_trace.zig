@@ -16,8 +16,9 @@ pub const EntityTrace = struct {
         entities: *entities.Entities,
         dropped: *vanilla.ItemEntities,
         projectiles: *vanilla.Projectiles,
-        item_replication: *vanilla.ItemReplication,
-        projectile_replication: *vanilla.ProjectileReplication,
+        item_tick: *vanilla.ItemTick,
+        /// Ticks after every kind's replication.
+        syncs: *vanilla.EntitySyncPass,
     };
 
     deps: Dependencies,
@@ -39,7 +40,7 @@ pub const EntityTrace = struct {
         const file: ?std.Io.File = if (config.directory) |directory| file: {
             var opened = try std.Io.Dir.cwd().openDir(io, directory, .{});
             defer opened.close(io);
-            if (deps.item_replication.sync.models != null) model_file = try opened.createFile(io, "server.model.entities", .{});
+            if (deps.item_tick.client_models != null) model_file = try opened.createFile(io, "server.model.entities", .{});
             break :file try opened.createFile(io, "server.entities", .{});
         } else null;
         self.* = .{ .deps = deps, .io = io, .file = file, .writer = if (file) |value| value.writer(io, buffer) else undefined, .buffer = buffer, .model_file = model_file, .model_buffer = model_buffer };
@@ -91,9 +92,9 @@ pub const EntityTrace = struct {
     /// An item as the traced client's class has it, where replication predicts items: the first
     /// viewer's, as a proof has one client.
     fn modelOf(self: *const EntityTrace, entity: entities.Id) ?Shown {
-        const prediction = &(self.deps.item_replication.sync.models orelse return null);
+        const prediction = self.deps.item_tick.client_models orelse return null;
         const slot = self.deps.entities.directory.slotOf(entity) orelse return null;
-        var viewers = prediction.deps.tracking.known(slot).iterator();
+        var viewers = prediction.tracking.known(slot).iterator();
         const player = viewers.next() orelse return null;
         const model = prediction.lastModelOf(slot, entity, prediction.classOf(slot, player)) orelse return null;
         return .{ .position = model.position, .velocity = model.velocity, .on_ground = model.on_ground };

@@ -26,6 +26,7 @@ const item_data = @import("vanilla_items").item_data;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const Experience = @import("vanilla_survival").experience.Experience;
+const EntitySyncs = @import("replication").entity_sync.EntitySyncs;
 const orb_hazards = @import("vanilla_survival").orb_hazards;
 const ExperienceState = @import("vanilla_player").experience_state.State;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
@@ -737,6 +738,9 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .inventory = fixture.menu,
         .storage = try store.openSpace("experience"),
         .record_workspaces = resources,
+        .packets = sender,
+        // Never started: nothing replicates orbs here.
+        .syncs = try EntitySyncs.init(allocator, .{}, .{ .players = fixture.players, .sessions = fixture.service, .packets = sender, .entities = fixture.bodies }),
     });
     // Orbs hear of the columns that load, and of those that tick, from the first tick on.
     domains.tick();

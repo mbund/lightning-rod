@@ -32,6 +32,8 @@ const Drift = models_module.Drift;
 const IndexSet = lightning_rod.system.IndexSet;
 
 const none = std.math.maxInt(u32);
+/// The most slots a kind is handed to visit at once.
+pub const max_batch = 16;
 /// Turns of the wheel entities are due on: more than the longest update interval.
 const wheel_ticks = 64;
 /// The most ticks an entity its clients step and that moves goes without being put right for
@@ -349,8 +351,9 @@ pub const Event = union(enum) {
 };
 
 /// A kind's ServerEntity. `Data` is what the kind synchronizes, with a fresh entity's values as
-/// its defaults, and `Kind` the kind itself, which its `Spec` says the rest of.
-pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
+/// its defaults, and `Kind` the kind itself, which its `Spec` says the rest of. A kind registers
+/// one as it begins, and `EntitySyncPass` runs it each tick once entities ticked.
+pub fn Sync(comptime Data: type, comptime Kind: type) type {
     return struct {
         const Self = @This();
         pub const DataChanges = Changes(Data);
@@ -358,6 +361,11 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// What a kind supplies.
         pub const Spec = struct {
             kind: *Kind,
+            /// Where its sends go among the turns each tick, as `EntitySyncs.Turn.order`.
+            order: u8,
+            /// Its entities, tracked at the range their owner declared: null for a kind that adds
+            /// them with `track` as they come.
+            tracking: ?Tracking.Spec,
             /// Writes the entries `changes` names, in key order.
             write_data: *const fn (kind: *Kind, entries: *Entries, data: Data, changes: DataChanges) anyerror!void,
             /// Where the entity in a slot is: asked only on the ticks something of it goes.
@@ -366,6 +374,16 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             identity: *const fn (kind: *Kind, slot: u32) Identity,
             /// How its clients move it between what they are sent. No default: every kind says.
             client: Client,
+            /// The slots the tick visits, in order and `batch` at most at once: each one of the
+            /// kind's goes through `update`, and any other is passed over.
+            visit: *const fn (kind: *Kind, slots: []const u32) anyerror!void,
+            batch: usize = 1,
+            /// Before the tick begins, and once all of it went.
+            prepare: ?*const fn (kind: *Kind) anyerror!void = null,
+            finish: ?*const fn (kind: *Kind) anyerror!void = null,
+            /// What tracking finding one of its entities gone from memory does, for a kind with more
+            /// to it than its removal going to whoever has it.
+            gone: ?*const fn (kind: *Kind, slot: u32) anyerror!void = null,
             /// Room for one entity's data packet, when it can be more than 256 bytes.
             data_bytes: ?*const fn (kind: *Kind, slot: u32) usize = null,
             /// Whether the data is written for each recipient apart, as `entries.recipient` says.
@@ -378,10 +396,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             equipment: ?*const fn (kind: *Kind, slot: u32) Equipment = null,
         };
 
-        /// What decides whether an entity has anything to send this tick, read every tick.
+        /// What decides whether an entity has anything to send this tick, read every tick. Its
+        /// id is its slot's, and whether its audience changed tracking's.
         pub const Subject = struct {
-            /// Its entity id, which a slot holds until it is let go.
-            id: u64,
             /// Entity.hasImpulse: the server alone changed how it moves, as a hit, a knock or a
             /// push. A change of its data that changes how its clients step it is one too. It goes
             /// now, whatever its interval.
@@ -396,8 +413,6 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             /// The equipment slots whose stacks changed this tick, as
             /// LivingEntity.detectEquipmentUpdates finds them: they go to its viewers at once.
             equipment_changed: u6 = 0,
-            /// Whether tracking changed its audience this tick, as `Tracking.changed` says.
-            changed: bool,
             /// Nothing of it changes until its kind says so, as a sleeping item or a stuck arrow: it
             /// is not visited on its interval, so the move of nothing ServerEntity sends every 60
             /// ticks and its resync every 400 updates, which tell a client nothing, are left out.
@@ -468,16 +483,15 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         const Due = struct { tick: u64 = 0, next: u32 = none, previous: u32 = none, scheduled: bool = false };
 
         const Held = struct { slot: u32 = 0, id: u64 = 0, event: Event = .{ .status = 0 } };
+        const Pending = struct { slot: u32, event: Event };
 
-        pub const Configuration = struct {
-            /// Events held at once for viewers not yet sent them; past it the oldest is let go.
-            events: usize = 1024,
-            /// Keep a hash of every packet asked to be sent and whom to, for runs to be compared by.
-            trace_sends: bool = false,
-        };
-        pub const Dependencies = struct { players: *const Players, sessions: *sessions.Service, packets: *packets.Packets, tracking: *Tracking, tracker: ?Tracking.TrackerId = null, pool: *entities.Pool, slots: usize, directory: *const entities.Directory };
+        pub const Configuration = EntitySyncs.Configuration;
+        pub const Dependencies = struct { players: *const Players, sessions: *sessions.Service, packets: *packets.Packets, pool: *entities.Pool, slots: usize, directory: *const entities.Directory };
 
         deps: Dependencies,
+        /// Who has each entity, from when it starts: nothing is sent before.
+        tracking: *Tracking = undefined,
+        running: bool = false,
         /// What the kind supplies.
         spec: Spec,
         /// By slot, what its viewers were last sent: in the pool, not written out with it.
@@ -510,12 +524,19 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         held_rows: []usize,
         held_first: usize = 0,
         held_count: usize = 0,
+        /// Events befallen since its turn last came, in order: they go to whoever has their
+        /// entity when it comes, as tracking moves on between.
+        pending: []Pending,
+        pending_count: usize = 0,
         /// What changed, who is owed whole, and by turn of the wheel the entities whose interval
         /// falls then: only these are visited, as nothing else has anything to send.
         visit: Visit,
-        /// The trackers whose changes visit its entities: one for each range its kinds have.
+        /// The trackers whose changes visit its entities: one for each range its kinds have, and
+        /// those asked for before it started.
         trackers: [Tracking.max_trackers]Tracking.TrackerId = undefined,
         tracker_count: usize = 0,
+        waiting: [Tracking.max_trackers]Tracking.Spec = undefined,
+        waiting_count: usize = 0,
         dues: entities.Array(Due),
         wheel: [wheel_ticks]u32 = @splat(none),
         /// Whom a data packet written for each recipient apart reached and missed, gathered.
@@ -532,8 +553,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
 
         pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies, spec: Spec) !Self {
             if (config.events == 0) return error.InvalidEventCapacity;
+            if (spec.batch == 0 or spec.batch > max_batch) return error.InvalidConfiguration;
             const simulated = spec.client == .simulates;
-            const words = deps.tracking.row_words;
+            const words = Tracking.rowWordsOf(deps.players.records.len);
             var self: Self = .{
                 .deps = deps,
                 .spec = spec,
@@ -546,9 +568,10 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 .batch = try .init(allocator, deps.players, deps.packets, deps.sessions, words),
                 .held = try allocator.alloc(Held, config.events),
                 .held_rows = try allocator.alloc(usize, config.events * words),
+                .pending = try allocator.alloc(Pending, config.events),
                 .tracing = config.trace_sends,
                 .models = switch (spec.client) {
-                    .simulates => |simulation| if (simulation.models) |models| try .init(allocator, models, .{ .players = deps.players, .tracking = deps.tracking, .pool = deps.pool, .slots = deps.slots, .roundings = roundings }) else null,
+                    .simulates => |simulation| if (simulation.models) |models| try .init(allocator, models, .{ .players = deps.players, .pool = deps.pool, .slots = deps.slots, .roundings = roundings }) else null,
                     .unpredictable => null,
                 },
                 .drift = if (simulated) try .init(allocator, deps.players.records.len) else null,
@@ -558,19 +581,86 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             };
             @memset(self.full, 0);
             @memset(self.held_rows, 0);
-            if (deps.tracker) |tracker| try self.track(tracker);
+            if (spec.tracking) |tracked| try self.track(tracked);
             return self;
         }
 
-        /// A tracker's changes visit the kind's entities too, as a kind of several ranges has one
-        /// for each.
-        pub fn track(self: *Self, tracker: Tracking.TrackerId) !void {
+        /// A kind's sync, made as the kind begins and run by `EntitySyncPass` in its turn.
+        pub fn register(allocator: std.mem.Allocator, syncs: *EntitySyncs, spec: Spec) !*Self {
+            const self = try allocator.create(Self);
+            const owned = syncs.deps.entities;
+            self.* = try .init(allocator, syncs.config, .{ .players = syncs.deps.players, .sessions = syncs.deps.sessions, .packets = syncs.deps.packets, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, spec);
+            try syncs.add(.{ .context = self, .order = spec.order, .start = startTurn, .tick = tickTurn });
+            return self;
+        }
+
+        fn startTurn(context: *anyopaque, tracking: *Tracking) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            return self.start(tracking);
+        }
+
+        fn tickTurn(context: *anyopaque) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            return self.tick();
+        }
+
+        /// Its entities' audiences are tracking's from here on: the trackers asked for so far
+        /// are registered, in the order they were asked for.
+        pub fn start(self: *Self, tracking: *Tracking) !void {
+            assert(!self.running);
+            self.tracking = tracking;
+            if (self.models) |*models| models.tracking = tracking;
+            self.running = true;
+            for (self.waiting[0..self.waiting_count]) |tracked| try self.track(tracked);
+            self.waiting_count = 0;
+        }
+
+        /// Entities of more kinds visit it too, as a kind of several ranges has a tracker for each.
+        pub fn track(self: *Self, tracked: Tracking.Spec) !void {
+            if (!self.running) {
+                if (self.waiting_count == self.waiting.len) return error.TooManyTrackers;
+                self.waiting[self.waiting_count] = tracked;
+                self.waiting_count += 1;
+                return;
+            }
             if (self.tracker_count == self.trackers.len) return error.TooManyTrackers;
+            const tracker = try self.tracking.register(tracked);
             // Clients step every entity they have: one shown where the server does not tick it
             // would move on a client and stand still here.
-            if (self.spec.client == .simulates and !self.deps.tracking.ticksWhereShown(tracker, self.deps.players.config.simulation_distance)) return error.InvalidConfiguration;
+            if (self.spec.client == .simulates and !self.tracking.ticksWhereShown(tracker, self.deps.players.config.simulation_distance)) return error.InvalidConfiguration;
             self.trackers[self.tracker_count] = tracker;
             self.tracker_count += 1;
+        }
+
+        /// Whether any client has the entity in a slot.
+        pub fn viewed(self: *const Self, slot: u32) bool {
+            return self.running and self.tracking.known(slot).any();
+        }
+
+        /// One tick of the kind's ServerEntities: what befell them goes first, then those gone,
+        /// then every one visited, then what is queued.
+        pub fn tick(self: *Self) !void {
+            const kind = self.spec.kind;
+            errdefer self.abandon();
+            if (self.spec.prepare) |prepare| try prepare(kind);
+            try self.holdPending();
+            try self.begin();
+            for (self.trackers[0..self.tracker_count]) |tracker| {
+                var changes = self.tracking.changesOf(tracker);
+                while (changes.next()) |change| if (change.gone) {
+                    if (self.spec.gone) |gone_from| try gone_from(kind, change.slot) else try self.gone(change.slot);
+                };
+            }
+            var visiting = try self.collect();
+            var slots: [max_batch]u32 = undefined;
+            while (true) {
+                var count: usize = 0;
+                while (count < self.spec.batch) : (count += 1) slots[count] = visiting.next() orelse break;
+                if (count == 0) break;
+                try self.spec.visit(kind, slots[0..count]);
+            }
+            try self.finish();
+            if (self.spec.finish) |finished| try finished(kind);
         }
 
         fn row(self: *Self, at: usize) []usize {
@@ -595,7 +685,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         }
 
         /// A tick begins: what befell entities since the last goes first, in order.
-        pub fn begin(self: *Self) !void {
+        fn begin(self: *Self) !void {
             errdefer self.batch.abandon();
             @memset(self.full, 0);
             self.full_count = 0;
@@ -620,7 +710,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             put(alone, moved.player);
             for (0..self.views.len) |at| {
                 const slot: u32 = @intCast(at);
-                if (self.views.at(slot).id == 0 or !self.deps.tracking.known(slot).contains(moved.player)) continue;
+                if (self.views.at(slot).id == 0 or !self.tracking.known(slot).contains(moved.player)) continue;
                 if (self.views.at(slot).resting) continue;
                 self.behind(slot, self.set(alone), .whole, null);
             }
@@ -628,7 +718,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         }
 
         /// A tick ends: what is queued goes.
-        pub fn finish(self: *Self) !void {
+        fn finish(self: *Self) !void {
             defer {
                 self.tick_count += 1;
                 if (self.models) |*models| models.advance();
@@ -638,7 +728,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         }
 
         /// Gives up what is queued, as a failed tick does.
-        pub fn abandon(self: *Self) void {
+        fn abandon(self: *Self) void {
             self.batch.abandon();
         }
 
@@ -686,7 +776,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// now. Nothing else has anything to send. Walked while the tick's sends go: one owed only
         /// to viewers who had no room for something earlier this tick is passed over, as it would
         /// be refused too, and offered again next tick.
-        pub fn collect(self: *Self) !Visiting {
+        fn collect(self: *Self) !Visiting {
             const visit = &self.visit;
             // Models judged apart from their entity this tick, or a viewer's class without one.
             if (self.models) |*models| for (models.owing.values()) |slot| visit.mark(@intCast(slot));
@@ -699,7 +789,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                 at = due.next;
             }
             assert(self.tracker_count > 0);
-            try visit.collect(self.deps.tracking, self.trackers[0..self.tracker_count], self.deps.directory);
+            try visit.collect(self.tracking, self.trackers[0..self.tracker_count], self.deps.directory);
             return .{ .sync = self };
         }
 
@@ -741,7 +831,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// Whether any player an entity has something for had room for everything sent them this
         /// tick: those it is owed to, and those tracking spawns or removes it for. One gone goes.
         fn roomFor(self: *const Self, slot: u32) bool {
-            const tracking = self.deps.tracking;
+            const tracking = self.tracking;
             const stale = tracking.stale(slot);
             const change = tracking.changed(slot);
             if (change) |found| if (found.gone) return true;
@@ -772,10 +862,10 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// An entity visited: due again when its interval next falls, and owed while a viewer is.
         fn visited(self: *Self, slot: u32, view: *View, resting: bool, joining: bool) !void {
             const visit = &self.visit;
-            if (self.deps.tracking.stale(slot).any()) visit.owe(slot) else visit.settle(slot);
+            if (self.tracking.stale(slot).any()) visit.owe(slot) else visit.settle(slot);
             // One no client has, or is being spawned for, has nothing to send on its interval, and
             // one at rest nothing new: tracking's change, or its kind stirring it, brings it back.
-            if (resting or !(joining or self.deps.tracking.known(slot).any())) {
+            if (resting or !(joining or self.tracking.known(slot).any())) {
                 self.unschedule(slot);
                 return;
             }
@@ -819,8 +909,8 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
 
         /// Who has the entity and is not behind: who its deltas go to.
         fn current(self: *Self, slot: u32) bit_sets.Set {
-            const known = self.deps.tracking.known(slot);
-            const stale = self.deps.tracking.stale(slot);
+            const known = self.tracking.known(slot);
+            const stale = self.tracking.stale(slot);
             const words = self.row(2);
             for (words, 0..) |*word, at| word.* = known.wordAt(at) & ~stale.wordAt(at);
             if (self.leaving) for (words, self.row(1)) |*word, removing| {
@@ -839,7 +929,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             // and that kind's own view is what they are owed by.
             const holder = self.deps.directory.entry(slot);
             if (!holder.retired and holder.id != self.views.at(slot).id) return;
-            const tracking = self.deps.tracking;
+            const tracking = self.tracking;
             const known = tracking.known(slot);
             const stale = tracking.stale(slot);
             var already = false;
@@ -867,21 +957,22 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// The spec's `body` is asked only on the ticks something of it goes, and its `identity`
         /// only to spawn it.
         pub fn update(self: *Self, slot: u32, subject: Subject) !void {
-            const tracking = self.deps.tracking;
+            const tracking = self.tracking;
+            const id = self.deps.directory.entry(slot).id;
             const view = try self.viewOf(slot);
             var body: ?Body = null;
-            if (view.id != subject.id) {
+            if (view.id != id) {
                 assert(!tracking.known(slot).any());
                 self.unschedule(slot);
                 body = self.spec.body(self.spec.kind, slot);
-                view.* = start(subject, body.?);
+                view.* = fresh(id, subject, body.?);
                 view.started = self.tick_count -% subject.age;
                 view.corrected = self.tick_count;
             }
             // Removals first; spawns after its changes went to those who have it, so new viewers
             // are shown it as everyone now has it. Data written for each recipient apart pairs as
             // vanilla orders it, all of it first.
-            const change: ?Tracking.Change = if (subject.changed) tracking.changed(slot).? else null;
+            const change = tracking.changed(slot);
             if (change) |value| {
                 if (self.personalized()) try self.pairing(slot, self.spec.identity(self.spec.kind, slot), view, value, &body) else try self.leave(slot, value);
             }
@@ -977,7 +1068,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             const due = !subject.resting and self.tick_count -% view.corrected >= backstop_ticks;
             const forced = taken.forced or subject.impulse or subject.hurt_marked or settled or due;
             if (forced) owed = self.allClasses();
-            if (owed != 0) try self.correct(slot, subject.id, known, self.bodyOf(slot, body), owed, forced, view);
+            if (owed != 0) try self.correct(slot, view.id, known, self.bodyOf(slot, body), owed, forced, view);
             if (changes.any()) {
                 try self.queue(slot, known, .{ .metadata = .{ .id = entities.Entities.networkOfSlot(slot), .data = now, .changes = changes } });
                 view.data = now;
@@ -1099,14 +1190,14 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
 
         /// An entity gone from memory: only its removal is left, for whoever has it.
         pub fn gone(self: *Self, slot: u32) !void {
-            const change = self.deps.tracking.changed(slot) orelse return;
+            const change = self.tracking.changed(slot) orelse return;
             const removed = self.row(1);
             @memset(removed, 0);
             try self.remove(slot, change.remove, removed);
-            self.deps.tracking.confirm(slot, self.deps.tracking.nobody(), self.set(removed));
+            self.tracking.confirm(slot, self.tracking.nobody(), self.set(removed));
             // Whom the removal missed still have it, and tracking offers it them again.
             // Its view goes once no client has it: until then it is what they were last sent.
-            if (!self.deps.tracking.known(slot).any()) self.drop(slot);
+            if (!self.tracking.known(slot).any()) self.drop(slot);
         }
 
         /// The slot is let go: what is queued of it goes first, as it settles by its slot.
@@ -1129,7 +1220,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     while (try groups.next()) |group| try self.pair(slot, identity, view, group.viewers, spawned, group.shown, group.exact);
                 },
             };
-            self.deps.tracking.confirm(slot, self.set(spawned), self.set(removed));
+            self.tracking.confirm(slot, self.set(spawned), self.set(removed));
         }
 
         /// Removals, but not before an event a client is owed of it, in the batch: tracking hears
@@ -1310,9 +1401,9 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             return false;
         }
 
-        fn start(subject: Subject, body: Body) View {
+        fn fresh(id: u64, subject: Subject, body: Body) View {
             return .{
-                .id = subject.id,
+                .id = id,
                 .base = body.position,
                 .yaw = packDegrees(body.yaw),
                 .pitch = packDegrees(body.pitch),
@@ -1347,7 +1438,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// batch then misses is behind on that part again. Each part costs about what the change
         /// missed did, so a client short of room for a while is not owed more than it can take.
         fn catchUp(self: *Self, slot: u32, view: *View, body: *?Body) !void {
-            const tracking = self.deps.tracking;
+            const tracking = self.tracking;
             const stale = tracking.stale(slot);
             assert(stale.any());
             const caught = self.row(3);
@@ -1475,7 +1566,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
             // What follows goes to those that took the move, or fell behind by it.
             if (sent_position) {
                 view.base = subject.position;
-                self.deps.tracking.history.record(id, subject.position);
+                self.tracking.history.record(id, subject.position);
             }
             if (changes.any()) {
                 try self.queue(slot, known, .{ .metadata = .{ .id = id, .data = now, .changes = changes } });
@@ -1495,11 +1586,25 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
 
         // Events.
 
-        /// What befell the entity in a slot, for whoever has it now: sent at the next tick's
-        /// beginning, before its removal, and again to whoever had no room for it. Past the
-        /// events held, what is held goes now, and then the oldest is let go.
+        /// What befell the entity in a slot, for whoever has it when its turn comes: sent then,
+        /// before its removal, and again to whoever had no room for it. Past the events pending,
+        /// those go to whoever has their entities now.
         pub fn hold(self: *Self, slot: u32, event: Event) !void {
-            const known = self.deps.tracking.known(slot);
+            if (!self.running) return;
+            if (self.pending_count == self.pending.len) try self.holdPending();
+            self.pending[self.pending_count] = .{ .slot = slot, .event = event };
+            self.pending_count += 1;
+        }
+
+        fn holdPending(self: *Self) !void {
+            defer self.pending_count = 0;
+            for (self.pending[0..self.pending_count]) |pending| try self.holdNow(pending.slot, pending.event);
+        }
+
+        /// An event for whoever has its entity now. Past the events held, what is held goes now,
+        /// and then the oldest is let go.
+        fn holdNow(self: *Self, slot: u32, event: Event) !void {
+            const known = self.tracking.known(slot);
             if (!known.any()) return;
             if (self.held_count == self.held.len) try self.sendHeld();
             if (self.held_count == self.held.len) {
@@ -1531,7 +1636,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
                     continue;
                 }
                 // Only those who still have it: one that reconnected since never saw it.
-                const known = self.deps.tracking.known(held.slot);
+                const known = self.tracking.known(held.slot);
                 for (owed, 0..) |*word, index| word.* &= known.wordAt(index);
                 for (pending, owed, blocked) |*word, value, stop| word.* = value & ~stop;
                 if (!any(pending)) continue;
@@ -1690,7 +1795,7 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         /// What a queued packet reached: whom a delta missed are behind; tracking hears who took a
         /// spawn or a removal.
         fn settleQueued(self: *Self, queued: Queued, accepted: bit_sets.Set, _: usize) !void {
-            const tracking = self.deps.tracking;
+            const tracking = self.tracking;
             switch (queued.purpose) {
                 .delta => {
                     const missed = self.batch.missedOf(accepted);
@@ -1837,6 +1942,93 @@ pub fn EntitySync(comptime Data: type, comptime Kind: type) type {
         }
     };
 }
+
+/// What replication sends of entities once they ticked, as turns in a fixed order: every kind's
+/// sync, and what else goes between them. Kinds register theirs as they begin, so a kind comes and
+/// goes with its own plugin. `EntitySyncPass` starts them once tracking is there and runs them.
+pub const EntitySyncs = struct {
+    pub const id = "lightning_rod:entity_syncs";
+    pub const Configuration = struct {
+        /// Events each kind holds at once for viewers not yet sent them, past which the oldest go.
+        events: usize = 1024,
+        /// Keep a hash of every packet each kind asks to be sent and whom to, for runs to be
+        /// compared by.
+        trace_sends: bool = false,
+    };
+    pub const Dependencies = struct { players: *Players, sessions: *sessions.Service, packets: *packets.Packets, entities: *entities.Entities };
+
+    /// Something sent each tick in its place among the rest.
+    pub const Turn = struct {
+        context: *anyopaque,
+        /// Its place, the lowest first: the kinds keep the order their replication ran in as
+        /// plugins of their own, projectiles 10, orbs 20, mobs 30, boats 40, primed TNT 50,
+        /// falling blocks 60, players' equipment 70, items 80.
+        order: u8,
+        tick: *const fn (context: *anyopaque) anyerror!void,
+        /// Told who tracks entities, before the first tick.
+        start: ?*const fn (context: *anyopaque, tracking: *Tracking) anyerror!void = null,
+    };
+    const max_turns = 16;
+
+    config: Configuration,
+    deps: Dependencies,
+    turns: [max_turns]Turn = undefined,
+    count: usize = 0,
+    started: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*EntitySyncs {
+        if (config.events == 0) return error.InvalidEventCapacity;
+        const self = try allocator.create(EntitySyncs);
+        self.* = .{ .config = config, .deps = deps };
+        return self;
+    }
+
+    /// A turn of its own, in its order among the rest: two never share one.
+    pub fn add(self: *EntitySyncs, turn: Turn) !void {
+        if (self.started) return error.AlreadyStarted;
+        if (self.count == max_turns) return error.TooManyTurns;
+        var at = self.count;
+        while (at > 0 and self.turns[at - 1].order > turn.order) : (at -= 1) self.turns[at] = self.turns[at - 1];
+        if (at > 0 and self.turns[at - 1].order == turn.order) return error.TurnTaken;
+        self.turns[at] = turn;
+        self.count += 1;
+    }
+
+    /// The turns in order.
+    pub fn all(self: *const EntitySyncs) []const Turn {
+        return self.turns[0..self.count];
+    }
+
+    fn start(self: *EntitySyncs, tracking: *Tracking) !void {
+        assert(!self.started);
+        self.started = true;
+        for (self.all()) |turn| if (turn.start) |begin| try begin(turn.context, tracking);
+    }
+
+    fn tick(self: *EntitySyncs) !void {
+        for (self.all()) |turn| try turn.tick(turn.context);
+    }
+};
+
+/// Runs the turns of `EntitySyncs` each tick, after tracking's second pass.
+pub const EntitySyncPass = struct {
+    pub const id = "lightning_rod:entity_sync_pass";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct { syncs: *EntitySyncs, tracking: *Tracking };
+
+    syncs: *EntitySyncs,
+
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*EntitySyncPass {
+        const self = try allocator.create(EntitySyncPass);
+        self.* = .{ .syncs = deps.syncs };
+        try deps.syncs.start(deps.tracking);
+        return self;
+    }
+
+    pub fn tick(self: *EntitySyncPass) !void {
+        try self.syncs.tick();
+    }
+};
 
 /// Hashes a value field by field, so padding and an empty optional's payload are left out.
 fn trace(hasher: *std.hash.Wyhash, value: anytype) void {

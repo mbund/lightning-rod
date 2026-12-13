@@ -25,20 +25,17 @@ pub const random_positions = @import("random_positions.zig");
 pub const damage = @import("damage.zig");
 pub const melee = @import("melee.zig");
 pub const projectiles = @import("projectiles.zig");
-pub const projectile_replication = @import("projectile_replication.zig");
 pub const ranged = @import("ranged.zig");
 pub const projectile_store = @import("projectile_store.zig");
 pub const mob_interaction = @import("mob_interaction.zig");
 pub const boat = @import("boat.zig");
 pub const boats = @import("boats.zig");
 pub const boat_items = @import("boat_items.zig");
-pub const boat_replication = @import("boat_replication.zig");
 pub const targets = @import("targets.zig");
 pub const hostile = @import("hostile.zig");
 pub const mob_equipment = @import("mob_equipment.zig");
 pub const mob_combat = @import("mob_combat.zig");
 pub const tnt = @import("tnt.zig");
-pub const tnt_replication = @import("tnt_replication.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -50,8 +47,6 @@ comptime {
     _ = &mobs.Mobs.tickRun;
     _ = &mobs.Mobs.checkpoint;
     _ = &mobs.Mobs.spawn;
-    _ = &mob_replication.MobReplication.init;
-    _ = &mob_replication.MobReplication.tick;
     _ = &spawn_eggs.SpawnEggs.init;
     _ = &mob_interaction.MobInteraction.init;
     _ = &melee.Melee.init;
@@ -63,12 +58,8 @@ comptime {
     _ = &boats.Boats.tickRun;
     _ = &boats.Boats.checkpoint;
     _ = &boat_items.BoatItems.init;
-    _ = &boat_replication.BoatReplication.init;
-    _ = &boat_replication.BoatReplication.tick;
     _ = &tnt.Tnt.init;
     _ = &tnt.Tnt.tickRun;
     _ = &tnt.Tnt.checkpoint;
     _ = &tnt.Tnt.digest;
-    _ = &tnt_replication.TntReplication.init;
-    _ = &tnt_replication.TntReplication.tick;
 }

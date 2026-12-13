@@ -15,6 +15,7 @@ const Items = @import("vanilla_items").items.Items;
 const Dimensions = @import("vanilla_content").dimensions.Dimensions;
 const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 const hazards_module = @import("item_hazards.zig");
+const ItemReplication = @import("item_replication.zig").ItemReplication;
 const replication = @import("replication");
 
 const Models = replication.models.Models;
@@ -33,6 +34,8 @@ pub const ItemTick = struct {
     pub const Configuration = struct {
         /// Seeds what pushes items out of blocks they are stuck in: vanilla's Entity.random.
         seed: u64 = 0x6974656d73,
+        /// Send items as vanilla's ServerEntity does, for measuring against.
+        vanilla_sync: bool = false,
     };
 
     pub const Dependencies = struct {
@@ -52,6 +55,8 @@ pub const ItemTick = struct {
         block_edits: *BlockEdits,
         rain: *Rain,
         damage_types: *DamageTypes,
+        /// What sends items to clients: without it, as where items alone are tested, nothing does.
+        syncs: ?*replication.entity_sync.EntitySyncs = null,
     };
 
     deps: Dependencies,
@@ -67,8 +72,10 @@ pub const ItemTick = struct {
     /// Where the items near one merging are, in order.
     nearby: []entities.space.Entry,
     random: std.Random.DefaultPrng,
+    /// What clients are sent of items.
+    sends: ?*ItemReplication = null,
     /// What clients have of items, which step them themselves: each item's models are stepped
-    /// beside it, as their clients step it. Their replication sets it.
+    /// beside it, as their clients step it.
     client_models: ?*Models = null,
     /// While entities tick: this tick's number.
     now: u64 = 0,
@@ -92,6 +99,11 @@ pub const ItemTick = struct {
             .nearby = try allocator.alloc(entities.space.Entry, 1024),
             .random = .init(config.seed),
         };
+        if (deps.syncs) |syncs| {
+            const sends = try ItemReplication.init(allocator, config.vanilla_sync, .{ .dropped = deps.dropped, .entities = deps.entities, .inventories = deps.inventories, .items = deps.items, .syncs = syncs });
+            self.sends = sends;
+            self.client_models = sends.models();
+        }
         try deps.physics.deps.levels.deps.world_blocks.follow(.init(ItemTick, self, blocksChanged));
         try deps.entities.addTicker(self.ticker());
         return self;

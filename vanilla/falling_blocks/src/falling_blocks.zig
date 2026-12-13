@@ -24,6 +24,7 @@ const state_names = @import("vanilla_content").state_names;
 const replaceable = @import("vanilla_blocks").replaceable;
 const explosions_module = @import("vanilla_blocks").explosions;
 const bodies = @import("vanilla_bodies");
+const entity_sync = @import("replication").entity_sync;
 
 const Ticks = ticks_module.Ticks;
 const Explosions = explosions_module.Explosions;
@@ -216,6 +217,7 @@ pub const FallingBlocks = struct {
         block_definitions: *Blocks,
         storage: storage.Space,
         record_workspaces: *records.Workspaces,
+        syncs: *entity_sync.EntitySyncs,
     };
 
     const record_prefix = 0x46;
@@ -234,8 +236,8 @@ pub const FallingBlocks = struct {
     column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
     retired: []entities.Id,
     retired_count: usize = 0,
-    /// Falling blocks whose replicated state changed since replication last looked.
-    replicated: lightning_rod.system.IndexSet,
+    /// What clients are sent of falling blocks.
+    sync: *Sync = undefined,
     work: block_effects.Scratch = .{},
     effects: Effects,
     /// By block: the tick kind it falls by, for the blocks that fall.
@@ -279,7 +281,6 @@ pub const FallingBlocks = struct {
             .sound_seeds = .init(config.seed ^ 0x736f756e64),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .retired = try allocator.alloc(entities.Id, bound),
-            .replicated = try .init(allocator, bound),
             .effects = try .init(allocator, deps.players),
             .tick_kinds = try allocator.alloc(?ticks_module.Kind, registry.blocks.len),
             .kind_blocks = try allocator.alloc(u16, falling_count),
@@ -294,6 +295,18 @@ pub const FallingBlocks = struct {
         @memset(self.items, null);
         // EntityType.FALLING_BLOCK's clientTrackingRange of 10 chunks.
         try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken, .present = sleeperPresent } }, .tracking_range = 10 * 16 });
+        self.sync = try Sync.register(allocator, deps.syncs, .{
+            .kind = self,
+            .order = 60,
+            .tracking = .{ .kinds = kinds },
+            .write_data = writeData,
+            .body = syncBody,
+            .identity = identity,
+            .visit = visit,
+            .gone = gone,
+            // EntityType.FALLING_BLOCK's updateInterval.
+            .client = .{ .unpredictable = .{ .update_interval = 20 } },
+        });
         try deps.entities.addTicker(.init(FallingBlocks, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(FallingBlocks, self, loadColumns, unloadColumns));
@@ -434,7 +447,7 @@ pub const FallingBlocks = struct {
             .old_position = position,
         };
         try self.falling.add(entity, body_state, falling, self.shape());
-        self.replicated.insert(self.falling.slotOf(entity).?);
+        self.sync.mark(self.falling.slotOf(entity).?);
     }
 
     fn uuidOf(self: *FallingBlocks, entity: entities.Id) u128 {
@@ -510,7 +523,7 @@ pub const FallingBlocks = struct {
         if (!falling.removed) try self.settle(&level, slot, state, falling);
         state.velocity = .{ state.velocity[0] * 0.98, state.velocity[1] * 0.98, state.velocity[2] * 0.98 };
         falling.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         if (!std.meta.eql(before.position, state.position)) try self.places.move(slot, state.world, state.position);
         if (!falling.removed and self.config.sleep) try self.lull(slot, state, falling);
     }
@@ -917,7 +930,7 @@ pub const FallingBlocks = struct {
         const falling = self.falling.ptr(slot);
         falling.impulse = true;
         falling.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         return null;
     }
 
@@ -947,21 +960,72 @@ pub const FallingBlocks = struct {
     /// told every client, as a slot taken again before then would be another entity to them.
     fn forgetRetired(self: *FallingBlocks) !void {
         for (self.retired[0..self.retired_count]) |entity| {
-            const gone = try self.falling.ptrById(entity) orelse continue;
-            if (gone.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
-            gone.stored = null;
+            const retired = try self.falling.ptrById(entity) orelse continue;
+            if (retired.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            retired.stored = null;
             self.deps.entities.places.remove(entity);
             self.falling.dropBodyById(entity);
         }
         self.retired_count = 0;
     }
 
-    /// Lets go of a removed one in a slot, once no client knows of it.
-    pub fn forget(self: *FallingBlocks, slot: u32) void {
-        assert(self.falling.ptr(slot).removed);
-        self.replicated.remove(slot);
-        self.falling.removeById(self.deps.entities.directory.entry(slot).id);
+    // Replication: ServerEntity on EntityType.FALLING_BLOCK's interval.
+
+    /// Lets go of a removed one in a slot, once no client knows of it, its slot free to be taken
+    /// again.
+    fn release(self: *FallingBlocks, slot: u32) !void {
+        if (self.sync.viewed(slot)) return;
+        const entry = self.deps.entities.directory.entry(slot);
+        if (self.falling.slotOf(entry.id) != slot or !self.falling.ptr(slot).removed) return;
+        try self.sync.forget(slot);
+        self.falling.removeById(entry.id);
     }
+
+    fn gone(self: *FallingBlocks, slot: u32) !void {
+        try self.sync.gone(slot);
+        try self.release(slot);
+    }
+
+    fn visit(self: *FallingBlocks, slots: []const u32) !void {
+        for (slots) |slot| {
+            if (self.falling.slotOf(self.deps.entities.directory.entry(slot).id) != slot) continue;
+            const falling = self.falling.ptr(slot);
+            // Removed: its removal goes with tracking's changes, and the slot once no client has it.
+            if (falling.removed) {
+                try self.release(slot);
+                continue;
+            }
+            try self.sync.update(slot, .{
+                .impulse = falling.impulse,
+                .data = .{ .burning = falling.fire_ticks > 0, .start = .{ .x = falling.start.x, .y = falling.start.y, .z = falling.start.z } },
+            });
+            falling.impulse = false;
+        }
+    }
+
+    fn writeData(_: *FallingBlocks, entries: *entity_sync.Entries, data: Data, changes: Sync.DataChanges) !void {
+        if (changes.contains(.burning)) try entries.putByte(0, if (data.burning) 1 else 0);
+        if (changes.contains(.start)) try entries.putBlockPos(8, data.start);
+    }
+
+    /// FallingBlockEntity.getAddEntityPacket: the spawn's data is the block, as Block.getId numbers it.
+    fn identity(self: *FallingBlocks, slot: u32) Sync.Identity {
+        const state = self.deps.entities.body(slot).?;
+        return .{ .uuid = state.uuid, .entity_type = state.kind, .object_data = .{ .block_state = self.falling.ptr(slot).state } };
+    }
+
+    /// Where it is, one asleep as far along its path as the ticks since.
+    fn syncBody(self: *FallingBlocks, slot: u32) Sync.Body {
+        const now = self.present(slot) catch unreachable;
+        return .{ .position = now.body.position, .velocity = now.body.velocity, .yaw = now.body.yaw, .pitch = now.body.pitch, .on_ground = now.falling.on_ground };
+    }
+
+    /// What vanilla synchronizes for a falling block: Entity's flags and DATA_START_POS.
+    const Data = struct {
+        burning: bool = false,
+        start: entity_sync.BlockPos = .{ .x = 0, .y = 0, .z = 0 },
+    };
+    const Sync = entity_sync.Sync(Data, FallingBlocks);
 
     /// Every falling block's state and body, for telling two runs apart.
     pub fn digest(self: *FallingBlocks) !u64 {
@@ -988,7 +1052,6 @@ pub const FallingBlocks = struct {
         for (self.scratch[0..leaving_count]) |entity| {
             // Sleepers whose paths cross it woke where they are as it stopped.
             assert(!self.falling.ptr(self.falling.slotOf(entity).?).asleep);
-            self.replicated.remove(self.falling.slotOf(entity).?);
             const state = (try self.deps.entities.getById(entity)).?;
             const falling = (try self.falling.takeById(entity)).?;
             if (falling.removed) {

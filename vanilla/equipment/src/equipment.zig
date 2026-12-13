@@ -10,6 +10,7 @@ const sessions = @import("sessions");
 const inventories = @import("inventories");
 const item_packets = @import("vanilla_items").item_packets;
 const Replication = @import("replication").replication.Replication;
+const EntitySyncs = @import("replication").entity_sync.EntitySyncs;
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
 const Items = @import("vanilla_items").items.Items;
 const Players = @import("players").players.Players;
@@ -34,6 +35,7 @@ pub const Equipment = struct {
         placement: *placement.Placement,
         mining: *mining.Mining,
         pickup: *item_pickup.ItemPickup,
+        syncs: *EntitySyncs,
     };
 
     const Subject = struct {
@@ -91,10 +93,18 @@ pub const Equipment = struct {
             for (&subject.dirty, 0..) |*row, slot| row.* = selections.row(index * 8 + 2 + slot);
         }
         self.* = .{ .actors = try IndexSet.init(allocator, count), .selections = selections, .scratch = try bit_sets.Matrix.init(allocator, 3, count), .recipients = try allocator.alloc(sessions.Handle, count), .targets = try allocator.alloc(Target, count), .deps = deps, .subjects = subjects, .observer = try deps.inventories.observe(allocator, count) };
+        // Its turn among the entity syncs: after falling blocks, before items.
+        try deps.syncs.add(.{ .context = self, .order = 70, .tick = turn });
         return self;
     }
 
-    pub fn tick(self: *Equipment) !void {
+    fn turn(context: *anyopaque) anyerror!void {
+        const self: *Equipment = @ptrCast(@alignCast(context));
+        return self.send();
+    }
+
+    /// What players wear and hold changed: their viewers are sent it.
+    fn send(self: *Equipment) !void {
         const players = self.deps.players;
         for (players.activeSlots()) |index| self.actors.insert(index);
         var retiring: usize = 0;

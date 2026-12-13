@@ -23,6 +23,10 @@ const Random = @import("vanilla_content").random.Random;
 const item_data = @import("vanilla_items").item_data;
 const encoding = @import("protocol_support");
 const xp = @import("vanilla_player").experience_state;
+const packets = @import("minecraft_packets");
+const wire = @import("wire_1_21_5");
+const entity_sync = @import("replication").entity_sync;
+const world_effects = @import("vanilla_world").world_effects;
 const assert = std.debug.assert;
 
 /// Experience orbs, each a record of its own beside its body, streamed through caches of any
@@ -51,6 +55,8 @@ pub const Experience = struct {
         record_workspaces: *records.Workspaces,
         block_edits: *BlockEdits,
         rain: *Rain,
+        packets: *packets.Packets,
+        syncs: *entity_sync.EntitySyncs,
     };
 
     /// What holds an orb back on its next move: the blocks whose makeStuckInBlock reaches it.
@@ -168,8 +174,6 @@ pub const Experience = struct {
         return entities.durable.key(record_prefix, entities.space.columnOf(body.world, body.position), entity);
     }
 
-    /// A pickup and where the orb was, as the pickup that takes its last point takes its body.
-    pub const Pickup = struct { entity: u64, slot: u32, collector: i32, body: entities.State, value: i32 };
     const Death = struct { handle: ?sessions.Handle = null, life: u32 = 0 };
     /// A player as an orb would look for one to follow: where, and whether it may be followed.
     pub const Followed = struct { handle: ?sessions.Handle = null, world: u32 = 0, position: [3]f64 = @splat(0), followable: bool = false };
@@ -189,18 +193,21 @@ pub const Experience = struct {
     /// Columns read from the store a run at a time, as they come into memory.
     column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
     deaths: []Death,
-    pickups: []Pickup,
     sounds: []Sound,
     /// By player slot, each player as resting orbs last saw it, which a change wakes them for.
     followed: []Followed,
-    pickup_count: usize = 0,
     /// Orbs gone since their records were last let go.
     retired: []entities.Id,
-    /// Orbs whose replicated state changed since replication last looked: their motion's
-    /// revision, or whether they burn. Replication visits these, not every orb.
-    replicated: lightning_rod.system.IndexSet,
+    /// What clients are sent of orbs: those whose motion's revision changed or which began or
+    /// stopped burning are marked, not every orb visited.
+    sync: *Sync = undefined,
     /// Orbs pushed since replication last looked, Entity.hasImpulse: their motion is sent at once.
     impulsed: lightning_rod.system.IndexSet,
+    /// What each client was last sent of its own experience, and the players to send it to.
+    connections: []Connection,
+    tracked: lightning_rod.system.IndexSet,
+    targets: []sessions.Service.Target,
+    deliveries: []sessions.Service.Delivery,
     retired_count: usize = 0,
     nearby: []entities.space.Entry,
     /// What blocks do to orbs.
@@ -223,21 +230,38 @@ pub const Experience = struct {
             .places = &deps.entities.places,
             .scratch = try allocator.alloc(entities.Id, bound),
             .deaths = try allocator.alloc(Death, deps.players.records.len),
-            .pickups = try allocator.alloc(Pickup, deps.players.records.len),
             .sounds = try allocator.alloc(Sound, deps.players.records.len),
             .followed = try allocator.alloc(Followed, deps.players.records.len),
             .random = .{ .source = .init(config.seed) },
             .table = table,
             .nearby = try allocator.alloc(entities.space.Entry, 1024),
             .retired = try allocator.alloc(entities.Id, bound),
-            .replicated = try .init(allocator, deps.entities.directory.capacity()),
+            .connections = try allocator.alloc(Connection, deps.players.records.len),
+            .tracked = try .init(allocator, deps.players.records.len),
+            .targets = try allocator.alloc(sessions.Service.Target, deps.players.records.len),
+            .deliveries = try allocator.alloc(sessions.Service.Delivery, deps.players.records.len),
             .impulsed = try .init(allocator, deps.entities.directory.capacity()),
             .hazards = try .init(allocator, deps.players, deps.block_edits, deps.rain),
         };
         @memset(self.deaths, .{});
         @memset(self.sounds, .{});
         @memset(self.followed, .{});
+        @memset(self.connections, .{});
         try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 6 * 16 });
+        self.sync = try Sync.register(allocator, deps.syncs, .{
+            .kind = self,
+            .order = 20,
+            .tracking = .{ .kinds = kinds },
+            .write_data = writeData,
+            .body = syncBody,
+            .identity = identity,
+            .visit = visit,
+            .prepare = sendExperience,
+            .finish = sendSounds,
+            // A client eases an orb toward what it is sent, and moves it toward its own view of
+            // the nearest player. EntityType.EXPERIENCE_ORB's trackingTickInterval.
+            .client = .{ .unpredictable = .{ .update_interval = 20 } },
+        });
         try deps.entities.addTicker(.init(Experience, self, kinds, batch_max));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Experience, self, loadColumns, unloadColumns));
@@ -276,7 +300,7 @@ pub const Experience = struct {
         const stored = self.orbs.ptr(held.slot);
         assert(self.deps.entities.directory.entry(held.slot).id == held.id);
         if (!std.meta.eql(stored.orb, held.orb)) {
-            if (stored.orb.revision != held.orb.revision or (stored.orb.fire > 0) != (held.orb.fire > 0)) self.replicated.insert(held.slot);
+            if (stored.orb.revision != held.orb.revision or (stored.orb.fire > 0) != (held.orb.fire > 0)) self.sync.mark(held.slot);
             stored.orb = held.orb;
             stored.dirty = true;
         }
@@ -441,6 +465,103 @@ pub const Experience = struct {
         return total;
     }
 
+    // Replication: ServerEntity on the orb's interval, with each player's own experience bar
+    // before and the level-up sounds earned after.
+
+    fn visit(self: *Experience, slots: []const u32) !void {
+        for (slots) |slot| {
+            if (self.orbs.slotOf(self.deps.entities.directory.entry(slot).id) != slot) continue;
+            const stored = self.orbs.ptr(slot);
+            if (!stored.orb.alive) continue;
+            try self.sync.update(slot, .{ .data = .{ .burning = stored.orb.fire > 0, .value = stored.orb.value }, .impulse = self.impulsed.contains(slot) });
+        }
+    }
+
+    fn writeData(_: *Experience, entries: *entity_sync.Entries, data: Data, changes: Sync.DataChanges) !void {
+        if (changes.contains(.burning)) try entries.putByte(0, if (data.burning) 1 else 0);
+        if (changes.contains(.value)) try entries.putInt(8, data.value);
+    }
+
+    fn identity(self: *Experience, slot: u32) Sync.Identity {
+        const state = self.deps.entities.body(slot).?;
+        return .{ .uuid = state.uuid, .entity_type = state.kind };
+    }
+
+    fn syncBody(self: *Experience, slot: u32) Sync.Body {
+        const state = self.current(slot);
+        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = self.orbs.ptr(slot).orb.on_ground };
+    }
+
+    /// What an orb synchronizes: its flags, of which only burning changes, and its value.
+    const Data = struct {
+        burning: bool = false,
+        value: i32 = 0,
+    };
+    const Sync = entity_sync.Sync(Data, Experience);
+
+    /// What a client was last sent of its own experience, as of which connection.
+    const Connection = struct { generation: u32 = 0, life: u32 = 0, world: u32 = 0, ready: bool = false, sent: ?xp.State = null };
+
+    /// Each player's experience bar, when it changed or the client is new to it.
+    fn sendExperience(self: *Experience) !void {
+        for (self.deps.players.activeSlots()) |at| self.tracked.insert(at);
+        var tracked_offset: usize = 0;
+        while (tracked_offset < self.tracked.values().len) {
+            const at = self.tracked.values()[tracked_offset];
+            const player = self.deps.players.records[at];
+            const connection = &self.connections[at];
+            const generation = if (player.handle) |handle| handle.generation else 0;
+            const ready = player.stage == .ready and player.handle != null;
+            if (connection.generation != generation or connection.life != player.life or connection.world != player.world or connection.ready != ready) {
+                connection.* = .{ .generation = generation, .life = player.life, .world = player.world, .ready = ready };
+            }
+            if (player.handle == null) {
+                self.tracked.remove(at);
+                continue;
+            }
+            tracked_offset += 1;
+            const handle = player.handle.?;
+            if (player.stage != .ready or !player.loaded) continue;
+            const points = self.deps.player_states.of(&player).experience;
+            if (connection.sent == null or !std.meta.eql(connection.sent.?, points)) {
+                self.deps.packets.sendPacket(writeExperience, player.protocol, handle, .{points}, 32) catch |err| switch (err) {
+                    error.Closed => continue,
+                    else => return err,
+                };
+                connection.sent = points;
+            }
+        }
+    }
+
+    /// Once orbs went: the pushes are told, and the level-up sounds players earned this tick go
+    /// to those around who can see them.
+    fn sendSounds(self: *Experience) !void {
+        self.impulsed.clear();
+        for (self.deps.players.activeSlots()) |source| {
+            const sound = self.sounds[source];
+            const volume = sound.volume orelse continue;
+            const player = self.deps.players.records[source];
+            var nearby = self.deps.players.nearby(player.world, player.position, 1);
+            var count: usize = 0;
+            while (nearby.next()) |at| {
+                const recipient = self.deps.players.records[at];
+                if (recipient.stage != .ready or recipient.handle == null) continue;
+                if (at != source and !self.sync.tracking.boundsVisible(at, player.world, .{
+                    .minimum = .{ @intFromFloat(@floor(player.position.x - 0.3)), @intFromFloat(@floor(player.position.y)), @intFromFloat(@floor(player.position.z - 0.3)) },
+                    .maximum = .{ @intFromFloat(@ceil(player.position.x + 0.3)), @intFromFloat(@ceil(player.position.y + 1.8)), @intFromFloat(@ceil(player.position.z + 0.3)) },
+                })) continue;
+                const dx = recipient.position.x - player.position.x;
+                const dy = recipient.position.y - player.position.y;
+                const dz = recipient.position.z - player.position.z;
+                if (dx * dx + dy * dy + dz * dz >= 256) continue;
+                self.targets[count] = .{ .handle = recipient.handle.?, .protocol = recipient.protocol };
+                count += 1;
+            }
+            try self.deps.packets.fanout(writeLevelSound, self.targets[0..count], .{ player.position, volume, sound.seed }, 64, self.deliveries[0..count]);
+            self.sounds[source].volume = null;
+        }
+    }
+
     /// Every orb's state and body, for telling two runs apart.
     /// Each with the encoding orbs were kept in before, so digests compare across that change.
     pub fn digest(self: *Experience) !u64 {
@@ -496,9 +617,9 @@ pub const Experience = struct {
     /// Orbs of a box's columns in vanilla's order: x up, z from 0 up then the negative ones,
     /// and in each column its sections' order, as getEntitiesByType goes; `visit` returns
     /// whether to stop.
-    fn eachNear(self: *Experience, world: u32, low: [3]f64, high: [3]f64, context: anytype, comptime visit: fn (@TypeOf(context), entities.space.Entry) anyerror!bool) !void {
+    fn eachNear(self: *Experience, world: u32, low: [3]f64, high: [3]f64, context: anytype, comptime each: fn (@TypeOf(context), entities.space.Entry) anyerror!bool) !void {
         // Every visit here takes only orbs within the box.
-        try self.places.space.eachWithin(world, .{ .low = low, .high = high }, kinds, self.nearby, context, visit);
+        try self.places.space.eachWithin(world, .{ .low = low, .high = high }, kinds, self.nearby, context, each);
     }
 
     pub fn award(self: *Experience, world: u32, position: [3]f64, amount: i32) !void {
@@ -604,7 +725,7 @@ pub const Experience = struct {
             for (&moved.velocity, push) |*axis, added| axis.* += added;
         }
         self.impulsed.insert(slot);
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
     }
 
     /// Whether the orb in a slot is in the world, as an explosion finds it.
@@ -640,7 +761,6 @@ pub const Experience = struct {
             if (!std.meta.eql(self.sounds[index].handle, player.handle) or self.sounds[index].life != player.life) self.sounds[index] = .{ .handle = player.handle, .life = player.life };
             self.sounds[index].ticks +%= 1;
         }
-        self.pickup_count = 0;
         // Orbs hurt to death between ticks.
         try self.forgetRetired();
         // Where nothing follows the loaded domain, orbs follow the players themselves.
@@ -979,8 +1099,8 @@ pub const Experience = struct {
             state.experience_delay = 2;
             self.givePoints(player_index, try self.repair(player_index, held[0].orb.value));
             held[0].orb.count -= 1;
-            self.pickups[self.pickup_count] = .{ .entity = entity, .slot = self.deps.entities.directory.slotOf(entity).?, .collector = @intCast(player_index + 1), .body = held[0].body.?, .value = held[0].orb.value };
-            self.pickup_count += 1;
+            // Owed to whoever has the orb, before it goes for them.
+            try self.sync.hold(self.deps.entities.directory.slotOf(entity).?, .{ .collect = .{ .collector = @intCast(player_index + 1), .count = 1 } });
             if (held[0].orb.count == 0) try self.retire(&held[0]);
         }
     }
@@ -1118,4 +1238,18 @@ pub const Experience = struct {
 
 fn distance(position: [3]f64, player: minecraft.Position) f64 {
     return (position[0] - player.x) * (position[0] - player.x) + (position[1] - player.y) * (position[1] - player.y) + (position[2] - player.z) * (position[2] - player.z);
+}
+
+const level_up = "minecraft:entity.player.levelup";
+
+fn writeExperience(packet: wire.play.toClient.packet_set_experience.Writer, value: xp.State) ![]u8 {
+    return (try (try (try packet.experienceProgress(value.progress)).experienceLevel(value.level)).totalExperience(value.total)).finish();
+}
+
+fn writeLevelSound(packet: wire.play.toClient.packet_sound.Writer, mapping: packets.Registry, position: minecraft.Position, volume: f32, seed: i64) ![]u8 {
+    var sound = try packet.sound();
+    const selected = try packets.nested(.{world_effects.writeSoundHolder}).write(try sound.begin(), world_effects.SoundName{ .name = level_up, .id = world_effects.soundIdOf(mapping, level_up) });
+    const category = try (try sound.advance(selected)).source(7);
+    const located = try (try (try category.x(@intFromFloat(position.x * 8))).y(@intFromFloat(position.y * 8))).z(@intFromFloat(position.z * 8));
+    return (try (try (try located.volume(volume)).pitch(1)).seed(seed)).finish();
 }

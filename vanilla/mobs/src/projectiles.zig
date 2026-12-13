@@ -70,7 +70,7 @@ pub const Data = struct {
     trident: ?struct { loyalty: u8, foil: bool } = null,
 };
 const store = @import("projectile_store.zig");
-const Tracking = @import("replication").tracking.Tracking;
+const entity_sync = @import("replication").entity_sync;
 
 const assert = std.debug.assert;
 const registry = game_data.registry;
@@ -310,6 +310,7 @@ pub const Projectiles = struct {
         domains: *Domains,
         explosions: *explosions_module.Explosions,
         hits: *Hits,
+        syncs: *entity_sync.EntitySyncs,
     };
     /// ServerEntity's update interval for arrows.
     pub const update_interval = 20;
@@ -388,9 +389,10 @@ pub const Projectiles = struct {
     op_count: usize = 0,
     /// Whether this tick has projectiles to see to, as found before entities tick.
     active: bool = false,
-    /// Who sees projectiles, set by ProjectileReplication.
-    tracking: ?*Tracking = null,
-    tracker: Tracking.TrackerId = 0,
+    /// What clients are sent of projectiles, and who has each.
+    sync: *Sync = undefined,
+    /// The projectile being sent, as its body and identity are read.
+    reading: Shown = undefined,
     sleep: bool,
     /// Room for the states a sleeper plans.
     plan_states: [update_interval + 1]Motion = undefined,
@@ -435,9 +437,7 @@ pub const Projectiles = struct {
     /// ticks.
     height_world: ?u32 = null,
     world_height: Height = .{ .minimum = 0, .maximum = 0 },
-    /// For replication, by slot: projectiles whose data changed or that were pushed since it
-    /// last looked, and those pushed; and the pickups players made this tick.
-    replicated: IndexSet,
+    /// For replication, by slot: projectiles pushed since it last looked.
     impulses: IndexSet,
     /// Those whose path this tick met a mob or a player, grown as findTarget sweeps it: a client
     /// steps it against its own copy of them, which lags, so it may hit what the server missed or
@@ -445,8 +445,6 @@ pub const Projectiles = struct {
     uncertain: IndexSet,
     /// The projectile ticking met one so far this tick.
     met_body: bool = false,
-    pickups: []Taken,
-    pickup_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, _: std.Io, configuration: Configuration, deps: Dependencies) !*Projectiles {
         const self = try allocate(allocator, configuration, deps);
@@ -493,10 +491,8 @@ pub const Projectiles = struct {
             .player_type = try entityType("minecraft:player"),
             .watery = try wetStates(allocator),
             .air_state = @intCast(game_data.registry.blockStateId("minecraft:air").?),
-            .replicated = try .init(allocator, deps.entities.directory.capacity()),
             .impulses = try .init(allocator, deps.entities.directory.capacity()),
             .uncertain = try .init(allocator, deps.entities.directory.capacity()),
-            .pickups = try allocator.alloc(Taken, pickups_max),
         };
         @memset(self.seen, .{});
         @memset(self.waiting, 0);
@@ -507,6 +503,18 @@ pub const Projectiles = struct {
         deps.entities.places.space.keepMovers();
         // Projectiles take their turns in the one tick order, a batch at a time.
         try deps.entities.addTicker(.init(Projectiles, self, self.kinds, batch_max));
+        self.sync = try Sync.register(allocator, deps.syncs, .{
+            .kind = self,
+            .order = 10,
+            .tracking = .{ .kinds = self.kinds },
+            .write_data = writeData,
+            .body = syncBody,
+            .identity = identity,
+            .visit = visit,
+            .finish = sent,
+            // A client flies an arrow as the server does, from its spawn's rounded velocity.
+            .client = .{ .simulates = .{} },
+        });
         self.column_reads = try allocator.create(entities.durable.Prefetch(@sizeOf(Projectile)));
         try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumns, unloadColumns));
         try self.records.register(&self.entity_types);
@@ -575,12 +583,6 @@ pub const Projectiles = struct {
                 try self.settle();
             }
         };
-    }
-
-    /// Projectiles are tracked from now on, boxed while they sleep. ProjectileReplication asks.
-    pub fn track(self: *Projectiles, tracking: *Tracking) !void {
-        self.tracker = try tracking.register(.{ .kinds = self.kinds });
-        self.tracking = tracking;
     }
 
     /// The id clients know a projectile in memory by.
@@ -1007,6 +1009,7 @@ pub const Projectiles = struct {
         self.deps.entities.places.space.each(section.world, .{ .min = low, .max = .{ low[0] + 18, low[1] + 18, low[2] + 18 } }, self.kinds, self, struct {
             fn visit(projectiles: *Projectiles, entry: entities.space.Entry) anyerror!bool {
                 projectiles.uncertain.insert(entry.slot);
+                projectiles.sync.mark(entry.slot);
                 return false;
             }
         }.visit) catch |err| {
@@ -1090,7 +1093,6 @@ pub const Projectiles = struct {
         try self.thaw();
         if (self.count == 0) return;
         self.active = true;
-        self.pickup_count = 0;
         self.notice();
         try self.watch();
     }
@@ -1793,8 +1795,8 @@ pub const Projectiles = struct {
 
     /// Whether every player sees a projectile anywhere its feet go in a box as clients have it now.
     fn settled(self: *Projectiles, slot: u32, world: u32, box: entities.Feet) !bool {
-        const tracking = self.tracking orelse return true;
-        return tracking.settled(slot, world, box, half_width, height);
+        if (!self.sync.running) return true;
+        return self.sync.tracking.settled(slot, world, box, half_width, height);
     }
 
     /// The box around each world's players, worked out once a tick; with more worlds than room,
@@ -2327,10 +2329,7 @@ pub const Projectiles = struct {
             },
         }
         // Its pickup, for those who have it, before it goes for them.
-        if (self.pickup_count < self.pickups.len) {
-            self.pickups[self.pickup_count] = .{ .slot = held.slot, .collector = entity_effects.playerId(slot) };
-            self.pickup_count += 1;
-        }
+        try self.sync.hold(held.slot, .{ .collect = .{ .collector = entity_effects.playerId(slot), .count = 1 } });
         projectile.removed = true;
     }
 
@@ -2338,17 +2337,82 @@ pub const Projectiles = struct {
     /// it is looked at; its interval, which ServerEntity sends on, replication keeps itself.
     fn noteChanges(self: *Projectiles, held: *Held) void {
         const projectile = held.projectile;
-        if (projectile.data_changed or projectile.impulse) self.replicated.insert(held.slot);
+        if (projectile.data_changed or projectile.impulse) self.sync.mark(held.slot);
         if (projectile.impulse) self.impulses.insert(held.slot);
-        if (self.met_body) self.uncertain.insert(held.slot);
+        if (self.met_body) {
+            self.uncertain.insert(held.slot);
+            self.sync.mark(held.slot);
+        }
         self.met_body = false;
         projectile.data_changed = false;
         projectile.impulse = false;
     }
 
-    /// A player took a projectile: its pickup goes to whoever has it.
-    pub const Taken = struct { slot: u32, collector: i32 };
-    const pickups_max = 1024;
+    // Replication: tracking says who is to have each, and the sync sends their spawns, removals,
+    // motion and data as ServerEntity does, and their pickups before they go. A sleeper is shown
+    // where its plan has it.
+
+    fn visit(self: *Projectiles, slots: []const u32) !void {
+        for (slots) |slot| {
+            const entry = self.deps.entities.directory.entry(slot);
+            if (entry.id == 0 or entry.retired or !self.holds(slot)) continue;
+            const seen = (try self.shown(slot)) orelse continue;
+            self.reading = seen;
+            try self.sync.update(slot, .{
+                // What the server alone does to it: falling loose, hits, deflections, a loyal
+                // trident's return, and its block hit, whose in-ground flag must not reach a client
+                // before the place it stopped.
+                .impulse = self.impulses.contains(slot),
+                // Its path met a mob or a player, which a client steps it against its own copy of.
+                .uncertain = self.uncertain.contains(slot),
+                .data = .{
+                    .burning = seen.data.burning,
+                    .critical = seen.data.critical,
+                    .pierce = seen.data.pierce,
+                    .in_ground = seen.data.in_ground,
+                    .loyalty = if (seen.data.trident) |trident| trident.loyalty else 0,
+                    .foil = if (seen.data.trident) |trident| trident.foil else false,
+                },
+                .age = seen.age,
+                // Stuck, it stays as it is until something knocks it loose, which marks it.
+                .resting = seen.in_ground,
+            });
+        }
+    }
+
+    fn sent(self: *Projectiles) !void {
+        self.impulses.clear();
+        self.uncertain.clear();
+    }
+
+    fn writeData(_: *Projectiles, entries: *entity_sync.Entries, data: ArrowData, changes: Sync.DataChanges) !void {
+        if (changes.contains(.burning)) try entries.putByte(0, if (data.burning) 1 else 0);
+        if (changes.contains(.critical)) try entries.putByte(8, @intFromBool(data.critical));
+        if (changes.contains(.pierce)) try entries.putByte(9, @intCast(data.pierce));
+        if (changes.contains(.in_ground)) try entries.putBoolean(10, data.in_ground);
+        if (changes.contains(.loyalty)) try entries.putByte(11, @intCast(data.loyalty));
+        if (changes.contains(.foil)) try entries.putBoolean(12, data.foil);
+    }
+
+    fn identity(self: *Projectiles, _: u32) Sync.Identity {
+        return .{ .uuid = self.reading.uuid, .entity_type = self.reading.entity_type, .object_data = .{ .value = self.reading.owner } };
+    }
+
+    fn syncBody(self: *Projectiles, _: u32) Sync.Body {
+        return .{ .position = self.reading.position, .velocity = self.reading.velocity, .yaw = self.reading.yaw, .pitch = self.reading.pitch, .on_ground = self.reading.in_ground };
+    }
+
+    /// AbstractArrow's entity data: its flags, how many it pierces, whether it is stuck, and a
+    /// trident's loyalty and glint.
+    const ArrowData = struct {
+        burning: bool = false,
+        critical: bool = false,
+        pierce: u8 = 0,
+        in_ground: bool = false,
+        loyalty: u8 = 0,
+        foil: bool = false,
+    };
+    const Sync = entity_sync.Sync(ArrowData, Projectiles);
 
     /// A projectile as clients are shown it: where its plan has it now, a sleeper too.
     pub const Shown = struct {

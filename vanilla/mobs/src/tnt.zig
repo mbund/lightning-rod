@@ -21,6 +21,7 @@ const state_names = @import("vanilla_content").state_names;
 const explosions_module = @import("vanilla_blocks").explosions;
 const bodies = @import("vanilla_bodies");
 const Mobs = @import("mobs.zig").Mobs;
+const entity_sync = @import("replication").entity_sync;
 
 const Explosions = explosions_module.Explosions;
 const Fire = @import("vanilla_blocks").fire.Fire;
@@ -169,6 +170,7 @@ pub const Tnt = struct {
         held_items: *HeldItems,
         storage: storage.Space,
         record_workspaces: *records.Workspaces,
+        syncs: *entity_sync.EntitySyncs,
     };
 
     const record_prefix = 0x54;
@@ -188,8 +190,8 @@ pub const Tnt = struct {
     retired_count: usize = 0,
     /// Hits on primed TNT, which projectiles bounce off, all told.
     struck: u64 = 0,
-    /// Primed TNT whose replicated state changed since replication last looked.
-    replicated: lightning_rod.system.IndexSet,
+    /// What clients are sent of primed TNT.
+    sync: *Sync = undefined,
     work: block_effects.Scratch = .{},
     /// By state, the weak signal it gives its neighbours.
     signals: []Signal,
@@ -216,7 +218,6 @@ pub const Tnt = struct {
             .seeds = .init(config.seed),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .retired = try allocator.alloc(entities.Id, bound),
-            .replicated = try .init(allocator, bound),
             .signals = try allocator.alloc(Signal, registry.block_state_names.len),
             .tnt_state = state_names.id("minecraft:tnt[unstable=false]") orelse return error.UnknownBlockState,
             .air_state = state_names.id("minecraft:air") orelse return error.UnknownBlockState,
@@ -226,6 +227,18 @@ pub const Tnt = struct {
         for (self.signals, 0..) |*signal, state| signal.* = signalOf(registry.block_state_names[state]);
         // EntityType.TNT's clientTrackingRange of 10 chunks.
         try deps.entities.declare(.{ .kinds = kinds, .sleeps = .never, .tracking_range = 10 * 16 });
+        self.sync = try Sync.register(allocator, deps.syncs, .{
+            .kind = self,
+            .order = 50,
+            .tracking = .{ .kinds = kinds },
+            .write_data = writeData,
+            .body = syncBody,
+            .identity = identity,
+            .visit = visit,
+            .gone = gone,
+            // EntityType.TNT's updateInterval.
+            .client = .{ .unpredictable = .{ .update_interval = 10 } },
+        });
         try deps.entities.addTicker(.init(Tnt, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Tnt, self, loadColumns, unloadColumns));
@@ -327,7 +340,7 @@ pub const Tnt = struct {
             .old_position = request.position,
         };
         try self.primed.add(entity, state, primed, self.shape());
-        self.replicated.insert(self.primed.slotOf(entity).?);
+        self.sync.mark(self.primed.slotOf(entity).?);
         return entity;
     }
 
@@ -462,7 +475,7 @@ pub const Tnt = struct {
         if (primed.on_ground) state.velocity = .{ state.velocity[0] * 0.7, state.velocity[1] * -0.5, state.velocity[2] * 0.7 };
         primed.fuse -= 1;
         primed.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         if (primed.fuse <= 0) {
             self.discard(slot);
             try self.explode(slot, state.*, primed.*);
@@ -626,7 +639,7 @@ pub const Tnt = struct {
         const primed = self.primed.ptr(slot);
         primed.impulse = true;
         primed.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         return null;
     }
 
@@ -665,21 +678,67 @@ pub const Tnt = struct {
     /// told every client, as a slot taken again before then would be another entity to them.
     fn forgetRetired(self: *Tnt) !void {
         for (self.retired[0..self.retired_count]) |entity| {
-            const gone = try self.primed.ptrById(entity) orelse continue;
-            if (gone.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
-            gone.stored = null;
+            const retired = try self.primed.ptrById(entity) orelse continue;
+            if (retired.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            retired.stored = null;
             self.deps.entities.places.remove(entity);
             self.primed.dropBodyById(entity);
         }
         self.retired_count = 0;
     }
 
-    /// Lets go of a removed one in a slot, once no client knows of it.
-    pub fn forget(self: *Tnt, slot: u32) void {
-        assert(self.primed.ptr(slot).removed);
-        self.replicated.remove(slot);
+    // Replication: ServerEntity on EntityType.TNT's interval, its fuse going as it burns down.
+
+    /// Lets go of a removed one in a slot, once no client knows of it, its slot free to be taken
+    /// again.
+    fn release(self: *Tnt, slot: u32) !void {
+        if (self.sync.viewed(slot)) return;
+        if (self.primed.slotOf(self.deps.entities.directory.entry(slot).id) != slot or !self.primed.ptr(slot).removed) return;
+        try self.sync.forget(slot);
         self.primed.removeById(self.deps.entities.directory.entry(slot).id);
     }
+
+    fn gone(self: *Tnt, slot: u32) !void {
+        try self.sync.gone(slot);
+        try self.release(slot);
+    }
+
+    fn visit(self: *Tnt, slots: []const u32) !void {
+        for (slots) |slot| {
+            if (self.primed.slotOf(self.deps.entities.directory.entry(slot).id) != slot) continue;
+            const primed = self.primed.ptr(slot);
+            // Removed: its removal goes with tracking's changes, and the slot once no client has it.
+            if (primed.removed) {
+                try self.release(slot);
+                continue;
+            }
+            try self.sync.update(slot, .{ .impulse = primed.impulse, .data = .{ .burning = primed.fire_ticks > 0, .fuse = primed.fuse } });
+            primed.impulse = false;
+        }
+    }
+
+    fn writeData(_: *Tnt, entries: *entity_sync.Entries, data: Data, changes: Sync.DataChanges) !void {
+        if (changes.contains(.burning)) try entries.putByte(0, if (data.burning) 1 else 0);
+        if (changes.contains(.fuse)) try entries.putInt(8, data.fuse);
+    }
+
+    fn identity(self: *Tnt, slot: u32) Sync.Identity {
+        const state = self.deps.entities.body(slot).?;
+        return .{ .uuid = state.uuid, .entity_type = state.kind };
+    }
+
+    fn syncBody(self: *Tnt, slot: u32) Sync.Body {
+        const state = self.deps.entities.body(slot).?;
+        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = self.primed.ptr(slot).on_ground };
+    }
+
+    /// What vanilla synchronizes for primed TNT that changes: Entity's flags and PrimedTnt's fuse.
+    /// Its block state stays TNT's, as nothing here sets another.
+    const Data = struct {
+        burning: bool = false,
+        fuse: i32 = default_fuse,
+    };
+    const Sync = entity_sync.Sync(Data, Tnt);
 
     /// Every primed TNT's state and body, for telling two runs apart.
     pub fn digest(self: *Tnt) !u64 {
@@ -703,7 +762,6 @@ pub const Tnt = struct {
             leaving_count += 1;
         }
         for (self.scratch[0..leaving_count]) |entity| {
-            self.replicated.remove(self.primed.slotOf(entity).?);
             const state = (try self.deps.entities.getById(entity)).?;
             const primed = (try self.primed.takeById(entity)).?;
             if (primed.removed) {

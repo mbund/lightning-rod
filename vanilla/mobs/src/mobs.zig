@@ -34,6 +34,8 @@ const content_tags = @import("vanilla_content").content_tags;
 const mob_tick = @import("mob_tick.zig");
 const mob_blocks = @import("vanilla_bodies").mob_blocks;
 const species_data = @import("species.zig");
+const mob_replication = @import("mob_replication.zig");
+const entity_sync = @import("replication").entity_sync;
 const mob_state = @import("mob.zig");
 const JavaRandom = @import("vanilla_bodies").java_random.JavaRandom;
 const pathfinding = @import("pathfinding.zig");
@@ -117,8 +119,6 @@ pub const Mobs = struct {
     pub const id = "minecraft:mobs";
 
     pub const Configuration = struct {
-        /// Events held for the replication between its ticks; past them, it sends them early.
-        events: usize = 1024,
         /// Windows of blocks around awake mobs kept across ticks, by slot: a mob still in the
         /// block it was in, with no section around it changed since, reads its window again rather
         /// than filling it. Mobs whose slots share one fill it in turn.
@@ -168,6 +168,8 @@ pub const Mobs = struct {
         /// What hurts players, as cramming does.
         damage: *PlayerDamage,
         /// The /effect command, which reaches mobs too where the server has it.
+        /// Where mobs are sent from, once a species registers.
+        syncs: *entity_sync.EntitySyncs,
         effect_commands: ?*@import("vanilla_survival").effect_commands.EffectCommands = null,
     };
 
@@ -200,17 +202,20 @@ pub const Mobs = struct {
     ignores_poison: [max_species]bool = @splat(false),
     /// Mobs in memory, by their directory slots.
     active: entities.pool.IndexSet,
-    /// Mobs whose replicated state may have changed since replication last looked: those that
-    /// took their full tick, those changed from outside it, and those removed.
-    replicated: lightning_rod.system.IndexSet,
+    /// What clients are sent of mobs, made as the first species registers: those that took their
+    /// full tick, those changed from outside it, and those removed are marked.
+    sync: *mob_replication.Sync = undefined,
+    /// The mob being sent, as its body and identity are read: whole, or an idle cow from its row.
+    reading: mob_replication.Reading = .{ .idle = undefined },
+    /// Ticks on which some mob's audience changed, for measuring.
+    audience_changes: u64 = 0,
+    audience_changed: bool = false,
+    allocator: std.mem.Allocator,
     /// The classes of blocks, as the levels have them.
     blocks: *mob_blocks.MobBlocks,
     /// The species registered, by their Species.
     species: [max_species]species_data.Traits = undefined,
     species_count: u8 = 0,
-    /// Told of every species as it registers, and of those before when they start listening.
-    species_listeners: [4]SpeciesListener = undefined,
-    species_listener_count: usize = 0,
     /// Seeds for new mobs' randoms, as RandomSupport.generateUniqueSeed gives each entity its own.
     seeds: std.Random.DefaultPrng,
     /// Seeds of sound packets, which vanilla draws from a separate random that nothing else reads.
@@ -237,12 +242,6 @@ pub const Mobs = struct {
     edits_answered_early: u64 = 0,
     /// What went wrong answering edits early, inside a notification, told at the next tick.
     failure: ?anyerror = null,
-    /// What befell mobs since the replication last sent it, in order.
-    events: []mob_state.Event,
-    event_count: usize = 0,
-    /// Sends the events at once, when they fill within a tick; without it, as with no
-    /// replication, nobody hears and they are let go.
-    events_full: ?EventsFull = null,
     /// The projectiles, which mobs shoot, once they start.
     projectiles: ?*@import("projectiles.zig").Projectiles = null,
     /// Attacks' enchantment hooks: their scratch, and the random their effects draw from.
@@ -326,7 +325,7 @@ pub const Mobs = struct {
             .extras = try .init(allocator, pool),
             .effect_store = try .init(allocator, pool),
             .effect_row = try allocator.create([mob_effects.max_row_bytes]u8),
-            .replicated = try .init(allocator, deps.entities.directory.capacity()),
+            .allocator = allocator,
             .blocks = deps.levels.blocks,
             .windows = try allocator.alloc(KeptWindow, config.windows),
             .seeds = .init(config.seed ^ 0x73656564),
@@ -341,7 +340,6 @@ pub const Mobs = struct {
             .path_work = try allocator.alloc(pathfinding.PathNode, path_capacity),
             .scratch_path = try allocator.alloc(pathfinding.PathNode, path_capacity),
             .edits = try allocator.alloc(body.Edit, config.edits),
-            .events = try allocator.alloc(mob_state.Event, config.events),
             .holding_food = try allocator.alloc(u16, deps.players.records.len),
             .present = try allocator.alloc(herd_state.Audience.Player, deps.players.records.len),
             .holders = undefined,
@@ -389,7 +387,12 @@ pub const Mobs = struct {
         self.widest_half = @max(self.widest_half, @as(f64, made.width) / 2);
         self.tallest = @max(self.tallest, @as(f64, made.height));
         try self.readTags();
-        for (self.species_listeners[0..self.species_listener_count]) |listener| try listener.registered(listener.context, species);
+        // Each species tracked at its own range, and sent at the interval every species shares.
+        if (self.species_count == 1) self.sync = try mob_replication.register(self, self.allocator, self.deps.syncs, made);
+        const first = self.species[0];
+        if (made.update_interval != first.update_interval or made.track_deltas != first.track_deltas) return error.MixedMobIntervals;
+        if (made.definition.data.len > 2) return error.TooManySpeciesEntries;
+        try self.sync.track(.{ .kinds = one });
         return species;
     }
 
@@ -433,20 +436,6 @@ pub const Mobs = struct {
         if (self.release_listener_count == self.release_listeners.len) return error.TooManyReleaseListeners;
         self.release_listeners[self.release_listener_count] = listener;
         self.release_listener_count += 1;
-    }
-
-    /// Told of each species as it registers.
-    pub const SpeciesListener = struct {
-        context: *anyopaque,
-        registered: *const fn (context: *anyopaque, species: Species) anyerror!void,
-    };
-
-    /// Listens for species, told at once of those registered before.
-    pub fn onSpecies(self: *Mobs, listener: SpeciesListener) !void {
-        if (self.species_listener_count == self.species_listeners.len) return error.TooManySpeciesListeners;
-        self.species_listeners[self.species_listener_count] = listener;
-        self.species_listener_count += 1;
-        for (0..self.species_count) |index| try listener.registered(listener.context, @fromBackingInt(@intCast(index)));
     }
 
     pub fn traits(self: *const Mobs, species: Species) *const species_data.Traits {
@@ -715,7 +704,7 @@ pub const Mobs = struct {
     /// The mob stops idling, if it does: whatever changes it next, its full tick follows.
     fn stopIdling(self: *Mobs, index: u32) !void {
         self.trackingOf(index).idling = false;
-        self.replicated.insert(index);
+        self.sync.mark(index);
     }
 
     /// What the mobs keep beside a mob's state, good until the tick's end.
@@ -736,28 +725,17 @@ pub const Mobs = struct {
     /// Wakes a resting mob in hand.
     fn rouseHeld(self: *Mobs, index: u32, mob: Mob) void {
         self.trackingOf(index).idling = false;
-        self.replicated.insert(index);
+        self.sync.mark(index);
         mob.motion.resting = false;
     }
 
-    pub const EventsFull = struct { context: *anyopaque, call: *const fn (*anyopaque) void };
-
-    /// Notes what befell a mob for its viewers. Full, everything held goes now, as vanilla
-    /// sends each when it happens. Copies Debug checks run on tell nobody.
-    fn happen(self: *Mobs, mob: Mob, what: @FieldType(mob_state.Event, "what")) void {
+    /// Notes what befell a mob for those who know it, sent before anything else of mobs: a
+    /// death's puff arrives before the removal. Copies Debug checks run on tell nobody.
+    fn happen(self: *Mobs, mob: Mob, event: entity_sync.Event) void {
         if (!self.inPool(mob)) return;
-        if (self.event_count == self.events.len) {
-            if (self.events_full) |hook| hook.call(hook.context);
-            self.event_count = 0;
-        }
-        self.events[self.event_count] = .{ .slot = self.slotOf(mob.entity.id).?, .id = mob.entity.id, .what = what };
-        self.event_count += 1;
-    }
-
-    /// The events held since last taken, which the taker sends.
-    pub fn takeEvents(self: *Mobs) []const mob_state.Event {
-        defer self.event_count = 0;
-        return self.events[0..self.event_count];
+        self.sync.hold(self.slotOf(mob.entity.id).?, event) catch |err| {
+            self.failure = err;
+        };
     }
 
     /// Before entities tick: mobs learn their places in the order, edits held are answered,
@@ -1017,7 +995,7 @@ pub const Mobs = struct {
         // An awake mob reads the blocks around it many times over, so they are read once. A resting
         // one reads almost none.
         if (!mob.motion.resting) self.window_view = try self.windowOf(index, mob);
-        self.replicated.insert(index);
+        self.sync.mark(index);
         {
             defer self.window_view = null;
             try mob_tick.tick(self, mob);
@@ -1679,7 +1657,8 @@ pub const Mobs = struct {
 
     /// ServerLevel.broadcastDamageEvent, for the replication to send.
     pub fn damageEvent(self: *Mobs, mob: Mob, dealt: mob_state.Damage) void {
-        self.happen(mob, .{ .damage = dealt });
+        // Players' network ids are their slots plus one, and the packet adds one more.
+        self.happen(mob, .{ .damage = .{ .type_id = self.damageTypeId(dealt.type), .cause = if (dealt.attacker) |slot| @as(i32, @intCast(slot)) + 2 else 0 } });
     }
 
     /// LivingEntity.knockback. A direction too short to normalize turns random, from Math.random
@@ -2294,7 +2273,7 @@ pub const Mobs = struct {
                 try self.save(&batch, index, &state);
                 mob.entity.unloaded = true;
                 mob.entity.removed = true;
-                self.replicated.insert(index);
+                self.sync.mark(index);
                 try self.locate(index);
             }
             try batch.flush();

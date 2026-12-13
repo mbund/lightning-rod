@@ -27,7 +27,7 @@ const Drifter = struct {
         if (changes.contains(.flags)) try entries.putByte(0, data.flags);
     }
 
-    const Sync = entity_sync.EntitySync(Data, Fixture);
+    const Sync = entity_sync.Sync(Data, Fixture);
     const kind = 1;
     const phases = 2;
 
@@ -110,8 +110,8 @@ const Fixture = struct {
         try self.players.initIndexes(allocator);
         try self.players.rebuildIndexes();
         self.tracking = try Tracking.init(allocator, .{}, .{ .entities = owned, .players = &self.players });
-        const tracker = try self.tracking.register(.{ .kinds = .of(&.{Drifter.kind}), .range = 64 });
-        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool, .slots = self.slots, .directory = &owned.directory }, .{ .kind = self, .write_data = Drifter.writeData, .body = body, .identity = identity, .client = .{ .simulates = .{ .models = .{ .phases = Drifter.phases } } } });
+        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .pool = &owned.pool, .slots = self.slots, .directory = &owned.directory }, .{ .kind = self, .order = 0, .tracking = .{ .kinds = .of(&.{Drifter.kind}), .range = 64 }, .visit = visit, .write_data = Drifter.writeData, .body = body, .identity = identity, .client = .{ .simulates = .{ .models = .{ .phases = Drifter.phases } } } });
+        try self.sync.start(self.tracking);
         self.seen = try allocator.alloc(Seen, count * self.slots);
         @memset(self.seen, .{});
         self.truth = try allocator.alloc(Model, self.slots);
@@ -232,20 +232,19 @@ const Fixture = struct {
         }
         try self.players.rebuildIndexes();
         try self.tracking.tick();
-        try self.sync.begin();
-        var changes = self.tracking.changesOf(0);
-        while (changes.next()) |change| if (change.gone) try self.sync.gone(change.slot);
-        var visiting = try self.sync.collect();
         self.visits = 0;
-        while (visiting.next()) |slot| {
+        try self.sync.tick();
+        try self.read();
+    }
+
+    fn visit(self: *Fixture, slots: []const u32) !void {
+        for (slots) |slot| {
             self.visits += 1;
             const entry = self.entities.directory.entry(slot);
             if (entry.id == 0 or entry.retired) continue;
-            try self.sync.update(slot, .{ .id = entry.id, .data = self.data[slot], .changed = self.tracking.changed(slot) != null, .impulse = self.knocked[slot] });
+            try self.sync.update(slot, .{ .data = self.data[slot], .impulse = self.knocked[slot] });
             self.knocked[slot] = false;
         }
-        try self.sync.finish();
-        try self.read();
     }
 
     fn identity(self: *Fixture, slot: u32) Drifter.Sync.Identity {

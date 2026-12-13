@@ -100,7 +100,7 @@ pub const Models = struct {
     /// What the sync knows of protocols: how many ways they round a velocity, and which a
     /// protocol's is.
     pub const Roundings = struct { count: u8, of: *const fn (protocol: i32) u8 };
-    pub const Dependencies = struct { players: *const Players, tracking: *const Tracking, pool: *entities.Pool, slots: usize, roundings: Roundings };
+    pub const Dependencies = struct { players: *const Players, pool: *entities.Pool, slots: usize, roundings: Roundings };
 
     /// A model, the classes whose clients have it, and whether none of them will move it next
     /// tick, as an item at rest moves only on some.
@@ -122,6 +122,8 @@ pub const Models = struct {
     };
 
     deps: Dependencies,
+    /// Who has each entity: the sync's tracking, from when it starts.
+    tracking: *const Tracking = undefined,
     config: Configuration,
     /// Every way a protocol rounds and a release steps: a class's protocol rounding and rules.
     sets: u8,
@@ -153,13 +155,13 @@ pub const Models = struct {
         if (config.phases & (config.phases - 1) != 0 or config.phases > 4) return error.InvalidConfiguration;
         if ((config.rule_sets > 1) != (config.rules != null)) return error.InvalidConfiguration;
         if (!(config.tolerance > 0)) return error.InvalidConfiguration;
-        const words = deps.tracking.words;
+        const words = Tracking.wordsOf(deps.players.records.len);
         return .{
             .deps = deps,
             .config = config,
             .sets = @intCast(sets),
             .words = words,
-            .row_words = deps.tracking.row_words,
+            .row_words = Tracking.rowWordsOf(deps.players.records.len),
             .held = try .init(allocator, deps.pool),
             .phase_rows = try .init(allocator, deps.pool),
             .rule_rows = try allocator.alloc(usize, sets * words),
@@ -330,7 +332,7 @@ pub const Models = struct {
     /// Null where there is nothing to judge, no model and no viewer.
     pub fn begin(self: *Models, slot: u32, id: u64) !?[]const Entry {
         assert(self.stepping == null);
-        if (slot >= self.held.len and !self.deps.tracking.known(slot).any()) return null;
+        if (slot >= self.held.len and !self.tracking.known(slot).any()) return null;
         const held = try self.heldOf(slot, id);
         const current = held.tick + 1 == self.now;
         const count: usize = if (current) held.count else 0;
@@ -382,7 +384,7 @@ pub const Models = struct {
         const slot = self.stepping.?;
         self.stepping = null;
         const held = self.held.at(slot);
-        const viewing = self.present(slot, self.deps.tracking.known(slot));
+        const viewing = self.present(slot, self.tracking.known(slot));
         var owed: Classes = self.unplaced & viewing;
         var covered: Classes = 0;
         var kept: u8 = 0;

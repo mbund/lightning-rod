@@ -16,6 +16,7 @@ const sessions = @import("sessions");
 const minecraft = @import("minecraft_model");
 const wire = @import("wire_1_21_5");
 const entity_sync = @import("replication").entity_sync;
+const Replication = @import("replication").replication.Replication;
 const PlayerStates = @import("vanilla_player").player_states.PlayerStates;
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const Containers = @import("vanilla_containers").containers.Containers;
@@ -61,6 +62,8 @@ pub const Boats = struct {
         collisions: *EntityCollisions,
         hits: *Hits,
         explosions: *explosions_module.Explosions,
+        syncs: *entity_sync.EntitySyncs,
+        replication: *Replication,
     };
 
     /// The woods boats are made of, and bamboo, whose boat is a raft.
@@ -239,11 +242,8 @@ pub const Boats = struct {
     /// Boats gone since their records were last let go.
     retired: []entities.Id,
     retired_count: usize = 0,
-    /// Boats whose replicated state changed since replication last looked.
-    replicated: lightning_rod.system.IndexSet,
-    /// Animations of boats since replication last sent them, in order.
-    animations: [64]Animation = undefined,
-    animation_count: usize = 0,
+    /// What clients are sent of boats.
+    sync: *Sync = undefined,
     /// Ticks since start, which boarding waits counted against.
     now: u64 = 0,
     /// By player slot, the tick before which it may not board, as Entity.boardingCooldown.
@@ -259,7 +259,6 @@ pub const Boats = struct {
     failure: ?anyerror = null,
 
     const Ticking = struct { slot: u32 };
-    pub const Animation = struct { slot: u32, animation: u8 };
 
     /// It reads the store only as columns load, never as it is made.
     pub const allocate = init;
@@ -286,7 +285,6 @@ pub const Boats = struct {
             .seeds = .init(config.seed),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .retired = try allocator.alloc(entities.Id, bound),
-            .replicated = try .init(allocator, bound),
             .boarding = try allocator.alloc(u64, deps.players.records.len),
             .mob_boarding = try allocator.alloc(u64, bound),
         };
@@ -294,6 +292,21 @@ pub const Boats = struct {
         @memset(self.mob_boarding, 0);
         // EntityType's clientTrackingRange of 10 chunks.
         try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 10 * 16 });
+        self.sync = try Sync.register(allocator, deps.syncs, .{
+            .kind = self,
+            .order = 40,
+            .tracking = .{ .kinds = kinds },
+            .write_data = writeData,
+            .body = syncBody,
+            .identity = identity,
+            .visit = visit,
+            .passengers = passengersOf,
+            // A client eases a boat toward what it is sent: InterpolationHandler. EntityType.Builder's
+            // default updateInterval, which boats keep.
+            .client = .{ .unpredictable = .{ .update_interval = 3 } },
+        });
+        // A player riding a boat is paired with the boat's passengers.
+        try deps.replication.addVehicles(.{ .context = self, .carrying = carrying });
         try deps.entities.addTicker(.init(Boats, self, kinds, 1));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Boats, self, loadColumns, unloadColumns));
@@ -357,7 +370,7 @@ pub const Boats = struct {
         assert(created == entity);
         const boat: Boat = .{ .random = JavaRandom.init(@bitCast(self.seeds.next())), .old_position = request.position };
         try self.boats.add(entity, state, .{ .boat = boat, .model = request.model }, shapeOf(kind));
-        self.replicated.insert(self.boats.slotOf(entity).?);
+        self.sync.mark(self.boats.slotOf(entity).?);
         return entity;
     }
 
@@ -393,7 +406,7 @@ pub const Boats = struct {
         boat.hurt_marked = true;
         boat.damage += amount * 10;
         stored.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         const creative = attacker == .player and attacker.player.creative;
         if (!creative and boat.damage > 40) {
             try self.destroy(slot);
@@ -442,7 +455,7 @@ pub const Boats = struct {
         const stored = self.boats.ptr(slot);
         stored.boat.impulse = true;
         stored.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
     }
 
     fn boatNudge(context: *anyopaque, slot: u32, by: [2]f64) void {
@@ -471,7 +484,7 @@ pub const Boats = struct {
         const stored = self.boats.ptr(slot);
         stored.boat.impulse = true;
         stored.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
     }
 
     /// Entity.igniteForSeconds, from Fire Aspect: it burns for at least that long.
@@ -481,14 +494,14 @@ pub const Boats = struct {
         const ticks = mth.floorFloat(seconds * 20.0);
         if (stored.boat.fire_ticks < ticks) stored.boat.fire_ticks = ticks;
         stored.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
     }
 
     /// ClientboundAnimatePacket for a boat, as a crit's sparks: held for replication to send.
     pub fn animate(self: *Boats, slot: u32, animation: u8) void {
-        if (self.animation_count == self.animations.len) return;
-        self.animations[self.animation_count] = .{ .slot = slot, .animation = animation };
-        self.animation_count += 1;
+        self.sync.hold(slot, .{ .animation = animation }) catch |err| {
+            self.failure = err;
+        };
     }
 
     fn boatBox(context: *anyopaque, slot: u32) anyerror!?Box {
@@ -587,7 +600,7 @@ pub const Boats = struct {
             try self.places.move(slot, state.world, state.position);
             if (!std.meta.eql(before.position, state.position)) try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
         }
-        if (!std.meta.eql(replicated_before, replicatedOf(stored.boat))) self.replicated.insert(slot);
+        if (!std.meta.eql(replicated_before, replicatedOf(stored.boat))) self.sync.mark(slot);
         // A tick that changed nothing of an empty boat, met nothing to push and drew nothing
         // shared is the same tick from then on, until something near it changes.
         if (!self.config.sleep or pushed or stored.riders.count != 0 or stored.boat.removed or self.isRetired(slot)) return;
@@ -832,7 +845,7 @@ pub const Boats = struct {
         std.mem.copyBackwards(Rider, stored.riders.list[at + 1 .. stored.riders.count + 1], stored.riders.list[at..stored.riders.count]);
         stored.riders.list[at] = rider;
         stored.riders.count += 1;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         return at;
     }
 
@@ -1007,7 +1020,7 @@ pub const Boats = struct {
         const stored = self.boats.ptr(slot);
         const rider = stored.riders.list[at];
         stored.riders.remove(at);
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         switch (rider) {
             .player => |who| {
                 const player = &self.deps.players.records[who.slot];
@@ -1025,7 +1038,7 @@ pub const Boats = struct {
         const rider = stored.riders.list[at];
         // Where it goes is found with the rider off the boat, as removeVehicle comes first.
         stored.riders.remove(at);
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         switch (rider) {
             .player => |who| {
                 const player = &self.deps.players.records[who.slot];
@@ -1154,7 +1167,7 @@ pub const Boats = struct {
         const stored = self.boats.ptr(slot);
         if (stored.paddles[0] == left and stored.paddles[1] == right) return;
         stored.paddles = .{ left, right };
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
     }
 
     /// The boat a player steers, as its connection: Player.getControlledVehicle.
@@ -1215,7 +1228,7 @@ pub const Boats = struct {
         try self.places.move(slot, state.world, state.position);
         if (!std.meta.eql(was, state.position)) try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
         stored.dirty = true;
-        self.replicated.insert(slot);
+        self.sync.mark(slot);
         const moved: [3]f64 = .{ to[0] - was[0], to[1] - was[1], to[2] - was[2] };
         // ServerPlayer.handlePlayerKnownMovement: what its vehicle moved, it moved.
         player.known_movement = moved;
@@ -1262,6 +1275,76 @@ pub const Boats = struct {
         self.retired_count = 0;
     }
 
+    // Replication: ServerEntity on the default interval of three ticks with deltas, as clients
+    // ease a boat toward what they are sent, and its data as it changes.
+
+    fn visit(self: *Boats, slots: []const u32) !void {
+        for (slots) |slot| {
+            if (self.boats.slotOf(self.deps.entities.directory.entry(slot).id) != slot) continue;
+            const stored = self.boats.ptr(slot);
+            const boat = &stored.boat;
+            if (boat.removed) continue;
+            try self.sync.update(slot, .{
+                .impulse = boat.impulse,
+                .hurt_marked = boat.hurt_marked,
+                .data = .{
+                    .burning = boat.fire_ticks > 0,
+                    .ticks_frozen = boat.ticks_frozen,
+                    .hurt_time = boat.hurt_time,
+                    .hurt_dir = boat.hurt_dir,
+                    .damage = boat.damage,
+                    .bubble_time = boat.bubble_time,
+                    .paddle_left = stored.paddles[0],
+                    .paddle_right = stored.paddles[1],
+                },
+            });
+            boat.impulse = false;
+            boat.hurt_marked = false;
+        }
+    }
+
+    /// The entity data packet's entries for a boat, the same in every release.
+    fn writeData(_: *Boats, entries: *entity_sync.Entries, data: Data, changes: Sync.DataChanges) !void {
+        if (changes.contains(.burning)) try entries.putByte(0, if (data.burning) 1 else 0);
+        if (changes.contains(.ticks_frozen)) try entries.putInt(7, data.ticks_frozen);
+        if (changes.contains(.hurt_time)) try entries.putInt(8, data.hurt_time);
+        if (changes.contains(.hurt_dir)) try entries.putInt(9, data.hurt_dir);
+        if (changes.contains(.damage)) try entries.putFloat(10, data.damage);
+        if (changes.contains(.paddle_left)) try entries.putBoolean(11, data.paddle_left);
+        if (changes.contains(.paddle_right)) try entries.putBoolean(12, data.paddle_right);
+        if (changes.contains(.bubble_time)) try entries.putInt(13, data.bubble_time);
+    }
+
+    fn carrying(context: *anyopaque, vehicle: u32) ?Replication.Carrying {
+        const self: *Boats = @ptrCast(@alignCast(context));
+        if (!self.kinds.has(self.deps.entities.directory.entry(vehicle).kind)) return null;
+        return .{ .id = entities.Entities.networkOfSlot(vehicle), .passengers = self.passengersOf(vehicle) };
+    }
+
+    fn identity(self: *Boats, slot: u32) Sync.Identity {
+        const state = self.deps.entities.body(slot).?;
+        return .{ .uuid = state.uuid, .entity_type = state.kind };
+    }
+
+    fn syncBody(self: *Boats, slot: u32) Sync.Body {
+        const state = self.deps.entities.body(slot).?;
+        return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch, .on_ground = self.boats.ptr(slot).boat.on_ground };
+    }
+
+    /// What vanilla synchronizes for a boat, in its entries' order: Entity's flags and frost,
+    /// VehicleEntity's wobble, AbstractBoat's paddles and bubble time.
+    const Data = struct {
+        burning: bool = false,
+        ticks_frozen: i32 = 0,
+        hurt_time: i32 = 0,
+        hurt_dir: i32 = 1,
+        damage: f32 = 0,
+        paddle_left: bool = false,
+        paddle_right: bool = false,
+        bubble_time: i32 = 0,
+    };
+    const Sync = entity_sync.Sync(Data, Boats);
+
     /// Every boat's state and body, for telling two runs apart.
     pub fn digest(self: *Boats) !u64 {
         var sum: u64 = 0;
@@ -1290,8 +1373,6 @@ pub const Boats = struct {
             const slot = self.boats.slotOf(entity).?;
             const riders = &self.boats.ptr(slot).riders;
             while (riders.count > 0) self.letGo(slot, riders.count - 1);
-            // Its viewers are told it is gone, so its slot is marked no more.
-            self.replicated.remove(slot);
             const state = (try self.deps.entities.getById(entity)).?;
             const stored = (try self.boats.takeById(entity)).?;
             if (stored.boat.removed) {

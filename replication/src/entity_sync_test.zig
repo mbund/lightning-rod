@@ -24,7 +24,7 @@ const Marker = struct {
         if (changes.contains(.count)) try entries.putInt(8, data.count);
     }
 
-    const Sync = entity_sync.EntitySync(Data, Fixture);
+    const Sync = entity_sync.Sync(Data, Fixture);
     const kind = 1;
     const update_interval = 3;
 };
@@ -82,8 +82,8 @@ const Fixture = struct {
         try self.players.initIndexes(allocator);
         try self.players.rebuildIndexes();
         self.tracking = try Tracking.init(allocator, .{}, .{ .entities = owned, .players = &self.players });
-        const tracker = try self.tracking.register(.{ .kinds = .of(&.{Marker.kind}), .range = 64 });
-        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .tracking = self.tracking, .tracker = tracker, .pool = &owned.pool, .slots = self.slots, .directory = &owned.directory }, .{ .kind = self, .write_data = Marker.writeData, .body = body, .identity = identity, .client = .{ .unpredictable = .{ .update_interval = Marker.update_interval } } });
+        self.sync = try .init(allocator, .{}, .{ .players = &self.players, .sessions = service, .packets = packet_api, .pool = &owned.pool, .slots = self.slots, .directory = &owned.directory }, .{ .kind = self, .order = 0, .tracking = .{ .kinds = .of(&.{Marker.kind}), .range = 64 }, .visit = visit, .write_data = Marker.writeData, .body = body, .identity = identity, .client = .{ .unpredictable = .{ .update_interval = Marker.update_interval } } });
+        try self.sync.start(self.tracking);
         self.seen = try allocator.alloc(Seen, count * self.slots);
         @memset(self.seen, .{});
         self.yaws = try allocator.alloc(f32, self.slots);
@@ -148,17 +148,14 @@ const Fixture = struct {
     fn step(self: *Fixture) !void {
         try self.players.rebuildIndexes();
         try self.tracking.tick();
-        try self.sync.begin();
-        var changes = self.tracking.changesOf(0);
-        while (changes.next()) |change| if (change.gone) try self.sync.gone(change.slot);
         for (self.live.items) |id| self.sync.mark(self.entities.directory.slotOf(id).?);
-        var visiting = try self.sync.collect();
-        while (visiting.next()) |slot| {
-            const id = self.entities.directory.entry(slot).id;
-            try self.sync.update(slot, .{ .id = id, .data = self.data[slot], .changed = self.tracking.changed(slot) != null });
-        }
-        try self.sync.finish();
+        try self.sync.tick();
         try self.read();
+    }
+
+    /// Every marker visited is sent as it is now.
+    fn visit(self: *Fixture, slots: []const u32) !void {
+        for (slots) |slot| try self.sync.update(slot, .{ .data = self.data[slot] });
     }
 
     /// What a marker is, as the sync asks to spawn it.

@@ -9,7 +9,6 @@ const Items = @import("vanilla_items").items.Items;
 const inventories = @import("inventories");
 const entities = @import("entities");
 const lightning_rod = @import("lightning_rod");
-const sessions = @import("sessions");
 const game_data = @import("game_data");
 const item_packets = @import("vanilla_items").item_packets;
 const packets = @import("minecraft_packets");
@@ -17,9 +16,6 @@ const wire = @import("wire_1_21_5");
 const replication = @import("replication");
 const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities;
 const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
-const ItemTick = @import("item_tick.zig").ItemTick;
-const Players = @import("players").players.Players;
-const Tracking = replication.tracking.Tracking;
 const IndexSet = lightning_rod.system.IndexSet;
 
 const entity_sync = replication.entity_sync;
@@ -32,46 +28,27 @@ const StackData = struct {
     stack: [2]u64 = .{ 0, 0 },
 };
 
-const Sync = entity_sync.EntitySync(StackData, ItemReplication);
+pub const Sync = entity_sync.Sync(StackData, ItemReplication);
 
+/// The items' ServerEntity, made by the item tick, which steps its clients' models beside them.
 pub const ItemReplication = struct {
-    pub const id = "minecraft:item_replication";
-
-    pub const Configuration = struct {
-        /// Pickups owed to clients at once; past it the oldest is let go.
-        pickup_events: usize = 1024,
-        /// Keep a hash of every packet queued, for runs to be compared by.
-        trace_sends: bool = false,
-        /// Send items as vanilla's ServerEntity does, for measuring against: on their interval of
-        /// 20, their motion as it changes, and at once when ItemEntity.tick marks one needing sync.
-        vanilla_sync: bool = false,
-    };
-
     pub const Dependencies = struct {
         dropped: *ItemEntities,
-        players: *Players,
-        tracking: *Tracking,
-        sessions: *sessions.Service,
-        packets: *packets.Packets,
         entities: *entities.Entities,
         inventories: *inventories.Inventories,
         items: *Items,
-        /// What steps the items, and beside each its clients' models of it. Without it, as where
-        /// replication alone is measured, nothing steps them, so nothing but what tracking, data
-        /// and the backstop send goes.
-        item_tick: ?*ItemTick = null,
+        syncs: *entity_sync.EntitySyncs,
     };
 
     /// A stack read this tick, for the item in a slot, while its definition is held.
     const Read = struct { slot: u32, stack: ?inventories.Stack, revision: u64, view: ?Items.View, length: usize };
-    const batch_max = 16;
+    const batch_max = entity_sync.max_batch;
 
     deps: Dependencies,
-    tracker: Tracking.TrackerId,
     /// The item being sent, as its body and identity are read, and the one whose stack is written.
     reading: ItemEntities.View = undefined,
     writing: u32 = 0,
-    sync: Sync,
+    sync: *Sync,
     /// Items whose stack changed since it was sent.
     stacks_changed: IndexSet,
     /// By slot, the pickup count an item was last seen at, so each pickup is told once.
@@ -85,47 +62,46 @@ pub const ItemReplication = struct {
     reads: [batch_max]Read = undefined,
     read_count: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*ItemReplication {
+    /// Items sent as vanilla's ServerEntity sends them with `vanilla_sync`, for measuring against: on
+    /// their interval of 20, their motion as it changes, and at once when ItemEntity.tick marks one
+    /// needing sync.
+    pub fn init(allocator: std.mem.Allocator, vanilla_sync: bool, deps: Dependencies) !*ItemReplication {
         const self = try allocator.create(ItemReplication);
         self.* = .{
             .deps = deps,
-            .tracker = try deps.tracking.register(.{ .kinds = ItemEntities.kinds }),
             .sync = undefined,
             .stacks_changed = try .init(allocator, deps.entities.directory.capacity()),
             .collections = try .init(allocator, &deps.entities.pool),
             .listener = .{ .context = self, .function = slotChanged },
         };
-        self.sync = try .init(allocator, .{ .events = config.pickup_events, .trace_sends = config.trace_sends }, .{ .players = deps.players, .sessions = deps.sessions, .packets = deps.packets, .tracking = deps.tracking, .tracker = self.tracker, .pool = &deps.entities.pool, .slots = deps.entities.directory.capacity(), .directory = &deps.entities.directory }, .{
+        self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
+            .order = 80,
+            .tracking = .{ .kinds = ItemEntities.kinds },
+            .visit = visit,
+            // As many as the inventories hold at once, taken as the sends before them leave room.
+            .batch = @min(entity_sync.max_batch, deps.inventories.cache.entries.len, deps.inventories.items.entries.len),
+            .prepare = prepare,
+            .gone = gone,
+            .finish = finish,
             .write_data = writeData,
             .body = body,
             .identity = identity,
             // A client steps an item itself: otherwise than the server where it lands, by its
             // release's drag and stops, and at rest on its own tick count.
-            .client = if (config.vanilla_sync) .{ .unpredictable = .{ .update_interval = 20, .track_deltas = true } } else .{ .simulates = .{ .models = .{ .phases = 4, .rule_sets = ItemPhysics.rule_sets, .rules = ItemPhysics.rulesOf } } },
+            .client = if (vanilla_sync) .{ .unpredictable = .{ .update_interval = 20, .track_deltas = true } } else .{ .simulates = .{ .models = .{ .phases = 4, .rule_sets = ItemPhysics.rule_sets, .rules = ItemPhysics.rulesOf } } },
             .data_bytes = dataBytes,
             .personalized = personalized,
         });
-        if (deps.item_tick) |item_tick| if (self.sync.models) |*models| {
-            item_tick.client_models = models;
-        };
-        self.vanilla_sync = config.vanilla_sync;
-        deps.dropped.track_sync = config.vanilla_sync;
+        self.vanilla_sync = vanilla_sync;
+        deps.dropped.track_sync = vanilla_sync;
         deps.inventories.listen(&self.listener);
         return self;
     }
 
-    /// A running hash of every packet asked to be sent and whom to, when tests trace it.
-    pub fn traced(self: *const ItemReplication) u64 {
-        return self.sync.traced;
-    }
-
-    /// How many clients an item is spawned for, and how many are behind on it.
-    pub const Known = struct { spawned: usize = 0, pending: usize = 0, stacks: usize = 0 };
-
-    pub fn known(self: *ItemReplication, entity: entities.Id) !Known {
-        const slot = self.deps.entities.directory.slotOf(entity) orelse return .{};
-        return .{ .spawned = self.deps.tracking.known(slot).count(), .pending = self.deps.tracking.stale(slot).count() };
+    /// The items' models, which their clients step: null where items go as vanilla sends them.
+    pub fn models(self: *ItemReplication) ?*replication.models.Models {
+        return if (self.sync.models) |*kept| kept else null;
     }
 
     /// An item's stack changed: its viewers are owed it.
@@ -143,10 +119,10 @@ pub const ItemReplication = struct {
         return null;
     }
 
-    pub fn tick(self: *ItemReplication) !void {
+    /// Before the items go: pickups since last tick, held for those who have the item before it
+    /// goes for them, then the items that moved, then how stacks show.
+    fn prepare(self: *ItemReplication) !void {
         const dropped = self.deps.dropped;
-        errdefer self.sync.abandon();
-        // Pickups since last tick, held for those who have the item, before it goes for them.
         for (dropped.changes.values()) |at| {
             const slot: u32 = @intCast(at);
             self.sync.mark(slot);
@@ -162,37 +138,27 @@ pub const ItemReplication = struct {
         // Items that moved, a sleeper woken among them, are visited on their interval again.
         for (dropped.moved.values()) |slot| self.sync.stir(@intCast(slot));
         dropped.moved.clear();
-        try self.sync.begin();
         // Every stack shows differently: each viewer is owed each again.
         self.restyled = self.presentation != self.deps.items.components.revision;
         if (self.restyled) {
             self.presentation = self.deps.items.components.revision;
             self.sync.markAll();
         }
-        // Items gone from memory, and gone items no client has any more, let go.
-        var changes = self.deps.tracking.changesOf(self.tracker);
-        while (changes.next()) |change| {
-            if (self.deps.entities.directory.entry(change.slot).retired) try self.sync.gone(change.slot);
-        }
-        var visiting = try self.sync.collect();
-        // As many as the inventories hold at once, taken as the sends before them leave room.
-        const limit = @min(batch_max, self.deps.inventories.cache.entries.len, self.deps.inventories.items.entries.len);
-        var slots: [batch_max]u32 = undefined;
-        while (true) {
-            var count: usize = 0;
-            while (count < limit) : (count += 1) slots[count] = visiting.next() orelse break;
-            if (count == 0) break;
-            try self.visit(slots[0..count]);
-        }
-        try self.sync.finish();
-        dropped.needs_sync.clear();
     }
 
+    /// Items gone from memory: gone items no client has any more were let go as they were visited.
+    fn gone(self: *ItemReplication, slot: u32) !void {
+        if (self.deps.entities.directory.entry(slot).retired) try self.sync.gone(slot);
+    }
+
+    fn finish(self: *ItemReplication) !void {
+        self.deps.dropped.needs_sync.clear();
+    }
 
     /// Up to a batch of items: the stacks of those that send one read at once, then each sent.
     fn visit(self: *ItemReplication, slots: []const u32) !void {
         const dropped = self.deps.dropped;
-        const tracking = self.deps.tracking;
+        const tracking = self.sync.tracking;
         var stack_slots: [batch_max]inventories.Slot = undefined;
         var contents: [batch_max]inventories.Contents = undefined;
         var reading: [batch_max]u32 = undefined;
@@ -248,9 +214,7 @@ pub const ItemReplication = struct {
             self.stacks_changed.remove(slot);
             self.reading = view;
             try self.sync.update(slot, .{
-                .id = self.deps.entities.directory.entry(slot).id,
                 .data = data,
-                .changed = tracking.changed(slot) != null,
                 .impulse = self.vanilla_sync and dropped.needs_sync.contains(slot),
                 // A sleeper moves only when it wakes, which stirs it. Vanilla's sends its moves of
                 // nothing all the same.

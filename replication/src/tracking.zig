@@ -344,14 +344,24 @@ pub const Tracking = struct {
     primed: bool = false,
     stats: Stats = .{},
 
+    /// Words of player bits a row is kept in for so many players: a power of two, so a slot's
+    /// rows never straddle a page.
+    pub fn wordsOf(players: usize) usize {
+        return std.math.ceilPowerOfTwo(usize, @max(1, rowWordsOf(players))) catch unreachable;
+    }
+
+    /// Words of player bits the sets handed out have for so many players.
+    pub fn rowWordsOf(players: usize) usize {
+        return std.math.divCeil(usize, players, 64) catch unreachable;
+    }
+
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Tracking {
         // Players and whatever they track share one space.
         try deps.players.useEntities(deps.entities);
         if (config.range_percentage < 10 or config.range_percentage > 1000 or config.work == 0) return error.InvalidConfiguration;
         const self = try allocator.create(Tracking);
         const count = deps.players.records.len;
-        // A power of two, so a slot's rows never straddle a page.
-        const words = try std.math.ceilPowerOfTwo(usize, @max(1, std.math.divCeil(usize, count, 64) catch unreachable));
+        const words = wordsOf(count);
         const pool = &deps.entities.pool;
         var seen_footprints: std.HashMapUnmanaged(SeenKey, u32, SeenContext, 80) = .empty;
         try seen_footprints.ensureTotalCapacity(allocator, shared_footprints);
@@ -361,7 +371,7 @@ pub const Tracking = struct {
             .history = try .init(allocator, config.history),
             .changes = try .init(allocator, count, true),
             .words = words,
-            .row_words = std.math.divCeil(usize, count, 64) catch unreachable,
+            .row_words = rowWordsOf(count),
             .rows = try .init(allocator, pool),
             .metas = try .init(allocator, pool),
             .work_slots = try .init(allocator, pool),
@@ -701,6 +711,12 @@ pub const Tracking = struct {
         const column = entities_module.space.columnOf(world, entry.position);
         if (!visibility.visible(player, record, world, column.x, column.z)) return false;
         return visibility.boundsVisible(player, record, world, blocksOf(entry));
+    }
+
+    /// Whether the terrain shown to a player hides none of a box in a world from it.
+    pub fn boundsVisible(self: *const Tracking, player: usize, world: u32, bounds: geometry_bounds.Box) bool {
+        const streaming = self.deps.streaming orelse return true;
+        return streaming.snapshotVisibility().boundsVisible(player, &self.deps.players.records[player], world, bounds);
     }
 
     /// What an entity says of itself lets a player see it.

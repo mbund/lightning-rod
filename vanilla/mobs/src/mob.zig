@@ -528,11 +528,3 @@ fn floorInt(value: f64) i32 {
     return @intFromFloat(@floor(value));
 }
 
-/// What befell a mob for its viewers to hear of, in the order it did: Level.broadcastEntityEvent's
-/// status bytes, ServerLevel.broadcastDamageEvent, and the ClientboundAnimatePacket of critical
-/// and enchanted hits.
-pub const Event = struct {
-    slot: u32,
-    id: u64,
-    what: union(enum) { status: u8, damage: Damage, animation: u8 },
-};
