@@ -169,24 +169,6 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                     while (self.len < count) self.at(try self.grow()).* = value;
                 }
 
-                /// `n` values from `first` in a row, as one copy where they share a page.
-                pub fn loadRun(self: *const Self, comptime n: usize, first: usize) [n]T {
-                    assert(first + n <= self.len);
-                    if (first % per_page + n <= per_page) return @as(*const [n]T, @ptrCast(self.at(first))).*;
-                    var values: [n]T = undefined;
-                    for (&values, first..) |*value, index| value.* = self.at(index).*;
-                    return values;
-                }
-
-                pub fn storeRun(self: *Self, comptime n: usize, first: usize, values: [n]T) void {
-                    assert(first + n <= self.len);
-                    if (first % per_page + n <= per_page) {
-                        @as(*[n]T, @ptrCast(self.at(first))).* = values;
-                        return;
-                    }
-                    for (values, first..) |value, index| self.at(index).* = value;
-                }
-
                 /// The last value goes, and its page with it once empty.
                 pub fn pop(self: *Self) void {
                     assert(self.len > 0);

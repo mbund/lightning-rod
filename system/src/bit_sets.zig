@@ -192,11 +192,6 @@ pub const Row = struct {
         self.words[index / width] ^= @as(usize, 1) << @as(Shift, @intCast(index % width));
     }
 
-    pub fn uniteWord(self: Row, word: usize, value: usize) void {
-        self.words[word] |= value;
-        if (word + 1 == self.words.len and self.capacity % width != 0) assert(self.words[word] >> @as(Shift, @intCast(self.capacity % width)) == 0);
-    }
-
     pub fn copy(self: Row, source: Set) void {
         assert(self.capacity == source.capacity);
         assert(self.words.len == source.words.len);
