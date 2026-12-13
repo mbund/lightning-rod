@@ -104,44 +104,6 @@ pub const Registry = struct {
         self.states.deinit();
         self.* = undefined;
     }
-
-    pub fn load(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Registry {
-        const bytes = try readFile(allocator, io, path, 32 * 1024 * 1024);
-        defer allocator.free(bytes);
-        const json = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
-        defer json.deinit();
-        var states = std.StringHashMap(u16).init(allocator);
-        errdefer {
-            var keys = states.keyIterator();
-            while (keys.next()) |key| allocator.free(key.*);
-            states.deinit();
-        }
-        var blocks = json.value.object.iterator();
-        while (blocks.next()) |block| {
-            for (block.value_ptr.object.get("states").?.array.items) |state| {
-                var properties: [64]Property = undefined;
-                var count: usize = 0;
-                if (state.object.get("properties")) |object| {
-                    var iterator = object.object.iterator();
-                    while (iterator.next()) |property| {
-                        if (count == properties.len) return error.TooManyProperties;
-                        properties[count] = .{ .name = property.key_ptr.*, .value = property.value_ptr.string };
-                        count += 1;
-                    }
-                }
-                const id = state.object.get("id").?.integer;
-                if (id < 0 or id > 65535) return error.StateIdTooLarge;
-                const key = try stateKey(allocator, block.key_ptr.*, properties[0..count]);
-                errdefer allocator.free(key);
-                const entry = try states.getOrPut(key);
-                if (entry.found_existing) return error.DuplicateState;
-                entry.value_ptr.* = @intCast(id);
-            }
-        }
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
-        return .{ .states = states, .hash = std.fmt.bytesToHex(hash, .lower) };
-    }
 };
 
 pub const Reader = struct {
