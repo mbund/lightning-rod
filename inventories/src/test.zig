@@ -203,9 +203,6 @@ test "slot observers track exact mutations independently without global history"
     try std.testing.expect(try inventory.set(.{ .owner = source.owner, .index = 45 }, 0, .{ .item = .{ .definition = item }, .count = 1 }));
     try std.testing.expectEqual([_]u64{ 2, 0, 0 }, dirty);
     try std.testing.expectEqual(@as(u64, 0), independent);
-    inventory.unobserve(arena.allocator(), second);
-    inventory.unobserve(arena.allocator(), first);
-    try std.testing.expectEqual(null, inventory.observers);
 }
 
 test "slot backend scratch preserves duplicate ordering and survives reuse" {

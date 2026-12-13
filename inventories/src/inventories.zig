@@ -230,14 +230,6 @@ pub const Inventories = struct {
         return observer;
     }
 
-    pub fn unobserve(self: *Inventories, allocator: std.mem.Allocator, observer: *Observer) void {
-        var entry = &self.observers;
-        while (entry.* != observer) entry = &entry.*.?.next;
-        entry.* = observer.next;
-        allocator.free(observer.owners);
-        allocator.destroy(observer);
-    }
-
     fn changed(self: *Inventories, slot: Slot) void {
         var listener = self.listeners;
         while (listener) |current| : (listener = current.next) current.function(current.context, slot);
