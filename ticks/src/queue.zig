@@ -504,140 +504,127 @@ const Model = struct {
     }
 };
 
-test "events run as LevelTicks drains its containers, however late columns are and whatever the limit" {
-    for (0..6) |seed| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        var pool = try Pages.Pool.init(arena.allocator(), 64 * Pages.page_bytes);
-        var queue = try Queue.init(arena.allocator(), &pool, Model.rows);
-        var model: Model = .{};
-        defer model.deinit();
-        var prng: std.Random.DefaultPrng = .init(seed);
-        const random = prng.random();
-        var overdue: usize = 0;
-        var limited: usize = 0;
-        var restored: std.ArrayList(Pending) = .empty;
-        defer restored.deinit(testing.allocator);
-        for (0..4000) |_| {
-            const row = random.uintLessThan(u32, Model.rows);
-            const column: Column = .{ .world = row % 2, .x = @as(i32, @intCast(row)) - 3, .z = 5 - @as(i32, @intCast(row)) };
-            switch (random.uintLessThan(u8, 40)) {
-                0 => if (!model.live[row]) {
-                    queue.open(row, column);
-                    model.live[row] = true;
-                },
-                1 => if (model.live[row]) {
-                    queue.setRunning(row, !model.running[row]);
-                    model.running[row] = !model.running[row];
-                },
-                2 => if (model.live[row]) {
-                    // Saved, gone from memory and back, with what stood still meanwhile moved on.
-                    const saved = try testing.allocator.alloc(Pending, 512);
-                    defer testing.allocator.free(saved);
-                    const count = queue.pending(row, saved);
-                    try testing.expectEqual(model.containers[0][row].items.len + model.containers[1][row].items.len, count);
-                    queue.close(row);
-                    const moved = random.uintLessThan(u64, 30);
-                    queue.open(row, column);
-                    for (saved[0..count]) |held| try queue.restore(row, held.event, held.trigger + moved, held.order);
-                    for (0..2) |scheduler| for (model.containers[scheduler][row].items) |*tick| {
-                        tick.trigger += moved;
-                    };
-                    model.running[row] = false;
-                },
-                3...10 => {
-                    queue.advance();
-                    for ([_]Scheduler{ .block, .fluid }) |scheduler| {
-                        var got: [64]Event = undefined;
-                        var expected: [64]Event = undefined;
-                        const limit = if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(usize, 5) else got.len;
-                        for (model.containers[@backingInt(scheduler)], model.running) |container, running| if (running) for (container.items) |tick| {
-                            overdue += @intFromBool(tick.trigger < queue.now);
-                        };
-                        const count = model.take(scheduler, queue.now, expected[0..limit]);
-                        try testing.expectEqual(count, queue.takeDue(scheduler, got[0..limit]));
-                        try testing.expectEqualSlices(Event, expected[0..count], got[0..count]);
-                        limited += @intFromBool(count == limit and limit > 0);
-                        for (got[0..count]) |event| for (model.live, 0..) |_, at| if (queue.rows[at].live and std.meta.eql(queue.rows[at].column, Column.of(event.world, event.position))) {
-                            try testing.expect(!queue.scheduled(@intCast(at), event));
-                        };
-                    }
-                },
-                else => if (model.live[row]) {
-                    const event: Event = .{
-                        .world = column.world,
-                        .position = .{ .x = column.x * 16 + random.intRangeAtMost(i32, 0, 2), .y = random.intRangeAtMost(i32, -64, -62), .z = column.z * 16 + 15 },
-                        .kind = random.uintLessThan(u16, 2),
-                        .priority = @fromBackingInt(random.intRangeAtMost(i8, -3, 3)),
-                        .scheduler = if (random.boolean()) .block else .fluid,
-                    };
-                    const delay = random.uintLessThan(u64, 12);
-                    try model.add(row, .{ .event = event, .trigger = queue.now + delay, .order = queue.next_order });
-                    try queue.schedule(row, event, delay);
-                    try testing.expect(queue.scheduled(row, event));
-                },
-            }
-            var held: usize = 0;
-            for (&model.containers) |*scheduler| for (scheduler) |container| {
-                held += container.items.len;
-            };
-            try testing.expectEqual(held, queue.used);
-            try queue.places.check();
-        }
-        try testing.expect(overdue > 200 and limited > 20);
-    }
-}
+/// The queue against vanilla's lists, on a pool drawn small enough to run out: what fails to be
+/// scheduled is nowhere, and nothing else is lost.
+const Driven = struct {
+    arena: std.heap.ArenaAllocator,
+    pool: Pages.Pool,
+    queue: Queue,
+    model: Model,
+    overdue: usize,
+    limited: usize,
 
-test "memory used up schedules nothing and loses nothing" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var pool = try Pages.Pool.init(arena.allocator(), 12 * Pages.page_bytes);
-    var queue = try Queue.init(arena.allocator(), &pool, 1);
-    queue.open(0, .{ .world = 0, .x = 0, .z = 0 });
-    queue.setRunning(0, true);
-    var count: i32 = 0;
-    while (true) : (count += 1) {
-        const event: Event = .{ .world = 0, .position = .{ .x = count & 15, .y = count >> 8, .z = count >> 4 & 15 }, .kind = 3 };
-        queue.schedule(0, event, 1) catch |err| {
-            try testing.expectEqual(error.MemoryExhausted, err);
-            try testing.expect(!queue.scheduled(0, event));
-            break;
+    fn driven(self: *Driven) system.model.Model {
+        return .{ .name = "ticks", .context = self, .begin = begin, .step = step, .check = check, .end = end };
+    }
+
+    fn of(context: *anyopaque) *Driven {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn begin(context: *anyopaque, _: system.model.Environment, source: *system.model.Source) !void {
+        const self = of(context);
+        self.arena = .init(testing.allocator);
+        errdefer self.arena.deinit();
+        self.pool = try .init(self.arena.allocator(), source.pick(usize, &.{ 3, 4, 64 }) * Pages.page_bytes);
+        self.queue = try .init(self.arena.allocator(), &self.pool, Model.rows);
+        self.model = .{};
+    }
+
+    fn end(context: *anyopaque) void {
+        const self = of(context);
+        self.model.deinit();
+        self.arena.deinit();
+    }
+
+    fn step(context: *anyopaque, source: *system.model.Source, note: *system.model.Note) !system.model.Outcome {
+        const self = of(context);
+        const queue = &self.queue;
+        const model = &self.model;
+        const row: u32 = @intCast(source.below(Model.rows));
+        const column: Column = .{ .world = row % 2, .x = @as(i32, @intCast(row)) - 3, .z = 5 - @as(i32, @intCast(row)) };
+        const operation = source.below(40);
+        note.print("{d} in {d}", .{ operation, row });
+        switch (operation) {
+            0 => if (!model.live[row]) {
+                queue.open(row, column);
+                model.live[row] = true;
+            },
+            1 => if (model.live[row]) {
+                queue.setRunning(row, !model.running[row]);
+                model.running[row] = !model.running[row];
+            },
+            2 => if (model.live[row]) {
+                // Saved, gone from memory and back, with what stood still meanwhile moved on.
+                var saved: [512]Pending = undefined;
+                const count = queue.pending(row, &saved);
+                try testing.expectEqual(model.containers[0][row].items.len + model.containers[1][row].items.len, count);
+                queue.close(row);
+                const moved = source.below(30);
+                queue.open(row, column);
+                for (saved[0..count]) |held| try queue.restore(row, held.event, held.trigger + moved, held.order);
+                for (0..2) |scheduler| for (model.containers[scheduler][row].items) |*tick| {
+                    tick.trigger += moved;
+                };
+                model.running[row] = false;
+            },
+            3...10 => {
+                // Now and then on the same tick: one taken and scheduled again at once runs then.
+                if (source.below(5) != 0) queue.advance();
+                for ([_]Scheduler{ .block, .fluid }) |scheduler| {
+                    var got: [64]Event = undefined;
+                    var expected: [64]Event = undefined;
+                    const limit = if (source.below(4) == 0) source.below(5) else got.len;
+                    for (model.containers[@backingInt(scheduler)], model.running) |container, running| if (running) for (container.items) |tick| {
+                        self.overdue += @intFromBool(tick.trigger < queue.now);
+                    };
+                    const count = model.take(scheduler, queue.now, expected[0..limit]);
+                    try testing.expectEqual(count, queue.takeDue(scheduler, got[0..limit]));
+                    try testing.expectEqualSlices(Event, expected[0..count], got[0..count]);
+                    self.limited += @intFromBool(count == limit and limit > 0);
+                    for (got[0..count]) |event| for (model.live, 0..) |_, at| if (queue.rows[at].live and std.meta.eql(queue.rows[at].column, Column.of(event.world, event.position))) {
+                        try testing.expect(!queue.scheduled(@intCast(at), event));
+                    };
+                }
+            },
+            else => if (model.live[row]) {
+                const event: Event = .{
+                    .world = column.world,
+                    .position = .{ .x = column.x * 16 + @as(i32, @intCast(source.below(3))), .y = -64 + @as(i32, @intCast(source.below(3))), .z = column.z * 16 + 15 },
+                    .kind = @intCast(source.below(2)),
+                    .priority = @fromBackingInt(@as(i8, @intCast(source.below(7))) - 3),
+                    .scheduler = if (source.chance(50)) .block else .fluid,
+                };
+                const delay = source.below(12);
+                const there = queue.scheduled(row, event);
+                queue.schedule(row, event, delay) catch |err| {
+                    try testing.expectEqual(error.MemoryExhausted, err);
+                    try testing.expect(!there and !queue.scheduled(row, event));
+                    return .exhausted;
+                };
+                try model.add(row, .{ .event = event, .trigger = queue.now + delay, .order = queue.next_order - 1 });
+                try testing.expect(queue.scheduled(row, event));
+            },
+        }
+        return .done;
+    }
+
+    fn check(context: *anyopaque) !void {
+        const self = of(context);
+        var held: usize = 0;
+        for (&self.model.containers) |*scheduler| for (scheduler) |container| {
+            held += container.items.len;
         };
+        try testing.expectEqual(held, self.queue.used);
+        try self.queue.places.check();
     }
-    try testing.expect(count > 500);
-    try testing.expectEqual(@as(u32, @intCast(count)), queue.used);
-    queue.advance();
-    // In batches, so that what is due takes no more than there is.
-    var taken: i32 = 0;
-    while (true) {
-        var output: [100]Event = undefined;
-        const found = queue.takeDue(.block, &output);
-        if (found == 0) break;
-        for (output[0..found]) |event| {
-            try testing.expectEqual(Position{ .x = taken & 15, .y = taken >> 8, .z = taken >> 4 & 15 }, event.position);
-            taken += 1;
-        }
-    }
-    try testing.expectEqual(count, taken);
-}
+};
 
-test "what is taken to be run may be scheduled again at once" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var pool = try Pages.Pool.init(arena.allocator(), 16 * Pages.page_bytes);
-    var queue = try Queue.init(arena.allocator(), &pool, 1);
-    queue.open(0, .{ .world = 0, .x = -1, .z = -1 });
-    queue.setRunning(0, true);
-    const event: Event = .{ .world = 0, .position = .{ .x = -1, .y = -64, .z = -16 }, .kind = 9 };
-    try queue.schedule(0, event, 1);
-    // Scheduled already, it keeps its time.
-    try queue.schedule(0, event, 5);
-    queue.advance();
-    var output: [4]Event = undefined;
-    try testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &output));
-    try testing.expectEqual(event, output[0]);
-    try queue.schedule(0, event, 0);
-    // Due at once, it runs when next asked, as on vanilla's next tick.
-    try testing.expectEqual(@as(usize, 1), queue.takeDue(.block, &output));
-    try testing.expectEqual(@as(usize, 0), queue.takeDue(.fluid, &output));
+test "events run as LevelTicks drains its containers, however late columns are, whatever the limit, until memory runs out" {
+    const state = try testing.allocator.create(Driven);
+    defer testing.allocator.destroy(state);
+    state.overdue = 0;
+    state.limited = 0;
+    try system.model.seeds(state.driven(), .{ .seeds = 6, .steps = 4000, .reach = &.{ .done, .exhausted } });
+    try testing.expect(state.overdue > 200 and state.limited > 20);
 }

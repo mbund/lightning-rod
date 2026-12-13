@@ -95,7 +95,12 @@ pub const Model = struct {
 
 pub const Counts = std.EnumArray(Outcome, u64);
 
-pub const Options = struct { steps: u32, seeds: u32 };
+pub const Options = struct {
+    steps: u32,
+    seeds: u32,
+    /// What some seed must reach. A subject with no power to lose leaves out `crashed`.
+    reach: []const Outcome = &.{ .done, .exhausted, .crashed },
+};
 
 const history_max = 64;
 
@@ -142,8 +147,8 @@ pub fn run(model: Model, environment: Environment, source: *Source, steps: u32) 
     return counts;
 }
 
-/// The unit test: seeds 0 to `options.seeds`, or the one in LR_SEED. Fails unless every outcome,
-/// exhausted and crashed included, happened at least once.
+/// The unit test: seeds 0 to `options.seeds`, or the one in LR_SEED. Fails unless every outcome of
+/// `options.reach` happened at least once.
 pub fn seeds(model: Model, options: Options) !void {
     const chosen: ?u64 = if (std.testing.environ.getPosix("LR_SEED")) |text| try std.fmt.parseInt(u64, text, 0) else null;
     const first = chosen orelse 0;
@@ -169,7 +174,7 @@ pub fn seeds(model: Model, options: Options) !void {
         for (std.enums.values(Outcome)) |outcome| counts.getPtr(outcome).* += seen.get(outcome);
     }
     if (chosen != null) return;
-    for (std.enums.values(Outcome)) |outcome| if (counts.get(outcome) == 0) {
+    for (options.reach) |outcome| if (counts.get(outcome) == 0) {
         std.debug.print("model {s}: no seed reached the outcome {t}\n", .{ model.name, outcome });
         return error.OutcomeNeverReached;
     };
