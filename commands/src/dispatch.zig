@@ -17,7 +17,7 @@ const Input = @import("players").input.Input;
 pub const CommandDispatch = struct {
     pub const id = "minecraft:command_dispatch";
 
-    pub const Configuration = struct { command_observers: usize = 16 };
+    pub const Configuration = struct {};
 
     pub const Dependencies = struct {
         commands: *commands.Commands,
@@ -45,17 +45,9 @@ pub const CommandDispatch = struct {
         handle: sessions.Handle,
     };
 
-    const Listener = struct {
-        context: *anyopaque,
-        vtable: *const VTable,
-        const VTable = struct { call: *const fn (*anyopaque, sessions.Handle, []const u8) anyerror!void };
-    };
-
     deps: Dependencies,
     states: []State,
     visible: []bool,
-    listeners: []Listener,
-    listener_count: usize = 0,
     /// Players to be sent the tree this tick.
     waiting: []usize,
     heads: []usize,
@@ -64,8 +56,7 @@ pub const CommandDispatch = struct {
     targets: []sessions.Service.Target,
     delivered: []sessions.Service.Delivery,
 
-    pub fn init(allocator: std.mem.Allocator, deps: Dependencies, config: Configuration) !*CommandDispatch {
-        if (config.command_observers == 0 or config.command_observers > 256) return error.InvalidConfiguration;
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*CommandDispatch {
         if (deps.sessions.config.page_bytes < @max(10 * 1024, 16 + deps.commands.nodes.len * 128)) return error.CommandPacketCapacity;
 
         const self = try allocator.create(CommandDispatch);
@@ -73,7 +64,7 @@ pub const CommandDispatch = struct {
         @memset(states, .{});
         const visible = try allocator.alloc(bool, try std.math.mul(usize, states.len, deps.commands.nodes.len));
         @memset(visible, false);
-        self.* = .{ .waiting = try allocator.alloc(usize, states.len), .heads = try allocator.alloc(usize, states.len), .tails = try allocator.alloc(usize, states.len), .next = try allocator.alloc(?usize, states.len), .targets = try allocator.alloc(sessions.Service.Target, states.len), .delivered = try allocator.alloc(sessions.Service.Delivery, states.len), .deps = deps, .states = states, .visible = visible, .listeners = try allocator.alloc(Listener, config.command_observers) };
+        self.* = .{ .waiting = try allocator.alloc(usize, states.len), .heads = try allocator.alloc(usize, states.len), .tails = try allocator.alloc(usize, states.len), .next = try allocator.alloc(?usize, states.len), .targets = try allocator.alloc(sessions.Service.Target, states.len), .delivered = try allocator.alloc(sessions.Service.Delivery, states.len), .deps = deps, .states = states, .visible = visible };
         try deps.input.on(.chat_command, self, onCommand);
         try deps.input.on(.chat_command_signed, self, .{ onSignedCommand_1_21_5, onSignedCommand_1_21_11, onSignedCommand_26_1 });
         try deps.input.on(.command_suggestion, self, onCompletion);
@@ -273,24 +264,6 @@ pub const CommandDispatch = struct {
         defer self.deps.player_chat.endCommand();
         var reply: Reply = .{ .chat = self.deps.chat, .handle = handle };
         try self.deps.commands.execute(.{ .sender = player.uuid, .output = commands.Reply.init(&reply, writeReply) }, value);
-        for (self.listeners[0..self.listener_count]) |listener|
-            try listener.vtable.call(listener.context, handle, value);
-    }
-
-    pub fn observeCommand(self: *CommandDispatch, context: anytype, comptime handler: anytype) !void {
-        if (self.listener_count == self.listeners.len) return error.CommandObserverCapacity;
-        const Adapter = struct {
-            const vtable: Listener.VTable = .{ .call = @This().invoke };
-            fn invoke(raw: *anyopaque, handle: sessions.Handle, value: []const u8) anyerror!void {
-                const typed: @TypeOf(context) = @ptrCast(@alignCast(raw));
-                try @call(.auto, handler, .{ typed, handle, value });
-            }
-        };
-        self.listeners[self.listener_count] = .{
-            .context = context,
-            .vtable = &Adapter.vtable,
-        };
-        self.listener_count += 1;
     }
 
     fn onCompletion(self: *CommandDispatch, handle: sessions.Handle, body: wire_1_21_5.play.toServer.packet_command_suggestion.Reader) !void {
