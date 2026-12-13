@@ -128,20 +128,6 @@ pub fn selectedCount(comptime Selections: type) usize {
     return (comptime tupleTypes(Selections)).len;
 }
 
-pub fn minimumTickScratchBytes(comptime Selections: type) usize {
-    return comptime total: {
-        var bytes: usize = 0;
-
-        for (tupleTypes(Selections)) |field| {
-            const Plugin = selectedPlugin(field);
-
-            if (@hasDecl(Plugin, "tick_scratch_bytes")) bytes += Plugin.tick_scratch_bytes;
-        }
-
-        break :total bytes;
-    };
-}
-
 pub fn closeTokenCount(comptime Selections: type) usize {
     var count: usize = 0;
 
@@ -409,17 +395,6 @@ fn validateLifecycle(comptime Plugin: type) void {
     if (@hasDecl(Plugin, "checkpoint")) validateCheckpoint(Plugin);
 
     if (@hasDecl(Plugin, "close")) validateClose(Plugin);
-
-    if (@hasDecl(Plugin, "beginTick")) validateBoundary(Plugin, "beginTick", false);
-    if (@hasDecl(Plugin, "endTick")) validateBoundary(Plugin, "endTick", true);
-    if (@hasDecl(Plugin, "publish")) validateBoundary(Plugin, "publish", false);
-}
-
-fn validateBoundary(comptime Plugin: type, comptime name: []const u8, comptime success: bool) void {
-    const info = @typeInfo(@TypeOf(@field(Plugin, name))).@"fn";
-    if (info.param_types.len != (if (success) @as(usize, 2) else 1) or info.param_types[0] != *Plugin or info.return_type != void)
-        @compileError(Plugin.id ++ "." ++ name ++ " has an invalid lifecycle signature");
-    if (success and info.param_types[1] != bool) @compileError(Plugin.id ++ ".endTick requires a success bool");
 }
 
 fn validateTick(comptime Plugin: type) void {

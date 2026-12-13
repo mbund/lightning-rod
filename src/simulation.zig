@@ -90,9 +90,7 @@ pub fn Simulation(comptime Selections: type) type {
 
         pub fn init(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, configuration: Configuration) !*Self {
             if (configuration.autosave.ticks == 0) return error.InvalidAutosaveConfiguration;
-            const scratch_bytes = if (configuration.scratch) |scratch| scratch.len else configuration.temporary_bytes;
             if (configuration.scratch == null and configuration.temporary_bytes > configuration.memory_bytes) return error.InvalidMemoryConfiguration;
-            if (scratch_bytes < plugin.minimumTickScratchBytes(Selections)) return error.InvalidMemoryConfiguration;
 
             const owned_scratch_bytes = if (configuration.scratch == null) configuration.temporary_bytes else 0;
             if (configuration.memory_bytes < @sizeOf(Self) or owned_scratch_bytes > configuration.memory_bytes - @sizeOf(Self)) return error.OutOfMemory;
