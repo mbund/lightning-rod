@@ -1581,7 +1581,7 @@ test "section summaries invalidate on edits and slot reuse and recover after err
     try std.testing.expect(workspace.summaries[0].state.direct);
     try std.testing.expectEqual(@as(u16, 258), workspace.summaries[0].state.count);
     try terrain.setBlocks(position, &.{.{ .index = 4095, .state = std.math.maxInt(u16) }});
-    try std.testing.expectError(error.InvalidEdit, prepareSnapshot(snapshot, terrain, world_dimension, 0));
+    try std.testing.expectError(error.InvalidState, prepareSnapshot(snapshot, terrain, world_dimension, 0));
     for (workspace.palette_indices) |index| try std.testing.expectEqual(std.math.maxInt(u16), index);
     try terrain.setBlocks(position, &.{.{ .index = 4095, .state = 0 }});
     try prepareSnapshot(snapshot, terrain, world_dimension, 0);

@@ -67,25 +67,21 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
     while (step < steps) : (step += 1) {
         const command = input[21 + step];
         const count = ([_]usize{ 0, 1, 2, 16, 32, 64, 255, 256 })[command & 7];
+        var previous: usize = 0;
         const boundaries = [_]usize{ 0, 15, dimensions.x - 1, dimensions.x, blocks.len / 2, blocks.len - dimensions.x, blocks.len - 1 };
-        var edits: [lighting.batch_max]lighting.Edit = undefined;
-        for (edits[0..count], 0..) |*edit, index| {
+        for (0..count) |index| {
             const at = if (command & 8 != 0 and index != 0 and index % 2 == 0)
-                edits[index - 1].index
+                previous
             else if (command & 16 != 0)
                 boundaries[random.random().int(u8) % boundaries.len]
             else
                 random.random().int(u32) % blocks.len;
-            edit.* = .{ .index = at, .state = if (command & 32 != 0) 0 else random.random().int(u16) % state_count };
-            blocks[at] = edit.state;
+            blocks[at] = if (command & 32 != 0) 0 else random.random().int(u16) % state_count;
+            previous = at;
         }
-        try engine.update(edits[0..count]);
+        try engine.load(.{ .dense = blocks });
+        engine.relight(skylight);
         try verify(&engine, registry, blocks, skylight, expected, nibbles);
-        if (command & 64 != 0) {
-            try engine.load(.{ .dense = blocks });
-            engine.relight(skylight);
-            try verify(&engine, registry, blocks, skylight, expected, nibbles);
-        }
         if (command & 128 != 0) {
             engine.relight(!skylight);
             try verify(&engine, registry, blocks, !skylight, expected, nibbles);
@@ -93,8 +89,6 @@ fn fuzz(_: void, smith: *std.testing.Smith) !void {
             try verify(&engine, registry, blocks, skylight, expected, nibbles);
         }
     }
-    try std.testing.expectError(error.InvalidEdit, engine.update(&.{.{ .index = blocks.len, .state = 0 }}));
-    try verify(&engine, registry, blocks, skylight, expected, nibbles);
 }
 
 fn verify(engine: *const lighting.Engine, registry: lighting.Registry, blocks: []const u16, skylight: bool, expected: []u8, nibbles: []u8) !void {
@@ -126,7 +120,7 @@ fn verify(engine: *const lighting.Engine, registry: lighting.Registry, blocks: [
     }
 }
 
-test "fuzz incremental lighting against scalar propagation" {
+test "fuzz lighting against scalar propagation" {
     const edits = [_]u8{ 31, 47, 15, 193, 255, 23, 129, 64 };
     const seeds = [_][64]u8{
         seed(0, 0, 3, edits),

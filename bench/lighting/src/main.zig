@@ -15,7 +15,8 @@ const Case = struct {
     }
 };
 const Timing = struct { median: u64, p95: u64 };
-const Step = struct { name: []const u8, edits: []const lighting.Edit, expected: [2][]const u8, vanilla: Timing };
+const Edit = struct { index: usize, state: u16 };
+const Step = struct { name: []const u8, edits: []const Edit, expected: [2][]const u8, vanilla: Timing };
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
@@ -54,8 +55,8 @@ pub fn main(init: std.process.Init) !void {
         for (steps) |*step| {
             step.name = try reader.take(try reader.takeInt(u32, .big));
             const edit_count = try reader.takeInt(u32, .big);
-            if (edit_count == 0 or edit_count > lighting.batch_max) return error.InvalidEdits;
-            const edits = try allocator.alloc(lighting.Edit, edit_count);
+            if (edit_count == 0 or edit_count > 256) return error.InvalidEdits;
+            const edits = try allocator.alloc(Edit, edit_count);
             for (edits) |*edit| edit.* = .{ .index = try reader.takeInt(u32, .big), .state = try reader.takeInt(u16, .big) };
             step.edits = edits;
             for (&step.expected) |*expected| expected.* = try reader.take(case.dimensions.y * 256);
@@ -90,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("Whole 3x3 chunk region, thread CPU time, median of 32 repetitions. Initialization is excluded.\n");
     try out.print("Timestamp-pair baseline: {d} ns. Timings below include this overhead. Export measures the center chunk only.\n", .{clock_samples[clock_samples.len / 2]});
     try out.writeAll("Vanilla: 32 warmup runs, 32 measured runs per case. Prepared input metadata, vanilla sky sources, and section storage are excluded. Zig relight includes sky source discovery.\n");
-    try out.writeAll("Incremental Zig samples reuse a settled workspace. Inverse edits and checks run outside the timer.\n");
+    try out.writeAll("After each step's edits the region is loaded and relit whole. Checks run outside the timer.\n");
     try out.writeAll("Case                    Decode us   Relight us    Export us   Vanilla propagation us (median/p95)    Sky rows    Rows popped   Changed cells   Shape checks\n");
     try out.flush();
     for (cases) |case| {
@@ -138,33 +139,27 @@ pub fn main(init: std.process.Init) !void {
             engine.work.shape_checks,
         });
         try out.flush();
-        for (case.steps, 0..) |step, s| {
-            var undo: [lighting.batch_max]lighting.Edit = undefined;
-            for (step.edits, undo[0..step.edits.len]) |edit, *restore| restore.* = .{ .index = edit.index, .state = engine.blockState(edit.index) };
-            for (&samples, 0..) |*sample, repeat| {
+        const states = try allocator.dupe(u16, case.states);
+        defer allocator.free(states);
+        for (case.steps) |step| {
+            for (step.edits) |edit| states[edit.index] = edit.state;
+            for (&samples) |*sample| {
+                try engine.load(.{ .dense = states });
                 const start = cpu(init.io);
-                try engine.update(step.edits);
+                engine.relight(case.skylight);
                 sample.* = cpu(init.io) - start;
                 try verify(&engine, step.name, step.expected);
-                if (repeat + 1 < samples.len) {
-                    try engine.update(undo[0..step.edits.len]);
-                    try verify(&engine, step.name, if (s == 0) case.expected else case.steps[s - 1].expected);
-                }
             }
             std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
-            try out.print("  {s: <25} Zig {d: >9.2}/{d: <9.2} us  Vanilla {d: >9.2}/{d: <9.2} us (median/p95)  rise {d: >6}  fall {d: >6}  restore {d: >6}  changed {d: >7}  removed {d: >7}  sky rows {d: >5}  cancelled {d: >5}\n", .{
+            try out.print("  {s: <25} Zig relight {d: >9.2}/{d: <9.2} us  Vanilla update {d: >9.2}/{d: <9.2} us (median/p95)  rows {d: >6}  changed {d: >7}  sky rows {d: >5}\n", .{
                 step.name,
                 @as(f64, @floatFromInt(samples[samples.len / 2])) / 1000,
                 @as(f64, @floatFromInt(samples[samples.len * 95 / 100])) / 1000,
                 @as(f64, @floatFromInt(step.vanilla.median)) / 1000,
                 @as(f64, @floatFromInt(step.vanilla.p95)) / 1000,
                 engine.work.propagated_rows,
-                engine.work.darkened_rows,
-                engine.work.restored_rows,
                 engine.work.changed_cells,
-                engine.work.removed_cells,
                 engine.work.source_rows,
-                engine.work.cancelled_rows,
             });
             try out.flush();
         }
@@ -172,36 +167,22 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn runProfile(io: std.Io, engine: *lighting.Engine, case: Case, name: []const u8, iterations: usize, out: *std.Io.Writer) !void {
-    try engine.load(case.blocks());
-    engine.relight(case.skylight);
-    try verify(engine, case.name, case.expected);
-    for (case.steps, 0..) |step, s| {
-        if (!std.mem.eql(u8, step.name, name)) {
-            try engine.update(step.edits);
-            try verify(engine, step.name, step.expected);
-            continue;
-        }
-        var undo: [lighting.batch_max]lighting.Edit = undefined;
-        for (step.edits, undo[0..step.edits.len]) |edit, *restore| restore.* = .{ .index = edit.index, .state = engine.blockState(edit.index) };
-        const previous = if (s == 0) case.expected else case.steps[s - 1].expected;
-        try engine.update(step.edits);
+    const states = try engine.allocator.dupe(u16, case.states);
+    defer engine.allocator.free(states);
+    for (case.steps) |step| {
+        for (step.edits) |edit| states[edit.index] = edit.state;
+        if (!std.mem.eql(u8, step.name, name)) continue;
+        try engine.load(.{ .dense = states });
+        engine.relight(case.skylight);
         try verify(engine, step.name, step.expected);
-        try engine.update(undo[0..step.edits.len]);
-        try verify(engine, step.name, previous);
-        for (0..128) |_| {
-            try engine.update(step.edits);
-            try engine.update(undo[0..step.edits.len]);
-        }
         const start = cpu(io);
         for (0..iterations) |_| {
-            try engine.update(step.edits);
-            try engine.update(undo[0..step.edits.len]);
+            try engine.load(.{ .dense = states });
+            engine.relight(case.skylight);
         }
         const elapsed = cpu(io) - start;
-        try verify(engine, step.name, previous);
-        try engine.update(step.edits);
         try verify(engine, step.name, step.expected);
-        try out.print("{s}/{s}: {d} edit/undo pairs, {d:.2} us CPU per pair. Setup and correctness checks excluded from timing.\n", .{
+        try out.print("{s}/{s}: {d} loads and relights, {d:.2} us CPU each. Setup and correctness checks excluded from timing.\n", .{
             case.name,
             step.name,
             iterations,

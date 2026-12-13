@@ -44,17 +44,11 @@ pub const Workspace = struct {
         acquired_sections: u64 = 0,
         acquisition_batches: u64 = 0,
         decoded_sections: u64 = 0,
-        retained_columns: u64 = 0,
-        retained_sections: u64 = 0,
         relights: u64 = 0,
-        updates: u64 = 0,
-        scrolls: u64 = 0,
         loaded_rows: u64 = 0,
-        retained_rows: u64 = 0,
         propagated_rows: u64 = 0,
         candidate_rows: u64 = 0,
         source_rows: u64 = 0,
-        darkened_rows: u64 = 0,
     };
 
     const Timings = struct {
@@ -62,17 +56,6 @@ pub const Workspace = struct {
         snapshot: metrics.Timer = .{},
         materials: metrics.Timer = .{},
         propagate: metrics.Timer = .{},
-        scroll: metrics.Timer = .{},
-    };
-
-    /// What a window held before it moved, kept off the stack.
-    const Moved = struct {
-        copied: [columns * maximum_sections]bool,
-        versions: [columns * maximum_sections]u64,
-        stamps: [columns * maximum_sections]Stamp,
-        uniforms: [columns * maximum_sections]?u16,
-        biome_values: [columns * maximum_sections][64]u16,
-        biome_present: [columns * maximum_sections]bool,
     };
 
     const Preparation = struct {
@@ -85,19 +68,14 @@ pub const Workspace = struct {
         leases: []chunks.Lease,
         requests: []chunks.Chunks.Preparation,
         ready: []bool,
-        edits: [lighting.batch_max]lighting.Edit = undefined,
     };
     /// Reads block sections for the solver. Its budget bounds a batch.
     client: chunks.Chunks.Client,
     preparation: Preparation,
-    moved: *Moved,
     work: Work = .{},
     timings: Timings = .{},
-    solved: ?Region = null,
-    solved_stamps: [columns * maximum_sections]Stamp = undefined,
     engine: lighting.Engine,
     states: []u16,
-    origin: [2]usize = .{ 0, 0 },
     region: ?Region = null,
     pending: ?Region = null,
     watch: *chunks.Watch,
@@ -110,7 +88,6 @@ pub const Workspace = struct {
     /// Only the column selected and those around it were read: nothing is solved from it.
     partial: bool = false,
     stamps: [columns * maximum_sections]Stamp = @splat(.{}),
-    dirty: [columns * maximum_sections]bool = @splat(false),
     uniforms: [columns * maximum_sections]?u16 = @splat(null),
     section_views: [maximum_sections]Section = undefined,
     biome_values: [columns * maximum_sections][64]u16 = undefined,
@@ -125,7 +102,6 @@ pub const Workspace = struct {
             .watch = try chunks.Watch.init(allocator, terrain, columns * maximum_sections),
             .engine = try lighting.Engine.init(allocator, .{ .x = side, .y = height, .z = side }, registry),
             .states = try allocator.alloc(u16, side * maximum_sections * 16 * side),
-            .moved = try allocator.create(Moved),
             .preparation = .{
                 .leases = try allocator.alloc(chunks.Lease, capacity),
                 .requests = try allocator.alloc(chunks.Chunks.Preparation, capacity),
@@ -159,7 +135,6 @@ pub const Workspace = struct {
         self.engine.changeRegistry(registry) catch unreachable;
         self.region = null;
         self.pending = null;
-        self.solved = null;
         self.input_ready = false;
         self.coverage = 0;
         @memset(&self.copied, false);
@@ -189,9 +164,12 @@ pub const Workspace = struct {
                 .minimum = .{ .x = try std.math.sub(i32, region.x, 1), .y = region.minimum, .z = try std.math.sub(i32, region.z, 1) },
                 .maximum = .{ .x = try std.math.add(i32, region.x, tile), .y = try std.math.add(i32, region.minimum, @as(i32, @intCast(count)) - 1), .z = try std.math.add(i32, region.z, tile) },
             };
-            const previous = &self.preparation.previous;
-            self.watch.configure(watched, previous);
-            self.move(region, previous);
+            self.watch.configure(watched, &self.preparation.previous);
+            @memset(&self.copied, false);
+            @memset(&self.versions, 0);
+            @memset(&self.stamps, .{});
+            @memset(&self.uniforms, null);
+            @memset(&self.biome_present, false);
             self.region = null;
         }
         const reuse = self.region != null;
@@ -311,7 +289,7 @@ pub const Workspace = struct {
         self.target = @as(usize, @intCast(z - region.z + 1)) * window_columns + @as(usize, @intCast(x - region.x + 1));
         for (self.section_views[0..region.count], 0..) |*section, y| {
             const at = self.target * maximum_sections + y;
-            section.* = .{ .stamp = self.stamps[at], .biomes = if (self.biome_present[at]) .{ .values = &self.biome_values[at] } else null, .view = if (self.uniforms[at]) |state| .{ .uniform = state } else .{ .rows = self.states[self.snapshotIndex(self.target, y, 0)..] } };
+            section.* = .{ .stamp = self.stamps[at], .biomes = if (self.biome_present[at]) .{ .values = &self.biome_values[at] } else null, .view = if (self.uniforms[at]) |state| .{ .uniform = state } else .{ .rows = self.states[snapshotIndex(self.target, y, 0)..] } };
         }
     }
 
@@ -338,69 +316,26 @@ pub const Workspace = struct {
         const all = (@as(u32, 1) << @intCast(region.count)) - 1;
         const requested = selection & all;
         if (self.pending == null and self.coverage & requested == requested) return;
-        const delta = self.scrollOffset(region);
-        var first: usize = if (requested == 0) region.count + 1 else @ctz(requested);
-        if (self.solved != null and self.region != null) {
-            assert(std.meta.eql(self.region.?, region));
-            assert(self.engine.minimum % (side * side) == 0);
-            first = @min(first, self.engine.minimum / (side * side));
-        }
+        const first: usize = if (requested == 0) region.count + 1 else @ctz(requested);
         const minimum_y = first * 16;
-        const reuse = self.region != null and self.engine.minimum == minimum_y * (side * side / 16);
-        const input: lighting.Blocks.Ring = .{ .states = self.states, .origin = self.origin, .minimum_y = minimum_y, .sections = .{ .uniforms = &self.uniforms, .first = 1, .count = region.count, .stride = maximum_sections } };
-        if (!reuse and delta != null and self.engine.minimum == minimum_y * (side * side / 16)) {
-            const timing = self.timings.scroll.start();
+        const input: lighting.Blocks.Ring = .{ .states = self.states, .minimum_y = minimum_y, .sections = .{ .uniforms = &self.uniforms, .first = 1, .count = region.count, .stride = maximum_sections } };
+        var air = true;
+        for (0..columns) |column| for (0..region.count) |section| {
+            air = air and self.uniforms[column * maximum_sections + section] == 0;
+        };
+        {
+            const timing = self.timings.materials.start();
             defer timing.end();
-            try self.engine.scroll(delta.?, input);
-            self.work.scrolls += 1;
-            self.accountWork();
-        } else if (!reuse) {
-            var air = true;
-            for (0..columns) |column| for (0..region.count) |section| {
-                air = air and self.uniforms[column * maximum_sections + section] == 0;
-            };
-            {
-                const timing = self.timings.materials.start();
-                defer timing.end();
-                try self.engine.load(if (air and minimum_y == 0) .{ .uniform = 0 } else .{ .ring = input });
-            }
-            {
-                const timing = self.timings.propagate.start();
-                defer timing.end();
-                self.engine.relight(region.skylight);
-            }
-            self.work.relights += 1;
-            self.accountWork();
-        } else {
-            const edits = &self.preparation.edits;
-            var used: usize = 0;
-            for (0..columns) |column| for (0..region.count) |section| {
-                if (!self.dirty[column * maximum_sections + section]) continue;
-                if ((section + 2) * 16 <= minimum_y) continue;
-                for (0..4096) |local| {
-                    const index = stateIndex(column, section, local);
-                    const state = self.uniforms[column * maximum_sections + section] orelse self.states[self.snapshotIndex(column, section, local)];
-                    if (self.engine.blockState(index) == state) continue;
-                    edits[used] = .{ .index = index, .state = state };
-                    used += 1;
-                    if (used == edits.len) {
-                        try self.engine.update(edits);
-                        self.accountWork();
-                        self.work.updates += 1;
-                        used = 0;
-                    }
-                }
-            };
-            if (used != 0) {
-                try self.engine.update(edits[0..used]);
-                self.accountWork();
-                self.work.updates += 1;
-            }
+            try self.engine.load(if (air and minimum_y == 0) .{ .uniform = 0 } else .{ .ring = input });
         }
-        @memset(&self.dirty, false);
+        {
+            const timing = self.timings.propagate.start();
+            defer timing.end();
+            self.engine.relight(region.skylight);
+        }
+        self.work.relights += 1;
+        self.accountWork();
         self.region = region;
-        self.solved = region;
-        self.solved_stamps = self.stamps;
         self.coverage = if (requested == 0) 0 else all & (@as(u32, std.math.maxInt(u32)) << @intCast(first));
         self.pending = null;
     }
@@ -424,104 +359,23 @@ pub const Workspace = struct {
                 };
                 self.work.decoded_sections += 1;
                 self.stamps[at] = stamp;
-                self.dirty[at] = true;
             }
             self.copied[at] = true;
         }
     }
 
-    fn move(self: *Workspace, target: Region, revisions: *const [columns * maximum_sections]u64) void {
-        const timing = self.timings.snapshot.start();
-        defer timing.end();
-        const previous = self.pending orelse self.region;
-        const moved = self.moved;
-        @memcpy(&moved.copied, &self.copied);
-        @memcpy(&moved.versions, &self.versions);
-        @memcpy(&moved.stamps, &self.stamps);
-        @memcpy(&moved.uniforms, &self.uniforms);
-        @memcpy(&moved.biome_values, &self.biome_values);
-        @memcpy(&moved.biome_present, &self.biome_present);
-        const copied = &moved.copied;
-        const versions = &moved.versions;
-        const stamps = &moved.stamps;
-        const uniforms = &moved.uniforms;
-        const biome_values = &moved.biome_values;
-        const biome_present = &moved.biome_present;
-        @memset(&self.copied, false);
-        @memset(&self.versions, 0);
-        @memset(&self.stamps, .{});
-        @memset(&self.dirty, false);
-        @memset(&self.uniforms, null);
-        @memset(&self.biome_present, false);
-        const old = previous orelse {
-            self.origin = .{ 0, 0 };
-            return;
-        };
-        const dx = @as(i64, target.x) - old.x;
-        const dz = @as(i64, target.z) - old.z;
-        if (old.world != target.world or old.minimum != target.minimum or old.count != target.count or old.skylight != target.skylight or @abs(dx) >= window_columns or @abs(dz) >= window_columns) {
-            self.origin = .{ 0, 0 };
-            return;
-        }
-        self.origin = .{
-            @intCast(@mod(@as(i64, @intCast(self.origin[0])) + dx, window_columns)),
-            @intCast(@mod(@as(i64, @intCast(self.origin[1])) + dz * 16, side)),
-        };
-        for (0..columns) |column| {
-            const x = @as(i64, @intCast(column % window_columns)) + dx;
-            const z = @as(i64, @intCast(column / window_columns)) + dz;
-            if (x < 0 or x >= window_columns or z < 0 or z >= window_columns) continue;
-            const from: usize = @intCast(z * window_columns + x);
-            var all = true;
-            for (0..target.count) |section| {
-                const source = from * maximum_sections + section;
-                const destination = column * maximum_sections + section;
-                if (!copied[source] or versions[source] != revisions[from * old.count + section]) {
-                    all = false;
-                    continue;
-                }
-                self.copied[destination] = true;
-                self.stamps[destination] = stamps[source];
-                self.uniforms[destination] = uniforms[source];
-                self.biome_present[destination] = biome_present[source];
-                if (biome_present[source]) self.biome_values[destination] = biome_values[source];
-                self.work.retained_sections += 1;
-            }
-            self.work.retained_columns += @intFromBool(all);
-        }
-    }
-
-    fn scrollOffset(self: *const Workspace, target: Region) ?[2]i32 {
-        const old = self.solved orelse return null;
-        const dx = @as(i64, target.x) - old.x;
-        const dz = @as(i64, target.z) - old.z;
-        if (old.world != target.world or old.minimum != target.minimum or old.count != target.count or old.skylight != target.skylight or @abs(dx) >= window_columns or @abs(dz) >= window_columns or (dx == 0 and dz == 0)) return null;
-        for (0..columns) |column| {
-            const x = @as(i64, @intCast(column % window_columns)) + dx;
-            const z = @as(i64, @intCast(column / window_columns)) + dz;
-            if (x < 0 or x >= window_columns or z < 0 or z >= window_columns) continue;
-            const from: usize = @intCast(z * window_columns + x);
-            for (0..target.count) |section| {
-                if (!std.meta.eql(self.solved_stamps[from * maximum_sections + section], self.stamps[column * maximum_sections + section])) return null;
-            }
-        }
-        return .{ @intCast(dx * 16), @intCast(dz * 16) };
-    }
-
     fn accountWork(self: *Workspace) void {
         self.work.loaded_rows += self.engine.work.loaded_rows;
-        self.work.retained_rows += self.engine.work.retained_rows;
         self.work.propagated_rows += self.engine.work.propagated_rows;
         self.work.candidate_rows += self.engine.work.candidate_rows;
         self.work.source_rows += self.engine.work.source_rows;
-        self.work.darkened_rows += self.engine.work.darkened_rows;
     }
 
     fn copy(self: *Workspace, column: usize, section: usize, view: chunks.View) ?u16 {
         if (view == .uniform) return view.uniform;
         const first: @Vector(16, u16) = @splat(view.get(0));
         var uniform = true;
-        const base = self.snapshotIndex(column, section, 0);
+        const base = snapshotIndex(column, section, 0);
         // Rows decode in pairs straight into the snapshot, reading each bit plane word once.
         for (0..128) |group| {
             const row = group * 2;
@@ -531,13 +385,6 @@ pub const Workspace = struct {
             uniform = uniform and @reduce(.And, @as(@Vector(16, u16), even.*) == first) and @reduce(.And, @as(@Vector(16, u16), odd.*) == first);
         }
         return if (uniform) first[0] else null;
-    }
-
-    fn snapshotIndex(self: *const Workspace, column: usize, section: usize, local: usize) usize {
-        const x = (column % window_columns + self.origin[0]) % window_columns * 16 + local % 16;
-        const z = (column / window_columns * 16 + self.origin[1]) % side + local / 16 % 16;
-        const y = section * 16 + local / 256;
-        return (y * side + z) * side + x;
     }
 
     /// Block snapshots are available before lighting is solved and borrowed until the next prepare.
@@ -582,23 +429,10 @@ pub const Workspace = struct {
             section: usize,
 
             pub fn get(snapshot: @This(), local: u12) u16 {
-                return snapshot.workspace.states[snapshot.workspace.snapshotIndex(snapshot.column, snapshot.section, local)];
+                return snapshot.workspace.states[snapshotIndex(snapshot.column, snapshot.section, local)];
             }
         };
         return section_hull.readPlane(Snapshot{ .workspace = self, .column = column, .section = @intCast(section) }, table, axis, at);
-    }
-
-    pub fn columnSections(self: *const Workspace, column: usize, output: []Section) void {
-        assert(self.input_ready and column < columns);
-        assert(output.len == (self.pending orelse self.region.?).count);
-        for (output, 0..) |*section, y| {
-            const at = column * maximum_sections + y;
-            section.* = .{
-                .stamp = self.stamps[at],
-                .biomes = if (self.biome_present[at]) .{ .values = &self.biome_values[at] } else null,
-                .view = if (self.uniforms[at]) |state| .{ .uniform = state } else .{ .rows = self.states[self.snapshotIndex(column, y, 0)..] },
-            };
-        }
     }
 
     pub fn data(self: *const Workspace) Data {
@@ -728,7 +562,6 @@ pub const Lighting = struct {
             .snapshot = try deps.metrics.timer(.{ .name = "lighting.snapshot.cpu", .description = "Copy and retain lighting input snapshots", .clock = .thread_cpu, .detailed = true }),
             .materials = try deps.metrics.timer(.{ .name = "lighting.materials.cpu", .description = "Prepare lighting material rows", .clock = .thread_cpu, .detailed = true }),
             .propagate = try deps.metrics.timer(.{ .name = "lighting.propagate.cpu", .description = "Propagate a fresh lighting field", .clock = .thread_cpu, .detailed = true }),
-            .scroll = try deps.metrics.timer(.{ .name = "lighting.scroll.cpu", .description = "Retain settled light and propagate incoming boundaries", .clock = .thread_cpu, .detailed = true }),
         };
         self.tiles.timings = timings;
         if (deps.world_blocks) |blocks| self.memory = try MemoryLight.init(allocator, self, blocks, config.patch_cells, config.patch_steps);
@@ -1283,6 +1116,14 @@ pub const Lighting = struct {
         return null;
     }
 };
+
+/// Where a block of the window lies in the snapshot the engine loads.
+fn snapshotIndex(column: usize, section: usize, local: usize) usize {
+    const x = column % window_columns * 16 + local % 16;
+    const z = column / window_columns * 16 + local / 16 % 16;
+    const y = section * 16 + local / 256;
+    return (y * side + z) * side + x;
+}
 
 fn stateIndex(column: usize, section: usize, local: usize) usize {
     const x = column % window_columns * 16 + local % 16;
@@ -2300,49 +2141,6 @@ const LightingWorker = struct {
     }
 };
 
-test "lighting windows retain settled overlap and rebuild after an overlapping edit" {
-    var fixture: ConcurrentLighting = .{};
-    try fixture.init();
-    defer fixture.deinit();
-    var worker: LightingWorker = .{ .fixture = &fixture };
-    try worker.start();
-    defer worker.stop();
-    const workspace = fixture.service.tiles;
-    var fresh = try lighting.Engine.init(std.testing.allocator, workspace.engine.dimensions, workspace.engine.registry);
-    defer fresh.deinit();
-    const actual = try std.testing.allocator.alloc(u8, workspace.engine.dimensions.volume() / 2);
-    defer std.testing.allocator.free(actual);
-    const expected = try std.testing.allocator.alloc(u8, actual.len);
-    defer std.testing.allocator.free(expected);
-    const glowstone: u16 = @intCast(game_data.registry.blockStateId("minecraft:glowstone").?);
-    const stone: u16 = @intCast(game_data.registry.blockStateId("minecraft:stone").?);
-    // The window moves a tile at a time. Each tile's last column holds glowstone, which the
-    // windows of that tile and the next one share.
-    const last = tile - 1;
-    for ([_]i32{ -1, 0, 1, 2 }) |x| {
-        try fixture.terrain.setBlock(0, .{ .x = (x * tile + last) * 16 + 5, .y = 8, .z = 8 }, glowstone);
-    }
-    var held: [1]Section = undefined;
-    for ([_]i32{ 0, 1, 2, 1, 0, -1, 0 }, 0..) |x, step| {
-        // Moving back from the third tile, the edit is in the overlap the window keeps.
-        if (step == 3) try fixture.terrain.setBlock(0, .{ .x = (tile + last) * 16 + 5, .y = 8, .z = 8 }, stone);
-        try worker.begin(.{ .mode = .snapshot, .x = x * tile });
-        try worker.finish();
-        try fresh.load(.{ .ring = .{ .states = workspace.states, .origin = workspace.origin, .sections = .{ .uniforms = &workspace.uniforms, .first = 1, .count = workspace.region.?.count, .stride = maximum_sections } } });
-        fresh.relight(true);
-        for ([_]lighting.Layer{ .block, .sky }) |layer| {
-            workspace.engine.pack(layer, actual);
-            fresh.pack(layer, expected);
-            try std.testing.expectEqualSlices(u8, expected, actual);
-        }
-        workspace.columnSections(window_columns + 1 + last, &held);
-        try std.testing.expectEqual(if (x == 1 and step >= 3) stone else glowstone, held[0].view.get(8 * 256 + 8 * 16 + 5));
-    }
-    try std.testing.expect(workspace.work.scrolls >= 4);
-    try std.testing.expectEqual(@as(usize, 2), workspace.work.relights);
-    try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
-}
-
 test "stored lighting matches computed packets, and a dirty neighbourhood is baked again and not kept" {
     var fixture: ConcurrentLighting = .{};
     try fixture.init();
@@ -2430,7 +2228,7 @@ test "a tile is solved once and keeps the frame of every column, which deliverie
         try worker.finish();
         var solved: std.Io.Writer = .fixed(expected);
         try fixture.service.tiles.data().write(&solved, .longs);
-        const solves = fixture.service.tiles.work.relights + fixture.service.tiles.work.scrolls;
+        const solves = fixture.service.tiles.work.relights;
         const deliveries = [_]Lighting.Delivery{.{ .world = 0, .x = x, .z = 0, .dimension = fixture.dimensions.get(0).?.dimension }};
         try fixture.prepareDeliveries(&deliveries);
         try worker.begin(.{ .mode = .delivery, .x = x });
@@ -2440,7 +2238,7 @@ test "a tile is solved once and keeps the frame of every column, which deliverie
         try fixture.service.deliveryData().write(&stored, .longs);
         try std.testing.expectEqualSlices(u8, solved.buffered(), stored.buffered());
         // Delivered from the kept frame, not solved again.
-        try std.testing.expectEqual(solves, fixture.service.tiles.work.relights + fixture.service.tiles.work.scrolls);
+        try std.testing.expectEqual(solves, fixture.service.tiles.work.relights);
     }
     try std.testing.expectEqual(@as(u64, 1), fixture.service.tiles.work.relights);
     try std.testing.expectEqual(@as(u64, tile * tile), fixture.service.kept_frames.value());
@@ -2623,7 +2421,7 @@ test "stored lighting delivery stays current while edited dependencies are check
     try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
 }
 
-test "moving partial lighting uses requested depth and matches a complete solve" {
+test "partial lighting uses requested depth and matches a complete solve" {
     var fixture: ConcurrentLighting = .{};
     try fixture.initHeight(3);
     defer fixture.deinit();
@@ -2656,15 +2454,14 @@ test "moving partial lighting uses requested depth and matches a complete solve"
             try std.testing.expect(workspace.engine.uniform_air);
             try std.testing.expectEqual(@as(u64, 0), workspace.engine.work.loaded_rows);
         }
-        try fresh.load(.{ .ring = .{ .states = workspace.states, .origin = workspace.origin, .sections = .{ .uniforms = &workspace.uniforms, .first = 1, .count = 3, .stride = maximum_sections } } });
+        try fresh.load(.{ .ring = .{ .states = workspace.states, .sections = .{ .uniforms = &workspace.uniforms, .first = 1, .count = 3, .stride = maximum_sections } } });
         fresh.relight(true);
         for ([_]lighting.Layer{ .block, .sky }) |layer| for (@min(step.first, 3)..3) |section| for (0..4096) |local| {
             const index = stateIndex(window_columns + 1, section, local);
             try std.testing.expectEqual(fresh.get(layer, index), workspace.engine.get(layer, index));
         };
     }
-    try std.testing.expectEqual(@as(usize, 6), workspace.work.relights);
-    try std.testing.expectEqual(@as(usize, 1), workspace.work.scrolls);
+    try std.testing.expectEqual(@as(usize, 7), workspace.work.relights);
     try std.testing.expect(!fixture.bounded.has_induced_failure);
     try std.testing.expectEqual(@as(usize, 0), fixture.terrain.borrowed_count);
 }
