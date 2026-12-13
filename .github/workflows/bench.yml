@@ -168,40 +168,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  startup-benchmark:
-    name: Startup and shutdown benchmark
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/dependencies
-        with:
-          registries: 'true'
-      - name: Generate persisted server world
-        working-directory: bench/startup-world
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe run -- \
-            "$RUNNER_TEMP/benchmark-database/world"
-      - name: Measure startup and shutdown
-        working-directory: bench/startup
-        env:
-          WORLD: ${{ runner.temp }}/benchmark-database/world
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe bench -- \
-            --world "$WORLD"
-      - name: Preserve startup benchmark
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: startup-benchmark
-          path: |
-            bench/startup/.zig-cache/startup-bench/results.json
-            bench/startup/.zig-cache/startup-bench/server.log
-            bench/startup/.zig-cache/startup-bench/metrics/**
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
-
   tick-benchmark:
     name: Simulation against vanilla traces
     runs-on: ubuntu-24.04
