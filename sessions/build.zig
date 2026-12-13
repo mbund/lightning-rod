@@ -51,15 +51,6 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(output_log_tests).step);
     test_step.dependOn(&b.addRunArtifact(handoff_tests).step);
-    const pipeline_bench = b.addTest(.{ .filters = &.{"operation counts"}, .root_module = b.createModule(.{
-        .root_source_file = b.path("src/pipeline_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{ .{ .name = "networking", .module = networking }, .{ .name = "metrics", .module = metrics }, .{ .name = "system", .module = system }, .{ .name = "reload", .module = reload } },
-    }) });
-    const run_pipeline = std.Build.Step.Run.create(b, "session pipeline operations");
-    run_pipeline.addArtifactArg(pipeline_bench);
-    b.step("bench-pipeline", "Count session pipeline operations without threads or timing").dependOn(&run_pipeline.step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/buffers.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "metrics", .module = metrics }} }) })).step);
     test_step.dependOn(&b.addRunArtifact(transport_tests).step);
