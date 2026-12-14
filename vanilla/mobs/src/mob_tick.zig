@@ -33,6 +33,8 @@ const Findings = struct {
     in_wall: bool = false,
     blocks_acted: bool = false,
     touched: u32 = 0,
+    /// Its size changed, as growing up changes it: what it read of blocks was read at the old one.
+    resized: bool = false,
 };
 
 pub fn tick(mobs: *Mobs, mob: Mob) !void {
@@ -42,6 +44,7 @@ pub fn tick(mobs: *Mobs, mob: Mob) !void {
     mob.motion.old_pitch = mob.motion.pitch;
     mob.idle.tick_count += 1;
     var findings: Findings = .{};
+    const size = sizeOf(mobs, mob);
     try baseTick(mobs, mob, &findings);
     // LivingEntity.tick: the item in use, after the base tick.
     hostile.updateUsing(mobs, mob);
@@ -49,7 +52,13 @@ pub fn tick(mobs: *Mobs, mob: Mob) !void {
     turnBody(mobs, mob);
     // Mob.tick: passengers decide the control flags, and mobs here carry none.
     if (@rem(mob.idle.tick_count, 5) == 0) mob.goals.disabled = 0;
+    findings.resized = !std.meta.eql(size, sizeOf(mobs, mob));
     settle(mob, findings);
+}
+
+/// Its width and eye height, which its wall and block reads go by.
+fn sizeOf(mobs: *Mobs, mob: Mob) [2]f64 {
+    return .{ living.width(mobs, mob), living.eyeY(mobs, mob) - mob.motion.position[1] };
 }
 
 /// Whether the mob is where it rested, so what it read there still holds.
@@ -60,7 +69,7 @@ fn restsInPlace(mob: Mob) bool {
 /// Rests after a tick that left the mob standing still on the ground, moving only as gravity
 /// pulls it into the floor, with nothing in or under it acting on it and no mob touching it.
 fn settle(mob: Mob, findings: Findings) void {
-    mob.motion.resting = !mob.entity.removed and mob.alive() and mob.part(.effects) == null and !findings.in_wall and !findings.blocks_acted and findings.touched == 0 and
+    mob.motion.resting = !mob.entity.removed and mob.alive() and mob.part(.effects) == null and !findings.in_wall and !findings.resized and !findings.blocks_acted and findings.touched == 0 and
         mob.motion.on_ground and !mob.motion.horizontal_collision and std.meta.eql(mob.motion.position, mob.motion.old_position) and
         mob.motion.velocity[0] == 0 and mob.motion.velocity[2] == 0 and mob.motion.fall_distance == 0 and
         !mob.entity.touching_water and mob.entity.lava_height == 0 and !mob.entity.eye_in_water and

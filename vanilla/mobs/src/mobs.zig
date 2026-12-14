@@ -2240,6 +2240,8 @@ pub const Mobs = struct {
             if (!mob.entity.unloaded) return;
             mob.entity.unloaded = false;
             mob.entity.removed = false;
+            // Edits while it was out of memory never reached it: it looks again before it rests.
+            self.rouseHeld(index, mob);
             try self.locate(index);
             return;
         }
