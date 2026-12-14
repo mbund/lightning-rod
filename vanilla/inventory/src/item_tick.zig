@@ -231,7 +231,7 @@ pub const ItemTick = struct {
             dropped.clock.last = entry.sequence - 1;
             defer dropped.clock.last = entry.sequence;
             if (dropped.asleepAt(entry.slot)) |sleep| {
-                const elapsed = now - sleep.since;
+                const elapsed = now - dropped.deps.entities.sleeping.sinceOf(entry.slot).?;
                 const ticks = sleep.ticks +% @as(u32, @intCast(elapsed));
                 // An age of -32768 stands, and never despawns.
                 const despawning = sleep.age != -32768 and @as(i64, sleep.age) + @as(i64, @intCast(elapsed)) >= 6000;

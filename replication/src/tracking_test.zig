@@ -41,7 +41,7 @@ const Fixture = struct {
             .allocator = allocator,
         };
         @memset(self.modes, .survival);
-        try self.entities.sleeping.register(.of(&.{swept_kind}), .{ .context = self, .now = sleeperNow, .woken = sleepersWoken, .present = sleeperPresent });
+        try self.entities.sleeping.register(.of(&.{swept_kind}), .{ .context = self, .now = sleeperNow, .ended = sleepEnded, .present = sleeperPresent });
         self.players.setRules(.init(Fixture, self, gameMode, spawnWorld, spawnPoint));
         // Its players place themselves among these entities.
         self.players.entities = self.entities;
@@ -60,7 +60,7 @@ const Fixture = struct {
         return self.now;
     }
 
-    fn sleepersWoken(_: *anyopaque, _: []const u32) anyerror!void {}
+    fn sleepEnded(_: *anyopaque, _: []const u32, _: entities.sleep.End) anyerror!void {}
 
     /// Where a sleeping entity is now, along its plan.
     fn sleeperPresent(context: *anyopaque, slot: u32) anyerror![3]f64 {
@@ -100,7 +100,6 @@ const Fixture = struct {
     fn despawn(self: *Fixture, at: usize) void {
         const id = self.live.swapRemove(at);
         const slot = self.entities.directory.slotOf(id).?;
-        _ = self.entities.places.space.unbox(slot);
         self.entities.places.remove(id);
         self.entities.leave(slot);
     }

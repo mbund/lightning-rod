@@ -128,6 +128,9 @@ const Options = struct {
     /// Blocks the first player walks east each measured tick where players move, from where it
     /// stands: it comes near what rests on the way.
     walk: f64 = 0,
+    /// The measured tick the walking player turns back on, to walk home at the same pace and stay
+    /// there: what it leaves behind stops ticking while it is away, and ticks again once it is back.
+    walk_back: ?usize = null,
     /// Boats dropped in a grid around the players, three blocks apart, to land and rest.
     boats: usize = 0,
     /// The boats' grid is a pool of still water a block deep, walled with stone, that they float on.
@@ -1061,7 +1064,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             if (options.walk != 0 and count > 0) {
                 const start = players.records[0].position;
                 const packet = try Protocol.play.toServer.write(&buffers[tick % 2][0]).move_player_pos_rot();
-                const x = try packet.x(8 + options.walk * @as(f64, @floatFromInt(tick + 1)));
+                const out = if (options.walk_back) |back| @min(tick + 1, (2 * back) -| (tick + 1)) else tick + 1;
+                const x = try packet.x(8 + options.walk * @as(f64, @floatFromInt(out)));
                 const y = try x.y(start.y);
                 const z = try y.z(start.z);
                 const yaw = try z.yRot(0);
@@ -1380,6 +1384,8 @@ pub fn main(init: std.process.Init) !void {
             options.orb_origin = try std.fmt.parseFloat(f64, argument[13..]);
         } else if (std.mem.startsWith(u8, argument, "--walk=")) {
             options.walk = try std.fmt.parseFloat(f64, argument[7..]);
+        } else if (std.mem.startsWith(u8, argument, "--walk-back=")) {
+            options.walk_back = try std.fmt.parseInt(usize, argument[12..], 10);
         } else if (std.mem.startsWith(u8, argument, "--boats=")) {
             options.boats = try std.fmt.parseInt(usize, argument[8..], 10);
         } else if (std.mem.eql(u8, argument, "--boats-water")) {

@@ -291,7 +291,7 @@ pub const Boats = struct {
         @memset(self.boarding, 0);
         @memset(self.mob_boarding, 0);
         // EntityType's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .ended = sleepEnded } }, .tracking_range = 10 * 16 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
             .order = 40,
@@ -648,8 +648,8 @@ pub const Boats = struct {
         return self.now;
     }
 
-    /// A resting boat woken is as its last tick left it: nothing to catch up.
-    fn sleepersWoken(_: *anyopaque, _: []const u32) anyerror!void {}
+    /// A resting boat whose rest ended, however, is as its last tick left it: nothing to catch up.
+    fn sleepEnded(_: *anyopaque, _: []const u32, _: entities.sleep.End) anyerror!void {}
 
     /// A boat something changes from outside its tick wakes first, to tick from its next turn.
     fn rouse(self: *Boats, slot: u32) void {

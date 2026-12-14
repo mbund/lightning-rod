@@ -152,16 +152,13 @@ pub const Experience = struct {
         orb: Orb,
         stored: ?entities.Column = null,
         dirty: bool = true,
-        /// Resting since the end of a tick, its state as it was then: each tick since lies as
-        /// `lie` does.
-        slept: ?Slept = null,
+        /// While it rests, what the block it lies on does to its slide: each tick since its rest
+        /// began, which `Entities.sleeping` keeps, lies as `lie` does.
+        drag: ItemPhysics.Rest = undefined,
     };
 
     /// Orbs' rows: each its body and the rest of it.
     pub const Table = entities.KindTable(struct { body: entities.Body, stored: Stored });
-
-    /// When an orb lay down, and what the block it lies on does to its slide.
-    pub const Slept = struct { at: u64, drag: ItemPhysics.Rest };
 
     pub const kind = game_data.registry.entityId("minecraft:experience_orb").?;
     /// ExperienceOrb's size, 0.5 by 0.5.
@@ -252,8 +249,7 @@ pub const Experience = struct {
         @memset(self.sounds, .{});
         @memset(self.followed, .{});
         @memset(self.connections, .{});
-        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 6 * 16 });
-        try self.places.watchStopping(kinds, .{ .context = self, .function = stoppedTicking });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .ended = sleepEnded } }, .tracking_range = 6 * 16 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
             .order = 20,
@@ -342,23 +338,13 @@ pub const Experience = struct {
         return self.now;
     }
 
-    /// An orb whose column stopped ticking: its rest went with its turns, so it lies as it was
-    /// through the last tick it had, and the ticks it is passed over add nothing to it.
-    fn stoppedTicking(context: *anyopaque, entity: entities.Id) void {
+    /// Orbs whose rests ended, woken, due or their columns stopped: each as the ticks it has been
+    /// through left it, and one whose column stopped lies so while it is passed over. One gone
+    /// needs nothing.
+    fn sleepEnded(context: *anyopaque, slots: []const u32, why: entities.sleep.End) anyerror!void {
         const self: *Experience = @ptrCast(@alignCast(context));
-        // One joining its column as it is added has no row yet.
-        const at = self.orbs.slotOf(entity) orelse return;
-        self.catchUp(at, self.lastTick(at));
-        self.orbs.group(at, "stored").slept = null;
-    }
-
-    /// Orbs woken before their time: each as the ticks it has been through left it.
-    fn sleepersWoken(context: *anyopaque, slots: []const u32) anyerror!void {
-        const self: *Experience = @ptrCast(@alignCast(context));
-        for (slots) |at| {
-            self.catchUp(at, self.lastTick(at));
-            self.orbs.group(at, "stored").slept = null;
-        }
+        if (why == .removed) return;
+        for (slots) |at| self.catchUp(at, self.lastTick(at));
     }
 
     /// Whether an orb had its turn of the tick `now` counts: in the pass, as the order says; out
@@ -371,16 +357,17 @@ pub const Experience = struct {
 
     /// A resting orb's state through a tick: each tick since it lay down lay as `lie` does.
     fn catchUp(self: *Experience, at: u32, through: u64) void {
-        const stored = self.orbs.group(at, "stored");
-        const since = (stored.slept orelse return).at;
+        const sleeping = &self.deps.entities.sleeping;
+        const since = sleeping.sinceOf(at) orelse return;
         assert(through >= since);
         const elapsed = through - since;
         if (elapsed == 0) return;
+        const stored = self.orbs.group(at, "stored");
         const kept = self.deps.entities.body(at).?;
-        for (0..elapsed) |_| lie(kept, stored.slept.?.drag);
+        for (0..elapsed) |_| lie(kept, stored.drag);
         stored.orb.ticks +%= @intCast(elapsed);
         stored.orb.age += @intCast(elapsed);
-        stored.slept.?.at = through;
+        sleeping.caughtUp(at, through);
         stored.dirty = true;
     }
 
@@ -399,10 +386,9 @@ pub const Experience = struct {
 
     /// A resting orb is caught up and wakes, to tick from its next turn.
     fn awaken(self: *Experience, at: u32, through: u64) !void {
-        if (self.orbs.group(at, "stored").slept == null) return;
+        if (!self.deps.entities.sleeping.asleep(at)) return;
         self.catchUp(at, through);
-        self.orbs.group(at, "stored").slept = null;
-        if (self.deps.entities.sleeping.asleep(at)) try self.deps.entities.sleeping.wake(&.{at});
+        try self.deps.entities.sleeping.wake(&.{at});
     }
 
     /// Resting orbs wake for each player who came to where one may follow it: moved, came, came
@@ -809,7 +795,7 @@ pub const Experience = struct {
             if (!orb.orb.alive) continue;
             const ticks = restTicks(orb.orb);
             if (ticks < 2) continue;
-            self.orbs.group(orb.slot, "stored").slept = .{ .at = self.now, .drag = drag };
+            self.orbs.group(orb.slot, "stored").drag = drag;
             try self.deps.entities.sleeping.rest(orb.slot, self.now + ticks, .{ .blocks = true, .bodies = true, .players = true });
         }
     }

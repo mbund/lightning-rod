@@ -44,14 +44,10 @@ pub const ItemEntities = struct {
     }
 
     /// What the ticks of a sleeping item do to it, from how it was when it fell asleep: on the
-    /// ground, still, with nothing around to change it. Its state stays as it was until someone
-    /// reads it, which first brings it up to date.
+    /// ground, still, with nothing around to change it. Its state stays as it was, as of when its
+    /// sleep began or as far as it was brought since, which `Entities.sleeping` keeps, until
+    /// someone reads it, which first brings it up to date, or its sleep ends.
     pub const Sleep = struct {
-        /// The last tick its state is as of.
-        since: u64 = 0,
-        /// The last tick it ticks through: past it, it stopped ticking, as an item no player
-        /// is near does.
-        until: u64 = std.math.maxInt(u64),
         /// Its tick count and age when its state was last brought up to date, for knowing when
         /// it must wake without reading it.
         ticks: u32 = 0,
@@ -171,9 +167,9 @@ pub const ItemEntities = struct {
         metadata: Metadata,
         stored: ?Column = null,
         dirty: bool = true,
-        /// While its state is behind its ticks: how to bring it up to date. Its schedule is the
-        /// space's rest; this is only what its replay needs.
-        sleep: ?Sleep = null,
+        /// While it sleeps, what its replay needs: when its sleep began, and its schedule, are
+        /// `Entities.sleeping`'s.
+        sleep: Sleep = undefined,
     };
 
     /// Items' rows: each its body and the rest of it.
@@ -232,7 +228,8 @@ pub const ItemEntities = struct {
 
     /// How a sleeper's record comes to the state it was saved in: rested from `since` to `until`,
     /// or to the end of the run it slept in, on its block, with the id it had then. A sleeper
-    /// sleeping on is not written again: only its base or its bound changing makes it dirty.
+    /// sleeping on is not written again: only its base changing makes it dirty. One whose sleep
+    /// ends is caught up and written as it is, so `until` is the largest tick.
     const Tail = struct {
         since: u64,
         until: u64,
@@ -296,24 +293,11 @@ pub const ItemEntities = struct {
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .sessions = try .init(allocator, records.Table.init(deps.storage, deps.record_workspaces.resources), session_prefix, entities.durable.Runs.room),
         };
-        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 6 * 16 });
-        try self.places.watchStopping(kinds, .{ .context = self, .function = stoppedTicking });
+        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .ended = sleepEnded } }, .tracking_range = 6 * 16 });
         self.column_reads = try allocator.create(entities.durable.Prefetch(stored_bytes));
         try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));
         try self.items.register(self.deps.entities);
         return self;
-    }
-
-    /// An item stopped ticking, its rest taken back: one behind stops where its last tick left it.
-    fn stoppedTicking(context: *anyopaque, entity: entities.Id) void {
-        const self: *ItemEntities = @ptrCast(@alignCast(context));
-        // One joining its column as it is added has no row yet, nor anything behind.
-        const at = self.items.slotOf(entity) orelse return;
-        if (self.sleepAt(at)) |sleep| {
-            sleep.until = @min(sleep.until, self.clock.tick);
-            // Its record must say where it stopped.
-            self.markDirty(at);
-        }
     }
 
     /// The items' clock, which sleepers rest by.
@@ -322,15 +306,24 @@ pub const ItemEntities = struct {
         return self.clock.tick;
     }
 
-    /// Sleepers woken: each ticks for itself from its next turn, its state caught up when next
-    /// read, and its record no longer replays a sleep.
-    fn sleepersWoken(context: *anyopaque, slots: []const u32) anyerror!void {
+    /// Sleepers whose sleeps ended, woken, due or stopped: each brought up to the tick it has had,
+    /// to tick for itself from its next turn, or to stand there while its column stands, and its
+    /// record no longer replays a sleep. One gone needs nothing.
+    fn sleepEnded(context: *anyopaque, slots: []const u32, why: entities.sleep.End) anyerror!void {
         const self: *ItemEntities = @ptrCast(@alignCast(context));
+        if (why == .removed) return;
         for (slots) |at| {
-            const sleep = self.sleepAt(at) orelse continue;
-            sleep.until = std.math.maxInt(u64);
+            try self.catchUpThrough(at, self.endedThrough(at));
             self.markDirty(at);
         }
+    }
+
+    /// The last tick an item whose sleep ended had: in the pass, as the tick order says, which
+    /// gives it its next turn, and out of it, the tick done.
+    fn endedThrough(self: *const ItemEntities, at: u32) u64 {
+        const order = &self.places.order;
+        if (order.pass == null or self.deps.entities.directory.entry(at).sequence == 0) return self.clock.through(self.items.group(at, "item").sleep.sequence);
+        return if (order.hadTurn(at)) self.clock.tick else self.clock.tick - 1;
     }
 
     pub const Spawn = struct {
@@ -502,19 +495,21 @@ pub const ItemEntities = struct {
 
     /// As `catchUp`, for an item whose slot is known.
     fn catchUpAt(self: *ItemEntities, at: u32) !void {
-        const sleep = self.sleepAt(at) orelse return;
-        const target = @min(self.clock.through(sleep.sequence), sleep.until);
-        if (target != sleep.since) {
-            const item = self.items.group(at, "item");
-            const body = self.deps.entities.body(at) orelse return error.Corrupt;
-            restFor(body, &item.metadata, self.givenIdAt(at), sleep.speed, sleep.friction, target - sleep.since);
-            self.markDirty(at);
-            sleep.since = target;
-            sleep.ticks = item.metadata.ticks;
-            sleep.age = item.metadata.age;
-        }
-        // Up to date and awake, it ticks for itself from here.
-        if (!self.deps.entities.sleeping.asleep(at)) self.forgetSleep(at);
+        return self.catchUpThrough(at, self.clock.through(self.items.group(at, "item").sleep.sequence));
+    }
+
+    /// A sleeper's state brought up to the end of tick `target`.
+    fn catchUpThrough(self: *ItemEntities, at: u32, target: u64) !void {
+        const sleeping = &self.deps.entities.sleeping;
+        const since = sleeping.sinceOf(at) orelse return;
+        const item = self.items.group(at, "item");
+        if (target == since) return;
+        const body = self.deps.entities.body(at) orelse return error.Corrupt;
+        restFor(body, &item.metadata, self.givenIdAt(at), item.sleep.speed, item.sleep.friction, target - since);
+        self.markDirty(at);
+        sleeping.caughtUp(at, target);
+        item.sleep.ticks = item.metadata.ticks;
+        item.sleep.age = item.metadata.age;
     }
 
     /// `ticks` ticks of a resting item, as `rest` goes each. Only its velocity changes, by its
@@ -572,10 +567,12 @@ pub const ItemEntities = struct {
         const listed = self.rows();
         var hasher = std.hash.Wyhash.init(0);
         for (listed.ids) |entity| {
-            var metadata = self.items.group(self.items.slotOf(entity).?, "item").*.metadata;
+            const at = self.items.slotOf(entity).?;
+            var metadata = self.items.group(at, "item").*.metadata;
             var body = try self.deps.entities.getById(entity) orelse continue;
-            if (self.sleepOf(entity)) |sleep| {
-                restFor(&body, &metadata, self.givenId(entity), sleep.speed, sleep.friction, @min(self.clock.through(sleep.sequence), sleep.until) - sleep.since);
+            if (self.deps.entities.sleeping.sinceOf(at)) |since| {
+                const sleep = self.items.group(at, "item").sleep;
+                restFor(&body, &metadata, self.givenId(entity), sleep.speed, sleep.friction, self.clock.through(sleep.sequence) - since);
             }
             var encoded: [Metadata.encoded_size]u8 = undefined;
             metadata.encode(&encoded);
@@ -592,21 +589,14 @@ pub const ItemEntities = struct {
         return self.deps.entities.sleeping.countOf(kinds);
     }
 
-    /// The sleep of the item in a slot, while its state is behind.
+    /// The sleep of the item in a slot, while it sleeps.
     fn sleepAt(self: *const ItemEntities, at: u32) ?*Sleep {
-        const item = self.items.group(at, "item");
-        return if (item.sleep) |*sleep| sleep else null;
+        if (self.deps.entities.sleeping.sinceOf(at) == null) return null;
+        return &self.items.group(at, "item").sleep;
     }
 
     fn sleepOf(self: *const ItemEntities, entity: entities.Id) ?*Sleep {
         return self.sleepAt(self.items.slotOf(entity) orelse return null);
-    }
-
-    /// Up to date, or gone: nothing of a sleep is left.
-    fn forgetSleep(self: *ItemEntities, at: u32) void {
-        // A record kept of it asleep replays a sleep it no longer has.
-        self.markDirty(at);
-        self.items.group(at, "item").sleep = null;
     }
 
     pub fn asleep(self: *const ItemEntities, entity: entities.Id) ?Sleep {
@@ -623,11 +613,11 @@ pub const ItemEntities = struct {
     /// looks again when due to merge or to despawn.
     pub fn lull(self: *ItemEntities, entity: entities.Id, sequence: u64, body: entities.Body, metadata: Metadata, speed: f64, friction: f64) !void {
         const at = self.items.slotOf(entity).?;
-        assert(self.sleepAt(at) == null);
+        assert(!self.deps.entities.sleeping.asleep(at));
         const section: chunks.Section = .{ .world = body.world, .x = columnOf(body).x, .y = sectionOf(body), .z = columnOf(body).z };
         // Whether its stack is full is read by its first look at something near enough to merge with.
         const mergeable = canMerge(metadata);
-        self.items.group(at, "item").sleep = .{ .since = self.clock.tick, .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
+        self.items.group(at, "item").sleep = .{ .ticks = metadata.ticks, .age = metadata.age, .mergeable = mergeable, .speed = speed, .friction = friction, .sequence = sequence, .section = section, .position = body.position };
         self.markDirty(at);
         // Awake, it heard of no arrivals: it looks once more, at its next merge check.
         try self.schedule(at, metadata.ticks, metadata.age, true);
@@ -638,7 +628,7 @@ pub const ItemEntities = struct {
     /// A block edited near it, or a solid body coming onto it, wakes it as well: what it rests on
     /// may be gone, or it may be pushed out.
     fn schedule(self: *ItemEntities, at: u32, ticks: u32, age: i32, look: bool) !void {
-        const to_merge: u64 = if (look and self.sleepAt(at).?.mergeable) 40 - @as(u64, ticks % 40) else std.math.maxInt(u64);
+        const to_merge: u64 = if (look and self.items.group(at, "item").sleep.mergeable) 40 - @as(u64, ticks % 40) else std.math.maxInt(u64);
         // An age of -32768 stands, and never despawns.
         const to_despawn: u64 = if (age == -32768) std.math.maxInt(u64) else @intCast(@max(1, 6000 - @as(i64, age)));
         // Nothing to look again for rests for good: only what wakes it ends that, and finds it
@@ -651,7 +641,7 @@ pub const ItemEntities = struct {
     /// due again only to despawn, unless something arrives near it.
     pub fn sleepOn(self: *ItemEntities, at: u32, tick: u64) !void {
         const sleep = self.sleepAt(at).?;
-        const elapsed: u32 = @intCast(tick - sleep.since);
+        const elapsed: u32 = @intCast(tick - self.deps.entities.sleeping.sinceOf(at).?);
         try self.schedule(at, sleep.ticks +% elapsed, if (sleep.age == -32768) sleep.age else sleep.age +% @as(i32, @intCast(elapsed)), false);
     }
 
@@ -715,7 +705,7 @@ pub const ItemEntities = struct {
     /// turn: this tick if its turn is still to come, as the tick order's rewind meets it.
     fn lookAtCheck(self: *ItemEntities, sleep: Sleep, at: u32) !void {
         const next = self.clock.through(sleep.sequence) + 1;
-        const ticks = sleep.ticks +% @as(u32, @intCast(next - sleep.since));
+        const ticks = sleep.ticks +% @as(u32, @intCast(next - self.deps.entities.sleeping.sinceOf(at).?));
         try self.deps.entities.sleeping.wakeAt(at, next + (40 - ticks % 40) % 40);
     }
 
@@ -799,9 +789,8 @@ pub const ItemEntities = struct {
         assert(metadata.alive);
         errdefer self.deps.storage.fail();
         try self.deps.inventories.retire(slot(body));
-        // Gone, it neither sleeps nor needs catching up: whoever retired it read it first.
-        if (self.items.slotOf(entity)) |at| self.forgetSleep(at);
-        // Removed, it leaves its section at once, as vanilla's does: no lookup finds it.
+        // Removed, its sleep ends, and nothing is caught up: whoever retired it read it first. It
+        // leaves its section at once, as vanilla's does: no lookup finds it.
         self.places.remove(entity);
         if (self.items.slotOf(entity)) |gone| self.items.ref(gone).field("body").removed = true;
         metadata.alive = false;
@@ -839,14 +828,13 @@ pub const ItemEntities = struct {
             try self.catchUp(entity);
             const body = (try self.deps.entities.getById(entity)).?;
             const at = self.items.slotOf(entity).?;
-            self.forgetSleep(at);
             self.changes.remove(at);
             self.moved.remove(at);
             self.dirty_slots.remove(at);
             const item = self.items.group(at, "item").*;
             self.items.leave(self.deps.entities, at);
-            // Caught up and its sleep forgotten, it is kept as it is now.
-            if (kept) try save(&batch, entity, body, item, 0);
+            // Caught up, it is kept as it is now: no sleep of it is replayed.
+            if (kept) try save(&batch, entity, body, item, null);
             self.places.remove(entity);
         }
         try batch.flush();
@@ -909,15 +897,14 @@ pub const ItemEntities = struct {
     }
 
     /// An item's record put where it is now, and the one it left behind removed. A sleeper's is
-    /// its state as of falling asleep, with how it replays: `given` is the id it rests by.
-    fn save(batch: *entities.durable.Batch(stored_bytes), entity: entities.Id, body: entities.Body, item: Item, given: u32) !void {
+    /// its state as of falling asleep, with how it replays from there.
+    fn save(batch: *entities.durable.Batch(stored_bytes), entity: entities.Id, body: entities.Body, item: Item, replay: ?Tail) !void {
         const here = columnOf(body);
         if (item.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
         var value: [stored_bytes]u8 = undefined;
         entities.encode(kind, body, value[0..entities.encoded_bytes]);
         item.metadata.encode(value[entities.encoded_bytes..record_bytes]);
-        const sleep = item.sleep orelse return batch.put(entities.durable.key(record_prefix, here, entity), value[0..record_bytes]);
-        const tail: Tail = .{ .since = sleep.since, .until = sleep.until, .speed = sleep.speed, .friction = sleep.friction, .given = given };
+        const tail = replay orelse return batch.put(entities.durable.key(record_prefix, here, entity), value[0..record_bytes]);
         tail.encode(value[record_bytes..]);
         try batch.put(entities.durable.key(record_prefix, here, entity), &value);
     }
@@ -939,7 +926,9 @@ pub const ItemEntities = struct {
             }
             if (!item.dirty) continue;
             const body = (self.deps.entities.body(at) orelse return error.Corrupt).*;
-            try save(&batch, entity, body, item.*, self.givenIdAt(at));
+            // A sleeper's record replays its sleep, as given by the id it rests by.
+            const replay: ?Tail = if (self.deps.entities.sleeping.sinceOf(at)) |since| .{ .since = since, .until = std.math.maxInt(u64), .speed = item.sleep.speed, .friction = item.sleep.friction, .given = self.givenIdAt(at) } else null;
+            try save(&batch, entity, body, item.*, replay);
             item.stored = columnOf(body);
             item.dirty = false;
         }

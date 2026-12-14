@@ -340,6 +340,9 @@ pub const Boxed = struct {
     /// In its lap's list rather than its tick's turn.
     far: bool = false,
     due: bool = false,
+    /// Due, and its sleep ended at its turn: listed where it is until its kind boxes it again or
+    /// places its entity, this turn.
+    taken: bool = false,
     /// A placed entity resting until its tick: listed in the wheel alone, it keeps its place.
     resting: bool = false,
     /// Placed again last in the columns it was in already.
@@ -473,6 +476,8 @@ pub const Space = struct {
     kind_boxed: [Kinds.max_kinds]u32 = @splat(0),
     /// Of each kind, those due and not yet placed again or taken back.
     kind_due: [Kinds.max_kinds]u32 = @splat(0),
+    /// Of every kind.
+    due_count: usize = 0,
     box_of: []u32,
     /// Each slot's rest, for a placed entity resting until a tick.
     rest_of: []u32,
@@ -1541,8 +1546,7 @@ pub const Space = struct {
                     break :overflowed null;
                 };
                 self.unwheel(index);
-                if (boxed.due) self.kind_due[boxed.kind] -= 1;
-                boxed.due = false;
+                self.settleDue(boxed);
                 boxed.feet = feet;
                 boxed.half_width = half_width;
                 boxed.height = height;
@@ -1715,8 +1719,7 @@ pub const Space = struct {
             const index = self.rest_of[slot];
             self.unwheel(index);
             const resting = self.boxes.at(index);
-            if (resting.due) self.kind_due[resting.kind] -= 1;
-            resting.due = false;
+            self.settleDue(resting);
             resting.until = until;
             if (!forever) self.enwheel(index);
             return;
@@ -1736,7 +1739,7 @@ pub const Space = struct {
         if (index == none) return false;
         self.unwheel(index);
         const resting = self.boxes.at(index);
-        if (resting.due) self.kind_due[resting.kind] -= 1;
+        self.settleDue(resting);
         self.kind_resting[resting.kind] -= 1;
         self.boxes.remove(index);
         self.rest_of[slot] = none;
@@ -1777,6 +1780,30 @@ pub const Space = struct {
         return self.boxes.at(index);
     }
 
+    /// A due box or rest is no longer due: placed again, or taken back.
+    fn settleDue(self: *Space, boxed: *Boxed) void {
+        if (!boxed.due) return;
+        self.kind_due[boxed.kind] -= 1;
+        self.due_count -= 1;
+        boxed.due = false;
+        boxed.taken = false;
+    }
+
+    /// The due box of the entity in a slot is taken at its turn: its sleep ended, and the box
+    /// stays listed where it is until its kind boxes it again or places its entity, this turn.
+    pub fn takeBox(self: *Space, slot: u32) void {
+        const boxed = self.boxes.at(self.box_of[slot]);
+        assert(boxed.due and !boxed.taken);
+        boxed.taken = true;
+    }
+
+    /// Whether the entity in a slot is due, and neither placed again nor taken back.
+    pub fn dueOf(self: *const Space, slot: u32) bool {
+        if (self.restOf(slot)) |resting| return resting.due;
+        if (self.boxOf(slot)) |boxed| return boxed.due;
+        return false;
+    }
+
     /// Takes the box of the entity in a slot back: its kind places it, or it is gone. Whether it
     /// had one.
     pub fn unbox(self: *Space, slot: u32) bool {
@@ -1804,19 +1831,13 @@ pub const Space = struct {
             held.box_count -= 1;
         }
         self.unwheel(index);
-        if (boxed.due) self.kind_due[boxed.kind] -= 1;
+        self.settleDue(boxed);
         self.kind_boxed[boxed.kind] -= 1;
         self.boxes.remove(index);
         self.box_count -= 1;
         self.box_of[slot] = none;
         self.note(slot, .boxed);
         for (columns[0..column_count]) |column| self.letGo(column);
-    }
-
-    /// Takes every box and rest back.
-    pub fn clearBoxes(self: *Space) void {
-        for (0..self.box_of.len) |slot| if (self.box_of[slot] != none) self.dropBox(self.box_of[slot]);
-        for (0..self.rest_of.len) |slot| _ = self.unrest(@intCast(slot));
     }
 
     /// The boxes of some kinds due on a tick, their slots written to `output`. Each stays listed
@@ -1853,6 +1874,7 @@ pub const Space = struct {
                 boxed.in_wheel = false;
                 boxed.due = true;
                 self.kind_due[boxed.kind] += 1;
+                self.due_count += 1;
             } else {
                 boxed.wheel_at = @intCast(kept);
                 turn.at(kept).* = index;

@@ -9,6 +9,7 @@ const pool_module = @import("pool.zig");
 const space_module = @import("space.zig");
 const order_module = @import("order.zig");
 const directory_module = @import("directory.zig");
+const sleep_module = @import("sleep.zig");
 pub const Id = u64;
 pub const Column = space_module.Column;
 pub const Space = space_module.Space;
@@ -24,20 +25,13 @@ pub const Reaching = struct {
     function: *const fn (*anyopaque, Column) Reach,
 };
 
-/// Told of an entity that stopped ticking, as its column did or it moved out of one that ticks.
-pub const Stopped = struct {
-    context: *anyopaque,
-    function: *const fn (*anyopaque, Id) void,
-};
-
 pub const Places = struct {
     space: Space,
     order: Order,
     /// A column's entities, sorted to join the order.
     starting: pool_module.Array(space_module.Entry),
-    /// Told when entities of their kinds stop.
-    stopped: [max_watchers]Watcher = undefined,
-    stopped_count: usize = 0,
+    /// Where sleeps are kept, which end as their entities stop or go.
+    sleeping: ?*sleep_module.Sleep = null,
     /// How far columns are reached, every one simulated without.
     reaching: ?Reaching = null,
     /// While a column's entities come into memory: they join once all are there, in their order.
@@ -46,16 +40,6 @@ pub const Places = struct {
     /// ticking. Kinds that keep their own turns, as projectiles do, and subjects that only are
     /// somewhere, as players are, are not among them.
     following: Kinds = .all,
-
-    const max_watchers = 8;
-    const Watcher = struct { kinds: Kinds, hook: Stopped };
-
-    /// Tells `hook` of every entity of the kinds that stops ticking.
-    pub fn watchStopping(self: *Places, kinds: Kinds, hook: Stopped) !void {
-        if (self.stopped_count == max_watchers) return error.TooManyWatchers;
-        self.stopped[self.stopped_count] = .{ .kinds = kinds, .hook = hook };
-        self.stopped_count += 1;
-    }
 
     pub fn init(allocator: std.mem.Allocator, pool: *pool_module.Pool, directory: *directory_module.Directory) !Places {
         return .{
@@ -102,10 +86,10 @@ pub const Places = struct {
     /// Gives an entity the place in the order that the reach of its column asks for.
     fn settle(self: *Places, slot: u32, to: Reach) !void {
         switch (to) {
-            .out => self.stopOne(slot),
+            .out => try self.stopOne(slot),
             .ordered => {
                 _ = try self.order.joinSlot(slot);
-                self.pauseOne(slot);
+                try self.pauseOne(slot);
             },
             .simulated => {
                 _ = try self.order.joinSlot(slot);
@@ -121,8 +105,9 @@ pub const Places = struct {
     }
 
     /// An entity went, or left memory: it leaves its section at once, as vanilla's do, and the
-    /// order.
+    /// order, and a sleep it had ends.
     pub fn remove(self: *Places, entity: Id) void {
+        if (self.sleeping) |sleeping| if (self.space.directory.slotOf(entity)) |slot| sleeping.remove(slot);
         self.order.leave(entity);
         self.space.remove(entity);
     }
@@ -135,7 +120,7 @@ pub const Places = struct {
             if (self.space.indexOf(column) == null) continue;
             var walk = self.space.entries(column, self.following);
             if (!on) {
-                while (walk.next()) |entry| self.stopOne(entry.slot);
+                while (walk.next()) |entry| try self.stopOne(entry.slot);
                 continue;
             }
             var held: usize = 0;
@@ -164,21 +149,20 @@ pub const Places = struct {
         for (columns) |column| {
             if (self.space.indexOf(column) == null) continue;
             var walk = self.space.entries(column, self.following);
-            while (walk.next()) |entry| if (on) try self.order.resumeSlot(entry.slot) else self.pauseOne(entry.slot);
+            while (walk.next()) |entry| if (on) try self.order.resumeSlot(entry.slot) else try self.pauseOne(entry.slot);
         }
     }
 
-    fn stopOne(self: *Places, slot: u32) void {
-        self.pauseOne(slot);
+    fn stopOne(self: *Places, slot: u32) !void {
+        try self.pauseOne(slot);
         self.order.leaveSlot(slot);
     }
 
-    fn pauseOne(self: *Places, slot: u32) void {
+    fn pauseOne(self: *Places, slot: u32) !void {
         const entry = self.space.directory.entry(slot);
         if (entry.sequence == 0 or entry.paused) return;
         self.order.pauseSlot(slot);
-        // Passed over, it is met at no turn: a rest the wheel would meet it at goes.
-        _ = self.space.unrest(slot);
-        for (self.stopped[0..self.stopped_count]) |watcher| if (watcher.kinds.has(entry.kind)) watcher.hook.function(watcher.hook.context, entry.id);
+        // Passed over, it is met at no turn: a sleep the wheel would meet it at ends.
+        if (self.sleeping) |sleeping| try sleeping.pause(slot);
     }
 };

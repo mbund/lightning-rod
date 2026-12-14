@@ -379,12 +379,14 @@ pub const Entities = struct {
                 count += 1;
             }
             try self.runStretches(ticker, run[0..count]);
+            self.sleeping.checkRun(run[0..count]);
             // Sleepers the run woke whose places it had passed take their turns now, in order,
             // before whatever comes after the run.
             while (tick_order.takeLate()) |late| {
                 const late_at = self.ticker_of[late.kind];
                 if (late_at == no_ticker) continue;
                 try self.runStretches(&self.tickers[late_at], &.{late});
+                self.sleeping.checkRun(&.{late});
             }
         }
     }
@@ -446,6 +448,7 @@ pub const Entities = struct {
         self.directory = try .init(allocator, &self.pool, @min((configuration.memory - configuration.player_memory) / min_entity_bytes, std.math.maxInt(i32) - 1));
         self.places = try .init(allocator, &self.pool, &self.directory);
         self.sleeping = try .init(allocator, &self.places, self.directory.capacity());
+        self.places.sleeping = &self.sleeping;
         return self;
     }
 
