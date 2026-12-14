@@ -135,6 +135,9 @@ const Options = struct {
     boats: usize = 0,
     /// The boats' grid is a pool of still water a block deep, walled with stone, that they float on.
     boats_water: bool = false,
+    /// Patches of ice on still water, where the volleys' arrows come down and under a corner of the
+    /// drops' grid: arrows stick in ice over water, and items land and slide on it.
+    ice: bool = false,
     /// After every measured tick, the kernel drops what it caches of the world's files, so
     /// reads reach the disk.
     drop_page_cache: bool = false,
@@ -414,6 +417,28 @@ fn boatPool(simulation: *Simulation, world: u32, side: usize) !void {
             count += 1;
         }
         try simulation.get(vanilla.WorldBlocks).set(world, row[0..count], .{});
+    }
+}
+
+/// Ice on still water in the ground: south of the players where volleys come down, 26 blocks
+/// out, and under the drops' corner. Both in one section, so its marks hold water.
+fn icePatches(simulation: *Simulation, world: u32) !void {
+    const water: u16 = @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?);
+    const ice: u16 = @intCast(game_data.registry.blockStateId("minecraft:ice").?);
+    const patches = [_][4]i32{ .{ -2, 18, 30, 36 }, .{ -41, -30, -41, -30 } };
+    var row: [64]vanilla.BlockEdit = undefined;
+    for (patches) |patch| {
+        var z = patch[2];
+        while (z <= patch[3]) : (z += 1) {
+            var count: usize = 0;
+            var x = patch[0];
+            while (x <= patch[1]) : (x += 1) {
+                row[count] = .{ .position = .{ .x = x, .y = 64, .z = z }, .state = water };
+                row[count + 1] = .{ .position = .{ .x = x, .y = 65, .z = z }, .state = ice };
+                count += 2;
+            }
+            try simulation.get(vanilla.WorldBlocks).set(world, row[0..count], .{});
+        }
     }
 }
 
@@ -872,6 +897,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             }
         }
     }
+    if (options.ice) try icePatches(simulation, spawn_world);
     if (options.arrows > 0 and options.volley_interval == 0) {
         if (count == 0) return error.ArrowsNeedAPlayer;
         try volley(simulation, spawn_world, options.arrows, 0, options.tridents);
@@ -1390,6 +1416,8 @@ pub fn main(init: std.process.Init) !void {
             options.boats = try std.fmt.parseInt(usize, argument[8..], 10);
         } else if (std.mem.eql(u8, argument, "--boats-water")) {
             options.boats_water = true;
+        } else if (std.mem.eql(u8, argument, "--ice")) {
+            options.ice = true;
         } else if (std.mem.eql(u8, argument, "--drop-page-cache")) {
             options.drop_page_cache = true;
         } else if (std.mem.startsWith(u8, argument, "--mob-edits=")) {

@@ -550,7 +550,7 @@ pub const Projectiles = struct {
         if (self.count == 0) return;
         for (self.deps.domains.stopped(.entities)) |change| {
             const column = change.column;
-            // Only stuck arrows keep time, and none can come to be stuck where nothing ticks.
+            // Only parked arrows keep their own time, and none parks where nothing ticks.
             if (self.columnHoldsStuck(column)) {
                 (try self.frozen_columns.getOrAdd(columnKey(column))).value.* = self.now;
                 self.frozen_changed = true;
@@ -564,39 +564,53 @@ pub const Projectiles = struct {
         }
     }
 
-    /// Whether any cell of a column may hold a stuck projectile.
+    /// The cells whose stuck projectiles may stand in a column: a stuck one's feet are within a
+    /// block of the cell it is stuck in, so of a column's cells and those a block past them.
+    fn stuckCells(column: DomainColumn) [2][2]i32 {
+        const first: [2]i32 = .{ (column.x * 16 - 1) >> store.cell_shift, (column.z * 16 - 1) >> store.cell_shift };
+        return .{ first, .{ (column.x * 16 + 16) >> store.cell_shift, (column.z * 16 + 16) >> store.cell_shift } };
+    }
+
+    /// Whether any cell may hold a stuck projectile standing in a column.
     fn columnHoldsStuck(self: *const Projectiles, column: DomainColumn) bool {
-        const side = 16 >> store.cell_shift;
-        for (0..side) |cell_x| for (0..side) |cell_z| {
-            if (!self.cellEmpty(column.world, column.x * side + @as(i32, @intCast(cell_x)), column.z * side + @as(i32, @intCast(cell_z)))) return true;
-        };
+        const cells = stuckCells(column);
+        var x = cells[0][0];
+        while (x <= cells[1][0]) : (x += 1) {
+            var z = cells[0][1];
+            while (z <= cells[1][1]) : (z += 1) if (!self.cellEmpty(column.world, x, z)) return true;
+        }
         return false;
     }
 
-    /// A column ticks again after `frozen` ticks still: its parked arrows' clocks move on by as
-    /// much, and each rests until its time again, those whose time came meanwhile included.
+    /// A column ticks again after `frozen` ticks still: the clocks of the parked arrows standing in
+    /// it, as their feet say, wherever they are stuck, move on by as much, and each rests until its
+    /// time again, those whose time came meanwhile included.
     fn resumeColumn(self: *Projectiles, column: DomainColumn, frozen: u64) !void {
-        const side = 16 >> store.cell_shift;
-        for (0..side) |cell_x| for (0..side) |cell_z| {
-            const x = (column.x * side) + @as(i32, @intCast(cell_x));
-            const z = (column.z * side) + @as(i32, @intCast(cell_z));
-            if (self.cellEmpty(column.world, x, z)) continue;
-            var pass = store.Pass.init(&self.index, store.cell(column.world, x, z));
-            var ids: [batch_max]u64 = undefined;
-            while (true) {
-                const count = try gather(&pass, &ids);
-                if (count == 0) break;
-                try self.hold(ids[0..count]);
-                for (self.held[0..self.held_count]) |*held| {
-                    const projectile = held.projectile;
-                    if (!projectile.parked) continue;
-                    projectile.landed_at += frozen;
-                    projectile.born_at += frozen;
-                    try self.deps.entities.sleeping.wakeAt(held.slot, @max(despawnAt(projectile), self.now));
+        const cells = stuckCells(column);
+        var x = cells[0][0];
+        while (x <= cells[1][0]) : (x += 1) {
+            var z = cells[0][1];
+            while (z <= cells[1][1]) : (z += 1) {
+                if (self.cellEmpty(column.world, x, z)) continue;
+                var pass = store.Pass.init(&self.index, store.cell(column.world, x, z));
+                var ids: [batch_max]u64 = undefined;
+                while (true) {
+                    const count = try gather(&pass, &ids);
+                    if (count == 0) break;
+                    try self.hold(ids[0..count]);
+                    for (self.held[0..self.held_count]) |*held| {
+                        const projectile = held.projectile;
+                        if (!projectile.parked) continue;
+                        const standing = entities.space.columnOf(projectile.world, projectile.position);
+                        if (standing.world != column.world or standing.x != column.x or standing.z != column.z) continue;
+                        projectile.landed_at += frozen;
+                        projectile.born_at += frozen;
+                        try self.deps.entities.sleeping.wakeAt(held.slot, @max(despawnAt(projectile), self.now));
+                    }
+                    try self.settle();
                 }
-                try self.settle();
             }
-        };
+        }
     }
 
     /// The id clients know a projectile in memory by.
@@ -1321,9 +1335,11 @@ pub const Projectiles = struct {
                 self.drop(projectile.id, held.bytes);
                 continue;
             }
-            // Its shake counts down a tick at a time: it parks once still.
+            // Its shake counts down a tick at a time: it parks once still, where its column ticks:
+            // where it does not, its times move on with every tick it stands still, which a parked
+            // one's do only as its column thaws.
             // A loyal trident parks while its owner is away, as it would return to one present.
-            if (self.sleep and projectile.in_ground and (!waitsForOwner(projectile) or !self.ownerPresent(projectile)) and !projectile.parked and !projectile.loose and projectile.shake == 0 and self.maySleep() and try self.restsQuiet(projectile)) projectile.parked = true;
+            if (self.sleep and projectile.in_ground and self.ticksAt(projectile.world, projectile.position) and (!waitsForOwner(projectile) or !self.ownerPresent(projectile)) and !projectile.parked and !projectile.loose and projectile.shake == 0 and self.maySleep() and try self.restsQuiet(projectile)) projectile.parked = true;
             try self.moveEntries(held);
             // A sleeper is swept; the rest keep their place.
             if (!self.asleepHeld(held)) try self.locate(held.slot, projectile);
@@ -1910,8 +1926,17 @@ pub const Projectiles = struct {
                 // A sleeper holds the state it wakes in; before then, it is on its way there.
                 projectile = self.present(projectile, self.flyingSince(self.records.slotOf(entity).?, &projectile), self.now);
                 projectile.forgetSleep();
-                // A parked one as it would be awake, in a column that ticks.
-                if (projectile.parked) catchUp(&projectile, self.now);
+                // A parked one as it would be awake: where its column stopped, its times stood
+                // still from the tick it stopped through this one, as an awake one's do.
+                if (projectile.parked) {
+                    const column = entities.space.columnOf(projectile.world, projectile.position);
+                    if (self.frozen_columns.get(columnKey(.{ .world = column.world, .x = column.x, .z = column.z }))) |stopped_at| {
+                        const still = self.now + 1 - stopped_at.*;
+                        projectile.born_at += still;
+                        projectile.landed_at += still;
+                    }
+                    catchUp(&projectile, self.now);
+                }
                 if (relative) {
                     projectile.born_at = self.now -% projectile.born_at;
                     if (projectile.landed_at != 0) projectile.landed_at = self.now -% projectile.landed_at;

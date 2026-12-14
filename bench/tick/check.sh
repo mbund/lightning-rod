@@ -8,7 +8,8 @@
 #            room, held to what vanilla printed (oracles/vanilla/golden). No REF is built for it.
 #   digests  Sleeping entities' state matches every tick: with sleep and without, and against REF;
 #            and idle mobs, sheep among them, as the herd and in full, and skeletons shooting at
-#            night, their arrows asleep and awake, and items on the ground, merging and not.
+#            night, their arrows asleep and awake, and items on the ground, merging and not, and a
+#            player walking off and back, what it left stopping and ticking again.
 #   oracle   Tracking holds to the brute-force rule every tick (--check-tracking) in mixed scenes.
 #   matrix   Per tick, by alternating rounds: CPU and wall time, and instructions, loads, L1 and
 #            L2 misses when perf can count them. No kind may get slower than REF.
@@ -100,10 +101,11 @@ fi
 # Every kind at once, sleeping and woken, with digests every tick.
 digest_scene=(--players=8 --mode=moving --cows=256 --orbs=256 --drops=256 --arrows=200 --volley-interval=40 --boats=64 --stream --digest --ticks=400)
 # Each kind's state, by name. Packet counts follow the stream's timing, which varies run to run.
-digests() {
-    bench "$1" "${digest_scene[@]}" "${@:2}" 2>&1 | grep '^digest' |
-        awk '{ line = ""; for (i = 2; i <= NF; i++) { split($i, kv, "="); if (kv[1] ~ /^(tick|mobs|orbs|projectiles|items|boats)$/) line = line " " $i } print substr(line, 2) }'
+scene_digests() {
+    bench "$@" 2>&1 | grep '^digest' |
+        awk '{ line = ""; for (i = 2; i <= NF; i++) { split($i, kv, "="); if (kv[1] ~ /^(tick|mobs|orbs|projectiles|items|boats|sand)$/) line = line " " $i } print substr(line, 2) }'
 }
+digests() { scene_digests "$1" "${digest_scene[@]}" "${@:2}"; }
 
 if [ "$mode" = all ] || [ "$mode" = digests ]; then
     digests "$new" > "$out/digest-new.txt"
@@ -158,6 +160,19 @@ if [ "$mode" = all ] || [ "$mode" = digests ]; then
     gap_differ=$(awk '$2 != $3' "$out/digest-gap.txt" | wc -l)
     say "projectile restart gap: $gap_lines ticks after it, $gap_differ differ from no gap"
     if [ "$gap_lines" -eq 0 ] || [ "$gap_differ" -ne 0 ]; then failed=1; fi
+    # A player walks off and back: what it leaves stops ticking in memory, some of it leaves
+    # memory, and all of it ticks again once the player is home, every kind sleeping and not,
+    # arrows stuck in ice over water and items sliding on it. The working tree alone, as older
+    # refs know no walking back.
+    pause=(--players=1 --mode=one_moving --walk=1 --walk-back=240 --warm=800 --view-distance=20 --simulation-distance=7
+        --orbs=256 --orb-origin=-60.5 --drops=256 --drop-stack=2 --arrows=100 --volley-interval=80 --sand=16 --sand-interval=25
+        --boats=64 --ice --stream --digest --ticks=1600 --samples=1)
+    scene_digests "$new" "${pause[@]}" > "$out/digest-pause.txt"
+    scene_digests "$new" "${pause[@]}" --no-sleep --no-item-sleep > "$out/digest-pause-awake.txt"
+    pause_lines=$(wc -l < "$out/digest-pause.txt")
+    pause_awake=$(diff "$out/digest-pause.txt" "$out/digest-pause-awake.txt" | grep -c '^<' || true)
+    say "pause digests: $pause_lines lines with a player away and back, $pause_awake differ from sleep off"
+    if [ "$pause_lines" -eq 0 ] || [ "$pause_awake" -ne 0 ]; then failed=1; fi
 fi
 
 # What clients receive, hashed player by player. Without arrows: their volleys fill output, and

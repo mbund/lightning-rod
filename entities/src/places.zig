@@ -59,6 +59,19 @@ pub const Places = struct {
         return self.reach(column) == .simulated;
     }
 
+    /// Whether every column feet anywhere from `feet.low` to `feet.high` stand in takes its turns.
+    pub fn ticksAcross(self: *const Places, world: u32, feet: space_module.Feet) bool {
+        if (self.reaching == null) return true;
+        const low = space_module.columnOf(world, feet.low);
+        const high = space_module.columnOf(world, feet.high);
+        var x = low.x;
+        while (x <= high.x) : (x += 1) {
+            var z = low.z;
+            while (z <= high.z) : (z += 1) if (!self.ticks(.{ .world = world, .x = x, .z = z })) return false;
+        }
+        return true;
+    }
+
     /// A new entity, or one come into memory: placed, and in an ordered column it has a place from
     /// the next tick on.
     pub fn insert(self: *Places, entity: Id, world: u32, position: [3]f64, shape: Shape) !void {

@@ -161,10 +161,12 @@ pub const Sleep = struct {
     /// The entity in a slot sleeps along a path its kind can replay, from the end of the turn
     /// it just had until `until`: its feet stay within `feet`, and the box they sweep is its place
     /// meanwhile, which it leaves. A box its sleep left this turn is boxed again where it can be.
-    /// False where that box reaches too far, and nothing changed.
+    /// False where that box reaches too far, or into a column that does not tick, where its feet
+    /// would stand still, and nothing changed.
     pub fn path(self: *Sleep, slot: u32, world: u32, feet: Feet, half_width: f32, height: f32, until: u64, wakes: Wakes) !bool {
         const sleeper = self.sleeperOf(slot);
         assert(sleeper.present != null);
+        if (!self.places.ticksAcross(world, feet)) return false;
         const now = sleeper.now(sleeper.context);
         if (!try self.places.space.box(slot, world, feet, half_width, height, now, until)) return false;
         self.since[slot] = now;
