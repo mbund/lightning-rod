@@ -1057,10 +1057,11 @@ pub const Projectiles = struct {
         }
     }
 
-    /// Stuck projectiles whose rest a block at `at` may act on: block effects look a block past a
-    /// box that reaches a block past the cell it rests in, beside the one it is stuck in.
+    /// Stuck projectiles whose rest a block at `at` may act on: block effects read the cells its
+    /// box meets, which reaches a block past the cell its feet are in, beside the one it is stuck
+    /// in, as it backed out of a face of that block's shape.
     fn wakeAround(self: *Projectiles, world_id: u32, at: [3]i32) !void {
-        const reach = 3;
+        const reach = 2;
         const shift = store.cell_shift;
         var cell_x = (at[0] - reach) >> shift;
         while (cell_x <= (at[0] + reach) >> shift) : (cell_x += 1) {

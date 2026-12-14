@@ -354,15 +354,30 @@ pub fn onFire(comptime Context: type, host: *const Host(Context), fire_ticks: i3
 pub const acting = mob_blocks.mark_fluid | mob_blocks.mark_inside;
 
 /// Whether a body resting where it is meets nothing: no fluid and no block that acts on what is
-/// inside it, within a block of its box. Such a body's effects change nothing but what burns.
+/// inside it in the cells its box meets, shrunk as Entity.checkInsideBlocks shrinks it, which are
+/// all a body at rest reads for its effects. Such a body's effects change nothing but what burns.
 pub fn quietAt(level: *const body.Level, position: [3]f64, width: f32, height: f32) !bool {
-    return quietWithin(level, position, position, width / 2.0, height);
+    const cells = insideCells(position, position, width, height);
+    if (try level.without(acting, cells[0], cells[1])) return true;
+    // Its sections hold one somewhere: the cells say whether it is here.
+    var z = cells[0][2];
+    while (z <= cells[1][2]) : (z += 1) {
+        var y = cells[0][1];
+        while (y <= cells[1][1]) : (y += 1) {
+            var x = cells[0][0];
+            while (x <= cells[1][0]) : (x += 1) if (level.blocks.marks[try level.state(x, y, z)] & acting != 0) return false;
+        }
+    }
+    return true;
 }
 
-fn quietWithin(level: *const body.Level, low: [3]f64, high: [3]f64, half: f64, tall: f64) !bool {
-    const first: [3]i32 = .{ mth.floor(low[0] - half) - 1, mth.floor(low[1]) - 1, mth.floor(low[2] - half) - 1 };
-    const last: [3]i32 = .{ mth.floor(high[0] + half) + 1, mth.floor(high[1] + tall) + 1, mth.floor(high[2] + half) + 1 };
-    return level.without(acting, first, last);
+/// The first and last cells Entity.checkInsideBlocks may visit for a body whose feet stay between
+/// `low` and `high`: those its shrunk box meets anywhere there. A fluid's height reads the cell
+/// above, but only for a cell that holds the fluid.
+fn insideCells(low: [3]f64, high: [3]f64, width: f32, height: f32) [2][3]i32 {
+    const from = body.makeBox(low, width, height).inflate(-shrink_f32, -shrink_f32, -shrink_f32);
+    const to = body.makeBox(high, width, height).inflate(-shrink_f32, -shrink_f32, -shrink_f32);
+    return .{ floorOf(from.min), floorOf(to.max) };
 }
 
 /// Entity.isInRain: rain on the block it is in or on the one at the top of its box.
@@ -540,18 +555,17 @@ fn Walk(comptime Context: type) type {
             }
         };
 
-        /// Whether no cell the movements could visit, one block more for the fluid above, lies
-        /// in a section that may hold a fluid or a block that acts on what is inside it.
+        /// Whether no cell the movements could visit lies in a section that may hold a fluid or a
+        /// block that acts on what is inside it.
         fn quietAround(host: H, subject: Subject, movements: []const Movement) !bool {
-            const half: f64 = subject.width / 2.0;
-            const tall: f64 = subject.height;
             var low: [3]f64 = movements[0].from;
             var high: [3]f64 = movements[0].from;
             for (movements) |movement| for ([2][3]f64{ movement.from, movement.to }) |point| for (0..3) |axis| {
                 low[axis] = @min(low[axis], point[axis]);
                 high[axis] = @max(high[axis], point[axis]);
             };
-            return quietWithin(host.level, low, high, half, tall);
+            const cells = insideCells(low, high, subject.width, subject.height);
+            return host.level.without(acting, cells[0], cells[1]);
         }
 
         /// Entity.checkInsideBlocks over the tick's movements: each may take sixteen steps, split
