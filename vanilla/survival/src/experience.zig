@@ -112,7 +112,9 @@ pub const Experience = struct {
             orb.alive = bytes[38] == 1;
             if (bytes[39] > max_ticks_frozen) return error.CorruptExperienceOrb;
             orb.ticks_frozen = bytes[39];
-            if (orb.alive and (orb.value <= 0 or orb.count <= 0 or orb.age >= 6000 or orb.health <= 0)) return error.CorruptExperienceOrb;
+            // ExperienceOrb.readAdditionalSaveData takes any age: one past 6000 goes at its first
+            // tick. Only an age its tick could not count on from is refused.
+            if (orb.alive and (orb.value <= 0 or orb.count <= 0 or orb.age == std.math.maxInt(u16) or orb.health <= 0)) return error.CorruptExperienceOrb;
             return orb;
         }
 
@@ -251,6 +253,7 @@ pub const Experience = struct {
         @memset(self.followed, .{});
         @memset(self.connections, .{});
         try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .woken = sleepersWoken } }, .tracking_range = 6 * 16 });
+        try self.places.watchStopping(kinds, .{ .context = self, .function = stoppedTicking });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
             .order = 20,
@@ -337,6 +340,16 @@ pub const Experience = struct {
     fn sleeperNow(context: *anyopaque) u64 {
         const self: *Experience = @ptrCast(@alignCast(context));
         return self.now;
+    }
+
+    /// An orb whose column stopped ticking: its rest went with its turns, so it lies as it was
+    /// through the last tick it had, and the ticks it is passed over add nothing to it.
+    fn stoppedTicking(context: *anyopaque, entity: entities.Id) void {
+        const self: *Experience = @ptrCast(@alignCast(context));
+        // One joining its column as it is added has no row yet.
+        const at = self.orbs.slotOf(entity) orelse return;
+        self.catchUp(at, self.lastTick(at));
+        self.orbs.group(at, "stored").slept = null;
     }
 
     /// Orbs woken before their time: each as the ticks it has been through left it.

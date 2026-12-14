@@ -1286,7 +1286,18 @@ pub const Projectiles = struct {
             try self.deps.entities.sleeping.rest(held.slot, despawnAt(projectile), .{});
             if (waitsForOwner(projectile)) self.wait(projectile, true);
         }
-        if (held.was_parked and !projectile.parked and waitsForOwner(projectile)) self.wait(projectile, false);
+        // Due and parked again within its tick, as one whose clock a stopped column moved on
+        // comes due before it goes: it rests again until it goes.
+        if (held.was_parked and projectile.parked) {
+            const resting = self.deps.entities.places.space.restOf(held.slot);
+            if (resting != null and resting.?.due) try self.deps.entities.sleeping.rest(held.slot, despawnAt(projectile), .{});
+        }
+        // Unparked, it ticks again: its rest is taken back, as one due must rest again or go the
+        // tick it comes due.
+        if (held.was_parked and !projectile.parked) {
+            _ = self.deps.entities.places.space.unrest(held.slot);
+            if (waitsForOwner(projectile)) self.wait(projectile, false);
+        }
     }
 
     /// AbstractArrow.tickDespawn: the ticks in the ground it goes after.
