@@ -226,6 +226,12 @@ pub const ItemPhysics = struct {
     }
 
     fn restIn(self: *ItemPhysics, comptime orb: bool, at: *const Level, state: entities.Body) !?Rest {
+        // Entity.move takes no step once the slide it asks across is this small, the motion down
+        // being held by the ground, and from here the slide only wears off: it never moves again.
+        // A wall that held its last step back by more than Mth.equal's 1e-5 zeroed that way, and
+        // one that held it less holds back the smaller steps after less. Slower than the float
+        // 1e-5 across, an item on the ground moves only on its tick of four, as its rest replays.
+        if (state.velocity[0] * state.velocity[0] + state.velocity[2] * state.velocity[2] > 1.0e-7) return null;
         const p = state.position;
         const box = if (orb) orbBox(p) else itemBox(p);
         // The cells the box is in, standing on the block below.

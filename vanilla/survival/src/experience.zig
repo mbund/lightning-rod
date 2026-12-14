@@ -983,8 +983,6 @@ pub const Experience = struct {
         counted.age = orb.age;
         if (!same(Orb, counted, orb.*)) return null;
         const after = held.body.?;
-        // Entity.move takes no step under this, and the slide only wears off from here.
-        if (after.velocity[0] * after.velocity[0] + after.velocity[2] * after.velocity[2] > 1.0e-7) return null;
         const drag = try self.deps.physics.restOrb(&level, after) orelse return null;
         var lain = body_before;
         lie(&lain, drag);

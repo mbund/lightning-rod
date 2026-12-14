@@ -348,9 +348,8 @@ pub const ItemTick = struct {
 
         // Resting where it is, with nothing around to change it, it sleeps until something does.
         const restful = dropped.sleep and metadata.alive and advanced.moved and advanced.ground.on and !advanced.crossed_block and
-            std.meta.eql(before, body.position) and @abs(body.velocity[0]) < 1.0e-5 and @abs(body.velocity[2]) < 1.0e-5 and
-            fluids.water == 0 and fluids.lava == 0 and metadata.fire_ticks == 0 and metadata.ticks_frozen == 0 and !subject.hurt and
-            metadata.stuck == .none and metadata.age < 5999 and metadata.revision == moved_revision;
+            std.meta.eql(before, body.position) and fluids.water == 0 and fluids.lava == 0 and metadata.fire_ticks == 0 and
+            metadata.ticks_frozen == 0 and !subject.hurt and metadata.stuck == .none and metadata.age < 5999 and metadata.revision == moved_revision;
         if (metadata.alive) try dropped.putAt(entity, at, metadata);
         if (restful) if (try self.deps.physics.rest(&level, body)) |still| try dropped.lull(entity, sequence, body, metadata, still.speed, still.friction);
     }
