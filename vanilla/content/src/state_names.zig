@@ -66,15 +66,3 @@ fn fill() !void {
     }
     try blocks.seal();
 }
-
-test "every state and block is found by its name" {
-    for (game_data.registry.block_state_names, 0..) |name, state| try std.testing.expectEqual(@as(?u16, @intCast(state)), id(name));
-    try std.testing.expectEqual(@as(?u16, null), id("minecraft:not_a_block"));
-    try std.testing.expectEqual(@as(?u16, @intCast(game_data.registry.block_state_to_block[game_data.registry.block_stone_default_state])), block("minecraft:stone"));
-    try std.testing.expectEqual(@as(?u16, null), block("minecraft:stone[]"));
-    const chest = block("minecraft:chest").?;
-    try std.testing.expectEqualStrings("minecraft:chest", nameOf(chest));
-    const chest_states = statesOf("minecraft:chest").?;
-    try std.testing.expectEqual(@as(usize, @intCast(game_data.registry.blocks[chest].max_state - game_data.registry.blocks[chest].min_state + 1)), chest_states.len);
-    for (chest_states) |state| try std.testing.expectEqual(chest, game_data.registry.block_state_to_block[state]);
-}

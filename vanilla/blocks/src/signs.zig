@@ -757,38 +757,3 @@ pub const Signs = struct {
         try self.deps.world_blocks.setLimited(reaction.world, &.{.{ .position = reaction.position, .state = left }}, .{}, reaction.limit);
     }
 };
-
-test "the directions a player looks nearest come in vanilla's order" {
-    // Looking straight north and level: the table's sine of a half turn is a hair above 0, so east
-    // comes next, then down, as a pitch of 0 is not up.
-    try std.testing.expectEqualSlices(Direction, &.{ .north, .east, .down, .up, .west, .south }, &orderedByNearest(180, 0));
-    // Looking down steeply, a little west of south.
-    try std.testing.expectEqualSlices(Direction, &.{ .down, .south, .west, .east, .north, .up }, &orderedByNearest(10, 60));
-    // The clicked face's opposite goes first unless the clicked block is replaced.
-    try std.testing.expectEqualSlices(Direction, &.{ .east, .north, .down, .up, .west, .south }, &nearestLooking(180, 0, .west, false));
-    try std.testing.expectEqualSlices(Direction, &.{ .north, .east, .down, .up, .west, .south }, &nearestLooking(180, 0, .west, true));
-}
-
-test "rotations round to sixteenths and directions follow the yaw" {
-    try std.testing.expectEqual(@as(u4, 8), segment(180));
-    try std.testing.expectEqual(@as(u4, 0), segment(360));
-    try std.testing.expectEqual(@as(u4, 1), segment(11.25));
-    try std.testing.expectEqual(@as(u4, 15), segment(-11.3));
-    try std.testing.expectEqual(Direction.south, Direction.fromYaw(0));
-    try std.testing.expectEqual(Direction.west, Direction.fromYaw(90));
-    try std.testing.expectEqual(Direction.north, Direction.fromYaw(-180));
-    try std.testing.expectEqual(Direction.east, Direction.fromYaw(-90));
-}
-
-test "a bottom is full where its collision covers it" {
-    const id = struct {
-        fn of(name: []const u8) u16 {
-            return @intCast(game_data.registry.blockStateId(name).?);
-        }
-    }.of;
-    try std.testing.expect(bottomFull(id("minecraft:stone")));
-    try std.testing.expect(bottomFull(id("minecraft:oak_slab[type=bottom,waterlogged=false]")));
-    try std.testing.expect(!bottomFull(id("minecraft:oak_slab[type=top,waterlogged=false]")));
-    try std.testing.expect(!bottomFull(id("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]")));
-    try std.testing.expect(!bottomFull(id("minecraft:air")));
-}

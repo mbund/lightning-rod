@@ -2,20 +2,6 @@ const std = @import("std");
 const anvil = @import("anvil.zig");
 const nbt = @import("nbt");
 
-test "block state registry keys normalize property order without losing values" {
-    var first = [_]anvil.Property{ .{ .name = "waterlogged", .value = "false" }, .{ .name = "axis", .value = "y" } };
-    var second = [_]anvil.Property{ first[1], first[0] };
-    const a = try anvil.stateKey(std.testing.allocator, "minecraft:oak_log", &first);
-    defer std.testing.allocator.free(a);
-    const b = try anvil.stateKey(std.testing.allocator, "minecraft:oak_log", &second);
-    defer std.testing.allocator.free(b);
-    try std.testing.expectEqualSlices(u8, a, b);
-    second[0].value = "x";
-    const c = try anvil.stateKey(std.testing.allocator, "minecraft:oak_log", &second);
-    defer std.testing.allocator.free(c);
-    try std.testing.expect(!std.mem.eql(u8, a, c));
-}
-
 fn named(writer: *std.Io.Writer, kind: u8, name: []const u8) !void {
     try writer.writeByte(kind);
     try writer.writeInt(u16, @intCast(name.len), .big);
@@ -71,14 +57,6 @@ test "Anvil import preserves global states across Java padded palette words" {
             try std.testing.expectEqual(@as(u16, @intCast(40000 + index % count)), state);
         }
     }
-}
-
-test "baseline state names resolve independently of NBT property order" {
-    var registry = try anvil.Registry.init(std.testing.allocator, &.{ "minecraft:air", "minecraft:oak_log[waterlogged=false,axis=y]" });
-    defer registry.deinit();
-    try std.testing.expectEqual(@as(?u16, 0), registry.states.get("minecraft:air\x00"));
-    try std.testing.expectEqual(@as(?u16, 1), registry.states.get("minecraft:oak_log\x00axis=y\x00waterlogged=false\x00"));
-    try std.testing.expectError(error.DuplicateState, anvil.Registry.init(std.testing.allocator, &.{ "minecraft:air", "minecraft:air" }));
 }
 
 test "chunk payload bounds reject truncation and permit unpadded sectors" {

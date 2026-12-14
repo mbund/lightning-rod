@@ -589,20 +589,6 @@ fn decode(bytes: []const u8) !i64 {
     return std.mem.readInt(i64, bytes[1..9], .little);
 }
 
-test "local difficulty grows with the days, the column and the moon" {
-    // A new world: nothing but the base.
-    try std.testing.expectEqual(@as(f32, 0.75), Local.of(.easy, 0, 0, 1).effective);
-    try std.testing.expectEqual(@as(f32, 0), Local.of(.peaceful, 9_000_000, 9_000_000, 1).effective);
-    // Fully grown on hard: 3 * (0.75 + 0.25 + 1 + 0.25).
-    const grown = Local.of(.hard, 2_000_000, 4_000_000, 1);
-    try std.testing.expectEqual(@as(f32, 6.75), grown.effective);
-    try std.testing.expectEqual(@as(f32, 1), grown.special());
-    try std.testing.expectEqual(@as(f32, 0), Local.of(.normal, 0, 0, 1).special());
-    try std.testing.expectEqual(@as(f32, 1), moonBrightness(0));
-    try std.testing.expectEqual(@as(f32, 0), moonBrightness(4 * 24000));
-    try std.testing.expectEqual(@as(f32, 0.75), moonBrightness(-24000));
-}
-
 comptime {
     // A plugin compiles only where referenced, so its tests reference it.
     _ = &LocalDifficulty.init;

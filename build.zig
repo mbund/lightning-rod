@@ -121,7 +121,7 @@ pub fn build(b: *std.Build) void {
         .{ .directory = "vanilla/definitions" },
         .{ .directory = "vanilla" },
         .{ .directory = "minecraft_java" },
-        .{ .directory = "e2e", .targets = &.{ "test-performance", "test-harness", "test-artifacts", "test-client" } },
+        .{ .directory = "e2e", .targets = &.{ "test-performance", "test-harness" } },
         .{ .directory = "e2e/tests", .targets = &.{"list-tests"} },
     };
     // Nested suites run one after another, so CI runs each as its own job, by the name

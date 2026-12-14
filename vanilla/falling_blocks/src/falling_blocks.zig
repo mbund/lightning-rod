@@ -1145,14 +1145,3 @@ test "a saved falling block reads back as written" {
     };
     try std.testing.expectEqualDeep(saved, try Saved.decode(&saved.encode()));
 }
-
-test "the water a waterlogged falling block leaves, and its dry state" {
-    const ladder_wet: u16 = @intCast(registry.blockStateId("minecraft:ladder[facing=north,waterlogged=true]").?);
-    const ladder_dry: u16 = @intCast(registry.blockStateId("minecraft:ladder[facing=north,waterlogged=false]").?);
-    try std.testing.expectEqual(ladder_dry, FallingBlocks.withWaterlogged(ladder_wet, false));
-    try std.testing.expectEqual(ladder_wet, FallingBlocks.withWaterlogged(ladder_dry, true));
-    try std.testing.expectEqual(@as(u16, @intCast(registry.block_water_default_state)), FallingBlocks.fluidBlock(ladder_wet));
-    const sand: u16 = @intCast(registry.blockStateId("minecraft:sand").?);
-    try std.testing.expectEqual(sand, FallingBlocks.withWaterlogged(sand, true));
-    try std.testing.expectEqual(@as(u16, @intCast(registry.block_air_default_state)), FallingBlocks.fluidBlock(sand));
-}

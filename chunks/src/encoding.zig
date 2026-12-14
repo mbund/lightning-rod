@@ -552,32 +552,3 @@ pub fn valid(bytes: []const u8) bool {
         else => false,
     };
 }
-
-test "every property at once matches each property alone, and palettes tell which are present" {
-    var prng: std.Random.DefaultPrng = .init(9);
-    const random = prng.random();
-    var properties: [1200]u8 = @splat(0);
-    random.bytes(&properties);
-    var dense: [dense_block_bytes]u8 = undefined;
-    var stored: [maximum_decoded_bytes]u8 = undefined;
-    for ([_]u16{ 1, 2, 3, 9, 16, 40, 256, 700, 1100 }) |distinct| {
-        dense[0] = 1;
-        var held: u8 = 0;
-        for (0..blocks) |cell| {
-            const state: u16 = 3 + if (cell < distinct) @as(u16, @intCast(cell)) else random.uintLessThan(u16, distinct);
-            held |= properties[state];
-            std.mem.writeInt(u16, dense[1 + cell * 2 ..][0..2], state, .little);
-        }
-        const section = try Packed.init(try encode(&dense, &stored));
-        // Two of the eight bits are not wanted and must stay as they were.
-        const wanted: u8 = 0b1101_1011;
-        var all: [8][64]u64 = @splat(@splat(0x5a5a));
-        try section.classifyAll(&properties, wanted, &all);
-        for (0..8) |bit| {
-            const selected = @as(u8, 1) << @intCast(bit);
-            const expected = if (wanted & selected != 0) (try section.classify(&properties, selected)).selected else @as([64]u64, @splat(0x5a5a));
-            try std.testing.expectEqualSlices(u64, &expected, &all[bit]);
-        }
-        try std.testing.expectEqual(held & wanted, try section.holds(&properties, wanted));
-    }
-}

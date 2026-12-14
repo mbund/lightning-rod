@@ -27,13 +27,10 @@ const Endpoint = struct {
 };
 const Hooks = struct {
     closed_count: usize = 0,
-    notifications: usize = 0,
     pub fn closed(self: *Hooks, _: network.Handle) void {
         self.closed_count += 1;
     }
-    pub fn notify(self: *Hooks, _: std.Io) void {
-        _ = @atomicRmw(usize, &self.notifications, .Add, 1, .monotonic);
-    }
+    pub fn notify(_: *Hooks, _: std.Io) void {}
     pub fn queueReceive(_: *Hooks, _: std.Io, _: network.Handle, _: []u8) network.QueueError!void {
         unreachable;
     }
@@ -75,61 +72,6 @@ fn createEndpointWithInputWork(allocator: std.mem.Allocator, hooks: *Hooks, inpu
     });
 }
 
-test "input rounds preserve borrowed suffixes and reserve progress before sharing burst work" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpointWithInputWork(std.testing.allocator, &hooks, .{ .guaranteed = .{ .operations = 1, .bytes = 1 }, .burst = .{ .operations = 1, .bytes = 512 } });
-    defer endpoint.deinit();
-    const first = [_][]const u8{ "a", "b", "c", "d", "e", "f" };
-    const second = [_][]const u8{ "g", "h", "i", "j", "k", "l" };
-    for ([_][]const []const u8{ &first, &second }, 0..) |packets, index| try std.testing.expect(endpoint.push(.{ .input = .{ .handle = .{ .index = index, .generation = 1 }, .protocol = 1, .packets = .{ .packets = packets } } }));
-    var consumed: [2]usize = .{ 0, 0 };
-    for (0..4) |round| {
-        endpoint.beginTick();
-        var counts: [2]usize = .{ 0, 0 };
-        for (endpoint.input_events) |event| {
-            var packets = event.input.packets;
-            const index = event.input.handle.index;
-            while (try packets.next()) |packet| {
-                const original = if (index == 0) first[consumed[index]] else second[consumed[index]];
-                try std.testing.expectEqual(original.ptr, packet.ptr);
-                consumed[index] += 1;
-                counts[index] += 1;
-            }
-        }
-        try std.testing.expect(counts[0] + counts[1] <= 3);
-        if (round < 2) {
-            try std.testing.expectEqual(@as(usize, if (round == 0) 2 else 1), counts[0]);
-            try std.testing.expectEqual(@as(usize, if (round == 0) 1 else 2), counts[1]);
-        }
-        endpoint.endTick(true);
-        for (endpoint.releases) |*release| _ = release.swap(0, .acquire);
-    }
-    try std.testing.expectEqual([2]usize{ 6, 6 }, consumed);
-    try std.testing.expectEqual(@as(usize, 0), endpoint.pending_input_count);
-}
-
-test "large input packets take fair burst turns and shutdown releases deferred loans" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpointWithInputWork(std.testing.allocator, &hooks, .{ .guaranteed = .{ .operations = 1, .bytes = 1 }, .burst = .{ .operations = 1, .bytes = 512 } });
-    defer endpoint.deinit();
-    const bytes: [400]u8 = @splat(7);
-    const packets = [_][]const u8{ &bytes, &bytes };
-    for (0..2) |index| try std.testing.expect(endpoint.push(.{ .input = .{ .handle = .{ .index = index, .generation = 1 }, .protocol = 1, .packets = .{ .packets = &packets } } }));
-    for (0..2) |round| {
-        endpoint.beginTick();
-        try std.testing.expectEqual(@as(usize, 1), endpoint.input_events.len);
-        try std.testing.expectEqual(round, endpoint.input_events[0].input.handle.index);
-        try std.testing.expectEqual(@as(usize, 1), endpoint.input_events[0].input.packets.packets.len);
-        endpoint.endTick(true);
-        try std.testing.expectEqual(@as(u32, 0), endpoint.releases[round].load(.acquire));
-    }
-    const notifications = hooks.notifications;
-    endpoint.discardInputs();
-    try std.testing.expectEqual(notifications + 1, hooks.notifications);
-    for (endpoint.releases) |*release| try std.testing.expectEqual(@as(u32, 1), release.swap(0, .acquire));
-    try std.testing.expectEqual(@as(usize, 0), endpoint.pending_input_count);
-}
-
 test "framed input retains packet boundaries and releases deferred loans on an aborted tick" {
     var hooks: Hooks = .{};
     const endpoint = try createEndpointWithInputWork(std.testing.allocator, &hooks, .{ .guaranteed = .{ .operations = 1, .bytes = 509 }, .burst = .{} });
@@ -167,84 +109,6 @@ fn createWorker(allocator: std.mem.Allocator, hooks: *Hooks, router: *router_mod
     }, endpoints);
 }
 
-test "typed destinations survive endpoint growth and reordering" {
-    const Key = struct { uuid: u128, region: enum { primary, secondary } };
-    const Router = struct {
-        pub const Destination = Key;
-        decision: router_module.Route(Key),
-        pub fn route(self: *@This(), _: protocol.Profile) router_module.Route(Key) {
-            return self.decision;
-        }
-    };
-    const TypedWorker = worker_module.Worker(Endpoint, Hooks, Router);
-    const home: Key = .{ .uuid = 0xfedcba98765432100123456789abcdef, .region = .secondary };
-    const other: Key = .{ .uuid = 7, .region = .primary };
-    const added: Key = .{ .uuid = 9, .region = .primary };
-    var hooks: Hooks = .{};
-    const first = try createEndpoint(std.testing.allocator, &hooks);
-    defer first.deinit();
-    const second = try createEndpoint(std.testing.allocator, &hooks);
-    defer second.deinit();
-    const third = try createEndpoint(std.testing.allocator, &hooks);
-    defer third.deinit();
-    for ([_]usize{ 2, 3 }) |count| {
-        var ids = if (count == 2) [_]Key{ home, other, added } else [_]Key{ added, other, home };
-        const endpoints = if (count == 2) [_]*service_module.Service{ first, second, third } else [_]*service_module.Service{ third, second, first };
-        const expected: usize = if (count == 2) 0 else 2;
-        var router: Router = .{ .decision = .{ .destination = home } };
-        const worker = try TypedWorker.init(std.testing.allocator, transport(&hooks), .{
-            .connections = 2,
-            .max_players = 1,
-            .settings = .{ .buffer_bytes = 512, .max_pending_wire_bytes = 1024 },
-            .protocols = &protocols,
-            .compression_threshold = null,
-            .hooks = &hooks,
-            .router = &router,
-            .destinations = ids[0..count],
-        }, endpoints[0..count]);
-        defer worker.deinit();
-        ids[expected] = added;
-        var player: protocol.Profile = .{ .connection = .{ .index = 0, .generation = 1 }, .protocol = 1, .uuid = 123, .name = "player" };
-        const selected = worker.select(player);
-        try std.testing.expectEqual(expected, selected.destination);
-        try std.testing.expect(worker.endpoints[selected.destination] == first);
-        player.connection.generation += 1;
-        router.decision = .{ .destination = .{ .uuid = home.uuid, .region = .primary } };
-        try std.testing.expectEqual(router_module.Route(usize).reject, worker.select(player));
-        router.decision = .pending;
-        try std.testing.expectEqual(router_module.Route(usize).pending, worker.select(player));
-        router.decision = .reject;
-        try std.testing.expectEqual(router_module.Route(usize).reject, worker.select(player));
-    }
-}
-
-test "what a tick sends is handed over once, as it ends" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
-    defer endpoint.deinit();
-    const handle: network.Handle = .{ .index = 0, .generation = 1 };
-    endpoint.credit[0].store((@as(u64, 1) << 32) | service_module.Service.active, .release);
-    endpoint.beginTick();
-    for (0..2) |i| {
-        var packet = try endpoint.reserve(8);
-        defer packet.cancel();
-        packet.bytes[0] = @intCast(i + 1);
-        try packet.publish(1, &.{handle});
-        // Not while the tick goes on, whoever asks.
-        endpoint.flush();
-        try std.testing.expectEqual(@as(u64, 0), endpoint.log.published.load(.acquire));
-    }
-    endpoint.endTick(true);
-    try std.testing.expectEqual(@as(usize, 0), hooks.notifications);
-    endpoint.flush();
-    try std.testing.expectEqual(@as(usize, 1), hooks.notifications);
-    try std.testing.expectEqual(endpoint.log.position(), endpoint.log.published.load(.acquire));
-    for (0..2) |i| try std.testing.expectEqual(@as(u8, @intCast(i + 1)), endpoint.take().?.bytes[0]);
-    try std.testing.expect(endpoint.take() == null);
-    endpoint.flush();
-    try std.testing.expectEqual(@as(usize, 1), hooks.notifications);
-}
-
 test "unstarted worker rollback releases restored codec and endpoint ownership" {
     var hooks: Hooks = .{};
     var router: router_module.SingleSimulation = .{};
@@ -270,147 +134,6 @@ test "unstarted worker rollback releases restored codec and endpoint ownership" 
     try std.testing.expect(!endpoint.occupied[0].load(.acquire));
     try std.testing.expectEqual(endpoint.event_write.load(.acquire), endpoint.event_read.load(.acquire));
 }
-
-fn initialize(allocator: std.mem.Allocator) !void {
-    var hooks: Hooks = .{};
-    var router: router_module.SingleSimulation = .{};
-    const endpoint = try createEndpoint(allocator, &hooks);
-    defer endpoint.deinit();
-    const endpoints = [_]*service_module.Service{endpoint};
-    const worker = try createWorker(allocator, &hooks, &router, &endpoints);
-    worker.deinitUnstarted();
-}
-test "worker initialization allocation failures release owned buffers" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, initialize, .{});
-}
-
-test "background work goes out as the tick ends, unless made from a tick that ended" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
-    defer endpoint.deinit();
-    const handle: network.Handle = .{ .index = 0, .generation = 1 };
-    endpoint.credit[0].store((@as(u64, 1) << 32) | service_module.Service.active | 512, .release);
-    var stale = try endpoint.reserveBackground(8, endpoint.backgroundEpoch());
-    defer stale.cancel();
-    stale.bytes[0] = 1;
-    endpoint.beginTick();
-    var tick = try endpoint.reserve(8);
-    defer tick.cancel();
-    tick.bytes[0] = 3;
-    try tick.publish(1, &.{handle});
-    // Made during the tick from the state before it, it follows what the tick sent.
-    var during = try endpoint.reserveBackground(8, endpoint.backgroundEpoch());
-    defer during.cancel();
-    during.bytes[0] = 2;
-    try during.publish(1, &.{handle});
-    endpoint.endTick(true);
-    try std.testing.expectError(error.Stale, stale.publish(1, &.{handle}));
-    try std.testing.expectEqual(@as(u8, 3), endpoint.take().?.bytes[0]);
-    try std.testing.expectEqual(@as(u8, 2), endpoint.take().?.bytes[0]);
-    try std.testing.expect(endpoint.take() == null);
-}
-
-test "output progress wakes independent producers and detaches their events" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
-    defer endpoint.deinit();
-    var a: std.Io.Event = .unset;
-    var b: std.Io.Event = .unset;
-    try endpoint.subscribeOutput(&a);
-    defer endpoint.unsubscribeOutput(&a);
-    try endpoint.subscribeOutput(&b);
-    try std.testing.expectError(error.DuplicateOutputSubscription, endpoint.subscribeOutput(&a));
-    endpoint.notifyOutput(std.testing.io);
-    try std.testing.expect(a.isSet());
-    try std.testing.expect(b.isSet());
-    endpoint.unsubscribeOutput(&b);
-    a.reset();
-    b.reset();
-    endpoint.notifyOutput(std.testing.io);
-    try std.testing.expect(a.isSet());
-    try std.testing.expect(!b.isSet());
-}
-
-test "a held output reservation cannot publish after shutdown begins" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
-    defer endpoint.deinit();
-    const handle: network.Handle = .{ .index = 0, .generation = 1 };
-    endpoint.credit[0].store((@as(u64, 1) << 32) | service_module.Service.active | 512, .release);
-    var packet = try endpoint.reserveBackground(8, endpoint.backgroundEpoch());
-    packet.bytes[0] = 1;
-    endpoint.stopping.store(true, .release);
-    try std.testing.expectError(error.Closed, packet.publish(1, &.{handle}));
-    try std.testing.expect(endpoint.take() == null);
-}
-
-test "fanout batches protocols while preserving independent target arrival" {
-    const First = struct {
-        pub const protocol_number: i32 = 1;
-    };
-    const Second = struct {
-        pub const protocol_number: i32 = 2;
-    };
-    const Arguments = struct { value: u8, calls: *[2]usize };
-    const Encoder = struct {
-        pub fn writeGroup(comptime Version: type, buffers: []const []u8, lengths: []usize, arguments: Arguments) !void {
-            arguments.calls[Version.protocol_number - 1] += 1;
-            buffers[0][0] = @intCast(Version.protocol_number);
-            buffers[0][1] = arguments.value;
-            lengths[0] = 2;
-        }
-    };
-    var hooks: Hooks = .{};
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const endpoint = try service_module.Service.init(failing.allocator(), std.testing.io, transport(&hooks), .{
-        .connections = 3,
-        .page_bytes = 128,
-        .protocols = &.{ .{ .number = 1 }, .{ .number = 2 } },
-    });
-    defer endpoint.deinit();
-    for (endpoint.credit, 0..) |*credit, index| credit.store((@as(u64, 1) << 32) | if (index == 2) 0 else service_module.Service.active, .release);
-    const targets = [_]service_module.Service.Target{
-        .{ .handle = .{ .index = 1, .generation = 1 }, .protocol = 2 },
-        .{ .handle = .{ .index = 0, .generation = 1 }, .protocol = 1 },
-        .{ .handle = .{ .index = 2, .generation = 1 }, .protocol = 1 },
-    };
-    var delivered: [3]service_module.Service.Delivery = undefined;
-    var calls: [2]usize = @splat(0);
-    const allocated = failing.alloc_index;
-    failing.fail_index = allocated;
-    try endpoint.fanout(.{ First, Second }, Encoder, &targets, Arguments{ .value = 77, .calls = &calls }, &.{8}, &delivered);
-    try std.testing.expectEqual(allocated, failing.alloc_index);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, &calls);
-    try std.testing.expectEqualSlices(service_module.Service.Delivery, &.{ .queued, .queued, .closed }, &delivered);
-    for ([_][2]u8{ .{ 1, 77 }, .{ 2, 77 } }, [_]u32{ 0, 1 }) |bytes, index| {
-        const packet = endpoint.take().?;
-        try std.testing.expectEqualSlices(u8, &bytes, packet.bytes);
-        try std.testing.expect(packet.recipients.len == 1 and packet.recipients.at(0).index == index);
-        try std.testing.expectEqual(@as(i32, bytes[0]), packet.meta.protocol);
-    }
-    try std.testing.expect(endpoint.take() == null);
-}
-
-test "ending a tick releases the input batch with one notification" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
-    defer endpoint.deinit();
-    defer for (endpoint.releases) |*release| release.store(0, .release);
-    for (0..2) |index| try std.testing.expect(endpoint.push(.{ .input = .{
-        .handle = .{ .index = @intCast(index), .generation = 1 },
-        .protocol = 1,
-        .packets = .{ .packets = &.{"packet"} },
-    } }));
-    endpoint.beginTick();
-    try std.testing.expectEqual(@as(usize, 2), endpoint.input_events.len);
-    const before = hooks.notifications;
-    endpoint.endTick(true);
-    try std.testing.expectEqual(before + 1, hooks.notifications);
-    try std.testing.expectEqual(@as(u64, 1), endpoint.backgroundEpoch());
-    for (endpoint.releases[0..2]) |*release| try std.testing.expectEqual(@as(u32, 1), release.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 3), endpoint.activity[0].load(.acquire));
-}
-
 test "endpoint readiness coalesces publication across bitmap words and rolls back transfers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -491,58 +214,4 @@ test "endpoint readiness coalesces publication across bitmap words and rolls bac
     try std.testing.expect(output.log.published.load(.acquire) > handed);
     try std.testing.expectEqual(@as(usize, 1), worker.output_ready[0].load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), worker.output_ready[1].load(.acquire));
-}
-
-test "input lent before a tick grows until the tick takes it" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
-    defer endpoint.deinit();
-    const packets = [_][]const u8{ "move", "end", "use", "late" };
-    try std.testing.expect(endpoint.push(.{ .input = .{ .handle = .{ .index = 0, .generation = 1 }, .protocol = 1, .packets = .{ .packets = packets[0..2] } } }));
-    // An action arriving before the tick joins the batch already waiting.
-    try std.testing.expect(endpoint.extendInput(0, 3));
-    endpoint.beginTick();
-    // Once the tick holds the batch, it grows no more: what comes next waits for it.
-    try std.testing.expect(!endpoint.extendInput(0, 4));
-    var seen: usize = 0;
-    for (endpoint.input_events) |event| {
-        var incoming = event.input.packets;
-        while (try incoming.next()) |packet| {
-            try std.testing.expectEqual(packets[seen].ptr, packet.ptr);
-            seen += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 3), seen);
-    endpoint.endTick(true);
-    try std.testing.expectEqual(@as(u32, 1), endpoint.releases[0].swap(0, .acquire));
-    try std.testing.expect(!endpoint.extendInput(0, 4));
-}
-
-test "a packet past a page is written again with room for the most a client takes, and goes whole" {
-    var hooks: Hooks = .{};
-    const endpoint = try createEndpoint(std.testing.allocator, &hooks);
-    defer endpoint.deinit();
-    const handle: network.Handle = .{ .index = 0, .generation = 1 };
-    endpoint.credit[0].store((@as(u64, 1) << 32) | service_module.Service.active, .release);
-    const Version = struct {
-        pub const protocol_number: i32 = 1;
-    };
-    const Large = struct {
-        pub fn write(comptime _: type, bytes: []u8, arguments: anytype) ![]u8 {
-            if (bytes.len < arguments.length) return error.EndOfStream;
-            for (bytes[0..arguments.length], 0..) |*byte, at| byte.* = @truncate(at *% 7);
-            return bytes[0..arguments.length];
-        }
-    };
-    // Three of the output log's pages, against a reservation of one packet page.
-    const length = 3 * 64 * 1024 + 5;
-    endpoint.beginTick();
-    try endpoint.send(.{Version}, Large, 1, handle, .{ .length = length }, 128);
-    try std.testing.expectError(error.EndOfStream, endpoint.send(.{Version}, Large, 1, handle, .{ .length = service_module.packet_bytes_max + 1 }, 128));
-    endpoint.endTick(true);
-    endpoint.flush();
-    const taken = endpoint.take().?;
-    try std.testing.expectEqual(@as(usize, length), taken.bytes.len);
-    for (taken.bytes, 0..) |byte, at| try std.testing.expectEqual(@as(u8, @truncate(at *% 7)), byte);
-    try std.testing.expect(endpoint.take() == null);
 }

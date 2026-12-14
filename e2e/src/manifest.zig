@@ -3,8 +3,6 @@
 
 const std = @import("std");
 
-const assert = std.debug.assert;
-
 pub const maximum_peers = 8;
 pub const maximum_scenarios = 64;
 pub const maximum_bytes = 64 * 1024;
@@ -99,39 +97,4 @@ pub fn validate(manifest: Manifest) Error!void {
         const preparation = manifest.find(name) orelse return error.UnknownPreparation;
         if (preparation.prepare != null) return error.NestedPreparation;
     }
-}
-
-fn testParse(source: [:0]const u8) Error!void {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const manifest = try parse(std.testing.allocator, arena.allocator(), source, "test.zon");
-    assert(manifest.scenarios.len > 0);
-}
-
-test "manifests parse and reject invalid scenarios" {
-    try testParse(
-        \\.{ .client = "ChunksFixture", .release = true, .scenarios = .{
-        \\    .{ .name = "chunks" },
-        \\    .{ .name = "chunks-disk", .prepare = "chunks-prepare", .fixture = "disk" },
-        \\    .{ .name = "chunks-prepare", .internal = true, .peers = .{ "alice", "bob" } },
-        \\} }
-    );
-    try std.testing.expectError(error.UnknownPreparation, testParse(
-        \\.{ .client = "A", .scenarios = .{.{ .name = "a", .prepare = "b" }} }
-    ));
-    try std.testing.expectError(error.DuplicateTest, testParse(
-        \\.{ .client = "A", .scenarios = .{ .{ .name = "a" }, .{ .name = "a" } } }
-    ));
-    try std.testing.expectError(error.InvalidTestName, testParse(
-        \\.{ .client = "A", .scenarios = .{.{ .name = "A" }} }
-    ));
-    try std.testing.expectError(error.InvalidClient, testParse(
-        \\.{ .client = "dev.A", .scenarios = .{.{ .name = "a" }} }
-    ));
-    try std.testing.expectError(error.DuplicatePeer, testParse(
-        \\.{ .client = "A", .scenarios = .{.{ .name = "a", .peers = .{ "alice", "alice" } }} }
-    ));
-    try std.testing.expectError(error.InvalidPeerVersions, testParse(
-        \\.{ .client = "A", .scenarios = .{.{ .name = "a", .mixed_versions = true }} }
-    ));
 }

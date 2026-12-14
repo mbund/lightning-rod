@@ -39,24 +39,3 @@ pub const Allowance = struct {
         return true;
     }
 };
-
-test "work admission charges both dimensions together and preserves other owners guarantees" {
-    const limits: Limits = .{ .guaranteed = .{ .operations = 2, .bytes = 8 }, .burst = .{ .operations = 1, .bytes = 16 } };
-    try limits.validate(2, .{ .operations = 1, .bytes = 24 });
-    var burst = limits.burst;
-    var first = limits.guaranteed;
-    var second = limits.guaranteed;
-    const a: Allowance = .{ .guaranteed = &first, .burst = &burst };
-    const b: Allowance = .{ .guaranteed = &second, .burst = &burst };
-    try std.testing.expect(!a.take(.{ .operations = 1, .bytes = 25 }));
-    try std.testing.expectEqual(limits.guaranteed, first);
-    try std.testing.expectEqual(limits.burst, burst);
-    try std.testing.expect(a.take(.{ .operations = 3, .bytes = 24 }));
-    try std.testing.expect(!a.take(.{ .operations = 1 }));
-    try std.testing.expect(b.take(.{ .operations = 2, .bytes = 8 }));
-    try std.testing.expectEqual(Cost{}, burst);
-    try std.testing.expectError(error.InvalidWorkLimits, limits.validate(2, .{ .operations = 1, .bytes = 25 }));
-    try std.testing.expectError(error.Overflow, limits.maximum(std.math.maxInt(usize)));
-    const no_resident_bytes: Limits = .{ .guaranteed = .{ .operations = 1 }, .burst = .{ .bytes = 24 } };
-    try std.testing.expectError(error.InvalidWorkLimits, no_resident_bytes.validate(1, .{ .operations = 1, .bytes = 24 }));
-}

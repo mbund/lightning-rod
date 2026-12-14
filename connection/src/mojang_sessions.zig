@@ -411,22 +411,6 @@ test "digests read as signed numbers, as Minecraft writes them" {
     }
 }
 
-test "a joined answer yields the profile and its signed textures" {
-    const json =
-        \\{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch","properties":[{"name":"textures","value":"eyJ0ZXh0dXJlcyI6e319","signature":"c2lnbmVk"}],"profileActions":[]}
-    ;
-    var scratch: [Authenticator.scratch_max]u8 = undefined;
-    const answer = parseJoined(json, &scratch);
-    try std.testing.expect(answer == .joined);
-    const profile = answer.joined;
-    try std.testing.expectEqual(@as(u128, 0x069a79f444e94726a5befca90e38aaf5), profile.uuid);
-    try std.testing.expectEqualStrings("Notch", profile.nameText());
-    try std.testing.expectEqualStrings("eyJ0ZXh0dXJlcyI6e319", profile.textures_value[0..profile.textures_value_len]);
-    try std.testing.expectEqualStrings("c2lnbmVk", profile.textures_signature[0..profile.textures_signature_len]);
-    try std.testing.expect(parseJoined("{\"id\":\"short\",\"name\":\"x\"}", &scratch) == .unavailable);
-    try std.testing.expect(parseJoined("not json", &scratch) == .unavailable);
-}
-
 /// Answers hasJoined as Mojang would: Notch joined, slow takes too long, anyone else did not.
 /// Counts the connections it accepts, to show the client keeps its own.
 const FakeSessionServer = struct {

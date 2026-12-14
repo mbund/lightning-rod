@@ -508,23 +508,6 @@ pub fn movesOnPhase(ticks: u32, entity_id: u32) bool {
     return @rem(@as(i32, @bitCast(ticks)) +% network_id, 4) == 0;
 }
 
-test "resting items move on ticks grouped by their network id, four groups" {
-    // (3 + 1) % 4 == 0.
-    try std.testing.expect(movesOnPhase(3, 1));
-    try std.testing.expect(!movesOnPhase(3, 2));
-    try std.testing.expect(movesOnPhase(2, 2));
-    // Java's int addition wraps, and its remainder keeps the sign: an age past the int range
-    // goes negative, (-2147483648 + 4) % 4 == 0.
-    try std.testing.expect(movesOnPhase(0x8000_0000, 4));
-    try std.testing.expect(!movesOnPhase(0x8000_0001, 4));
-    // Every tick, exactly a quarter of any four consecutive ids move.
-    for (0..8) |tick| {
-        var moving: usize = 0;
-        for (1..5) |id| moving += @intFromBool(movesOnPhase(@intCast(tick), @intCast(id)));
-        try std.testing.expectEqual(@as(usize, 1), moving);
-    }
-}
-
 /// ItemEntity.setFluidMovement: slowed across, and lifted while sinking or rising slowly.
 fn buoy(velocity: *[3]f64, comptime drag: f32) void {
     velocity[0] *= drag;

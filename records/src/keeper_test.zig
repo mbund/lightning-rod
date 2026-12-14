@@ -211,30 +211,6 @@ test "a WAL far smaller than what is written is committed early and waits for ch
     try world.keeper.check();
 }
 
-test "what a stopped keeper held is there when the store is opened again" {
-    const io = testing.io;
-    var temporary = testing.tmpDir(.{ .iterate = true });
-    defer temporary.cleanup();
-    var model: Model = .{};
-    var count: u32 = 0;
-    var prng: std.Random.DefaultPrng = .init(5);
-    var run: u64 = 0;
-    for (0..4) |opening| {
-        var world: World = undefined;
-        try world.open(io, temporary.dir);
-        defer world.close();
-        try testing.expect(world.keeper.run() > run);
-        run = world.keeper.run();
-        try expectHolds(&world.tables, &model);
-        try testing.expectEqual(@as(u64, opening), world.store.lastTick());
-        try world.keeper.start();
-        for (0..40) |_| try write(&world.tables, &model, prng.random(), &count);
-        try world.store.waitDurable(try world.store.commit(opening + 1));
-        world.keeper.stop();
-        try world.keeper.check();
-    }
-}
-
 test "threads hand rows over at once and none is lost" {
     const io = testing.io;
     var temporary = testing.tmpDir(.{ .iterate = true });

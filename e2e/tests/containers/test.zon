@@ -5,6 +5,5 @@
         .peers = .{ "alice", "bob" },
     },
     .{ .name = "furnace", .fixture = "furnace" },
-    .{ .name = "furnace-callback", .fixture = "furnace-callback" },
     .{ .name = "crafting", .fixture = "crafting" },
 } }

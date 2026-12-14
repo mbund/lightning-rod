@@ -1,5 +1,5 @@
-.{ .client = "ExperienceFixture", .scenarios = .{ .{ .name = "experience-multi", .peers = .{ "alice", "bob" } }, .{
+.{ .client = "ExperienceFixture", .scenarios = .{.{
     .name = "experience-mixed",
     .peers = .{ "alice", "bob" },
     .mixed_versions = true,
-} } }
+}} }

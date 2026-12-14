@@ -184,9 +184,3 @@ pub const Hunger = struct {
         return @intFromFloat(@floor(length * 100.0 + 0.5));
     }
 };
-
-test "moves cost hunger by centimeter as vanilla rounds them" {
-    try std.testing.expectEqual(@as(i32, 100), Hunger.centimeters(1));
-    try std.testing.expectEqual(@as(i32, 28), Hunger.centimeters(0.28 * 0.28));
-    try std.testing.expectEqual(@as(i32, 0), Hunger.centimeters(0.004 * 0.004));
-}

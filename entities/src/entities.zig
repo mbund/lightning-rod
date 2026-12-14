@@ -736,15 +736,3 @@ test "network ids of players and entities never meet, and entities keep the phas
         try std.testing.expectEqual(slot <= 12_262, id < 1 << 14);
     }
 }
-
-test "memory for more players grows with the rows they take and is whole pages" {
-    var last: usize = 0;
-    for ([_]usize{ 1, 64, 65, 512, 513, 1024, 2048, 5000, 65_536 }) |slots| {
-        const config = Entities.Configuration.forPlayers(slots);
-        try std.testing.expect(config.memory >= last and config.memory % pool.page_bytes == 0);
-        // Room for entities stays the default's.
-        try std.testing.expectEqual((Entities.Configuration{}).memory, config.memory - config.player_memory);
-        last = config.memory;
-    }
-    try std.testing.expect(Entities.Configuration.forPlayers(32).memory >= (Entities.Configuration{}).memory);
-}

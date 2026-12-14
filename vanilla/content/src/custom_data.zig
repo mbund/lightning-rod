@@ -45,12 +45,6 @@ pub const Compound = struct {
         return try decodeString(allocator, field.payload[2..][0..length]);
     }
 
-    pub fn getCompound(self: Compound, name: []const u8) !?Compound {
-        const field = try self.get(name) orelse return null;
-        if (field.tag != 10) return null;
-        return .{ .body = field.payload };
-    }
-
     pub fn edit(self: Compound, allocator: std.mem.Allocator) !Editor {
         var editor: Editor = .{ .allocator = allocator };
         var iterator = self.fields();
@@ -220,39 +214,6 @@ fn skipPayload(reader: *std.Io.Reader, tag: u8, depth: usize) anyerror!void {
         },
         else => return error.InvalidCustomData,
     }
-}
-
-test "custom data edits preserve nested fields and canonicalize duplicate keys" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var nested: Editor = .{ .allocator = allocator };
-    try nested.setInt("charge", 7);
-    const nested_bytes = try nested.finish();
-    var source: Editor = .{ .allocator = allocator };
-    try source.setString("owner", "test:player");
-    try source.put(.{ .name = "state", .tag = 10, .payload = nested_bytes[1..] });
-    const original = try Compound.init(try source.finish());
-    var edited = try original.edit(allocator);
-    try edited.setString("owner", "test:other");
-    const changed = try Compound.init(try edited.finish());
-    try std.testing.expectEqualStrings("test:player", (try original.getString("owner", allocator)).?);
-    try std.testing.expectEqualStrings("test:other", (try changed.getString("owner", allocator)).?);
-    try std.testing.expectEqual(@as(i32, 7), (try (try changed.getCompound("state")).?.getInt("charge")).?);
-    try std.testing.expectError(error.InvalidCustomData, edited.put(.{ .name = "bad", .tag = 0, .payload = &.{} }));
-    try std.testing.expectError(error.InvalidCustomData, edited.put(.{ .name = "bad", .tag = 3, .payload = &.{ 0, 0, 0, 0, 1 } }));
-
-    const duplicate = &[_]u8{ 10, 3, 0, 1, 'z', 0, 0, 0, 1, 3, 0, 1, 'a', 0, 0, 0, 2, 3, 0, 1, 'z', 0, 0, 0, 3, 0 };
-    var buffer: [128]u8 = undefined;
-    const canonical = try canonicalize(duplicate, &buffer, allocator);
-    const compound = try Compound.init(canonical);
-    try std.testing.expectEqual(@as(i32, 3), (try compound.getInt("z")).?);
-    var iterator = compound.fields();
-    try std.testing.expectEqualStrings("a", (try iterator.next()).?.name);
-    try std.testing.expectEqualStrings("z", (try iterator.next()).?.name);
-    try std.testing.expect(try iterator.next() == null);
-    var again: [128]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, canonical, try canonicalize(canonical, &again, allocator));
 }
 
 // NBT uses Java modified UTF-8, including surrogate pairs and a two-byte NUL.

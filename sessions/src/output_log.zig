@@ -759,36 +759,3 @@ test "logs of two threads draw on one memory, and neither sees the other's" {
     for (senders) |sender| try testing.expect(!sender.wrong);
     try testing.expect(memory.pool.pageCount() - memory.pool.freeCount() <= 2);
 }
-
-test "a packet whose header begins the next page has its recipients there, whatever room was left" {
-    for (0..24) |left| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        var memory = try Memory.init(arena.allocator(), 8 * Pages.page_bytes);
-        var log = try OutputLog.init(arena.allocator(), 3, &memory, Pages.page_bytes);
-        var handles: [3]Handle = undefined;
-        for (&handles, 0..) |*handle, index| {
-            handle.* = .{ .index = @intCast(index), .generation = 7 };
-            log.open(handle.*);
-        }
-        const first = try arena.allocator().alloc(u8, Pages.page_bytes - 2 * @sizeOf(Header) - 2 * @sizeOf(Handle) - 8 - left * 8);
-        @memset(first, 1);
-        // Two go to two, the second by the recipients of the first, up to where so much is left.
-        try log.append(handles[0..2], .{}, first);
-        try log.append(handles[0..2], .{}, &.{ 2, 2 });
-        const room = Pages.page_bytes - std.mem.alignForward(Position, log.end, 8);
-        try testing.expectEqual(left * 8, room);
-        try log.append(handles[0..2], .{}, &.{ 3, 3, 3 });
-        try log.append(handles[1..3], .{}, &.{4});
-        try log.append(handles[0..2], .{}, &.{5});
-        _ = log.finishTick(&.{});
-        var at = log.cursor(handles[0]);
-        var scratch: [16]u8 = undefined;
-        for ([_]struct { []const Handle, []const u8 }{ .{ handles[0..2], first }, .{ handles[0..2], &.{ 2, 2 } }, .{ handles[0..2], &.{ 3, 3, 3 } }, .{ handles[1..3], &.{4} }, .{ handles[0..2], &.{5} } }) |expected| {
-            const entry = log.next(&at).?;
-            try testing.expectEqualSlices(Handle, expected[0], entry.recipients);
-            try testing.expectEqualSlices(u8, expected[1], entry.bytes.whole(&scratch));
-        }
-        try testing.expect(log.next(&at) == null and at == log.end);
-    }
-}

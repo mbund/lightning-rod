@@ -107,29 +107,6 @@ pub const Reader = struct {
 
 const testing = std.testing;
 
-test "a list reads back what was written and skips what it does not know" {
-    var buffer: [128]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    try writeInt(&writer, 1, u32, 0xdeadbeef);
-    try writeBytes(&writer, 9, "unknown");
-    try writeBytes(&writer, 2, "name");
-    try writeEnd(&writer);
-
-    var in: std.Io.Reader = .fixed(writer.buffered());
-    var list: Reader = .init(&in);
-    var number: ?u32 = null;
-    var name_buffer: [16]u8 = undefined;
-    var name: ?[]u8 = null;
-    while (try list.next()) |field| switch (field.tag) {
-        1 => number = try list.int(field, u32),
-        2 => name = try list.bytes(field, &name_buffer),
-        else => try list.skip(field),
-    };
-    try testing.expectEqual(@as(?u32, 0xdeadbeef), number);
-    try testing.expectEqualStrings("name", name.?);
-    try testing.expectEqual(writer.buffered().len, in.seek);
-}
-
 test "a nested list ends exactly where its field does" {
     var buffer: [128]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);

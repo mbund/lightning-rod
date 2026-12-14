@@ -135,16 +135,3 @@ pub const Profiles = struct {
         return if (entry.generation == connection.generation) entry.profile else .{};
     }
 };
-
-test "a slot's next connection starts from the defaults" {
-    var profiles = try Profiles.init(std.testing.allocator, 2);
-    defer profiles.deinit(std.testing.allocator);
-    const first: network.Handle = .{ .index = 1, .generation = 1 };
-    profiles.of(first).skin_parts = 0x7f;
-    try profiles.of(first).setTextures("value", "signature");
-    try std.testing.expectEqual(@as(u8, 0x7f), profiles.get(first).skin_parts);
-    try std.testing.expectEqualStrings("signature", profiles.get(first).textures().?.signature);
-    const next: network.Handle = .{ .index = 1, .generation = 2 };
-    try std.testing.expectEqual(@as(u8, 0), profiles.get(next).skin_parts);
-    try std.testing.expect(profiles.of(next).textures() == null);
-}

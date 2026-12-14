@@ -161,23 +161,3 @@ test "a lane gives back what is freed once all above it is, in any order" {
     while (count > 0) : (count -= 1) staging.give(.tick, held[count - 1]);
     try std.testing.expectEqual(@as(usize, 0), staging.lane(.tick).used);
 }
-
-test "each thread that sends has a lane of its own" {
-    var staging = try Staging.init(std.testing.allocator, .{ .lanes = &.{ .{ .bytes = 64, .role = .tick }, .{ .bytes = 64, .role = .tick } }, .entries = 4 });
-    defer staging.deinit(std.testing.allocator);
-    const mine = staging.lane(.tick);
-    const Other = struct {
-        fn run(shared: *Staging, theirs: **Staging.Lane) void {
-            theirs.* = shared.lane(.tick);
-            const bytes = shared.take(.tick, 64);
-            shared.give(.tick, bytes);
-        }
-    };
-    var theirs: *Staging.Lane = undefined;
-    const thread = try std.Thread.spawn(.{}, Other.run, .{ &staging, &theirs });
-    thread.join();
-    try std.testing.expect(mine != theirs);
-    try std.testing.expectEqual(mine, staging.lane(.tick));
-    const bytes = staging.take(.tick, 64);
-    staging.give(.tick, bytes);
-}

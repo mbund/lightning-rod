@@ -313,13 +313,6 @@ pub const Campfires = struct {
         return root;
     }
 
-    /// A campfire's counters, if it holds food.
-    pub fn campfireState(self: *Campfires, key: Key) ?State {
-        const resident = self.deps.containers.ticking(key) orelse return null;
-        if (resident.kind != self.kind) return null;
-        return Containers.stateOf(State, &resident.state).*;
-    }
-
     /// CampfireBlock.isSmokeSource.
     fn smokes(self: *const Campfires, below: u16) bool {
         return game_data.registry.block_state_to_block[below] == self.hay_block;

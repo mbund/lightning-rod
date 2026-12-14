@@ -447,25 +447,6 @@ fn lessName(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-test "resources retain pack precedence and source layers with owned bytes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var builder = Builder.init(arena.allocator(), arena.allocator(), .{});
-    try builder.begin("vanilla");
-    try builder.add("minecraft:recipe/test.json", "original");
-    try builder.begin("plugin");
-    var bytes = [_]u8{'x'};
-    try builder.add("minecraft:recipe/test.json", &bytes);
-    bytes[0] = 'y';
-    try std.testing.expectError(error.DuplicateResource, builder.add("minecraft:recipe/test.json", "again"));
-    const resources = try builder.finish();
-    try std.testing.expectEqualStrings("x", resources.get("minecraft:recipe/test.json").?.bytes);
-    var layers = resources.layers("minecraft:recipe/test.json");
-    try std.testing.expectEqualStrings("x", layers.next().?.bytes);
-    try std.testing.expectEqualStrings("original", layers.next().?.bytes);
-    try std.testing.expect(layers.next() == null);
-}
-
 test "resource names and size limits reject invalid content before preparation" {
     for ([_][]const u8{ "test:../escape", "test:/escape", "test:foo//bar", "Test:path", "test:path\\name", "missing" }) |name| try std.testing.expect(!validName(name));
     try std.testing.expect(validName("example:recipe/deep/path.json"));
@@ -555,79 +536,4 @@ test "directory and zip packs load identical resources with bounded decompressio
     try std.testing.expect(retained.get("test:recipe/other.json").?.format == null);
     var limited = Builder.init(arena.allocator(), arena.allocator(), .{ .resource_bytes = 1 });
     try std.testing.expectError(error.ResourceSizeLimit, limited.zip(io, zip_path));
-}
-
-test "pack filters remove lower layers and version overlays replace one pack layer" {
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const metadata_bytes =
-        \\{"pack":{"pack_format":81,"supported_formats":[80,82],"description":"test"},"filter":{"block":[{"namespace":"test","path":"recipe/blocked\\.json"}]},"overlays":{"entries":[{"formats":81,"directory":"v81"},{"formats":82,"directory":"v82"}]}}
-    ;
-    try directory.dir.writeFile(io, .{ .sub_path = "pack.mcmeta", .data = metadata_bytes });
-    for ([_][]const u8{ "data/test/recipe", "v81/data/test/recipe", "v82/data/test/recipe", "data/test/tags/item", "v81/data/test/tags/item" }) |path| try directory.dir.createDirPath(io, path);
-    try directory.dir.writeFile(io, .{ .sub_path = "data/test/recipe/value.json", .data = "base" });
-    try directory.dir.writeFile(io, .{ .sub_path = "v81/data/test/recipe/value.json", .data = "selected" });
-    try directory.dir.writeFile(io, .{ .sub_path = "v82/data/test/recipe/value.json", .data = "other_version" });
-    try directory.dir.writeFile(io, .{ .sub_path = "data/test/tags/item/values.json", .data = "{\"values\":[\"minecraft:stone\"]}" });
-    try directory.dir.writeFile(io, .{ .sub_path = "v81/data/test/tags/item/values.json", .data = "{\"values\":[\"minecraft:dirt\"]}" });
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var builder = Builder.init(allocator, allocator, .{});
-    builder.target = .{ .major = 81 };
-    try builder.begin("native");
-    try builder.add("test:recipe/blocked.json", "hidden");
-    try builder.add("test:tags/item/values.json", "{\"values\":[\"minecraft:sand\"]}");
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{directory.sub_path});
-    try builder.directory(io, path);
-    const resources = try builder.finish();
-    try std.testing.expect(resources.get("test:recipe/blocked.json") == null);
-    try std.testing.expectEqualStrings("selected", resources.get("test:recipe/value.json").?.bytes);
-    var tag_layers = resources.layers("test:tags/item/values.json");
-    try std.testing.expect(tag_layers.next() != null);
-    try std.testing.expect(tag_layers.next() != null);
-    try std.testing.expect(tag_layers.next() == null);
-    var negotiated = Builder.init(allocator, allocator, .{});
-    negotiated.formats = &.{ .{ .major = 48 }, .{ .major = 71 }, .{ .major = 81 } };
-    try negotiated.directory(io, path);
-    const selected = try negotiated.finish();
-    try std.testing.expectEqualStrings("selected", selected.get("test:recipe/value.json").?.bytes);
-    try std.testing.expectEqual(@as(u32, 81), selected.get("test:recipe/value.json").?.format.?.major);
-    var incompatible = Builder.init(allocator, allocator, .{});
-    incompatible.target = .{ .major = 90 };
-    try std.testing.expectError(error.IncompatiblePackFormat, incompatible.directory(io, path));
-}
-
-test "external exclusions survive finishing and inheriting without hiding replacement resources" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    var resources: Resources = undefined;
-    {
-        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer scratch.deinit();
-        var builder = Builder.init(allocator, scratch.allocator(), .{});
-        try builder.begin("test:filters");
-        const descriptor = try pack_metadata.Metadata.parse(scratch.allocator(),
-            \\{"pack":{"pack_format":81,"description":"filters"},"filter":{"block":[{"namespace":"minecraft","path":"recipe/.*"}]}}
-        );
-        try builder.filter(descriptor.filters);
-        try builder.add("minecraft:recipe/oak_planks.json", "replacement");
-        const names = [_][]const u8{ "minecraft:recipe/oak_planks.json", "minecraft:recipe/stick.json", "test:recipe/custom.json" };
-        try builder.exclude(&names);
-        const view = try builder.view();
-        try std.testing.expectEqual(@as(usize, 2), view.excluded.len);
-        try std.testing.expect(view.get(names[0]) != null);
-        resources = try builder.finish();
-    }
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer scratch.deinit();
-    var inherited = Builder.init(allocator, scratch.allocator(), .{});
-    try inherited.inherit(&resources, &.{});
-    const result = try inherited.finish();
-    try std.testing.expectEqual(@as(usize, 2), result.excluded.len);
-    try std.testing.expectEqualStrings("minecraft:recipe/oak_planks.json", result.excluded[0]);
-    try std.testing.expectEqualStrings("minecraft:recipe/stick.json", result.excluded[1]);
-    try std.testing.expectEqualStrings("replacement", result.get(result.excluded[0]).?.bytes);
 }

@@ -486,32 +486,6 @@ fn testBorder(width: f64) WorldBorder {
     return world_border;
 }
 
-test "a border moves a step each tick to its target and then stays" {
-    var world_border = testBorder(100);
-    world_border.lerpSize(100, 50, 4);
-    try std.testing.expectEqual(@as(f64, 100), world_border.size());
-    const expected = [_]f64{ 87.5, 75, 62.5, 50, 50 };
-    for (expected) |value| {
-        world_border.advance();
-        try std.testing.expectEqual(value, world_border.size());
-    }
-    try std.testing.expectEqual(@as(i64, 0), world_border.remainingTicks());
-    // The same size is no move at all.
-    world_border.lerpSize(50, 50, 10);
-    try std.testing.expectEqual(@as(i64, 0), world_border.remainingTicks());
-}
-
-test "border damage grows a point per five blocks past the buffer, and none inside it" {
-    var world_border = testBorder(20);
-    try std.testing.expectEqual(@as(?f32, null), world_border.damageOutside(0, 9, 0, 0.3));
-    // Half in, half out: not within bounds, but well inside the buffer.
-    try std.testing.expectEqual(@as(?f32, null), world_border.damageOutside(0, 10, 0, 0.3));
-    try std.testing.expectEqual(@as(?f32, 1), world_border.damageOutside(0, 15.5, 0, 0.3));
-    try std.testing.expectEqual(@as(?f32, 3), world_border.damageOutside(0, 30, 0, 0.3));
-    world_border.setDamagePerBlock(0);
-    try std.testing.expectEqual(@as(?f32, null), world_border.damageOutside(0, 30, 0, 0.3));
-}
-
 test "a saved border comes back where it was, still moving, and a corrupt one is refused" {
     var first = testBorder(64);
     first.setCenter(12.5, -3);

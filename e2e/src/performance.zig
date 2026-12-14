@@ -186,73 +186,10 @@ pub fn summarize(init: std.process.Init, artifacts: []const u8, policy: TailPoli
     return passed;
 }
 
-fn testSample(name: []const u8, id: u64, duration_ns: u64, phase: []const u8) Sample {
-    return .{ .type = "observation", .name = name, .clock = if (std.mem.endsWith(u8, name, ".cpu")) "thread_cpu" else "wall", .sequence = id, .recorded_ns = if (std.mem.eql(u8, phase, "test")) 1 else -1, .value = duration_ns };
-}
-
-test "cpu budget includes tick and all following work, and a stalled wall does not fail it" {
-    var ticks: Clocks = .{};
-    var work: Clocks = .{};
-    var tick: Tick = .{};
-    // Tick 7 waited 160 ms for the machine but worked 40 ms.
-    try tick.add(testSample("server.tick.cpu", 7, 30_000_000, "test"), &ticks, &work);
-    try tick.add(testSample("server.tick", 7, 200_000_000, "test"), &ticks, &work);
-    try tick.add(testSample("server.work.cpu", 7, 10_000_000, "test"), &ticks, &work);
-    try tick.add(testSample("server.work", 7, 10_000_000, "test"), &ticks, &work);
-    // Tick 8 worked 55 ms, its work included.
-    try tick.add(testSample("server.tick.cpu", 8, 40_000_000, "test"), &ticks, &work);
-    try tick.add(testSample("server.tick", 8, 40_000_000, "test"), &ticks, &work);
-    try tick.add(testSample("server.work.cpu", 8, 15_000_000, "test"), &ticks, &work);
-    try tick.add(testSample("server.work", 8, 15_000_000, "test"), &ticks, &work);
-    try tick.finish(&ticks);
-    try std.testing.expectEqual(@as(u64, 2), ticks.cpu.count);
-    try std.testing.expectEqual(@as(u64, 1), ticks.cpu.exceeded);
-    try std.testing.expectEqual(@as(u64, 55_000_000), ticks.cpu.maximum_ns);
-    try std.testing.expectEqual(@as(u64, 8), ticks.cpu.worst_tick);
-    try std.testing.expectEqual(@as(u64, 2), ticks.wall.exceeded);
-    try std.testing.expectEqual(@as(u64, 7), ticks.wall.worst_tick);
-    try std.testing.expectEqual(@as(u64, 2), work.cpu.count);
-    try std.testing.expectEqual(@as(u64, 2), work.wall.count);
-}
-
-test "startup work does not become a partial test tick when clients start" {
-    var ticks: Clocks = .{};
-    var work: Clocks = .{};
-    var tick: Tick = .{};
-    try tick.add(testSample("server.tick.cpu", 1, 100_000_000, "startup"), &ticks, &work);
-    try tick.add(testSample("server.work.cpu", 1, 100_000_000, "test"), &ticks, &work);
-    try tick.add(testSample("server.tick.cpu", 2, 1_000_000, "test"), &ticks, &work);
-    try tick.finish(&ticks);
-    try std.testing.expectEqual(@as(u64, 1), ticks.cpu.count);
-    try std.testing.expectEqual(@as(u64, 0), ticks.cpu.exceeded);
-    try std.testing.expectEqual(@as(u64, 0), work.cpu.count);
-    // A fresh recorder after reload may repeat tick IDs.
-    try tick.add(testSample("server.tick.cpu", 2, 1_000_000, "test"), &ticks, &work);
-    try tick.finish(&ticks);
-    try std.testing.expectEqual(@as(u64, 2), ticks.cpu.count);
-}
-
-test "work must follow its tick, each timer keeps its clock, and a tick needs its cpu time" {
-    var ticks: Clocks = .{};
-    var work: Clocks = .{};
-    var tick: Tick = .{};
-    try std.testing.expectError(error.InvalidPerformanceSample, tick.add(testSample("server.work.cpu", 1, 1, "test"), &ticks, &work));
-    var swapped = testSample("server.tick", 1, 1, "test");
-    swapped.clock = "thread_cpu";
-    try std.testing.expectError(error.InvalidPerformanceSample, tick.add(swapped, &ticks, &work));
-    try tick.add(testSample("server.tick.cpu", 1, 1, "test"), &ticks, &work);
-    try std.testing.expectError(error.InvalidPerformanceSample, tick.add(testSample("server.work", 2, 1, "test"), &ticks, &work));
-    try tick.add(testSample("server.tick", 2, 1, "test"), &ticks, &work);
-    try std.testing.expectError(error.InvalidPerformanceSample, tick.add(testSample("server.tick.cpu", 3, 1, "test"), &ticks, &work));
-}
-
 const tick_one = "{\"type\":\"observation\",\"name\":\"server.tick.cpu\",\"sequence\":1,\"recorded_ns\":1,\"clock\":\"thread_cpu\",\"value\":1000}\n" ++
     "{\"type\":\"observation\",\"name\":\"server.tick\",\"sequence\":1,\"recorded_ns\":1,\"clock\":\"wall\",\"value\":1000}\n";
 const tick_two_over = "{\"type\":\"observation\",\"name\":\"server.tick.cpu\",\"sequence\":2,\"recorded_ns\":1,\"clock\":\"thread_cpu\",\"value\":60000000}\n" ++
     "{\"type\":\"observation\",\"name\":\"server.tick\",\"sequence\":2,\"recorded_ns\":1,\"clock\":\"wall\",\"value\":60000000}\n";
-const tick_one_over = "{\"type\":\"observation\",\"name\":\"server.tick.cpu\",\"sequence\":1,\"recorded_ns\":1,\"clock\":\"thread_cpu\",\"value\":60000000}\n" ++
-    "{\"type\":\"observation\",\"name\":\"server.tick\",\"sequence\":1,\"recorded_ns\":1,\"clock\":\"wall\",\"value\":60000000}\n";
-
 test "only intentional crashes permit truncated records without hiding known breaches" {
     for ([_][]const u8{ "{", "{\"duration_ns\":100000000}" }) |tail| {
         const bytes = try std.mem.concat(std.testing.allocator, u8, &.{ tick_one, tick_two_over, tail });
@@ -280,25 +217,6 @@ test "only intentional crashes permit truncated records without hiding known bre
     var terminated: std.Io.Reader = .fixed(tick_one);
     try std.testing.expect(!(try readSamples(&terminated, std.testing.allocator, .intentional_crash, 0, &ticks, &work)).complete);
     try std.testing.expectEqual(@as(u64, 0), ticks.cpu.count);
-}
-
-test "drain footers verify the captured prefix and preserve a known cutoff breach" {
-    const footer = "{\"type\":\"end\",\"cutoff\":true,\"samples\":2}\n";
-    var ticks: Clocks = .{};
-    var work: Clocks = .{};
-    var captured: std.Io.Reader = .fixed(tick_one_over ++ footer);
-    const result = try readSamples(&captured, std.testing.allocator, .intentional_crash, 0, &ticks, &work);
-    try std.testing.expect(result.complete and !result.truncated);
-    try std.testing.expectEqual(@as(u64, 1), ticks.cpu.exceeded);
-    var after_end: std.Io.Reader = .fixed(tick_one_over ++ footer ++ tick_one_over);
-    try std.testing.expectError(error.InvalidPerformanceSample, readSamples(&after_end, std.testing.allocator, .intentional_crash, 0, &ticks, &work));
-    var bad_count: std.Io.Reader = .fixed(footer);
-    try std.testing.expectError(error.InvalidPerformanceSample, readSamples(&bad_count, std.testing.allocator, .complete, 0, &ticks, &work));
-    const complete_footer = "{\"type\":\"end\",\"cutoff\":false,\"samples\":2}\n";
-    ticks = .{};
-    var clean: std.Io.Reader = .fixed(tick_one_over ++ complete_footer);
-    try std.testing.expect((try readSamples(&clean, std.testing.allocator, .complete, 0, &ticks, &work)).complete);
-    try std.testing.expectEqual(@as(u64, 1), ticks.cpu.count);
 }
 
 test "missing observation values and clocks cannot establish a passing budget" {

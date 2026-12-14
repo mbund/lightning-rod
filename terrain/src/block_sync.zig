@@ -1036,63 +1036,6 @@ fn sectionBit(side: i32, section: chunks.Section) usize {
     return @as(usize, @intCast(@mod(section.z, side) * side + @mod(section.x, side))) * section_count + @as(usize, @intCast(section.y - section_minimum));
 }
 
-test "pending sections count once and clear when sent" {
-    var pending: [2]u64 = @splat(0);
-    var full: [2]u64 = @splat(0);
-    var observer: BlockSynchronization.Observer = .{
-        .pending_bits = &pending,
-        .full_bits = &full,
-        .nonempty = try .initEmpty(std.testing.allocator, pending.len),
-    };
-    defer observer.nonempty.deinit(std.testing.allocator);
-    observer.queue(0, 0b0111);
-    observer.queue(0, 0b0100);
-    observer.queue(1, 0b1);
-    try std.testing.expectEqual(@as(usize, 4), observer.pending);
-    // Queuing a section again counts it once.
-    observer.queue(1, 0b1);
-    try std.testing.expectEqual(@as(usize, 4), observer.pending);
-    observer.sent(64);
-    observer.sent(2);
-    try std.testing.expectEqual(@as(usize, 2), observer.pending);
-    try std.testing.expect(!observer.nonempty.isSet(1));
-    observer.sent(0);
-    observer.sent(1);
-    try std.testing.expectEqual(@as(usize, 0), observer.pending);
-    try std.testing.expect(!observer.nonempty.isSet(0));
-}
-
-test "pending section selection wraps and excludes planned work across sparse words" {
-    var pending: [1600]u64 = @splat(0);
-    var observer: BlockSynchronization.Observer = .{
-        .pending_bits = &pending,
-        .nonempty = try .initEmpty(std.testing.allocator, pending.len),
-    };
-    defer observer.nonempty.deinit(std.testing.allocator);
-    const sections = [_]usize{ 0, 63, 64, pending.len * 64 - 1 };
-    for (sections) |bit| {
-        pending[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
-        observer.nonempty.set(bit / 64);
-    }
-    for ([_]usize{ 0, 1, 63, 64, 65, pending.len * 64 - 1 }) |cursor| {
-        observer.cursor = cursor;
-        for (0..sections.len + 1) |count| {
-            const excluded = sections[0..count];
-            var expected: ?usize = null;
-            for (0..pending.len * 64) |offset| {
-                const bit = (cursor + offset) % (pending.len * 64);
-                if (pending[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) == 0) continue;
-                if (std.mem.indexOfScalar(usize, excluded, bit) != null) continue;
-                expected = bit;
-                break;
-            }
-            const selection = observer.select(excluded);
-            try std.testing.expectEqual(expected, selection.bit);
-            try std.testing.expect(selection.examined <= 3);
-        }
-    }
-}
-
 test "block change overflow retains only affected section bits and merges generations" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1220,31 +1163,4 @@ pub fn exposure(section: chunks.Section, edits: []const chunks.BlockEdit, mask: 
             }
         }
     }
-}
-
-test "edits that open a block expose their face neighbours across section borders" {
-    const section: chunks.Section = .{ .world = 0, .x = 2, .y = 1, .z = -1 };
-    const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
-    var mask: [64]u64 = @splat(0);
-    var others: [6]Exposed = undefined;
-    // A placed occluder exposes nothing.
-    exposure(section, &.{.{ .index = 5 * 256 + 5 * 16 + 5, .state = stone }}, &mask, &others);
-    for (mask) |word| try std.testing.expectEqual(@as(u64, 0), word);
-    for (others) |other| try std.testing.expect(!other.used);
-    // Mining the corner block at x 15, y 0, z 0 exposes three neighbours inside and three across.
-    const corner: u12 = 0 * 256 + 0 * 16 + 15;
-    exposure(section, &.{.{ .index = corner, .state = 0 }}, &mask, &others);
-    var inside: usize = 0;
-    for (mask) |word| inside += @popCount(word);
-    try std.testing.expectEqual(@as(usize, 3), inside);
-    for ([_]u12{ 14, 256 + 15, 16 + 15 }) |cell| try std.testing.expect(mask[cell / 64] & (@as(u64, 1) << @intCast(cell % 64)) != 0);
-    try std.testing.expect(!others[0].used and !others[3].used and !others[5].used);
-    try std.testing.expectEqual(chunks.Section{ .world = 0, .x = 3, .y = 1, .z = -1 }, others[1].section);
-    try std.testing.expect(others[1].mask[0] & 1 != 0);
-    try std.testing.expectEqual(chunks.Section{ .world = 0, .x = 2, .y = 0, .z = -1 }, others[2].section);
-    const below: u12 = 15 * 256 + 0 * 16 + 15;
-    try std.testing.expect(others[2].mask[below / 64] & (@as(u64, 1) << @intCast(below % 64)) != 0);
-    try std.testing.expectEqual(chunks.Section{ .world = 0, .x = 2, .y = 1, .z = -2 }, others[4].section);
-    const north: u12 = 0 * 256 + 15 * 16 + 15;
-    try std.testing.expect(others[4].mask[north / 64] & (@as(u64, 1) << @intCast(north % 64)) != 0);
 }

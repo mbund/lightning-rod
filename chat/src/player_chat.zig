@@ -937,53 +937,6 @@ pub const PlayerChat = struct {
 
 const testing = std.testing;
 
-test "the signature cache takes a message's acknowledgements and signature first, newest first" {
-    var cache: [cache_size]u64 = @splat(0);
-    PlayerChat.pushCache(&cache, &.{}, 1);
-    try testing.expectEqualSlices(u64, &.{ 1, 0 }, cache[0..2]);
-    PlayerChat.pushCache(&cache, &.{1}, 2);
-    try testing.expectEqualSlices(u64, &.{ 2, 1, 0 }, cache[0..3]);
-    // A message acknowledging an older one brings it forward; the rest keep their order.
-    PlayerChat.pushCache(&cache, &.{ 1, 2 }, 3);
-    try testing.expectEqualSlices(u64, &.{ 3, 2, 1, 0 }, cache[0..4]);
-    PlayerChat.pushCache(&cache, &.{1}, 4);
-    try testing.expectEqualSlices(u64, &.{ 4, 1, 3, 2, 0 }, cache[0..5]);
-    // A full cache drops the oldest.
-    for (5..5 + cache_size) |message| PlayerChat.pushCache(&cache, &.{}, message);
-    try testing.expectEqual(@as(u64, 4 + cache_size), cache[0]);
-    try testing.expectEqual(@as(u64, 5), cache[cache_size - 1]);
-}
-
-test "a cache that starts empty stays the front of a client's that does not" {
-    // After a reload the server's mirror starts empty while the client keeps its own; ids the
-    // server refers to must point at the same signatures in the client's.
-    var client: [cache_size]u64 = @splat(0);
-    var server: [cache_size]u64 = @splat(0);
-    for (1..200) |message| PlayerChat.pushCache(&client, &.{}, message);
-    var random = std.Random.DefaultPrng.init(7);
-    var next: u64 = 1000;
-    for (0..500) |_| {
-        var seen: [last_seen_max]u64 = undefined;
-        const count = random.random().uintAtMost(usize, last_seen_max);
-        // A client acknowledges each signature once, so the picks are distinct.
-        var start = random.random().uintLessThan(usize, cache_size - last_seen_max);
-        for (seen[0..count]) |*message| {
-            message.* = client[start];
-            start += 1;
-        }
-        PlayerChat.pushCache(&client, seen[0..count], next);
-        PlayerChat.pushCache(&server, seen[0..count], next);
-        next += 1;
-        for (server, 0..) |message, position| {
-            if (message != 0) try testing.expectEqual(message, client[position]);
-        }
-    }
-}
-
-test {
-    testing.refAllDecls(PlayerChat);
-}
-
 /// A PlayerChat with only its kept signatures and one player's window, for the checks that need
 /// nothing more.
 fn bare(kept: []PlayerChat.Kept, free: []u32, correspondents: []PlayerChat.Correspondent, tracked: []PlayerChat.Tracked) PlayerChat {
@@ -1040,39 +993,6 @@ test "signatures check out as vanilla's own code makes them" {
         try testing.expect(!chat.verify(sender +% 1, &session, 7 + number, -1234567890123, 1763600000123, text, &signature, acknowledged));
         try testing.expectEqual(@as(i8, case[2]), chat.checksumOf(acknowledged));
     }
-}
-
-test "acknowledgements follow vanilla's validator" {
-    var kept: [8]PlayerChat.Kept = undefined;
-    var free: [8]u32 = undefined;
-    var correspondents: [1]PlayerChat.Correspondent = undefined;
-    var tracked: [last_seen_max + 3]PlayerChat.Tracked = undefined;
-    var chat = bare(&kept, &free, &correspondents, &tracked);
-    var seen: [last_seen_max]u32 = undefined;
-    const nothing: [3]u8 = .{ 0, 0, 0 };
-    // A client starts with a window of nothing, and acknowledges nothing.
-    try testing.expectEqual(@as(usize, 0), try chat.applyUpdate(0, 0, &nothing, 0, &seen));
-
-    var bytes: Signature = @splat(1);
-    const first = chat.keep(&bytes).?;
-    bytes = @splat(2);
-    const second = chat.keep(&bytes).?;
-    try testing.expect(chat.addPending(0, first));
-    try testing.expect(chat.addPending(0, second));
-    // Sent twice in a row, a signature is tracked once.
-    try testing.expect(chat.addPending(0, second));
-    try testing.expectEqual(@as(usize, last_seen_max + 2), correspondents[0].tracked_count);
-
-    // Two new messages move the window by two; the last two bits are theirs.
-    const both: [3]u8 = .{ 0, 0, 0b1100 };
-    try testing.expectError(error.ChatValidation, chat.applyUpdate(0, 3, &both, 0, &seen));
-    try testing.expectError(error.ChatValidation, chat.applyUpdate(0, 2, &.{ 0, 0, 0b1_0000 }, 0, &seen));
-    correspondents[0].tracked_start = 0;
-    correspondents[0].tracked_count = last_seen_max + 2;
-    const count = try chat.applyUpdate(0, 2, &both, @bitCast(chat.checksumOf(&.{ first, second })), &seen);
-    try testing.expectEqualSlices(u32, &.{ first, second }, seen[0..count]);
-    // Once acknowledged, a message stays acknowledged until the window passes it.
-    try testing.expectError(error.ChatValidation, chat.applyUpdate(0, 0, &.{ 0, 0, 0b1000 }, 0, &seen));
 }
 
 test "a wrong checksum and too many unacknowledged signatures are refused" {

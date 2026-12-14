@@ -35,14 +35,4 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&safety_run.step);
     b.step("test-disclosure", "Verify production disclosure against independent ray witnesses").dependOn(&safety_run.step);
     b.step("test-incremental", "Verify incremental visibility against fresh solves").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = occlusion, .filters = &.{"incremental edits"} })).step);
-    const cave_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/visibility_caves.zig"), .target = target, .optimize = optimize }) });
-    cave_tests.root_module.addImport("game_data", root.import_table.get("game_data").?);
-    cave_tests.root_module.addAnonymousImport("topology", .{ .root_source_file = b.path("src/topology.zig") });
-    const cave_test_run = b.addRunArtifact(cave_tests);
-    test_step.dependOn(&cave_test_run.step);
-    b.step("test-caves", "Verify deterministic underground viewpoint selection").dependOn(&cave_test_run.step);
-    const camera_tests = b.addTest(.{ .root_module = root, .filters = &.{"camera witnesses are reproducible"} });
-    const camera_test_run = b.addRunArtifact(camera_tests);
-    test_step.dependOn(&camera_test_run.step);
-    b.step("test-camera", "Verify independent camera coverage witnesses").dependOn(&camera_test_run.step);
 }

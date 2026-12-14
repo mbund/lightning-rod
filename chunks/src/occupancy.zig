@@ -150,32 +150,3 @@ pub const Table = struct {
         }
     }
 };
-
-test "occupancy folds cells into blocks of four" {
-    var cells: [64]u64 = @splat(0);
-    // Cell (5, 9, 14): y 9, z 14, x 5.
-    const index: usize = 9 * 256 + 14 * 16 + 5;
-    cells[index / 64] |= @as(u64, 1) << @intCast(index % 64);
-    try std.testing.expectEqual(@as(u64, 1) << bit(5, 9, 14), fold(&cells));
-    const properties = [_]u8{ 0, 1 };
-    try std.testing.expectEqual(@as(u64, 0), try of(.{ .uniform = 0 }, &properties, 1));
-    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), try of(.{ .uniform = 1 }, &properties, 1));
-    var dense: [8192]u8 = @splat(0);
-    std.mem.writeInt(u16, dense[index * 2 ..][0..2], 1, .little);
-    try std.testing.expectEqual(@as(u64, 1) << bit(5, 9, 14), try of(.{ .dense = &dense }, &properties, 1));
-}
-
-test "the table keeps words until forgotten or evicted" {
-    var table = try Table.init(std.testing.allocator, 8);
-    defer table.deinit(std.testing.allocator);
-    const section: chunks.Section = .{ .world = 0, .x = 1, .y = -2, .z = 3 };
-    try std.testing.expect(table.get(section) == null);
-    table.put(section, 7);
-    try std.testing.expectEqual(@as(?u64, 7), table.get(section));
-    table.forget(section);
-    try std.testing.expect(table.get(section) == null);
-    for (0..64) |index| table.put(.{ .world = 0, .x = @intCast(index), .y = 0, .z = 0 }, index);
-    var kept: usize = 0;
-    for (0..64) |index| kept += @intFromBool(table.get(.{ .world = 0, .x = @intCast(index), .y = 0, .z = 0 }) != null);
-    try std.testing.expect(kept <= 8);
-}

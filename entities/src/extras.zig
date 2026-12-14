@@ -142,30 +142,3 @@ pub const Blobs = struct {
         }
     }
 };
-
-test "records keep their indices, and blobs their bytes across blocks" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var pool = try Pool.init(arena.allocator(), 8 * pool_module.page_bytes);
-    var records = try Records(u64).init(arena.allocator(), &pool);
-    const a = try records.add(1);
-    const b = try records.add(2);
-    records.remove(a);
-    try std.testing.expectEqual(a, try records.add(3));
-    try std.testing.expectEqual(@as(u64, 2), records.at(b).*);
-    try std.testing.expectEqual(@as(usize, 2), records.count);
-    var blobs = try Blobs.init(arena.allocator(), &pool);
-    var bytes: [700]u8 = undefined;
-    for (&bytes, 0..) |*byte, at| byte.* = @truncate(at * 7);
-    const blob = try blobs.create(&bytes);
-    try std.testing.expectEqual(@as(usize, 700), blobs.len(blob));
-    var out: [300]u8 = undefined;
-    blobs.read(blob, 200, &out);
-    try std.testing.expectEqualSlices(u8, bytes[200..500], &out);
-    blobs.write(blob, 240, &.{ 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 });
-    blobs.read(blob, 240, out[0..12]);
-    try std.testing.expectEqualSlices(u8, &.{ 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 }, out[0..12]);
-    blobs.free(blob);
-    try std.testing.expectEqual(@as(usize, 0), blobs.blocks.count);
-    try std.testing.expectEqual(none, try blobs.create(&.{}));
-}

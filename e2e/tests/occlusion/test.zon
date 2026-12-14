@@ -1,5 +1,5 @@
-.{ .client = "OcclusionFixture", .scenarios = .{ .{ .name = "occlusion-multi", .peers = .{ "alice", "bob" } }, .{
+.{ .client = "OcclusionFixture", .scenarios = .{.{
     .name = "occlusion-protocol-multi",
     .peers = .{ "alice", "bob" },
     .mixed_versions = true,
-} } }
+}} }

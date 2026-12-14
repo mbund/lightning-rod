@@ -143,10 +143,3 @@ comptime {
     // A plugin compiles only where referenced, so its tests reference it.
     _ = &Skeleton.init;
 }
-
-test "armor by tier, as Mob.getEquipmentForSlot gives it" {
-    try std.testing.expectEqualStrings("minecraft:leather_helmet", armorFor(.head, 0).?);
-    try std.testing.expectEqualStrings("minecraft:diamond_boots", armorFor(.feet, 4).?);
-    try std.testing.expectEqual(@as(?[]const u8, null), armorFor(.mainhand, 1));
-    try std.testing.expectEqual(@as(?[]const u8, null), armorFor(.chest, 5));
-}

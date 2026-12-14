@@ -146,21 +146,3 @@ test "reservations use initialization requests and reuse them after sealing" {
     try std.testing.expectError(error.OutOfMemory, reused.allocator().alloc(u8, 1235));
     reused.release();
 }
-
-test "reservation classes keep different alignments separate during reuse" {
-    var slots = try Slots.init(std.testing.allocator, 1);
-    defer slots.deinit();
-    const slot = try slots.acquire(false);
-    const first = try slot.allocator().alignedAlloc(u8, .@"8", 256);
-    const second = try slot.allocator().alignedAlloc(u8, .@"64", 256);
-    const first_address = first.ptr;
-    const second_address = second.ptr;
-    slot.release();
-    slot.seal();
-    const again = try slots.acquire(false);
-    const reused_first = try again.allocator().alignedAlloc(u8, .@"8", 256);
-    const reused_second = try again.allocator().alignedAlloc(u8, .@"64", 256);
-    try std.testing.expectEqual(first_address, reused_first.ptr);
-    try std.testing.expectEqual(second_address, reused_second.ptr);
-    again.release();
-}

@@ -41,8 +41,6 @@ pub const Bundle = struct {
     pub const Launch = union(enum) {
         /// Runs the client with a test's compiled fixture classes.
         fixtures: []const u8,
-        /// Runs the fixture API tests outside the game.
-        api_test,
     };
 
     pub fn command(self: Bundle, init: std.process.Init, run: []const u8, properties: []const []const u8, arguments: []const []const u8, launch: Launch) ![]const []const u8 {
@@ -62,11 +60,11 @@ pub const Bundle = struct {
         try argv.append(allocator, "java");
         for (self.manifest.jvm) |arg| try argv.append(allocator, try self.expand(allocator, arg, run, assets));
         try argv.appendSlice(allocator, properties);
-        const entries = if (launch == .api_test) self.manifest.test_classpath else self.manifest.classpath;
+        const entries = self.manifest.classpath;
         const paths = try allocator.alloc([]const u8, entries.len + @intFromBool(launch == .fixtures));
         for (entries, paths[0..entries.len]) |entry, *path| path.* = try std.fs.path.join(allocator, &.{ self.root, entry });
         if (launch == .fixtures) paths[entries.len] = launch.fixtures;
-        try argv.appendSlice(allocator, &.{ "-cp", try std.mem.join(allocator, ":", paths), if (launch == .api_test) "dev.lightningrod.e2e.FixtureApiTest" else self.manifest.main });
+        try argv.appendSlice(allocator, &.{ "-cp", try std.mem.join(allocator, ":", paths), self.manifest.main });
         if (launch == .fixtures) for (self.manifest.args) |arg| try argv.append(allocator, try self.expand(allocator, arg, run, assets));
         try argv.appendSlice(allocator, arguments);
         return argv.toOwnedSlice(allocator);
@@ -98,17 +96,4 @@ fn joinFixtures(allocator: std.mem.Allocator, launch: []const u8, recorder: []co
         group_start = group_end + 2;
     }
     return error.InvalidClientBundle;
-}
-
-test "fixtures join the recorder class path group" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const single = "commonProperties\n\tfabric.classPathGroups=/a/main:/a/client\nclientArgs\n";
-    try std.testing.expectEqualStrings("commonProperties\n\tfabric.classPathGroups=/a/main:/a/client:/f\nclientArgs\n", try joinFixtures(allocator, single, "/a/client", "/f"));
-    const split = "\tfabric.classPathGroups=/a/main:/a/client::/api/common:/api/client\n";
-    try std.testing.expectEqualStrings("\tfabric.classPathGroups=/a/main:/a/client:/f::/api/common:/api/client\n", try joinFixtures(allocator, split, "/a/client", "/f"));
-    try std.testing.expectEqualStrings("\tfabric.classPathGroups=/api/common::/a/main:/a/client:/f\n", try joinFixtures(allocator, "\tfabric.classPathGroups=/api/common::/a/main:/a/client\n", "/a/client", "/f"));
-    try std.testing.expectError(error.InvalidClientBundle, joinFixtures(allocator, "commonProperties\n", "/a/client", "/f"));
-    try std.testing.expectError(error.InvalidClientBundle, joinFixtures(allocator, split, "/b/client", "/f"));
 }

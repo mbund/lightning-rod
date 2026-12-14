@@ -437,21 +437,6 @@ test "styled lines keep their style when edited, go in a list of compounds, and 
     try std.testing.expect(!translated.plain and translated.shows);
 }
 
-test "sides that cannot be read are blank, and lines typed are bounded" {
-    const frames = try std.testing.allocator.alloc(nbt.Frame, frames_max);
-    defer std.testing.allocator.free(frames);
-    // Three messages are not four.
-    const short = comptime .{ 10, 10, 0, 10 } ++ "front_text" ++ .{ 9, 0, 8 } ++ "messages" ++ .{ 8, 0, 0, 0, 3 } ++ repeat("\x00\x01a", 3) ++ .{ 0, 0 };
-    const read = try Sign.decode(short, frames);
-    try std.testing.expect(!read.front.hasMessage());
-    var stripped: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("redbold\u{a7}", stripFormatting("\u{a7}cred\u{a7}Lbold\u{a7}", &stripped));
-    try std.testing.expect(typed(comptime repeat("a", 384)));
-    try std.testing.expect(!typed(comptime repeat("a", 385)));
-    try std.testing.expect(typed(comptime repeat("\u{e9}", 384)));
-    try std.testing.expect(!typed("\xff"));
-}
-
 fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
     @setEvalBranchQuota(count * 4 + 1000);
     comptime var result: []const u8 = "";

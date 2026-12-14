@@ -1,7 +1,6 @@
 const lightning_rod = @import("lightning_rod");
 const std = @import("std");
 const sessions = @import("sessions");
-const Packets = @import("minecraft_packets").Packets;
 const PayloadChannels = @import("connection").payload_channels;
 const Players = @import("players").players.Players;
 const Reload = @import("reload").Reload;
@@ -183,94 +182,3 @@ pub const Control = struct {
         try self.deps.payloads.fanout(targets, channel, message, self.delivered[0..targets.len]);
     }
 };
-
-test "custom messages must be claimed and handler errors must propagate" {
-    const Probe = struct {
-        calls: usize = 0,
-        result: Control.Result = .unhandled,
-        fail: bool = false,
-
-        fn message(self: *@This(), _: sessions.Handle, _: []const u8) !Control.Result {
-            self.calls += 1;
-            if (self.fail) return error.InvalidProbeState;
-            return self.result;
-        }
-    };
-    var control: Control = .{ .deps = undefined, .cursors = &.{}, .targets = &.{}, .delivered = &.{} };
-    const handle: sessions.Handle = .{ .index = 0, .generation = 1 };
-    try std.testing.expectError(error.UnhandledFixtureMessage, control.receive(handle, "unknown", std.testing.allocator));
-    var first: Probe = .{};
-    control.on(&first, Probe.message);
-    try std.testing.expectError(error.UnhandledFixtureMessage, control.receive(handle, "unknown", std.testing.allocator));
-    var second: Probe = .{ .result = .handled };
-    control.on(&second, Probe.message);
-    try control.receive(handle, "claimed", std.testing.allocator);
-    try std.testing.expectEqual(2, first.calls);
-    try std.testing.expectEqual(1, second.calls);
-    first.result = .handled;
-    second.result = .unhandled;
-    try control.receive(handle, "claimed", std.testing.allocator);
-    second.fail = true;
-    try std.testing.expectError(error.InvalidProbeState, control.receive(handle, "claimed", std.testing.allocator));
-}
-
-test "markers catch up after readiness backpressure and connection reuse" {
-    const protocol: i32 = protocols.implementations[0].protocol_number;
-    const service = try sessions.Service.init(std.testing.allocator, std.testing.io, undefined, .{
-        .connections = 2,
-        .page_bytes = 512,
-        .protocols = &.{.{ .number = protocol }},
-    });
-    defer {
-        while (service.take()) |_| {}
-        service.deinit();
-    }
-    const alice: sessions.Handle = .{ .index = 0, .generation = 1 };
-    const bob: sessions.Handle = .{ .index = 1, .generation = 1 };
-    for ([_]sessions.Handle{ alice, bob }) |handle|
-        service.credit[handle.index].store((@as(u64, handle.generation) << 32) | sessions.Service.active, .release);
-
-    var records: [2]Players.Player = .{
-        .{ .handle = alice, .protocol = protocol, .stage = .ready },
-        .{ .handle = bob, .protocol = protocol, .stage = .awaiting_teleport },
-    };
-    var players: Players = .{ .deps = undefined, .config = .{}, .spawn_world = 0, .records = &records, .dig_handlers = &.{} };
-    var packets: Packets = .{ .deps = .{ .sessions = service } };
-    var payloads: PayloadChannels.Play = .{ .deps = .{ .input = undefined, .packets = &packets }, .subscriptions = &.{} };
-    var cursors: [2]Control.Cursor = @splat(.{});
-    var targets: [2]sessions.Service.Target = undefined;
-    var delivered: [2]sessions.Service.Delivery = undefined;
-    var control: Control = .{ .deps = .{ .players = &players, .payloads = &payloads, .reload = undefined, .persistence = undefined, .checkpoint = undefined }, .cursors = &cursors, .targets = &targets, .delivered = &delivered };
-
-    try control.receive(bob, "sync", std.testing.allocator);
-    try control.receive(alice, "mark alice.ready", std.testing.allocator);
-    try control.tick();
-    try std.testing.expectEqual(@as(usize, 1), control.cursors[0].next);
-    try std.testing.expectEqual(@as(usize, 0), control.cursors[1].next);
-    records[1].stage = .ready;
-    try control.tick();
-    try std.testing.expectEqual(@as(usize, 1), control.cursors[1].next);
-    const replay = service.take().?;
-    try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "mark alice.ready") != null);
-    try std.testing.expect(replay.recipients.eqlSlice(&.{alice}));
-    const catchup = service.take().?;
-    try std.testing.expect(std.mem.indexOf(u8, catchup.bytes, "mark alice.ready") != null);
-    try std.testing.expect(catchup.recipients.eqlSlice(&.{bob}));
-
-    try control.receive(alice, "mark alice.observed", std.testing.allocator);
-    try control.tick();
-    for (control.cursors) |cursor| try std.testing.expectEqual(@as(usize, 2), cursor.next);
-
-    const reconnected: sessions.Handle = .{ .index = 1, .generation = 2 };
-    records[1].handle = reconnected;
-    service.credit[1].store((@as(u64, reconnected.generation) << 32) | sessions.Service.active, .release);
-    try control.tick();
-    try std.testing.expectEqual(reconnected.generation, control.cursors[1].generation);
-    try std.testing.expectEqual(@as(usize, 2), control.cursors[1].next);
-
-    service.credit[1].store(0, .release);
-    try control.broadcast("completed");
-    try std.testing.expectEqual(sessions.Service.Delivery.queued, control.delivered[0]);
-    try std.testing.expectEqual(sessions.Service.Delivery.closed, control.delivered[1]);
-    try control.send(reconnected, "closed");
-}

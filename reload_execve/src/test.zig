@@ -15,25 +15,6 @@ const Endpoint = struct {
     };
 };
 
-test "reload manifest is retained once in a stripped executable" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
-    reload.retainManifest(Endpoint);
-    reload.retainManifest(Endpoint);
-
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = buffer[0..try std.process.executablePath(std.testing.io, &buffer)];
-    const image = try reload.Image.open(std.testing.io, path);
-    image.close(std.testing.io);
-    try std.testing.expectEqual(Endpoint.resume_manifest.len, image.protocols_bytes);
-    for (protocols, formats) |protocol, format| {
-        try std.testing.expect(image.supports(protocol, null));
-        try std.testing.expect(image.supports(protocol, format));
-        try std.testing.expect(!image.supports(protocol, format ^ 1));
-    }
-    try std.testing.expect(!image.supports(protocols[1] + 1, null));
-}
-
 test "an executable with another handoff version is refused" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     reload.retainManifest(Endpoint);

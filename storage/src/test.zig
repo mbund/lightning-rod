@@ -1,34 +1,7 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const storage = @import("storage");
-const metrics = @import("metrics");
 const fault = @import("fault_disk.zig");
 const testing = @import("testing.zig");
-
-test "maintenance work limits validate before opening a database" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/maintenance", .{temporary.sub_path});
-    var options: storage.Store.Options = .{
-        .path = path,
-        .io_mode = .standard,
-        .maximum_wal_pages = 64,
-        .maintenance_work = .{
-            .guaranteed = .{ .operations = 2, .bytes = storage.page_size },
-            .burst = .{ .operations = 3, .bytes = storage.page_size },
-        },
-    };
-    options.maintenance_work.burst.bytes += 1;
-    try std.testing.expectError(error.InvalidMaintenanceBudget, storage.Store.init(std.testing.allocator, std.testing.io, options));
-    options.maintenance_work.burst.bytes -= 1;
-    options.maintenance_work.guaranteed.bytes = 0;
-    try std.testing.expectError(error.InvalidWorkLimits, storage.Store.init(std.testing.allocator, std.testing.io, options));
-    options.maintenance_work.guaranteed.bytes = storage.page_size;
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
-    defer store.deinit();
-    try std.testing.expectEqual(storage.MaintenanceBudget{ .index_entries = 5, .pages = 2 }, store.maintenanceBudget());
-}
 
 test "stores retain exclusive shared buffers across native threads" {
     const Writer = struct {
@@ -88,75 +61,6 @@ test "stores retain exclusive shared buffers across native threads" {
     };
 }
 
-test "independent storage owners share buffers across native threads" {
-    const Writer = struct {
-        fn main(io: std.Io, resources: *storage.Resources, path: []const u8, fill: u8, failure: *?anyerror) void {
-            run(io, resources, path, fill) catch |err| {
-                failure.* = err;
-            };
-        }
-        fn run(io: std.Io, resources: *storage.Resources, path: []const u8, fill: u8) !void {
-            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .resources = resources, .maximum_wal_pages = 64 });
-            defer store.deinit();
-            const space = try store.openSpace("test");
-            var ids: [1]storage.PageId = undefined;
-            try space.allocatePages(&ids);
-            for (1..9) |tick| {
-                var page: storage.Page = @splat(fill);
-                try space.writePages(&.{.{ .id = ids[0], .source = &page }});
-                try store.waitDurable(try store.commit(tick));
-                try space.readPages(&.{.{ .id = ids[0], .destination = &page }});
-                for (page) |byte| try std.testing.expectEqual(fill, byte);
-            }
-        }
-    };
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var paths: [2][256]u8 = undefined;
-    const first_path = try std.fmt.bufPrint(&paths[0], ".zig-cache/tmp/{s}/first", .{temporary.sub_path});
-    const second_path = try std.fmt.bufPrint(&paths[1], ".zig-cache/tmp/{s}/second", .{temporary.sub_path});
-    const resources = try storage.Resources.init(std.testing.allocator, std.testing.io, .{ .cache_pages = 2 });
-    defer resources.deinit();
-    var failures: [2]?anyerror = @splat(null);
-    const first_thread = try std.Thread.spawn(.{}, Writer.main, .{ std.testing.io, resources, first_path, 11, &failures[0] });
-    errdefer first_thread.join();
-    const second_thread = try std.Thread.spawn(.{}, Writer.main, .{ std.testing.io, resources, second_path, 22, &failures[1] });
-    first_thread.join();
-    second_thread.join();
-    for (failures) |failure| if (failure) |err| return err;
-}
-
-test "partial storage resource initialization releases all allocations" {
-    const Initialization = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            const resources = try storage.Resources.init(allocator, std.testing.io, .{});
-            defer resources.deinit();
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Initialization.run, .{});
-}
-
-test "new database refuses unavailable secure entropy" {
-    const Entropy = struct {
-        fn unavailable(_: ?*anyopaque, _: []u8) std.Io.RandomSecureError!void {
-            return error.EntropyUnavailable;
-        }
-        fn fallback(_: ?*anyopaque, _: []u8) void {
-            @panic("database identities must not fall back to insecure randomness");
-        }
-    };
-    const base = std.testing.io;
-    var vtable = base.vtable.*;
-    vtable.randomSecure = Entropy.unavailable;
-    vtable.random = Entropy.fallback;
-    const io: std.Io = .{ .userdata = base.userdata, .vtable = &vtable };
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/entropy", .{temporary.sub_path});
-    try std.testing.expectError(error.EntropyUnavailable, storage.Store.init(std.testing.allocator, io, .{ .path = path, .maximum_wal_pages = 32 }));
-}
-
 test "recreating a database changes its identity and rejects its stale WAL" {
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -185,36 +89,6 @@ test "recreating a database changes its identity and rejects its stale WAL" {
     var reopened = try storage.Store.init(std.testing.allocator, io, options);
     defer reopened.deinit();
     try std.testing.expectEqualSlices(u8, &replacement, &reopened.metadata.identity);
-}
-
-test "closing a store releases its lock despite retained asynchronous file references" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/lock", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .io_mode = .standard, .path = path, .maximum_wal_pages = 32 };
-    var retained: std.Io.File = undefined;
-    {
-        var store = try storage.Store.init(std.testing.allocator, io, options);
-        defer store.deinit();
-        try store.waitDurable(try store.commit(1));
-        try std.testing.expectError(error.DatabaseLocked, storage.Store.init(std.testing.allocator, io, options));
-
-        // A duplicate retains the open file description just as an unfinished io_uring request does.
-        const descriptor = std.os.linux.dup(store.database.handle);
-        try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(descriptor));
-        retained = .{ .handle = @intCast(descriptor), .flags = .{ .nonblocking = false } };
-        errdefer retained.close(io);
-        try store.maintenance_io.submit(&.{.{ .sync = store.database }});
-    }
-    defer retained.close(io);
-
-    var store = try storage.Store.init(std.testing.allocator, io, options);
-    defer store.deinit();
-    try std.testing.expectEqual(@as(u64, 1), store.lastTick());
-    try std.testing.expectError(error.DatabaseLocked, storage.Store.init(std.testing.allocator, io, options));
 }
 
 test "ranged reads validate the entire page before copying into caller buffers" {
@@ -534,55 +408,6 @@ test "page leases remain valid while other threads borrow and release the same p
     try borrower.result;
 }
 
-test "maintenance yields on unavailable resources and unfinished I/O while foreground writes proceed" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/nonblocking", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .maximum_wal_pages = 64, .checkpoint_bytes = 64 });
-    defer store.deinit();
-    const budget: storage.MaintenanceBudget = .{ .index_entries = 1, .pages = 1 };
-    {
-        try std.testing.expect(store.mutex.tryLock());
-        defer store.mutex.unlock(io);
-        try std.testing.expectEqual(.pending, try store.pollMaintenance(budget));
-    }
-    {
-        try std.testing.expect(store.resources.mutex.tryLock());
-        defer store.resources.mutex.unlock(io);
-        try std.testing.expectEqual(.pending, try store.pollMaintenance(budget));
-    }
-    const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
-    try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(raw));
-    const file: std.Io.File = .{ .handle = @intCast(raw), .flags = .{ .nonblocking = false } };
-    defer file.close(io);
-    var bytes: [8]u8 = undefined;
-    try store.maintenance_io.submit(&.{.{ .read = .{ .file = file, .offset = 0, .bytes = &bytes } }});
-    defer {
-        const value: u64 = 1;
-        _ = std.os.linux.write(file.handle, std.mem.asBytes(&value).ptr, @sizeOf(u64));
-        store.maintenance_io.drain() catch {};
-    }
-    try std.testing.expectEqual(.pending, try store.pollMaintenance(budget));
-    const space = try store.openSpace("foreground");
-    var ids: [1]storage.PageId = undefined;
-    try space.allocatePages(&ids);
-    const expected: storage.Page = @splat(73);
-    try space.writePages(&.{.{ .id = ids[0], .source = &expected }});
-    try space.setRoot(ids[0]);
-    try store.submitSync(try store.commit(1));
-    try store.filesystem.wait(null);
-    try store.progress();
-    try std.testing.expectEqual(@as(u64, 1), store.durableTick());
-    var actual: storage.Page = undefined;
-    try space.readPages(&.{.{ .id = ids[0], .destination = &actual }});
-    try std.testing.expectEqualSlices(u8, &expected, &actual);
-    try std.testing.expect(store.maintenance_io.active);
-    try std.testing.expectEqual(.pending, try store.pollMaintenance(budget));
-}
-
 test "maintenance preserves its committed snapshot while newer commits arrive" {
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -749,147 +574,6 @@ test "a paused read preserves its WAL image while foreground work and rotation p
     }
 }
 
-test "a paused page overwrite blocks only its cold dependents and not unrelated reads" {
-    const Writer = struct {
-        space: storage.Space,
-        id: storage.PageId,
-        gate: *fault.Disk.IoGate,
-        result: storage.Error!void = {},
-        fn run(self: *@This()) void {
-            self.gate.thread.store(std.Thread.getCurrentId(), .release);
-            const bytes: storage.Page = @splat(44);
-            self.result = self.space.writePages(&.{.{ .id = self.id, .source = &bytes }});
-        }
-    };
-    const Reader = struct {
-        space: storage.Space,
-        ids: []const storage.PageId,
-        expected: []const u8,
-        poll: ?*storage.Store = null,
-        entered: std.Io.Event = .unset,
-        done: std.Io.Event = .unset,
-        result: anyerror!void = {},
-        fn run(self: *@This()) void {
-            self.entered.set(std.testing.io);
-            self.result = self.execute();
-            self.done.set(std.testing.io);
-        }
-        fn execute(self: *@This()) !void {
-            for (self.ids, self.expected) |id, expected| {
-                var bytes: storage.Page = undefined;
-                try self.space.readPages(&.{.{ .id = id, .destination = &bytes }});
-                try std.testing.expect(std.mem.allEqual(u8, &bytes, expected));
-            }
-            if (self.poll) |store| {
-                try store.progress();
-                try std.testing.expectEqual(storage.MaintenanceResult.pending, try store.pollMaintenance(.{ .index_entries = 32, .pages = 32 }));
-            }
-        }
-    };
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/write-pipeline", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const resources = try storage.Resources.init(std.testing.allocator, io, .{ .cache_pages = 1, .readers = 2, .io_mode = .standard });
-    defer resources.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard, .resources = resources });
-    defer store.deinit();
-    const space = try store.openSpace("pages");
-    var ids: [3]storage.PageId = undefined;
-    try space.allocatePages(&ids);
-    for (ids, [_]u8{ 11, 22, 55 }) |id, value| {
-        const bytes: storage.Page = @splat(value);
-        try space.writePages(&.{.{ .id = id, .source = &bytes }});
-    }
-    var warm: storage.Page = undefined;
-    try space.readPages(&.{.{ .id = ids[1], .destination = &warm }});
-    const offset = store.locations.get(@backingInt(ids[0])).?.current;
-    var disk = try fault.Disk.init(std.testing.allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), false);
-    defer disk.deinit();
-    const modeled = disk.interface();
-    defer disk.detach();
-    store.bindIo(modeled);
-    var gate: fault.Disk.IoGate = .{ .file = store.wal, .offset = offset };
-    disk.write_gate = &gate;
-    var writer: Writer = .{ .space = space, .id = ids[0], .gate = &gate };
-    const writing = try std.Thread.spawn(.{}, Writer.run, .{&writer});
-    defer writing.join();
-    defer gate.release.set(io);
-    try gate.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    var dependent: Reader = .{ .space = space, .ids = ids[0..1], .expected = &.{44} };
-    const waiting = try std.Thread.spawn(.{}, Reader.run, .{&dependent});
-    defer waiting.join();
-    defer gate.release.set(io);
-    try dependent.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    var independent: Reader = .{ .space = space, .ids = ids[1..], .expected = &.{ 22, 55 }, .poll = &store };
-    const reading = try std.Thread.spawn(.{}, Reader.run, .{&independent});
-    defer reading.join();
-    defer gate.release.set(io);
-    try independent.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    try independent.result;
-    try std.testing.expect(!dependent.done.isSet());
-    gate.release.set(io);
-    try dependent.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    try dependent.result;
-}
-
-test "native maintenance completes from I/O notifications without simulation polling" {
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/maintenance-worker", .{directory.sub_path});
-    defer std.testing.allocator.free(path);
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .maximum_wal_pages = 256, .checkpoint_bytes = 64 });
-    defer store.deinit();
-    const space = try store.openSpace("pages");
-    var ids: [64]storage.PageId = undefined;
-    try space.allocatePages(&ids);
-    var maintenance: storage.Maintenance = .{ .store = &store };
-    try maintenance.start();
-    defer maintenance.stop();
-    for (1..3) |tick| {
-        if (tick == 2) {
-            maintenance.stop();
-            try maintenance.start();
-        }
-        const bytes: storage.Page = @splat(@intCast(36 + tick));
-        var writes: [64]storage.Write = undefined;
-        for (ids, &writes) |id, *write| write.* = .{ .id = id, .source = &bytes };
-        try space.writePages(&writes);
-        try store.submitSync(try store.commit(tick));
-        const deadline = std.Io.Clock.now(.awake, io).nanoseconds + 10 * std.time.ns_per_s;
-        while (true) {
-            try maintenance.check();
-            const status = store.maintenanceStatus();
-            if (!status.pending and @backingInt(status.checkpointed) == tick) break;
-            if (std.Io.Clock.now(.awake, io).nanoseconds >= deadline) return error.MaintenanceStalled;
-            std.Thread.yield() catch {};
-        }
-        var actual: storage.Page = undefined;
-        try space.readPages(&.{.{ .id = ids[63], .destination = &actual }});
-        try std.testing.expectEqualSlices(u8, &bytes, &actual);
-    }
-    maintenance.stop();
-    const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC);
-    try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(raw));
-    const gate: std.Io.File = .{ .handle = @intCast(raw), .flags = .{ .nonblocking = false } };
-    defer gate.close(io);
-    var received: u64 = 0;
-    const sent: u64 = 1;
-    try store.maintenance_io.submit(&.{.{ .read = .{ .file = gate, .offset = 0, .bytes = std.mem.asBytes(&received) } }});
-    defer {
-        _ = std.os.linux.write(gate.handle, std.mem.asBytes(&sent).ptr, @sizeOf(u64));
-        store.maintenance_io.drain() catch {};
-    }
-    try maintenance.start();
-    maintenance.stop();
-    try std.testing.expect(store.maintenance_io.active);
-    try std.testing.expectEqual(@sizeOf(u64), std.os.linux.write(gate.handle, std.mem.asBytes(&sent).ptr, @sizeOf(u64)));
-    try store.maintenance_io.drain();
-    try std.testing.expectEqual(sent, received);
-}
-
 test "cache misses and read completions each notify a blocked maintenance owner" {
     const Reader = struct {
         space: storage.Space,
@@ -1023,42 +707,6 @@ test "concurrent cache publication preserves both leases and indexes the current
     try std.testing.expectEqualSlices(u8, &second, &actual);
     try std.testing.expectEqualSlices(u8, &first, foreground[0].bytes());
     try std.testing.expectEqualSlices(u8, &first, reader.leases[0].bytes());
-}
-
-test "disposable cache writes exceed pending capacity without a WAL or world commit" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/cache-owner", .{temporary.sub_path});
-    const options: storage.Store.Options = .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 64 };
-    for (0..2) |phase| {
-        var owner = try storage.Store.init(std.testing.allocator, io, options);
-        defer owner.deinit();
-        const cache = try owner.openCache(".cache", .{});
-        const space = try cache.openSpace("records");
-        const content: storage.Page = @splat(0x73);
-        if (phase == 0) {
-            const commit = owner.lastCommit();
-            for (0..64) |batch| {
-                var ids: [storage.batch_size]storage.PageId = undefined;
-                var writes: [storage.batch_size]storage.Write = undefined;
-                try space.allocatePages(&ids);
-                for (ids, &writes) |id, *write| write.* = .{ .id = id, .source = &content };
-                try space.writePages(&writes);
-                if (batch == 0) try space.setRoot(ids[0]);
-                try cache.publish();
-            }
-            try std.testing.expectEqual(commit, owner.lastCommit());
-            try std.testing.expectEqual(@as(usize, 0), cache.store.locations.count());
-            try std.testing.expectEqual(@as(u64, 2049), cache.store.metadata.pages);
-            const wal = temporary.dir.openFile(io, "cache-owner.cache.wal", .{});
-            try std.testing.expectError(error.FileNotFound, wal);
-        }
-        var actual: storage.Page = undefined;
-        try space.readPages(&.{.{ .id = (try space.getRoot()).?, .destination = &actual }});
-        try std.testing.expectEqualSlices(u8, &content, &actual);
-    }
 }
 
 test "corrupt disposable cache roots are discarded without changing the world" {

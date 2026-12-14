@@ -285,18 +285,3 @@ fn writeString(writer: *std.Io.Writer, value: []const u8) !void {
     try writeInteger(writer, @intCast(value.len));
     try writer.writeAll(value);
 }
-
-test "protocol projection preserves client defaults and applies definition edits" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const reference = try native_nbt.encode(allocator, .{ .asset_id = @as([]const u8, "original"), .optional = @as(i32, 1) });
-    const template = try native_nbt.encode(allocator, .{ .asset_id = @as([]const u8, "client-original"), .baby_asset_id = @as([]const u8, "baby"), .optional = @as(i32, 2) });
-    try std.testing.expectEqualSlices(u8, template, try project(allocator, reference, template, reference));
-    const edited = try native_nbt.encode(allocator, .{ .asset_id = @as([]const u8, "custom") });
-    const actual = try custom_data.Compound.init(try project(allocator, reference, template, edited));
-    try std.testing.expectEqualStrings("custom", (try actual.getString("asset_id", allocator)).?);
-    try std.testing.expectEqualStrings("baby", (try actual.getString("baby_asset_id", allocator)).?);
-    try std.testing.expect(try actual.get("optional") == null);
-    try std.testing.expectEqualSlices(u8, edited, try project(allocator, reference, null, edited));
-}

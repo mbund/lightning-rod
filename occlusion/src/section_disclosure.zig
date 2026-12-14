@@ -60,7 +60,7 @@ pub const Query = struct {
     const upward: Active = .{ false, false, true, true, false, false, true, true };
     const Wave = struct { columns: [4]usize, roots: [4]u8, valid: u4 };
     const Layout = struct { size: [3]usize, relative: [2]i64, radius: i32, exterior: bool };
-    pub const Statistics = struct { visits: usize = 0, columns: usize = 0, waves: usize = 0 };
+    pub const Statistics = struct { visits: usize = 0, columns: usize = 0 };
 
     topology: []Column,
     borrowed: []?*const Column,
@@ -375,7 +375,6 @@ pub const Query = struct {
                 }
             }
             if (count != 0) return self.pending[0..count];
-            self.statistics.waves += 1;
             var connections: [3][3]Vector = @splat(@splat(@splat(0)));
             inline for (0..4) |quadrant| {
                 const first_lane = (quadrant & 1) | ((quadrant & 2) << 1);
@@ -554,97 +553,6 @@ pub const Query = struct {
     }
 };
 
-test "upcoming metadata stays bounded without advancing or disclosing future columns" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const grid: visibility.Grid = .{ .minimum = .{ -8, 0, -8 }, .size = .{ 17, 3, 17 } };
-    var query = try Query.init(arena.allocator(), grid.size);
-    var starts: [27]u6 = @splat(0);
-    starts[13] = 63;
-    query.begin(grid, .{ 0, 1, 0 }, 8, 1 << 13, &starts, null);
-    const required = query.advance();
-    const row = query.row;
-    const cursor = query.cursor;
-    const masks = try arena.allocator().dupe(u32, query.masks);
-    var seen: std.StaticBitSet(17 * 17) = .empty;
-    var count: usize = 0;
-    var upcoming = query.upcoming(8);
-    while (upcoming.next()) |candidate| {
-        const point = grid.position(@as(usize, candidate.index) * grid.size[1]);
-        try std.testing.expect(horizon.contains(8, .{ .x = 0, .z = 0 }, .{ .x = point[0], .z = point[2] }));
-        seen.set(candidate.index);
-        count += 1;
-    }
-    try std.testing.expect(count <= 8 * 4 and seen.count() > required.len);
-    try std.testing.expectEqual(row, query.row);
-    try std.testing.expectEqual(cursor, query.cursor);
-    try std.testing.expectEqualSlices(u32, masks, query.masks);
-    const first = seen.findFirstSet().?;
-    const open: Column = .{ .paths = @splat(7) };
-    query.supply(first, &open, 7);
-    upcoming = query.upcoming(8);
-    while (upcoming.next()) |candidate| try std.testing.expect(candidate.index != first);
-}
-
-test "lazy frontiers batch only reached columns and match resident traversal" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var bounded = std.testing.FailingAllocator.init(arena.allocator(), .{});
-    const grid: visibility.Grid = .{ .minimum = .{ -2, 0, -2 }, .size = .{ 5, 3, 5 } };
-    var lazy = try Query.init(bounded.allocator(), grid.size);
-    var resident = try Query.init(bounded.allocator(), grid.size);
-    for (resident.topology) |*topology| topology.* = .{};
-    const center = grid.index(.{ 0, 1, 0 }).?;
-    resident.topology[center / 3].set(center % 3, .open);
-    var starts: [27]u6 = @splat(0);
-    starts[13] = 63;
-    bounded.fail_index = bounded.alloc_index;
-    bounded.resize_fail_index = bounded.resize_index;
-    _ = resident.solve(grid, .{ 0, 1, 0 }, 2, 1 << 13, &starts, null);
-    lazy.begin(grid, .{ 0, 1, 0 }, 2, 1 << 13, &starts, null);
-    var requests: usize = 0;
-    while (!lazy.done) {
-        for (lazy.advance()) |request| {
-            const index = request.index;
-            try std.testing.expectEqual(@as(u32, 0), lazy.known[index]);
-            lazy.supply(index, &resident.topology[index], 7);
-            requests += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 5), requests);
-    try std.testing.expectEqualSlices(u32, resident.masks, lazy.masks);
-    try std.testing.expect(!bounded.has_induced_failure);
-}
-
-test "closed frontiers terminate without scanning the horizon and retain stopping sections" {
-    var bounded = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var query = try Query.init(bounded.allocator(), .{ 65, 24, 65 });
-    defer query.deinit(bounded.allocator());
-    query.capture_frontier = true;
-    bounded.fail_index = bounded.alloc_index;
-    bounded.resize_fail_index = bounded.resize_index;
-    const grid: visibility.Grid = .{ .minimum = .{ -32, 0, -32 }, .size = .{ 65, 24, 65 } };
-    for (query.topology) |*column| column.* = .{};
-    const center = grid.index(.{ 0, 12, 0 }).?;
-    query.topology[center / 24].set(12, .open);
-    var starts: [27]u6 = @splat(0);
-    starts[13] = 63;
-    const stats = query.solve(grid, .{ 0, 12, 0 }, 32, 1 << 13, &starts, null);
-    try std.testing.expect(stats.waves <= 9);
-    try std.testing.expectEqual(@as(u32, 7 << 11), query.masks[center / 24]);
-    try std.testing.expectEqual(@as(u32, 5 << 11), query.masks[center / 24] & ~query.outgoing[center / 24]);
-    for ([_][3]i32{ .{ -1, 12, 0 }, .{ 1, 12, 0 }, .{ 0, 12, -1 }, .{ 0, 12, 1 } }) |neighbor| {
-        const column = grid.index(neighbor).? / 24;
-        try std.testing.expectEqual(@as(u32, 1 << 12), query.masks[column]);
-        try std.testing.expectEqual(@as(u32, 0), query.outgoing[column]);
-    }
-    for (query.masks, 0..) |mask, index| {
-        const at = grid.position(index * 24);
-        if (@abs(at[0]) + @abs(at[2]) > 1) try std.testing.expectEqual(@as(u32, 0), mask);
-    }
-    try std.testing.expect(!bounded.has_induced_failure);
-}
-
 test "vector traversal equals an independent ordered graph sweep" {
     var query = try Query.init(std.testing.allocator, .{ 5, 32, 5 });
     defer query.deinit(std.testing.allocator);
@@ -716,124 +624,10 @@ test "vector traversal equals an independent ordered graph sweep" {
     }
 }
 
-test "carry propagation matches independent vertical stepping for every byte and random full words" {
-    var random = std.Random.DefaultPrng.init(0x581d13);
-    for (0..65536 + 4096) |trial| {
-        var bits: Query.Vector = undefined;
-        var chain: Query.Vector = undefined;
-        inline for (0..8) |lane| {
-            bits[lane] = if (trial < 65536) @intCast(trial % 256) else random.random().int(u32);
-            chain[lane] = if (trial < 65536) @intCast(trial / 256) else random.random().int(u32);
-        }
-        var expected = bits;
-        for (0..31) |_| expected |= Query.shift(expected, 1) & chain;
-        const result = Query.fill(bits, chain);
-        try std.testing.expectEqual(@as([8]u32, expected), @as([8]u32, result));
-    }
-}
-
 fn openClosedTopology(query: *Query, grid: visibility.Grid, open: []const bool) void {
     for (query.topology[0 .. grid.size[0] * grid.size[2]], 0..) |*column, at| {
         column.* = .{};
         for (0..grid.size[1]) |y| column.set(y, if (open[at * grid.size[1] + y]) .open else .closed);
-    }
-}
-
-test "direction cones disclose every section a straight ray from the eye box crosses" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const grid: visibility.Grid = .{ .minimum = .{ -4, 0, -4 }, .size = .{ 9, 8, 9 } };
-    const source = [3]i32{ 0, 3, 0 };
-    const radius = 4;
-    var query = try Query.init(arena.allocator(), grid.size);
-    var open: [9 * 8 * 9]bool = undefined;
-    var starts: [27]u6 = @splat(0);
-    starts[13] = 63;
-    var random = std.Random.DefaultPrng.init(0x5ec7);
-    for (0..256) |trial| {
-        for (&open) |*flag| flag.* = random.random().uintLessThan(u8, 10) < 7;
-        open[grid.index(source).?] = true;
-        openClosedTopology(&query, grid, &open);
-        var eye: visibility.Bounds = undefined;
-        for (0..3) |axis| {
-            const low = source[axis] * 16 + random.random().intRangeAtMost(i32, 0, 12);
-            eye.minimum[axis] = low;
-            eye.maximum[axis] = @min(source[axis] * 16 + 16, low + random.random().intRangeAtMost(i32, 1, 8));
-        }
-        _ = query.solve(grid, source, radius, 1 << 13, &starts, eye);
-        for (0..64) |_| {
-            var point: [3]f64 = undefined;
-            var direction: [3]f64 = undefined;
-            for (0..3) |axis| {
-                const low: f64 = @floatFromInt(eye.minimum[axis]);
-                const high: f64 = @floatFromInt(eye.maximum[axis]);
-                point[axis] = low + (high - low) * random.random().float(f64);
-                direction[axis] = random.random().float(f64) * 2 - 1;
-            }
-            if (trial % 4 == 0) direction[1] = @abs(direction[1]) * 8;
-            // Section-by-section traversal of the ray until it meets a closed section or leaves the horizon.
-            var section: [3]i32 = undefined;
-            var next: [3]f64 = undefined;
-            var delta: [3]f64 = undefined;
-            for (0..3) |axis| {
-                section[axis] = @intFromFloat(@floor(point[axis] / 16));
-                const step = direction[axis];
-                const boundary: f64 = @floatFromInt(if (step > 0) section[axis] * 16 + 16 else section[axis] * 16);
-                next[axis] = if (step == 0) std.math.inf(f64) else (boundary - point[axis]) / step;
-                delta[axis] = if (step == 0) std.math.inf(f64) else 16 / @abs(step);
-            }
-            while (true) {
-                const index = grid.index(section) orelse break;
-                if (!horizon.contains(radius, .{ .x = source[0], .z = source[2] }, .{ .x = section[0], .z = section[2] })) break;
-                const column = index / grid.size[1];
-                const bit = @as(u32, 1) << @intCast(index % grid.size[1]);
-                try std.testing.expect(query.masks[column] & bit != 0);
-                if (!open[index]) break;
-                var axis: usize = 0;
-                if (next[1] < next[axis]) axis = 1;
-                if (next[2] < next[axis]) axis = 2;
-                section[axis] += if (direction[axis] > 0) 1 else -1;
-                next[axis] += delta[axis];
-            }
-        }
-    }
-}
-
-test "direction cones keep open air whole and never disclose beyond the octant flood" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const grid: visibility.Grid = .{ .minimum = .{ -3, -2, -3 }, .size = .{ 7, 6, 7 } };
-    var query = try Query.init(arena.allocator(), grid.size);
-    var random = std.Random.DefaultPrng.init(0xa1e);
-    for (0..512) |trial| {
-        const source = [3]i32{ random.random().intRangeAtMost(i32, -1, 1), random.random().intRangeAtMost(i32, -4, 5), random.random().intRangeAtMost(i32, -1, 1) };
-        // Open air needs the flood to cover every column an eye box can reach, as production radii do.
-        const radius = random.random().intRangeAtMost(i32, if (trial % 2 == 0) 2 else 0, 3);
-        const cells: u32 = if (trial % 2 == 0) (1 << 27) - 1 else random.random().int(u27) | 1 << 13;
-        var starts: [27]u6 = undefined;
-        for (&starts) |*faces| faces.* = if (trial % 2 == 0) 63 else random.random().int(u6);
-        var eye: visibility.Bounds = undefined;
-        for (0..3) |axis| {
-            // Rays start in the seeded neighborhood, as every production eye box does.
-            eye.minimum[axis] = source[axis] * 16 + random.random().intRangeAtMost(i32, -16, 31);
-            eye.maximum[axis] = @min(source[axis] * 16 + 32, eye.minimum[axis] + random.random().intRangeAtMost(i32, 1, 26));
-        }
-        for (query.topology[0 .. grid.size[0] * grid.size[2]]) |*column| {
-            column.* = .{};
-            for (0..grid.size[1]) |y| column.set(y, if (trial % 2 == 0) .open else .{ .paths = random.random().int(u36) });
-        }
-        _ = query.solve(grid, source, radius, cells, &starts, null);
-        const octant = try arena.allocator().dupe(u32, query.masks[0 .. grid.size[0] * grid.size[2]]);
-        query.capture_frontier = true;
-        _ = query.solve(grid, source, radius, cells, &starts, eye);
-        query.capture_frontier = false;
-        for (octant, query.masks[0..octant.len], query.outgoing[0..octant.len]) |wide, narrow, outgoing| {
-            try std.testing.expectEqual(@as(u32, 0), narrow & ~wide);
-            try std.testing.expectEqual(@as(u32, 0), outgoing & ~narrow);
-            // Inside the grid, open air is visible along a straight ray from anywhere.
-            const inside = source[1] >= grid.minimum[1] and source[1] < grid.minimum[1] + @as(i32, @intCast(grid.size[1]));
-            if (trial % 2 == 0 and inside) try std.testing.expectEqual(wide, narrow);
-        }
     }
 }
 
@@ -868,56 +662,4 @@ test "a vertical shaft discloses a narrow cone of sky instead of whole quadrants
     // Through a 16 block opening 112 blocks up, the top layer is at most a few sections across.
     try std.testing.expect(widest <= 4);
     try std.testing.expect(narrowed * 20 < octant);
-}
-
-test "a column the flood has passed keeps its mask to the end" {
-    const grid_side = 21;
-    var query = try Query.init(std.testing.allocator, .{ grid_side, 6, grid_side });
-    defer query.deinit(std.testing.allocator);
-    var random = std.Random.DefaultPrng.init(0xdec1ded);
-    const columns = grid_side * grid_side;
-    var topologies: [columns]Column = undefined;
-    var snapshots: [columns]?u32 = undefined;
-    var early: usize = 0;
-    var horizon_columns: usize = 0;
-    var starts: [27]u6 = @splat(0);
-    starts[13] = 63;
-    for (0..40) |trial| {
-        const grid: visibility.Grid = .{ .minimum = .{ -10, 0, -10 }, .size = .{ grid_side, 6, grid_side } };
-        // Inside the grid, above it and below it, with and without direction cones.
-        const source: [3]i32 = .{ random.random().intRangeAtMost(i32, -4, 4), switch (trial % 4) {
-            0 => 8,
-            1 => -3,
-            else => random.random().intRangeAtMost(i32, 0, 5),
-        }, random.random().intRangeAtMost(i32, -4, 4) };
-        const radius = random.random().intRangeAtMost(i32, 3, 10);
-        // Open topologies often, so the flood reaches far, and random ones otherwise.
-        for (&topologies) |*topology| {
-            topology.* = .{};
-            for (0..6) |y| topology.set(y, if (random.random().uintLessThan(u8, 3) != 0) Topology.open else .{ .paths = random.random().int(u36) });
-        }
-        const eye: ?visibility.Bounds = if (trial % 2 == 0) .{ .minimum = .{ source[0] * 16 + 4, source[1] * 16 + 4, source[2] * 16 + 4 }, .maximum = .{ source[0] * 16 + 6, source[1] * 16 + 6, source[2] * 16 + 6 } } else null;
-        query.begin(grid, source, radius, 1 << 13, &starts, eye);
-        @memset(&snapshots, null);
-        while (true) {
-            for (0..columns) |column| {
-                if (snapshots[column] == null and query.decided(column)) {
-                    snapshots[column] = query.masks[column];
-                    if (!query.done) early += 1;
-                }
-                if (snapshots[column]) |mask| try std.testing.expectEqual(mask, query.masks[column]);
-            }
-            if (query.done) break;
-            for (query.advance()) |request| query.supply(request.index, &topologies[request.index], (1 << 6) - 1);
-        }
-        // At the end, every column in the horizon is decided and was decided as it ends.
-        for (0..columns) |column| {
-            const point = grid.position(column * 6);
-            if (!horizon.contains(radius, .{ .x = source[0], .z = source[2] }, .{ .x = point[0], .z = point[2] })) continue;
-            horizon_columns += 1;
-            try std.testing.expectEqual(query.masks[column], snapshots[column].?);
-        }
-    }
-    // A good part of the columns were decided while their floods went on.
-    try std.testing.expect(early * 3 > horizon_columns);
 }

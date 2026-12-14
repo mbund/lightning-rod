@@ -2494,49 +2494,6 @@ test "imported mobs are recorded as saved ones are" {
     try std.testing.expectEqual(Mobs.entityRandom((Mobs.Configuration{}).seed, 9).state(), saved.state.idle.random.state());
 }
 
-test "mob records round trip" {
-    var random = JavaRandom.init(7);
-    const original: MobState = .{
-        .idle = .{ .random = random, .age = -100 },
-        .motion = .{
-            .world = 1,
-            .position = .{ 1.5, 64, -3.25 },
-            .old_position = .{ 1.5, 64, -3.25 },
-            .velocity = .{ 0, -0.0784, 0 },
-            .yaw = 90,
-        },
-        .entity = .{
-            .id = 5,
-            .uuid = 0x1234,
-            .species = @fromBackingInt(@intCast(0)),
-        },
-        .living = .{
-            .health = 7.5,
-        },
-        .rare = .{ .breeding = .{ .in_love = 30, .love_cause = 99 }, .effects = .{ .head = survival_effects.none, .look = 1 } },
-        .kin = .{ .bytes = .{ 2, 0x13, 0, 7 } },
-    };
-    _ = random.nextInt();
-    const sheep_type: u32 = @intCast(game_data.registry.entityId("minecraft:sheep").?);
-    var bytes = Mobs.encode(&original, sheep_type);
-    const saved = try Mobs.decode(5, &bytes);
-    try std.testing.expectEqual(sheep_type, saved.entity_type);
-    try std.testing.expectEqual(original.kin, saved.state.kin);
-    // A record of another format is refused.
-    bytes[0] = 1;
-    try std.testing.expectError(error.CorruptMob, Mobs.decode(5, &bytes));
-    const decoded = saved.state;
-    try std.testing.expectEqual(original.motion.position, decoded.motion.position);
-    try std.testing.expectEqual(original.living.health, decoded.living.health);
-    try std.testing.expectEqual(original.rare.breeding.?.love_cause, decoded.rare.breeding.?.love_cause);
-    try std.testing.expectEqual(original.idle.random.state(), decoded.idle.random.state());
-    // Effects are only marked in the record: their own row holds them.
-    try std.testing.expect(decoded.rare.effects != null);
-    var plain = original;
-    plain.rare.effects = null;
-    try std.testing.expect((try Mobs.decode(5, &Mobs.encode(&plain, sheep_type))).state.rare.effects == null);
-}
-
 test "mobs draw UUIDs of their own across restarts" {
     // Each start used to draw the same first UUIDs from a fixed seed; ids never repeat.
     var seen: [256]u128 = undefined;

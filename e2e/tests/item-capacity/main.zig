@@ -13,11 +13,11 @@ const inventories = @import("inventories");
 /// Items are never refused or lost, however little memory they have: every bound below is far
 /// smaller than what the test makes, so their states and bodies page through scratch files.
 pub fn main(init: std.process.Init) !void {
-    const args = try e2e.profile.arguments(init);
+    _ = try e2e.profile.arguments(init);
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
             lightning_rod.plugin.configured(Players, Players.Configuration{ .quick_moves_put_back = false, .render_distance = 2 }),
-            lightning_rod.plugin.configured(vanilla.PlayerStates, .{ .gamemode = if (std.mem.eql(u8, args.fixture, "creative")) .creative else .survival }),
+            lightning_rod.plugin.configured(vanilla.PlayerStates, .{ .gamemode = .survival }),
         }),
         lightning_rod.plugin.configured(Probe, .{}),
     });
@@ -115,7 +115,6 @@ const Probe = struct {
 
     fn message(self: *Probe, handle: sessions.Handle, text: []const u8) !e2e.Control.Result {
         const player = self.deps.players.records[handle.index];
-        const creative = self.deps.player_states.of(&player).gamemode == .creative;
         if (std.mem.eql(u8, text, "capacity_setup")) {
             if (self.phase != .waiting) return error.UnexpectedCapacityPhase;
             if (!try self.deps.menus.give(handle.index, "minecraft:bread", bread_count)) return error.SetupFailed;
@@ -133,21 +132,15 @@ const Probe = struct {
             try self.deps.control.send(handle, "capacity placed");
         } else if (std.mem.eql(u8, text, "capacity_check_drop")) {
             if (self.phase != .placed) return error.UnexpectedCapacityPhase;
-            // The whole stack dropped, and in creative four more: none refused.
+            // The whole stack dropped: none refused.
             const totals = try self.count();
-            const expected_bread: u32 = bread_count + if (creative) @as(u32, 4) else 0;
-            if (totals.bread != expected_bread) return error.DroppedBreadMissing;
+            if (totals.bread != bread_count) return error.DroppedBreadMissing;
             if (totals.alive < @as(usize, frozen_count) + 1) return error.DropCountWrong;
             if ((try self.deps.inventories.get(.{ .owner = player.uuid, .index = 36 })).stack != null) return error.DropNotApplied;
             try self.freeze();
             self.before_mining = totals.alive;
-            if (creative) {
-                self.phase = .verified;
-                try self.deps.control.send(handle, "capacity creative kept");
-            } else {
-                self.phase = .mining;
-                try self.deps.control.send(handle, "capacity drops kept");
-            }
+            self.phase = .mining;
+            try self.deps.control.send(handle, "capacity drops kept");
         } else if (std.mem.eql(u8, text, "capacity_close_setup")) {
             if (self.phase != .mined) return error.UnexpectedCapacityPhase;
             const stone = try self.deps.items.define("minecraft:stone");

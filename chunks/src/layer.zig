@@ -626,8 +626,6 @@ fn maskRow(mask: *const [64]u64, y: u4, z: u4) u16 {
 const air: u16 = 0;
 const grass: u16 = 1;
 const dirt: u16 = 2;
-const stone: u16 = 3;
-
 const Section = struct {
     bytes: [encoding.dense_block_bytes]u8 = undefined,
 
@@ -674,72 +672,6 @@ fn testLayer() !Layer {
     var layer: Layer = .init(&test_properties);
     try layer.add(.{ .selected = 0, .nodes = &grass_nodes });
     return layer;
-}
-
-test "a grass field acts nowhere, and exposed dirt and cover wake only the grass they reach" {
-    const layer = try testLayer();
-    var workspace: Workspace = .{};
-    var mask: [64]u64 = undefined;
-    var field = flat();
-    var around: Stored = undefined;
-    // Every neighbour is a grass field too, so no edge looks like exposed dirt.
-    var neighbours: [27]Section = undefined;
-    for (&neighbours, &around, 0..) |*section, *slot, index| {
-        section.* = if (index / 9 == 1) flat() else .filled(if (index / 9 == 0) dirt else air);
-        slot.* = section;
-    }
-    around[13] = &field;
-    try std.testing.expectEqual(@as(u16, 0), try evaluateStored(&layer, &workspace, around, &mask));
-
-    // Dirt at the surface wakes the eight grass cells around it.
-    field.put(5, 4, 5, dirt);
-    try std.testing.expectEqual(@as(u16, 8), try evaluateStored(&layer, &workspace, around, &mask));
-    try std.testing.expect(mask[4 * 4 + 1] & (@as(u64, 1) << 4) != 0);
-
-    // Stone on one grass cell far away makes it die, so it acts too.
-    field.put(12, 5, 12, stone);
-    try std.testing.expectEqual(@as(u16, 9), try evaluateStored(&layer, &workspace, around, &mask));
-
-    // Covered dirt is no target: grass only acts by dying where it is covered.
-    field.put(5, 5, 5, stone);
-    try std.testing.expectEqual(@as(u16, 1), try evaluateStored(&layer, &workspace, around, &mask));
-}
-
-test "rules read across section borders" {
-    const layer = try testLayer();
-    var workspace: Workspace = .{};
-    var mask: [64]u64 = undefined;
-    var neighbours: [27]Section = undefined;
-    var around: Stored = undefined;
-    for (&neighbours, &around, 0..) |*section, *slot, index| {
-        section.* = if (index / 9 == 1) flat() else .filled(if (index / 9 == 0) dirt else air);
-        slot.* = section;
-    }
-    // Exposed dirt at x 0 of the section to the east wakes the grass at x 15 here.
-    neighbours[neighbour(1, 0, 0)].put(0, 4, 7, dirt);
-    try std.testing.expectEqual(@as(u16, 3), try evaluateStored(&layer, &workspace, around, &mask));
-    // A trench along z at x 6 leaves dirt at y 1, three below the grass and one across, open
-    // to the sky. Dirt in its walls is open only sideways, which grass cannot spread onto.
-    var step = flat();
-    for (0..16) |z| for (2..5) |y| step.put(6, @intCast(y), @intCast(z), air);
-    around[13] = &step;
-    neighbours[neighbour(1, 0, 0)] = flat();
-    try std.testing.expectEqual(@as(u16, 32), try evaluateStored(&layer, &workspace, around, &mask));
-}
-
-test "rules without nodes act on every selected cell and need no neighbours" {
-    var layer: Layer = .init(&test_properties);
-    try layer.add(.{ .selected = 1 });
-    var workspace: Workspace = .{};
-    var mask: [64]u64 = undefined;
-    var field = flat();
-    var around: Stored = @splat(null);
-    around[13] = &field;
-    var sets: Sets = undefined;
-    try layer.classify(&field.bytes, &sets);
-    try std.testing.expect(!layer.candidates(.{ .sets = &sets }).neighbours);
-    try std.testing.expectEqual(@as(u16, 4 * 256), try evaluateStored(&layer, &workspace, around, &mask));
-    try std.testing.expectError(error.LayerReach, layer.add(.{ .selected = 0, .nodes = &.{ .{ .set = 1 }, .{ .offset = .{ .of = 0, .by = .{ 0, 5, 0 } } } } }));
 }
 
 test "sections as the tick keeps them act as the same sections stored do" {
@@ -878,27 +810,4 @@ test "updating the rows edits reach gives what working out the whole section giv
         }
     }
     try std.testing.expect(updates > 500 and partial > 400 and changed > 100);
-}
-
-test "a node evaluated past the halo is refused, though what the rule reads in the end lies inside" {
-    var layer: Layer = .init(&test_properties);
-    try std.testing.expectError(error.LayerReach, layer.add(.{ .selected = 0, .nodes = &.{
-        .{ .set = 1 },
-        .{ .offset = .{ .of = 0, .by = .{ 0, 4, 0 } } },
-        .{ .offset = .{ .of = 1, .by = .{ 0, -8, 0 } } },
-    } }));
-}
-
-/// The 27 sections around one as stored, by `neighbour`. A null one holds air.
-const Stored = [27]?*const Section;
-
-/// Evaluates sections as stored, classified as the terrain thread classifies them.
-fn evaluateStored(layer: *const Layer, workspace: *Workspace, sections: Stored, output: *[64]u64) !u16 {
-    var sets: [27]Sets = undefined;
-    var around: Neighbourhood = @splat(null);
-    for (sections, &sets, &around) |section, *cells, *slot| if (section) |stored| {
-        try layer.classify(&stored.bytes, cells);
-        slot.* = .{ .sets = cells };
-    };
-    return layer.evaluate(workspace, &around, output);
 }

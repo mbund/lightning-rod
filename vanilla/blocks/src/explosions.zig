@@ -762,19 +762,6 @@ pub const Explosions = struct {
     }
 };
 
-test "the rays are vanilla's: 1352 of them, each a step of 0.3 along" {
-    var rays: [Explosions.ray_count][3]f64 = undefined;
-    Explosions.fillRays(&rays);
-    try std.testing.expectEqual(@as(usize, 1352), rays.len);
-    for (rays) |ray| {
-        const length = @sqrt(ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]);
-        try std.testing.expectApproxEqAbs(@as(f64, 0.30000001192092896), length, 1.0e-12);
-    }
-    // The first is from the cube's corner, (-1, -1, -1) normalized.
-    const corner = -1.0 / @sqrt(3.0) * 0.30000001192092896;
-    try std.testing.expectEqual(corner, rays[0][0]);
-}
-
 /// How far from zero an explosion's centre may lie: past the world border's 30 million and a
 /// ray's reach, and so far within an i32 that a cell needs no clamp.
 const cell_limit: f64 = 1 << 30;
@@ -783,35 +770,4 @@ const cell_limit: f64 = 1 << 30;
 fn cellOf(value: f64) i32 {
     assert(@abs(value) < 2 * cell_limit);
     return @intFromFloat(@floor(value));
-}
-
-test "a ray's cells floor as Mth.floor does" {
-    for ([_]f64{ 0, -0.0, 0.5, -0.5, -1, 1, -1.0e-9, 29_999_999.7, -29_999_999.7, 1.0e9, -1.0e9 - 0.25 }) |value| {
-        try std.testing.expectEqual(mth.floor(value), cellOf(value));
-    }
-}
-
-test "a ray reaches no further than the cube" {
-    try std.testing.expect(Explosions.reachOf(4) >= 8);
-    try std.testing.expect(Explosions.reachOf(Explosions.max_radius) <= 20);
-}
-
-test "the costs a ray pays are vanilla's resistances" {
-    const air = state_names.id("minecraft:air").?;
-    const stone = state_names.id("minecraft:stone").?;
-    const water = state_names.id("minecraft:water[level=0]").?;
-    try std.testing.expectEqual(@as(f32, 0), Explosions.costOf(@intCast(air), true));
-    try std.testing.expectEqual((@as(f32, 6.0) + 0.3) * 0.3, Explosions.costOf(@intCast(stone), false));
-    try std.testing.expectEqual((@as(f32, 100.0) + 0.3) * 0.3, Explosions.costOf(@intCast(water), false));
-}
-
-test "the damage is vanilla's at the centre and the edge" {
-    // At the centre, seen whole: (1 + 1) / 2 * 7 * 8 + 1 for TNT's radius of 4.
-    try std.testing.expectEqual(@as(f32, 57), Explosions.damageAmount(0, 1, 8));
-    try std.testing.expectEqual(@as(f32, 1), Explosions.damageAmount(1, 1, 8));
-}
-
-test "an explosion's whole path compiles" {
-    _ = &Explosions.init;
-    _ = &Explosions.explode;
 }

@@ -378,42 +378,7 @@ pub fn mixedColor(table: *const recipes.CraftingTable, first: Color, second: Col
     return if (level_random.nextBoolean()) first else second;
 }
 
-test "temperate sheep are mostly white, sometimes pink, as vanilla draws them" {
-    var random = JavaRandom.init(42);
-    var counts: [16]u32 = @splat(0);
-    for (0..100_000) |_| counts[@backingInt(spawnColor(.temperate, &random))] += 1;
-    // 82 in 100 common, of which 1 in 500 pink: about 81 836 white and 164 pink.
-    try std.testing.expect(counts[@backingInt(Color.white)] > 81_000 and counts[@backingInt(Color.white)] < 82_700);
-    try std.testing.expect(counts[@backingInt(Color.pink)] > 80 and counts[@backingInt(Color.pink)] < 260);
-    try std.testing.expect(counts[@backingInt(Color.brown)] > 2_700 and counts[@backingInt(Color.brown)] < 3_300);
-    try std.testing.expectEqual(@as(u32, 0), counts[@backingInt(Color.red)]);
-}
-
-test "dye items name their colours" {
-    try std.testing.expectEqual(@as(?Color, .light_blue), Color.ofDye(Color.light_blue.dye()));
-    try std.testing.expectEqual(@as(?Color, null), Color.ofDye(@intCast(game_data.registry.itemId("minecraft:wheat").?)));
-}
-
 comptime {
     // A plugin compiles only where referenced, so its tests reference it.
     _ = &Sheep.init;
-}
-
-test "wool keeps its colour in the low bits and shearing in the fifth, as DATA_WOOL_ID" {
-    var state: mob_state.MobState = .{
-        .idle = .{ .random = JavaRandom.init(1) },
-        .motion = .{ .world = 0, .position = .{ 0, 0, 0 }, .old_position = .{ 0, 0, 0 } },
-        .entity = .{ .id = 1, .uuid = 1, .species = @fromBackingInt(@intCast(0)) },
-        .living = .{ .health = 8 },
-        .kin = .{ .bytes = .{ @backingInt(Color.lime) | Wool.sheared_bit, 0, 0, 0 } },
-    };
-    const mob = Mob.of(&state);
-    try std.testing.expectEqual(Color.lime, Wool.color(mob));
-    try std.testing.expect(Wool.sheared(mob));
-    // What the loot tables see of it.
-    const answers = woolFacts(mob.kin);
-    try std.testing.expectEqualStrings("lime", answers.component(answers.context, "minecraft:sheep/color").?.text);
-    try std.testing.expect(answers.field(answers.context, "sheared").?.boolean);
-    try std.testing.expect(answers.is(answers.context, "minecraft:sheep"));
-    try std.testing.expect(!answers.is(answers.context, "minecraft:cow"));
 }

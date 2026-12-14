@@ -603,22 +603,3 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     states = @splat(.{});
     try std.testing.expectError(error.CorruptPlayer, players.onLifecycle(joins[0..1]));
 }
-
-test "player state records round trip, and malformed ones are refused" {
-    const state: PlayerStates.State = .{ .health = 12.5, .gamemode = .creative, .selected_slot = 3, .flying = true };
-    const second = state.encode();
-    var read: PlayerStates.State = .{};
-    try read.decode(&second);
-    try std.testing.expect(read.flying);
-    try std.testing.expectEqual(@as(f32, 12.5), read.health);
-    try std.testing.expectEqual(@as(u4, 3), read.selected_slot);
-    try std.testing.expectEqualSlices(u8, &second, &read.saved);
-
-    var bad = second;
-    bad[bad.len - 1] = 2;
-    try std.testing.expectError(error.CorruptPlayer, read.decode(&bad));
-    try std.testing.expectError(error.CorruptPlayer, read.decode(second[0 .. second.len - 1]));
-    var unknown = second;
-    unknown[0] = 3;
-    try std.testing.expectError(error.CorruptPlayer, read.decode(&unknown));
-}

@@ -22,10 +22,6 @@ const BlockBehaviours = @import("vanilla_blocks").block_behaviours.BlockBehaviou
 const Fire = @import("vanilla_blocks").fire.Fire;
 const ClientRegistries = @import("vanilla_content").client_registries.ClientRegistries;
 
-pub fn itemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds) !*ItemPhysics {
-    return itemPhysicsOver(allocator, blocks, terrain, dimensions, null);
-}
-
 /// Item physics over levels whose blocks act on bodies as vanilla's (`bodyBlocks`), registered
 /// before the first column comes in.
 pub fn actingItemPhysics(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds, client: *ClientRegistries, players: *Players) !*ItemPhysics {

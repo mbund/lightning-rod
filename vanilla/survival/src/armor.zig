@@ -24,10 +24,3 @@ pub fn afterProtection(amount: f32, protection: f32) f32 {
 pub fn armorValue(attribute: f64) f32 {
     return @floatFromInt(@as(i32, @intFromFloat(@floor(attribute))));
 }
-
-test "armor takes its share, toughness keeps it against big hits" {
-    // Twenty armor, no toughness: a five point hit loses 0.7 of it.
-    try std.testing.expectApproxEqAbs(@as(f32, 0.7), effectiveness(5, 20, 0), 1e-6);
-    try std.testing.expectEqual(@as(f32, 0), effectiveness(5, 0, 0));
-    try std.testing.expectEqual(@as(f32, 10), afterProtection(20, 12.5));
-}

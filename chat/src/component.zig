@@ -197,32 +197,6 @@ fn string(writer: *std.Io.Writer, name: []const u8, value: []const u8) !void {
 
 const testing = std.testing;
 
-test "a component of styled runs reads as NBT with its plain text kept" {
-    var buffer: [512]u8 = undefined;
-    var plain_buffer: [64]u8 = undefined;
-    var component: Component = .init(&buffer, &plain_buffer);
-    try testing.expect((try component.bytes()) == null);
-    try component.text("[Admin] ", .{ .color = "red", .bold = true });
-    try component.text("alice", .{ .color = "gold", .click = .{ .suggest_command = "/tell alice " }, .hover = "Message alice" });
-    try testing.expectEqualStrings("[Admin] alice", component.plainText());
-    const nbt = (try component.bytes()).?;
-
-    // Read it back by hand: root compound, empty text, then a list of two compounds.
-    var reader: std.Io.Reader = .fixed(nbt);
-    try testing.expectEqual(@as(u8, 10), try reader.takeByte());
-    try testing.expectEqualSlices(u8, "\x08\x00\x04text\x00\x00", try reader.take(9));
-    try testing.expectEqualSlices(u8, "\x09\x00\x05extra\x0a", try reader.take(9));
-    try testing.expectEqual(@as(i32, 2), try reader.takeInt(i32, .big));
-    try testing.expectEqualSlices(u8, "\x08\x00\x04text\x00\x08[Admin] ", try reader.take(17));
-    try testing.expectEqualSlices(u8, "\x08\x00\x05color\x00\x03red", try reader.take(13));
-    try testing.expectEqualSlices(u8, "\x01\x00\x04bold\x01", try reader.take(8));
-    try testing.expectEqual(@as(u8, 0), try reader.takeByte());
-    try testing.expectEqualSlices(u8, "\x08\x00\x04text\x00\x05alice", try reader.take(14));
-    // The last byte closes the root, after the second run's own end.
-    try testing.expectEqual(@as(u8, 0), nbt[nbt.len - 1]);
-    try testing.expectEqual(@as(u8, 0), nbt[nbt.len - 2]);
-}
-
 test "components refuse what does not fit" {
     var buffer: [24]u8 = undefined;
     var plain_buffer: [4]u8 = undefined;

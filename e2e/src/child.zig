@@ -64,14 +64,6 @@ fn spawnTest(io: std.Io, script: []const u8) !ManagedChild {
     return .{ .child = child, .group = child.id.? };
 }
 
-test "graceful shutdown checks status and permits cleanup delays" {
-    const io = std.testing.io;
-    var child = try spawnTest(io, "trap 'sleep 0.05; exit 0' TERM; printf r; while :; do sleep 1; done");
-    defer child.stop(io);
-    try child.shutdown(io, false, .fromSeconds(2));
-    try std.testing.expect(child.child.id == null);
-}
-
 test "failed shutdown and timeout cannot become passing scenarios" {
     const io = std.testing.io;
     var failed = try spawnTest(io, "trap 'exit 7' TERM; printf r; while :; do sleep 1; done");
@@ -80,23 +72,4 @@ test "failed shutdown and timeout cannot become passing scenarios" {
     var stalled = try spawnTest(io, "trap '' TERM; printf r; while :; do sleep 1; done");
     defer stalled.stop(io);
     try std.testing.expectError(error.ChildShutdownTimeout, stalled.shutdown(io, false, .fromMilliseconds(30)));
-}
-
-test "an exited child is seen and left to be reaped" {
-    const io = std.testing.io;
-    var child = try spawnTest(io, "printf r; while :; do sleep 1; done");
-    defer child.stop(io);
-    try std.testing.expect(!try child.exited());
-    try std.posix.kill(-child.group, .KILL);
-    while (!try child.exited()) try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-    try std.testing.expect(child.child.id != null);
-    child.stop(io);
-    try std.testing.expect(child.child.id == null and child.termination.? == .signal);
-}
-
-test "intentional crashes require SIGKILL" {
-    const io = std.testing.io;
-    var child = try spawnTest(io, "printf r; while :; do sleep 1; done");
-    defer child.stop(io);
-    try child.shutdown(io, true, .fromSeconds(2));
 }

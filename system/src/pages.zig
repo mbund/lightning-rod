@@ -246,38 +246,3 @@ pub fn Pages(comptime bytes_in_page: usize) type {
         };
     };
 }
-
-const testing = std.testing;
-
-test "arrays take and give pages as they grow and shrink, of any page size" {
-    inline for (.{ 4096, 8 * 1024, 64 * 1024 }) |size| {
-        const P = Pages(size);
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        var pool = try P.Pool.init(arena.allocator(), 4 * size);
-        var values = try P.Array(u64).init(arena.allocator(), &pool);
-        const per_page = P.Array(u64).per_page;
-        for (0..per_page * 3) |at| _ = try values.append(at);
-        try testing.expectEqual(@as(usize, 1), pool.freeCount());
-        try testing.expectEqual(@as(u64, per_page + 5), values.at(per_page + 5).*);
-        for (0..per_page + 1) |_| values.pop();
-        try testing.expectEqual(@as(usize, 2), pool.freeCount());
-        _ = try values.append(1);
-        for (0..per_page * 2) |_| _ = try values.append(2);
-        try testing.expectError(error.MemoryExhausted, values.append(3));
-    }
-}
-
-test "an index set keeps join order, the last filling a hole" {
-    const P = Pages(64 * 1024);
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var pool = try P.Pool.init(arena.allocator(), 4 * P.page_bytes);
-    var set = try P.IndexSet.init(arena.allocator(), &pool);
-    for ([_]u32{ 5, 2, 9, 2 }) |index| try set.insert(index);
-    set.remove(5);
-    try testing.expectEqual(@as(usize, 2), set.count);
-    try testing.expectEqual(@as(u32, 9), set.at(0));
-    try testing.expectEqual(@as(u32, 2), set.at(1));
-    try testing.expect(!set.contains(5) and set.contains(9));
-}

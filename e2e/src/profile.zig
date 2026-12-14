@@ -22,7 +22,6 @@ pub const Configuration = struct {
     plaintext: bool = false,
     compression_threshold: ?usize = 256,
     reload_executable: ?[]const u8 = null,
-    generation_workers: usize = 0,
 };
 
 pub const Arguments = struct { fixture: []const u8 = "", port: u16 = 0 };
@@ -69,7 +68,6 @@ pub fn run(init: std.process.Init, selections: anytype, config: Configuration) !
     const arguments_timer = try registry.timer(.{ .name = "bootstrap.arguments", .description = "Parse fixture command line arguments" });
     const protocols_timer = try registry.timer(.{ .name = "bootstrap.protocols", .description = "Initialize protocol tables and canonical registry translations" });
     const encryption_timer = try registry.timer(.{ .name = "bootstrap.encryption", .description = "Read and initialize the RSA private key" });
-    if (config.generation_workers > 64) return error.InvalidGenerationWorkers;
     const play_plugins = lightning_rod.plugin.insertAfter(selections, Reload, lightning_rod.plugin.configured(control.Control, .{}));
     const players_index = comptime lightning_rod.plugin.indexOfId(@TypeOf(selections), Players.id).?;
     const arguments_started = arguments_timer.start();
@@ -114,6 +112,6 @@ pub fn run(init: std.process.Init, selections: anytype, config: Configuration) !
         .metrics = .{ .capacity = 512, .parent = &registry },
         .reload = .{ .executable = config.reload_executable },
     };
-    if (comptime !execution.single_threaded) options.generation_workers = @max(1, config.generation_workers);
+    if (comptime !execution.single_threaded) options.generation_workers = 1;
     try Server.run(&memory, init, options, .{});
 }

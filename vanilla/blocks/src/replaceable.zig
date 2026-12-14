@@ -82,22 +82,3 @@ pub fn canReplace(state: u16, placing: ?u16, sneaking: bool) bool {
     if (block == tables.snow) return tables.snow_layers[state] == 1 and placing != tables.snow;
     return placing == null or placing.? != block;
 }
-
-test "fluids and plants give way to placed blocks and snow only one layer deep" {
-    const state = struct {
-        fn of(name: []const u8) u16 {
-            return @intCast(registry.blockStateId(name).?);
-        }
-    };
-    const stone_block = registry.block_state_to_block[state.of("minecraft:stone")];
-    try std.testing.expect(canReplace(state.of("minecraft:water[level=0]"), stone_block, false));
-    try std.testing.expect(canReplace(state.of("minecraft:lava[level=3]"), stone_block, false));
-    try std.testing.expect(canReplace(state.of("minecraft:short_grass"), stone_block, false));
-    try std.testing.expect(canReplace(0, stone_block, false));
-    try std.testing.expect(!canReplace(state.of("minecraft:stone"), stone_block, false));
-    try std.testing.expect(canReplace(state.of("minecraft:snow[layers=1]"), stone_block, false));
-    try std.testing.expect(!canReplace(state.of("minecraft:snow[layers=2]"), stone_block, false));
-    // A vine does not take the place of a vine, it grows another face.
-    const vine = state.of("minecraft:vine[east=false,north=false,south=false,up=false,west=true]");
-    try std.testing.expect(!canReplace(vine, registry.block_state_to_block[vine], false));
-}

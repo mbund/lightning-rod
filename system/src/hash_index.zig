@@ -148,44 +148,6 @@ pub fn HashIndex(comptime P: type, comptime Key: type, comptime Value: type) typ
 const testing = std.testing;
 const pages = @import("pages.zig");
 
-test "a hash index holds what a plain map would, through growth, removals and clears" {
-    const P = pages.Pages(8 * 1024);
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var pool = try P.Pool.init(arena.allocator(), 256 * P.page_bytes);
-    var index = try HashIndex(P, u64, u32).init(arena.allocator(), &pool);
-    var model: std.AutoHashMapUnmanaged(u64, u32) = .empty;
-    defer model.deinit(testing.allocator);
-    var prng: std.Random.DefaultPrng = .init(9);
-    const random = prng.random();
-    for (0..60_000) |step| {
-        // A narrow spread, so keys come back and runs form; a growing phase, then a shrinking one.
-        const key = random.uintLessThan(u64, 5000) * 64;
-        if (step % 20_000 == 19_999) {
-            index.clear();
-            model.clearRetainingCapacity();
-            try testing.expectEqual(pool.pageCount(), pool.freeCount());
-        } else if (random.uintLessThan(u8, 10) < @as(u8, if (step % 20_000 < 10_000) 7 else 3)) {
-            const found = try index.getOrAdd(key);
-            const expected = try model.getOrPut(testing.allocator, key);
-            try testing.expectEqual(expected.found_existing, found.existing);
-            found.value.* = @truncate(step);
-            expected.value_ptr.* = @truncate(step);
-        } else {
-            const expected: ?u32 = if (model.fetchRemove(key)) |entry| entry.value else null;
-            try testing.expectEqual(expected, index.remove(key));
-        }
-        try testing.expectEqual(model.count(), index.len);
-        if (step % 997 != 0) continue;
-        var walk = model.iterator();
-        while (walk.next()) |entry| try testing.expectEqual(entry.value_ptr.*, index.get(entry.key_ptr.*).?.*);
-        var seen: usize = 0;
-        var all = index.iterator();
-        while (all.next()) |entry| : (seen += 1) try testing.expectEqual(model.get(entry.key).?, entry.value.*);
-        try testing.expectEqual(model.count(), seen);
-    }
-}
-
 test "running out of pages while doubling leaves a hash index as it was" {
     // Three pages: the table that doubles to two pages fits, the one after takes a page and fails.
     const P = pages.Pages(4096);

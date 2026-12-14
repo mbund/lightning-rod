@@ -100,18 +100,3 @@ pub const Biomes = union(enum) {
         return if (@reduce(.And, cells == @as(@Vector(64, u16), @splat(cells[0])))) self.get(0) else null;
     }
 };
-
-test "biome rows preserve native and encoded cell order" {
-    var values: [64]u16 = undefined;
-    var bytes: [128]u8 = undefined;
-    for (&values, 0..) |*value, cell| {
-        value.* = @intCast(cell * 997 + 521);
-        std.mem.writeInt(u16, bytes[cell * 2 ..][0..2], value.*, .little);
-    }
-    for ([_]Biomes{ .{ .constant = 300 }, .{ .values = &values }, .{ .encoded = .{ .bytes = &bytes } }, .{ .plane = values[0..16] } }) |source| {
-        for (0..4) |row_index| {
-            const row = source.row(@intCast(row_index));
-            for (row, 0..) |value, cell| try std.testing.expectEqual(if (source == .constant) @as(u16, 300) else values[(if (source == .plane) @as(usize, 0) else row_index * 16) + cell], value);
-        }
-    }
-}

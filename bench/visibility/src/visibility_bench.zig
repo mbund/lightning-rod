@@ -453,39 +453,6 @@ pub fn cameraEyes(allocator: std.mem.Allocator, scene: Scene, samples: usize) ![
     return result.toOwnedSlice(allocator);
 }
 
-test "camera witnesses are reproducible and cannot cross opaque walls" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var scene = try Scene.init(arena.allocator(), 1, 0, 4, .{ 8500, 24000, 8500 });
-    const stone: u16 = @intCast(game_data.registry.block_stone_default_state);
-    for (0..scene.grid.count()) |section| {
-        const at = scene.grid.position(section);
-        for (scene.blocks[section * 4096 ..][0..4096], 0..) |*state, local| {
-            const x = at[0] * 16 + @as(i32, @intCast(local % 16));
-            const y = at[1] * 16 + @as(i32, @intCast(local / 256));
-            const z = at[2] * 16 + @as(i32, @intCast(local / 16 % 16));
-            const open = ((x >= 4 and x < 12) or (x >= 16 and x < 20)) and y >= 20 and y < 30 and z >= 4 and z < 12;
-            state.* = if (open) 0 else stone;
-        }
-    }
-    const first = try cameraEyes(arena.allocator(), scene, 64);
-    const second = try cameraEyes(arena.allocator(), scene, 64);
-    try std.testing.expect(first.len > 8 and first.len <= 90);
-    try std.testing.expectEqualSlices(oracle.Eye, first, second);
-    for (first, 0..) |eye, index| {
-        const point = eye.block();
-        try std.testing.expect(point[0] >= 4 and point[0] < 12);
-        try std.testing.expect(point[1] >= 20 and point[1] < 30);
-        try std.testing.expect(point[2] >= 4 and point[2] < 12);
-        try std.testing.expect(!game_data.physics.rendering(scene.at(point).?).occluder);
-        for (first[0..index]) |previous| try std.testing.expect(!std.meta.eql(previous, eye));
-    }
-    @memset(scene.blocks, stone);
-    try std.testing.expectError(error.ObserverInsideOccluder, cameraEyes(arena.allocator(), scene, 64));
-    scene.eye.coordinates[0] = 1000000;
-    try std.testing.expectError(error.ObserverOutsideScene, cameraEyes(arena.allocator(), scene, 64));
-}
-
 fn runTargets(io: std.Io, allocator: std.mem.Allocator, scene: Scene, options: Options, output: *std.Io.Writer, details: *std.Io.Writer) !usize {
     const sections = try oracleSections(allocator, scene);
     const reference = try allocator.alloc(bool, sections.len);

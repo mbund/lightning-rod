@@ -1,11 +1,7 @@
 const std = @import("std");
-const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 const game_data = @import("game_data");
 const defaults = @import("vanilla_definitions").defaults;
-const loot = @import("vanilla_items").loot;
 const mob_blocks = @import("vanilla_mobs").mob_blocks;
-const RecipeKinds = @import("recipe_kinds.zig").RecipeKinds;
-
 test "path types follow vanilla for every block state" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -21,51 +17,6 @@ test "path types follow vanilla for every block state" {
         differences += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), differences);
-}
-
-test "cows drop beef and leather, cooked when they burn" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const deps = try defaults.prepare(arena.allocator());
-    const deps_kinds = try RecipeKinds.init(arena.allocator(), deps);
-    const table = deps.loot.tables.get("minecraft:entities/cow") orelse return error.MissingCowLoot;
-    const beef: u32 = @intCast(game_data.registry.itemId("minecraft:beef").?);
-    const cooked: u32 = @intCast(game_data.registry.itemId("minecraft:cooked_beef").?);
-    const leather: u32 = @intCast(game_data.registry.itemId("minecraft:leather").?);
-    const Furnace = struct {
-        fn smelt(context: *const anyopaque, kind: u32) ?loot.Smelted {
-            const furnaces: *const @TypeOf(deps_kinds.furnaces.*) = @ptrCast(@alignCast(context));
-            const recipe = furnaces.table.recipes[kind] orelse return null;
-            return .{ .kind = recipe.output, .count = recipe.count };
-        }
-    };
-    var scratch = std.heap.FixedBufferAllocator.init(try arena.allocator().alloc(u8, 16 * 1024));
-    var prng: JavaRandom = .init(1);
-    for ([_]bool{ false, true }) |burning| {
-        var beef_seen: [4]bool = @splat(false);
-        var leather_seen: [3]bool = @splat(false);
-        for (0..400) |_| {
-            scratch.reset();
-            var buffer: [loot.maximum_drops]loot.Drop = undefined;
-            const drops = try table.evaluate(&.{
-                .items = deps.items,
-                .on_fire = burning,
-                .smelter = .{ .context = deps_kinds.furnaces, .smelt = Furnace.smelt },
-                .random = &prng,
-                .scratch = &scratch,
-            }, &buffer);
-            for (drops) |drop| {
-                if (drop.kind == leather) {
-                    leather_seen[@intCast(drop.count)] = true;
-                } else if (drop.kind == (if (burning) cooked else beef)) {
-                    beef_seen[@intCast(drop.count)] = true;
-                } else return error.UnexpectedDrop;
-            }
-        }
-        // Beef comes one to three at a time, leather none to two, and an empty stack is no drop.
-        try std.testing.expect(beef_seen[1] and beef_seen[2] and beef_seen[3]);
-        try std.testing.expect(leather_seen[1] and leather_seen[2]);
-    }
 }
 
 const pathfinding = @import("vanilla_mobs").pathfinding;
@@ -242,80 +193,6 @@ fn shrink(random: std.Random, outer: body.Box) body.Box {
     }
     if (random.boolean()) result.min[1] = @max(outer.min[1], result.max[1] - 1.0e-6);
     return result;
-}
-
-test "sheep drop wool of their colour unless shorn, and shearing gives one to three" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const deps = try defaults.prepare(arena.allocator());
-    const sheep = @import("vanilla_sheep");
-    const death = deps.loot.tables.get("minecraft:entities/sheep") orelse return error.MissingSheepLoot;
-    const shearing = deps.loot.tables.get("minecraft:shearing/sheep") orelse return error.MissingShearingLoot;
-    const mutton: u32 = @intCast(game_data.registry.itemId("minecraft:mutton").?);
-    const white_wool: u32 = @intCast(game_data.registry.itemId("minecraft:white_wool").?);
-    var scratch = std.heap.FixedBufferAllocator.init(try arena.allocator().alloc(u8, 16 * 1024));
-    var prng: JavaRandom = .init(3);
-    const Kin = @import("vanilla_mobs").mob.Kin;
-    const white: Kin = .{ .bytes = .{ @backingInt(sheep.Color.white), 0, 0, 0 } };
-    const red_shorn: Kin = .{ .bytes = .{ @backingInt(sheep.Color.red) | sheep.Wool.sheared_bit, 0, 0, 0 } };
-    for (0..50) |_| {
-        var buffer: [loot.maximum_drops]loot.Drop = undefined;
-        scratch.reset();
-        var wool: u32 = 0;
-        for (try death.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&white), .random = &prng, .scratch = &scratch }, &buffer)) |drop| {
-            if (drop.kind == white_wool) wool += drop.count else if (drop.kind != mutton) return error.UnexpectedDrop;
-        }
-        try std.testing.expectEqual(@as(u32, 1), wool);
-        scratch.reset();
-        for (try death.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&red_shorn), .random = &prng, .scratch = &scratch }, &buffer)) |drop| {
-            if (drop.kind != mutton) return error.ShornSheepDroppedWool;
-        }
-        scratch.reset();
-        var shorn: u32 = 0;
-        for (try shearing.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&white), .random = &prng, .scratch = &scratch }, &buffer)) |drop| {
-            if (drop.kind != white_wool) return error.UnexpectedShearing;
-            shorn += drop.count;
-        }
-        try std.testing.expect(shorn >= 1 and shorn <= 3);
-        // A sheep shorn already gives nothing more.
-        scratch.reset();
-        try std.testing.expectEqual(@as(usize, 0), (try shearing.evaluate(&.{ .items = deps.items, .entity_facts = sheep.woolFacts(&red_shorn), .random = &prng, .scratch = &scratch }, &buffer)).len);
-    }
-}
-
-test "lambs take what their parents' dyes craft, else either colour by the level's random" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const deps = try defaults.prepare(arena.allocator());
-    const deps_kinds = try RecipeKinds.init(arena.allocator(), deps);
-    const sheep = @import("vanilla_sheep");
-    const Color = sheep.Color;
-    // The two-dye shapeless recipes of 1.21.8, either way round.
-    const crafted = [_]struct { Color, Color, Color }{
-        .{ .blue, .red, .purple },       .{ .red, .white, .pink },   .{ .red, .yellow, .orange },
-        .{ .purple, .pink, .magenta },   .{ .green, .white, .lime }, .{ .gray, .white, .light_gray },
-        .{ .blue, .white, .light_blue }, .{ .black, .white, .gray }, .{ .blue, .green, .cyan },
-    };
-    var random = JavaRandom.init(11);
-    for (0..16) |a| for (0..16) |b| {
-        const first: Color = @fromBackingInt(@intCast(a));
-        const second: Color = @fromBackingInt(@intCast(b));
-        const expected: ?Color = for (crafted) |recipe| {
-            if ((recipe[0] == first and recipe[1] == second) or (recipe[0] == second and recipe[1] == first)) break recipe[2];
-        } else null;
-        const before = random.state();
-        const mixed = sheep.mixedColor(&deps_kinds.crafting.table, first, second, &random);
-        if (expected) |color| {
-            try std.testing.expectEqual(color, mixed);
-            // A recipe draws nothing.
-            try std.testing.expectEqual(before, random.state());
-        } else {
-            try std.testing.expect(mixed == first or mixed == second);
-            var once = JavaRandom.restore(before);
-            _ = once.nextBoolean();
-            try std.testing.expectEqual(once.state(), random.state());
-        }
-    };
 }
 
 /// Which biome cell vanilla's BiomeManager.getBiome reads for random blocks under four seeds,

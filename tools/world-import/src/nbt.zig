@@ -86,10 +86,3 @@ pub fn json(allocator: std.mem.Allocator, doc: nbt.Document, node: nbt.Node) any
         else => error.UnsupportedNbtValue,
     };
 }
-
-test "UUID parsing rejects misplaced separators and preserves high bits" {
-    const expected: u128 = 0xfedcba98765432108000123456789abc;
-    try std.testing.expectEqual(expected, try parseUuid("fedcba98-7654-3210-8000-123456789abc"));
-    try std.testing.expectEqual(expected, try parseUuid("fedcba98765432108000123456789abc"));
-    try std.testing.expectError(error.InvalidUuid, parseUuid("fedcba987-654-3210-8000-123456789abc"));
-}

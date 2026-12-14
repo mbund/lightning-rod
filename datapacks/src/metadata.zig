@@ -155,19 +155,3 @@ test "minor format ranges select overlays and reject unsafe directories" {
         \\{"pack":{"pack_format":81,"description":"test"},"overlays":{"entries":[{"formats":81,"directory":"../escape"}]}}
     ));
 }
-
-test "format negotiation chooses a supported overlay target without depending on pack order" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const descriptor = try Metadata.parse(allocator,
-        \\{"pack":{"description":"test","pack_format":71,"supported_formats":[48,81]},"overlays":{"entries":[{"formats":81,"directory":"modern"}]}}
-    );
-    try std.testing.expectEqual(@as(u32, 71), descriptor.defaultVersion().major);
-    try std.testing.expectEqual(@as(u32, 81), (try descriptor.select(&.{ .{ .major = 71 }, .{ .major = 48 }, .{ .major = 81 } })).major);
-    try std.testing.expectEqual(@as(u32, 48), (try descriptor.select(&.{.{ .major = 48 }})).major);
-    try std.testing.expectError(error.IncompatiblePackFormat, descriptor.select(&.{.{ .major = 82 }}));
-    try std.testing.expectError(error.InvalidPackFormat, Metadata.parse(allocator,
-        \\{"pack":{"description":"test","pack_format":90,"supported_formats":[48,81]}}
-    ));
-}

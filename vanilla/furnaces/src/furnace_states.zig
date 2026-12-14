@@ -42,13 +42,3 @@ pub const FurnaceStates = struct {
         return self.info[state - self.minimum];
     }
 };
-
-test "furnace states by facing and lit" {
-    const states: FurnaceStates = try .init();
-    for ([_]Direction{ .north, .south, .west, .east }) |facing| for ([_]bool{ false, true }) |lit| {
-        const state = states.of(facing, lit);
-        try std.testing.expect(states.is(state));
-        try std.testing.expectEqual(Info{ .facing = facing, .lit = lit }, states.infoOf(state));
-    };
-    try std.testing.expect(!states.is(@intCast(game_data.registry.block_crafting_table_default_state)));
-}

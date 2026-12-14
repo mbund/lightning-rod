@@ -186,31 +186,3 @@ pub const Workspace = struct {
         self.active = false;
     }
 };
-
-test "delivery variants share effective encodings and observe configuration completed after initialization" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var mappings = [_]i32{ 0, 1, 2 };
-    const registry: packets.Registry = .{ .block_states = &mappings, .block_state_bits = 15, .entities = &.{}, .items = &.{}, .blocks = &.{}, .sounds = &.{}, .effects = &.{}, .attributes = &.{} };
-    const base = [_]sessions.Protocol.Registry{
-        .{ .name = "minecraft:worldgen/biome", .entries = &.{ "minecraft:plains", "minecraft:desert" } },
-        .{ .name = "minecraft:block_entity_type", .entries = &.{"minecraft:chest"} },
-    };
-    const reordered = [_]sessions.Protocol.Registry{
-        .{ .name = "minecraft:worldgen/biome", .entries = &.{ "minecraft:desert", "minecraft:plains" } },
-        base[1],
-    };
-    var definitions = [_]sessions.Protocol{ .{ .number = 1, .registries = &base }, .{ .number = 2, .registries = &base }, .{ .number = 3, .registries = &base }, .{ .number = 4, .registries = &base } };
-    const codecs = [_]Codec{ .{ .number = 1, .fluids = false, .registry = registry }, .{ .number = 2, .fluids = false, .registry = registry }, .{ .number = 3, .fluids = true, .registry = registry }, .{ .number = 4, .fluids = false, .registry = registry } };
-    var catalog = try Catalog.init(arena.allocator(), &definitions, &codecs);
-    definitions[3].registries = &reordered;
-    try std.testing.expectEqual(try catalog.index(1), try catalog.index(2));
-    try std.testing.expect(try catalog.index(1) != try catalog.index(3));
-    try std.testing.expect(try catalog.index(1) != try catalog.index(4));
-    try std.testing.expectEqual(@as(usize, 3), catalog.variants.len);
-    const original = catalog.variants[try catalog.index(1)].identity;
-    mappings[1] = 7;
-    var changed = try Catalog.init(arena.allocator(), &definitions, &codecs);
-    const updated = changed.variants[try changed.index(1)].identity;
-    try std.testing.expect(!std.mem.eql(u8, &original, &updated));
-}

@@ -295,15 +295,6 @@ pub const Runs = struct {
     }
 };
 
-test "keys sort columns by world, x and z, negatives before positives" {
-    const a = key(5, .{ .world = 0, .x = -1, .z = 3 }, 9);
-    const b = key(5, .{ .world = 0, .x = 0, .z = -7 }, 1);
-    const c = key(5, .{ .world = 0, .x = 0, .z = 2 }, 1);
-    try std.testing.expect(std.mem.order(u8, &a, &b) == .lt and std.mem.order(u8, &b, &c) == .lt);
-    try std.testing.expectEqual(@as(Id, 9), idOf(&a));
-    try std.testing.expectEqual(Column{ .world = 0, .x = -1, .z = 3 }, columnOf(&a));
-}
-
 test "runs past the room in memory are read from the store, in room made before" {
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});

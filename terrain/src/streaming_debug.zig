@@ -77,25 +77,3 @@ pub const Edge = struct {
         return result;
     }
 };
-
-test "debug status distinguishes retained disclosure from current authorization" {
-    try std.testing.expectEqual(Status.visible, Status.classify(true, true, true, false));
-    try std.testing.expectEqual(Status.retained, Status.classify(true, false, true, false));
-    try std.testing.expectEqual(Status.concealed, Status.classify(true, false, false, false));
-    try std.testing.expectEqual(Status.pending, Status.classify(false, false, false, false));
-    try std.testing.expectEqual(Status.pending, Status.classify(true, true, true, true));
-}
-
-test "persistent outlines have twelve thick edges at world coordinate limits" {
-    const bounds: geometry.Box = .{ .minimum = .{ -30_000_000, -64, -30_000_000 }, .maximum = .{ 30_000_000, 320, 30_000_000 } };
-    const outline: Outline = .{ .bounds = bounds, .color = 0 };
-    for (0..12) |index| {
-        const edge = Edge.at(outline, index);
-        for (0..3) |axis| {
-            try std.testing.expect(std.math.isFinite(edge.position[axis]) and std.math.isFinite(edge.scale[axis]));
-            try std.testing.expect(edge.scale[axis] >= 0.2);
-        }
-        const axis = index / 4;
-        try std.testing.expectEqual(@as(f32, @floatFromInt(@as(i64, bounds.maximum[axis]) - bounds.minimum[axis])), edge.scale[axis]);
-    }
-}

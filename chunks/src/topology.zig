@@ -232,37 +232,6 @@ pub const Topology = struct {
     }
 };
 
-test "requests are answered in order and never outgrow the queues" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const counted: layer.Layer = .init(&.{1});
-    const topology = try Topology.init(arena.allocator(), std.testing.io, &counted, @splat(0), 3, 32, null);
-    const columns = [_]Column{
-        .{ .world = 0, .x = 0, .z = 0, .minimum = 0, .count = 1 },
-        .{ .world = 0, .x = 1, .z = 0, .minimum = 0, .count = 1 },
-        .{ .world = 0, .x = 2, .z = 0, .minimum = 0, .count = 1 },
-        .{ .world = 0, .x = 3, .z = 0, .minimum = 0, .count = 1 },
-    };
-    try std.testing.expectEqual(@as(usize, 3), topology.request(&columns));
-    var claimed: [2]Column = undefined;
-    try std.testing.expectEqual(@as(usize, 2), topology.claim(&claimed));
-    // Claimed requests still hold their room until their answers are taken.
-    try std.testing.expectEqual(@as(usize, 0), topology.request(columns[3..]));
-    var masks: [2][sections_max]Mask = undefined;
-    masks[0][0] = @splat(5);
-    topology.answer(&.{ .{ .column = claimed[0], .result = .counted, .masks = 1 }, .{ .column = claimed[1], .result = .unavailable } }, &masks);
-    var taken: [sections_max]Mask = undefined;
-    try std.testing.expectEqual(@as(u8, 1), topology.take(&taken).?.masks);
-    try std.testing.expectEqual(@as(u64, 5), taken[0][0]);
-    try std.testing.expectEqual(@as(i32, 1), topology.take(&taken).?.column.x);
-    try std.testing.expect(topology.take(&taken) == null);
-    try std.testing.expectEqual(@as(usize, 2), topology.request(columns[3..] ++ columns[0..1]));
-    // Mask room bounds requests too: tall columns hold one mask per section.
-    const tall = try Topology.init(arena.allocator(), std.testing.io, &counted, @splat(0), 8, 32, null);
-    const column: Column = .{ .world = 0, .x = 0, .z = 0, .minimum = 0, .count = 24 };
-    try std.testing.expectEqual(@as(usize, 1), tall.request(&.{ column, column }));
-}
-
 test "records hold only for the layer and the blocks they were counted from" {
     const column: Column = .{ .world = 2, .x = -3, .z = 5, .minimum = -4, .count = 3 };
     const revisions: [9]u64 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };

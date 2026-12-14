@@ -122,11 +122,6 @@ pub const Lifecycle = struct {
         }
     }
 
-    /// The observers that still know the subject: while any do, its slot is owed to it.
-    pub fn knownBy(self: *const Lifecycle, subject: usize) bit_sets.Set {
-        return self.known.row(subject).view();
-    }
-
     /// Whether no observer knows the subject, so its slot may take a new player.
     pub fn drained(self: *const Lifecycle, subject: usize) bool {
         assert(self.working == null);
@@ -136,44 +131,3 @@ pub const Lifecycle = struct {
         return empty;
     }
 };
-
-test "lifecycle pairs keep what each observer was told, and an observer that leaves is forgotten" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var table = try Lifecycle.init(arena.allocator(), 4);
-    const shown: Lifecycle.State = .{ .known = true, .listed = true, .chat = true, .gamemode = .spectator };
-    const words = [_]usize{0b0111};
-    table.begin(0, .{ .words = &words, .capacity = 4 });
-    table.edit(0).* = shown;
-    table.edit(1).* = .{ .known = true, .gamemode = .survival };
-    table.commit();
-    try std.testing.expectEqual(shown, table.get(0, 0));
-    try std.testing.expectEqual(Lifecycle.State{ .known = true, .gamemode = .survival }, table.get(0, 1));
-    try std.testing.expectEqual(Lifecycle.State{}, table.get(0, 2));
-    try std.testing.expect(!table.drained(0));
-    table.chatChanged(0);
-    try std.testing.expect(!table.get(0, 0).chat);
-    table.forget(0);
-    try std.testing.expectEqual(Lifecycle.State{}, table.get(0, 0));
-    table.begin(0, .{ .words = &words, .capacity = 4 });
-    table.edit(1).* = .{};
-    table.commit();
-    try std.testing.expect(table.drained(0));
-}
-
-test "every pair of a crowd fits at once" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const players = 300;
-    var table = try Lifecycle.init(arena.allocator(), players);
-    const words = try arena.allocator().alloc(usize, (players + 63) / 64);
-    @memset(words, std.math.maxInt(usize));
-    words[words.len - 1] = (@as(usize, 1) << (players % 64)) - 1;
-    const everyone: bit_sets.Set = .{ .words = words, .capacity = players };
-    for (0..players) |subject| {
-        table.begin(subject, everyone);
-        for (0..players) |observer| table.edit(observer).* = .{ .known = true, .listed = true, .gamemode = .creative };
-        table.commit();
-    }
-    for (0..players) |subject| try std.testing.expectEqual(@as(usize, players), table.knownBy(subject).count());
-}

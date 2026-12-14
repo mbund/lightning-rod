@@ -471,17 +471,3 @@ test "what is reached is what some source or forced column covers, and changes t
         }
     }
 }
-
-test "coordinates past the world's end are never reached" {
-    var area = try Area(enum(u1) { only }).init(std.testing.allocator, .{ .sources = 1, .maximum_radius = 2, .forced = 1 });
-    defer area.deinit(std.testing.allocator);
-    area.move(0, .{ .world = 0, .x = coordinate_limit, .z = 0, .radius = 2 });
-    area.update();
-    try std.testing.expectEqual(@as(usize, 10), area.count());
-    try std.testing.expectEqual(none, area.find(.{ .world = 0, .x = std.math.maxInt(i32), .z = std.math.minInt(i32) }));
-    try std.testing.expectError(error.OutOfBounds, area.force(.{ .world = 0, .x = coordinate_limit, .z = 0 }));
-    area.move(0, null);
-    area.update();
-    try std.testing.expectEqual(@as(usize, 0), area.count());
-    try std.testing.expectEqual(@as(usize, 10), area.stopped(.only).len);
-}

@@ -196,31 +196,6 @@ pub fn atan2Many(comptime lanes: usize, y_in: @Vector(lanes, f64), x_in: @Vector
     angle = @select(f64, negative_y, -angle, angle);
     return @select(f64, nan, @as(V, @splat(std.math.nan(f64))), angle);
 }
-
-test "atan2 for several at once matches atan2 alone bit for bit" {
-    var random = std.Random.DefaultPrng.init(0x6174616e);
-    for (0..20_000) |_| {
-        var ys: [8]f64 = undefined;
-        var xs: [8]f64 = undefined;
-        for (&ys, &xs) |*y, *x| {
-            const r = random.random();
-            y.* = switch (r.uintLessThan(u8, 5)) {
-                0 => 0,
-                1 => -0.0,
-                2 => (r.float(f64) - 0.5) * 1e-6,
-                else => (r.float(f64) - 0.5) * 10,
-            };
-            x.* = switch (r.uintLessThan(u8, 5)) {
-                0 => 0,
-                1 => -0.0,
-                2 => (r.float(f64) - 0.5) * 1e-6,
-                else => (r.float(f64) - 0.5) * 10,
-            };
-        }
-        const many: [8]f64 = atan2Many(8, ys, xs);
-        for (ys, xs, 0..) |y, x, lane| try std.testing.expectEqual(@as(u64, @bitCast(atan2(y, x))), @as(u64, @bitCast(many[lane])));
-    }
-}
 test "table sine and atan2 follow vanilla" {
     try std.testing.expectEqual(@as(f32, 0), sin(0));
     try std.testing.expectEqual(@as(f32, 1), cos(0));

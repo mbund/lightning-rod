@@ -10,7 +10,7 @@ const e2e = @import("e2e");
 const sessions = @import("sessions");
 
 pub fn main(init: std.process.Init) !void {
-    const args = try e2e.profile.arguments(init);
+    _ = try e2e.profile.arguments(init);
     const plugins = lightning_rod.plugin.compose(.{
         lightning_rod.plugin.replace(e2e.profile.plugins(), .{
             lightning_rod.plugin.configured(Players, Players.Configuration{ .quick_moves_put_back = false, .render_distance = 2 }),
@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
         }),
         lightning_rod.plugin.configured(Probe, .{}),
     });
-    try e2e.profile.run(init, plugins, .{ .plaintext = std.mem.eql(u8, args.fixture, "items_plaintext"), .reload_executable = "/proc/self/exe" });
+    try e2e.profile.run(init, plugins, .{ .reload_executable = "/proc/self/exe" });
 }
 
 const Probe = struct {

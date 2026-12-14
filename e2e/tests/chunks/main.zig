@@ -17,29 +17,18 @@ const spawn_offset = 4096;
 pub fn main(init: std.process.Init) !void {
     const args = try e2e.profile.arguments(init);
     // Isolation matches the smaller radius its fixture asks for.
-    const distance: i32 = if (std.mem.eql(u8, args.fixture, "registry")) 2 else if (std.mem.eql(u8, args.fixture, "isolation")) 12 else 32;
+    const distance: i32 = if (std.mem.eql(u8, args.fixture, "isolation")) 12 else 32;
     const terrain_plugins = lightning_rod.plugin.replace(e2e.profile.plugins(), .{
         lightning_rod.plugin.configured(Players, Players.Configuration{ .quick_moves_put_back = false, .render_distance = distance, .spawn_for_player = spawn }),
         lightning_rod.plugin.configured(vanilla.Flat, .{ .biomes = biomePattern }),
     });
-    if (std.mem.eql(u8, args.fixture, "simulations")) {
-        var endpoints: [2]*sessions.Service = undefined;
-        const plugins = lightning_rod.plugin.compose(.{
-            terrain_plugins,
-            lightning_rod.plugin.configured(e2e.Inventory, .{}),
-        });
-        const alice = lightning_rod.plugin.replace(plugins, .{
-            lightning_rod.plugin.configured(e2e.Inventory, .{ .starting_bread = 17 }),
-        });
-        return e2e.simulations.run(init, .{ alice, plugins }, &endpoints, .{}, .{ .plaintext = true, .render_distance = 32 });
-    }
     const disk = std.mem.eql(u8, args.fixture, "disk");
     const plugins = lightning_rod.plugin.compose(.{
         terrain_plugins,
         lightning_rod.plugin.configured(Probe, .{ .disk = disk }),
     });
     if (disk) return e2e.profile.run(init, lightning_rod.plugin.replace(plugins, .{lightning_rod.plugin.configured(NoGeneration, .{ .radius = distance })}), .{ .plaintext = true });
-    try e2e.profile.run(init, plugins, .{ .plaintext = !std.mem.eql(u8, args.fixture, "encryption"), .compression_threshold = if (std.mem.eql(u8, args.fixture, "isolation")) null else 256, .generation_workers = if (std.mem.eql(u8, args.fixture, "parallel")) 4 else 0 });
+    try e2e.profile.run(init, plugins, .{ .plaintext = true, .compression_threshold = if (std.mem.eql(u8, args.fixture, "isolation")) null else 256 });
 }
 
 fn spawn(player: *const Players.Player) minecraft.Position {

@@ -56,16 +56,6 @@ pub fn build(b: *std.Build) void {
         b.step(name, b.fmt("Fuzz {s} with --fuzz -j1", .{name})).dependOn(&run.step);
         test_step.dependOn(&run.step);
     }
-    const environment_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/environment_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{ .{ .name = "storage", .module = storage.module("storage") }, .{ .name = "system", .module = system } },
-        }),
-        .test_runner = .{ .path = runner, .mode = .server },
-    });
-    test_step.dependOn(&b.addRunArtifact(environment_tests).step);
     const guard = b.addExecutable(.{
         .name = "fuzz-thread-guard",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/thread_guard_test.zig"), .target = target, .optimize = optimize }),

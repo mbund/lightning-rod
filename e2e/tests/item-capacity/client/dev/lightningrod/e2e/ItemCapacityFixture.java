@@ -5,7 +5,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 
 /// Nothing is refused for want of room: drops, mining and closing a full inventory all go
@@ -29,8 +28,6 @@ final class ItemCapacityFixture extends Fixture {
             phase = Phase.DROP;
         } else if (phase == Phase.DROP && client.received("capacity placed") && inventory.getItem(0).getCount() == BREAD_COUNT) {
             PlayerApi.drop(game, true);
-            if (r.scenario.endsWith("creative"))
-                game.gameMode.handleCreativeModeItemDrop(new net.minecraft.world.item.ItemStack(Items.BREAD, 4));
             client.fence("capacity-drop");
             phase = Phase.DROPPED;
         } else if (phase == Phase.DROPPED && client.fenced("capacity-drop")) {
@@ -40,13 +37,6 @@ final class ItemCapacityFixture extends Fixture {
             client.send("capacity_check_drop");
             phase = Phase.MINING;
         } else if (phase == Phase.MINING) {
-            if (r.scenario.endsWith("creative")) {
-                if (client.received("capacity creative kept")) {
-                    client.pass("drops_are_never_refused_with_tiny_item_caches");
-                    phase = Phase.VERIFIED;
-                }
-                return;
-            }
             if (!client.received("capacity drops kept")) return;
             if (mining_ticks == 0) {
                 inventory.setSelectedSlot(1);

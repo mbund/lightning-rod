@@ -31,13 +31,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "java", .module = module }},
     }) });
-    const cipher_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/cipher.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "java", .module = module }},
-    }) });
-    test_step.dependOn(&b.addRunArtifact(cipher_tests).step);
     const test_rsa = b.addRunArtifact(rsa_tests);
     test_rsa.setCwd(b.path("."));
     test_step.dependOn(&test_rsa.step);

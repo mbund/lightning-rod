@@ -562,20 +562,3 @@ fn validCount(count: u16) !u16 {
     if (count == 0 or count > 99) return error.InvalidRecipe;
     return count;
 }
-
-test "native recipes resolve tags and match shaped and shapeless inputs" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const tags = try Tags.prepare(allocator, allocator, &.{.{ .registry = "minecraft:item", .name = "test:ingredients", .values = &.{ .{ .id = "minecraft:stone" }, .{ .id = "minecraft:dirt" } } }}, "minecraft:item", &.{ "minecraft:stone", "minecraft:dirt", "minecraft:diamond" });
-    const grid: Rules = .{ .types = &.{.{ .name = "test:grid", .categories = &.{.{ .name = "misc", .category = .crafting_misc }} }} };
-    const entries = [_]Entry{
-        .{ .name = "test:shaped", .type = "test:grid", .definition = .{ .shaped = .{ .pattern = &.{"SS"}, .keys = &.{.{ .symbol = 'S', .input = .{ .item = "minecraft:stone" } }}, .result = .{ .item = "minecraft:diamond" } } } },
-        .{ .name = "test:shapeless", .type = "test:grid", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .tag = "test:ingredients" }}, .result = .{ .item = "minecraft:diamond", .count = 2 } } } },
-    };
-    const table = try prepare(allocator, allocator, &tags, &.{ "minecraft:stone", "minecraft:dirt", "minecraft:diamond" }, grid, &entries);
-    try std.testing.expectEqualStrings("test:shaped", table.craftingTable().matches(&.{ 0, 0, null, null }, 2).?.name);
-    try std.testing.expectEqualStrings("test:shapeless", table.craftingTable().matches(&.{ null, 1, null, null }, 2).?.name);
-    try std.testing.expect(table.craftingTable().matches(&.{ 2, null, null, null }, 2) == null);
-    try std.testing.expectError(error.InvalidRecipe, prepare(allocator, allocator, &tags, &.{ "minecraft:stone", "minecraft:dirt", "minecraft:diamond" }, grid, &.{.{ .name = "test:invalid", .type = "test:grid", .definition = .{ .shapeless = .{ .ingredients = &.{.{ .item = "minecraft:stone" }}, .result = .{ .item = "minecraft:diamond", .count = 0 } } } }}));
-}

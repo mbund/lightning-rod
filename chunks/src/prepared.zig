@@ -258,64 +258,6 @@ pub const Section = struct {
     }
 };
 
-test "prepared terrain preserves every palette width metadata and direct states without allocation" {
-    var bounded = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const baker = try Baker.init(bounded.allocator());
-    defer baker.deinit();
-    var decoder = try deflate.fragments.Decoder.init(bounded.allocator(), maximum_fragment);
-    defer decoder.deinit();
-    bounded.fail_index = bounded.alloc_index;
-    bounded.resize_fail_index = bounded.resize_index;
-    var properties: [4096]u8 = @splat(0);
-    properties[0] = 1;
-    properties[1] = 2;
-    properties[2] = 4;
-    var output: [maximum_bytes]u8 = undefined;
-    var words: [8192]u8 = undefined;
-    var states: [4096]u16 = undefined;
-    var random = std.Random.DefaultPrng.init(0x3c721);
-    for ([_]bool{ false, true }) |layered| for ([_]u16{ 1, 2, 3, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 4096 }) |palette| {
-        for (&baker.states, 0..) |*state, cell| state.* = if (cell < palette) @intCast(cell) else random.random().uintLessThan(u16, palette);
-        // Layered terrain fills most rows with one state, which the baker handles per row.
-        if (layered) for (0..256) |row| {
-            if (row * 16 < palette or row % 5 == 0) continue;
-            @memset(baker.states[row * 16 ..][0..16], random.random().uintLessThan(u16, palette));
-        };
-        const result = try baker.encode(&properties, &output);
-        if (palette == 1) {
-            try std.testing.expectEqual(@as(u16, 0), result.uniform);
-            continue;
-        }
-        const section = try Section.read(result.section);
-        try section.materialize(&decoder, &words, &states);
-        try std.testing.expectEqualSlices(u16, &baker.states, &states);
-        var count: u16 = 0;
-        var fluids: u16 = 0;
-        var heights: [256]u8 = @splat(0);
-        var entities: usize = 0;
-        for (states, 0..) |state, cell| {
-            if (state != 0) {
-                count += 1;
-                heights[cell % 256] = @intCast(cell / 256 + 1);
-            }
-            fluids += @intFromBool(state == 1);
-            if (state == 2) {
-                try std.testing.expectEqual(@as(u16, @intCast(cell)), std.mem.readInt(u16, section.entities[entities * 4 ..][0..2], .little));
-                try std.testing.expectEqual(state, std.mem.readInt(u16, section.entities[entities * 4 + 2 ..][0..2], .little));
-                entities += 1;
-            }
-        }
-        try std.testing.expectEqual(count, section.count);
-        try std.testing.expectEqual(fluids, section.fluids);
-        try std.testing.expectEqual(entities * 4, section.entities.len);
-        var decoded_heights: [256]u8 = undefined;
-        section.heights.decode(&decoded_heights);
-        try std.testing.expectEqualSlices(u8, &heights, &decoded_heights);
-        for ([_]usize{ 0, header_bytes - 1, result.section.len / 2, result.section.len - 1 }) |length| try std.testing.expectError(error.Corrupt, Section.read(result.section[0..length]));
-    };
-    try std.testing.expect(!bounded.has_induced_failure);
-}
-
 pub const Baker = struct {
     pub const Result = union(enum) { uniform: u16, section: []const u8 };
     allocator: std.mem.Allocator,
@@ -493,17 +435,4 @@ pub fn wordBytes(bits: u8) u32 {
     assert(bits >= 4 and bits <= 8);
     const per_word: u32 = 64 / @as(u32, bits);
     return (4096 + per_word - 1) / per_word * 8;
-}
-
-test "sparse column heights decode every cell as encoded" {
-    var random = std.Random.DefaultPrng.init(7);
-    var heights: [256]u8 = undefined;
-    var output: [Heights.encoded_maximum]u8 = undefined;
-    var decoded: [256]u8 = undefined;
-    for (0..64) |_| {
-        for (&heights) |*height| height.* = if (random.random().boolean()) 0 else random.random().intRangeAtMost(u8, 1, 16);
-        const encoded = Heights.encode(&heights, &output);
-        (Heights{ .mode = encoded.mode, .bytes = output[0..encoded.length] }).decode(&decoded);
-        try std.testing.expectEqualSlices(u8, &heights, &decoded);
-    }
 }

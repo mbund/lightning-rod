@@ -3,7 +3,6 @@ package dev.lightningrod.e2e;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
-import dev.lightningrod.e2e.mixin.ClientConnectionAccessor;
 
 final class ItemsFixture extends Fixture {
     private static final int BREAD_COUNT = 17;
@@ -26,16 +25,9 @@ final class ItemsFixture extends Fixture {
     private boolean sawMiningSwing;
 
     ItemsFixture(Recorder r) { super(r); }
-    @Override boolean encrypted() { return !r.scenario.equals("items-plaintext"); }
+    @Override boolean encrypted() { return true; }
 
     public void tick(Minecraft game, int loaded, int missing) {
-        if (r.scenario.equals("items-plaintext")) {
-            var channel = ((ClientConnectionAccessor) game.getConnection().getConnection()).lightningRod$channel();
-            if (channel.pipeline().get("encrypt") != null || channel.pipeline().get("decrypt") != null) {
-                client.fail("plaintext_connection_encrypted");
-                return;
-            }
-        }
         if (r.terrainTick < 0 || missingChunks(game, 2) != 0) return;
         if (timedPhase != phase) {
             timedPhase = phase;

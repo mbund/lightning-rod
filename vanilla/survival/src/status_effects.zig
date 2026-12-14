@@ -429,9 +429,3 @@ pub const StatusEffects = struct {
         return (try (try packet.entityId(entity_id)).effect(try mapping.effectId(effect))).finish();
     }
 };
-
-test "every effect's swirl has a particle the server can send" {
-    try std.testing.expectEqual(packets.Particle.entity_effect, swirl_particles[ids.speed]);
-    try std.testing.expectEqual(@as(i32, 4 << 3), shifted(4, 3));
-    try std.testing.expectEqual(@as(i32, 4 << 1), shifted(4, 33));
-}

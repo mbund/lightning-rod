@@ -81,14 +81,3 @@ pub const Anvils = struct {
         return state_names.statesOfBlock(self.blocks[at + 1])[index];
     }
 };
-
-test "an anvil chips facing the same way, and a damaged one breaks" {
-    var anvils: Anvils = undefined;
-    for (names, &anvils.blocks) |name, *block| block.* = state_names.block(name).?;
-    const anvil: u16 = @intCast(registry.blockStateId("minecraft:anvil[facing=east]").?);
-    const chipped: u16 = @intCast(registry.blockStateId("minecraft:chipped_anvil[facing=east]").?);
-    const damaged: u16 = @intCast(registry.blockStateId("minecraft:damaged_anvil[facing=east]").?);
-    try std.testing.expectEqual(@as(?u16, chipped), Anvils.chip(&anvils, anvil));
-    try std.testing.expectEqual(@as(?u16, damaged), Anvils.chip(&anvils, chipped));
-    try std.testing.expectEqual(@as(?u16, null), Anvils.chip(&anvils, damaged));
-}

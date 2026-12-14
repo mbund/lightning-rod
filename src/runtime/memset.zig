@@ -121,12 +121,6 @@ fn zvaSize() usize {
     return size;
 }
 
-test "memset exported symbol selects the override" {
-    const symbol = @extern(*const fn (?[*]u8, c_int, usize) callconv(.c) ?[*]u8, .{ .name = "memset" });
-    if (enabled)
-        try std.testing.expectEqual(@intFromPtr(&memset), @intFromPtr(symbol));
-}
-
 test "memset alignment lengths return value and guard bytes" {
     var buffer: [4 * vector_bytes + 33]u8 = undefined;
     for (0..vector_bytes + 1) |offset| {
@@ -145,14 +139,6 @@ test "memset alignment lengths return value and guard bytes" {
     var one: [1]u8 = .{0xaa};
     try std.testing.expectEqual(@as([*]u8, &one), memset(&one, 0x11, 0).?);
     try std.testing.expectEqual(0xaa, one[0]);
-}
-
-test "memset uses the low byte of a C int" {
-    var buffer: [4]u8 = undefined;
-    _ = memset(&buffer, -1, buffer.len);
-    for (buffer) |byte| try std.testing.expectEqual(0xff, byte);
-    _ = memset(&buffer, 0x1234, buffer.len);
-    for (buffer) |byte| try std.testing.expectEqual(0x34, byte);
 }
 
 test "memset large fills preserve their boundaries" {

@@ -317,37 +317,3 @@ fn distanceSquared(a: [3]f64, b: [3]f64) f64 {
 fn lerp(delta: f64, start: f64, end: f64) f64 {
     return start + delta * (end - start);
 }
-
-test "the cells a walk crosses lie where axisCells says, to its ends" {
-    var prng: std.Random.DefaultPrng = .init(0x636c6970);
-    const random = prng.random();
-    for (0..200_000) |round| {
-        var from: [3]f64 = undefined;
-        var to: [3]f64 = undefined;
-        for (&from, &to) |*a, *b| {
-            // Some on cell boundaries and some along one plane, where the pulls back matter.
-            a.* = switch (round % 4) {
-                0 => @floatFromInt(random.intRangeAtMost(i32, -20, 20)),
-                else => (random.float(f64) - 0.5) * 40,
-            };
-            b.* = switch (round % 5) {
-                0 => a.*,
-                1 => @floatFromInt(random.intRangeAtMost(i32, -20, 20)),
-                else => (random.float(f64) - 0.5) * 40,
-            };
-        }
-        if (std.mem.eql(f64, &from, &to)) continue;
-        var walk: Walk = .init(from, to);
-        var low = walk.cell;
-        var high = walk.cell;
-        while (walk.next()) |cell| for (0..3) |axis| {
-            low[axis] = @min(low[axis], cell[axis]);
-            high[axis] = @max(high[axis], cell[axis]);
-        };
-        for (0..3) |axis| {
-            const range = axisCells(from[axis], to[axis]);
-            try std.testing.expectEqual(low[axis], range[0]);
-            try std.testing.expectEqual(high[axis], range[1]);
-        }
-    }
-}

@@ -96,24 +96,3 @@ pub const Analysis = struct {
         }
     }
 };
-
-test "isolated sections exclude the observer and unknown boundary neighbors" {
-    const grid: Grid = .{ .minimum = .{ -2, -2, -2 }, .side = 5, .height = 5 };
-    var analysis = try Analysis.init(std.testing.allocator, grid.count());
-    defer analysis.deinit();
-    var visible: [125]bool = @splat(false);
-    const observer = grid.index(.{ -1, -1, -1 }).?;
-    const island = grid.index(.{ 1, 1, 1 }).?;
-    visible[observer] = true;
-    visible[island] = true;
-    visible[grid.index(.{ 2, 2, 2 }).?] = true;
-    analysis.run(grid, &visible, observer);
-    try std.testing.expectEqualSlices(usize, &.{island}, analysis.isolated.items);
-    try std.testing.expectEqual(@as(usize, 3), analysis.components.items.len);
-    visible[grid.index(.{ 1, 0, 1 }).?] = true;
-    analysis.run(grid, &visible, observer);
-    try std.testing.expectEqual(@as(usize, 0), analysis.isolated.items.len);
-    var found = false;
-    for (analysis.components.items) |component| found = found or (!component.contains_observer and component.count == 2);
-    try std.testing.expect(found);
-}

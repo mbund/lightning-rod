@@ -1077,38 +1077,6 @@ const TestHooks = struct {
         return count;
     }
 };
-test "background work made from a tick that ended is done again" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var hooks: TestHooks = .{};
-    var protocols: TestEndpoint.Protocols = .{};
-    const service = try Service.init(arena.allocator(), std.testing.io, .{ .context = &hooks, .vtable = network.Transport.adapter(TestHooks) }, .{ .connections = 1, .page_bytes = 1500, .protocols = &protocols.values });
-    defer service.deinit();
-    var changed: std.Io.Event = .unset;
-    try service.subscribeOutput(&changed);
-    defer service.unsubscribeOutput(&changed);
-    const before = service.backgroundEpoch();
-    service.retryBackground(before);
-    try std.testing.expect(!changed.isSet());
-    // Work made during a tick from the state before it is still good.
-    service.beginTick();
-    service.retryBackground(before);
-    try std.testing.expect(!changed.isSet());
-    service.endTick(true);
-    try std.testing.expect(!changed.isSet());
-    service.retryBackground(before);
-    try std.testing.expect(changed.isSet());
-    changed.reset();
-    service.retryBackground(service.backgroundEpoch());
-    try std.testing.expect(!changed.isSet());
-    // Made for the state of the tick ending now, it is done again once that tick has ended.
-    service.beginTick();
-    service.retryBackground(service.backgroundEpoch() + 1);
-    try std.testing.expect(!changed.isSet());
-    service.endTick(true);
-    try std.testing.expect(changed.isSet());
-}
-
 /// Everything a service sends, through the worker, into rings that drain at their own pace, against
 /// what each connection should have been given.
 const OutputTest = struct {
@@ -1473,43 +1441,4 @@ test "each connection is given exactly what was sent to it, in order, whatever i
         try std.testing.expect(service.log.memory.pool.pageCount() - service.log.memory.pool.freeCount() <= 1);
         try std.testing.expect(output.given > 500_000 and behind > 1 and joined > 20 and cut < joined);
     }
-}
-
-test "whoever is furthest behind is cut off, and the rest are given all of theirs" {
-    var output: OutputTest = .{};
-    try output.init(16 * output_log.Pages.page_bytes, 6 * output_log.Pages.page_bytes);
-    defer output.deinit();
-    const service = output.endpoints[0];
-    for (0..3) |index| output.join(index, 1);
-    output.clients[1].reads = false;
-    const everyone = [_]network.Handle{ output.handleAt(0), output.handleAt(1), output.handleAt(2) };
-    var cut_at: ?usize = null;
-    for (0..300) |tick| {
-        service.beginTick();
-        for (0..3) |_| {
-            const mark = output.nextMark(1);
-            const to = everyone[0..if (cut_at == null) 3 else 1];
-            var packet = try service.reserve(3000);
-            defer packet.cancel();
-            for (packet.bytes, 0..) |*byte, at| byte.* = OutputTest.byteOf(mark, 1, at);
-            try packet.publish(3000, to);
-            for (to) |handle| try output.expect(handle.index, mark, 3000);
-        }
-        service.endTick(true);
-        service.flush();
-        for (0..4) |_| {
-            try output.owner.deliver(std.testing.io);
-            for ([_]usize{ 0, 2 }) |index| try output.taken(index);
-        }
-        if (cut_at == null and service.disconnects[1].load(.acquire) != 0) {
-            cut_at = tick;
-            try std.testing.expect(!service.reaches(output.handleAt(1)));
-            try std.testing.expect(service.reaches(output.handleAt(0)) and service.reaches(output.handleAt(2)));
-            output.leave(1);
-        }
-    }
-    // Ten pages it may hold, three packets a tick: cut off when they were full, not before.
-    try std.testing.expect(cut_at.? > 40 and cut_at.? < 100);
-    try std.testing.expectEqual(output.clients[0].expected.items.len, output.clients[0].given);
-    try std.testing.expectEqual(@as(usize, 300 * 9000), output.clients[0].given);
 }

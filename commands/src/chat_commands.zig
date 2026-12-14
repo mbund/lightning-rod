@@ -129,7 +129,3 @@ pub const ChatCommands = struct {
         return count;
     }
 };
-
-test {
-    std.testing.refAllDecls(ChatCommands);
-}

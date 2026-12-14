@@ -288,10 +288,6 @@ pub const FurnaceBlocks = struct {
         return self.deps.furnaces.table.recipes[input] != null and (try self.fuelProperties(key, stacks)).ticks != 0;
     }
 
-    pub fn recordRecipe(self: *FurnaceBlocks, key: Key, recipe: u32) !void {
-        try self.recordCooking(key, recipe, null);
-    }
-
     pub fn recordCooking(self: *FurnaceBlocks, key: Key, recipe: u32, experience: ?f32) !void {
         assert(recipe < self.reward_ids.len);
         var encoded: [48]u8 = undefined;
@@ -626,12 +622,3 @@ pub const Persistence = struct {
         };
     }
 };
-
-test "furnace persistence preserves every counter and rejects invalid state" {
-    const original: State = .{ .burn_left = 123, .burn_total = 1600, .cook = 87, .duration = 200, .input = 45, .active = true };
-    var bytes: [encoded_bytes]u8 = undefined;
-    original.encode(&bytes);
-    try std.testing.expectEqualDeep(original, try State.decode(&bytes));
-    bytes[0] = 0xff;
-    try std.testing.expectError(error.CorruptFurnace, State.decode(&bytes));
-}

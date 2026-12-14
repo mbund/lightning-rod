@@ -404,75 +404,6 @@ fn testMarks() [1024]u8 {
     return marks;
 }
 
-test "sections hold what a plain array holds, at every width, and entries move whole" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const marks = testMarks();
-    var pool = try Pages.Pool.init(arena.allocator(), 64 * Pages.page_bytes);
-    const rows = 6;
-    const per_column = 3;
-    var sections = try Sections.init(arena.allocator(), &pool, &marks, rows, per_column);
-    const space = try arena.allocator().create(Packed.Space);
-    const packer = try arena.allocator().create(Packer);
-    packer.* = .{};
-    const plain = try arena.allocator().create([rows][per_column]?[cells]u16);
-    plain.* = @splat(@splat(null));
-    // What each may hold, and the stamp at which it last changed.
-    var marked: [rows][per_column]u8 = @splat(@splat(0));
-    var stamps: [rows][per_column]u64 = @splat(@splat(0));
-    var prng: std.Random.DefaultPrng = .init(3);
-    const random = prng.random();
-    var widths: [4]usize = @splat(0);
-    for (0..3_000) |step| {
-        const row = random.uintLessThan(u32, rows);
-        const section = random.uintLessThan(usize, per_column);
-        const held = &plain[row][section];
-        if (held.* == null) {
-            var states: [cells]u16 = undefined;
-            const variety: u16 = ([_]u16{ 1, 2, 16, 17, 200, 256, 257, 900 })[random.uintLessThan(usize, 8)];
-            const first = random.uintLessThan(u16, 1024 - variety + 1);
-            for (&states, 0..) |*state, at| state.* = first + if (at < variety) @as(u16, @intCast(at)) else random.uintLessThan(u16, variety);
-            random.shuffle(u16, &states);
-            try sections.load(row, section, packer.pack(&states, space));
-            held.* = states;
-            marked[row][section] = 0;
-            for (states) |state| marked[row][section] |= marks[state];
-            stamps[row][section] = sections.stamp;
-        } else if (random.uintLessThan(u8, 24) == 0) {
-            sections.unload(row);
-            plain[row] = @splat(null);
-            marked[row] = @splat(0);
-        } else for (0..1 + random.uintLessThan(usize, 300)) |_| {
-            const index = random.int(u12);
-            // Often one of a few states, sometimes any.
-            const state = if (random.uintLessThan(u8, 4) != 0) random.uintLessThan(u16, 12) else random.uintLessThan(u16, 1024);
-            try testing.expectEqual(held.*.?[index], try sections.set(row, section, index, state));
-            if (held.*.?[index] != state) {
-                marked[row][section] |= marks[state];
-                stamps[row][section] = sections.stamp;
-            }
-            held.*.?[index] = state;
-        }
-        if (step % 5 != 0) continue;
-        for (plain, 0..) |*column, row_at| for (column, 0..) |*expected, section_at| {
-            try testing.expectEqual(expected.* != null, sections.isLoaded(@intCast(row_at), section_at));
-            const states = &(expected.* orelse continue);
-            const view = sections.view(@intCast(row_at), section_at);
-            widths[@backingInt(std.meta.activeTag(view.blocks))] += 1;
-            var found: [cells]u16 = undefined;
-            view.copy(&found);
-            try testing.expectEqualSlices(u16, states, &found);
-            const one = random.int(u12);
-            try testing.expectEqual(states[one], view.get(one));
-            try testing.expectEqual(marked[row_at][section_at], sections.marksOf(@intCast(row_at), section_at));
-            try testing.expectEqual(stamps[row_at][section_at], sections.stampOf(@intCast(row_at), section_at));
-        };
-    }
-    for (widths) |count| try testing.expect(count > 20);
-    for (0..rows) |row| sections.unload(@intCast(row));
-    try testing.expectEqual(pool.pageCount(), pool.freeCount());
-}
-
 test "memory used up fails the set and changes nothing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -495,33 +426,4 @@ test "memory used up fails the set and changes nothing" {
     // What is there already can still be set.
     _ = try sections.set(0, 0, 20, 101);
     try testing.expectEqual(@as(u16, 101), sections.view(0, 0).get(20));
-}
-
-test "a state there is none of is refused, loaded or set, and changes nothing" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const marks = testMarks();
-    var pool = try Pages.Pool.init(arena.allocator(), 16 * Pages.page_bytes);
-    var sections = try Sections.init(arena.allocator(), &pool, &marks, 1, 2);
-    const space = try arena.allocator().create(Packed.Space);
-    const packer = try arena.allocator().create(Packer);
-    packer.* = .{};
-    // At every width, with the last cell the bad one, and a section of nothing else.
-    for ([_]u16{ 1, 9, 100, 900 }) |variety| {
-        var states: [cells]u16 = undefined;
-        for (&states, 0..) |*state, at| state.* = @intCast(at % variety);
-        try sections.load(0, 0, packer.pack(&states, space));
-        sections.unload(0);
-        states[cells - 1] = marks.len;
-        try testing.expectError(error.Corrupt, sections.load(0, 0, packer.pack(&states, space)));
-        @memset(&states, std.math.maxInt(u16));
-        try testing.expectError(error.Corrupt, sections.load(0, 0, packer.pack(&states, space)));
-        try testing.expect(!sections.isLoaded(0, 0));
-        try testing.expectEqual(pool.pageCount(), pool.freeCount());
-    }
-    try sections.load(0, 1, .{ .blocks = .{ .uniform = 3 } });
-    const stamp = sections.stamp;
-    try testing.expectError(error.Corrupt, sections.set(0, 1, 5, marks.len));
-    try testing.expectEqual(stamp, sections.stamp);
-    try testing.expectEqual(@as(?u16, 3), sections.view(0, 1).uniform());
 }

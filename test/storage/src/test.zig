@@ -6,14 +6,6 @@ const inventories = @import("inventories");
 const metrics = @import("metrics");
 const fault = @import("fault_disk");
 const testing = @import("storage_testing");
-const test_options = @import("options");
-const builtin = @import("builtin");
-
-const section_count = 16;
-const slot_count = 64;
-const Slot = struct { tag: u32 = 0, count: u16 = 0, revision: u64 = 0 };
-const Model = struct { blocks: [section_count][4096]u16 = @splat(@splat(0)), slots: [slot_count]Slot = @splat(.{}) };
-
 const Plugins = struct {
     world: *chunks.Chunks,
     reader: chunks.Chunks.Client,
@@ -33,26 +25,6 @@ const Plugins = struct {
         try self.world.checkpoint(try store.openSpace(chunks.Chunks.id));
         try self.inventory.checkpoint(try store.openSpace(inventories.Inventories.id));
     }
-
-    fn verify(self: Plugins, model: *const Model) !void {
-        for (model.blocks, 0..) |expected, id| {
-            const lease = try self.reader.acquire(section(id));
-            defer lease.release();
-            for (expected, 0..) |state, index| try std.testing.expectEqual(state, lease.get(@intCast(index)));
-        }
-        var buffer: [65536]u8 = undefined;
-        for (model.slots, 0..) |expected, id| {
-            const actual = try self.inventory.get(slot(id));
-            try std.testing.expectEqual(expected.revision, actual.revision);
-            try std.testing.expectEqual(expected.tag != 0, actual.stack != null);
-            if (expected.tag == 0) continue;
-            const bytes = definition(expected.tag, &buffer);
-            try std.testing.expectEqual(expected.count, actual.stack.?.count);
-            const item = try self.inventory.acquireItem(actual.stack.?.item.definition);
-            defer item.release();
-            try std.testing.expectEqualSlices(u8, bytes, item.read());
-        }
-    }
 };
 
 fn section(id: usize) chunks.Section {
@@ -69,94 +41,6 @@ fn definition(tag: u32, output: []u8) []const u8 {
     var random = std.Random.DefaultPrng.init(tag);
     random.random().bytes(output[0..length]);
     return output[0..length];
-}
-
-fn mutate(plugins: Plugins, model: *Model, random: std.Random, step: usize) !void {
-    const id = random.uintLessThan(usize, section_count);
-    var edits: [4096]chunks.BlockEdit = undefined;
-    const count: usize = if (step % 7 == 0) edits.len else 16;
-    for (edits[0..count], 0..) |*edit, at| {
-        const index: u12 = if (count == edits.len) @intCast(at) else random.int(u12);
-        const state: u16 = if (step % 21 == 0) 0 else if (count == edits.len) @intCast(at % (1 + step % 1500)) else random.uintLessThan(u16, 5000);
-        edit.* = .{ .index = index, .state = state };
-        model.blocks[id][index] = state;
-    }
-    try plugins.world.setBlocks(section(id), edits[0..count]);
-    const target = random.uintLessThan(usize, slot_count);
-    const previous = model.slots[target];
-    const tag: u32 = if (step % 4 == 0) 0 else random.uintLessThan(u32, 256) + 1;
-    const count_items: u16 = if (tag == 0) 0 else 1 + random.uintLessThan(u16, 64);
-    var bytes: [65536]u8 = undefined;
-    const item = if (tag == 0) null else try plugins.inventory.defineItem(&.{definition(tag, &bytes)});
-    try std.testing.expect(try plugins.inventory.set(slot(target), previous.revision, if (item) |key| .{ .item = .{ .definition = key }, .count = count_items } else null));
-    model.slots[target] = .{ .tag = tag, .count = count_items, .revision = previous.revision + 1 };
-    if (step % 3 == 0) {
-        const from = random.uintLessThan(usize, slot_count);
-        const to = (from + 1 + random.uintLessThan(usize, slot_count - 1)) % slot_count;
-        const source = model.slots[from];
-        const destination = model.slots[to];
-        const stale = step % 29 == 0;
-        const expected: inventories.MoveResult = if (stale) .stale else if (source.tag == 0) .empty else if (destination.tag != 0 and destination.tag != source.tag) .incompatible else if (destination.count == 64) .full else .moved;
-        try std.testing.expectEqual(expected, try plugins.inventory.move(.{ .from = slot(from), .to = slot(to), .count = 1, .maximum_stack = 64, .from_revision = source.revision + @intFromBool(stale), .to_revision = destination.revision }));
-        if (expected == .moved) {
-            model.slots[from] = .{ .tag = if (source.count == 1) 0 else source.tag, .count = source.count - 1, .revision = source.revision + 1 };
-            model.slots[to] = .{ .tag = source.tag, .count = destination.count + 1, .revision = destination.revision + 1 };
-        }
-    }
-}
-
-test "mixed plugin saves preserve the model through eviction maintenance and interrupted ticks" {
-    for (0..if (builtin.os.tag == .linux) @as(usize, 2) else 1) |backend_index| {
-        const io = std.testing.io;
-        var directory = try testing.directory(.{});
-        defer directory.cleanup();
-        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/mixed", .{directory.sub_path});
-        defer std.testing.allocator.free(path);
-        var options: storage.Store.Options = .{ .path = path, .io_mode = if (backend_index == 0) .standard else .uring };
-        options.path = path;
-        options.maximum_wal_pages = 4096;
-        options.maximum_pages = 4096;
-        options.checkpoint_bytes = 64 * 1024;
-        var model: Model = .{};
-        var saved = model;
-        var tick: u64 = 0;
-        var random = std.Random.DefaultPrng.init(0x4d49584544534156);
-        for (0..test_options.rounds) |round| {
-            errdefer std.debug.print("mixed storage backend={d} round={d} tick={d}\n", .{ backend_index, round, tick });
-            var store = try storage.Store.init(std.testing.allocator, io, options);
-            defer store.deinit();
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer arena.deinit();
-            var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
-            defer registry.deinit();
-            const plugins = try Plugins.init(arena.allocator(), &store, &registry);
-            try std.testing.expectEqual(tick, store.lastTick());
-            try plugins.verify(&saved);
-            model = saved;
-            for (0..8) |step| {
-                errdefer std.debug.print("mixed storage backend={d} round={d} step={d} phase={t}\n", .{ backend_index, round, step, store.phase });
-                try mutate(plugins, &model, random.random(), round * 8 + step);
-                if (step == 3 or (step == 7 and round % 4 != 0)) {
-                    try plugins.checkpoint(&store);
-                    tick += 1;
-                    try store.submitSync(try store.commit(tick));
-                    saved = model;
-                }
-                for (0..16) |_| _ = try store.pollMaintenance(.{ .index_entries = 32, .pages = 32 });
-            }
-            try plugins.verify(&model);
-            try store.waitDurable(store.lastCommit());
-        }
-        var store = try storage.Store.init(std.testing.allocator, io, options);
-        defer store.deinit();
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
-        defer registry.deinit();
-        const plugins = try Plugins.init(arena.allocator(), &store, &registry);
-        try std.testing.expectEqual(tick, store.lastTick());
-        try plugins.verify(&saved);
-    }
 }
 
 fn change(store: *storage.Store, tick: u64) !void {

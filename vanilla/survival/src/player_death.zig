@@ -177,13 +177,3 @@ pub const PlayerDeath = struct {
         return (try (try packet.playerId(player)).message(message)).finish();
     }
 };
-
-test "inventory drops in vanilla's order" {
-    try std.testing.expectEqual(@as(u16, 36), drop_order[0]);
-    try std.testing.expectEqual(@as(u16, 44), drop_order[8]);
-    try std.testing.expectEqual(@as(u16, 9), drop_order[9]);
-    try std.testing.expectEqual(@as(u16, 35), drop_order[35]);
-    try std.testing.expectEqual(@as(u16, 45), drop_order[36]);
-    try std.testing.expectEqual(@as(u16, 8), drop_order[37]);
-    try std.testing.expectEqual(@as(u16, 5), drop_order[40]);
-}

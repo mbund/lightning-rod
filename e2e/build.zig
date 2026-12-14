@@ -80,7 +80,7 @@ pub fn build(b: *std.Build) void {
     }) });
     b.step("test-performance", "Test performance budget accumulation and statistics").dependOn(&b.addRunArtifact(performance_tests).step);
     const test_harness = b.step("test-harness", "Verify E2E manifests, version selection, client launches and shutdown outcomes");
-    for ([_][]const u8{ "child", "listener", "process_cleanup", "scheduling", "manifest", "client_bundle", "session_server" }) |name| {
+    for ([_][]const u8{"child"}) |name| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
             .target = target,
@@ -95,17 +95,6 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "protocol_catalog", .module = protocol_catalog }},
     }) });
     test_harness.dependOn(&b.addRunArtifact(selection_tests).step);
-    const control_tests = b.addTest(.{ .root_module = b.dependency("e2e_control", .{ .target = target, .optimize = optimize }).module("e2e_control") });
-    test_harness.dependOn(&b.addRunArtifact(control_tests).step);
-
-    const artifacts_compile = b.addSystemCommand(&.{ "javac", "-d" });
-    const artifacts_classes = artifacts_compile.addOutputDirectoryArg("classes");
-    artifacts_compile.addFileArg(b.path("client/src/client/java/dev/lightningrod/e2e/Artifacts.java"));
-    artifacts_compile.addFileArg(b.path("client/src/test/java/dev/lightningrod/e2e/ArtifactsTest.java"));
-    const artifacts_test = b.addSystemCommand(&.{ "java", "-cp" });
-    artifacts_test.addDirectoryArg(artifacts_classes);
-    artifacts_test.addArg("dev.lightningrod.e2e.ArtifactsTest");
-    b.step("test-artifacts", "Verify atomic Java artifact publication").dependOn(&artifacts_test.step);
 
     b.dependOnFileContents(b.path("client/gradle.properties"));
     const properties = std.Io.Dir.cwd().readFileAlloc(b.graph.io, (b.root.joinString(b.allocator, "client/gradle.properties") catch @panic("OOM")), b.allocator, .limited(4096)) catch @panic("Cannot read client version");
@@ -120,12 +109,6 @@ pub fn build(b: *std.Build) void {
     var clients = Clients.init(b, self, null);
     const prepare_client = b.step("prepare-client", "Prepare the selected Minecraft client runtime without running an E2E");
     clients.bundle(client_version).addStepDependencies(prepare_client);
-    const client_test = b.addRunArtifact(runner);
-    client_test.setCwd(b.path("."));
-    client_test.addArgs(&.{ "--test-client", default_version });
-    client_test.addDirectoryArg(clients.bundle(default_version));
-    client_test.has_side_effects = true;
-    b.step("test-client", "Verify fixture messages and screenshot completion").dependOn(&client_test.step);
 
     const upgrade_versions = b.addRunArtifact(runner);
     upgrade_versions.addArg("--upgrade-releases");

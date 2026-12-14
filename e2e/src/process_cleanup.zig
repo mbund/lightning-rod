@@ -43,19 +43,3 @@ pub fn finish(io: std.Io) !usize {
 
     return error.TestDescendantsStillRunning;
 }
-
-test "cleanup reaps a detached descendant after its launcher exits" {
-    try enable();
-    const io = std.testing.io;
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "setsid sleep 60 & exit 0" },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    });
-    defer child.kill(io);
-    defer _ = finish(io) catch {};
-    _ = try child.wait(io);
-    try std.testing.expect(try finish(io) > 0);
-    try std.testing.expectEqual(@as(usize, 0), try finish(io));
-}

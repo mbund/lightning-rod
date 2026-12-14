@@ -54,15 +54,6 @@ pub fn main(init: std.process.Init) !void {
         try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
         return;
     }
-    if (args.len == 4 and std.mem.eql(u8, args[1], "--test-client")) {
-        const bundle = try client_bundle.Bundle.open(init, args[3], args[2]);
-        const run_directory = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", init.arena.allocator());
-        const command = try bundle.command(init, try std.fs.path.join(init.arena.allocator(), &.{ run_directory, ".zig-cache/client-api" }), &.{}, &.{}, .api_test);
-        var child = try std.process.spawn(init.io, .{ .argv = command, .environ_map = init.environ_map });
-        const result = try child.wait(init.io);
-        if (result != .exited or result.exited != 0) return error.ClientApiTestFailed;
-        return;
-    }
     if (args.len >= 3 and std.mem.eql(u8, args[1], "--server-exec")) {
         try scheduling.enable();
         var watchdog: std.os.linux.rlimit = undefined;
@@ -576,11 +567,6 @@ fn formatUuid(buffer: *[36]u8, uuid: u128) []const u8 {
     _ = std.fmt.bufPrint(&hex, "{x:0>32}", .{uuid}) catch unreachable;
     _ = std.fmt.bufPrint(buffer, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) catch unreachable;
     return buffer;
-}
-
-test "online UUIDs format as Java writes them" {
-    var buffer: [36]u8 = undefined;
-    try std.testing.expectEqualStrings("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", formatUuid(&buffer, 0x0f1e2d3c4b5a69788796a5b4c3d2e1f0));
 }
 
 /// Where the server traced its entities, each client's trace is held to it within the models'

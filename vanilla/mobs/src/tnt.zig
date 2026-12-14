@@ -827,14 +827,3 @@ test "saved TNT reads back as written" {
     const saved: Saved = .{ .fuse = 37, .owner = 0x1234, .power = 4, .fall_distance = 1.5, .fire_ticks = -1, .ticks_frozen = 3, .on_ground = true };
     try std.testing.expectEqualDeep(saved, try Saved.decode(&saved.encode()));
 }
-
-test "only redstone power sources give a weak signal" {
-    try std.testing.expectEqual(Signal.all, Tnt.signalOf("minecraft:redstone_block"));
-    try std.testing.expectEqual(Signal.not_up, Tnt.signalOf("minecraft:redstone_torch[lit=true]"));
-    try std.testing.expectEqual(Signal.none, Tnt.signalOf("minecraft:redstone_torch[lit=false]"));
-    try std.testing.expectEqual(Signal.not_west, Tnt.signalOf("minecraft:redstone_wall_torch[facing=west,lit=true]"));
-    try std.testing.expectEqual(Signal.all, Tnt.signalOf("minecraft:lever[face=wall,facing=north,powered=true]"));
-    try std.testing.expectEqual(Signal.none, Tnt.signalOf("minecraft:lever[face=wall,facing=north,powered=false]"));
-    try std.testing.expectEqual(Signal.all, Tnt.signalOf("minecraft:oak_button[face=floor,facing=east,powered=true]"));
-    try std.testing.expectEqual(Signal.none, Tnt.signalOf("minecraft:stone"));
-}

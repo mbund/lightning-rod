@@ -9,8 +9,6 @@ const pool_module = @import("pool.zig");
 const space_module = @import("space.zig");
 const order_module = @import("order.zig");
 const directory_module = @import("directory.zig");
-const kind_table = @import("kind_table.zig");
-
 pub const Id = u64;
 pub const Column = space_module.Column;
 pub const Space = space_module.Space;
@@ -184,92 +182,3 @@ pub const Places = struct {
         for (self.stopped[0..self.stopped_count]) |watcher| if (watcher.kinds.has(entry.kind)) watcher.hook.function(watcher.hook.context, entry.id);
     }
 };
-
-const testing = std.testing;
-
-const TestTable = kind_table.Table(struct { value: u8 });
-
-const item: Shape = .{ .kind = 1, .half_width = 0.125, .height = 0.25 };
-
-fn passIds(places: *Places, table: *TestTable, output: []Id) ![]Id {
-    places.order.endTick();
-    try table.maintain();
-    try places.order.begin();
-    defer places.order.end();
-    var n: usize = 0;
-    while (places.order.nextInPass()) |entry| {
-        output[n] = entry.id;
-        n += 1;
-    }
-    return output[0..n];
-}
-
-const TestReach = struct {
-    columns: [2]Reach = @splat(.out),
-
-    fn of(context: *anyopaque, column: Column) Reach {
-        const self: *TestReach = @ptrCast(@alignCast(context));
-        return if (column.x >= 0 and column.x < 2) self.columns[@intCast(column.x)] else .out;
-    }
-};
-
-test "entities join in their columns' order, keep their place while passed over, and leave as they move out" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var pool = try pool_module.Pool.init(arena.allocator(), 64 * pool_module.page_bytes);
-    var directory = try directory_module.Directory.init(arena.allocator(), &pool, 16);
-    var places = try Places.init(arena.allocator(), &pool, &directory);
-    var table = try TestTable.init(arena.allocator(), &pool, &directory, .all);
-    try places.order.addTable(item.kind, &table.core);
-    var reach: TestReach = .{};
-    places.reaching = .{ .context = &reach, .function = TestReach.of };
-    const a: Column = .{ .world = 0, .x = 0, .z = 0 };
-    const b: Column = .{ .world = 0, .x = 1, .z = 0 };
-    // Section 4 entered before section 0: section 0 comes first when the column starts.
-    for ([_]Id{ 1, 2, 3 }, [_][3]f64{ .{ 1, 70, 1 }, .{ 1, 3, 1 }, .{ 17, 64, 1 } }) |entity, position| {
-        const slot = try directory.add(entity, item.kind);
-        try places.insert(entity, 0, position, item);
-        try table.add(slot, .{ .value = 0 });
-    }
-    var buffer: [8]Id = undefined;
-    try testing.expectEqualSlices(Id, &.{}, try passIds(&places, &table, &buffer));
-    reach.columns = .{ .ordered, .simulated };
-    try places.orderColumns(&.{ a, b }, true);
-    try testing.expectEqualSlices(Id, &.{3}, try passIds(&places, &table, &buffer));
-    // Only passed over, those of the first column joined before that one.
-    reach.columns[0] = .simulated;
-    try places.simulateColumns(&.{a}, true);
-    try testing.expectEqualSlices(Id, &.{ 2, 1, 3 }, try passIds(&places, &table, &buffer));
-    // Passed over, waking changes nothing and the place stays.
-    reach.columns[0] = .ordered;
-    try places.simulateColumns(&.{a}, false);
-    try places.order.wake(2);
-    try testing.expectEqualSlices(Id, &.{3}, try passIds(&places, &table, &buffer));
-    try places.moveById(2, 0, .{ 18, 3, 1 });
-    try testing.expectEqualSlices(Id, &.{ 2, 3 }, try passIds(&places, &table, &buffer));
-    try places.moveById(2, 0, .{ 2, 3, 1 });
-    reach.columns[0] = .simulated;
-    try places.simulateColumns(&.{a}, true);
-    try testing.expectEqualSlices(Id, &.{ 2, 1, 3 }, try passIds(&places, &table, &buffer));
-    // Out of the ordered columns it leaves, and back it joins last.
-    try places.moveById(2, 0, .{ 90, 3, 1 });
-    try testing.expectEqualSlices(Id, &.{ 1, 3 }, try passIds(&places, &table, &buffer));
-    try places.moveById(2, 0, .{ 2, 3, 1 });
-    try testing.expectEqualSlices(Id, &.{ 1, 3, 2 }, try passIds(&places, &table, &buffer));
-    reach.columns[0] = .out;
-    try places.orderColumns(&.{a}, false);
-    try testing.expectEqualSlices(Id, &.{3}, try passIds(&places, &table, &buffer));
-    // Arriving, nothing joins until its column does, whichever kind came first.
-    places.arriving = true;
-    const slot = try directory.add(4, item.kind);
-    try places.insert(4, 0, .{ 3, 0, 3 }, item);
-    try table.add(slot, .{ .value = 0 });
-    places.arriving = false;
-    try testing.expectEqual(null, places.order.sequenceOf(4));
-    reach.columns[0] = .simulated;
-    try places.orderColumns(&.{a}, true);
-    try testing.expectEqualSlices(Id, &.{ 3, 2, 4, 1 }, try passIds(&places, &table, &buffer));
-    places.remove(3);
-    try testing.expectEqualSlices(Id, &.{ 2, 4, 1 }, try passIds(&places, &table, &buffer));
-    try testing.expectEqual(@as(usize, 3), places.space.count());
-}

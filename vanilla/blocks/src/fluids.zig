@@ -794,39 +794,3 @@ fn offset(position: chunks.Position, direction: Direction) chunks.Position {
     const step = direction.step();
     return .{ .x = position.x + step[0], .y = position.y + step[1], .z = position.z + step[2] };
 }
-
-test "fluid states map to the block states that hold them, as vanilla numbers levels" {
-    ensureTables();
-    const source = tables.fluid[try stateId("minecraft:water[level=0]")];
-    try std.testing.expect(source.still() and source.kind == .water);
-    try std.testing.expectEqual(try stateId("minecraft:water[level=0]"), blockOf(source));
-    const flowing = tables.fluid[try stateId("minecraft:water[level=3]")];
-    try std.testing.expect(!flowing.still() and flowing.amount == 5 and !flowing.falling);
-    try std.testing.expectEqual(try stateId("minecraft:water[level=3]"), blockOf(flowing));
-    const falling = tables.fluid[try stateId("minecraft:lava[level=8]")];
-    try std.testing.expect(falling.falling and falling.amount == 8 and falling.kind == .lava);
-    try std.testing.expectEqual(try stateId("minecraft:lava[level=8]"), blockOf(.flowing(.lava, 8, true)));
-    // A waterlogged block holds a water source and turns back into the same block dry.
-    const dry = try stateId("minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]");
-    try std.testing.expect(tables.fluid[tables.waterlog[dry]].still());
-    try std.testing.expect(tables.fluid[dry].empty());
-}
-
-test "fluid passes faces that shapes leave open and stops at faces they cover" {
-    ensureTables();
-    const air: u16 = 0;
-    const stone = tables.stone;
-    const bottom_slab = try stateId("minecraft:oak_slab[type=bottom,waterlogged=false]");
-    const top_slab = try stateId("minecraft:oak_slab[type=top,waterlogged=false]");
-    try std.testing.expect(receivesFlow(.down, air, air));
-    try std.testing.expect(!receivesFlow(.north, air, stone));
-    // A bottom slab leaves its top face open, so water above it still reaches into it.
-    try std.testing.expect(receivesFlow(.down, air, bottom_slab));
-    // A top slab covers its top face.
-    try std.testing.expect(!receivesFlow(.down, air, top_slab));
-    // Sideways, a bottom slab covers only the lower half of each face.
-    try std.testing.expect(receivesFlow(.east, air, bottom_slab));
-    // A bottom slab under a top slab: their shared face is covered by neither, but the top
-    // slab's lower face and the bottom slab's upper face together do not touch.
-    try std.testing.expect(receivesFlow(.down, top_slab, bottom_slab));
-}

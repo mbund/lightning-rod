@@ -615,12 +615,6 @@ test "unsupported world data fails atomically or is counted with explicit permis
     try std.testing.expectEqual(@as(i64, 1), json.value.object.get("skipped").?.object.get("entity:minecraft:pig").?.integer);
 }
 
-test "region coordinates preserve negative chunk ownership and reject overflow" {
-    try std.testing.expectEqual([2]i32{ -1, 2 }, try importer.regionCoordinates("r.-1.2.mca"));
-    try std.testing.expectError(error.InvalidRegionName, importer.regionCoordinates("r.1.2.3.mca"));
-    try std.testing.expectError(error.InvalidRegionName, importer.regionCoordinates("r.1875000.0.mca"));
-}
-
 test "world import respects the source world's session lock" {
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});

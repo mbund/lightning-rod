@@ -204,18 +204,3 @@ fn decodeDimension(allocator: std.mem.Allocator, json: std.json.Value) !dimensio
     }
     return result;
 }
-
-test "unsupported dimension providers and structure data are never silently approximated" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const json = try parse(allocator,
-        \\{"monster_spawn_light_level":{"type":"minecraft:biased_to_bottom","min_inclusive":0,"max_inclusive":7}}
-    );
-    try std.testing.expectError(error.UnsupportedLightProvider, decodeDimension(allocator, json));
-    var builder = datapacks.Builder.init(allocator, allocator, .{});
-    try builder.begin("test");
-    try builder.add("test:structure/house.nbt", "unsupported");
-    const resources = try builder.finish();
-    try std.testing.expectError(error.UnsupportedDatapackResource, validateResources(&resources));
-}

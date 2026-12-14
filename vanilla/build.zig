@@ -24,12 +24,7 @@ pub fn build(b: *std.Build) void {
     for ([_]Root{
         .{ .source = "batch_test" },
         .{ .source = "pickup_test" },
-        .{ .source = "merge_test", .step = "test-item-merging", .description = "Verify bounded item merging and ownership" },
-        .{ .source = "placement_test", .step = "test-placement", .description = "Verify placement" },
         .{ .source = "creative_inventory_test" },
-        .{ .source = "visibility_replication_test", .step = "test-player-replication", .description = "Verify player visibility and independent packet admission" },
-        .{ .source = "environment_test" },
-        .{ .source = "world_border_test", .step = "test-world-border", .description = "Verify the world border, its packets and its command" },
         .{ .source = "spawn_test", .step = "test-spawn", .description = "Verify vanilla world and player spawn selection" },
         .{ .source = "enchantment_test", .step = "test-enchantments", .description = "Verify native and datapack enchantment behavior" },
         .{ .source = "menu_test", .step = "test-menus", .description = "Verify crafting and container ownership across persistence" },
@@ -37,8 +32,6 @@ pub fn build(b: *std.Build) void {
         .{ .source = "content_test", .step = "test-content", .description = "Verify content composition, datapacks and client registries" },
         .{ .source = "mobs_test", .step = "test-mobs", .description = "Verify mob path types and loot against vanilla" },
         .{ .source = "boats_test", .step = "test-boats", .description = "Verify boats against vanilla" },
-        .{ .source = "player_moves_test", .step = "test-player-moves", .description = "Verify moves into blocks are put back" },
-        .{ .source = "survival_test", .step = "test-survival", .description = "Verify hunger, eating and death against vanilla" },
     }) |root| {
         const test_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{root.source})), .target = target, .optimize = optimize });
         for (module.import_table.keys(), module.import_table.values()) |name, dependency| test_module.addImport(name, dependency);

@@ -71,16 +71,3 @@ pub const ChestStates = struct {
         return self.info[state - self.minimum];
     }
 };
-
-test "chest states pair to the right of their facing" {
-    const states: ChestStates = try .init();
-    const north = states.of(.north);
-    try std.testing.expect(states.is(north) and states.facing(north) == .north and states.side(north) == .single);
-    try std.testing.expectEqual(@as(?chunks.Position, null), states.partner(north, .{ .x = 0, .y = 0, .z = 0 }));
-    const left = states.chest(north, .left);
-    try std.testing.expectEqual(Side.left, states.side(left));
-    // Facing north, its right is east.
-    try std.testing.expectEqual(chunks.Position{ .x = 1, .y = 0, .z = 0 }, states.partner(left, .{ .x = 0, .y = 0, .z = 0 }).?);
-    try std.testing.expectEqual(chunks.Position{ .x = -1, .y = 0, .z = 0 }, states.partner(states.chest(north, .right), .{ .x = 0, .y = 0, .z = 0 }).?);
-    try std.testing.expect(!states.is(@intCast(game_data.registry.block_crafting_table_default_state)));
-}

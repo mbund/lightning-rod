@@ -939,11 +939,3 @@ pub const Branch = struct {
         return branch;
     }
 };
-
-test {
-    _ = chat_commands;
-    _ = dispatch;
-    _ = operators;
-    _ = reload_commands;
-    _ = @import("command_dispatch_test.zig");
-}

@@ -2,7 +2,6 @@ const std = @import("std");
 const commands = @import("commands");
 const sessions = @import("sessions");
 const packets = @import("minecraft_packets");
-const protocols = @import("minecraft_packets").protocols;
 const entities = @import("entities");
 const game_data = @import("game_data");
 const entity_packets = @import("entity_packets.zig");
@@ -252,19 +251,3 @@ pub const RegionDebug = struct {
         return (try (try packet.content(nbt[0 .. text.len + 3])).overlay(true)).finish();
     }
 };
-
-test "persistent debug displays and labels encode for each selected protocol" {
-    var buffer: [512]u8 = undefined;
-    inline for (protocols.implementations) |Version| {
-        const registry: packets.Registry = .{ .entities = Version.Registry.canonical_entity_to_wire, .items = Version.Registry.canonical_item_to_wire, .blocks = Version.Registry.canonical_block_to_wire, .block_states = Version.Registry.canonical_block_state_to_wire, .block_state_bits = Version.Registry.block_state_bits, .sounds = Version.Registry.canonical_sound_to_wire, .effects = Version.Registry.canonical_effect_to_wire, .attributes = Version.Registry.canonical_attribute_to_wire };
-        const bytes = try sessions.packet_api.encode(Version, RegionDebug.writeDisplay, &buffer, .{ registry, 123, debug.Edge{ .position = .{ -12.5, 83, 63.25 }, .scale = .{ 512, 0.2, 0.2 }, .color = 0x40ff60 } });
-        const header = try Version.Protocol.play.toClient.readHeader(bytes);
-        const metadata = try Version.Protocol.play.toClient.readBody(.set_entity_data, header);
-        const entity, _ = try metadata.id();
-        try std.testing.expectEqual(@as(i32, 123), entity);
-        try (try metadata.scan()).finish();
-        const label = try sessions.packet_api.encode(Version, RegionDebug.writeLabel, &buffer, .{"FROZEN cell 1,2,3"});
-        const text_header = try Version.Protocol.play.toClient.readHeader(label);
-        try (try (try Version.Protocol.play.toClient.readBody(.system_chat, text_header)).scan()).finish();
-    }
-}

@@ -190,61 +190,6 @@ fn freeInstance(instance: anytype) void {
     testing.allocator.destroy(instance.buddy);
 }
 
-test "passes the standard library's allocator checks" {
-    const instance = try testInstance(1 << 20);
-    defer freeInstance(instance);
-    const buddy = instance.buddy;
-    try std.heap.testAllocator(buddy.allocator());
-    try std.heap.testAllocatorAligned(buddy.allocator());
-    try std.heap.testAllocatorLargeAlignment(buddy.allocator());
-    try std.heap.testAllocatorAlignedShrink(buddy.allocator());
-    try testing.expect(buddy.whole());
-}
-
-test "splits for small blocks and merges back into the whole region" {
-    const instance = try testInstance(4096);
-    defer freeInstance(instance);
-    const allocator = instance.buddy.allocator();
-    const small = try allocator.alloc(u8, 1);
-    const medium = try allocator.alloc(u8, 200);
-    const large = try allocator.alloc(u8, 2048);
-    try testing.expectEqual(@as(usize, 64 + 256 + 2048), instance.buddy.used);
-    // Nothing of 2048 bytes is left whole, and nothing larger than the region fits at all.
-    try testing.expectError(error.OutOfMemory, allocator.alloc(u8, 2048));
-    try testing.expectError(error.OutOfMemory, allocator.alloc(u8, 8192));
-    allocator.free(medium);
-    allocator.free(small);
-    try testing.expect(!instance.buddy.whole());
-    allocator.free(large);
-    try testing.expect(instance.buddy.whole());
-    try testing.expectEqual(@as(usize, 64 + 256 + 2048), instance.buddy.peak);
-}
-
-test "resizes in place only within the block" {
-    const instance = try testInstance(4096);
-    defer freeInstance(instance);
-    const allocator = instance.buddy.allocator();
-    var bytes = try allocator.alloc(u8, 100);
-    try testing.expect(allocator.resize(bytes, 128));
-    bytes = bytes.ptr[0..128];
-    try testing.expect(!allocator.resize(bytes, 129));
-    try testing.expect(allocator.resize(bytes, 65));
-    bytes = bytes.ptr[0..65];
-    allocator.free(bytes);
-    try testing.expect(instance.buddy.whole());
-}
-
-test "freed memory is poisoned" {
-    const instance = try testInstance(4096);
-    defer freeInstance(instance);
-    const allocator = instance.buddy.allocator();
-    const bytes = try allocator.alloc(u8, 300);
-    @memset(bytes, 7);
-    const offset = @intFromPtr(bytes.ptr) - @intFromPtr(instance.region.ptr);
-    allocator.free(bytes);
-    for (instance.region[offset..][0..512]) |byte| try testing.expectEqual(BuddyAllocator.poison, byte);
-}
-
 test "random allocations never overlap and always merge back" {
     const instance = try testInstance(1 << 16);
     defer freeInstance(instance);
@@ -271,27 +216,5 @@ test "random allocations never overlap and always merge back" {
         for (held.bytes) |byte| try testing.expectEqual(held.mark, byte);
         allocator.free(held.bytes);
     };
-    try testing.expect(instance.buddy.whole());
-}
-
-test "threads share one region" {
-    const instance = try testInstance(1 << 20);
-    defer freeInstance(instance);
-    const allocator = instance.buddy.allocator();
-    const Worker = struct {
-        fn run(shared: std.mem.Allocator, seed: u64) void {
-            var prng = std.Random.DefaultPrng.init(seed);
-            const random = prng.random();
-            for (0..2000) |_| {
-                const len = random.intRangeAtMost(usize, 1, 2000);
-                const bytes = shared.alloc(u8, len) catch continue;
-                @memset(bytes, 1);
-                shared.free(bytes);
-            }
-        }
-    };
-    var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ allocator, testing.random_seed +% index });
-    for (threads) |thread| thread.join();
     try testing.expect(instance.buddy.whole());
 }

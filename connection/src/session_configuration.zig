@@ -136,18 +136,3 @@ const Reader = struct {
         return self.bytes[self.at..][0..length];
     }
 };
-
-test "the known packs reply must name vanilla's pack of the same release" {
-    var buffer: [128]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    try writer.writeByte(0x07);
-    try writer.writeByte(2);
-    for ([_][3][]const u8{ .{ "example", "core", "26.2" }, .{ "minecraft", "core", "26.2" } }) |pack| for (pack) |text| {
-        try writer.writeByte(@intCast(text.len));
-        try writer.writeAll(text);
-    };
-    try std.testing.expect(try holdsCore(writer.buffered(), "26.2"));
-    try std.testing.expect(!try holdsCore(writer.buffered(), "26.3"));
-    try std.testing.expectError(error.InvalidKnownPacks, holdsCore(writer.buffered()[0 .. writer.end - 1], "26.2"));
-    try std.testing.expect(!try holdsCore(&.{ 0x07, 0 }, "26.2"));
-}

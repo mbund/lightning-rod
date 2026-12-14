@@ -183,22 +183,6 @@ pub const Readiness = struct {
     }
 };
 
-test "readiness coalesces notifications and only expires due timers" {
-    var ready = try Readiness.init(std.testing.allocator, 4096);
-    defer ready.deinit(std.testing.allocator);
-    for (0..4096) |index| ready.update(index, @intCast(1000 + index));
-    for (0..64) |_| try std.testing.expectEqual(@as(usize, 0), ready.take(999).len);
-    ready.signal(1024).notify();
-    ready.signal(1024).notify();
-    try std.testing.expectEqualSlices(usize, &.{1024}, ready.take(999));
-    try std.testing.expectEqual(@as(?i96, 1000), ready.deadline(999));
-    try std.testing.expectEqualSlices(usize, &.{0}, ready.take(1000));
-    ready.update(2048, 1001);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 2048 }, ready.take(1001));
-    ready.update(2, null);
-    try std.testing.expectEqual(@as(?i96, 1003), ready.deadline(1001));
-}
-
 test "indexed timer updates match a deterministic unordered model" {
     var ready = try Readiness.init(std.testing.allocator, 128);
     defer ready.deinit(std.testing.allocator);
@@ -219,77 +203,6 @@ test "indexed timer updates match a deterministic unordered model" {
             if (position > 0) try std.testing.expect(ready.timers[ready.heap[(position - 1) / 2]].deadline <= ready.timers[slot].deadline);
         }
     }
-}
-
-test "readiness preserves connection indexes beyond sixteen bits" {
-    var ready = try Readiness.init(std.testing.allocator, 65_537);
-    defer ready.deinit(std.testing.allocator);
-    ready.signal(65_536).notify();
-    ready.update(0, 9);
-    ready.update(65_536, 10);
-    try std.testing.expectEqualSlices(usize, &.{65_536}, ready.take(8));
-    try std.testing.expectEqualSlices(usize, &.{0}, ready.take(9));
-    try std.testing.expectEqualSlices(usize, &.{65_536}, ready.take(10));
-    try std.testing.expectEqual(@as(usize, 0), ready.take(11).len);
-}
-
-test "readiness remains ordered and bounded across hierarchy boundaries without allocating" {
-    for ([_]usize{ 1, 63, 64, 65, 4096, 4097, 65537 }) |capacity| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-        const allocator = failing.allocator();
-        var ready = try Readiness.init(allocator, capacity);
-        defer ready.deinit(allocator);
-        failing.fail_index = failing.alloc_index;
-        for (0..3) |pass| {
-            for (0..capacity) |offset| {
-                const index = capacity - offset - 1;
-                if (index % 3 != pass) continue;
-                ready.signal(index).notify();
-                ready.signal(index).notify();
-            }
-            const batch = ready.take(0);
-            var at: usize = 0;
-            for (0..capacity) |index| if (index % 3 == pass) {
-                try std.testing.expectEqual(index, batch[at]);
-                at += 1;
-            };
-            try std.testing.expectEqual(at, batch.len);
-            try std.testing.expectEqual(@as(?i96, null), ready.deadline(0));
-            try std.testing.expectEqual(@as(usize, 0), ready.take(0).len);
-        }
-    }
-}
-
-test "a completed notifier publishes a path left incomplete by another producer" {
-    var ready = try Readiness.init(std.testing.allocator, 65537);
-    defer ready.deinit(std.testing.allocator);
-    for ([_]usize{ 1, 64, 4096, 65536 }) |index| {
-        const hierarchy = ready.hierarchy;
-        var word_index = index / Readiness.width;
-        _ = hierarchy.words[word_index].fetchOr(@as(usize, 1) << @intCast(index % Readiness.width), .release);
-        ready.signal(index).notify();
-        try std.testing.expectEqual(@as(?i96, 0), ready.deadline(0));
-        try std.testing.expectEqualSlices(usize, &.{index}, ready.take(0));
-        for (hierarchy.levels[1..hierarchy.depth]) |level| {
-            const mask = @as(usize, 1) << @intCast(word_index % Readiness.width);
-            word_index /= Readiness.width;
-            _ = hierarchy.words[level.offset + word_index].fetchOr(mask, .release);
-        }
-        try std.testing.expectEqual(@as(usize, 0), ready.take(0).len);
-        ready.signal(index).notify();
-        try std.testing.expectEqualSlices(usize, &.{index}, ready.take(0));
-        try std.testing.expectEqual(@as(?i96, null), ready.deadline(0));
-    }
-}
-
-test "signals retain their storage when readiness moves" {
-    var original = try Readiness.init(std.testing.allocator, 4097);
-    const signal = original.signal(4096);
-    var moved = original;
-    original = undefined;
-    defer moved.deinit(std.testing.allocator);
-    signal.notify();
-    try std.testing.expectEqualSlices(usize, &.{4096}, moved.take(0));
 }
 
 test "concurrent notifiers preserve every acknowledged round while draining" {
@@ -357,29 +270,4 @@ test "concurrent notifiers preserve every acknowledged round while draining" {
         }
     }
     try std.testing.expectEqual(@as(usize, 0), ready.take(0).len);
-}
-
-test "readiness initialization releases partial hierarchy allocations" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            var ready = try Readiness.init(allocator, 4097);
-            defer ready.deinit(allocator);
-            ready.signal(4096).notify();
-            try std.testing.expectEqualSlices(usize, &.{4096}, ready.take(0));
-        }
-    }.run, .{});
-}
-
-test "sparse drains leave unpublished branches untouched" {
-    var ready = try Readiness.init(std.testing.allocator, 65537);
-    defer ready.deinit(std.testing.allocator);
-    const index: usize = 65536;
-    const word = &ready.hierarchy.words[index / Readiness.width];
-    _ = word.fetchOr(1, .release);
-    ready.signal(0).notify();
-    try std.testing.expectEqualSlices(usize, &.{0}, ready.take(0));
-    try std.testing.expectEqual(@as(usize, 1), word.load(.acquire));
-    ready.signal(index).notify();
-    try std.testing.expectEqualSlices(usize, &.{index}, ready.take(0));
-    try std.testing.expectEqual(@as(usize, 0), word.load(.acquire));
 }

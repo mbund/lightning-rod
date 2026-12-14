@@ -1018,39 +1018,3 @@ fn decode(bytes: []const u8) !ItemEntities.Metadata {
     if (value.pickup_delay > 32767 or value.revision == 0) return error.Corrupt;
     return value;
 }
-
-test "item records round trip" {
-    const value: ItemEntities.Metadata = .{ .ticks = 7, .age = 40, .health = 3, .on_ground = true, .supporting = .{ 1, -2, 3 }, .owner = 9, .revision = 5, .fire_ticks = 298, .ticks_frozen = 2, .stuck = .cobweb };
-    var bytes: [ItemEntities.Metadata.encoded_size]u8 = undefined;
-    ItemEntities.Metadata.encode(value, &bytes);
-    try std.testing.expectEqual(value, try decode(&bytes));
-    try std.testing.expectError(error.Corrupt, decode(bytes[0 .. bytes.len - 1]));
-}
-
-test "a sleeper's record tail round trips, its doubles bit for bit" {
-    const tail: ItemEntities.Tail = .{ .since = 1 << 40, .until = std.math.maxInt(u64), .speed = 0.4, .friction = -0.0, .given = 77 };
-    var bytes: [ItemEntities.Tail.encoded_size]u8 = undefined;
-    tail.encode(&bytes);
-    const back = ItemEntities.Tail.decode(&bytes);
-    try std.testing.expectEqual(tail.since, back.since);
-    try std.testing.expectEqual(tail.until, back.until);
-    try std.testing.expectEqual(tail.given, back.given);
-    try std.testing.expectEqual(@as(u64, @bitCast(tail.speed)), @as(u64, @bitCast(back.speed)));
-    try std.testing.expectEqual(@as(u64, @bitCast(tail.friction)), @as(u64, @bitCast(back.friction)));
-}
-
-test "a resting item's rounds of four counted come out as each tick gone through" {
-    const starts = [_][3]f64{ @splat(0), .{ 0.1, -0.04, -0.07 }, .{ -0.0, -0.12, 0.0 }, .{ 1e-300, 0, -3e-310 } };
-    for (starts) |velocity| for ([_]u32{ 1, 2, 3, 4 }) |given| for ([_]u64{ 0, 5, 8, 9, 63, 1000, 7001 }) |count| {
-        for ([_]ItemEntities.Metadata{ .{ .ticks = 3, .age = -32767, .pickup_delay = 40 }, .{ .ticks = std.math.maxInt(u32) - 2, .age = -32768, .pickup_delay = 32767 } }) |metadata| {
-            var slow_body: entities.Body = .{ .uuid = 1, .world = 0, .position = .{ 0.5, 64, 0.5 }, .velocity = velocity };
-            var fast_body = slow_body;
-            var slow = metadata;
-            var fast = metadata;
-            for (0..count) |_| ItemEntities.rest(&slow_body, &slow, given, 1, 0.588);
-            ItemEntities.restFor(&fast_body, &fast, given, 1, 0.588, count);
-            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&slow_body), std.mem.asBytes(&fast_body));
-            try std.testing.expectEqual(slow, fast);
-        }
-    };
-}

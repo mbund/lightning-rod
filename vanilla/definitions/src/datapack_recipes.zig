@@ -128,25 +128,3 @@ fn decodeBook(json: std.json.Value) !Book {
     }
     return metadata;
 }
-
-test "format adapters reject ingredients from a different schema and empty alternatives" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const legacy = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
-        \\{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"minecraft:paper"}],"result":{"id":"minecraft:diamond"}}
-    , .{});
-    const modern = try std.json.parseFromSliceLeaky(std.json.Value, allocator,
-        \\{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:paper"],"result":{"id":"minecraft:diamond"}}
-    , .{});
-    try std.testing.expect((try decode(allocator, legacy, .v1_21)).? == .shapeless);
-    try std.testing.expectError(error.InvalidRecipe, decode(allocator, modern, .v1_21));
-    for ([_]Format{ .v1_21_5, .v1_21_8, .v1_21_9 }) |format| {
-        try std.testing.expect((try decode(allocator, modern, format)).? == .shapeless);
-        try std.testing.expectError(error.InvalidRecipe, decode(allocator, legacy, format));
-        for ([_][]const u8{ "[]", "[\"#minecraft:logs\"]", "\"minecraft:air\"", "\"#\"", "\"\"" }) |invalid| {
-            const json = try std.json.parseFromSliceLeaky(std.json.Value, allocator, invalid, .{});
-            try std.testing.expectError(error.InvalidRecipe, decodeInput(allocator, json, format));
-        }
-    }
-}

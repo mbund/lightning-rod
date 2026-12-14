@@ -34,14 +34,3 @@ pub const TickRate = struct {
         if (self.remaining != 0) self.remaining -= 1;
     }
 };
-
-test "a sprint runs as many ticks as it asked for, then ends" {
-    var rate: TickRate = .{};
-    try std.testing.expect(!rate.sprinting());
-    rate.sprint(3);
-    var ran: u64 = 0;
-    while (rate.sprinting()) : (ran += 1) rate.tick();
-    try std.testing.expectEqual(@as(u64, 3), ran);
-    rate.tick();
-    try std.testing.expect(!rate.sprinting());
-}

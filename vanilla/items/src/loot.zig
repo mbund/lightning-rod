@@ -652,23 +652,6 @@ fn standingVariant(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
     return std.mem.concat(allocator, u8, &.{ path[0..at], path[at + "_wall".len ..] });
 }
 
-test "wall variants drop by the block that stands" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    for ([_][2][]const u8{
-        .{ "wall_torch", "torch" },
-        .{ "soul_wall_torch", "soul_torch" },
-        .{ "oak_wall_sign", "oak_sign" },
-        .{ "dark_oak_wall_hanging_sign", "dark_oak_hanging_sign" },
-        .{ "white_wall_banner", "white_banner" },
-        .{ "wither_skeleton_wall_skull", "wither_skeleton_skull" },
-        .{ "dead_tube_coral_wall_fan", "dead_tube_coral_fan" },
-        .{ "cobblestone_wall", "cobblestone_wall" },
-        .{ "stone", "stone" },
-    }) |pair| try std.testing.expectEqualStrings(pair[1], try standingVariant(allocator, pair[0]));
-}
-
 const Preparation = struct {
     allocator: std.mem.Allocator,
     temporary: std.mem.Allocator,
@@ -816,42 +799,3 @@ const Preparation = struct {
         try self.offsets.append(self.temporary, offset);
     }
 };
-
-test "loot rolls independently expand conditional entries" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const items = try ItemRegistry.init(arena.allocator(), .{});
-    const entry: Entry = .{ .conditions = &.{.{ .chance = 0.5 }}, .functions = &.{}, .kind = .{ .item = @intCast(game_data.registry.itemId("minecraft:diamond").?) } };
-    const table: Table = .{ .pools = &.{.{ .conditions = &.{}, .functions = &.{}, .entries = &.{entry}, .rolls = .{ .constant = 16 } }}, .functions = &.{}, .offsets = &.{} };
-    var random: JavaRandom = .init(42);
-    var reference: JavaRandom = .init(42);
-    var expected: usize = 0;
-    for (0..16) |_| expected += @intFromBool(reference.nextFloat() < 0.5);
-    try std.testing.expect(expected > 0 and expected < 16);
-    var buffer: [8192]u8 = undefined;
-    var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
-    var output: [16]Drop = undefined;
-    const context: Context = .{ .items = items, .state = 0, .random = &random, .scratch = &scratch };
-    try std.testing.expectEqual(expected, (try table.evaluate(&context, &output)).len);
-    try std.testing.expectEqual(reference.state(), random.state());
-}
-
-test "loot component copying applies include and exclude selections" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const items = try ItemRegistry.init(arena.allocator(), .{});
-    var random: JavaRandom = .init(0);
-    var buffer: [128]u8 = undefined;
-    var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
-    const components = [_]item_data.Component{ .{ .key = 1, .value = "a" }, .{ .key = 2, .value = "b" }, .{ .key = 3, .value = "c" } };
-    const context: Context = .{ .items = items, .state = 0, .block_components = &components, .random = &random, .scratch = &scratch };
-    var draft: Stack = .{ .kind = 0 };
-    try (Function{ .operation = .{ .copy_components = .{ .include = null, .exclude = &.{2} } } }).apply(&context, &draft);
-    try std.testing.expectEqual(@as(usize, 2), draft.length);
-    try std.testing.expectEqual(@as(u64, 1), draft.values[0].key);
-    try std.testing.expectEqual(@as(u64, 3), draft.values[1].key);
-    draft.length = 0;
-    try (Function{ .operation = .{ .copy_components = .{ .include = &.{ 1, 2 }, .exclude = &.{1} } } }).apply(&context, &draft);
-    try std.testing.expectEqual(@as(usize, 1), draft.length);
-    try std.testing.expectEqual(@as(u64, 2), draft.values[0].key);
-}

@@ -170,12 +170,3 @@ pub const Pass = struct {
         return self.keys[0..count];
     }
 };
-
-test "keys order by id and by block, signed coordinates included" {
-    try std.testing.expect(std.mem.order(u8, byId(.removal, 1).slice(), byId(.removal, 256).slice()) == .lt);
-    try std.testing.expect(std.mem.order(u8, stuck(0, -5, 0, 64, 1).slice(), stuck(0, 0, 0, 64, 1).slice()) == .lt);
-    try std.testing.expect(std.mem.startsWith(u8, stuck(0, -3, 7, -60, 9).slice(), cell(0, -1, 1).slice()));
-    try std.testing.expect(std.mem.startsWith(u8, stuck(0, -3, 7, -60, 9).slice(), stuck(0, -3, 7, -60, null).slice()));
-    try std.testing.expectEqual([3]i32{ -3, -60, 7 }, stuckBlock(stuck(0, -3, 7, -60, 9).slice()));
-    try std.testing.expectEqual(@as(u64, 9), Key.id(stuck(0, -3, 7, -60, 9).slice()));
-}

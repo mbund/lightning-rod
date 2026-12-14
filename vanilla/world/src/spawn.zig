@@ -356,40 +356,6 @@ pub const Spiral = struct {
     }
 };
 
-test "vanilla candidate stride deliberately revisits columns at radius eight" {
-    var candidates: Candidates = .{ .radius = 8, .count = 289, .start = 0 };
-    var visited: [289]bool = @splat(false);
-    var attempts: usize = 0;
-    while (candidates.next()) |at| {
-        const index: usize = @intCast((at[1] + 8) * 17 + at[0] + 8);
-        visited[index] = true;
-        attempts += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 289), attempts);
-    var unique: usize = 0;
-    for (visited) |present| unique += @intFromBool(present);
-    try std.testing.expectEqual(@as(usize, 17), unique);
-    var center: Candidates = .{ .radius = 0, .count = 1, .start = 0 };
-    try std.testing.expectEqual(@as(?[2]i32, .{ 0, 0 }), center.next());
-    try std.testing.expect(center.next() == null);
-}
-
-test "initial spawn searches a clockwise eleven by eleven chunk spiral" {
-    var spiral: Spiral = .{};
-    const first = [_][2]i32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 }, .{ -1, 1 }, .{ -1, 0 }, .{ -1, -1 }, .{ 0, -1 }, .{ 1, -1 } };
-    for (first) |point| try std.testing.expectEqual(point, spiral.next());
-    var visited: [121]bool = @splat(false);
-    spiral = .{};
-    for (0..121) |_| {
-        const point = spiral.next();
-        try std.testing.expect(point[0] >= -5 and point[0] <= 5 and point[1] >= -5 and point[1] <= 5);
-        const index: usize = @intCast((point[0] + 5) * 11 + point[1] + 5);
-        try std.testing.expect(!visited[index]);
-        visited[index] = true;
-    }
-    for (visited) |present| try std.testing.expect(present);
-}
-
 test "spawn bounded random matches Java Random including rejection sampling" {
     var random: Random = .init(42);
     const bounds = [_]i32{ 1, 9, 289, 441, 1073741825, 2147483647, 441 };

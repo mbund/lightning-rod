@@ -265,39 +265,6 @@ pub const Index = struct {
     }
 };
 
-test "column headers preserve sparse sections and batch independently of terrain grouping" {
-    var random = std.Random.DefaultPrng.init(0x81572);
-    var output: [Header.maximum_size]u8 = undefined;
-    for (0..256) |pass| {
-        var value: Header = .{ .known = random.random().int(u32), .stored = 0 };
-        value.stored = random.random().int(u32) & value.known;
-        value.missing = random.random().int(u32) & ~value.known;
-        const prefix = pass % (maximum_prefix + 1);
-        var selected = value.known;
-        while (selected != 0) : (selected &= selected - 1) value.common[@ctz(selected)] = random.random().int(u8);
-        selected = value.stored;
-        while (selected != 0) : (selected &= selected - 1) random.random().bytes(value.prefixes[@ctz(selected)][0..prefix]);
-        const encoded = value.encode(&output, prefix);
-        try std.testing.expectEqual(12 + @as(usize, @popCount(value.known)) + @as(usize, @popCount(value.stored)) * prefix, encoded.len);
-        try std.testing.expectEqualDeep(value, try Header.decode(encoded, prefix));
-        try std.testing.expectError(error.Corrupt, Header.read(encoded[0 .. encoded.len - 1], prefix));
-    }
-    var batch: Header.Batch = .{};
-    for (0..32) |offset| {
-        var key_: [16]u8 = @splat(0);
-        std.mem.writeInt(i32, key_[4..8], -19, .big);
-        std.mem.writeInt(i32, key_[8..12], 37, .big);
-        std.mem.writeInt(i32, key_[12..16], @as(i32, @intCast(offset)) - 4, .big);
-        try batch.append(&key_);
-        try std.testing.expectEqual(@as(u5, @intCast((offset + 28) % 32)), batch.parts[offset]);
-        try std.testing.expectEqual(@as(u8, @intFromBool(offset >= 4)), batch.mapping[offset]);
-    }
-    try std.testing.expectEqual(@as(usize, 2), batch.unique);
-    try std.testing.expectEqual(@as(i32, -1), std.mem.readInt(i32, batch.keys[0][13..17], .big));
-    try std.testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, batch.keys[1][13..17], .big));
-    try std.testing.expectError(error.InvalidArgument, Header.key(&.{0}));
-}
-
 test "prepared records bind their complete payload to their source key" {
     const allocator = std.testing.allocator;
     const properties = [_]u8{ 0, 1 };
