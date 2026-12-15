@@ -12,7 +12,8 @@
 
 const std = @import("std");
 const chunks = @import("chunks");
-const system = @import("lightning_rod").system;
+const lightning_rod = @import("lightning_rod");
+const system = lightning_rod.system;
 const reactions = @import("reactions.zig");
 const block_events = @import("block_events.zig");
 const domains_module = @import("domains").domains;
@@ -93,6 +94,7 @@ pub const WorldBlocks = struct {
         /// Which states carry block entities that send clients data of themselves. Without it no
         /// state does.
         blocks: ?*BlockProperties = null,
+        digests: *lightning_rod.Digests,
     };
 
     const sections_max = loader_module.sections_max;
@@ -160,6 +162,9 @@ pub const WorldBlocks = struct {
     removal_count: usize = 0,
     /// Writing block entity data, of which the store tells this.
     storing: bool = false,
+    /// Every block set and every block entity's data written, in order, hashed one after another:
+    /// two runs that set the same blocks the same way agree on it.
+    edits_hash: u64 = 0,
     /// Hears of sets before the store has them.
     storing_hook: ?StoringHook = null,
 
@@ -221,6 +226,7 @@ pub const WorldBlocks = struct {
         @memset(self.biome_refs, no_biomes);
         @memset(self.rows, .{});
         deps.domains.waitForBlocks();
+        try deps.digests.register(.init(WorldBlocks, self, id, digest));
         // First of all who hear of edits, so the rest read what is so.
         try deps.chunks.observe(.init(self, changed));
         deps.chunks.setWriter(.init(WorldBlocks, self, write));
@@ -472,9 +478,28 @@ pub const WorldBlocks = struct {
     /// they hold: nothing to do here.
     fn storeData(self: *WorldBlocks, world: u32, writes: []const chunks.Chunks.BlockEntityWrite) !void {
         assert(!self.storing);
+        for (writes) |stored| {
+            self.hashEdit(world, stored.position, stored.state);
+            self.edits_hash = std.hash.Wyhash.hash(self.edits_hash, stored.bytes orelse &.{});
+        }
         self.storing = true;
         defer self.storing = false;
         try self.deps.chunks.setBlockEntities(world, writes);
+    }
+
+    fn hashEdit(self: *WorldBlocks, world: u32, position: chunks.Position, state: u16) void {
+        var bytes: [18]u8 = undefined;
+        std.mem.writeInt(u32, bytes[0..4], world, .little);
+        std.mem.writeInt(i32, bytes[4..8], position.x, .little);
+        std.mem.writeInt(i32, bytes[8..12], position.y, .little);
+        std.mem.writeInt(i32, bytes[12..16], position.z, .little);
+        std.mem.writeInt(u16, bytes[16..18], state, .little);
+        self.edits_hash = std.hash.Wyhash.hash(self.edits_hash, &bytes);
+    }
+
+    /// The blocks as set, by the hash of every edit so far.
+    pub fn digest(self: *WorldBlocks) !u64 {
+        return self.edits_hash;
     }
 
     fn sameBlock(self: *const WorldBlocks, a: u16, b: u16) bool {
@@ -558,6 +583,7 @@ pub const WorldBlocks = struct {
 
     /// Writes a block where it lies, or in the store where nothing is in memory.
     fn put(self: *WorldBlocks, world: u32, position: chunks.Position, old: u16, state: u16, clients: bool) !void {
+        self.hashEdit(world, position, state);
         const at = self.place(world, position.x >> 4, position.y >> 4, position.z >> 4) orelse {
             if (self.storing_hook) |hook| hook.direct(hook.context, world, position);
             return self.deps.chunks.setBlock(world, position, state);
@@ -795,6 +821,7 @@ pub const WorldBlocks = struct {
             const old = if (at) |found| try self.sections.set(found.row, found.section, edit.index, edit.state) else before;
             if (old == edit.state) continue;
             const cell: i32 = edit.index;
+            self.hashEdit(section.world, .{ .x = section.x * 16 + (cell & 15), .y = section.y * 16 + (cell >> 8), .z = section.z * 16 + ((cell >> 4) & 15) }, edit.state);
             (try self.changes.add()).* = .{
                 .x = section.x * 16 + (cell & 15),
                 .z = section.z * 16 + ((cell >> 4) & 15),

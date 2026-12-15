@@ -26,7 +26,7 @@ const Mob = mob_state.Mob;
 const assert = std.debug.assert;
 
 /// Debug builds check every skip against the work it skips.
-const verify_rest = entities.verify_still;
+const verify_rest = entities.verify;
 
 /// What this tick found that keeps a mob from resting.
 const Findings = struct {

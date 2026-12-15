@@ -31,7 +31,7 @@ pub const Difficulty = struct {
     pub const id = "minecraft:difficulty";
     /// A dedicated server starts on easy, as server.properties says.
     pub const Configuration = struct { level: Level = .easy, locked: bool = false };
-    pub const Dependencies = struct { players: *Players, storage: lightning_rod.storage.Space };
+    pub const Dependencies = struct { players: *Players, storage: lightning_rod.storage.Space, digests: *lightning_rod.Digests };
 
     const View = struct { generation: u32 = 0, life: u32 = 0, revision: u64 = 0, told: bool = false };
 
@@ -50,6 +50,7 @@ pub const Difficulty = struct {
             self.level = @fromBackingInt(@intCast(bytes[1]));
             self.locked = bytes[2] != 0;
         }
+        try deps.digests.register(.init(Difficulty, self, id, digest));
         return self;
     }
 
@@ -76,13 +77,18 @@ pub const Difficulty = struct {
             if (view.generation != handle.generation) view.* = .{ .generation = handle.generation };
             if (player.configuring or player.stage != .ready) continue;
             if (view.told and view.life == player.life and view.revision == self.revision) continue;
-            if (!players.sendPacket(.{ write_1_21_5, write_1_21_6 }, player.protocol, handle, .{ self.level, self.locked })) continue;
+            players.sendPacket(.{ write_1_21_5, write_1_21_6 }, player.protocol, handle, .{ self.level, self.locked });
             view.* = .{ .generation = handle.generation, .life = player.life, .revision = self.revision, .told = true };
         }
     }
 
     pub fn checkpoint(self: *Difficulty, space: lightning_rod.storage.Space) !void {
         try records.Value.init(space).write(&.{ 1, @backingInt(self.level), @intFromBool(self.locked) });
+    }
+
+    /// The difficulty as it is saved.
+    pub fn digest(self: *Difficulty) !u64 {
+        return std.hash.Wyhash.hash(0, &.{ @backingInt(self.level), @intFromBool(self.locked) });
     }
 
     fn write_1_21_5(packet: wire_1_21_5.play.toClient.packet_change_difficulty.Writer, level: Level, locked: bool) ![]u8 {

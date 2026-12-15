@@ -5,6 +5,7 @@
 //! touches water hardens.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Reaction = @import("world_blocks").reactions.Reaction;
@@ -437,6 +438,7 @@ pub const Fluids = struct {
         loot: *BlockLoot,
         levels: *Levels,
         players: *Players,
+        generators: *lightning_rod.Generators,
     };
 
     deps: Dependencies,
@@ -463,6 +465,7 @@ pub const Fluids = struct {
             .signs = try allocator.alloc(bool, registry.blocks.len),
             .effects = try .init(allocator, deps.players),
         };
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         try self.readTags();
         try deps.block_definitions.registry.onChange(self, readTags);
         for ([_][]const u8{ "minecraft:water", "minecraft:flowing_water", "minecraft:lava", "minecraft:flowing_lava" }, &self.kinds) |name, *kind| {

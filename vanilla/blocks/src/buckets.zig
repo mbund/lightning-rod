@@ -3,6 +3,7 @@
 //! the item use packet, as vanilla's buckets pass the use on a block and act on the item use.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const chunks = @import("chunks");
 const game_data = @import("game_data");
@@ -66,6 +67,7 @@ pub const Buckets = struct {
         fluids: *fluids.Fluids,
         levels: *Levels,
         attributes: *EquipmentAttributes,
+        generators: *lightning_rod.Generators,
     };
 
     const Bucket = enum { empty, water, lava };
@@ -98,6 +100,7 @@ pub const Buckets = struct {
             .end_portal = try blockOf("minecraft:end_portal"),
             .end_gateway = try blockOf("minecraft:end_gateway"),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         try deps.actions.on(item_actions.Binding.bind(Buckets, self, use));
         return self;
     }

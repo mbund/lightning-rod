@@ -17,11 +17,12 @@ pub fn build(b: *std.Build) void {
     const metrics = b.dependency("metrics", .{ .target = target, .optimize = optimize }).module("metrics");
     const storage = b.dependency("storage", .{ .target = target, .optimize = optimize });
     const system = b.dependency("system", .{ .target = target, .optimize = optimize }).module("system");
+    const records = b.dependency("records", .{ .target = target, .optimize = optimize }).module("records");
     const module = b.addModule("lightning_rod", .{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "metrics", .module = metrics }, .{ .name = "storage", .module = storage.module("storage") }, .{ .name = "system", .module = system } },
+        .imports = &.{ .{ .name = "metrics", .module = metrics }, .{ .name = "records", .module = records }, .{ .name = "storage", .module = storage.module("storage") }, .{ .name = "system", .module = system } },
     });
     const library = b.addLibrary(.{ .name = "lightning_rod", .root_module = module });
     b.getInstallStep().dependOn(&library.step);
@@ -48,6 +49,16 @@ pub fn build(b: *std.Build) void {
     }) }));
     test_step.dependOn(&tick_rate_tests.step);
     core_test_step.dependOn(&tick_rate_tests.step);
+    for ([_][]const u8{ "src/digests.zig", "src/generators.zig" }) |path| {
+        const determinism_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "records", .module = records }, .{ .name = "storage", .module = storage.module("storage") } },
+        }) }));
+        test_step.dependOn(&determinism_tests.step);
+        core_test_step.dependOn(&determinism_tests.step);
+    }
     const runtime_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/runtime/memset.zig"),
         .target = target,

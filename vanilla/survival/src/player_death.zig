@@ -51,6 +51,7 @@ pub const PlayerDeath = struct {
         replication: *Replication,
         visibility: *Visibility,
         chat: *Chat,
+        generators: *lightning_rod.Generators,
     };
 
     /// LivingEntity.deathTime of a player's life, and whether its body is hidden for it.
@@ -83,6 +84,7 @@ pub const PlayerDeath = struct {
             .audiences = try .init(allocator, 2, deps.players.records.len),
             .bodies = try deps.visibility.createLayer(),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         self.audiences.row(0).fill();
         try deps.damage.onDeath(.init(PlayerDeath, self, onDeath));
         try deps.player_ticks.on(.connection, .init(PlayerDeath, self, turn));
@@ -97,7 +99,7 @@ pub const PlayerDeath = struct {
         const buffer = &self.message;
         const show = self.deps.player_states.config.show_death_messages;
         const message = if (show) try self.deps.damage.deathMessage(slot, buffer) else try component.plain(buffer, "");
-        _ = self.deps.players.sendPacket(writeCombatKill, player.protocol, handle, .{ entity_effects.playerId(slot), message });
+        self.deps.players.sendPacket(writeCombatKill, player.protocol, handle, .{ entity_effects.playerId(slot), message });
         if (show and !self.deps.chat.broadcastComponentTo(.{ .players = self.deps.visibility.announcements.filter(handle, self.audiences.row(0).view(), self.audiences.row(1)) }, message))
             std.log.warn("event=death_message_dropped player={d}", .{slot});
         // Player.dropEquipment: a spectator keeps everything, as does everyone by the rule.

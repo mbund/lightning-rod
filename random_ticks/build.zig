@@ -10,6 +10,7 @@ pub fn build(b: *std.Build) void {
     module.addImport("chunks", b.dependency("chunks", .{ .target = target, .optimize = optimize }).module("chunks"));
     module.addImport("world_blocks", b.dependency("world_blocks", .{ .target = target, .optimize = optimize }).module("world_blocks"));
     module.addImport("worlds", b.dependency("worlds", .{ .target = target, .optimize = optimize }).module("worlds"));
+    module.addImport("lightning_rod", b.dependency("lightning_rod", .{ .target = target, .optimize = optimize }).module("lightning_rod"));
 
     // Standalone development selects every supported release, as a server does by default.
     // Consumers supply their own selection.

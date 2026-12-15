@@ -49,6 +49,7 @@ pub const WorldBorder = struct {
         worlds: *Worlds,
         dimensions: *Dimensions,
         players: *Players,
+        digests: *lightning_rod.Digests,
     };
 
     /// Center, size, damage, safe zone, warning time and blocks, then the target size and the
@@ -147,6 +148,7 @@ pub const WorldBorder = struct {
         const self = try allocate(allocator, config, deps);
         if (try records.Value.init(deps.storage).read(&self.saved)) |length| self.apply(try .decode(self.saved[0..length]));
         self.refreshScales();
+        try deps.digests.register(.init(WorldBorder, self, id, digest));
         return self;
     }
 
@@ -360,29 +362,28 @@ pub const WorldBorder = struct {
                 }
             }
             if (!view.told) {
-                if (!players.sendPacket(writeInitialize, player.protocol, handle, .{now})) continue;
+                players.sendPacket(writeInitialize, player.protocol, handle, .{now});
                 view.told = true;
                 view.sent = self.revisions;
                 continue;
             }
             if (view.sent.center != self.revisions.center) {
-                if (!players.sendPacket(writeCenter, player.protocol, handle, .{now})) continue;
+                players.sendPacket(writeCenter, player.protocol, handle, .{now});
                 view.sent.center = self.revisions.center;
             }
             if (view.sent.size != self.revisions.size) {
-                const queued = if (now.remaining > 0)
+                if (now.remaining > 0)
                     players.sendPacket(writeLerp, player.protocol, handle, .{now})
                 else
                     players.sendPacket(writeSize, player.protocol, handle, .{now});
-                if (!queued) continue;
                 view.sent.size = self.revisions.size;
             }
             if (view.sent.warning_time != self.revisions.warning_time) {
-                if (!players.sendPacket(writeWarningTime, player.protocol, handle, .{now})) continue;
+                players.sendPacket(writeWarningTime, player.protocol, handle, .{now});
                 view.sent.warning_time = self.revisions.warning_time;
             }
             if (view.sent.warning_blocks != self.revisions.warning_blocks) {
-                if (!players.sendPacket(writeWarningBlocks, player.protocol, handle, .{now})) continue;
+                players.sendPacket(writeWarningBlocks, player.protocol, handle, .{now});
                 view.sent.warning_blocks = self.revisions.warning_blocks;
             }
         }
@@ -476,6 +477,11 @@ pub const WorldBorder = struct {
         if (std.mem.eql(u8, &bytes, &self.saved)) return;
         try records.Value.init(space).write(&bytes);
         self.saved = bytes;
+    }
+
+    /// The border as it is saved, its move under way included.
+    pub fn digest(self: *WorldBorder) !u64 {
+        return std.hash.Wyhash.hash(0, &self.settings().encode());
     }
 };
 

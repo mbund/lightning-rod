@@ -8,6 +8,7 @@ const std = @import("std");
 const vanilla = @import("vanilla");
 const game_data = @import("game_data");
 const Simulation = @import("main.zig").Simulation;
+const Digests = @import("lightning_rod").Digests;
 
 /// The ground events land on: around the player's 8, 8, on the flat world's grass at 64.
 const low: [2]i32 = .{ -24, -24 };
@@ -143,8 +144,8 @@ pub const Fuzz = struct {
             };
         }
         if (chance(r, 0.4)) {
-            const dropped = simulation.get(vanilla.ItemEntities);
-            try dropped.checkpoint(dropped.deps.storage);
+            // Every plugin's, which with verification on asserts the tick digest is as it was.
+            try simulation.checkpointNow();
             try run.note(tick, .checkpoint);
         }
         if (chance(r, 0.2)) {
@@ -189,14 +190,15 @@ pub const Fuzz = struct {
 pub const What = enum { edits, items, orbs, arrows, tridents, boat, falling, tnt, animal, baby, animal_changed, checkpoint, restart, walk_off };
 pub const Event = struct { tick: usize, what: What };
 
-/// The kinds whose state a run holds a digest of each tick.
-pub const kinds = [_][]const u8{ "mobs", "orbs", "projectiles", "items", "boats", "tnt", "sand" };
-
-/// One seed's run: each tick's digests, by `kinds`, and the events before each tick.
+/// One seed's run: each tick's digest, part by part as the simulation registered them, and the
+/// events before each tick.
 pub const Run = struct {
     allocator: std.mem.Allocator,
     seed: u64,
-    digests: std.ArrayList([kinds.len]u64) = .empty,
+    /// The parts' names, which the plugins keep for as long as the program runs.
+    names: [Digests.parts_max][]const u8 = undefined,
+    count: usize = 0,
+    digests: std.ArrayList(Digests.Snapshot) = .empty,
     events: std.ArrayList(Event) = .empty,
 
     pub fn deinit(self: *Run) void {
@@ -204,25 +206,40 @@ pub const Run = struct {
         self.events.deinit(self.allocator);
     }
 
+    /// The tick digest as the tick ends, every part of it.
+    pub fn record(self: *Run, simulation: *Simulation) !void {
+        const parts = simulation.digests.registered();
+        if (self.digests.items.len == 0) {
+            for (parts, self.names[0..parts.len]) |part, *name| name.* = part.name;
+            self.count = parts.len;
+        }
+        if (parts.len != self.count) return error.DigestPartsChanged;
+        var snapshot: Digests.Snapshot = @splat(0);
+        try simulation.digests.take(&snapshot);
+        try self.digests.append(self.allocator, snapshot);
+    }
+
     pub fn note(self: *Run, tick: usize, what: What) !void {
         try self.events.append(self.allocator, .{ .tick = tick, .what = what });
     }
 };
 
-/// Holds two runs of one seed to each other, tick by tick. Where they part, the tick is written
-/// with the kinds that differ and the events of the twenty ticks before it.
+/// Holds two runs of one seed to each other, tick by tick, on the whole tick digest. Where they
+/// part, the tick is written with the parts that differ and the events of the twenty ticks before it.
 pub fn agree(first: *const Run, second: *const Run, writer: *std.Io.Writer) !bool {
     if (first.digests.items.len != second.digests.items.len) return error.RunsDifferInLength;
+    if (first.count != second.count) return error.RunsDifferInParts;
+    for (first.names[0..first.count], second.names[0..second.count]) |one, other| if (!std.mem.eql(u8, one, other)) return error.RunsDifferInParts;
     for (first.digests.items, second.digests.items, 0..) |one_tick, other_tick, tick| {
-        if (std.mem.eql(u64, &one_tick, &other_tick)) continue;
+        if (std.mem.eql(u64, one_tick[0..first.count], other_tick[0..first.count])) continue;
         try writer.print("fuzz seed={d}: the runs part at tick {d} in", .{ first.seed, tick });
-        for (kinds, one_tick, other_tick) |name, one, other| if (one != other) try writer.print(" {s}", .{name});
+        for (first.names[0..first.count], one_tick[0..first.count], other_tick[0..first.count]) |name, one, other| if (one != other) try writer.print(" {s}", .{name});
         try writer.writeAll(", after");
         for (first.events.items) |event| if (event.tick <= tick and event.tick + 20 >= tick) try writer.print(" {s}@{d}", .{ @tagName(event.what), event.tick });
         try writer.writeAll("\n");
         return false;
     }
-    try writer.print("fuzz seed={d}: {d} ticks, both runs agree\n", .{ first.seed, first.digests.items.len });
+    try writer.print("fuzz seed={d}: {d} ticks, both runs agree on {d} parts\n", .{ first.seed, first.digests.items.len, first.count });
     return true;
 }
 

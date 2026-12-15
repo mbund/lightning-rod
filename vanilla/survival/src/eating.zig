@@ -3,6 +3,7 @@
 //! is left of it, a bowl or a bottle, given back, with the status effects it gives or takes.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
@@ -43,6 +44,7 @@ pub const Eating = struct {
         levels: *Levels,
         falls: *FallDamage,
         replication: *Replication,
+        generators: *lightning_rod.Generators,
     };
 
     deps: Dependencies,
@@ -58,6 +60,7 @@ pub const Eating = struct {
             .effects = try .init(allocator, deps.players),
             .entity = try .init(allocator, deps.players),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         try deps.actions.on(item_actions.Binding.bind(Eating, self, onUse));
         try deps.using.onConsume(.init(Eating, self, onUseTick, onFinish));
         return self;

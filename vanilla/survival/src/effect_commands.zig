@@ -7,7 +7,7 @@ const game_data = @import("game_data");
 const commands = @import("commands");
 const storage = @import("storage");
 const Players = @import("players").players.Players;
-const Random = @import("vanilla_content").random.Random;
+const lightning_rod = @import("lightning_rod");
 const effects = @import("effects.zig");
 const StatusEffects = @import("status_effects.zig").StatusEffects;
 
@@ -29,7 +29,7 @@ pub const Others = struct {
 pub const EffectCommands = struct {
     pub const id = "minecraft:effect_commands";
     pub const Configuration = struct { seed: u64 = 0x656666656374 };
-    pub const Dependencies = struct { commands: *commands.Commands, players: *Players, status_effects: *StatusEffects, storage: storage.Space };
+    pub const Dependencies = struct { commands: *commands.Commands, players: *Players, status_effects: *StatusEffects, generators: *lightning_rod.Generators };
     pub const permission: commands.Permission = .{ .name = "minecraft.command.effect", .description = "Give or clear player status effects" };
     const Action = enum { give, clear };
     const Arguments = struct {
@@ -45,25 +45,20 @@ pub const EffectCommands = struct {
     const max_seconds = 1_000_000;
 
     deps: Dependencies,
-    random: Random,
+    random: std.Random.DefaultPrng,
     targets: []usize,
     /// The reply a command sends.
     reply: [160]u8 = undefined,
     others: ?Others = null,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*EffectCommands {
-        const self = try allocate(allocator, config, deps);
-        self.random = try Random.init(config.seed, deps.storage);
-        return self;
-    }
-
-    pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*EffectCommands {
         const self = try allocator.create(EffectCommands);
         self.* = .{
             .deps = deps,
-            .random = .{ .source = .init(config.seed) },
+            .random = .init(config.seed),
             .targets = try allocator.alloc(usize, deps.players.records.len),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         _ = try deps.commands.register(self, commands.leaf(EffectCommands, Arguments, .{
             .name = "effect",
             .description = "Give or clear status effects",
@@ -85,10 +80,6 @@ pub const EffectCommands = struct {
     pub fn useOthers(self: *EffectCommands, others: Others) !void {
         if (self.others != null) return error.DuplicateEffectTargets;
         self.others = others;
-    }
-
-    pub fn checkpoint(self: *EffectCommands, space: storage.Space) !void {
-        try self.random.checkpoint(space);
     }
 
     fn effectOf(name: []const u8) ?u8 {
@@ -218,7 +209,7 @@ pub const EffectCommands = struct {
                 }
                 if (target[1] == 'r') {
                     candidates += 1;
-                    if (self.random.source.random().uintLessThan(u64, candidates) == 0) {
+                    if (self.random.random().uintLessThan(u64, candidates) == 0) {
                         self.targets[0] = index;
                         count = 1;
                     }

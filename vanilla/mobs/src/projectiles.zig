@@ -10,6 +10,7 @@
 //! section order so they share reads, and tests only the living things under its swept box.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const IndexSet = @import("lightning_rod").system.IndexSet;
 const builtin = @import("builtin");
 const chunks = @import("chunks");
@@ -236,6 +237,8 @@ pub const Projectiles = struct {
         explosions: *explosions_module.Explosions,
         hits: *Hits,
         syncs: *entity_sync.EntitySyncs,
+        generators: *lightning_rod.Generators,
+        digests: *lightning_rod.Digests,
     };
     /// ServerEntity's update interval for arrows.
     pub const update_interval = 20;
@@ -388,6 +391,9 @@ pub const Projectiles = struct {
             .impulses = try .init(allocator, deps.entities.directory.capacity()),
             .uncertain = try .init(allocator, deps.entities.directory.capacity()),
         };
+        try deps.digests.register(.init(Projectiles, self, id, Projectiles.digest));
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
+        try deps.generators.keep(id ++ ".effects_random", self.effects_random.generator());
         @memset(self.seen, .{});
         self.kinds = .of(&self.entity_types);
         // Projectiles keep their own turns: where their column does not tick, they stand still.
@@ -911,7 +917,7 @@ pub const Projectiles = struct {
         assert(projectile.in_ground and !projectile.removed);
         if (despawns(projectile) and projectile.life + 1 >= despawn_ticks) return false;
         if (projectile.kind == .trident and projectile.loyalty > 0 and self.ownerPresent(projectile)) return false;
-        if (entities.verify_still) try self.verifyStill(slot, kept);
+        if (entities.verify) try self.verifyStill(slot, kept);
         projectile.in_ground_time += 1;
         if (despawns(projectile)) projectile.life += 1;
         self.touch(projectile.id, bytes);

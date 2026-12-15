@@ -448,11 +448,13 @@ test "Java world import reopens terrain players containers items and orbs throug
     const xp = try @TypeOf(expected_state.experience).decode(&points);
     try std.testing.expectEqual(@as(i32, 5), xp.level);
     try std.testing.expectEqual(@as(f32, 0.25), xp.progress);
-    const clock = try vanilla.Time.init(allocator, .{}, .{ .storage = try store.openSpace(vanilla.Time.id) });
+    const digests = try allocator.create(lightning_rod.Digests);
+    digests.* = .{};
+    const clock = try vanilla.Time.init(allocator, .{}, .{ .storage = try store.openSpace(vanilla.Time.id), .digests = digests });
     try std.testing.expectEqual(@as(i64, 90000), clock.game_time);
     try std.testing.expectEqual(@as(i64, 12345), clock.day_time);
     try std.testing.expect(!clock.daylight_cycle);
-    const weather = try vanilla.Weather.init(allocator, .{}, .{ .storage = try store.openSpace(vanilla.Weather.id) });
+    const weather = try vanilla.Weather.init(allocator, .{}, .{ .storage = try store.openSpace(vanilla.Weather.id), .digests = digests });
     try std.testing.expect(weather.raining and !weather.weather_cycle);
     try std.testing.expectEqual(@as(i32, 6000), weather.rain_ticks);
     var border_bytes: [128]u8 = undefined;
@@ -538,7 +540,7 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expectEqualSlices(u8, "\x00\x02hi", sign.front.lines[0].payload);
     try std.testing.expectEqualSlices(u8, .{ 8, 0, 4 } ++ "text" ++ .{ 0, 2 } ++ "go" ++ .{ 8, 0, 5 } ++ "color" ++ .{ 0, 3 } ++ "red" ++ .{0}, sign.front.lines[1].payload);
     try std.testing.expect(sign.waxed and sign.front.glowing and sign.front.color == .blue and !sign.back.hasMessage());
-    const dropped = try vanilla.ItemEntities.init(allocator, io, .{}, .{ .record_workspaces = native.workspace, .metrics = &metrics, .entities = native.entities, .inventories = native.inventories, .items = native.items, .worlds = native.worlds, .storage = try store.openSpace(vanilla.ItemEntities.id) });
+    const dropped = try vanilla.ItemEntities.init(allocator, io, .{}, .{ .record_workspaces = native.workspace, .metrics = &metrics, .entities = native.entities, .inventories = native.inventories, .items = native.items, .worlds = native.worlds, .storage = try store.openSpace(vanilla.ItemEntities.id), .digests = digests });
     // The imported item comes into memory with its column, as near a player.
     try native.entities.columnsChanged(&.{.{ .world = world, .x = -1, .z = -1 }}, &.{});
     const metadata = try dropped.get(1);

@@ -145,7 +145,7 @@ pub const Island = struct {
                 self.slot.?.release();
                 self.slot = null;
             },
-            .tick => if (self.simulation) |simulation| try simulation.tick(),
+            .tick => if (self.simulation) |simulation| try simulation.tick(.now(self.io)),
             .pause => if (self.terrain_active) {
                 self.terrain.?.stop();
                 self.terrain_active = false;

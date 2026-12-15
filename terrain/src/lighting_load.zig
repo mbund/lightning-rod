@@ -1,5 +1,6 @@
 const test_blocks = @import("test_blocks.zig");
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const Domains = @import("domains").domains.Domains;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const chunks = @import("chunks");
@@ -276,7 +277,9 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     terrain.setSource(chunks.Source.init(&source, Scene.read));
     const light_rules = try test_blocks.vanilla(allocator);
     const domains = try Domains.init(allocator, .{}, .{ .players = &players });
-    const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions });
+    const digests = try allocator.create(lightning_rod.Digests);
+    digests.* = .{};
+    const loaded = try WorldBlocks.init(allocator, .{ .memory = 64 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .digests = digests });
     const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget, .occlusion = false, .fallback_biome = @intCast(game_data.registry.biomeId("minecraft:plains").?) }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .worlds = dimensions, .blocks = light_rules, .lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = light_rules, .chunks = terrain, .worlds = dimensions, .world_blocks = loaded }) });
     defer service.unsubscribeOutput(streaming.changed);
     defer terrain.unsubscribeReady(streaming.changed);

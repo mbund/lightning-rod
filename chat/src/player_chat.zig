@@ -72,6 +72,8 @@ pub const PlayerChat = struct {
         sessions: *sessions.Service,
         packets: *minecraft_packets.Packets,
         chat: *Chat,
+        /// The wall clock as the tick was given it, which Mojang dates a key's expiry in.
+        wall_time: *const lightning_rod.WallTime,
     };
 
     const none = std.math.maxInt(u32);
@@ -157,7 +159,6 @@ pub const PlayerChat = struct {
 
     deps: Dependencies,
     config: Configuration,
-    io: std.Io,
     kept: []Kept,
     free: []u32,
     free_count: usize,
@@ -175,7 +176,7 @@ pub const PlayerChat = struct {
     /// Plain text a formatter's components keep, which only the trust check reads.
     plain: [2][component_max]u8 = undefined,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*PlayerChat {
+    pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*PlayerChat {
         if (config.pending_messages == 0 or config.pending_messages > 4096) return error.InvalidConfiguration;
         if (config.pending_signatures == 0 or config.pending_signatures > 4096) return error.InvalidConfiguration;
         const slots = deps.players.records.len;
@@ -201,7 +202,6 @@ pub const PlayerChat = struct {
         self.* = .{
             .deps = deps,
             .config = config,
-            .io = io,
             .kept = kept,
             .free = free,
             .free_count = free.len,
@@ -563,8 +563,8 @@ pub const PlayerChat = struct {
             self.notify(handle, "chat.disabled.missingProfileKey");
             return null;
         };
-        // Chat's only reading of the wall clock: Mojang dates a key's expiry in it.
-        if (key.expired(std.Io.Clock.real.now(self.io).toMilliseconds())) {
+        // Chat's only reading of the wall clock, the tick's: Mojang dates a key's expiry in it.
+        if (key.expired(self.deps.wall_time.milliseconds)) {
             self.notify(handle, "chat.disabled.expiredProfileKey");
             return null;
         }
@@ -1081,6 +1081,7 @@ const Fixture = struct {
     service: *sessions.Service = undefined,
     chat: *Chat = undefined,
     relay: *PlayerChat = undefined,
+    wall_time: lightning_rod.WallTime = .{ .milliseconds = 0 },
 
     fn create(allocator: std.mem.Allocator, io: std.Io, config: PlayerChat.Configuration) !*Fixture {
         const self = try allocator.create(Fixture);
@@ -1099,7 +1100,7 @@ const Fixture = struct {
         try self.players.rebuildIndexes();
         self.chat = try Chat.init(allocator, .{ .players = &self.players, .sessions = service, .packets = encoding }, .{});
         const input = try Input.init(allocator, .{ .sessions = service });
-        self.relay = try PlayerChat.init(allocator, io, config, .{ .players = &self.players, .input = input, .sessions = service, .packets = encoding, .chat = self.chat });
+        self.relay = try PlayerChat.init(allocator, config, .{ .players = &self.players, .input = input, .sessions = service, .packets = encoding, .chat = self.chat, .wall_time = &self.wall_time });
         self.service = service;
         return self;
     }
@@ -1203,16 +1204,15 @@ test "messages reach each recipient in order, acknowledging by position what it 
     try testing.expectEqual(relay.kept.len, relay.free_count);
 }
 
-test "a key past its expiry signs nothing more, by the clock the plugin is given" {
+test "a key past its expiry signs nothing more, by the wall time the tick is given" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    // The first vanilla message, sent a minute before its key lapses; the clock starts a second
-    // before it does.
+    // The first vanilla message, sent a minute before its key lapses. The tick's wall time is a
+    // second before it does.
     const timestamp: i64 = 1763600000123;
     const expires_at = timestamp + std.time.ms_per_min;
-    var deterministic: lightning_rod.system.DeterministicIo = .init(testing.allocator, .{ .start = .{ .nanoseconds = @as(i96, expires_at - std.time.ms_per_s) * std.time.ns_per_ms } });
-    defer deterministic.deinit();
-    const fixture = try Fixture.create(arena.allocator(), deterministic.io(), .{});
+    const fixture = try Fixture.create(arena.allocator(), testing.io, .{});
+    fixture.wall_time = .{ .milliseconds = expires_at - std.time.ms_per_s };
     const relay = fixture.relay;
     var key: [ChatSession.key_bytes]u8 = undefined;
     _ = try std.fmt.hexToBytes(&key, vanilla_key_hex);
@@ -1231,7 +1231,7 @@ test "a key past its expiry signs nothing more, by the clock the plugin is given
     try testing.expectEqual(@as(?i32, 8), relay.correspondents[0].next_index);
 
     // Two seconds on, the key has lapsed: the sender is told, and the chain stays where it was.
-    deterministic.advance(.fromSeconds(2));
+    fixture.wall_time.milliseconds += 2 * std.time.ms_per_s;
     const notices = fixture.chat.write;
     try testing.expect(relay.unpack(handle, "héllo ☃ 0", timestamp, -1234567890123, &signature, &.{}) == null);
     try testing.expectEqual(notices + 1, fixture.chat.write);

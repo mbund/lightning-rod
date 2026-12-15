@@ -7,8 +7,14 @@ const metrics = @import("metrics");
 const lifecycle = @import("plugin_lifecycle.zig");
 const storage = @import("storage");
 const Checkpoint = @import("checkpoint.zig").Checkpoint;
+const Digests = @import("digests.zig").Digests;
+const Generators = @import("generators.zig").Generators;
+const builtin = @import("builtin");
 
 const assert = std.debug.assert;
+
+/// Where the generators plugins keep are saved.
+const generators_space = "lightning_rod:generators";
 
 /// Ticks between commits, an owner's setting: what a crash may lose. Nothing waits for one to be
 /// durable but a graceful stop and a reload. One commits every tick, at what plugins write in it
@@ -37,8 +43,22 @@ pub const Boundary = struct {
     }
 };
 
+/// The wall clock as a tick began, which the host reads once and gives the tick: the only reading
+/// of it gameplay makes, as vanilla's dates are.
+pub const WallTime = struct {
+    milliseconds: i64,
+
+    /// The host's wall clock as a tick begins, which only hosts read.
+    pub fn now(io: std.Io) WallTime {
+        return .{ .milliseconds = std.Io.Clock.real.now(io).toMilliseconds() };
+    }
+};
+
 pub const Configuration = struct {
     autosave: Autosave = .{},
+    /// Whether every checkpoint is held to the state's digest, which it must leave as it was. On in
+    /// Debug, and wherever still paths are verified.
+    verify: bool = builtin.mode == .debug,
     boundary: ?Boundary = null,
     /// The caller commits scoped simulations together after staging every checkpoint.
     scope: ?*storage.Scope = null,
@@ -87,6 +107,12 @@ pub fn Simulation(comptime Selections: type) type {
         closing: lifecycle.Closing = undefined,
         closing_slots: [closing_tokens]std.atomic.Value(bool) = undefined,
         plugin_bytes: [count]u64 = @splat(0),
+        /// What plugins hash their state into, and the generators they draw from: both reach
+        /// them through the environment, as the tick's wall time does.
+        digests: *Digests,
+        generators: *Generators,
+        wall_time: WallTime = .{ .milliseconds = 0 },
+        verify: bool,
 
         pub fn init(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, configuration: Configuration) !*Self {
             if (configuration.autosave.ticks == 0) return error.InvalidAutosaveConfiguration;
@@ -110,7 +136,17 @@ pub fn Simulation(comptime Selections: type) type {
             if (configuration.scope) |scope| assert(scope.space.store == store);
             const transaction = if (configuration.scope) |scope| scope.transaction() else store.transaction();
             errdefer transaction.fail();
+            const digests = try allocator.create(Digests);
+            errdefer allocator.destroy(digests);
+            digests.* = .{};
+            const generators = try allocator.create(Generators);
+            errdefer allocator.destroy(generators);
+            generators.* = .{};
+            try digests.register(.init(Generators, generators, "generators", Generators.digest));
             self.* = .{
+                .digests = digests,
+                .generators = generators,
+                .verify = configuration.verify,
                 .io = io,
                 .owned_scratch = owned_scratch,
                 .permanent = PluginAllocator.init(allocator, configuration.memory_bytes - @sizeOf(Self) - owned_scratch_bytes),
@@ -161,13 +197,23 @@ pub fn Simulation(comptime Selections: type) type {
             errdefer self.state = .failed;
             const transaction = self.transaction;
             errdefer transaction.fail();
-            try runtime.initialize(reserve_only, &self.instances, selections, &self.permanent, &self.metrics, &self.plugin_metrics, self.io, transaction, plugin.environment(.{ .checkpoint = &self.save_requested, .persistence = self.storage }, environment));
+            // Saved generators first, so each plugin keeps its own where it was.
+            if (!reserve_only) try self.generators.load(try transaction.openSpace(generators_space));
+            try runtime.initialize(reserve_only, &self.instances, selections, &self.permanent, &self.metrics, &self.plugin_metrics, self.io, transaction, plugin.environment(.{
+                .checkpoint = &self.save_requested,
+                .persistence = self.storage,
+                .digests = self.digests,
+                .generators = self.generators,
+                .wall_time = @as(*const WallTime, &self.wall_time),
+            }, environment));
             self.metrics.seal();
             self.permanent.seal();
         }
 
-        pub fn tick(self: *Self) !void {
+        /// Runs a tick, which reads the wall clock as `wall` says and nowhere else.
+        pub fn tick(self: *Self, wall: WallTime) !void {
             assert(self.state == .ready);
+            self.wall_time = wall;
             const transaction = self.transaction;
             self.metrics.sequence.store(self.completed_tick + 1, .release);
             const duration = self.tick_duration.start();
@@ -201,6 +247,11 @@ pub fn Simulation(comptime Selections: type) type {
             self.state = .ready;
             assert((if (self.scope) |scope| scope.tick else self.storage.lastTick()) == self.saved_tick);
             assert(self.saved_tick <= self.completed_tick);
+        }
+
+        /// One hash of all the state plugins hash, which two runs given the same inputs agree on.
+        pub fn digest(self: *const Self) !u64 {
+            return self.digests.digest();
         }
 
         pub fn get(self: *const Self, comptime Plugin: type) *Plugin {
@@ -266,7 +317,12 @@ pub fn Simulation(comptime Selections: type) type {
             defer duration.end();
             const cpu = self.checkpoint_cpu.start();
             defer cpu.end();
+            // A checkpoint only writes: the state is as it was.
+            var before: Digests.Snapshot = undefined;
+            if (self.verify) try self.digests.take(&before);
             try runtime.checkpoint(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction);
+            try self.generators.checkpoint(try transaction.openSpace(generators_space));
+            if (self.verify) if (try self.digests.differing(&before)) |part| std.debug.panic("a checkpoint changed the simulation's {s}", .{part});
             if (self.scope) |scope| try scope.setTick(completed);
             self.saved_tick = completed;
             self.save_requested.requested = false;
@@ -324,6 +380,8 @@ pub fn Simulation(comptime Selections: type) type {
             self.metrics.deinit();
             self.permanent.deinit();
             if (self.owned_scratch) |bytes| allocator.free(bytes);
+            allocator.destroy(self.digests);
+            allocator.destroy(self.generators);
             allocator.destroy(self);
         }
     };

@@ -4,6 +4,7 @@
 //! with the block they hold to, and wall hanging signs never do.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const state_names = @import("vanilla_content").state_names;
 const chunks = @import("chunks");
@@ -287,6 +288,7 @@ pub const Signs = struct {
         items: *Items,
         attributes: *EquipmentAttributes,
         commands: *commands.Commands,
+        generators: *lightning_rod.Generators,
     };
 
     /// SignBlockEntity.playerWhoMayEdit, kept by player: a vanilla client edits one sign at a
@@ -334,6 +336,7 @@ pub const Signs = struct {
             .encoded = try allocator.create([sign_text.data_max]u8),
             .stripped = try allocator.create([sign_text.typed_max * 3]u8),
         };
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         @memset(self.editors, null);
         var name: [64]u8 = undefined;
         for (self.applicators[0..16], 0..) |*item, colour| {

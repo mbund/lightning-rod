@@ -3,6 +3,7 @@ const vanilla_content = @import("vanilla_definitions").defaults;
 const crafting = @import("vanilla_crafting").crafting;
 const menu_click = @import("vanilla_inventory").menu_click;
 const std = @import("std");
+const test_levels = @import("test_levels.zig");
 const storage = @import("storage");
 const records = @import("records");
 const metrics = @import("metrics");
@@ -81,12 +82,13 @@ pub const InventoryFixture = struct {
             .storage = try store.openSpace("players"),
             .worlds = dimensions,
             .entities = bodies,
+            .digests = try test_levels.digests(allocator),
         });
         players.records[0] = .{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true };
         try players.rebuildIndexes();
         const gameplay_definitions = try vanilla_content.prepare(allocator);
         const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
-        const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players });
+        const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players, .digests = try test_levels.digests(allocator) });
         const player_states = try PlayerStates.init(allocator, .{}, .{
             .record_workspaces = workspaces,
             .players = players,
@@ -96,12 +98,14 @@ pub const InventoryFixture = struct {
             .worlds = dimensions,
             .vanilla_worlds = undefined,
             .world_border = world_border,
+            .digests = try test_levels.digests(allocator),
         });
         player_states.records[0] = .{ .uuid = 1, .gamemode = .creative };
         const ownership = try inventories.Inventories.init(allocator, io, .{ .format = @import("vanilla_items").item_data.format, .cache_slots = 128, .cache_items = 8, .max_item_bytes = 1024 }, .{
             .metrics = registry,
             .storage = try store.openSpace("inventory"),
             .record_workspaces = workspaces,
+            .digests = try test_levels.digests(allocator),
         });
         const items = try Items.init(allocator, .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
         const dropped = try ItemEntities.init(allocator, io, .{}, .{
@@ -112,6 +116,7 @@ pub const InventoryFixture = struct {
             .inventories = ownership,
             .items = items,
             .worlds = dimensions,
+            .digests = try test_levels.digests(allocator),
         });
         const menu = try PlayerInventory.init(allocator, .{}, .{
             .crafting = gameplay_definitions_kinds.crafting,

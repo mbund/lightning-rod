@@ -334,10 +334,9 @@ pub const EquipmentAttributes = struct {
                 state.pending = false;
                 continue;
             }
-            if (self.deps.players.sendPacket(write, player.protocol, player.handle.?, .{ @as(i32, @intCast(index + 1)), self.properties[0..count] })) {
-                for (self.properties[0..count]) |property| sent[property.id] = property.value;
-                state.pending = false;
-            }
+            self.deps.players.sendPacket(write, player.protocol, player.handle.?, .{ @as(i32, @intCast(index + 1)), self.properties[0..count] });
+            for (self.properties[0..count]) |property| sent[property.id] = property.value;
+            state.pending = false;
         }
         var at: usize = 0;
         while (at < self.actors.count) {

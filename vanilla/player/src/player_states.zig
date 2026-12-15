@@ -45,6 +45,7 @@ pub const PlayerStates = struct {
         vanilla_worlds: *default_worlds.VanillaWorlds,
         world_border: *WorldBorder,
         spawn: ?*Spawn = null,
+        digests: *lightning_rod.Digests,
     };
 
     /// The max_health attribute of a player with nothing that changes it.
@@ -162,7 +163,22 @@ pub const PlayerStates = struct {
         try deps.input.on(.client_command, self, onClientCommand);
         try deps.input.on(.set_carried_item, self, onHeldSlot);
         try deps.input.on(.player_abilities, self, onAbilities);
+        try deps.digests.register(.init(PlayerStates, self, id, digest));
         return self;
+    }
+
+    /// Every connected player's rows as they are saved, whatever slots they hold.
+    pub fn digest(self: *PlayerStates) !u64 {
+        var sum: u64 = 0;
+        var buffer: [row_size]u8 = undefined;
+        for (self.deps.players.activeSlots()) |index| {
+            const state = &self.records[index];
+            var hasher: std.hash.Wyhash = .init(0);
+            hasher.update(std.mem.asBytes(&state.uuid));
+            for (0..rows_per_player) |row| hasher.update(rowBytes(state, row, &buffer)[0]);
+            sum +%= hasher.final();
+        }
+        return sum;
     }
 
     /// Starting only registers handlers, so a reservation can run it before storage opens.
@@ -328,15 +344,15 @@ pub const PlayerStates = struct {
             while (state.sending != .done) {
                 switch (state.sending) {
                     .spawn => {
-                        if (!try self.sendSpawn(player)) break;
+                        try self.sendSpawn(player);
                         state.sending = .health;
                     },
                     .health => {
-                        if (!self.sendStatus(player)) break;
+                        self.sendStatus(player);
                         state.sending = .selection;
                     },
                     .selection => {
-                        if (!players.sendPacket(writeSelectedSlot, player.protocol, handle, .{state.selected_slot})) break;
+                        players.sendPacket(writeSelectedSlot, player.protocol, handle, .{state.selected_slot});
                         state.sending = .done;
                     },
                     .done => unreachable,
@@ -358,7 +374,7 @@ pub const PlayerStates = struct {
                 state.abilities_sent = abilities;
                 state.gamemode_sent = state.gamemode;
             } else if (state.abilities_sent != abilities) {
-                if (!players.sendPacket(writeAbilities, player.protocol, handle, .{abilities})) continue;
+                players.sendPacket(writeAbilities, player.protocol, handle, .{abilities});
                 state.abilities_sent = abilities;
             }
         }
@@ -377,9 +393,9 @@ pub const PlayerStates = struct {
 
     /// Tells a client the world's spawn, which its compass points to: since 1.21.9 vanilla keeps
     /// one for the whole server, in the overworld, whichever world the player is in.
-    fn sendSpawn(self: *PlayerStates, player: *const Player) !bool {
+    fn sendSpawn(self: *PlayerStates, player: *const Player) !void {
         const overworld = self.deps.vanilla_worlds.overworld;
-        const world = self.deps.worlds.get(overworld) orelse return true;
+        const world = self.deps.worlds.get(overworld) orelse return;
         const at: [3]i32, const angle: f32 = if (self.deps.spawn) |spawn| point: {
             const definition = try spawn.get(overworld);
             break :point .{ .{ definition.position.x, definition.position.y, definition.position.z }, definition.angle };
@@ -387,17 +403,16 @@ pub const PlayerStates = struct {
             const position = self.deps.players.config.spawn orelse minecraft.Position{ .x = 0.5, .y = 65, .z = 0.5 };
             break :point .{ .{ @intFromFloat(@floor(position.x)), @intFromFloat(@floor(position.y)), @intFromFloat(@floor(position.z)) }, 0 };
         };
-        return self.deps.players.sendPacket(writeSpawn, player.protocol, player.handle.?, .{ world.name, at, angle });
+        self.deps.players.sendPacket(writeSpawn, player.protocol, player.handle.?, .{ world.name, at, angle });
     }
 
     /// ClientboundSetHealthPacket: the health, food and saturation, and what the client was told.
-    pub fn sendStatus(self: *PlayerStates, player: *const Player) bool {
+    pub fn sendStatus(self: *PlayerStates, player: *const Player) void {
         const state = self.of(player);
-        if (!self.deps.players.sendPacket(writeHealth, player.protocol, player.handle.?, .{ state.health, state.food.level, state.food.saturation })) return false;
+        self.deps.players.sendPacket(writeHealth, player.protocol, player.handle.?, .{ state.health, state.food.level, state.food.saturation });
         state.health_sent = state.health;
         state.food_sent = state.food.level;
         state.saturation_zero_sent = state.food.saturation == 0;
-        return true;
     }
 
     /// ServerPlayer.doTick's check: the client hears again when its health or food changed, or
@@ -526,7 +541,7 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     var no_sessions: sessions.Service = undefined;
     no_sessions.profiles = &.{};
     var players: Players = .{
-        .deps = .{ .entities = undefined, .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try store.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &workspaces },
+        .deps = .{ .entities = undefined, .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try store.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &workspaces, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &rows,
@@ -537,7 +552,7 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     const space = try store.openSpace(PlayerStates.id);
     var states: [2]PlayerStates.State = @splat(.{});
     var player_states: PlayerStates = .{
-        .deps = .{ .record_workspaces = &workspaces, .players = &players, .input = undefined, .packets = undefined, .storage = space, .worlds = dimensions, .vanilla_worlds = undefined, .world_border = undefined },
+        .deps = .{ .record_workspaces = &workspaces, .players = &players, .input = undefined, .packets = undefined, .storage = space, .worlds = dimensions, .vanilla_worlds = undefined, .world_border = undefined, .digests = undefined },
         .config = .{ .gamemode = .survival },
         .records = &states,
     };

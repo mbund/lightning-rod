@@ -157,6 +157,8 @@ pub const Tnt = struct {
         storage: storage.Space,
         record_workspaces: *records.Workspaces,
         syncs: *entity_sync.EntitySyncs,
+        generators: *lightning_rod.Generators,
+        digests: *lightning_rod.Digests,
     };
 
     const record_prefix = 0x54;
@@ -210,6 +212,8 @@ pub const Tnt = struct {
             .flint_and_steel = @intCast(registry.itemId("minecraft:flint_and_steel") orelse return error.UnknownItem),
             .fire_charge = @intCast(registry.itemId("minecraft:fire_charge") orelse return error.UnknownItem),
         };
+        try deps.digests.register(.init(Tnt, self, id, Tnt.digest));
+        try deps.generators.keep(id ++ ".seeds", .xoshiro(&self.seeds));
         for (self.signals, 0..) |*signal, state| signal.* = signalOf(registry.block_state_names[state]);
         // EntityType.TNT's clientTrackingRange of 10 chunks.
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });

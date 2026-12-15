@@ -218,7 +218,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         for (worlds, 0..) |world, index| {
             if (comptime execution.single_threaded) try terrain[index].poll() else try background[index].check();
             const tick = world.server_tick.start();
-            try world.tick();
+            try world.tick(.now(init.io));
             tick.end();
             try world.poll();
             _ = try stores[index].pollMaintenance(.{ .index_entries = 8, .pages = 8 });

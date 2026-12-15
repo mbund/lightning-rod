@@ -61,6 +61,8 @@ pub const Boats = struct {
         explosions: *explosions_module.Explosions,
         syncs: *entity_sync.EntitySyncs,
         replication: *Replication,
+        generators: *lightning_rod.Generators,
+        digests: *lightning_rod.Digests,
     };
 
     /// The woods boats are made of, and bamboo, whose boat is a raft.
@@ -285,6 +287,8 @@ pub const Boats = struct {
             .boarding = try allocator.alloc(u64, deps.players.records.len),
             .mob_boarding = try allocator.alloc(u64, bound),
         };
+        try deps.digests.register(.init(Boats, self, id, Boats.digest));
+        try deps.generators.keep(id ++ ".seeds", .xoshiro(&self.seeds));
         @memset(self.boarding, 0);
         @memset(self.mob_boarding, 0);
         // EntityType's clientTrackingRange of 10 chunks.
@@ -548,7 +552,7 @@ pub const Boats = struct {
         const rows = entities.KindTable(Row).stretched(stretch);
         for (stretch.slots, 0..) |slot, index| {
             if (rows.still(index)) {
-                if (entities.verify_still and !try self.tickOne(slot)) std.debug.panic("still boat {d} was not at a fixed point", .{slot});
+                if (entities.verify and !try self.tickOne(slot)) std.debug.panic("still boat {d} was not at a fixed point", .{slot});
                 continue;
             }
             if (try self.tickOne(slot)) rows.setStill(index, true);
@@ -1119,7 +1123,7 @@ pub const Boats = struct {
     fn tellRider(self: *Boats, player_slot: usize, slot: u32) void {
         const player = &self.deps.players.records[player_slot];
         const handle = player.handle orelse return;
-        _ = self.deps.players.sendPacket(writePassengers, player.protocol, handle, .{ entities.Entities.networkOfSlot(slot), self.passengersOf(slot) });
+        self.deps.players.sendPacket(writePassengers, player.protocol, handle, .{ entities.Entities.networkOfSlot(slot), self.passengersOf(slot) });
     }
 
     /// What a boat carries, by network id, in its order: players' ids are their slots plus one.
@@ -1233,7 +1237,7 @@ pub const Boats = struct {
     fn correctVehicle(self: *Boats, handle: sessions.Handle, slot: u32) void {
         const state = self.boats.group(slot, "body");
         const player = &self.deps.players.records[handle.index];
-        _ = self.deps.players.sendPacket(writeVehicleMove, player.protocol, handle, .{ state.position, state.yaw, state.pitch });
+        self.deps.players.sendPacket(writeVehicleMove, player.protocol, handle, .{ state.position, state.yaw, state.pitch });
     }
 
     /// isEntityCollidingWithAnythingNew: a shape the boat's box meets where the client put it that

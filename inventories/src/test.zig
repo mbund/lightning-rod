@@ -1,4 +1,5 @@
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const records = @import("records");
 const inventories = @import("inventories");
 const storage = @import("storage");
@@ -23,7 +24,8 @@ test "inventory slot blocks and large shared definitions survive reopen and recl
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
         defer registry.deinit();
         const space = try store.openSpace(inventories.Inventories.id);
-        const inventory = try inventories.Inventories.init(arena.allocator(), io, .{ .cache_items = 2, .cache_slots = 2 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}) });
+        var digests: lightning_rod.Digests = .{};
+        const inventory = try inventories.Inventories.init(arena.allocator(), io, .{ .cache_items = 2, .cache_slots = 2 }, .{ .metrics = &registry, .digests = &digests, .storage = space, .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}) });
         if (round == 0) {
             item = try inventory.defineItem(&.{&definition});
             const split = try inventory.defineItem(&.{ definition[0..1], &.{}, definition[1..8193], definition[8193..] });
@@ -84,8 +86,10 @@ test "reference batches coalesce duplicates and slot swaps cancel reference chan
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 64 });
     defer registry.deinit();
     const space = try store.openSpace(inventories.Inventories.id);
+    var digests: lightning_rod.Digests = .{};
     const inventory = try inventories.Inventories.init(arena.allocator(), io, .{ .cache_slots = 2, .cache_items = 1 }, .{
         .metrics = &registry,
+        .digests = &digests,
         .storage = space,
         .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}),
     });
@@ -137,8 +141,10 @@ test "slot backend scratch preserves duplicate ordering and survives reuse" {
     defer arena.deinit();
     var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
     defer registry.deinit();
+    var digests: lightning_rod.Digests = .{};
     const inventory = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .cache_slots = 4, .cache_items = 1 }, .{
         .metrics = &registry,
+        .digests = &digests,
         .storage = try store.openSpace(inventories.Inventories.id),
         .record_workspaces = try records.Workspaces.init(arena.allocator(), std.testing.io, .{}),
     });

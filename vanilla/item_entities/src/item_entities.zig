@@ -44,6 +44,7 @@ pub const ItemEntities = struct {
         items: *Items,
         worlds: *worlds.Worlds,
         storage: lightning_rod.storage.Space,
+        digests: *lightning_rod.Digests,
     };
 
     pub const Metadata = struct {
@@ -199,6 +200,7 @@ pub const ItemEntities = struct {
             .places = &deps.entities.places,
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
         };
+        try deps.digests.register(.init(ItemEntities, self, id, ItemEntities.digest));
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));

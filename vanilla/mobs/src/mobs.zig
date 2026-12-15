@@ -171,6 +171,8 @@ pub const Mobs = struct {
         /// Where mobs are sent from, once a species registers.
         syncs: *entity_sync.EntitySyncs,
         effect_commands: ?*@import("vanilla_survival").effect_commands.EffectCommands = null,
+        generators: *lightning_rod.Generators,
+        digests: *lightning_rod.Digests,
     };
 
     deps: Dependencies,
@@ -351,6 +353,10 @@ pub const Mobs = struct {
             .attack_random = .init(config.seed ^ 0x61747461636b),
             .overlay = try .init(allocator, &deps.world_blocks.pool),
         };
+        try deps.digests.register(.init(Mobs, self, id, Mobs.digest));
+        try deps.generators.keep(id ++ ".seeds", .xoshiro(&self.seeds));
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
+        try deps.generators.keep(id ++ ".attack_random", .xoshiro(&self.attack_random));
         @memset(self.windows, .{});
         for (&self.holders) |*held| held.* = try allocator.alloc(herd_state.Audience.Player, deps.players.records.len);
         try self.readTags();
@@ -822,9 +828,9 @@ pub const Mobs = struct {
             var lane: usize = 0;
             while (lane < count and !block.started[lane]) : (lane += 1) {
                 const row = at + lane;
-                const full = if (entities.verify_still) try self.tickCopy(slots[row]) else undefined;
+                const full = if (entities.verify) try self.tickCopy(slots[row]) else undefined;
                 herd_state.commitLane(&idle[row], &tracking[row].gaze_yaw, &block, lane);
-                if (entities.verify_still) checkIdle(slots[row], full, try self.copyAt(slots[row]));
+                if (entities.verify) checkIdle(slots[row], full, try self.copyAt(slots[row]));
                 self.idle_ticks += 1;
                 // Mob.playAmbientSound, once the tick is sure to stand.
                 if (block.sounding[lane]) {

@@ -5,6 +5,7 @@ const metrics = @import("metrics");
 const std = @import("std");
 const storage = @import("storage");
 const records = @import("records");
+const lightning_rod = @import("lightning_rod");
 const ReferenceCache = records.CacheFor(References);
 const SlotCache = records.CacheFor(Slots);
 
@@ -144,6 +145,7 @@ pub const Inventories = struct {
         record_workspaces: *records.Workspaces,
         metrics: *metrics.Registry,
         storage: storage.Space,
+        digests: *lightning_rod.Digests,
     };
 
     deps: Dependencies,
@@ -155,6 +157,9 @@ pub const Inventories = struct {
     hashes: records.Cache,
     references: ReferenceCache,
     next_custom: ItemId = custom_base,
+    /// Every slot written, in order, hashed one after another: two runs that move the same items
+    /// the same way agree on it.
+    writes_hash: u64 = 0,
     /// Scratch for reference counts: changes gathered, and what adjusting them reads and
     /// writes. Kept here, as safety fills fresh ones every time.
     reference_changes: ReferenceChanges = .{},
@@ -230,7 +235,12 @@ pub const Inventories = struct {
         return observer;
     }
 
-    fn changed(self: *Inventories, slot: Slot) void {
+    /// The slot as it was written, which the slot hash takes in: null for one retired.
+    fn changed(self: *Inventories, slot: Slot, contents: ?Contents) void {
+        var bytes: [18 + encoded_bytes]u8 = @splat(0);
+        bytes[0..18].* = encodeKey(slot);
+        if (contents) |value| encode(value, bytes[18..]);
+        self.writes_hash = std.hash.Wyhash.hash(self.writes_hash, if (contents == null) bytes[0..18] else &bytes);
         var listener = self.listeners;
         while (listener) |current| : (listener = current.next) current.function(current.context, slot);
         var next = self.observers;
@@ -315,7 +325,13 @@ pub const Inventories = struct {
                 .value_bytes = 4,
             }),
         };
+        try deps.digests.register(.init(Inventories, self, id, digest));
         return self;
+    }
+
+    /// Every slot as written, and the next custom item's id.
+    pub fn digest(self: *Inventories) !u64 {
+        return std.hash.Wyhash.hash(self.writes_hash, std.mem.asBytes(&self.next_custom));
     }
 
     /// A plain item's kind, if the definition is one's.
@@ -340,9 +356,9 @@ pub const Inventories = struct {
         }
         if (length == 0) return error.ItemTooLarge;
         if (length <= plain_bytes) if (self.plainKind(short[0..length])) |kind| return kind;
-        var digest: [32]u8 = undefined;
-        hash.final(&digest);
-        const known = try self.hashes.acquire(&digest);
+        var hashed: [32]u8 = undefined;
+        hash.final(&hashed);
+        const known = try self.hashes.acquire(&hashed);
         defer known.release();
         if (known.read()) |value| {
             if (value.len != 4) return error.Corrupt;
@@ -450,7 +466,7 @@ pub const Inventories = struct {
         const contents = try decode(lease.read());
         assert(contents.stack == null);
         lease.remove();
-        self.changed(slot);
+        self.changed(slot, null);
     }
 
     pub fn getMany(self: *Inventories, slots: []const Slot, contents: []Contents) !void {
@@ -511,9 +527,10 @@ pub const Inventories = struct {
         }
         try self.adjustReferences(references);
         for (edits, leases[0..edits.len]) |edit, lease| {
-            encode(.{ .stack = edit.stack, .revision = edit.revision + 1 }, lease.edit());
+            const contents: Contents = .{ .stack = edit.stack, .revision = edit.revision + 1 };
+            encode(contents, lease.edit());
             lease.commit(encoded_bytes);
-            self.changed(edit.slot);
+            self.changed(edit.slot, contents);
         }
 
         return true;
@@ -536,9 +553,10 @@ pub const Inventories = struct {
             return error.RevisionExhausted;
 
         try self.changeReferences(old.stack, stack);
-        encode(.{ .stack = stack, .revision = old.revision + 1 }, lease.edit());
+        const contents: Contents = .{ .stack = stack, .revision = old.revision + 1 };
+        encode(contents, lease.edit());
         lease.commit(encoded_bytes);
-        self.changed(slot);
+        self.changed(slot, contents);
         return true;
     }
 
@@ -585,8 +603,8 @@ pub const Inventories = struct {
         encode(destination, leases[1].edit());
         leases[0].commit(encoded_bytes);
         leases[1].commit(encoded_bytes);
-        self.changed(request.from);
-        self.changed(request.to);
+        self.changed(request.from, source);
+        self.changed(request.to, destination);
         assert((if (source.stack) |stack| stack.count else @as(u16, 0)) + @as(u32, request.count) == existing.count);
         return .moved;
     }
@@ -735,14 +753,14 @@ pub const Inventories = struct {
                 defer for (counts[0..count]) |lease| lease.release();
                 try self.items.acquireMany(slices[0..count], definitions[0..count]);
                 defer for (definitions[0..count]) |lease| lease.release();
-                var digests: [records.Table.write_batch_size][32]u8 = undefined;
-                for (counts[0..count], definitions[0..count], digests[0..count]) |reference, definition, *digest| {
+                var hashed: [records.Table.write_batch_size][32]u8 = undefined;
+                for (counts[0..count], definitions[0..count], hashed[0..count]) |reference, definition, *definition_hash| {
                     const bytes = reference.read() orelse return error.Corrupt;
                     if (bytes.len != 8 or std.mem.readInt(u64, bytes[0..8], .little) != 0) return error.Corrupt;
-                    std.crypto.hash.Blake3.hash(definition.read() orelse return error.Corrupt, digest, .{});
+                    std.crypto.hash.Blake3.hash(definition.read() orelse return error.Corrupt, definition_hash, .{});
                 }
-                for (counts[0..count], definitions[0..count], digests[0..count]) |reference, definition, *digest| {
-                    const known = try self.hashes.acquire(digest);
+                for (counts[0..count], definitions[0..count], hashed[0..count]) |reference, definition, *definition_hash| {
+                    const known = try self.hashes.acquire(definition_hash);
                     defer known.release();
                     known.remove();
                     definition.remove();

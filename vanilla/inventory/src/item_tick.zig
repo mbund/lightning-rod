@@ -1,4 +1,5 @@
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const inventories = @import("inventories");
 const entities = @import("entities");
 const worlds = @import("worlds");
@@ -59,6 +60,7 @@ pub const ItemTick = struct {
         damage_types: *DamageTypes,
         /// What sends items to clients: without it, as where items alone are tested, nothing does.
         syncs: ?*replication.entity_sync.EntitySyncs = null,
+        generators: *lightning_rod.Generators,
     };
 
     deps: Dependencies,
@@ -100,6 +102,10 @@ pub const ItemTick = struct {
             .nearby = try allocator.alloc(entities.space.Entry, 1024),
             .random = .init(config.seed),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
+        try deps.generators.keep(id ++ ".hazards.random", self.hazards.random.generator());
+        try deps.generators.keep(id ++ ".hazards.level_random", self.hazards.level_random.generator());
+        try deps.generators.keep(id ++ ".hazards.sound_seeds", .xoshiro(&self.hazards.sound_seeds));
         if (deps.syncs) |syncs| {
             const sends = try ItemReplication.init(allocator, config.vanilla_sync, .{ .dropped = deps.dropped, .entities = deps.entities, .inventories = deps.inventories, .items = deps.items, .syncs = syncs });
             self.sends = sends;
@@ -242,7 +248,7 @@ pub const ItemTick = struct {
         const started = body.*;
         var rested = started;
         ItemEntities.rest(&rested, &metadata, dropped.givenIdAt(slot), item.rest.speed, item.rest.friction);
-        if (entities.verify_still) try self.verifyRest(slot, started, item.metadata, rested, metadata);
+        if (entities.verify) try self.verifyRest(slot, started, item.metadata, rested, metadata);
         body.* = rested;
         var restacked = false;
         self.stepped += 1;
@@ -256,7 +262,7 @@ pub const ItemTick = struct {
                 // stack changed and its state is written as its full tick writes it.
                 restacked = self.merged != merged;
                 item.quiet = if (restacked) 0 else dropped.revisionAround(rested.world, rested.position, merge_reach);
-            } else if (entities.verify_still) try self.verifyQuiet(slot, rested, metadata);
+            } else if (entities.verify) try self.verifyQuiet(slot, rested, metadata);
         }
         if (!metadata.alive) return true;
         if (metadata.age != -32768) metadata.age += 1;

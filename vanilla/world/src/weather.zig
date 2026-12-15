@@ -6,7 +6,7 @@ const JavaRandom = @import("vanilla_content").java_random.JavaRandom;
 pub const Weather = struct {
     pub const id = "minecraft:weather";
     pub const Configuration = struct { weather_cycle: bool = true };
-    pub const Dependencies = struct { storage: lightning_rod.storage.Space };
+    pub const Dependencies = struct { storage: lightning_rod.storage.Space, digests: *lightning_rod.Digests };
     pub const Kind = enum { clear, rain, thunder };
     /// ServerLevel's UniformInt durations, in ticks, which the cycle and the command sample.
     pub const Range = struct {
@@ -49,6 +49,7 @@ pub const Weather = struct {
                 !std.math.isFinite(self.rain_level) or self.rain_level < 0 or self.rain_level > 1 or
                 !std.math.isFinite(self.thunder_level) or self.thunder_level < 0 or self.thunder_level > 1) return error.CorruptWeather;
         }
+        try deps.digests.register(.init(Weather, self, id, digest));
         return self;
     }
 
@@ -69,6 +70,18 @@ pub const Weather = struct {
     }
 
     pub fn checkpoint(self: *Weather, space: lightning_rod.storage.Space) !void {
+        const bytes = self.encode();
+        if (std.mem.eql(u8, &bytes, &self.saved)) return;
+        try records.Value.init(space).write(&bytes);
+        self.saved = bytes;
+    }
+
+    /// The weather as it is saved.
+    pub fn digest(self: *Weather) !u64 {
+        return std.hash.Wyhash.hash(0, &self.encode());
+    }
+
+    fn encode(self: *const Weather) [24]u8 {
         var bytes: [24]u8 = undefined;
         bytes[0] = 2;
         std.mem.writeInt(i32, bytes[1..5], self.clear_ticks, .little);
@@ -79,8 +92,6 @@ pub const Weather = struct {
         bytes[15] = @intFromBool(self.weather_cycle);
         std.mem.writeInt(u32, bytes[16..20], @bitCast(self.rain_level), .little);
         std.mem.writeInt(u32, bytes[20..24], @bitCast(self.thunder_level), .little);
-        if (std.mem.eql(u8, &bytes, &self.saved)) return;
-        try records.Value.init(space).write(&bytes);
-        self.saved = bytes;
+        return bytes;
     }
 };

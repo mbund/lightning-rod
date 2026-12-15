@@ -314,7 +314,7 @@ pub const FurnaceBlocks = struct {
     fn reward(self: *FurnaceBlocks, key: Key) !Reward {
         self.reward_epoch +%= 1;
         @memset(self.reward_amounts, 0);
-        var plan: Reward = .{ .amounts = self.reward_amounts, .random = self.deps.experience.random.source, .epoch = self.reward_epoch };
+        var plan: Reward = .{ .amounts = self.reward_amounts, .random = self.deps.experience.random, .epoch = self.reward_epoch };
         const prefix = key.encode();
         var after: [48]u8 = undefined;
         @memcpy(after[0..16], &prefix);
@@ -352,7 +352,7 @@ pub const FurnaceBlocks = struct {
         assert(self.deps.experience.canAwardMany(plan.amounts));
         errdefer self.deps.storage.fail();
         try self.forgetRewards(key);
-        self.deps.experience.random.source = plan.random;
+        self.deps.experience.random = plan.random;
         for (plan.amounts) |amount| if (amount > 0) try self.deps.experience.award(key.world, position, amount);
     }
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const commands = @import("commands");
 const minecraft = @import("minecraft_model");
 const storage = @import("storage");
-const Random = @import("vanilla_content").random.Random;
+const lightning_rod = @import("lightning_rod");
 const Players = @import("players").players.Players;
 const PlayerStates = @import("player_states.zig").PlayerStates;
 const Chat = @import("chat").chat.Chat;
@@ -12,7 +12,7 @@ pub const GamemodeCommands = struct {
     pub const Configuration = struct { seed: u64 = 0 };
 
     pub const Dependencies = struct {
-        storage: storage.Space,
+        generators: *lightning_rod.Generators,
         commands: *commands.Commands,
         players: *Players,
         player_states: *PlayerStates,
@@ -28,23 +28,18 @@ pub const GamemodeCommands = struct {
 
     deps: Dependencies,
     feedback: commands.feedback.Feedback,
-    random: Random,
+    random: std.Random.DefaultPrng,
     selected: []*Players.Player,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*GamemodeCommands {
-        const self = try allocate(allocator, configuration, deps);
-        self.random = try .init(configuration.seed, deps.storage);
-        return self;
-    }
-
-    pub fn allocate(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*GamemodeCommands {
         const self = try allocator.create(GamemodeCommands);
         self.* = .{
             .deps = deps,
-            .random = .{ .source = .init(configuration.seed) },
+            .random = .init(configuration.seed),
             .selected = try allocator.alloc(*Players.Player, deps.players.records.len),
             .feedback = try .init(allocator, .{ .commands = deps.commands, .players = deps.players, .chat = deps.chat }),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         _ = try deps.commands.register(self, commands.leaf(GamemodeCommands, Arguments, .{
             .name = "gamemode",
             .description = "Change your game mode or another player's game mode",
@@ -53,10 +48,6 @@ pub const GamemodeCommands = struct {
             .arguments = .{ .gamemode = .{}, .target = .{ .kind = .players, .suggest = suggest } },
         }));
         return self;
-    }
-
-    pub fn checkpoint(self: *GamemodeCommands, space: storage.Space) !void {
-        try self.random.checkpoint(space);
     }
 
     fn execute(self: *GamemodeCommands, context: commands.Context, args: Arguments) !void {

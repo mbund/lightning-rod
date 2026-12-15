@@ -773,7 +773,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         lightning_rod.plugin.configured(tps.Tps, .{}),
         lightning_rod.plugin.configured(Policy, .{}),
     });
-    const simulation = try Simulation.init(backing, io, &store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, service, sessions.Service.beginTick, sessions.Service.endAndFlush), .autosave = .{ .ticks = null }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation } });
+    const simulation = try Simulation.init(backing, io, &store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, service, sessions.Service.beginTick, sessions.Service.endAndFlush), .autosave = .{ .ticks = null }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify });
     try simulation.initialize(plugins, .{ .metrics = &simulation.metrics });
     defer {
         simulation.close(.{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + 5 * std.time.ns_per_s } }) catch @panic("benchmark shutdown failed");
@@ -1165,7 +1165,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
             };
-            if (fuzzing) |seeded| try seeded.digests.append(seeded.allocator, .{ try mobs.digest(), try simulation.get(vanilla.Experience).digest(), try simulation.get(vanilla.Projectiles).digest(), try simulation.get(vanilla.ItemEntities).digest(), try simulation.get(vanilla.Boats).digest(), try simulation.get(vanilla.Tnt).digest(), try simulation.get(vanilla.FallingBlocks).digest() });
+            if (fuzzing) |seeded| try seeded.record(simulation);
             if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} tnt={x} tnt_sent={x} sand={x} sand_sent={x} packets={d} recipients={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.Projectiles).sync.traced, try simulation.get(vanilla.ItemEntities).digest(), mobs.sync.traced, simulation.get(vanilla.ItemTick).sends.?.sync.traced, simulation.get(vanilla.Experience).sync.traced, try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.Boats).sync.traced, try simulation.get(vanilla.Tnt).digest(), simulation.get(vanilla.Tnt).sync.traced, try simulation.get(vanilla.FallingBlocks).digest(), simulation.get(vanilla.FallingBlocks).sync.traced, packets, recipients, try firstInhabited(simulation), wireDigest() });
         }
         cpus[sample] = @intCast(std.Io.Clock.now(.cpu_thread, io).nanoseconds - cpu);
@@ -1287,7 +1287,7 @@ fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const
         service.beginTick();
         service.endTick(true);
         service.flush();
-    } else try simulation.tick();
+    } else try simulation.tick(.{ .milliseconds = 0 });
     if (checking_tracking) try simulation.get(vanilla.Tracking).check();
     if (streamed) |terrain| try terrain.poll();
     timer.end();
@@ -1489,10 +1489,11 @@ pub fn main(init: std.process.Init) !void {
     var output_buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &output_buffer);
     if (options.fuzz) |seeds| {
-        // Two runs alike prove little of a still path, its full tick on a copy beside it does.
-        if (!entities.verify_still) {
-            std.debug.print("the fuzz runner checks every still path against its full tick: build with -Dverify-still or in Debug\n", .{});
-            return error.StillPathsUnchecked;
+        // Two runs alike prove little of a still path or a checkpoint, the simulation checked against
+        // itself as it runs does.
+        if (!entities.verify) {
+            std.debug.print("the fuzz runner checks every still path against its full tick and every checkpoint against the tick digest: build with -Dverify or in Debug\n", .{});
+            return error.SimulationUnchecked;
         }
         // A scene of its own: the player walks, through terrain streamed far around before it starts.
         var scene = options;

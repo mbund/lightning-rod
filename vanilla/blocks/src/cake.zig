@@ -4,6 +4,7 @@
 //! candle and leaves the cake.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const state_names = @import("vanilla_content").state_names;
 const hits = @import("vanilla_bodies").hits;
@@ -33,6 +34,7 @@ pub const Cake = struct {
         items: *Items,
         loot: *BlockLoot,
         hits: *Hits,
+        generators: *lightning_rod.Generators,
     };
 
     /// CakeBlock.MAX_BITES.
@@ -71,6 +73,7 @@ pub const Cake = struct {
             .fire_charge = @intCast(game_data.registry.itemId("minecraft:fire_charge").?),
             .air = @intCast(game_data.registry.blockStateId("minecraft:air").?),
         };
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         // The layout `candleCake` counts on, checked against every name.
         for (&self.candle_items, Candles.colour_names, 0..) |*item, colour, index| {
             var name: [64]u8 = undefined;

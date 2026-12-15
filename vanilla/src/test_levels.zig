@@ -2,6 +2,7 @@
 //! around the middle of its world, read as every body reads them.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const LevelRandom = @import("vanilla_world").level_random.LevelRandom;
 const game_data = @import("game_data");
 const chunks = @import("chunks");
@@ -38,9 +39,23 @@ fn itemPhysicsOver(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chun
     return ItemPhysics.init(allocator, .{ .blocks = blocks, .levels = levels });
 }
 
+/// A digest of its own, for a plugin a test starts outside a simulation.
+pub fn digests(allocator: std.mem.Allocator) !*lightning_rod.Digests {
+    const made = try allocator.create(lightning_rod.Digests);
+    made.* = .{};
+    return made;
+}
+
+/// Generators of its own, for a plugin a test starts outside a simulation.
+pub fn generators(allocator: std.mem.Allocator) !*lightning_rod.Generators {
+    const made = try allocator.create(lightning_rod.Generators);
+    made.* = .{};
+    return made;
+}
+
 /// The world as bodies read it, over the blocks `loaded` keeps.
 pub fn levelsOver(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chunks.Chunks, dimensions: *worlds.Worlds, loaded: *WorldBlocks) !*Levels {
-    return Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks, .level_random = try LevelRandom.init(allocator, .{}) });
+    return Levels.init(allocator, .{}, .{ .chunks = terrain, .world_blocks = loaded, .worlds = dimensions, .block_definitions = blocks, .level_random = try LevelRandom.init(allocator, .{}, .{ .generators = try generators(allocator) }) });
 }
 
 /// Block entities keep what clients are sent of them, as the kinds registered on `blocks` bound it.
@@ -50,7 +65,7 @@ pub fn worldBlocks(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chun
     players.records[0] = .{};
     try players.initIndexes(allocator);
     const domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = players });
-    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .blocks = &blocks.published });
+    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .blocks = &blocks.published, .digests = try digests(allocator) });
 }
 
 /// The blocks around a column come into memory, the terrain thread's work done here.
@@ -78,7 +93,7 @@ pub fn testWorlds(allocator: std.mem.Allocator, space: storage.Space) !*worlds.W
 /// What bodies do to blocks, over the levels `physics` reads.
 pub fn blockEdits(allocator: std.mem.Allocator, physics: *ItemPhysics, players: *Players) !*BlockEdits {
     const levels = physics.deps.levels;
-    return BlockEdits.init(allocator, .{ .world_blocks = levels.deps.world_blocks, .players = players, .levels = levels });
+    return BlockEdits.init(allocator, .{ .world_blocks = levels.deps.world_blocks, .players = players, .levels = levels, .generators = try generators(allocator) });
 }
 
 /// Rain that never falls, for fixtures with no weather: dry, it reads nothing but the weather.
@@ -98,7 +113,7 @@ pub fn damageTypes(allocator: std.mem.Allocator, client: *ClientRegistries) !*Da
 /// What vanilla's blocks do to the bodies that meet them, fire's among them, registered on
 /// `levels` before the blocks are placed. It reads damage types of `client`.
 pub fn bodyBlocks(allocator: std.mem.Allocator, levels: *Levels, client: *ClientRegistries, players: *Players) !void {
-    const edits = try BlockEdits.init(allocator, .{ .world_blocks = levels.deps.world_blocks, .players = players, .levels = levels });
+    const edits = try BlockEdits.init(allocator, .{ .world_blocks = levels.deps.world_blocks, .players = players, .levels = levels, .generators = try generators(allocator) });
     _ = try BlockBehaviours.init(allocator, .{ .levels = levels, .damage_types = try damageTypes(allocator, client), .block_edits = edits });
     try Fire.registerBodies(levels);
 }

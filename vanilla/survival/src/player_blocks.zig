@@ -5,6 +5,7 @@
 //! after Entity.baseTick has burned it.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const sessions = @import("sessions");
 const minecraft = @import("minecraft_model");
 const bodies = @import("vanilla_bodies");
@@ -40,6 +41,7 @@ pub const PlayerBlocks = struct {
         levels: *Levels,
         rain: *Rain,
         block_edits: *BlockEdits,
+        generators: *lightning_rod.Generators,
     };
 
     /// A player's moves this tick, started over for a new connection, life, teleport or world.
@@ -74,6 +76,8 @@ pub const PlayerBlocks = struct {
             .sounds = try .init(allocator, deps.players),
             .sound_seeds = .init(config.seed ^ 0x736f756e64),
         };
+        try deps.generators.keep(id ++ ".random", self.random.generator());
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         try deps.players.observeMovement(PlayerBlocks, self, moved);
         // After PlayerDamage's turn, which is Entity.baseTick's fire.
         try deps.player_ticks.on(.connection, .init(PlayerBlocks, self, turn));

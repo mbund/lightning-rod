@@ -1,5 +1,6 @@
 const vanilla_content = @import("vanilla_definitions").defaults;
 const std = @import("std");
+const test_levels = @import("test_levels.zig");
 const storage = @import("storage");
 const records = @import("records");
 const metrics = @import("metrics");
@@ -42,6 +43,7 @@ test "pickup batches preserve player priority item order and partial collection"
                 .metrics = &registry,
                 .storage = try store.openSpace("inventory"),
                 .record_workspaces = workspaces,
+                .digests = try test_levels.digests(allocator),
             });
             const gameplay_definitions = try vanilla_content.prepare(allocator);
             const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
@@ -60,6 +62,7 @@ test "pickup batches preserve player priority item order and partial collection"
                 .items = items,
                 .worlds = dimensions,
                 .storage = try store.openSpace("metadata"),
+                .digests = try test_levels.digests(allocator),
             });
             const player_records = try allocator.alloc(Players.Player, player_capacity);
             @memset(player_records, .{});

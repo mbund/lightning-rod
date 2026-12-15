@@ -3,32 +3,27 @@ const commands = @import("commands");
 const storage = @import("storage");
 const RecipeBook = @import("recipe_book.zig").RecipeBook;
 const Players = @import("players").players.Players;
-const Random = @import("vanilla_content").random.Random;
+const lightning_rod = @import("lightning_rod");
 
 pub const RecipeCommands = struct {
     pub const id = "minecraft:recipe_commands";
     pub const Configuration = struct { seed: u64 = 0x72656369706573 };
-    pub const Dependencies = struct { commands: *commands.Commands, players: *Players, book: *RecipeBook, storage: storage.Space };
+    pub const Dependencies = struct { commands: *commands.Commands, players: *Players, book: *RecipeBook, generators: *lightning_rod.Generators };
     pub const permission: commands.Permission = .{ .name = "minecraft.command.recipe", .description = "Grant or revoke player recipes" };
     const Action = enum { give, take };
     const Arguments = struct { action: Action, target: []const u8, recipe: []const u8 };
     deps: Dependencies,
-    random: Random,
+    random: std.Random.DefaultPrng,
     targets: []usize,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*RecipeCommands {
-        const self = try allocate(allocator, config, deps);
-        self.random = try Random.init(config.seed, deps.storage);
-        return self;
-    }
-
-    pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*RecipeCommands {
         const self = try allocator.create(RecipeCommands);
         self.* = .{
             .deps = deps,
-            .random = .{ .source = .init(config.seed) },
+            .random = .init(config.seed),
             .targets = try allocator.alloc(usize, deps.players.records.len),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         _ = try deps.commands.register(self, commands.leaf(RecipeCommands, Arguments, .{
             .name = "recipe",
             .description = "Grant or revoke recipes",
@@ -37,10 +32,6 @@ pub const RecipeCommands = struct {
             .arguments = .{ .action = .{}, .target = .{ .kind = .players, .suggest = suggestPlayers }, .recipe = .{ .suggest = suggestRecipes } },
         }));
         return self;
-    }
-
-    pub fn checkpoint(self: *RecipeCommands, space: storage.Space) !void {
-        try self.random.checkpoint(space);
     }
 
     fn execute(self: *RecipeCommands, context: commands.Context, args: Arguments) !void {
@@ -83,7 +74,7 @@ pub const RecipeCommands = struct {
                 }
                 if (args.target[1] == 'r') {
                     candidates += 1;
-                    if (self.random.source.random().uintLessThan(u64, candidates) == 0) {
+                    if (self.random.random().uintLessThan(u64, candidates) == 0) {
                         self.targets[0] = index;
                         target_count = 1;
                     }

@@ -3,6 +3,7 @@
 //! of a sword, the victim's Thorns, and the weapon wearing down.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
@@ -85,6 +86,7 @@ pub const Melee = struct {
         damage: *PlayerDamage,
         replication: *Replication,
         player_ticks: *player_ticks.PlayerTicks,
+        generators: *lightning_rod.Generators,
     };
     /// What enchantment effects may allocate while working out one attack.
     /// Most consequences one item's post-attack enchantments have.
@@ -127,6 +129,8 @@ pub const Melee = struct {
             .player_type = @intCast(game_data.registry.entityId("minecraft:player").?),
             .mace = @intCast(game_data.registry.itemId("minecraft:mace").?),
         };
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         // Player.tick counts up attackStrengthTicker, as the player's connection ticks.
         try deps.player_ticks.on(.connection, .init(Melee, self, turn));
         return self;

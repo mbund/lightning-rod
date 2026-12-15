@@ -45,9 +45,9 @@ test "scoped simulations stage independent ticks for one coordinated commit" {
         initialized += 1;
         try simulation.*.initialize(plugins, .{});
     }
-    try simulations[0].tick();
-    try simulations[1].tick();
-    try simulations[1].tick();
+    try simulations[0].tick(.{ .milliseconds = 0 });
+    try simulations[1].tick(.{ .milliseconds = 0 });
+    try simulations[1].tick(.{ .milliseconds = 0 });
     for (simulations) |simulation| try std.testing.expect(simulation.save_requested.requested);
     const previous = database.store.lastCommit();
     for (simulations) |simulation| try simulation.stageCheckpoint();
@@ -100,7 +100,7 @@ test "disabled autosave saves the complete tick on shutdown" {
     try simulation.initialize(plugins, .{});
     const probe = simulation.get(Probe);
     try std.testing.expect(probe.deps.persistence == &database.store);
-    for (0..300) |_| try simulation.tick();
+    for (0..300) |_| try simulation.tick(.{ .milliseconds = 0 });
     try std.testing.expectEqual(@as(u64, 0), database.store.lastTick());
     try std.testing.expectEqual(@as(usize, 0), probe.checkpoints);
     try simulation.close(deadline());
@@ -117,9 +117,9 @@ test "shutdown does not save state from a failed tick" {
     try simulation.initialize(plugins, .{});
     const probe = simulation.get(Probe);
     probe.fail_at = 3;
-    try simulation.tick();
-    try simulation.tick();
-    try std.testing.expectError(error.TickFailed, simulation.tick());
+    try simulation.tick(.{ .milliseconds = 0 });
+    try simulation.tick(.{ .milliseconds = 0 });
+    try std.testing.expectError(error.TickFailed, simulation.tick(.{ .milliseconds = 0 }));
     try simulation.close(deadline());
     try std.testing.expectEqual(@as(u64, 2), database.store.durableTick());
     try std.testing.expectEqual(@as(u64, 2), probe.saved);
@@ -170,8 +170,8 @@ test "a failed plugin save cannot publish an earlier plugin's staged pages" {
     const plugins = .{ lightning_rod.plugin.configured(FirstSave, .{}), lightning_rod.plugin.configured(SecondSave, .{}) };
     const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, std.testing.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false }, .autosave = .{ .ticks = 1 } });
     try simulation.initialize(plugins, .{});
-    try simulation.tick();
-    try std.testing.expectError(error.InjectedCheckpointFailure, simulation.tick());
+    try simulation.tick(.{ .milliseconds = 0 });
+    try std.testing.expectError(error.InjectedCheckpointFailure, simulation.tick(.{ .milliseconds = 0 }));
     try simulation.close(deadline());
     simulation.deinit(std.testing.allocator);
     database.store.deinit();

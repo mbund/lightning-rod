@@ -72,7 +72,7 @@ pub const Hunger = struct {
             if (player.handle == null or player.stage != .ready) continue;
             // The dead neither hunger nor heal, but hear of their health.
             if (self.deps.player_states.of(player).health > 0) try self.feed(slot);
-            if (player.inWorld() and self.deps.player_states.statusChanged(player)) _ = self.deps.player_states.sendStatus(player);
+            if (player.inWorld() and self.deps.player_states.statusChanged(player)) self.deps.player_states.sendStatus(player);
         }
     }
 

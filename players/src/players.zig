@@ -54,6 +54,7 @@ pub const Players = struct {
         storage: lightning_rod.storage.Space,
         worlds: *worlds.Worlds,
         entities: *entities.Entities,
+        digests: *lightning_rod.Digests,
     };
 
     /// What game rules decide for players that the protocol needs from the engine. Game
@@ -364,10 +365,24 @@ pub const Players = struct {
         try deps.input.on(.player_input, self, onControls);
         try deps.input.on(.player_action, self, .{ onDig, onDigRenumbered });
         try deps.input.on(.chat_session_update, self, onChatSession);
+        try deps.digests.register(.init(Players, self, id, digest));
         return self;
     }
 
     pub const allocate = init;
+
+    /// Every connected player as it is saved, whatever slots they hold.
+    pub fn digest(self: *Players) !u64 {
+        var sum: u64 = 0;
+        for (self.activeSlots()) |index| {
+            const player = &self.records[index];
+            var hasher: std.hash.Wyhash = .init(0);
+            hasher.update(std.mem.asBytes(&player.uuid));
+            hasher.update(&player.encode());
+            sum +%= hasher.final();
+        }
+        return sum;
+    }
 
     /// Game rules hand over what they decide for players. Call once, while starting.
     pub fn setRules(self: *Players, rules: Rules) void {
@@ -958,20 +973,20 @@ pub const Players = struct {
                 if (player.stage == .awaiting_teleport) break;
 
                 if (player.stage == .brand) {
-                    if (!self.sendPacket(writeBrand, player.protocol, handle, .{self.config.brand})) break;
+                    self.sendPacket(writeBrand, player.protocol, handle, .{self.config.brand});
                     player.stage = .tab;
                     continue;
                 }
 
                 if (player.stage == .tab) {
-                    if (!self.sendPlayerAdd(player.protocol, handle, player.uuid, player.name[0..player.name_len], self.deps.sessions.profile(handle).textures(), self.chatSession(index), self.gameMode(index))) break;
+                    self.sendPlayerAdd(player.protocol, handle, player.uuid, player.name[0..player.name_len], self.deps.sessions.profile(handle).textures(), self.chatSession(index), self.gameMode(index));
                     player.stage = .teleport;
                     continue;
                 }
 
                 if (player.stage == .teleport) {
                     if (self.teleport_gate) |gate| if (!gate.vtable.ready(gate.context, player)) break;
-                    if (!self.sendPacket(writeTeleport, player.protocol, handle, .{ player.teleport_id, player.position, player.rotation })) break;
+                    self.sendPacket(writeTeleport, player.protocol, handle, .{ player.teleport_id, player.position, player.rotation });
                     player.stage = .awaiting_teleport;
                     player.teleport_tick = self.ticks;
                     continue;
@@ -982,13 +997,13 @@ pub const Players = struct {
 
                 if (player.stage == .respawn) {
                     const respawn_packet = .{ selected, world.dimension.name, world.name, @as(i8, @backingInt(self.gameMode(index))), @as(u8, if (player.keep_respawn_data) 3 else 0), self.deathPlace(player) };
-                    if (!self.sendPacket(writeRespawn, player.protocol, handle, respawn_packet)) break;
+                    self.sendPacket(writeRespawn, player.protocol, handle, respawn_packet);
                     player.stage = .teleport;
                     continue;
                 }
 
                 std.debug.assert(player.stage == .login);
-                if (!self.sendPacket(writeLogin, player.protocol, handle, .{ selected, minecraft.Login{
+                self.sendPacket(writeLogin, player.protocol, handle, .{ selected, minecraft.Login{
                     .entity_id = @intCast(index + 1),
                     .world_names = self.deps.worlds.names,
                     .dimension_type = world.dimension.name,
@@ -1001,7 +1016,7 @@ pub const Players = struct {
                     .sea_level = 63,
                     .respawn_screen = !self.config.immediate_respawn,
                     .death = self.deathPlace(player),
-                }, self.securesChat(handle) })) break;
+                }, self.securesChat(handle) });
                 player.stage = .brand;
             }
         }
@@ -1029,12 +1044,13 @@ pub const Players = struct {
         if (count != 0) try table.putBatch(writes[0..count]);
     }
 
-    pub fn sendPacket(self: *Players, comptime encode_packet: anytype, protocol: i32, recipient: sessions.Handle, arguments: anytype) bool {
+    /// Queues a packet for a client. One whose session has closed is dropped: the departure reaches
+    /// the simulation as input, so whether the network noticed first steers nothing.
+    pub fn sendPacket(self: *Players, comptime encode_packet: anytype, protocol: i32, recipient: sessions.Handle, arguments: anytype) void {
         self.deps.packets.sendPacket(encode_packet, protocol, recipient, arguments, 2048) catch |err| switch (err) {
-            error.Closed => return false,
+            error.Closed => {},
             else => std.debug.panic("invalid server packet: {s}", .{@errorName(err)}),
         };
-        return true;
     }
 
     /// Room for a player info packet adding one player: the textures value and signature with their
@@ -1046,12 +1062,12 @@ pub const Players = struct {
         return total;
     }
 
-    pub fn sendPlayerAdd(self: *Players, protocol: i32, recipient: sessions.Handle, uuid: u128, name: []const u8, textures: ?sessions.Textures, chat: ?*const ChatSession, mode: minecraft.GameMode) bool {
+    /// As `sendPacket`, the player info adding one player.
+    pub fn sendPlayerAdd(self: *Players, protocol: i32, recipient: sessions.Handle, uuid: u128, name: []const u8, textures: ?sessions.Textures, chat: ?*const ChatSession, mode: minecraft.GameMode) void {
         self.deps.packets.sendPacket(writePlayerAdd, protocol, recipient, .{ uuid, name, textures, chat, @as(i32, @backingInt(mode)) }, profilePacketBytes(textures, chat)) catch |err| switch (err) {
-            error.Closed => return false,
+            error.Closed => {},
             else => std.debug.panic("invalid server packet: {s}", .{@errorName(err)}),
         };
-        return true;
     }
 
     fn writeBrand(packet: wire_1_21_5.play.toClient.packet_custom_payload.Writer, brand: []const u8) ![]u8 {
@@ -1362,7 +1378,7 @@ test "disconnect stages player state until the next complete checkpoint" {
         var no_sessions: sessions.Service = undefined;
         no_sessions.profiles = &.{};
         var players: Players = .{
-            .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = record_workspaces, .entities = undefined },
+            .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = record_workspaces, .entities = undefined, .digests = undefined },
             .config = .{ .spawn_for_player = if (previous_save) InitialSpawn.select else null },
             .spawn_world = world,
             .records = &records,
@@ -1437,7 +1453,7 @@ test "rotation validation precedes movement and normalizes movement teleports an
     var no_sessions: sessions.Service = undefined;
     no_sessions.profiles = &.{};
     var players: Players = .{
-        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined },
+        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &records,
@@ -1522,7 +1538,7 @@ test "a move too far from where the tick began is put back, as vanilla's moved t
     var no_sessions: sessions.Service = undefined;
     no_sessions.profiles = &.{};
     var players: Players = .{
-        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try transaction.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined },
+        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = try transaction.openSpace(Players.id), .worlds = dimensions, .record_workspaces = &record_workspaces, .entities = undefined, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &records,
@@ -1581,7 +1597,7 @@ test "lifecycle batches preserve saved state and leave rejoin ordering" {
     var no_sessions: sessions.Service = undefined;
     no_sessions.profiles = &.{};
     var players: Players = .{
-        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = &workspaces, .entities = undefined },
+        .deps = .{ .sessions = &no_sessions, .packets = undefined, .input = undefined, .storage = space, .worlds = dimensions, .record_workspaces = &workspaces, .entities = undefined, .digests = undefined },
         .config = .{},
         .spawn_world = world,
         .records = &rows,

@@ -8,13 +8,13 @@ pub fn build(b: *std.Build) void {
     const vanilla = b.dependency("vanilla", .{ .target = target, .optimize = optimize }).module("lightning_rod_vanilla_1_21_6");
     b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols);
     const sessions = b.dependency("sessions", .{ .target = target, .optimize = optimize }).module("sessions");
-    // The fuzz step's check of every still path against its full tick, in any mode: the entities
-    // every package shares take these options in place of their own.
+    // The fuzz step's checks of the simulation against itself, in any mode: the entities every
+    // package shares take these options in place of their own.
     const entities = vanilla.import_table.get("entities").?;
-    if (b.option(bool, "verify-still", "Check every still path against its full tick, as Debug does") orelse false) {
-        const still = b.addOptions();
-        still.addOption(bool, "verify", true);
-        entities.addImport("still_options", still.createModule());
+    if (b.option(bool, "verify", "Check every still path against its full tick and every checkpoint against the tick digest, as Debug does") orelse false) {
+        const verify = b.addOptions();
+        verify.addOption(bool, "verify", true);
+        entities.addImport("verify_options", verify.createModule());
     }
     const executable = b.addExecutable(.{
         .name = "tick-bench",

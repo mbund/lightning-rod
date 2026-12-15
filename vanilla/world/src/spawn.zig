@@ -1,4 +1,5 @@
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const chunks = @import("chunks");
 const game_data = @import("game_data");
 const minecraft = @import("minecraft_model");
@@ -24,6 +25,7 @@ pub const Spawn = struct {
         dimensions: *Dimensions,
         record_workspaces: *records.Workspaces,
         storage: storage.Space,
+        digests: *lightning_rod.Digests,
     };
     pub const Definition = struct {
         position: chunks.Position,
@@ -62,10 +64,22 @@ pub const Spawn = struct {
         const self = try allocator.create(Spawn);
         self.* = .{ .deps = deps, .chunk_client = try deps.chunks.simulation(32), .config = configuration, .entries = try allocator.alloc(Entry, deps.worlds.entries.len) };
         @memset(self.entries, .{});
+        try deps.digests.register(.init(Spawn, self, id, digest));
         return self;
     }
 
     pub const allocate = init;
+
+    /// The spawn of every world that has one, as it is saved.
+    pub fn digest(self: *Spawn) !u64 {
+        var hasher: std.hash.Wyhash = .init(0);
+        for (self.entries, 0..) |*value, index| {
+            if (!value.initialized) continue;
+            hasher.update(std.mem.asBytes(&@as(u32, @intCast(index))));
+            hasher.update(&value.encode());
+        }
+        return hasher.final();
+    }
 
     fn entry(self: *Spawn, world: u32) !*Entry {
         const index = for (self.deps.worlds.all(), 0..) |value, index| {

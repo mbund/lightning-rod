@@ -319,7 +319,7 @@ fn server(init: std.process.Init, world: []const u8, directory: []const u8, fd: 
         {
             const tick = simulation.server_tick.start();
             defer tick.end();
-            try simulation.tick();
+            try simulation.tick(.{ .milliseconds = 0 });
         }
         var scratch: usize = 0;
         for (simulation.plugin_metrics) |instrument| if (instrument.temporary_bytes.record) |record| {

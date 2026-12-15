@@ -126,9 +126,12 @@ pub const Import = struct {
             try recipe_names.put(recipe.name, index);
             std.crypto.hash.Blake3.hash(recipe.name, recipe_identity, .{});
         }
-        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 256, .cache_items = 16 }, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(inventories.Inventories.id) });
+        // What the plugins hash their state into, which nothing here reads.
+        const digests = try allocator.create(lightning_rod.Digests);
+        digests.* = .{};
+        const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 256, .cache_items = 16 }, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(inventories.Inventories.id), .digests = digests });
         const terrain = try Chunks.init(allocator, io, chunk_configuration, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(Chunks.id) });
-        const spawn = try vanilla.Spawn.init(allocator, .{}, .{ .record_workspaces = workspace, .storage = try store.openSpace(vanilla.Spawn.id), .worlds = worlds, .chunks = terrain, .blocks = content.blocks, .dimensions = content.dimensions });
+        const spawn = try vanilla.Spawn.init(allocator, .{}, .{ .record_workspaces = workspace, .storage = try store.openSpace(vanilla.Spawn.id), .worlds = worlds, .chunks = terrain, .blocks = content.blocks, .dimensions = content.dimensions, .digests = digests });
         const lighting = try Lighting.init(allocator, .{}, .{ .metrics = metrics, .blocks = &content.blocks.published, .chunks = terrain, .worlds = worlds });
         lighting.includeClassification(try Streaming.prepareMetadata(allocator, terrain));
         return .{

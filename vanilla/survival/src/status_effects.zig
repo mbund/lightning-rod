@@ -215,11 +215,11 @@ pub const StatusEffects = struct {
         if (!tracked.synced) return;
         const handle = player.handle orelse return;
         const entity_id: i32 = @intCast(slot + 1);
-        _ = switch (change) {
+        switch (change) {
             .added => self.deps.players.sendPacket(writeUpdate, player.protocol, handle, .{ entity_id, instance, true }),
             .updated, .resent => self.deps.players.sendPacket(writeUpdate, player.protocol, handle, .{ entity_id, instance, false }),
             .removed => self.deps.players.sendPacket(writeRemove, player.protocol, handle, .{ entity_id, instance.effect }),
-        };
+        }
     }
 
     /// LivingEntity.updateInvisibilityStatus, updateGlowingStatus and refreshDirtyAttributes: the
@@ -312,7 +312,10 @@ pub const StatusEffects = struct {
                 // LivingEntity.aiStep: slow falling and levitation keep a fall from counting.
                 if (self.has(slot, ids.slow_falling) or self.has(slot, ids.levitation)) self.deps.falls.reset(slot);
             }
-            if (player.effect_look.revision != tracked.look_sent and self.deps.replication.sendOwnLook(slot)) tracked.look_sent = player.effect_look.revision;
+            if (player.effect_look.revision != tracked.look_sent) {
+                self.deps.replication.sendOwnLook(slot);
+                tracked.look_sent = player.effect_look.revision;
+            }
             tracked.dead = self.deps.player_states.of(player).health <= 0;
         }
     }

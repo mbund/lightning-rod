@@ -1,4 +1,5 @@
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const chunks = @import("chunks");
 const game_data = @import("game_data");
 const lighting = @import("lighting");
@@ -38,6 +39,7 @@ const Fixture = struct {
     records: [1]Players.Player = @splat(.{}),
     domains: *Domains,
     blocks: *WorldBlocks,
+    digests: lightning_rod.Digests = .{},
     service: *Lighting,
     reference: *Workspace,
     ground: Ground,
@@ -76,7 +78,7 @@ const Fixture = struct {
         self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.records, .dig_handlers = &.{} };
         try self.players.initIndexes(allocator);
         self.domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = &self.players });
-        self.blocks = try WorldBlocks.init(allocator, .{ .memory = 24 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = catalog });
+        self.blocks = try WorldBlocks.init(allocator, .{ .memory = 24 * 1024 * 1024, .loads = 8, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = catalog, .digests = &self.digests });
         const properties = try test_blocks.vanilla(allocator);
         self.service = try Lighting.init(allocator, .{ .chunk_sections = 48, .patch_cells = 1 << 18, .patch_steps = patch_steps }, .{ .metrics = &self.registry, .blocks = properties, .chunks = self.terrain, .worlds = catalog, .world_blocks = self.blocks });
         self.service.setSink(.{ .context = self, .patched = onPatched, .unlit = onUnlit });

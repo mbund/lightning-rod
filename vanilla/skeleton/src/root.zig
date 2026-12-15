@@ -3,6 +3,7 @@
 //! by the local difficulty, and its shot. Strays are left out, so it does not freeze into one.
 
 const std = @import("std");
+const WallTime = @import("lightning_rod").WallTime;
 const mob_state = @import("vanilla_mobs").mob;
 const species_data = @import("vanilla_mobs").species;
 const mob_equipment = @import("vanilla_mobs").mob_equipment;
@@ -16,15 +17,14 @@ const EquipmentSlot = mob_state.EquipmentSlot;
 pub const Skeleton = struct {
     pub const id = "minecraft:skeleton";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { mobs: *Mobs, local_difficulty: *LocalDifficulty };
+    pub const Dependencies = struct { mobs: *Mobs, local_difficulty: *LocalDifficulty, wall_time: *const WallTime };
 
     deps: Dependencies,
-    io: std.Io,
     species: mob_state.Species,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, _: Configuration, deps: Dependencies) !*Skeleton {
+    pub fn init(allocator: std.mem.Allocator, _: Configuration, deps: Dependencies) !*Skeleton {
         const self = try allocator.create(Skeleton);
-        self.* = .{ .deps = deps, .io = io, .species = undefined };
+        self.* = .{ .deps = deps, .species = undefined };
         var definition = skeleton;
         definition.hooks.context = self;
         self.species = try deps.mobs.register(definition);
@@ -71,9 +71,9 @@ pub const Skeleton = struct {
         }
     }
 
-    /// LocalDate.now() on the thirty-first of October, by the server's clock, in UTC.
+    /// LocalDate.now() on the thirty-first of October, by the wall time the tick was given, in UTC.
     fn halloween(self: *Skeleton) bool {
-        const seconds: u64 = @intCast(@max(0, @divFloor(std.Io.Clock.real.now(self.io).toMilliseconds(), 1000)));
+        const seconds: u64 = @intCast(@max(0, @divFloor(self.deps.wall_time.milliseconds, 1000)));
         const day = (std.time.epoch.EpochSeconds{ .secs = seconds }).getEpochDay().calculateYearDay();
         const month_day = day.calculateMonthDay();
         return month_day.month == .oct and month_day.day_index == 30;

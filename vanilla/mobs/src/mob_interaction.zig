@@ -4,6 +4,7 @@
 //! in love or grow, and given spawn eggs for young, and last an item may act on the mob.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const entities = @import("entities");
 const sessions = @import("sessions");
@@ -51,6 +52,7 @@ pub const MobInteraction = struct {
         melee: *Melee,
         durability: *Durability,
         hits: *Hits,
+        generators: *lightning_rod.Generators,
     };
 
     deps: Dependencies,
@@ -67,6 +69,8 @@ pub const MobInteraction = struct {
             .sound_seeds = .init(0x696e7465726163),
             .random = .init(0x7368656172),
         };
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         try deps.input.on(.interact, self, .{ onUse, onUseModern });
         inline for (protocols.implementations) |Version| {
             if (@hasField(Version.Protocol.play.toServer.PacketName, "attack")) try deps.input.onVersion(Version, .attack, self, onAttack);

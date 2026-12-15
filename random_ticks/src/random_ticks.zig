@@ -12,6 +12,7 @@
 //! edits change is counted again here, from the blocks in memory.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Batch = @import("world_blocks").Batch;
@@ -141,6 +142,7 @@ pub const RandomTicks = struct {
         world_blocks: *WorldBlocks,
         worlds: *Worlds,
         registry: *Registry,
+        generators: *lightning_rod.Generators,
     };
 
     const none = std.math.maxInt(u32);
@@ -231,6 +233,7 @@ pub const RandomTicks = struct {
             .workspace = try allocator.create(layer.Workspace),
             .answer_masks = try allocator.create([sections_max]chunks.topology.Mask),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         try deps.world_blocks.follow(.init(RandomTicks, self, blocksChanged));
         return self;
     }

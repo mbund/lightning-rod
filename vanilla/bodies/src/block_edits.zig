@@ -3,6 +3,7 @@
 //! these of every kind's host.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Players = @import("players").players.Players;
@@ -17,6 +18,7 @@ pub const BlockEdits = struct {
         world_blocks: *WorldBlocks,
         players: *Players,
         levels: *Levels,
+        generators: *lightning_rod.Generators,
     };
 
     deps: Dependencies,
@@ -42,6 +44,7 @@ pub const BlockEdits = struct {
             .turtle_eggs = undefined,
             .sound_seeds = .init(0x65676773),
         };
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         for (&self.turtle_eggs, 2..) |*by_hatch, eggs| for (by_hatch, 0..) |*state, hatch| {
             var name: [64]u8 = undefined;
             const found = try std.fmt.bufPrint(&name, "minecraft:turtle_egg[eggs={d},hatch={d}]", .{ eggs, hatch });

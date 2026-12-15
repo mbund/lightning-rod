@@ -15,6 +15,7 @@
         .worlds = .{ .path = "../worlds" },
         .storage = .{ .path = "../storage" },
         .protocols = .{ .path = "../protocols" },
+        .lightning_rod = .{ .path = ".." },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

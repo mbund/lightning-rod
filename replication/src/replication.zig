@@ -425,7 +425,7 @@ pub const Replication = struct {
             }
             if (!std.meta.eql(next.flags, subject.flags)) flags_changed.insert(index);
             // ServerEntity.sendDirtyEntityData tells the player its own flags too, which say it burns.
-            if (player.handle != null and player.playing() and !std.meta.eql(next.flags.flags, subject.flags.flags)) _ = self.sendOwnFlags(index, next.flags.flags);
+            if (player.handle != null and player.playing() and !std.meta.eql(next.flags.flags, subject.flags.flags)) self.sendOwnFlags(index, next.flags.flags);
             subject.* = next;
         }
         self.ticks += 1;
@@ -924,11 +924,11 @@ pub const Replication = struct {
     }
 
     /// Tells a player's own client what its status effects show of it, which its observers hear
-    /// with its flags. False when the client could not take it.
+    /// with its flags.
     /// A player's own Entity.DATA_SHARED_FLAGS_ID, which the broadcasts of its flags pass by.
-    fn sendOwnFlags(self: *Replication, slot: usize, flags: minecraft.EntityFlags) bool {
+    fn sendOwnFlags(self: *Replication, slot: usize, flags: minecraft.EntityFlags) void {
         const player = &self.deps.players.records[slot];
-        return self.deps.players.sendPacket(writeOwnFlags, player.protocol, player.handle.?, .{ @as(i32, @intCast(slot + 1)), flags });
+        self.deps.players.sendPacket(writeOwnFlags, player.protocol, player.handle.?, .{ @as(i32, @intCast(slot + 1)), flags });
     }
 
     fn writeOwnFlags(packet: wire_1_21_5.play.toClient.packet_set_entity_data.Writer, entity_id: i32, flags: minecraft.EntityFlags) ![]u8 {
@@ -937,9 +937,9 @@ pub const Replication = struct {
         return (try entries.finish()).finish();
     }
 
-    pub fn sendOwnLook(self: *Replication, slot: usize) bool {
+    pub fn sendOwnLook(self: *Replication, slot: usize) void {
         const player = &self.deps.players.records[slot];
-        return self.deps.players.sendPacket(writeOwnLook, player.protocol, player.handle.?, .{ @as(i32, @intCast(slot + 1)), &player.effect_look });
+        self.deps.players.sendPacket(writeOwnLook, player.protocol, player.handle.?, .{ @as(i32, @intCast(slot + 1)), &player.effect_look });
     }
 
     /// What an observer's client was told of a subject.
@@ -1274,7 +1274,7 @@ test "players update every second tick with the movement that changed" {
         service.credit[i].store(@as(u64, 1) << 32 | sessions.Service.active, .release);
     }
     var players: Players = .{
-        .deps = .{ .entities = undefined, .sessions = service, .packets = packet_service, .input = undefined, .storage = undefined, .worlds = undefined, .record_workspaces = undefined },
+        .deps = .{ .entities = undefined, .sessions = service, .packets = packet_service, .input = undefined, .storage = undefined, .worlds = undefined, .record_workspaces = undefined, .digests = undefined },
         .config = .{ .maximum = 2, .render_distance = 2 },
         .spawn_world = 0,
         .records = &records,

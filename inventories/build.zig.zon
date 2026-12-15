@@ -7,6 +7,7 @@
         .metrics = .{ .path = "../metrics" },
         .records = .{ .path = "../records" },
         .storage = .{ .path = "../storage" },
+        .lightning_rod = .{ .path = ".." },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

@@ -99,7 +99,7 @@ pub const ItemCooldowns = struct {
     fn send(self: *ItemCooldowns, slot: usize, kind: u32, ticks: i32) void {
         const player = &self.deps.players.records[slot];
         const handle = player.handle orelse return;
-        _ = self.deps.players.sendPacket(writeCooldown, player.protocol, handle, .{ game_data.registry.item_names[kind], ticks });
+        self.deps.players.sendPacket(writeCooldown, player.protocol, handle, .{ game_data.registry.item_names[kind], ticks });
     }
 };
 

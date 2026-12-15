@@ -6,6 +6,7 @@
 const armor = @import("armor.zig");
 const Difficulty = @import("vanilla_difficulty").Difficulty;
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const inventories = @import("inventories");
 const Players = @import("players").players.Players;
@@ -68,6 +69,7 @@ pub const PlayerDamage = struct {
         player_ticks: *player_ticks.PlayerTicks,
         levels: *Levels,
         hits: *hits.Hits,
+        generators: *lightning_rod.Generators,
     };
 
     /// What hurts a player.
@@ -194,6 +196,7 @@ pub const PlayerDamage = struct {
             .player_type = @intCast(game_data.registry.entityId("minecraft:player").?),
             .elytra = @intCast(game_data.registry.itemId("minecraft:elytra").?),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         try deps.hits.registerHurt(.of(&.{Players.entityKind()}), .{ .context = self, .hurt = hurtEntity });
         // LivingEntity.baseTick and the health doTick sends, as the player's connection ticks.
         try deps.player_ticks.on(.connection, .init(PlayerDamage, self, turn));

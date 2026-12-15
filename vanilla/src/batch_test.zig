@@ -3,6 +3,7 @@ const storage = @import("storage");
 const persistent_records = @import("records");
 const metrics = @import("metrics");
 const std = @import("std");
+const test_levels = @import("test_levels.zig");
 const inventories = @import("inventories");
 const game_data = @import("game_data");
 const item_data = @import("vanilla_items").item_data;
@@ -23,7 +24,7 @@ test "prepared definitions survive cache reuse and revalidate changed bytes" {
     defer store.deinit();
     const transaction = store.transaction();
     defer transaction.fail();
-    const ownership = try inventories.Inventories.init(arena.allocator(), io, .{ .format = @import("vanilla_items").item_data.format, .cache_items = 2, .max_item_bytes = 1024 }, .{ .metrics = &metric_registry, .storage = try transaction.openSpace("inventory"), .record_workspaces = try persistent_records.Workspaces.init(arena.allocator(), io, .{}) });
+    const ownership = try inventories.Inventories.init(arena.allocator(), io, .{ .format = @import("vanilla_items").item_data.format, .cache_items = 2, .max_item_bytes = 1024 }, .{ .metrics = &metric_registry, .storage = try transaction.openSpace("inventory"), .record_workspaces = try persistent_records.Workspaces.init(arena.allocator(), io, .{}), .digests = try test_levels.digests(arena.allocator()) });
     const gameplay_definitions = try vanilla_content.prepare(arena.allocator());
     const items = try Items.init(arena.allocator(), .{}, .{ .definitions = gameplay_definitions.items, .inventories = ownership, .registry_identity = undefined });
     const bread: inventories.Stack = .{ .item = try items.define("minecraft:bread"), .count = 1 };

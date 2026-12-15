@@ -3,6 +3,7 @@
 //! puts them out, and so does water (fluids.zig).
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const game_data = @import("game_data");
 const state_names = @import("vanilla_content").state_names;
 const hits = @import("vanilla_bodies").hits;
@@ -29,6 +30,7 @@ pub const Candles = struct {
         loot: *BlockLoot,
         block_definitions: *Blocks,
         hits: *Hits,
+        generators: *lightning_rod.Generators,
     };
 
     /// The plain candle, then the sixteen dyed ones in the registry's order.
@@ -66,6 +68,7 @@ pub const Candles = struct {
             .air = @intCast(game_data.registry.blockStateId("minecraft:air").?),
             .water = @intCast(game_data.registry.blockStateId("minecraft:water[level=0]").?),
         };
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         // The layout the properties are read from, checked against every name.
         for (0..colours * per_colour) |offset| {
             const state = self.first + @as(u16, @intCast(offset));

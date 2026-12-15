@@ -5,6 +5,7 @@
 //! block's: its handler is bound before these.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const reactions = @import("world_blocks").reactions;
 const chunks = @import("chunks");
@@ -46,6 +47,7 @@ pub const FireStarters = struct {
         players: *Players,
         levels: *Levels,
         block_definitions: *Blocks,
+        generators: *lightning_rod.Generators,
     };
 
     deps: Dependencies,
@@ -66,6 +68,7 @@ pub const FireStarters = struct {
             .fire_charge = @intCast(registry.itemId("minecraft:fire_charge") orelse return error.UnknownItem),
             .lit = try allocator.alloc(u16, registry.block_state_names.len),
         };
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         try self.readTags();
         try deps.block_definitions.registry.onChange(self, readTags);
         try deps.actions.on(item_actions.Binding.bind(FireStarters, self, use));

@@ -3,6 +3,7 @@
 //! enchantments, from Power to Loyalty, come through the enchantment effects.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const game_data = @import("game_data");
 const inventories = @import("inventories");
@@ -45,6 +46,7 @@ pub const Ranged = struct {
         damage: *PlayerDamage,
         chunks: *chunks.Chunks,
         world_blocks: *WorldBlocks,
+        generators: *lightning_rod.Generators,
     };
     /// Item.getUseDuration of a bow and a trident.
     const use_duration = 72000;
@@ -68,6 +70,7 @@ pub const Ranged = struct {
             .arrow = try item("minecraft:arrow"),
             .spectral_arrow = try item("minecraft:spectral_arrow"),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         try deps.actions.on(item_actions.Binding.bind(Ranged, self, use));
         try deps.using.onRelease(.{ .context = self, .call = released });
         return self;

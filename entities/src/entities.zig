@@ -35,9 +35,10 @@ pub const KindTable = kind_table.Table;
 
 pub const Id = u64;
 
-/// Whether every still path also runs its full tick on a copy and asserts the two agree: on in
-/// Debug, and in any build the tick bench's fuzz is given `-Dverify-still`.
-pub const verify_still = @import("still_options").verify;
+/// Whether the simulation checks itself as it runs: every still path also runs its full tick on a
+/// copy and asserts the two agree, and a checkpoint asserts it changed nothing. On in Debug, and
+/// in any build the tick bench is given `-Dverify`.
+pub const verify = @import("verify_options").verify;
 
 /// What every entity has, the first group of its row in its kind's table: who it is, and where
 /// it is and goes. Its kind is its directory entry's.

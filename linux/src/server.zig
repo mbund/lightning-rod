@@ -84,7 +84,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 {
                     const tick = simulation.server_tick.start();
                     defer tick.end();
-                    simulation.tick() catch |err| {
+                    simulation.tick(.now(init.io)) catch |err| {
                         if (!host.boundReached(err)) return err;
                         // A bound passed during the tick: it is lost, and the store keeps the last
                         // checkpoint.

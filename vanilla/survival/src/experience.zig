@@ -19,7 +19,6 @@ const Rain = @import("vanilla_bodies").rain.Rain;
 const orb_hazards = @import("orb_hazards.zig");
 const OrbHazards = orb_hazards.OrbHazards;
 const Level = @import("vanilla_bodies").body.Level;
-const Random = @import("vanilla_content").random.Random;
 const item_data = @import("vanilla_items").item_data;
 const encoding = @import("protocol_support");
 const xp = @import("vanilla_player").experience_state;
@@ -53,6 +52,8 @@ pub const Experience = struct {
         rain: *Rain,
         packets: *packets.Packets,
         syncs: *entity_sync.EntitySyncs,
+        generators: *lightning_rod.Generators,
+        digests: *lightning_rod.Digests,
     };
 
     /// What holds an orb back on its next move: the blocks whose makeStuckInBlock reaches it.
@@ -186,7 +187,7 @@ pub const Experience = struct {
     places: *entities.Places,
     /// Room to copy ids and name columns into, for passes that change what they pass over.
     scratch: []entities.Id,
-    random: Random,
+    random: std.Random.DefaultPrng,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
     column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
@@ -225,7 +226,7 @@ pub const Experience = struct {
             .scratch = try allocator.alloc(entities.Id, bound),
             .deaths = try allocator.alloc(Death, deps.players.records.len),
             .sounds = try allocator.alloc(Sound, deps.players.records.len),
-            .random = .{ .source = .init(config.seed) },
+            .random = .init(config.seed),
             .table = table,
             .nearby = try allocator.alloc(entities.space.Entry, 1024),
             .retired = try allocator.alloc(entities.Id, bound),
@@ -237,10 +238,15 @@ pub const Experience = struct {
             .hazards = try .init(allocator, deps.players, deps.block_edits, deps.rain),
             .followed = try allocator.alloc(Followed, deps.players.records.len),
         };
+        try deps.digests.register(.init(Experience, self, id, Experience.digest));
         @memset(self.deaths, .{});
         @memset(self.sounds, .{});
         @memset(self.connections, .{});
         @memset(self.followed, .{});
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
+        try deps.generators.keep(id ++ ".hazards.random", self.hazards.random.generator());
+        try deps.generators.keep(id ++ ".hazards.level_random", self.hazards.level_random.generator());
+        try deps.generators.keep(id ++ ".hazards.sound_seeds", .xoshiro(&self.hazards.sound_seeds));
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
@@ -264,9 +270,7 @@ pub const Experience = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Experience {
-        const self = try allocate(allocator, config, deps);
-        if (try self.table.get(&.{0}, &self.random.saved)) |length| try self.random.restore(self.random.saved[0..length]);
-        return self;
+        return allocate(allocator, config, deps);
     }
 
     /// The ids of the orbs near players, gone ones not yet forgotten included, by id. Good
@@ -694,11 +698,11 @@ pub const Experience = struct {
         orb.ticks +%= 1;
         if (orb.ticks % 20 == 1) {
             if (stored.quiet != self.revisionAround(body.*)) return false;
-            if (entities.verify_still) try self.verifyQuiet(slot, body.*, orb);
+            if (entities.verify) try self.verifyQuiet(slot, body.*, orb);
         }
         var lain = body.*;
         lie(&lain, stored.drag);
-        if (entities.verify_still) try self.verifyLie(slot, body.*, stored.orb, lain);
+        if (entities.verify) try self.verifyLie(slot, body.*, stored.orb, lain);
         if (orb.ticks % 20 == 0) {
             orb.revision +%= 1;
             self.sync.mark(slot);
@@ -858,7 +862,7 @@ pub const Experience = struct {
         const orb = &held.orb;
         if (!orb.alive) return null;
         const orb_before = orb.*;
-        const random_before = self.random.source;
+        const random_before = self.random;
         var body = held.body orelse return error.CorruptExperienceOrb;
         const body_before = body;
         const level = self.deps.physics.level(body.world);
@@ -940,7 +944,7 @@ pub const Experience = struct {
             return null;
         }
         if (target != null or !advanced.ground.on) return null;
-        if (!std.meta.eql(random_before, self.random.source)) return null;
+        if (!std.meta.eql(random_before, self.random)) return null;
         var counted = orb_before;
         counted.ticks = orb.ticks;
         counted.age = orb.age;
@@ -1214,11 +1218,6 @@ pub const Experience = struct {
             self.orbs.group(self.orbs.slotOf(entity).?, "stored").* = stored;
         }
         try batch.flush();
-        const random_bytes = self.random.encode();
-        if (!std.mem.eql(u8, &random_bytes, &self.random.saved)) {
-            try self.table.put(&.{0}, &random_bytes);
-            self.random.saved = random_bytes;
-        }
     }
 };
 

@@ -175,6 +175,8 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .storage = try store.openSpace("experience"),
         .record_workspaces = resources,
         .packets = sender,
+        .digests = try test_levels.digests(allocator),
+        .generators = try test_levels.generators(allocator),
         // Never started: nothing replicates orbs here.
         .syncs = try EntitySyncs.init(allocator, .{}, .{ .players = fixture.players, .sessions = fixture.service, .packets = sender, .entities = fixture.bodies }),
     });
@@ -194,6 +196,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
         .levels = physics.deps.levels,
         .sessions = fixture.service,
         .packets = sender,
+        .digests = try test_levels.digests(allocator),
     });
     const scene = try allocator.create(BlockScene);
     scene.* = .{

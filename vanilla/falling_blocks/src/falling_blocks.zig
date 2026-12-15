@@ -199,6 +199,8 @@ pub const FallingBlocks = struct {
         storage: storage.Space,
         record_workspaces: *records.Workspaces,
         syncs: *entity_sync.EntitySyncs,
+        generators: *lightning_rod.Generators,
+        digests: *lightning_rod.Digests,
     };
 
     const record_prefix = 0x46;
@@ -267,6 +269,9 @@ pub const FallingBlocks = struct {
             .moving_piston = state_names.block("minecraft:moving_piston") orelse return error.UnknownBlock,
             .falling_block_damage = try deps.damage_types.register("minecraft:falling_block"),
         };
+        try deps.digests.register(.init(FallingBlocks, self, id, FallingBlocks.digest));
+        try deps.generators.keep(id ++ ".seeds", .xoshiro(&self.seeds));
+        try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         @memset(self.tick_kinds, null);
         @memset(self.fallables, null);
         @memset(self.items, null);
@@ -484,7 +489,7 @@ pub const FallingBlocks = struct {
         if (try self.drifts(&level, slot, state.*, entity.*, falling.*)) {
             var drifted: struct { state: entities.Body, entity: bodies.Entity, falling: Falling } = .{ .state = state.*, .entity = entity.*, .falling = falling.* };
             drift(&drifted.state, &drifted.entity, &drifted.falling);
-            if (entities.verify_still) {
+            if (entities.verify) {
                 try self.fullTick(&level, slot, state, entity, falling);
                 if (!std.meta.eql(drifted.state, state.*) or !std.meta.eql(drifted.entity, entity.*) or !std.meta.eql(drifted.falling, falling.*))
                     std.debug.panic("falling block {d} drifted to {any} but its full tick went to {any}", .{ slot, drifted.state, state.* });

@@ -5,6 +5,7 @@
 //! one lookup.
 
 const std = @import("std");
+const lightning_rod = @import("lightning_rod");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const chunks = @import("chunks");
 const game_data = @import("game_data");
@@ -78,6 +79,7 @@ pub const ToolActions = struct {
         world_blocks: *WorldBlocks,
         dropped: *ItemEntities,
         block_definitions: *Blocks,
+        generators: *lightning_rod.Generators,
     };
     /// More than every vanilla change, which number some hundreds.
     const changes_max = 4096;
@@ -111,6 +113,7 @@ pub const ToolActions = struct {
             .hanging_roots = try item("minecraft:hanging_roots"),
             .pumpkin_seeds = try item("minecraft:pumpkin_seeds"),
         };
+        try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
         try self.build();
         try deps.actions.on(item_actions.Binding.bind(ToolActions, self, use));
         return self;

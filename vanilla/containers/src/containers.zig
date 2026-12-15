@@ -97,6 +97,7 @@ pub const Containers = struct {
         levels: *Levels,
         sessions: *sessions.Service,
         packets: *packets.Packets,
+        digests: *lightning_rod.Digests,
     };
 
     /// A registered kind, by the order kinds registered.
@@ -287,7 +288,21 @@ pub const Containers = struct {
         self.active = try .init(allocator, &self.ticking_pool);
         self.active_index = try .init(allocator, &self.ticking_pool);
         self.rows = try self.register(.{ .name = "lightning-rod:entity_container", .context = self, .menu = .{ .rules = menu_click.container_rules } });
+        try deps.digests.register(.init(Containers, self, id, digest));
         return self;
+    }
+
+    /// Every ticking block entity, a lit furnace or a campfire with food, in the order they tick.
+    pub fn digest(self: *Containers) !u64 {
+        var hasher: std.hash.Wyhash = .init(0);
+        for (0..self.active.len) |index| {
+            const resident = self.active.at(index);
+            if (resident.gone) continue;
+            hasher.update(std.mem.asBytes(&resident.key.place()));
+            hasher.update(&.{resident.kind});
+            hasher.update(&resident.state);
+        }
+        return hasher.final();
     }
 
     /// A kind's menu and ticker, from now on. Its id names it in what it opens and starts.
