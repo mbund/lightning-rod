@@ -206,9 +206,11 @@ pub const StackWriter = struct {
 /// The entries of one entity data packet as a kind writes them, in their keys' order, each with
 /// the method of its serializer. `protocol` is the layout written, for keys a release moved;
 /// `slot` the entity's; and `recipient` the player it is written for, when the kind writes its
-/// data for each.
+/// data for each. Without a list, the entries are only counted, so the packet declares as many as
+/// the kind writes.
 pub const Entries = struct {
-    list: *MetadataList,
+    list: ?*MetadataList,
+    written: usize = 0,
     protocol: i32,
     slot: u32,
     recipient: ?u128,
@@ -237,7 +239,8 @@ pub const Entries = struct {
                 return (try (try packet.id(@bitCast(entry.key))).serializer()).value(.{ .x = entry.value.x, .y = @intCast(entry.value.y), .z = entry.value.z });
             }
         }.write;
-        try self.list.advance(try packets.nested(.{write}).write((try self.list.next()).?, Entry(BlockPos){ .key = key, .value = value }));
+        const list = self.take() orelse return;
+        try list.advance(try packets.nested(.{write}).write((try list.next()).?, Entry(BlockPos){ .key = key, .value = value }));
     }
 
     /// Entity.DATA_POSE, as the pose's index.
@@ -258,14 +261,16 @@ pub const Entries = struct {
                 return value.advance(try entry.stack.write(entry.stack.context, try value.begin(), entry.registry, entry.recipient));
             }
         }.write;
-        try self.list.advance(try packets.nested(.{write}).write((try self.list.next()).?, StackEntry{ .key = key, .stack = stack, .registry = self.registry, .recipient = self.recipient }));
+        const list = self.take() orelse return;
+        try list.advance(try packets.nested(.{write}).write((try list.next()).?, StackEntry{ .key = key, .stack = stack, .registry = self.registry, .recipient = self.recipient }));
     }
 
     /// LivingEntity's effect particles, at 10.
     pub fn putParticles(self: *Entries, look: *const EffectLook) !void {
+        const list = self.take() orelse return;
         var room: [max_swirl]Swirl = undefined;
         const swirl = try swirlOf(self.registry, look, &room);
-        try self.list.advance(try packets.nested(.{writeSwirlEntry}).write((try self.list.next()).?, swirl));
+        try list.advance(try packets.nested(.{writeSwirlEntry}).write((try list.next()).?, swirl));
     }
 
     const StackEntry = struct { key: u8, stack: StackWriter, registry: packets.Registry, recipient: ?u128 };
@@ -277,7 +282,14 @@ pub const Entries = struct {
                 return (try (try packet.id(@bitCast(entry.key))).serializer()).value(entry.value);
             }
         }.write;
-        try self.list.advance(try packets.nested(.{write}).write((try self.list.next()).?, Entry(Value){ .key = key, .value = value }));
+        const list = self.take() orelse return;
+        try list.advance(try packets.nested(.{write}).write((try list.next()).?, Entry(Value){ .key = key, .value = value }));
+    }
+
+    /// The list the next entry goes in, none while counting, the entry counted either way.
+    fn take(self: *Entries) ?*MetadataList {
+        self.written += 1;
+        return self.list;
     }
 };
 
@@ -1935,9 +1947,14 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
         }
 
         fn writeMetadata(packet: wire.play.toClient.packet_set_entity_data.Writer, registry: packets.Registry, id: i32, data: Data, changes: DataChanges, spec: *const Spec, recipient: ?u128) ![]u8 {
-            var list = try (try packet.id(id)).packedItems(changes.count());
-            var entries: Entries = .{ .list = &list, .protocol = packet.layoutProtocol(), .slot = entities.Entities.slotOfNetwork(id), .recipient = recipient, .registry = registry };
+            // Counted first: a field of the data the entity does not have, as a species' own entries
+            // another species lacks, is not written, so the changes do not say how many are.
+            var counting: Entries = .{ .list = null, .protocol = packet.layoutProtocol(), .slot = entities.Entities.slotOfNetwork(id), .recipient = recipient, .registry = registry };
+            try spec.write_data(spec.kind, &counting, data, changes);
+            var list = try (try packet.id(id)).packedItems(counting.written);
+            var entries: Entries = .{ .list = &list, .protocol = counting.protocol, .slot = counting.slot, .recipient = recipient, .registry = registry };
             try spec.write_data(spec.kind, &entries, data, changes);
+            assert(entries.written == counting.written);
             return (try list.finish()).finish();
         }
     };
