@@ -118,7 +118,15 @@ pub const ItemEntities = struct {
         metadata: Metadata,
         stored: ?Column = null,
         dirty: bool = true,
+        /// While it is still: what the block it rests on takes from its move ticks.
+        rest: Rest = .{ .speed = 1, .friction = 1 },
+        /// While it is still, the revision of the items around it as of its last merge check,
+        /// which found nothing to merge, and 0 before any. The same again, nothing came, went,
+        /// moved or restacked near it, and the check would find nothing again.
+        quiet: u64 = 0,
     };
+
+    pub const Rest = item_physics.ItemPhysics.Rest;
 
     /// Items' rows: each its body and the rest of it.
     pub const Table = entities.KindTable(struct { body: entities.Body, item: Item });
@@ -314,13 +322,15 @@ pub const ItemEntities = struct {
         return view.metadata;
     }
 
-    /// Writes an item's state. What changed decides what replication hears.
+    /// Writes an item's state from outside its own tick: it is still no longer. What changed
+    /// decides what replication hears.
     pub fn put(self: *ItemEntities, entity: entities.Id, metadata: Metadata) !void {
         return self.putAt(entity, self.items.slotOf(entity) orelse return error.UnknownItemEntity, metadata);
     }
 
     /// As `put`, for an item whose slot is known.
     pub fn putAt(self: *ItemEntities, _: entities.Id, at: u32, metadata: Metadata) !void {
+        self.deps.entities.stir(&.{at});
         self.writeAt(at, metadata);
     }
 
@@ -332,6 +342,15 @@ pub const ItemEntities = struct {
     fn markDirty(self: *ItemEntities, at: u32) void {
         self.items.group(at, "item").dirty = true;
         self.dirty_slots.insert(at);
+    }
+
+    /// A still item's state after its tick: its counts and its motion, which its clients step
+    /// alike, are nothing new to replication.
+    pub fn restAt(self: *ItemEntities, at: u32, metadata: Metadata) void {
+        const item = self.items.group(at, "item");
+        assert(item.metadata.on_ground == metadata.on_ground and item.metadata.fire_ticks == metadata.fire_ticks and item.metadata.collection == metadata.collection);
+        item.metadata = metadata;
+        self.markDirty(at);
     }
 
     /// Its state written where it is kept.
@@ -348,12 +367,15 @@ pub const ItemEntities = struct {
             .revision => self.moved.insert(at),
             .other => self.changes.insert(at),
         }
+        // Made mergeable where it lies, it is new to the merge checks of those near it.
+        if (!canMerge(previous) and canMerge(metadata)) self.places.space.touch(at);
         item.metadata = metadata;
         self.markDirty(at);
     }
 
     /// One tick of a resting item, as ItemTick and ItemPhysics.advance go with nothing to move
-    /// it: its fall builds and stops, its slide wears off on its move ticks, and it ages.
+    /// it: its fall builds and stops, and its slide wears off on its move ticks. Its merge check
+    /// and its ageing come after, the caller's.
     pub fn rest(body: *entities.Body, metadata: *Metadata, given: u32, speed: f64, friction: f64) void {
         metadata.ticks +%= 1;
         if (metadata.pickup_delay > 0 and metadata.pickup_delay != 32767) metadata.pickup_delay -= 1;
@@ -374,7 +396,17 @@ pub const ItemEntities = struct {
             body.* = next;
             metadata.revision += 1;
         }
-        if (metadata.alive and metadata.age != -32768) metadata.age += 1;
+    }
+
+    /// Whether merge checks can take an item, as far as its state says: ItemEntity.isMergable but
+    /// for its stack being full.
+    fn canMerge(metadata: Metadata) bool {
+        return metadata.alive and metadata.pickup_delay != 32767 and metadata.age != -32768;
+    }
+
+
+    pub fn isStill(self: *const ItemEntities, at: u32) bool {
+        return self.items.isStill(at);
     }
 
     /// Every item in memory as it stands, read without writing anything, for tests and benches.
@@ -419,6 +451,7 @@ pub const ItemEntities = struct {
     /// As `move`, for an item whose slot is known.
     pub fn moveAt(self: *ItemEntities, _: entities.Id, at: u32, before: entities.Body, after: entities.Body) !void {
         if (self.deps.worlds.get(after.world) == null) return error.UnknownWorld;
+        self.deps.entities.stir(&.{at});
         (self.deps.entities.body(at) orelse return error.UnknownItemEntity).* = after;
         self.markDirty(at);
         if (before.world == after.world and std.meta.eql(before.position, after.position)) return;
@@ -431,6 +464,7 @@ pub const ItemEntities = struct {
         assert(metadata.alive);
         errdefer self.deps.storage.fail();
         try self.deps.inventories.retire(slot(body));
+        if (self.items.slotOf(entity)) |gone| self.deps.entities.stir(&.{gone});
         // It leaves its section at once, as vanilla's does: no lookup finds it.
         self.places.remove(entity);
         if (self.items.slotOf(entity)) |gone| self.items.ref(gone).field("body").removed = true;

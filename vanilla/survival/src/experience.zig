@@ -148,6 +148,11 @@ pub const Experience = struct {
         orb: Orb,
         stored: ?entities.Column = null,
         dirty: bool = true,
+        /// While it is still: what the block it lies on does to its slide.
+        drag: ItemPhysics.Rest = .{ .speed = 1, .friction = 1 },
+        /// While it is still, the revision of the orbs around it as of its last merge check,
+        /// which folded nothing, and 0 before any: the same again, the check would find nothing.
+        quiet: u64 = 0,
     };
 
     /// Orbs' rows: each its body and the rest of it.
@@ -203,6 +208,8 @@ pub const Experience = struct {
     nearby: []entities.space.Entry,
     /// What blocks do to orbs.
     hazards: OrbHazards,
+    /// Each player as orbs last saw it, for still orbs to be stirred as one comes near.
+    followed: []Followed,
 
     pub fn allocate(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Experience {
         if (deps.inventories.items.entries.len < 2) return error.InventoryCacheTooSmall;
@@ -228,10 +235,12 @@ pub const Experience = struct {
             .deliveries = try allocator.alloc(sessions.Service.Delivery, deps.players.records.len),
             .impulsed = try .init(allocator, deps.entities.directory.capacity()),
             .hazards = try .init(allocator, deps.players, deps.block_edits, deps.rain),
+            .followed = try allocator.alloc(Followed, deps.players.records.len),
         };
         @memset(self.deaths, .{});
         @memset(self.sounds, .{});
         @memset(self.connections, .{});
+        @memset(self.followed, .{});
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
@@ -247,7 +256,7 @@ pub const Experience = struct {
             // the nearest player. EntityType.EXPERIENCE_ORB's trackingTickInterval.
             .client = .{ .unpredictable = .{ .update_interval = 20 } },
         });
-        try deps.entities.addTicker(.init(Experience, self, kinds, batch_max));
+        try deps.entities.addTicker(.init(Experience, self, kinds, entities.Entities.whole_blocks));
         self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
         try deps.entities.addColumnHolder(.init(Experience, self, loadColumns, unloadColumns));
         try self.orbs.register(self.deps.entities);
@@ -277,10 +286,11 @@ pub const Experience = struct {
         }
     }
 
-    /// Writes back what changed of an orb in hand and lets it go.
+    /// Writes back what changed of an orb in hand and lets it go. Changed, it is still no longer.
     pub fn settle(self: *Experience, held: *Held) !void {
         const stored = self.orbs.group(held.slot, "stored");
         assert(self.deps.entities.directory.entry(held.slot).id == held.id);
+        if (!std.meta.eql(stored.orb, held.orb) or !std.meta.eql(held.body, held.was)) self.deps.entities.stir(&.{held.slot});
         if (!std.meta.eql(stored.orb, held.orb)) {
             if (stored.orb.revision != held.orb.revision or (stored.orb.fire > 0) != (held.orb.fire > 0)) self.sync.mark(held.slot);
             stored.orb = held.orb;
@@ -640,25 +650,137 @@ pub const Experience = struct {
         // Where nothing follows the loaded domain, orbs follow the players themselves.
     }
 
-    /// Orbs next in the tick order, held together as they tick, as a merge may take another.
+    /// Orbs next in the tick order, in place: a still one takes its closed form, the rest their
+    /// full ticks one at a time, each held as its turn comes, so a merge sees what came before.
     pub fn tickRun(self: *Experience, stretch: entities.Entities.Stretch) !void {
-        const run = stretch.entries;
         errdefer self.deps.storage.fail();
-        var batch: [batch_max]entities.Id = undefined;
-        for (run, batch[0..run.len]) |entry, *entity| entity.* = entry.id;
-        var held: [batch_max]Held = undefined;
-        try self.hold(batch[0..run.len], held[0..run.len]);
-        var settled: usize = 0;
-        defer for (held[settled..run.len]) |*orb| self.settle(orb) catch self.deps.storage.fail();
-        for (held[0..run.len]) |*orb| {
-            _ = try self.tickOne(orb, held[0..run.len]);
-            try self.placeBody(orb);
-        }
-        for (held[0..run.len]) |*orb| {
-            try self.settle(orb);
-            settled += 1;
+        try self.noticeFollowers();
+        const rows = Table.stretched(stretch);
+        const stored = rows.items(.stored);
+        const bodies = rows.items(.body);
+        for (stretch.slots, 0..) |slot, index| {
+            if (rows.still(index) and try self.stillTick(slot, &bodies[index], &stored[index])) continue;
+            var held: [1]Held = undefined;
+            try self.hold(&.{self.deps.entities.directory.entry(slot).id}, &held);
+            const drag = drag: {
+                errdefer self.settle(&held[0]) catch self.deps.storage.fail();
+                break :drag try self.tickOne(&held[0], &held);
+            };
+            try self.settle(&held[0]);
+            const still = drag orelse continue;
+            // A merge check this tick that folded nothing need not look again until orbs near change.
+            const quiet = if (held[0].orb.ticks % 20 == 1) self.revisionAround(held[0].body.?) else 0;
+            stored[index].drag = still;
+            stored[index].quiet = quiet;
+            rows.setStill(index, true);
         }
     }
+
+    /// The revision of the orbs within a merge check's reach of a place.
+    fn revisionAround(self: *Experience, body: entities.Body) u64 {
+        return self.places.space.revisionAround(body.world, body.position, merge_reach, kinds);
+    }
+
+    /// ExperienceOrb.scanForMerges' reach: a block every way.
+    const merge_reach = 1;
+
+    /// A still orb's tick, ExperienceOrb.tick with no one to follow and nothing in its cells:
+    /// `lie`, its counts, and its motion owed again every 20 ticks. False for one that takes its
+    /// full tick: one whose merge check must look, or one about to despawn.
+    fn stillTick(self: *Experience, slot: u32, body: *entities.Body, stored: *Stored) !bool {
+        var orb = stored.orb;
+        assert(orb.alive and orb.following == null);
+        if (orb.age + 1 >= 6000) return false;
+        orb.ticks +%= 1;
+        if (orb.ticks % 20 == 1) {
+            if (stored.quiet != self.revisionAround(body.*)) return false;
+            if (entities.verify_still) try self.verifyQuiet(slot, body.*, orb);
+        }
+        var lain = body.*;
+        lie(&lain, stored.drag);
+        if (entities.verify_still) try self.verifyLie(slot, body.*, stored.orb, lain);
+        if (orb.ticks % 20 == 0) {
+            orb.revision +%= 1;
+            self.sync.mark(slot);
+        }
+        orb.age += 1;
+        body.velocity = lain.velocity;
+        stored.orb = orb;
+        stored.dirty = true;
+        return true;
+    }
+
+    /// A still orb's tick held to its full tick, run on copies: pushed by nothing, in nothing,
+    /// followed by no one, and moved as `lie` moved it.
+    fn verifyLie(self: *Experience, slot: u32, body: entities.Body, orb: Orb, lain: entities.Body) !void {
+        const level = self.deps.physics.level(body.world);
+        const world = self.deps.players.deps.worlds.get(body.world) orelse return error.CorruptExperienceOrb;
+        var pushed = body;
+        const fluids = try self.deps.physics.pushOrb(&level, &pushed, if (self.deps.dimensions.get(world.dimension.name)) |dimension| dimension.ultrawarm else false);
+        const environment = try self.deps.physics.orbEnvironment(&level, pushed);
+        pushed.velocity[1] -= 0.03;
+        var subject: orb_hazards.Subject = .{ .world = body.world, .old_position = body.position, .health = orb.health, .fire_ticks = orb.fire, .ticks_frozen = orb.ticks_frozen };
+        var hook: orb_hazards.Hook = .{ .hazards = &self.hazards, .level = &level, .subject = &subject };
+        const advanced = try self.deps.physics.advanceOrb(&level, self.givenId(self.deps.entities.directory.entry(slot).id), orb.ticks +% 1, pushed, .{ .on = orb.on_ground, .no_blocks = orb.on_ground_no_blocks }, orb.stuck.multiplier(), hook.physics());
+        const agrees = fluids.water == 0 and fluids.lava == 0 and !environment.solid and !environment.water and !environment.lava and orb.fire == 0 and
+            self.nearestFollowable(body) == null and same(entities.Body, advanced.body, lain) and advanced.ground.on == orb.on_ground and
+            advanced.ground.no_blocks == orb.on_ground_no_blocks and Stuck.of(subject.stuck) == orb.stuck and subject.fire_ticks == orb.fire and
+            subject.ticks_frozen == orb.ticks_frozen and subject.health == orb.health;
+        if (!agrees) {
+            std.debug.print("still orb {d} at {any} parts from its full tick: lain {any}, full {any} ground {any} fluids {any} environment {any}\n", .{ slot, body.position, lain, advanced.body, advanced.ground, fluids, environment });
+            @panic("a still orb's tick parts from its full tick");
+        }
+    }
+
+    /// A still orb that skips its merge check would have folded nothing: no orb of its value in
+    /// its bucket within a block.
+    fn verifyQuiet(self: *Experience, slot: u32, body: entities.Body, orb: Orb) !void {
+        const Look = struct {
+            owner: *Experience,
+            slot: u32,
+            position: [3]f64,
+            value: i32,
+            fn visit(look: *@This(), entry: entities.space.Entry) !bool {
+                if (entry.slot == look.slot) return false;
+                const at = entry.position;
+                if (@abs(at[0] - look.position[0]) >= 1 or @abs(at[1] - look.position[1]) >= 1 or @abs(at[2] - look.position[2]) >= 1) return false;
+                if (@mod(@as(i64, entities.Entities.networkOfSlot(entry.slot)) - @as(i64, entities.Entities.networkOfSlot(look.slot)), 40) != 0) return false;
+                const other = look.owner.orbs.group(entry.slot, "stored").orb;
+                if (other.alive and other.value == look.value) {
+                    std.debug.print("still orb {d} skipped a merge check that folds {d}\n", .{ look.slot, entry.slot });
+                    @panic("a still orb's skipped merge check would fold");
+                }
+                return false;
+            }
+        };
+        var look: Look = .{ .owner = self, .slot = slot, .position = body.position, .value = orb.value };
+        const p = body.position;
+        try self.eachNear(body.world, .{ p[0] - 1, p[1] - 1, p[2] - 1 }, .{ p[0] + 1, p[1] + 1, p[2] + 1 }, &look, Look.visit);
+    }
+
+    /// Still orbs follow no one while no player who could be followed comes within reach: each
+    /// player who moved, or became followable, since the last look stirs those near it.
+    fn noticeFollowers(self: *Experience) !void {
+        for (self.deps.players.activeSlots()) |index| {
+            const player = &self.deps.players.records[index];
+            const state = self.deps.player_states.of(player);
+            const now: Followed = .{ .handle = player.handle, .world = player.world, .position = player.position, .followable = state.gamemode != .spectator and state.health > 0 };
+            const was = self.followed[index];
+            if (std.meta.eql(was, now)) continue;
+            self.followed[index] = now;
+            if (!now.followable) continue;
+            const at = now.position;
+            const reach = follow_reach;
+            try self.deps.entities.stirWithin(now.world, .{ .min = .{ at.x - reach, at.y - reach, at.z - reach }, .max = .{ at.x + reach, at.y + reach, at.z + reach } }, kinds);
+        }
+    }
+
+    /// Where a player was when orbs last looked, and whether it could be followed.
+    const Followed = struct { handle: ?sessions.Handle = null, world: u32 = 0, position: minecraft.Position = .{ .x = 0, .y = 0, .z = 0 }, followable: bool = false };
+
+    /// How far an orb looks for a player to follow, and a hair more, as a box only touching it
+    /// is within it too.
+    const follow_reach = 8 + 1.0 / 64.0;
 
     /// After entities tick: what players took goes.
     pub fn finishTick(self: *Experience) !void {
@@ -672,9 +794,6 @@ pub const Experience = struct {
         for (self.retired[0..self.retired_count]) |entity| try self.forget(entity);
         self.retired_count = 0;
     }
-
-    /// Orbs a run holds at once.
-    const batch_max = 16;
 
     fn unloadColumn(self: *Experience, column: entities.Column) anyerror!void {
         var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
@@ -780,22 +899,7 @@ pub const Experience = struct {
             const player = self.deps.players.records[handle.index];
             if (std.meta.eql(player.handle, @as(?sessions.Handle, handle)) and player.world == body.world and self.deps.player_states.of(&player).gamemode != .spectator and distance(body.position, player.position) <= 64) target = handle.index;
         }
-        if (target == null) {
-            var closest: f64 = 64;
-            var candidates = self.deps.players.nearby(body.world, .{ .x = body.position[0], .y = body.position[1], .z = body.position[2] }, 1);
-            while (candidates.next()) |player_index| {
-                const player = self.deps.players.records[player_index];
-                const state = self.deps.player_states.of(&player);
-                if (state.gamemode == .spectator or state.health <= 0) continue;
-                const squared = distance(body.position, player.position);
-                // ExperienceOrb.tick: Level.getNearestPlayer over the level's players in the order
-                // they came, the first of equals.
-                if (squared < closest or (squared == closest and target != null and self.deps.players.joinedBefore(player_index, target.?))) {
-                    closest = squared;
-                    target = player_index;
-                }
-            }
-        }
+        if (target == null) target = self.nearestFollowable(body);
         orb.following = if (target) |player_index| self.deps.players.records[player_index].handle else null;
         if (target) |player_index| {
             const player = self.deps.players.records[player_index];
@@ -846,6 +950,26 @@ pub const Experience = struct {
         var lain = body_before;
         lie(&lain, drag);
         return if (same(entities.Body, lain, after)) drag else null;
+    }
+
+    /// The player an orb following no one takes to: the nearest within 8 blocks who could be
+    /// followed, as ExperienceOrb.tick asks Level.getNearestPlayer over the level's players in
+    /// the order they came, the first of equals.
+    fn nearestFollowable(self: *Experience, body: entities.Body) ?usize {
+        var target: ?usize = null;
+        var closest: f64 = 64;
+        var candidates = self.deps.players.nearby(body.world, .{ .x = body.position[0], .y = body.position[1], .z = body.position[2] }, 1);
+        while (candidates.next()) |player_index| {
+            const player = self.deps.players.records[player_index];
+            const state = self.deps.player_states.of(&player);
+            if (state.gamemode == .spectator or state.health <= 0) continue;
+            const squared = distance(body.position, player.position);
+            if (squared < closest or (squared == closest and target != null and self.deps.players.joinedBefore(player_index, target.?))) {
+                closest = squared;
+                target = player_index;
+            }
+        }
+        return target;
     }
 
     /// Whether two values are the same to the bit, as a digest sees them: -0.0 is not 0.0.

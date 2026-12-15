@@ -1,4 +1,4 @@
-//! Idle mobs' ticks. An idle mob rests (Mob.resting), runs at most the look around goal, follows
+//! Idle mobs' ticks. An idle mob rests (still in the mobs' table), runs at most the look around goal, follows
 //! no path and is grown, calm and whole (see `idle`). Its whole vanilla tick is then counters,
 //! random draws, its ambient sound, and its head and body turning toward a point, which `advance`
 //! computes over its `Idle` group alone. Idle mobs side by side in the mobs' table, as the tick
@@ -9,7 +9,6 @@
 const std = @import("std");
 const mob_state = @import("mob.zig");
 const species_data = @import("species.zig");
-const JavaRandom = @import("vanilla_bodies").java_random.JavaRandom;
 const ai = @import("ai.zig");
 const mth = @import("vanilla_bodies").mth;
 const lanes = @import("vanilla_bodies").lanes;
@@ -42,7 +41,7 @@ pub fn idle(mobs: *const Mobs, mob: Mob) bool {
     assert(mob.part(.focus) == null);
     // While the look control counts down, the pitch it turns toward must keep the head level.
     if (hot.look_cooldown > 0) if (ai.lookPitch(mobs, mob)) |pitch| if (mth.rotateTowards(0, pitch, hot.look_max_pitch) != 0) return false;
-    return mob.motion.resting and mob.alive() and !mob.control.no_ai and !mob.entity.first_tick and
+    return mobs.resting and mob.alive() and !mob.control.no_ai and !mob.entity.first_tick and
         mob.goals.jump_owner == null and mob.goals.disabled == 0 and
         !mob.navigation.path.active and !mob.navigation.has_delayed_recomputation and
         mob.motion.pitch == 0 and mob.motion.old_pitch == 0 and mob.motion.yaw == mob.motion.old_yaw and
@@ -404,7 +403,8 @@ pub fn advance(run: Run, audience: Audience, species: *const [species_count]Spec
 /// Commits one lane of a run that stayed idle, with its kept `gazeYaw`.
 pub fn commitLane(hot: *Idle, gaze_yaw: *f32, block: *const Block, lane: usize) void {
     assert(!block.started[lane]);
-    hot.random = JavaRandom.restore(block.seed[lane]);
+    // Its draws were all of the seed: a Gaussian it held is held still.
+    hot.random.seed = block.seed[lane];
     hot.tick_count = block.tick_count[lane];
     hot.ambient_sound_time = block.ambient_sound_time[lane];
     hot.no_action_time = block.no_action_time[lane];

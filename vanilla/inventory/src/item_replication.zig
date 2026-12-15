@@ -216,6 +216,9 @@ pub const ItemReplication = struct {
             try self.sync.update(slot, .{
                 .data = data,
                 .impulse = self.vanilla_sync and dropped.needs_sync.contains(slot),
+                // A still item changes only as its clients step it too. Vanilla's sends its moves of
+                // nothing all the same.
+                .resting = !self.vanilla_sync and dropped.isStill(slot),
             });
         }
     }

@@ -11,6 +11,7 @@ const network = @import("networking");
 const protocols = @import("protocols");
 const tps = @import("tps");
 const game_data = @import("game_data");
+const entities = @import("entities");
 const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Streaming = @import("terrain").streaming.Streaming;
 const Terrain = @import("terrain").terrain.Terrain;
@@ -1198,9 +1199,10 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         const index = mobs.active.at(active_at);
         const copy = try mobs.copyAt(@intCast(index));
         const mob = &copy;
-        if (mob.motion.resting) resting += 1;
+        const rests = mobs.restOf(@intCast(index)) != .awake;
+        if (rests) resting += 1;
         if (mob.idle.tick_count != ticks_before[index]) ticked += 1;
-        if (options.detail and !mob.motion.resting and mob.idle.tick_count != ticks_before[index] and ticked % 97 == 0) try writer.print("  awake {any} v={any} ground={} hc={} fall={d} water={}\n", .{ mob.motion.position, mob.motion.velocity, mob.motion.on_ground, mob.motion.horizontal_collision, mob.motion.fall_distance, mob.entity.touching_water });
+        if (options.detail and !rests and mob.idle.tick_count != ticks_before[index] and ticked % 97 == 0) try writer.print("  awake {any} v={any} ground={} hc={} fall={d} water={}\n", .{ mob.motion.position, mob.motion.velocity, mob.motion.on_ground, mob.motion.horizontal_collision, mob.motion.fall_distance, mob.entity.touching_water });
     }
     {
         const pool = &simulation.get(vanilla.Entities).pool;
@@ -1487,6 +1489,11 @@ pub fn main(init: std.process.Init) !void {
     var output_buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &output_buffer);
     if (options.fuzz) |seeds| {
+        // Two runs alike prove little of a still path, its full tick on a copy beside it does.
+        if (!entities.verify_still) {
+            std.debug.print("the fuzz runner checks every still path against its full tick: build with -Dverify-still or in Debug\n", .{});
+            return error.StillPathsUnchecked;
+        }
         // A scene of its own: the player walks, through terrain streamed far around before it starts.
         var scene = options;
         scene.players = 1;

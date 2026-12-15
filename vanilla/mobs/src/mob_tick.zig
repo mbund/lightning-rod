@@ -2,13 +2,13 @@
 //! it, then Mob.tick, which runs LivingEntity.tick (base tick, AI step, travel, block effects,
 //! pushing) and turns the body.
 //!
-//! A resting mob (Mob.resting) skips the parts that only read blocks and neighbours: fluids and
-//! eyes, the wall check, travel, block effects and pushing. Each would find what it found last
-//! tick, so skipping changes nothing, and in Debug every skip runs the full part on a copy and
-//! asserts the copy comes out the same. Random draws, goals, timers and turning always run.
+//! A resting mob, still in the mobs' table, skips the parts that only read blocks and neighbours:
+//! fluids and eyes, the wall check, travel, block effects and pushing. Each would find what it
+//! found last tick, so skipping changes nothing, and with verification on every skip runs the full
+//! part on a copy and asserts the copy comes out the same. Random draws, goals, timers and turning always run.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const entities = @import("entities");
 const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const living = @import("living.zig");
@@ -26,7 +26,7 @@ const Mob = mob_state.Mob;
 const assert = std.debug.assert;
 
 /// Debug builds check every skip against the work it skips.
-const verify_rest = builtin.mode == .debug;
+const verify_rest = entities.verify_still;
 
 /// What this tick found that keeps a mob from resting.
 const Findings = struct {
@@ -53,7 +53,7 @@ pub fn tick(mobs: *Mobs, mob: Mob) !void {
     // Mob.tick: passengers decide the control flags, and mobs here carry none.
     if (@rem(mob.idle.tick_count, 5) == 0) mob.goals.disabled = 0;
     findings.resized = !std.meta.eql(size, sizeOf(mobs, mob));
-    settle(mob, findings);
+    mobs.resting = settle(mob, findings);
 }
 
 /// Its width and eye height, which its wall and block reads go by.
@@ -62,22 +62,23 @@ fn sizeOf(mobs: *Mobs, mob: Mob) [2]f64 {
 }
 
 /// Whether the mob is where it rested, so what it read there still holds.
-fn restsInPlace(mob: Mob) bool {
-    return mob.motion.resting and std.meta.eql(mob.motion.position, mob.motion.rest_position);
+fn restsInPlace(mobs: *const Mobs, mob: Mob) bool {
+    return mobs.resting and std.meta.eql(mob.motion.position, mob.motion.rest_position);
 }
 
-/// Rests after a tick that left the mob standing still on the ground, moving only as gravity
-/// pulls it into the floor, with nothing in or under it acting on it and no mob touching it.
-fn settle(mob: Mob, findings: Findings) void {
-    mob.motion.resting = !mob.entity.removed and mob.alive() and mob.part(.effects) == null and !findings.in_wall and !findings.resized and !findings.blocks_acted and findings.touched == 0 and
+/// Whether a tick that left the mob standing still on the ground, moving only as gravity pulls it
+/// into the floor, with nothing in or under it acting on it and no mob touching it, rests it.
+fn settle(mob: Mob, findings: Findings) bool {
+    const rests = !mob.entity.removed and mob.alive() and mob.part(.effects) == null and !findings.in_wall and !findings.resized and !findings.blocks_acted and findings.touched == 0 and
         mob.motion.on_ground and !mob.motion.horizontal_collision and std.meta.eql(mob.motion.position, mob.motion.old_position) and
         mob.motion.velocity[0] == 0 and mob.motion.velocity[2] == 0 and mob.motion.fall_distance == 0 and
         !mob.entity.touching_water and mob.entity.lava_height == 0 and !mob.entity.eye_in_water and
         !mob.entity.in_powder_snow and !mob.entity.was_in_powder_snow and mob.entity.ticks_frozen == 0 and mob.entity.fire_ticks == 0 and
         std.meta.eql(mob.motion.stuck, [3]f64{ 0, 0, 0 }) and mob.living.last_climbable == null and mob.motion.movement_count == 0;
-    if (!mob.motion.resting) return;
+    if (!rests) return false;
     mob.motion.rest_position = mob.motion.position;
     mob.motion.rest_velocity = mob.motion.velocity;
+    return true;
 }
 
 /// In Debug, the skipped part run on a copy must leave it as the skip leaves the mob.
@@ -118,7 +119,7 @@ fn baseTick(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     // Entity.baseTick.
     mob.entity.was_in_powder_snow = mob.entity.in_powder_snow;
     mob.entity.in_powder_snow = false;
-    if (restsInPlace(mob)) {
+    if (restsInPlace(mobs, mob)) {
         if (verify_rest) {
             var copy_state = mob.state();
             const copy = Mob.of(&copy_state);
@@ -150,7 +151,7 @@ fn baseTick(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     // LivingEntity.baseTick.
     if (mobs.traits(mob.entity.species).fire_immune) mob.entity.fire_ticks = 0;
     if (mob.alive()) {
-        if (restsInPlace(mob)) {
+        if (restsInPlace(mobs, mob)) {
             if (verify_rest) assert(!try inWall(mobs, mob));
         } else if (try inWall(mobs, mob)) {
             findings.in_wall = true;
@@ -279,7 +280,7 @@ fn aiStep(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     if (!mob.control.no_ai) {
         // At rest with no input, travel pulls the mob into the floor and back as last tick.
         const still = std.meta.eql(input, [3]f32{ 0, 0, 0 }) and std.meta.eql(mob.motion.velocity, mob.motion.rest_velocity);
-        if (restsInPlace(mob) and still) {
+        if (restsInPlace(mobs, mob) and still) {
             mobs.travels_skipped += 1;
             if (verify_rest) {
                 var copy_state = mob.state();
@@ -294,7 +295,7 @@ fn aiStep(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     }
     // Blocks act on a mob that moved, or stands in or on one that acts.
     const unmoved = std.meta.eql(mob.motion.position, mob.motion.old_position) and mob.motion.movement_count == 0 and mob.entity.fire_ticks == 0 and mob.entity.ticks_frozen == 0;
-    if (restsInPlace(mob) and unmoved) {
+    if (restsInPlace(mobs, mob) and unmoved) {
         if (verify_rest) {
             var copy_state = mob.state();
             const copy = Mob.of(&copy_state);
@@ -317,7 +318,7 @@ fn aiStep(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     }
     if (@rem(mob.idle.tick_count, 40) == 0 and mob.entity.ticks_frozen >= 140) _ = try mobs.hurt(mob, .{ .type = .freeze }, 1);
     // A mob coming into contact wakes a resting one, so one at rest touches nothing.
-    if (restsInPlace(mob)) {
+    if (restsInPlace(mobs, mob)) {
         if (verify_rest) {
             var copy_state = mob.state();
             const copy = Mob.of(&copy_state);

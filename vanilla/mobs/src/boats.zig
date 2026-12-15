@@ -367,6 +367,8 @@ pub const Boats = struct {
             .vessel = .{ .model = request.model },
         });
         self.sync.mark(slot);
+        // What it now meets is pushed out of it or stands on it.
+        try self.deps.collisions.disturb(request.world, boat_module.boxAt(request.position));
         return entity;
     }
 
@@ -387,6 +389,7 @@ pub const Boats = struct {
     /// VehicleEntity.hurtServer: the boat wobbles, takes ten times the damage, and breaks past 40,
     /// or at once for a player in creative, who takes nothing from it.
     pub fn hurt(self: *Boats, slot: u32, amount: f32, attacker: Attacker) !bool {
+        self.deps.entities.stir(&.{slot});
         const row = self.boats.ref(slot);
         const state = row.field("body");
         if (state.removed) return true;
@@ -426,6 +429,8 @@ pub const Boats = struct {
         const state = self.boats.group(slot, "body");
         if (state.removed) return;
         // AbstractChestBoat.remove drops the chest's contents before the boat goes.
+        // What stood on it or beside it loses it.
+        try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
         if (self.boats.group(slot, "vessel").model.chest) try self.deps.containers.dropContents(state.world, state.position, Containers.EntityContainer.ownerOf(state.uuid), Containers.chest_slots);
         state.removed = true;
         self.retired[self.retired_count] = self.deps.entities.directory.entry(slot).id;
@@ -435,6 +440,7 @@ pub const Boats = struct {
 
     /// Entity.push(x, y, z) on a boat: its velocity changes, and replication sends it.
     fn nudge(self: *Boats, slot: u32, by: [2]f64) void {
+        self.deps.entities.stir(&.{slot});
         const state = self.boats.group(slot, "body");
         state.velocity[0] += by[0];
         state.velocity[2] += by[1];
@@ -463,6 +469,7 @@ pub const Boats = struct {
 
     /// Entity.push(x, y, z) from a hit: the boat's velocity changes, and replication sends it.
     pub fn knock(self: *Boats, slot: u32, by: [3]f64) void {
+        self.deps.entities.stir(&.{slot});
         const state = self.boats.group(slot, "body");
         for (&state.velocity, by) |*component, add| component.* += add;
         state.changes.impulse = true;
@@ -472,6 +479,7 @@ pub const Boats = struct {
 
     /// Entity.igniteForSeconds, from Fire Aspect: it burns for at least that long.
     pub fn ignite(self: *Boats, slot: u32, seconds: f32) void {
+        self.deps.entities.stir(&.{slot});
         const entity = self.boats.group(slot, "entity");
         const ticks = mth.floorFloat(seconds * 20.0);
         if (entity.fire_ticks < ticks) entity.fire_ticks = ticks;
@@ -533,11 +541,18 @@ pub const Boats = struct {
         try self.forgetRetired();
     }
 
-    /// One boat at a time, as a boat's tick pushes others of its kind.
+    /// One boat at a time, as a boat's tick pushes others of its kind. A still one, whose last
+    /// tick was a fixed point, is passed over: its tick would be that same tick again.
     pub fn tickRun(self: *Boats, stretch: entities.Entities.Stretch) !void {
-        const run = stretch.entries;
         errdefer self.deps.storage.fail();
-        for (run) |entry| _ = try self.tickOne(entry.slot);
+        const rows = entities.KindTable(Row).stretched(stretch);
+        for (stretch.slots, 0..) |slot, index| {
+            if (rows.still(index)) {
+                if (entities.verify_still and !try self.tickOne(slot)) std.debug.panic("still boat {d} was not at a fixed point", .{slot});
+                continue;
+            }
+            if (try self.tickOne(slot)) rows.setStill(index, true);
+        }
         if (self.failure) |err| return err;
     }
 
@@ -589,6 +604,11 @@ pub const Boats = struct {
         if (before.world != state.world or !std.meta.eql(before.position, state.position) or !std.meta.eql(before.velocity, state.velocity) or before.yaw != state.yaw or before.pitch != state.pitch) {
             state.changes.dirty = true;
             try self.places.move(slot, state.world, state.position);
+            if (!std.meta.eql(before.position, state.position)) {
+                // Where it was and where it is: what it left loses it, what it meets is pushed.
+                try self.deps.collisions.disturb(before.world, boat_module.boxAt(before.position));
+                try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
+            }
         }
         if (!std.meta.eql(replicated_before, replicatedOf(entity, boat))) self.sync.mark(slot);
         if (pushed or vessel.riders.count != 0 or state.removed or self.isRetired(slot)) return false;
@@ -727,6 +747,7 @@ pub const Boats = struct {
     /// AbstractChestBoat.interact: one that did not board opens the chest, sneaking or with the
     /// boat full.
     pub fn interact(self: *Boats, player_slot: usize, slot: u32) !void {
+        self.deps.entities.stir(&.{slot});
         const vessel = self.boats.group(slot, "vessel");
         if (self.boats.group(slot, "body").removed) return;
         const sneaking = self.deps.players.records[player_slot].flags.sneaking;
@@ -1194,6 +1215,10 @@ pub const Boats = struct {
         state.pitch = @rem(std.math.clamp(turned[1], -90.0, 90.0), 360.0);
         if (kept) |movement| vessel.steer.record(movement);
         try self.places.move(slot, state.world, state.position);
+        if (!std.meta.eql(was, state.position)) {
+            try self.deps.collisions.disturb(state.world, boat_module.boxAt(was));
+            try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
+        }
         state.changes.dirty = true;
         self.sync.mark(slot);
         const moved: [3]f64 = .{ to[0] - was[0], to[1] - was[1], to[2] - was[2] };

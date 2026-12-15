@@ -7,7 +7,9 @@
 //! drawn as the order draws its own.
 //!
 //! Where an entity stands in the order is its directory entry's: its sequence, and whether it is
-//! awake. The table follows. Nothing moves while a tick runs: an entity coming into memory is
+//! awake. The table follows. Beside it each row has a still bit, which its kind sets after a full
+//! tick proved the entity at a fixed point or on a closed form, and whatever could change what
+//! that tick read clears (see `Entities.stir`). Nothing moves while a tick runs: an entity coming into memory is
 //! appended last, one going is marked dead, one placed again under another sequence is noted, and
 //! met at its new place from the list of those moving. `maintain`, once at the end of the tick,
 //! applies all of it: each block with something to change is written out once, those moving
@@ -29,6 +31,7 @@ const Id = directory_module.Id;
 const page_bytes = pool_module.page_bytes;
 const none = directory_module.none;
 const entities_module = @import("entities.zig");
+const order_module = @import("order.zig");
 const Body = entities_module.Body;
 const Kinds = @import("space.zig").Kinds;
 
@@ -41,6 +44,7 @@ pub const Layout = struct {
     alive: usize,
     awake: usize,
     moving: usize,
+    still: usize,
     slot: usize,
     sequence: usize,
     columns: []const ColumnAt,
@@ -59,7 +63,8 @@ pub const Layout = struct {
         const alive = 8;
         const awake = alive + words * 8;
         const moving = awake + words * 8;
-        const slot = moving + words * 8;
+        const still = moving + words * 8;
+        const slot = still + words * 8;
         const sequence = std.mem.alignForward(usize, slot + count * 4, 8);
         const fields = @typeInfo(Row).@"struct".field_types;
         var columns: [fields.len]ColumnAt = undefined;
@@ -70,12 +75,12 @@ pub const Layout = struct {
             at += count * @sizeOf(T);
         }
         const final = columns;
-        return .{ .rows = count, .words = words, .alive = alive, .awake = awake, .moving = moving, .slot = slot, .sequence = sequence, .columns = &final, .body = fields.len > 0 and fields[0] == Body and std.mem.eql(u8, @typeInfo(Row).@"struct".field_names[0], "body") };
+        return .{ .rows = count, .words = words, .alive = alive, .awake = awake, .moving = moving, .still = still, .slot = slot, .sequence = sequence, .columns = &final, .body = fields.len > 0 and fields[0] == Body and std.mem.eql(u8, @typeInfo(Row).@"struct".field_names[0], "body") };
     }
 
     fn bytesFor(comptime Row: type, count: usize) usize {
         const words = (count + 63) / 64;
-        var at = 8 + 3 * words * 8;
+        var at = 8 + 4 * words * 8;
         at += count * 4;
         at = std.mem.alignForward(usize, at, 8) + count * 8;
         for (@typeInfo(Row).@"struct".field_types) |T| at = std.mem.alignForward(usize, at, @alignOf(T)) + count * @sizeOf(T);
@@ -186,6 +191,7 @@ pub const Core = struct {
             self.word(block, self.layout.alive, at).* = 0;
             self.word(block, self.layout.awake, at).* = 0;
             self.word(block, self.layout.moving, at).* = 0;
+            self.word(block, self.layout.still, at).* = 0;
         }
         return number;
     }
@@ -224,7 +230,7 @@ pub const Core = struct {
             self.firsts.at(self.firsts.len - 1).* = sequence;
         }
         self.standing_rows += 1;
-        const at = self.place(number, slot, sequence, entry.awake);
+        const at = self.place(number, slot, sequence, entry.awake, false);
         if (!in_place) {
             self.setBit(at.block, self.layout.moving, at.row, true);
             self.pushMove(slot, entry.id, entry.sequence);
@@ -239,7 +245,7 @@ pub const Core = struct {
         return self.sequences(block)[counter(block).* - 1];
     }
 
-    fn place(self: *Core, number: u32, slot: u32, sequence: u64, awake: bool) Spot {
+    fn place(self: *Core, number: u32, slot: u32, sequence: u64, awake: bool, still: bool) Spot {
         const block = self.page(number);
         const row = counter(block).*;
         counter(block).* = row + 1;
@@ -248,6 +254,7 @@ pub const Core = struct {
         self.setBit(block, self.layout.alive, row, true);
         self.setBit(block, self.layout.awake, row, awake);
         self.setBit(block, self.layout.moving, row, false);
+        self.setBit(block, self.layout.still, row, still);
         const entry = self.directory.entry(slot);
         entry.block = number;
         entry.row = @intCast(row);
@@ -269,16 +276,36 @@ pub const Core = struct {
         self.setBit(block, self.layout.alive, entry.row, false);
         self.setBit(block, self.layout.awake, entry.row, false);
         self.setBit(block, self.layout.moving, entry.row, false);
+        self.setBit(block, self.layout.still, entry.row, false);
         self.standing_rows -= 1;
         entry.block = none;
         self.changed = true;
     }
 
-    /// The order says whether the entity is walked: its bit.
+    /// The order says whether the entity is walked: its bit. One passed over or out of the order
+    /// is still no longer: what it read may change while it waits.
     pub fn showAwake(self: *Core, slot: u32) void {
         const entry = self.directory.entry(slot);
         if (entry.block == none) return;
         self.setBit(self.page(entry.block), self.layout.awake, entry.row, entry.awake);
+        self.setBit(self.page(entry.block), self.layout.still, entry.row, false);
+    }
+
+    /// Whether the row was marked still by its kind.
+    pub fn isStill(self: *const Core, block: Page, row: u32) bool {
+        return self.bit(block, self.layout.still, row);
+    }
+
+    /// Its kind marks the row still, or not.
+    pub fn setStill(self: *const Core, block: Page, row: u32, value: bool) void {
+        self.setBit(block, self.layout.still, row, value);
+    }
+
+    /// Whether the row takes its turn: standing, awake and not moving to another place.
+    pub fn takesTurn(self: *const Core, block: Page, row: u32) bool {
+        const w = row / 64;
+        const mask = @as(u64, 1) << @intCast(row % 64);
+        return self.awakeWord(block, w) & ~self.word(block, self.layout.moving, w).* & mask != 0;
     }
 
     /// The entity is in the order again, or awake again, at its entry's sequence: a row placed
@@ -289,6 +316,7 @@ pub const Core = struct {
         if (entry.block == none) return false;
         const block = self.page(entry.block);
         self.setBit(block, self.layout.awake, entry.row, entry.awake);
+        self.setBit(block, self.layout.still, entry.row, false);
         if (self.sequences(block)[entry.row] == entry.sequence) return false;
         try self.moves.ensure(self.move_count + 1);
         self.setBit(block, self.layout.moving, entry.row, true);
@@ -349,7 +377,7 @@ pub const Core = struct {
             errdefer self.pool.give(number);
             _ = try self.staged.append(number);
         }
-        return self.place(number, slot, sequence, self.directory.entry(slot).awake);
+        return self.place(number, slot, sequence, self.directory.entry(slot).awake, false);
     }
 
     fn hasStanding(self: *const Core, block: Page) bool {
@@ -457,7 +485,7 @@ pub const Core = struct {
         for (0..counter(from).*) |r| {
             const row: u32 = @intCast(r);
             if (!self.bit(from, self.layout.alive, row)) continue;
-            const to = self.place(target, self.slots(from)[row], self.sequences(from)[row], self.bit(from, self.layout.awake, row));
+            const to = self.place(target, self.slots(from)[row], self.sequences(from)[row], self.bit(from, self.layout.awake, row), self.bit(from, self.layout.still, row));
             self.copyRow(from, row, to.block, to.row);
         }
         counter(from).* = 0;
@@ -492,7 +520,7 @@ pub const Core = struct {
                 from_insert += 1;
                 self.takeIn(target, move.slot);
             } else {
-                const to = self.place(target, self.slots(old)[row], self.sequences(old)[row], self.bit(old, self.layout.awake, row));
+                const to = self.place(target, self.slots(old)[row], self.sequences(old)[row], self.bit(old, self.layout.awake, row), self.bit(old, self.layout.still, row));
                 self.copyRow(old, row, to.block, to.row);
                 row += 1;
             }
@@ -508,7 +536,7 @@ pub const Core = struct {
         const source_row: u32 = entry.row;
         const sequence = self.sequences(source)[source_row];
         self.setBit(source, self.layout.alive, source_row, false);
-        const to = self.place(target, slot, sequence, entry.awake);
+        const to = self.place(target, slot, sequence, entry.awake, false);
         self.copyRow(source, source_row, to.block, to.row);
     }
 
@@ -800,8 +828,26 @@ pub fn Table(comptime Row: type) type {
             /// Whether the entity at an index still stands: one that went this tick keeps its row,
             /// dead, until the tables are maintained.
             pub fn standing(self: Slice, index: usize) bool {
+                return self.bitAt(layout.alive, index);
+            }
+
+            /// Whether the entity at an index is still: its kind marked it so after a full tick,
+            /// and nothing since cleared it.
+            pub fn still(self: Slice, index: usize) bool {
+                return self.bitAt(layout.still, index);
+            }
+
+            /// Its kind marks the entity at an index still, or not.
+            pub fn setStill(self: Slice, index: usize, value: bool) void {
                 const row = self.first + index;
-                const words: [*]const u64 = @ptrCast(@alignCast(self.block[layout.alive..]));
+                const words: [*]u64 = @ptrCast(@alignCast(self.block[layout.still..]));
+                const mask = @as(u64, 1) << @intCast(row % 64);
+                if (value) words[row / 64] |= mask else words[row / 64] &= ~mask;
+            }
+
+            fn bitAt(self: Slice, offset: usize, index: usize) bool {
+                const row = self.first + index;
+                const words: [*]const u64 = @ptrCast(@alignCast(self.block[offset..]));
                 return words[row / 64] & (@as(u64, 1) << @intCast(row % 64)) != 0;
             }
         };
@@ -809,6 +855,17 @@ pub fn Table(comptime Row: type) type {
         pub fn slice(block: Page, first: u32, len: usize) Slice {
             assert(first + len <= rows);
             return .{ .block = block, .first = first, .len = @intCast(len) };
+        }
+
+        /// The rows of a stretch of the tick order.
+        pub fn stretched(stretch: order_module.Stretch) Slice {
+            return slice(stretch.block.?, stretch.first, stretch.slots.len);
+        }
+
+        /// Whether the entity in a slot, which must have a row of its kinds, is still.
+        pub fn isStill(self: *const Self, slot: u32) bool {
+            const at = self.core.spot(slot);
+            return self.core.isStill(at.block, at.row);
         }
 
         /// The row in a slot, which must be one of its kinds': good until the next `maintain`.

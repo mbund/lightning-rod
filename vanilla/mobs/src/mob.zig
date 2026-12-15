@@ -265,11 +265,10 @@ pub const Motion = struct {
     next_step: f32 = 1,
     /// Movements this tick, held in Mobs.movements while the mob ticks.
     movement_count: u8 = 0,
-    /// Standing still on blocks that act on nothing, touching no other mob, after a tick that
-    /// found so: the next tick skips what only reads blocks and neighbours, as it would find the
-    /// same. Edits nearby, a mob coming into contact, a spawn and a change of size clear it, and
-    /// each skip checks the mob is still where and as it rested. See mob_tick.zig.
-    resting: bool = false,
+    /// Where and how it rested, while it is still in the mobs' table: standing on blocks that act
+    /// on nothing, touching no other mob, after a tick that found so. Its next ticks skip what only
+    /// reads blocks and neighbours, each checking the mob is still where and as it rested. See
+    /// mob_tick.zig.
     rest_position: [3]f64 = .{ 0, 0, 0 },
     rest_velocity: [3]f64 = .{ 0, 0, 0 },
 };

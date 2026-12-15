@@ -9,6 +9,7 @@ const chunks = @import("chunks");
 const worlds = @import("worlds");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Batch = @import("world_blocks").Batch;
+const entities = @import("entities");
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
 const body = @import("body.zig");
@@ -34,6 +35,8 @@ pub const Levels = struct {
         /// The border bodies collide with, and the entities, where the server has them.
         world_border: ?*WorldBorder = null,
         collisions: ?*EntityCollisions = null,
+        /// The entities, whose still ones block edits stir, where the server has them.
+        entities: ?*entities.Entities = null,
     };
 
     deps: Dependencies,
@@ -73,9 +76,36 @@ pub const Levels = struct {
         return self;
     }
 
-    /// Blocks were edited: the section's space is looked at again.
+    /// Blocks were edited: the section's space is looked at again, and the still entities near
+    /// are stirred.
     fn blocksEdited(self: *Levels, batch: Batch) !void {
         self.occupied.forget(batch.section);
+        if (self.deps.entities) |held| try stirNear(held, batch);
+    }
+
+    /// Still entities with an edit within a block of their boxes are stirred: what they rest on,
+    /// are in or are next to may have changed. The edits are taken together, the box they span.
+    fn stirNear(held: *entities.Entities, batch: Batch) !void {
+        const section = batch.section;
+        if (!entities.space.holdsEntities(section.x, section.y, section.z)) return;
+        const origin: [3]i32 = .{ section.x * 16, section.y * 16, section.z * 16 };
+        var low: [3]i32 = @splat(15);
+        var high: [3]i32 = @splat(0);
+        for (batch.edits) |edit| {
+            const at: [3]i32 = .{ edit.index & 15, edit.index >> 8, (edit.index >> 4) & 15 };
+            for (&low, &high, at) |*from, *to, cell| {
+                from.* = @min(from.*, cell);
+                to.* = @max(to.*, cell);
+            }
+        }
+        // A block either way of the cells, and a hair more, as a box only touching that is
+        // within a block too.
+        var near: entities.Box = undefined;
+        for (0..3) |axis| {
+            near.min[axis] = std.math.nextAfter(f64, @floatFromInt(origin[axis] + low[axis] - 1), -std.math.inf(f64));
+            near.max[axis] = std.math.nextAfter(f64, @floatFromInt(origin[axis] + high[axis] + 2), std.math.inf(f64));
+        }
+        try held.stirWithin(section.world, near, .all);
     }
 
     /// Blocks without a collision shape whose shapes follow more than the block, which a body

@@ -29,6 +29,23 @@ pub const max_kinds = 256;
 /// An entity's place, and its kind, which says what ticks it, and its slot.
 pub const Entry = struct { sequence: u64, id: Id, kind: u32, slot: u32 };
 
+/// Entities next in a pass, handed to their ticker together: rows side by side in one block of
+/// their table, each column a plain slice from `first`, their slots in `slots`. Or members of a
+/// kind without a table, in `entries`. `kind` is the first's, which says the ticker.
+pub const Stretch = struct {
+    kind: u32,
+    first_sequence: u64,
+    block: ?kind_table.Page,
+    first: u32,
+    slots: []const u32,
+    entries: []const Entry,
+
+    /// How many entities it hands.
+    pub fn count(self: Stretch) usize {
+        return if (self.block == null) self.entries.len else self.slots.len;
+    }
+};
+
 pub const Order = struct {
     directory: *Directory,
     /// Each kind's table, and the tables the pass walks, each once.
@@ -45,6 +62,8 @@ pub const Order = struct {
     late_at: usize = 0,
     /// Passes begun.
     tick: u32 = 0,
+    /// The one a stretch of one entity without a table hands out.
+    lone: Entry = undefined,
     /// Members of kinds without a table, as players are, in place order: places only rise, so each
     /// joins at the end. One gone stays until the tick's end, passed over as any gone is.
     bare: Array(Entry),
@@ -170,19 +189,13 @@ pub const Order = struct {
         } else if (!back) core.rewind(slot);
     }
 
-    /// A run of entities is about to tick, all placed after `floor`: one resumed by one of them
-    /// that comes before the pass's place but after `floor` is still met, by `takeLate`.
+    /// A stretch of entities is about to tick, all placed after `floor`: one resumed by one of
+    /// them that comes before the pass's place but after `floor` is still met, by `takeLate`.
     pub fn beginRun(self: *Order, floor: u64) void {
         const pass = &(self.pass orelse unreachable);
         pass.floor = floor;
         self.late_count = 0;
         self.late_at = 0;
-    }
-
-    /// The stretch of the run about to tick, all placed after `floor`: what comes before it in
-    /// the run has had its turn.
-    pub fn beginStretch(self: *Order, floor: u64) void {
-        self.pass.?.floor = floor;
     }
 
     /// The next one resumed late in the run just done, in place order, or null.
@@ -227,19 +240,29 @@ pub const Order = struct {
         for (self.walked[0..self.walked_count]) |core| core.beginPass();
     }
 
-    /// The next awake entity in the pass, or null at its end.
-    pub fn nextInPass(self: *Order) ?Entry {
+    /// The next stretch of the pass, or null at its end: the next awake entity, and when it
+    /// stands at its own place in its table, the rows after it in its block that also come before
+    /// whatever any other table, or a member without one, has next. At most `longest[kind]` of
+    /// them, by the first's kind. A member without a table is handed with those of its kind
+    /// next after it, as many as `bare_out` holds. The rows are taken from the order before the
+    /// first ticks: a ticker passes over one gone since by its row.
+    pub fn nextStretch(self: *Order, longest: *const [max_kinds]u32, bare_out: []Entry) ?Stretch {
         const pass = &(self.pass orelse unreachable);
         while (true) {
             var best_sequence: u64 = std.math.maxInt(u64);
             var best_core: ?*Core = null;
             var best_moved = false;
+            // The first place after the best one's that anything else holds: a stretch ends before it.
+            var bound: u64 = std.math.maxInt(u64);
             for (self.walked[0..self.walked_count]) |core| {
-                if (core.head()) |found| if (found.sequence < best_sequence) {
-                    best_sequence = found.sequence;
-                    best_core = core;
-                    best_moved = false;
-                };
+                if (core.head()) |found| {
+                    if (found.sequence < best_sequence) {
+                        bound = @min(bound, best_sequence);
+                        best_sequence = found.sequence;
+                        best_core = core;
+                        best_moved = false;
+                    } else bound = @min(bound, found.sequence);
+                }
                 while (core.movingHead()) |moved| {
                     // Placed again before their new place this pass, or after it: the latter wait
                     // for the next.
@@ -248,42 +271,81 @@ pub const Order = struct {
                         continue;
                     }
                     if (moved.sequence < best_sequence) {
+                        bound = @min(bound, best_sequence);
                         best_sequence = moved.sequence;
                         best_core = core;
                         best_moved = true;
-                    }
+                    } else bound = @min(bound, moved.sequence);
                     break;
                 }
             }
             const bare = self.bare_at < self.bare_count and self.bare.at(self.bare_at).sequence < best_sequence;
-            if (bare) best_sequence = self.bare.at(self.bare_at).sequence;
+            if (bare) {
+                bound = @min(bound, best_sequence);
+                best_sequence = self.bare.at(self.bare_at).sequence;
+            } else if (self.bare_at < self.bare_count) bound = @min(bound, self.bare.at(self.bare_at).sequence);
             if (best_core == null and !bare) return null;
             if (best_sequence > pass.end) return null;
-            var slot: u32 = undefined;
-            var id: Id = undefined;
             if (bare) {
-                const member = self.bare.at(self.bare_at).*;
-                self.bare_at += 1;
-                slot = member.slot;
-                id = member.id;
-            } else if (best_moved) {
-                const core = best_core.?;
+                const kind = self.bare.at(self.bare_at).kind;
+                var taken: usize = 0;
+                while (self.bare_at < self.bare_count and taken < @min(bare_out.len, longest[kind])) {
+                    const member = self.bare.at(self.bare_at).*;
+                    if (member.kind != kind or member.sequence >= bound or member.sequence > pass.end) break;
+                    self.bare_at += 1;
+                    // One paused and resumed again before its turn is met once.
+                    if (member.sequence <= pass.last) continue;
+                    pass.last = member.sequence;
+                    if (!self.current(member.slot, member.id, member.sequence, pass.end)) continue;
+                    bare_out[taken] = member;
+                    taken += 1;
+                }
+                if (taken == 0) continue;
+                return .{ .kind = kind, .first_sequence = bare_out[0].sequence, .block = null, .first = 0, .slots = &.{}, .entries = bare_out[0..taken] };
+            }
+            const core = best_core.?;
+            if (best_moved) {
                 const moved = core.movingHead().?;
                 core.takeMovingHead();
-                slot = moved.slot;
-                id = moved.id;
-            } else {
-                const core = best_core.?;
-                const found = core.head().?;
-                core.takeHead();
-                slot = found.slot;
-                id = found.id;
+                if (best_sequence <= pass.last) continue;
+                pass.last = best_sequence;
+                if (!self.current(moved.slot, moved.id, best_sequence, pass.end)) continue;
+                return self.alone(moved.slot, best_sequence);
             }
-            // One paused and resumed again before its turn is met once.
+            const found = core.head().?;
+            // The head leaves the cursor at its row.
+            const block = core.page(core.blocks.at(core.cursor.block_at).*);
+            const first = core.cursor.row;
+            core.takeHead();
             if (best_sequence <= pass.last) continue;
             pass.last = best_sequence;
-            if (self.current(slot, id, best_sequence, pass.end)) return .{ .sequence = best_sequence, .id = id, .kind = self.directory.entry(slot).kind, .slot = slot };
+            if (!self.current(found.slot, found.id, best_sequence, pass.end)) continue;
+            const kind = self.directory.entry(found.slot).kind;
+            const sequences = core.sequences(block);
+            const rows = Core.counter(block).*;
+            const most = longest[kind];
+            var length: u32 = 1;
+            while (length < most and first + length < rows) : (length += 1) {
+                const row = first + length;
+                const sequence = sequences[row];
+                if (sequence >= bound or sequence > pass.end or !core.takesTurn(block, row)) break;
+            }
+            core.cursor.row = first + length;
+            pass.last = sequences[first + length - 1];
+            return .{ .kind = kind, .first_sequence = best_sequence, .block = block, .first = first, .slots = core.slots(block)[first..][0..length], .entries = &.{} };
         }
+    }
+
+    /// One entity alone, at its turn: its row where it lies now, or its entry for one without.
+    pub fn alone(self: *Order, slot: u32, sequence: u64) Stretch {
+        const entry = self.directory.entry(slot);
+        const core = self.cores[entry.kind] orelse {
+            self.lone = .{ .sequence = sequence, .id = entry.id, .kind = entry.kind, .slot = slot };
+            return .{ .kind = entry.kind, .first_sequence = sequence, .block = null, .first = 0, .slots = &.{}, .entries = (&self.lone)[0..1] };
+        };
+        assert(entry.block != directory_module.none);
+        const block = core.page(entry.block);
+        return .{ .kind = entry.kind, .first_sequence = sequence, .block = block, .first = entry.row, .slots = core.slots(block)[entry.row..][0..1], .entries = &.{} };
     }
 
     pub fn end(self: *Order) void {

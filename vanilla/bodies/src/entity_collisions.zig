@@ -64,6 +64,8 @@ pub const EntityCollisions = struct {
     pushable: entities.Kinds = .{},
     pickable: entities.Kinds = .{},
     living: entities.Kinds = .{},
+    /// Pushable kinds told of nothing that touches them, as boats: what comes near stirs them.
+    untold: entities.Kinds = .{},
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*EntityCollisions {
         const self = try allocator.create(EntityCollisions);
@@ -81,6 +83,7 @@ pub const EntityCollisions = struct {
             if (rule.pushable != null) self.pushable.bits.set(kind);
             if (rule.pickable != null) self.pickable.bits.set(kind);
             if (rule.living != null) self.living.bits.set(kind);
+            if (rule.pushable != null and rule.touched == null) self.untold.bits.set(kind);
         }
     }
 
@@ -88,6 +91,24 @@ pub const EntityCollisions = struct {
     pub fn source(self: *EntityCollisions) body.EntitySource {
         return .{ .context = self, .gather = gather };
     }
+
+    /// A solid body moved to `box`: the still entities a block about it are stirred, as what moves
+    /// near it now meets it, or is pushed out of it.
+    pub fn disturb(self: *EntityCollisions, world: u32, box: Box) !void {
+        const near = box.inflate(1, 1, 1);
+        try self.deps.entities.stirWithin(world, .{ .min = near.min, .max = near.max }, .all);
+    }
+
+    /// A body something pushes moved to `box`: still pushable bodies whose push reaches it, and that
+    /// no `touched` tells of it, are stirred, an empty boat taking aboard or pushing what is within
+    /// 0.2 of its sides, as AbstractBoat.tick looks.
+    pub fn arrived(self: *EntityCollisions, world: u32, box: Box) !void {
+        const near = box.inflate(push_reach, push_reach, push_reach);
+        try self.deps.entities.stirWithin(world, .{ .min = near.min, .max = near.max }, self.untold);
+    }
+
+    /// How far a pushable body reaches for what it pushes: AbstractBoat.tick's 0.2.
+    const push_reach = 0.2;
 
     /// Level.getEntities(except, query, selector): those the selector takes whose boxes meet the
     /// query, in the level's order, all found before the first is visited.

@@ -8,6 +8,8 @@ const ItemEntities = @import("vanilla_item_entities").item_entities.ItemEntities
 const item_physics = @import("vanilla_item_entities").item_physics;
 const ItemPhysics = item_physics.ItemPhysics;
 const ItemMerging = @import("vanilla_item_entities").item_merging.ItemMerging;
+const item_merging = @import("vanilla_item_entities").item_merging;
+const item_state = @import("vanilla_item_entities").item;
 const ItemPickup = @import("item_pickup.zig").ItemPickup;
 const Players = @import("players").players.Players;
 const WorldBorder = @import("vanilla_world").world_border.WorldBorder;
@@ -111,7 +113,7 @@ pub const ItemTick = struct {
     /// Items take their turns in the one tick order, one at a time: one merging changes the
     /// next.
     pub fn ticker(self: *ItemTick) entities.Entities.Ticker {
-        return .init(ItemTick, self, ItemEntities.kinds, 1);
+        return .init(ItemTick, self, ItemEntities.kinds, entities.Entities.whole_blocks);
     }
 
     /// ServerExplosion.hurtEntities for the item in a slot: ItemEntity.hurtServer, which may
@@ -215,22 +217,146 @@ pub const ItemTick = struct {
         try self.deps.physics.deps.levels.deps.world_blocks.catchUp();
     }
 
-    /// Items next in the tick order.
+    /// Items next in the tick order, in place: a still one takes its closed form, the rest their
+    /// full ticks, each as its turn comes, so what one does to the next is seen.
     pub fn tickRun(self: *ItemTick, stretch: entities.Entities.Stretch) !void {
-        for (stretch.entries) |entry| try self.tickOne(entry.id, entry.slot);
+        const rows = ItemEntities.Table.stretched(stretch);
+        const items = rows.items(.item);
+        const bodies = rows.items(.body);
+        for (stretch.slots, 0..) |slot, index| {
+            if (rows.still(index) and try self.stillTick(slot, &bodies[index], &items[index])) continue;
+            items[index].rest = try self.tickOne(self.deps.entities.directory.entry(slot).id, slot) orelse continue;
+            items[index].quiet = 0;
+            rows.setStill(index, true);
+        }
+    }
+
+    /// A still item's tick, ItemTick and ItemPhysics.advance with nothing to move it: `rest`, then
+    /// its merge check, which looks only when items near it changed since it last found nothing,
+    /// then its age. False for one that takes its full tick: one about to despawn.
+    fn stillTick(self: *ItemTick, slot: u32, body: *entities.Body, item: *ItemEntities.Item) !bool {
+        const dropped = self.deps.dropped;
+        var metadata = item.metadata;
+        assert(metadata.alive);
+        if (metadata.age != -32768 and metadata.age >= 5999) return false;
+        const started = body.*;
+        var rested = started;
+        ItemEntities.rest(&rested, &metadata, dropped.givenIdAt(slot), item.rest.speed, item.rest.friction);
+        if (entities.verify_still) try self.verifyRest(slot, started, item.metadata, rested, metadata);
+        body.* = rested;
+        var restacked = false;
+        self.stepped += 1;
+        if (metadata.ticks % 40 == 0 and metadata.age != -32768 and metadata.age < 6000 and metadata.pickup_delay != 32767) {
+            const around = dropped.revisionAround(rested.world, rested.position, merge_reach);
+            if (around != item.quiet) {
+                const merged = self.merged;
+                var merging = rested;
+                try self.mergeWithNeighbours(dropped.deps.entities.directory.entry(slot).id, &merging, &metadata);
+                // Found nothing, it looks again only once something near changes. Merged, its
+                // stack changed and its state is written as its full tick writes it.
+                restacked = self.merged != merged;
+                item.quiet = if (restacked) 0 else dropped.revisionAround(rested.world, rested.position, merge_reach);
+            } else if (entities.verify_still) try self.verifyQuiet(slot, rested, metadata);
+        }
+        if (!metadata.alive) return true;
+        if (metadata.age != -32768) metadata.age += 1;
+        // ItemEntity.tick: needsSync, moving by a tenth of a block otherwise.
+        if (dropped.track_sync) {
+            var change: f64 = 0;
+            for (rested.velocity, started.velocity) |now, was| change += (now - was) * (now - was);
+            if (change > 0.01) dropped.needs_sync.insert(slot);
+        }
+        if (restacked) try dropped.putAt(dropped.deps.entities.directory.entry(slot).id, slot, metadata) else dropped.restAt(slot, metadata);
+        return true;
+    }
+
+    /// How far around an item its merge check looks: ItemEntity.mergeWithNeighbours' box grown
+    /// by 0.5 sideways.
+    const merge_reach = 0.75;
+
+    /// A still item's tick held to its full tick, run on copies: pushed by nothing, burning
+    /// nothing, and moved as `rest` moved it.
+    fn verifyRest(self: *ItemTick, slot: u32, body: entities.Body, metadata: ItemEntities.Metadata, rested: entities.Body, after: ItemEntities.Metadata) !void {
+        const level = self.deps.physics.level(body.world);
+        const warm = try self.ultrawarm(body.world);
+        var pushed = body;
+        const fluids = try self.deps.physics.push(&level, &pushed, warm);
+        var subject: hazards_module.Subject = .{
+            .world = body.world,
+            .position = body.position,
+            .old_position = body.position,
+            .velocity = pushed.velocity,
+            .on_ground = metadata.on_ground,
+            .fire_ticks = metadata.fire_ticks,
+            .ticks_frozen = metadata.ticks_frozen,
+            .health = metadata.health,
+            .slot = ItemEntities.slot(body),
+        };
+        try self.hazards.burn(&subject, false);
+        var hooked: hazards_module.Hook = .{ .hazards = &self.hazards, .subject = &subject };
+        var random = self.random;
+        const advanced = try self.deps.physics.advanceRandomly(&level, self.deps.dropped.givenIdAt(slot), after.ticks, pushed, metadata.ground(), fluids, metadata.stuck.multiplier(), hooked.physics(), random.random());
+        var again = advanced.body;
+        const around = try self.deps.physics.push(&level, &again, warm);
+        const agrees = fluids.water == 0 and fluids.lava == 0 and around.water == 0 and around.lava == 0 and std.meta.eql(advanced.body, rested) and
+            std.meta.eql(again, rested) and std.meta.eql(advanced.ground, metadata.ground()) and !advanced.crossed_block and
+            !subject.hurt and !subject.removed and subject.fire_ticks == 0 and subject.ticks_frozen == 0 and subject.health == metadata.health and
+            (!advanced.moved or std.mem.allEqual(f64, &subject.stuck, 0));
+        if (!agrees) {
+            std.debug.print("still item {d} at {any} parts from its full tick: rested {any}, full {any} ground {any} fluids {any} {any}\n", .{ slot, body.position, rested, advanced.body, advanced.ground, fluids, around });
+            @panic("a still item's tick parts from its full tick");
+        }
+    }
+
+    /// A still item that skips its merge check would have merged with nothing: no item in its
+    /// box takes a merge with it.
+    fn verifyQuiet(self: *ItemTick, slot: u32, body: entities.Body, metadata: ItemEntities.Metadata) !void {
+        const dropped = self.deps.dropped;
+        const own = (try self.deps.inventories.get(ItemEntities.slot(body))).stack orelse return error.Corrupt;
+        const maximum = try dropped.stackLimit(own);
+        const mine: item_state.State = .{ .stack = own, .maximum_stack = maximum, .age = metadata.age, .pickup_delay = metadata.pickup_delay, .owner = metadata.owner };
+        const within: entities.Feet = .{ .low = .{ body.position[0] - merge_reach, body.position[1] - 0.25, body.position[2] - merge_reach }, .high = .{ body.position[0] + merge_reach, body.position[1] + 0.25, body.position[2] + merge_reach } };
+        const Look = struct {
+            tick: *ItemTick,
+            slot: u32,
+            body: entities.Body,
+            mine: item_state.State,
+            fn visit(look: *@This(), candidate: entities.space.Entry) anyerror!bool {
+                if (candidate.slot == look.slot) return false;
+                const here = look.body.position;
+                const at = candidate.position;
+                if (@abs(here[0] - at[0]) >= 0.75 or @abs(here[1] - at[1]) >= 0.25 or @abs(here[2] - at[2]) >= 0.75) return false;
+                const view = try look.tick.deps.dropped.readAt(candidate.slot);
+                if (!view.metadata.alive) return false;
+                const other = (try look.tick.deps.inventories.get(ItemEntities.slot(view.body))).stack orelse return error.Corrupt;
+                if (!inventories.Stack.sameItem(look.mine.stack, other)) return false;
+                const theirs: item_state.State = .{ .stack = other, .maximum_stack = look.mine.maximum_stack, .age = view.metadata.age, .pickup_delay = view.metadata.pickup_delay, .owner = view.metadata.owner };
+                if (item_merging.wouldMerge(look.mine, theirs)) {
+                    std.debug.print("still item {d} skipped a merge check that merges with {d}\n", .{ look.slot, candidate.slot });
+                    @panic("a still item's skipped merge check would merge");
+                }
+                return false;
+            }
+        };
+        var look: Look = .{ .tick = self, .slot = slot, .body = body, .mine = mine };
+        try dropped.places.space.eachWithin(body.world, within, ItemEntities.kinds, self.nearby, &look, Look.visit);
     }
 
     pub fn finishTick(_: *ItemTick) !void {}
 
-    fn tickOne(self: *ItemTick, entity: entities.Id, at: u32) !void {
+    /// ItemEntity.tick, and what the block it rests on takes from its slide when it left the item
+    /// resting where it was, on that block alone, with nothing around acting on it: its next ticks
+    /// are the closed form until something near changes.
+    fn tickOne(self: *ItemTick, entity: entities.Id, at: u32) !?ItemEntities.Rest {
         const dropped = self.deps.dropped;
         const view = try dropped.readAt(at);
         var metadata = view.metadata;
-        if (!metadata.alive) return;
+        if (!metadata.alive) return null;
         var body = view.body;
         const level = self.deps.physics.level(body.world);
         // Visited but not ticked: moved this tick where nothing ticks.
-        if (!dropped.places.ticks(ItemEntities.columnOf(body))) return;
+        if (!dropped.places.ticks(ItemEntities.columnOf(body))) return null;
+        const before = body.position;
         metadata.ticks +%= 1;
 
         // Entity.baseTick: pushed by currents, then burning down.
@@ -269,6 +395,7 @@ pub const ItemTick = struct {
             metadata.revision += 1;
             body = advanced.body;
         }
+        const moved_revision = metadata.revision;
 
         if (subject.removed) {
             // ItemEntity.hurtServer: an item with no health left is destroyed.
@@ -276,7 +403,7 @@ pub const ItemTick = struct {
             const removed = try self.deps.inventories.set(ItemEntities.slot(body), held.revision, null);
             assert(removed);
             try dropped.retire(entity, body, &metadata);
-            return;
+            return null;
         }
 
         self.stepped += 1;
@@ -314,7 +441,12 @@ pub const ItemTick = struct {
             try dropped.retire(entity, body, &metadata);
         }
 
-        if (metadata.alive) try dropped.putAt(entity, at, metadata);
+        if (!metadata.alive) return null;
+        try dropped.putAt(entity, at, metadata);
+        const restful = advanced.moved and advanced.ground.on and !advanced.crossed_block and std.meta.eql(before, body.position) and
+            fluids.water == 0 and fluids.lava == 0 and metadata.fire_ticks == 0 and metadata.ticks_frozen == 0 and !subject.hurt and
+            metadata.stuck == .none and (metadata.age == -32768 or metadata.age < 5999) and metadata.revision == moved_revision;
+        return if (restful) try self.deps.physics.rest(&level, body) else null;
     }
 
     /// Steps an item's models, each as the clients holding it step the item, and has them judged

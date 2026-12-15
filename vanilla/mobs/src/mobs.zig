@@ -269,6 +269,10 @@ pub const Mobs = struct {
     windows: []KeptWindow,
     /// The window of the awake mob ticking, which levels read while it is set.
     window_view: ?*body.Window = null,
+    /// The mob whose tick runs now, and whether it rests: still in the table as its turn came, until
+    /// something wakes it, and as its tick ends, whether its next one may skip.
+    in_turn: u32 = std.math.maxInt(u32),
+    resting: bool = false,
     effects_scratch: @import("block_effects.zig").Scratch = .{},
     /// What each player answers as pushable through the players' pushes, by player slot.
     player_pushable: []?body.Box,
@@ -605,6 +609,8 @@ pub const Mobs = struct {
         if (mob.entity.placed and mob.entity.placed_world == mob.motion.world and std.meta.eql(mob.entity.placed_position, mob.motion.position)) return;
         // Into a column that does not tick, it leaves the tick list; back into one, it joins last.
         if (mob.entity.placed) try self.places.move(index, mob.motion.world, mob.motion.position) else try self.places.insert(mob.entity.id, mob.motion.world, mob.motion.position, self.shapeOf(mob));
+        // What it came near that pushes it or takes it aboard is still no longer.
+        try self.deps.collisions.arrived(mob.motion.world, living.box(self, mob));
         _ = !mob.entity.placed or mob.entity.placed_world != mob.motion.world or !std.meta.eql(entities.space.columnOf(mob.entity.placed_world, mob.entity.placed_position), entities.space.columnOf(mob.motion.world, mob.motion.position));
         mob.entity.placed = true;
         mob.entity.placed_world = mob.motion.world;
@@ -720,11 +726,13 @@ pub const Mobs = struct {
         self.rouseHeld(index, try self.inSlot(index));
     }
 
-    /// Wakes a resting mob in hand.
-    fn rouseHeld(self: *Mobs, index: u32, mob: Mob) void {
+    /// Wakes a resting mob in hand: it is still no longer, and the one ticking now does the rest
+    /// of its tick in full.
+    fn rouseHeld(self: *Mobs, index: u32, _: Mob) void {
         self.trackingOf(index).idling = false;
         self.sync.mark(index);
-        mob.motion.resting = false;
+        self.deps.entities.stir(&.{index});
+        if (index == self.in_turn) self.resting = false;
     }
 
     /// Notes what befell a mob for those who know it, sent before anything else of mobs: a
@@ -782,28 +790,28 @@ pub const Mobs = struct {
     /// by side advance a lane each, the rest take their full ticks, in order.
     pub fn tickRun(self: *Mobs, stretch: entities.Entities.Stretch) !void {
         const context = &self.context;
-        const entries = stretch.entries;
-        const rows = Table.slice(stretch.block.?, stretch.first, entries.len);
+        const slots = stretch.slots;
+        const rows = Table.stretched(stretch);
         const idle = rows.items(.idle);
         const motion = rows.items(.motion);
         const control = rows.items(.control);
         const tracking = rows.items(.tracking);
         var at: usize = 0;
-        while (at < entries.len) {
+        while (at < slots.len) {
             const count = self.idleAhead(rows, at, context);
             if (count == 0) {
                 defer at += 1;
                 // One gone from the world since the pass began is passed over.
                 if (!rows.standing(at)) continue;
                 // ServerLevel ticks a passenger after what it rides, not on its own turn.
-                if (self.rides(entries[at].slot)) continue;
-                try self.tickPlace(entries[at].slot, context);
+                if (self.rides(slots[at])) continue;
+                try self.tickPlace(slots[at], context);
                 continue;
             }
             var run: herd_state.Run = .{ .count = count, .idle = idle[at..][0..count], .motion = motion[at..][0..count], .persistent = undefined, .given = undefined, .gaze_yaw = undefined, .species = undefined };
             for (0..count) |lane| {
                 run.persistent[lane] = control[at + lane].persistence_required;
-                run.given[lane] = givenOfSlot(entries[at + lane].slot);
+                run.given[lane] = givenOfSlot(slots[at + lane]);
                 run.gaze_yaw[lane] = tracking[at + lane].gaze_yaw;
                 run.species[lane] = tracking[at + lane].species;
             }
@@ -814,7 +822,9 @@ pub const Mobs = struct {
             var lane: usize = 0;
             while (lane < count and !block.started[lane]) : (lane += 1) {
                 const row = at + lane;
+                const full = if (entities.verify_still) try self.tickCopy(slots[row]) else undefined;
                 herd_state.commitLane(&idle[row], &tracking[row].gaze_yaw, &block, lane);
+                if (entities.verify_still) checkIdle(slots[row], full, try self.copyAt(slots[row]));
                 self.idle_ticks += 1;
                 // Mob.playAmbientSound, once the tick is sure to stand.
                 if (block.sounding[lane]) {
@@ -827,7 +837,7 @@ pub const Mobs = struct {
             if (lane < count) {
                 self.rare_lanes += 1;
                 tracking[at].idling = false;
-                try self.tickPlace(entries[at].slot, context);
+                try self.tickPlace(slots[at], context);
                 at += 1;
             }
         }
@@ -842,9 +852,35 @@ pub const Mobs = struct {
         var count: usize = 0;
         while (count < herd_state.lane_count and at + count < rows.len) : (count += 1) {
             const row = at + count;
-            if (!rows.standing(row) or !tracking[row].idling or self.rides(slots[row]) or !self.idleTicks(&tracking[row], &motion[row], &context.ticking)) break;
+            if (!rows.standing(row) or !tracking[row].idling or !rows.still(row) or self.rides(slots[row]) or !self.idleTicks(&tracking[row], &motion[row], &context.ticking)) break;
         }
         return count;
+    }
+
+    /// An idle mob's advance held to its full tick on a copy: each group the same.
+    fn checkIdle(slot: u32, full_state: MobState, idle: MobState) void {
+        // A Gaussian no draw holds is no state: the full tick leaves the one it drew and spent.
+        var full = full_state;
+        if (!full.idle.random.have_next_gaussian) full.idle.random.next_gaussian = idle.idle.random.next_gaussian;
+        if (std.meta.eql(full, idle)) return;
+        inline for (Mob.groups ++ .{"rare"}) |name| if (!std.meta.eql(@field(full, name), @field(idle, name))) std.debug.print("{s}: full {any}\n  idle {any}\n", .{ name, @field(full, name), @field(idle, name) });
+        std.debug.panic("idle mob {d} advanced apart from its full tick", .{slot});
+    }
+
+    /// A still mob's full tick on a copy, as its idle advance must leave it: the copy makes no sound
+    /// and the draws of sound seeds it makes are put back.
+    fn tickCopy(self: *Mobs, slot: u32) !MobState {
+        var state = try self.copyAt(slot);
+        const seeds = self.sound_seeds;
+        const turn = self.in_turn;
+        defer {
+            self.sound_seeds = seeds;
+            self.in_turn = turn;
+        }
+        self.in_turn = std.math.maxInt(u32);
+        self.resting = true;
+        try mob_tick.tick(self, Mob.of(&state));
+        return state;
     }
 
     /// The id a mob was given in memory, the wire's: what vanilla's getId gives.
@@ -862,7 +898,7 @@ pub const Mobs = struct {
         if (!self.isMob(slot)) return null;
         const row = self.rows.ref(slot);
         if (row.field("tracking").idling) return .idling;
-        return if (row.field("motion").resting) .resting else .awake;
+        return if (self.rows.isStill(slot)) .resting else .awake;
     }
 
     /// Whether an entity's slot holds a mob of the mobs' table.
@@ -978,6 +1014,11 @@ pub const Mobs = struct {
     fn tickPlace(self: *Mobs, index: u32, context: *TickContext) !void {
         const row = self.rows.ref(index);
         const tracking = row.field("tracking");
+        // An idle mob something stirred takes its full tick.
+        if (tracking.idling and !self.rows.core.isStill(row.block, row.row)) {
+            tracking.idling = false;
+            self.sync.mark(index);
+        }
         // An idle mob advances in a run with its neighbours; one here waits for its column.
         if (tracking.idling) {
             assert(!self.idleTicks(tracking, row.field("motion"), &context.ticking));
@@ -990,14 +1031,18 @@ pub const Mobs = struct {
             tracking.dormant_revision = self.deps.domains.revision;
             return;
         }
+        self.in_turn = index;
+        defer self.in_turn = std.math.maxInt(u32);
+        self.resting = self.rows.core.isStill(row.block, row.row);
         // An awake mob reads the blocks around it many times over, so they are read once. A resting
         // one reads almost none.
-        if (!mob.motion.resting) self.window_view = try self.windowOf(index, mob);
+        if (!self.resting) self.window_view = try self.windowOf(index, mob);
         self.sync.mark(index);
         {
             defer self.window_view = null;
             try mob_tick.tick(self, mob);
         }
+        self.rows.core.setStill(row.block, row.row, self.resting);
         // Done, its path's nodes are read no more.
         if (navigation.done(mob)) self.releasePath(mob);
         try self.locate(index);
@@ -1021,7 +1066,7 @@ pub const Mobs = struct {
         const mob = try self.inSlot(slot);
         if (mob.entity.removed) return;
         mob.motion.velocity = .{ 0, 0, 0 };
-        mob.motion.resting = false;
+        self.deps.entities.stir(&.{slot});
         self.trackingOf(slot).idling = false;
         try self.tickPlace(slot, &self.context);
         (try self.inSlot(slot)).motion.fall_distance = 0;
@@ -1054,7 +1099,7 @@ pub const Mobs = struct {
     pub fn dismountTo(self: *Mobs, slot: u32, at: [3]f64) !void {
         const mob = try self.inSlot(slot);
         mob.motion.position = at;
-        mob.motion.resting = false;
+        self.deps.entities.stir(&.{slot});
         try self.locate(slot);
     }
 
@@ -1602,6 +1647,8 @@ pub const Mobs = struct {
 
     /// Mob.playSound of a sound event by name, as a species names its voice.
     pub fn playNamed(self: *Mobs, mob: Mob, name: []const u8, volume: f32, pitch: f32) void {
+        // A copy checks run on makes no sound.
+        if (!self.inPool(mob)) return;
         const at: minecraft.Position = .{ .x = mob.motion.position[0], .y = mob.motion.position[1], .z = mob.motion.position[2] };
         self.effects.sound(mob.motion.world, at, name, self.traits(mob.entity.species).definition.sound_category, volume, pitch, @bitCast(self.sound_seeds.next()), null);
     }
@@ -1850,8 +1897,7 @@ pub const Mobs = struct {
 
     fn rouseResting(context: *anyopaque, entry: entities.space.Entry, _: body.Box) anyerror!bool {
         const self: *Mobs = @ptrCast(@alignCast(context));
-        const mob = try self.inSlot(entry.slot);
-        if (mob.motion.resting) self.rouseMob(mob);
+        if (self.rows.isStill(entry.slot)) self.rouseHeld(entry.slot, try self.inSlot(entry.slot));
         return false;
     }
 
@@ -2007,10 +2053,10 @@ pub const Mobs = struct {
         return playerBox(player);
     }
 
-    /// Wakes a resting mob, one the plugin holds or a copy Debug checks run on.
+    /// Wakes a resting mob, one the plugin holds or a copy checks run on, whose tick goes on in full.
     pub fn rouseMob(self: *Mobs, mob: Mob) void {
         if (self.inPool(mob)) return self.rouseHeld(self.slotOf(mob.entity.id).?, mob);
-        mob.motion.resting = false;
+        self.resting = false;
     }
 
     /// FarmBlock.turnToDirt.

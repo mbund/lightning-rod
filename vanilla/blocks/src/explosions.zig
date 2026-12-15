@@ -417,6 +417,8 @@ pub const Explosions = struct {
         };
         var walk: Walk = .{ .found = self.found };
         try self.deps.entities.places.space.each(request.world, .{ .min = query.min, .max = query.max }, self.kinds, &walk, Walk.visit);
+        // What it may hurt or push is still no longer.
+        for (walk.found[0..walk.count]) |reached| self.deps.entities.stir(&.{reached.slot});
         const damage = self.damageOf(request);
         if (walk.count == 0) return;
         // The exposure clips read the sections around once, as no block changes until all are hit.

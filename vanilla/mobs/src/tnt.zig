@@ -423,9 +423,8 @@ pub const Tnt = struct {
     }
 
     pub fn tickRun(self: *Tnt, stretch: entities.Entities.Stretch) !void {
-        const run = stretch.entries;
         errdefer self.deps.storage.fail();
-        for (run) |entry| try self.tickOne(entry.slot);
+        for (stretch.slots) |slot| try self.tickOne(slot);
     }
 
     pub fn finishTick(self: *Tnt) !void {

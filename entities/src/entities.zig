@@ -35,6 +35,10 @@ pub const KindTable = kind_table.Table;
 
 pub const Id = u64;
 
+/// Whether every still path also runs its full tick on a copy and asserts the two agree: on in
+/// Debug, and in any build the tick bench's fuzz is given `-Dverify-still`.
+pub const verify_still = @import("still_options").verify;
+
 /// What every entity has, the first group of its row in its kind's table: who it is, and where
 /// it is and goes. Its kind is its directory entry's.
 pub const Body = struct {
@@ -160,6 +164,33 @@ pub const Entities = struct {
         return if (found.removed) null else found;
     }
 
+    /// Still entities: a kind marks a row still after a full tick proved the entity at a fixed
+    /// point or on a closed form (`KindTable.Slice.setStill`), and its next ticks take the closed
+    /// form until something that tick read may have changed. Whatever changes it clears the bit
+    /// here: block edits near, bodies coming near or pushing, explosions, and each kind's own
+    /// events. A still entity keeps its real place in the space, so those near a change are
+    /// found as any are. Entities without a row have no bit.
+    pub fn stir(self: *Entities, slots: []const u32) void {
+        for (slots) |slot| {
+            const entry = self.directory.entry(slot);
+            if (entry.block == directory.none) continue;
+            const core = self.places.order.cores[entry.kind] orelse continue;
+            core.setStill(self.pool.bytes(entry.block), entry.row, false);
+        }
+    }
+
+    /// Stirs every entity of some kinds whose box meets `box`.
+    pub fn stirWithin(self: *Entities, world: u32, box: Box, kinds: Kinds) !void {
+        const Stirring = struct {
+            entities: *Entities,
+            fn visit(stirring: *const @This(), entry: space.Entry) anyerror!bool {
+                stirring.entities.stir(&.{entry.slot});
+                return false;
+            }
+        };
+        try self.places.space.each(world, box, kinds, &Stirring{ .entities = self }, Stirring.visit);
+    }
+
     /// A kind's entities have their rows in a table: walked by the tick order, maintained with the
     /// rest once a tick when nothing holds its rows.
     pub fn addTable(self: *Entities, kind: u32, core: *kind_table.Core) !void {
@@ -198,39 +229,36 @@ pub const Entities = struct {
     tickers: [max_tickers]Ticker = undefined,
     ticker_count: usize = 0,
     ticker_of: [Kinds.max_kinds]u8 = @splat(no_ticker),
+    /// The longest stretch each kind's ticker takes, unbounded for a kind nothing ticks.
+    longest: [Kinds.max_kinds]u32 = @splat(whole_blocks),
     /// The kinds whose entities come into memory and leave it with their columns.
     holders: [max_holders]ColumnHolder = undefined,
     holder_count: usize = 0,
 
     const max_tickers = 8;
     const no_ticker = std.math.maxInt(u8);
-    /// Entities a run hands its ticker at most.
+    /// Members of kinds without a table a stretch hands at most.
     pub const run_max = 64;
+    /// A stretch as long as its block, for a ticker that takes its rows one at a time in place.
+    pub const whole_blocks = std.math.maxInt(u32);
 
-    /// Entities next in the tick order whose rows lie side by side in one block of their kinds'
-    /// table, from `first`: each column of the rows a plain slice, as `KindTable.slice` gives
-    /// them, and the places the pass met them at, one entry each. Kinds without a table, as
-    /// players, have no block.
-    pub const Stretch = struct {
-        block: ?kind_table.Page,
-        first: u32,
-        entries: []const order.Entry,
-    };
+    pub const Stretch = order.Stretch;
 
     /// What ticks entities of some kinds: made ready before the pass, handed each stretch of
     /// them that comes next in the order, and done after it.
     pub const Ticker = struct {
         kinds: Kinds,
-        /// The longest run it takes at once. A run's entities are taken from the order before
-        /// the first ticks: a kind whose ticks change others of its kind takes them one at a time.
-        batch: usize,
+        /// The longest stretch it takes at once. A stretch's entities are taken from the order
+        /// before the first ticks: a kind whose ticks change others of its kind beyond what their
+        /// rows show takes them one at a time.
+        batch: u32,
         context: *anyopaque,
         prepare: *const fn (*anyopaque) anyerror!void,
         run: *const fn (*anyopaque, Stretch) anyerror!void,
         finish: *const fn (*anyopaque) anyerror!void,
 
-        pub fn init(comptime Context: type, context: *Context, kinds: Kinds, batch: usize) Ticker {
-            assert(batch > 0 and batch <= run_max);
+        pub fn init(comptime Context: type, context: *Context, kinds: Kinds, batch: u32) Ticker {
+            assert(batch > 0);
             const Adapter = struct {
                 fn prepare(raw: *anyopaque) anyerror!void {
                     return Context.prepareTick(@ptrCast(@alignCast(raw)));
@@ -287,6 +315,7 @@ pub const Entities = struct {
         for (0..Kinds.max_kinds) |kind| if (ticker.kinds.has(@intCast(kind))) {
             if (self.ticker_of[kind] != no_ticker) return error.KindTickedTwice;
             self.ticker_of[kind] = @intCast(self.ticker_count);
+            self.longest[kind] = ticker.batch;
         };
         self.tickers[self.ticker_count] = ticker;
         self.ticker_count += 1;
@@ -300,6 +329,7 @@ pub const Entities = struct {
             if (self.ticker_of[kind] != no_ticker) return error.KindTickedTwice;
             self.ticker_of[kind] = @intCast(index);
             ticker.kinds.bits.set(kind);
+            self.longest[kind] = ticker.batch;
             return;
         }
         return error.NoSuchTicker;
@@ -340,62 +370,20 @@ pub const Entities = struct {
         const tick_order = &self.places.order;
         try tick_order.begin();
         defer tick_order.end();
-        var run: [run_max]order.Entry = undefined;
-        // The first of the next run, met while gathering this one.
-        var pending: ?order.Entry = null;
-        while (true) {
-            const first = pending orelse (tick_order.nextInPass() orelse return);
-            pending = null;
-            const at = self.ticker_of[first.kind];
+        var bare: [run_max]order.Entry = undefined;
+        while (tick_order.nextStretch(&self.longest, &bare)) |stretch| {
+            const at = self.ticker_of[stretch.kind];
             if (at == no_ticker) continue;
             const ticker = &self.tickers[at];
-            tick_order.beginRun(first.sequence - 1);
-            run[0] = first;
-            var count: usize = 1;
-            while (count < ticker.batch) {
-                const next = tick_order.nextInPass() orelse break;
-                if (self.ticker_of[next.kind] != at) {
-                    pending = next;
-                    break;
-                }
-                run[count] = next;
-                count += 1;
-            }
-            try self.runStretches(ticker, run[0..count]);
-            // Those the run resumed whose places it had passed take their turns now, in order,
-            // before whatever comes after the run.
+            tick_order.beginRun(stretch.first_sequence - 1);
+            try ticker.run(ticker.context, stretch);
+            // Those the stretch resumed whose places it had passed take their turns now, in
+            // order, before whatever comes after it.
             while (tick_order.takeLate()) |late| {
                 const late_at = self.ticker_of[late.kind];
                 if (late_at == no_ticker) continue;
-                try self.runStretches(&self.tickers[late_at], &.{late});
+                try self.tickers[late_at].run(self.tickers[late_at].context, tick_order.alone(late.slot, late.sequence));
             }
-        }
-    }
-
-    /// A run handed to its ticker a stretch at a time: those side by side at their places in one
-    /// block together, one met at a place it is moving to alone. Rows move only between ticks, so
-    /// where each lies holds while the run ticks.
-    fn runStretches(self: *Entities, ticker: *const Ticker, entries: []const order.Entry) !void {
-        // A ticker's kinds all have tables or none do.
-        if (self.places.order.cores[entries[0].kind] == null) return ticker.run(ticker.context, .{ .block = null, .first = 0, .entries = entries });
-        var start: usize = 0;
-        while (start < entries.len) {
-            const head = self.directory.entry(entries[start].slot);
-            // Every member the pass meets has its row, in its kind's table.
-            assert(head.block != directory.none);
-            const core = self.places.order.cores[head.kind].?;
-            const block = self.pool.bytes(head.block);
-            const sequences = core.sequences(block);
-            var end = start + 1;
-            if (sequences[head.row] == entries[start].sequence) {
-                while (end < entries.len) : (end += 1) {
-                    const next = self.directory.entry(entries[end].slot);
-                    if (next.block != head.block or next.row != head.row + (end - start) or sequences[next.row] != entries[end].sequence) break;
-                }
-            }
-            self.places.order.beginStretch(entries[start].sequence - 1);
-            try ticker.run(ticker.context, .{ .block = block, .first = head.row, .entries = entries[start..end] });
-            start = end;
         }
     }
 
@@ -716,4 +704,43 @@ test "network ids of players and entities never meet, and entities keep the phas
         // A varint of two bytes for the first of them.
         try std.testing.expectEqual(slot <= 12_262, id < 1 << 14);
     }
+}
+
+test "a pass hands each table's rows in stretches, broken where another table or a pause comes between" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const owner = try Entities.allocate(allocator, std.testing.io, .{ .memory = 256 * pool.page_bytes }, undefined);
+    const Rows = KindTable(struct { body: Body, value: u32 });
+    var first = try Rows.init(allocator, &owner.pool, &owner.directory, .of(&.{1}));
+    var second = try Rows.init(allocator, &owner.pool, &owner.directory, .of(&.{2}));
+    const tick_order = &owner.places.order;
+    try tick_order.addTable(1, &first.core);
+    try tick_order.addTable(2, &second.core);
+    // Joined in this order, by kind.
+    const kinds = [_]u32{ 1, 1, 1, 2, 2, 1, 1, 1, 1, 2 };
+    var slots: [kinds.len]u32 = undefined;
+    for (kinds, &slots, 1..) |kind, *slot, id| {
+        slot.* = try owner.directory.add(id, kind);
+        _ = try tick_order.joinSlot(slot.*);
+        const table = if (kind == 1) &first else &second;
+        try table.add(slot.*, .{ .body = .{ .uuid = id, .world = 0, .position = @splat(0) }, .value = @intCast(id) });
+    }
+    // The eighth is passed over: the stretch of the first kind breaks there.
+    tick_order.pauseSlot(slots[7]);
+    var longest: [order.max_kinds]u32 = @splat(Entities.whole_blocks);
+    longest[1] = 3;
+    var bare: [4]order.Entry = undefined;
+    try tick_order.begin();
+    var seen: [8][2]usize = undefined;
+    var stretches: usize = 0;
+    while (tick_order.nextStretch(&longest, &bare)) |stretch| {
+        seen[stretches] = .{ stretch.kind, stretch.slots.len };
+        // Its rows' slots are the entities' in their order.
+        for (stretch.slots, 0..) |slot, at| try std.testing.expectEqual(Rows.stretched(stretch).slots()[at], slot);
+        stretches += 1;
+    }
+    tick_order.end();
+    const expected = [_][2]usize{ .{ 1, 3 }, .{ 2, 2 }, .{ 1, 2 }, .{ 1, 1 }, .{ 2, 1 } };
+    try std.testing.expectEqualSlices([2]usize, &expected, seen[0..stretches]);
 }

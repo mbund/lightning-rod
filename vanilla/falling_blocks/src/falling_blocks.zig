@@ -455,9 +455,8 @@ pub const FallingBlocks = struct {
     }
 
     pub fn tickRun(self: *FallingBlocks, stretch: entities.Entities.Stretch) !void {
-        const run = stretch.entries;
         errdefer self.deps.storage.fail();
-        for (run) |entry| try self.tickOne(entry.slot);
+        for (stretch.slots) |slot| try self.tickOne(slot);
     }
 
     pub fn finishTick(self: *FallingBlocks) !void {
@@ -481,17 +480,54 @@ pub const FallingBlocks = struct {
         }
         const before = state.position;
         const level = self.deps.levels.level(state.world);
+        // Through clear air it meets nothing: its tick is `drift`, which the full tick must match.
+        if (try self.drifts(&level, slot, state.*, entity.*, falling.*)) {
+            var drifted: struct { state: entities.Body, entity: bodies.Entity, falling: Falling } = .{ .state = state.*, .entity = entity.*, .falling = falling.* };
+            drift(&drifted.state, &drifted.entity, &drifted.falling);
+            if (entities.verify_still) {
+                try self.fullTick(&level, slot, state, entity, falling);
+                if (!std.meta.eql(drifted.state, state.*) or !std.meta.eql(drifted.entity, entity.*) or !std.meta.eql(drifted.falling, falling.*))
+                    std.debug.panic("falling block {d} drifted to {any} but its full tick went to {any}", .{ slot, drifted.state, state.* });
+            } else {
+                state.* = drifted.state;
+                entity.* = drifted.entity;
+                falling.* = drifted.falling;
+            }
+        } else try self.fullTick(&level, slot, state, entity, falling);
+        state.changes.dirty = true;
+        self.sync.mark(slot);
+        if (!std.meta.eql(before, state.position)) try self.places.move(slot, state.world, state.position);
+    }
+
+    /// FallingBlockEntity.tick past its checks: it falls, moves and meets the blocks it passed,
+    /// then lands, breaks or, outside the world or after long enough, drops, and slows.
+    fn fullTick(self: *FallingBlocks, level: *const body.Level, slot: u32, state: *entities.Body, entity: *bodies.Entity, falling: *Falling) !void {
         entity.old_position = state.position;
         falling.time += 1;
         // Entity.applyGravity adds (0, -gravity, 0), which turns a zero along x or z positive.
         state.velocity = .{ state.velocity[0] + 0.0, state.velocity[1] - gravity, state.velocity[2] + 0.0 };
-        const movement = try self.move(&level, slot, state, entity, falling);
-        try self.applyEffects(&level, slot, state, entity, if (movement) |kept| &.{kept} else &.{});
-        if (!state.removed) try self.settle(&level, slot, state, entity, falling);
+        const movement = try self.move(level, slot, state, entity, falling);
+        try self.applyEffects(level, slot, state, entity, if (movement) |kept| &.{kept} else &.{});
+        if (!state.removed) try self.settle(level, slot, state, entity, falling);
         state.velocity = .{ state.velocity[0] * 0.98, state.velocity[1] * 0.98, state.velocity[2] * 0.98 };
-        state.changes.dirty = true;
-        self.sync.mark(slot);
-        if (!std.meta.eql(before, state.position)) try self.places.move(slot, state.world, state.position);
+    }
+
+    /// Whether the tick ahead takes a falling block through clear air, meeting nothing, landing
+    /// nowhere and dropping nowhere: in the air, held back by nothing, on a quiet path, before its
+    /// time is up.
+    fn drifts(self: *FallingBlocks, level: *const body.Level, slot: u32, state: entities.Body, entity: bodies.Entity, falling: Falling) !bool {
+        if (state.on_ground or !std.mem.allEqual(f64, &entity.stuck, 0)) return false;
+        const time = falling.time + 1;
+        if (time > 600) return false;
+        const v = state.velocity;
+        const to: [3]f64 = .{ state.position[0] + (v[0] + 0.0), state.position[1] + (v[1] - gravity), state.position[2] + (v[2] + 0.0) };
+        if (time > 100) {
+            const y = mth.floor(to[1]);
+            if (y <= level.minimum_y or y > level.minimum_y + level.height - 1) return false;
+        }
+        const from: @Vector(3, f64) = state.position;
+        const ahead: @Vector(3, f64) = to;
+        return self.quietPath(slot, level, state.world, @min(from, ahead), @max(from, ahead));
     }
 
     /// FallingBlockEntity.tick through clear air, where nothing is met: it falls, moves the whole

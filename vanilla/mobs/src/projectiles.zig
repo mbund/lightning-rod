@@ -832,7 +832,9 @@ pub const Projectiles = struct {
         if (projectile.loose) return;
         projectile.loose = true;
         self.touch(entity, bytes);
-        self.records.group(self.records.slotOf(entity) orelse return error.Corrupt, "record").* = kept;
+        const slot = self.records.slotOf(entity) orelse return error.Corrupt;
+        self.records.group(slot, "record").* = kept;
+        self.deps.entities.stir(&.{slot});
     }
 
     /// Before entities tick: the clock moves on, edits are seen to, and players who moved noted.
@@ -855,18 +857,27 @@ pub const Projectiles = struct {
     }
 
     /// The next in the tick order, held as one batch: nothing one does changes another's flight.
+    /// A still one, stuck where nothing acts on it, only counts its time in the ground.
     pub fn tickRun(self: *Projectiles, stretch: entities.Entities.Stretch) !void {
-        const run = stretch.entries;
-        assert(self.active and run.len <= batch_max);
+        assert(self.active and stretch.slots.len <= batch_max);
+        const rows = Rows.stretched(stretch);
+        const kept = rows.items(.record);
         var ids: [batch_max]u64 = undefined;
         var slots: [batch_max]u32 = undefined;
-        for (run, ids[0..run.len], slots[0..run.len]) |entry, *entity, *slot| {
-            entity.* = entry.id;
-            slot.* = entry.slot;
+        var indices: [batch_max]usize = undefined;
+        var count: usize = 0;
+        for (stretch.slots, 0..) |slot, index| {
+            if (rows.still(index) and try self.stillTick(slot, &kept[index])) continue;
+            ids[count] = self.deps.entities.directory.entry(slot).id;
+            slots[count] = slot;
+            indices[count] = index;
+            count += 1;
         }
-        try self.holdSlots(ids[0..run.len], slots[0..run.len]);
+        if (count == 0) return;
+        try self.holdSlots(ids[0..count], slots[0..count]);
         try self.trace();
-        for (self.held[0..self.held_count]) |*held| {
+        var lulled: [batch_max]bool = @splat(false);
+        for (self.held[0..self.held_count], lulled[0..count]) |*held, *lull| {
             // Where nothing ticks it stands still, its age with it, until its column ticks.
             if (!self.ticksAt(held.projectile.world, held.projectile.position)) {
                 held.projectile.born_at += 1;
@@ -874,9 +885,50 @@ pub const Projectiles = struct {
                 continue;
             }
             try self.step(held);
-            if (!held.projectile.removed) self.noteChanges(held);
+            if (held.projectile.removed) continue;
+            self.noteChanges(held);
+            lull.* = try self.stays(held.projectile);
         }
         try self.settle();
+        for (lulled[0..count], indices[0..count]) |lull, index| if (lull) rows.setStill(index, true);
+    }
+
+    /// Whether a projectile's full tick left it stuck where its next ticks only count: nothing
+    /// knocks it loose, burns, shakes or acts on it, and a trident has dealt its damage.
+    fn stays(self: *Projectiles, projectile: *const Projectile) !bool {
+        if (!projectile.in_ground or projectile.loose or projectile.shake != 0 or projectile.in_water or projectile.returning) return false;
+        if (projectile.kind == .trident and !projectile.dealt_damage) return false;
+        return self.restsQuiet(projectile);
+    }
+
+    /// A still projectile's tick, AbstractArrow.tick for one stuck where nothing acts on it: in the
+    /// ground a tick longer, and its life with it but for a loyal trident that never goes. False
+    /// for one that takes its full tick: one whose life runs out, or a loyal trident whose owner
+    /// is there to call it home.
+    fn stillTick(self: *Projectiles, slot: u32, kept: *Record) !bool {
+        const bytes: []align(16) u8 = &kept.bytes;
+        const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
+        assert(projectile.in_ground and !projectile.removed);
+        if (despawns(projectile) and projectile.life + 1 >= despawn_ticks) return false;
+        if (projectile.kind == .trident and projectile.loyalty > 0 and self.ownerPresent(projectile)) return false;
+        if (entities.verify_still) try self.verifyStill(slot, kept);
+        projectile.in_ground_time += 1;
+        if (despawns(projectile)) projectile.life += 1;
+        self.touch(projectile.id, bytes);
+        return true;
+    }
+
+    /// A still projectile's tick held to its full tick, run on a copy.
+    fn verifyStill(self: *Projectiles, slot: u32, kept: *const Record) !void {
+        var copy = kept.*;
+        const projectile: *Projectile = @ptrCast(copy.bytes[0..@sizeOf(Projectile)]);
+        var held: Held = .{ .projectile = projectile, .bytes = &copy.bytes, .slot = slot, .was_in_ground = true };
+        try self.step(&held);
+        var expected: Projectile = undefined;
+        @memcpy(std.mem.asBytes(&expected), kept.bytes[0..@sizeOf(Projectile)]);
+        expected.in_ground_time += 1;
+        if (despawns(&expected)) expected.life += 1;
+        if (!std.meta.eql(expected, projectile.*)) std.debug.panic("still projectile {d} at {any} parts from its full tick", .{ slot, expected.position });
     }
 
     /// Ids from a pass, as many as fill whole scan batches into `output`.
@@ -952,13 +1004,6 @@ pub const Projectiles = struct {
     /// ThrownTrident.tickDespawn: a loyal trident that may be picked up never goes.
     fn despawns(projectile: *const Projectile) bool {
         return !(projectile.pickup == .allowed and projectile.loyalty > 0);
-    }
-
-    /// A stuck projectile's counters after tick `through`: in the ground every tick since it
-    /// landed, its life as long, but for one that never goes.
-    fn catchUp(projectile: *Projectile, through: u64) void {
-        projectile.in_ground_time = @intCast(through - projectile.landed_at);
-        if (despawns(projectile)) projectile.life = projectile.in_ground_time;
     }
 
     /// A projectile that went: its entries and slots go. Tracking tells whoever knew of it.
