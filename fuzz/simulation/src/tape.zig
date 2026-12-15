@@ -1,0 +1,208 @@
+//! What a fuzz run keeps of each tick: its digest part by part, what reached it from outside,
+//! the rows each table committed, the ground as the chunk store holds it, and the events the
+//! explorers noted before it. Runs that follow it, a replay or a fresh start after a crash, are
+//! held to it.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const lightning_rod = @import("lightning_rod");
+const Simulation = @import("server.zig").Simulation;
+const Digests = lightning_rod.Digests;
+const records = lightning_rod.records;
+const storage = lightning_rod.storage;
+const Keeper = records.Keeper;
+
+/// What the fuzzer does with each seed.
+pub const Mode = enum {
+    /// A straight run, then its replay from the first tick in a fresh simulation.
+    replay,
+    /// A straight run, then a crash after each tick it chose: the first and last, some at random,
+    /// and those with something under way.
+    crash,
+    /// A short straight run, then a crash after every tick of it.
+    sweep,
+};
+
+/// What an explorer did before a tick, for a seed whose runs part to be followed by hand: the
+/// explorer's name and a word of its own, both kept for as long as the program runs.
+pub const Event = struct { tick: u64, explorer: []const u8, what: []const u8 };
+
+/// Why the straight run chose to crash after a tick: chosen so, or something was under way across
+/// it, as the simulation's own substrates count it.
+pub const Why = enum { random, first, last, sweep, players, columns, removed, scheduled, block_events, moving, processing };
+pub const Crash = struct { tick: u64, why: Why };
+
+/// A table as a store opened again finds it: its space by name, and where in it its root is kept
+/// if it shares one.
+pub const TableName = struct {
+    space: []const u8,
+    directory: ?storage.PageId,
+    offset: u16,
+
+    /// The chunk store's tables but its block entities, at 48 in its directory: generated terrain,
+    /// the edits kept apart from it, and the revisions their writes chain into. When terrain
+    /// arrives and when edits merge into it go by terrain's timing, so these are held to the
+    /// straight run's as the ground reads them, not row by row.
+    fn terrainTimed(self: TableName) bool {
+        return std.mem.eql(u8, self.space, "lightning_rod:chunks") and self.directory != null and self.offset != 48;
+    }
+};
+
+/// The sections events land in and explosions reach, around the ground: columns -3 to 3 each way,
+/// sections 3 to 5. Each hashed decoded as the chunk store holds it, none where terrain has not
+/// made it yet, which only terrain's timing decides. Whether an edit is merged into the generated
+/// terrain or kept apart, which also goes by timing, reads the same.
+pub const ground_columns = 7;
+pub const ground_sections = 3;
+pub const Ground = [ground_columns * ground_columns * ground_sections]?u64;
+
+/// One seed's run: each tick's digest, part by part as the simulation registered them, and the
+/// events before each tick, both by tick, the first tick being 1.
+pub const Tape = struct {
+    allocator: std.mem.Allocator,
+    seed: u64,
+    /// The parts' names, which the plugins keep for as long as the program runs.
+    names: [Digests.parts_max][]const u8 = undefined,
+    count: usize = 0,
+    digests: std.ArrayList(Digests.Snapshot) = .empty,
+    events: std.ArrayList(Event) = .empty,
+    /// What reached each tick from outside the simulation, as the tick recorded it, and how many
+    /// ticks of them a replay has taken.
+    inputs: std.ArrayList([]u8) = .empty,
+    replayed: usize = 0,
+    /// The ticks a crash is tried after.
+    crashes: std.ArrayList(Crash) = .empty,
+    /// Each tick's rows as committed: every table's hash by its number, none for one never written.
+    rows: std.ArrayList([]?u64) = .empty,
+    tables: std.ArrayList(TableName) = .empty,
+    /// Each tick's ground as the chunk store holds it.
+    grounds: std.ArrayList(Ground) = .empty,
+
+    pub fn deinit(self: *Tape) void {
+        for (self.inputs.items) |bytes| self.allocator.free(bytes);
+        self.inputs.deinit(self.allocator);
+        self.digests.deinit(self.allocator);
+        self.events.deinit(self.allocator);
+        self.crashes.deinit(self.allocator);
+        for (self.rows.items) |hashes| self.allocator.free(hashes);
+        self.rows.deinit(self.allocator);
+        for (self.tables.items) |table| self.allocator.free(table.space);
+        self.tables.deinit(self.allocator);
+        self.grounds.deinit(self.allocator);
+    }
+
+    /// A tick's record, kept for the replay.
+    pub fn keepInputs(self: *Tape, bytes: []const u8) !void {
+        try self.inputs.append(self.allocator, try self.allocator.dupe(u8, bytes));
+    }
+
+    /// The record of the next tick to replay.
+    pub fn nextInputs(self: *Tape) ![]const u8 {
+        if (self.replayed == self.inputs.items.len) return error.ReplayRanOut;
+        self.replayed += 1;
+        return self.inputs.items[self.replayed - 1];
+    }
+
+    /// The tick digest as the tick ends, every part of it.
+    pub fn record(self: *Tape, simulation: *Simulation) !void {
+        try self.digests.append(self.allocator, try self.take(simulation));
+    }
+
+    fn take(self: *Tape, simulation: *Simulation) !Digests.Snapshot {
+        const parts = simulation.digests.registered();
+        if (self.count == 0) {
+            for (parts, self.names[0..parts.len]) |part, *name| name.* = part.name;
+            self.count = parts.len;
+        }
+        if (parts.len != self.count) return error.DigestPartsChanged;
+        var snapshot: Digests.Snapshot = @splat(0);
+        try simulation.digests.take(&snapshot);
+        return snapshot;
+    }
+
+    /// Every table's rows as the tick's commit left them, once the keeper has taken it.
+    pub fn keepRows(self: *Tape, keeper: *Keeper, io: std.Io, tick: u64) !void {
+        assert(self.rows.items.len + 1 == tick);
+        var audits: [256]Keeper.Audit = undefined;
+        var found = keeper.audited(&audits);
+        while (found.tick < tick) {
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+            found = keeper.audited(&audits);
+        }
+        assert(found.tick == tick);
+        const hashes = try self.allocator.alloc(?u64, found.tables.len);
+        for (hashes, found.tables) |*hash, audit| hash.* = if (audit.begun) audit.rows_hash else null;
+        try self.rows.append(self.allocator, hashes);
+    }
+
+    /// Where each table the keeper was handed rows for is, for a store opened again.
+    pub fn keepTables(self: *Tape, keeper: *Keeper, store: *storage.Store) !void {
+        const last = self.rows.items[self.rows.items.len - 1];
+        for (0..last.len) |number| {
+            const table = keeper.tableOfNumber(number);
+            try self.tables.append(self.allocator, .{ .space = try self.allocator.dupe(u8, store.spaceName(table.space.id)), .directory = table.directory, .offset = table.root_offset });
+        }
+    }
+
+    /// Holds every table of a store opened again after a crash to its rows as the crash's tick
+    /// committed them. Whether all agreed.
+    pub fn rowsAgree(self: *Tape, store: *storage.Store, resources: *records.Resources, crash: Crash, writer: *std.Io.Writer) !bool {
+        const buffer = try self.allocator.alloc(u8, Keeper.audit_value_max);
+        defer self.allocator.free(buffer);
+        var agreed = true;
+        for (self.rows.items[crash.tick - 1], 0..) |expected, number| {
+            const hash = expected orelse continue;
+            const name = self.tables.items[number];
+            if (name.terrainTimed()) continue;
+            const space = try store.openSpace(name.space);
+            const table = if (name.directory) |directory| records.Table.rooted(space, directory, name.offset, resources) else records.Table.init(space, resources);
+            if (try Keeper.tableHash(table, buffer) == hash) continue;
+            try writer.print("fuzz seed={d}: a crash after tick {d} ({t}) recovered other rows of {s}", .{ self.seed, crash.tick, crash.why, name.space });
+            if (name.directory) |directory| try writer.print("@{d}+{d}", .{ @backingInt(directory), name.offset });
+            try writer.writeAll(" than the tick committed\n");
+            agreed = false;
+        }
+        return agreed;
+    }
+
+    /// Holds the ground a store opened again after a crash holds to the ground as the crash's tick
+    /// committed it, section by section where both have the section. Whether all agreed.
+    pub fn groundAgrees(self: *Tape, found_ground: *const Ground, crash: Crash, writer: *std.Io.Writer) !bool {
+        var agreed = true;
+        for (self.grounds.items[crash.tick - 1], found_ground, 0..) |kept, found, index| {
+            const one = kept orelse continue;
+            const two = found orelse continue;
+            if (one == two) continue;
+            try writer.print("fuzz seed={d}: a crash after tick {d} ({t}) recovered another ground section {d} than the tick committed\n", .{ self.seed, crash.tick, crash.why, index });
+            agreed = false;
+        }
+        return agreed;
+    }
+
+    pub fn note(self: *Tape, tick: u64, explorer: []const u8, what: []const u8) !void {
+        try self.events.append(self.allocator, .{ .tick = tick, .explorer = explorer, .what = what });
+    }
+
+    pub fn crashAfter(self: *Tape, tick: u64, why: Why) !void {
+        try self.crashes.append(self.allocator, .{ .tick = tick, .why = why });
+    }
+
+    /// Holds another run's tick to this run's, on every part. Where they part, says so with the
+    /// parts that differ and the events of the twenty ticks before.
+    pub fn agrees(self: *Tape, simulation: *Simulation, tick: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+        const other = try self.take(simulation);
+        const kept = &self.digests.items[tick - 1];
+        if (std.mem.eql(u64, kept[0..self.count], other[0..self.count])) return true;
+        try writer.print("fuzz seed={d}: {s} parted from the run it follows at tick {d} in", .{ self.seed, label, tick });
+        for (self.names[0..self.count], kept[0..self.count], other[0..self.count]) |name, one, two| if (one != two) try writer.print(" {s}", .{name});
+        try writer.writeAll(", after");
+        for (self.events.items) |event| if (event.tick <= tick and event.tick + 20 >= tick) try writer.print(" {s}.{s}@{d}", .{ event.explorer, event.what, event.tick });
+        try writer.writeAll("\n");
+        return false;
+    }
+};
+
+/// True `percent` times in a hundred.
+pub fn chance(r: std.Random, percent: f64) bool {
+    return r.float(f64) * 100 < percent;
+}

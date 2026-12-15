@@ -1,0 +1,10 @@
+.{
+    .name = .animals_fuzz,
+    .version = "0.1.0",
+    .fingerprint = 0x48bb884870ad269,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .simulation_fuzz = .{ .path = "../../../fuzz/simulation" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "fuzzer.zon", "animals.zig" },
+}

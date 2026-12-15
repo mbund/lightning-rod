@@ -1,0 +1,359 @@
+//! A server as the bench and the fuzzer run one: its store in a directory, its sessions, its
+//! simulation and the threads beside it, and the tick each of them advances it by.
+
+const std = @import("std");
+const lightning_rod = @import("lightning_rod");
+const vanilla = @import("vanilla");
+const Chunks = @import("chunks").Chunks;
+const Inventories = @import("inventories").Inventories;
+const Players = @import("players").players.Players;
+const Visibility = @import("replication").visibility.Visibility;
+const sessions = @import("sessions");
+const network = @import("networking");
+const protocols = @import("protocols");
+const tps = @import("tps");
+const game_data = @import("game_data");
+const entities = @import("entities");
+const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
+const Streaming = @import("terrain").streaming.Streaming;
+const Terrain = @import("terrain").terrain.Terrain;
+const ThreadedTerrain = @import("terrain").terrain.ThreadedTerrain;
+const Generation = @import("terrain").generation.Generation;
+const Tape = @import("tape.zig").Tape;
+
+/// With --stream, the terrain work a server does beside the simulation, done on the same thread
+/// after each tick, so players' streams open and entities reach them, the same every run.
+pub var streamed: ?*Terrain = null;
+/// The fuzz runner's: the terrain work on a thread of its own, as a server runs it, so what reaches
+/// each tick from it comes when it comes.
+pub var threaded: ?*ThreadedTerrain = null;
+/// The fuzz runner's: the run whose ticks record their inputs, and the run that replays them.
+pub var recording: ?*Tape = null;
+pub var replaying: ?*Tape = null;
+
+/// Whether each tick holds tracking to the rule, as `--check-tracking` asks.
+pub var checking_tracking = false;
+
+/// Each player's stream of packets so far, hashed, when digests are asked: what clients receive,
+/// however replication groups its sends.
+pub var wire_streams: []u64 = &.{};
+/// Bytes every client got over the measured ticks, every packet's, for runs to be held to.
+pub var measured_bytes: u64 = 0;
+pub var measuring = false;
+/// boss_bar in 1.21.8, the release the check builds: other releases hash it too.
+const boss_bar_id: ?u8 = if (protocols.implementations[0].protocol_number == 772) 9 else null;
+
+pub const Mode = enum { idle, moving, one_moving, spread, hidden, boundary };
+pub const Protocol = protocols.implementations[0].Protocol;
+pub const Sink = struct {
+    pub fn notify(_: *Sink, _: std.Io) void {}
+    pub fn queueReceive(_: *Sink, _: std.Io, _: network.Handle, _: []u8) network.QueueError!void {
+        unreachable;
+    }
+    pub fn queueSend(_: *Sink, _: std.Io, _: network.Handle, _: []const std.posix.iovec_const) network.QueueError!void {
+        unreachable;
+    }
+    pub fn close(_: *Sink, _: std.Io, _: network.Handle, _: network.CloseReason) void {
+        unreachable;
+    }
+    pub fn releaseConnection(_: *Sink, _: std.Io, _: network.Handle) void {
+        unreachable;
+    }
+    pub fn submit(_: *Sink, _: std.Io) !void {
+        unreachable;
+    }
+    pub fn poll(_: *Sink, _: std.Io, _: ?std.Io.Timeout, _: []network.Event) !usize {
+        unreachable;
+    }
+};
+
+const Policy = struct {
+    pub const id = "benchmark:visibility";
+    pub const Configuration = struct {};
+    pub const Dependencies = struct { visibility: *Visibility };
+    layer: Visibility.Layer,
+    pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Policy {
+        const self = try allocator.create(Policy);
+        self.* = .{ .layer = try deps.visibility.createLayer() };
+        return self;
+    }
+};
+const defaults = lightning_rod.plugin.compose(.{ vanilla.plugins(), lightning_rod.plugin.configured(tps.Tps, .{}), lightning_rod.plugin.configured(Policy, .{}) });
+pub const Simulation = lightning_rod.Simulation(@TypeOf(defaults));
+
+/// What a server is opened with: the bench's options a server reads, the rest being its scenes'.
+pub const Setup = struct {
+    /// Columns players keep in view, and simulate, each way.
+    view_distance: i32 = 8,
+    simulation_distance: i32 = 8,
+    instrumentation: bool = true,
+    /// Players in survival, whom monsters attack, rather than creative.
+    survival: bool = false,
+    herd: bool = true,
+    /// Block edits mobs hold for their paths. Past them they answer early.
+    mob_edits: u32 = 16384,
+    /// After every measured tick, the kernel drops what it caches of the world's files.
+    drop_page_cache: bool = false,
+    vanilla_item_sync: bool = false,
+    /// Streams chunks to the players after each tick, as the terrain thread does.
+    stream: bool = false,
+    /// The keeper holds each row handed over to what its table stores.
+    audit: bool = false,
+    digest: bool = false,
+    /// Storage through io_uring, as servers run, rather than buffered reads.
+    uring: bool = false,
+};
+
+/// A server as the bench runs one: its store in a directory, its sessions, its simulation and the
+/// threads beside it. Opened again on the same directory after a crash, it restarts from the
+/// store's last checkpoint, as a server that stopped does.
+pub const Server = struct {
+    io: std.Io,
+    memory: lightning_rod.Memory,
+    backing: std.mem.Allocator,
+    store: lightning_rod.storage.Store,
+    /// What the store counts of what it writes, and the log that keeps rows between commits if there is one.
+    store_metrics: lightning_rod.metrics.Registry,
+    keeper: *lightning_rod.records.Keeper,
+    maintenance: lightning_rod.storage.Maintenance,
+    /// The page cache belongs to the file, so descriptors of our own can drop it.
+    cached_files: [2]?std.Io.File = .{ null, null },
+    sink: Sink = .{},
+    catalog: protocols.Default,
+    service: *sessions.Service,
+    simulation: *Simulation,
+    generation: ?*Generation = null,
+    terrain: Terrain = undefined,
+    terrain_thread: ThreadedTerrain = undefined,
+    handles: []sessions.Handle,
+    buffers: [2][][64]u8,
+    payloads: [2][][1][]const u8,
+
+    pub const Start = enum { fresh, restart };
+
+    /// Startup, in place: fresh, the players are placed as the scene has them, and restarted, the
+    /// checkpoint has them.
+    pub fn open(self: *Server, allocator: std.mem.Allocator, io: std.Io, options: Setup, count: usize, mode: Mode, path: []const u8, start: Start, fuzzed: bool) !void {
+        self.io = io;
+        self.memory = lightning_rod.Memory.init(allocator, io);
+        errdefer self.memory.deinit();
+        self.cached_files = .{ null, null };
+        self.sink = .{};
+        self.generation = null;
+        const backing = self.memory.allocator("tick-bench");
+        self.backing = backing;
+        self.store_metrics = try .init(backing, io, .{ .capacity = 64 });
+        self.store = try lightning_rod.storage.Store.init(backing, io, .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics });
+        errdefer self.store.deinit();
+        // Rows go through the log, committed every tick, as a server keeps them.
+        self.keeper = try lightning_rod.records.Keeper.open(backing, io, &self.store, .{ .metrics = &self.store_metrics, .audit = options.audit });
+        self.maintenance = .{ .store = &self.store };
+        errdefer self.keeper.close();
+        errdefer for (self.cached_files) |file| if (file) |open_file| open_file.close(io);
+        if (options.drop_page_cache) for (&self.cached_files, [_][]const u8{ "", ".wal" }) |*file, suffix| {
+            const name = try std.fmt.allocPrint(backing, "{s}{s}", .{ path, suffix });
+            file.* = try std.Io.Dir.cwd().openFile(io, name, .{});
+        };
+        self.catalog = try protocols.Default.init(backing);
+        errdefer self.catalog.deinit(backing);
+        const selected = &self.catalog.values;
+        const maximum = @max(32, count);
+        self.service = try sessions.Service.init(backing, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .page_bytes = 65536, .protocols = selected });
+        errdefer self.service.deinit();
+        const plugins = lightning_rod.plugin.compose(.{
+            lightning_rod.plugin.replace(vanilla.plugins(), .{
+                lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),
+                lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
+                // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128 of
+                // them, so past about a hundred the default runs out and their columns never tick.
+                lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = @max(256 * 1024 * 1024, maximum * 441 * 6 * 1024), .blocks_of = game_data.registry.block_state_to_block }),
+                lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(maximum)),
+                lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
+                lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),
+                lightning_rod.plugin.configured(vanilla.ItemTick, .{ .vanilla_sync = options.vanilla_item_sync }),
+                lightning_rod.plugin.configured(Inventories, .{ .cache_items = 10, .format = vanilla.item_data.format }),
+                lightning_rod.plugin.configured(sessions.World, .{ .endpoint = self.service }),
+                lightning_rod.plugin.configured(vanilla.RecipeBook, .{ .packet_bytes = self.service.config.page_bytes }),
+            }),
+            lightning_rod.plugin.configured(tps.Tps, .{}),
+            lightning_rod.plugin.configured(Policy, .{}),
+        });
+        self.simulation = try Simulation.init(backing, io, &self.store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, self.service, sessions.Service.beginRecorded, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify });
+        errdefer self.simulation.deinit(backing);
+        errdefer self.simulation.abandon(deadline(io)) catch {};
+        try self.simulation.initialize(plugins, .{ .metrics = &self.simulation.metrics });
+        const simulation = self.simulation;
+        const players = simulation.get(Players);
+        const player_states = simulation.get(vanilla.PlayerStates);
+        const spawn_world = try players.spawnWorld();
+        self.handles = try backing.alloc(sessions.Handle, count);
+        self.buffers = .{ try backing.alloc([64]u8, count), try backing.alloc([64]u8, count) };
+        self.payloads = .{ try backing.alloc([1][]const u8, count), try backing.alloc([1][]const u8, count) };
+        for (players.records[0..count], 0..) |*player, index| {
+            self.handles[index] = .{ .index = @intCast(index), .generation = 1 };
+            if (start == .fresh) {
+                player.* = .{ .handle = self.handles[index], .uuid = index + 1, .name_len = 1, .protocol = selected[0].number, .world = spawn_world, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = if (mode == .spread) @as(f64, @floatFromInt(index * 512)) + 8 else 8, .y = 65, .z = 8 } };
+                player_states.records[index] = .{ .uuid = player.uuid, .gamemode = if (options.survival) .survival else .creative };
+                player.name[0] = 'p';
+            }
+            for (0..2) |phase| {
+                const packet = try Protocol.play.toServer.write(&self.buffers[phase][index]).move_player_pos_rot();
+                const x = try packet.x(player.position.x + @as(f64, @floatFromInt(phase)) * 0.125);
+                const y = try x.y(player.position.y);
+                const z = try y.z(player.position.z);
+                const yaw = try z.yRot(@as(f32, @floatFromInt(phase)) * 5);
+                const pitch = try yaw.xRot(0);
+                self.payloads[phase][index][0] = (try pitch.value(.{ .onGround = true, .horizontalCollision = false })).finish();
+            }
+        }
+        if (start == .fresh) try players.rebuildIndexes();
+        const visibility = simulation.get(Visibility);
+        const layer = simulation.get(Policy).layer;
+        if (mode == .hidden) try layer.updateMany(&.{.{ .subjects = self.handles[0..count], .channels = &.{visibility.player_entity}, .excluded = true }});
+        // Streaming asks for chunks the tick never reads, which only a worker generates, as the
+        // server's do.
+        if (options.stream) self.generation = try Generation.init(backing, io, simulation.get(Chunks).generation, 1);
+        errdefer if (self.generation) |worker| worker.deinit();
+        if (self.generation) |worker| try worker.start();
+        errdefer if (self.generation) |worker| worker.stop();
+        try self.maintenance.start();
+        try self.keeper.start();
+        self.memory.seal();
+        self.terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = io };
+        self.terrain_thread = .{ .terrain = self.terrain, .io = io };
+        if (options.stream and fuzzed) {
+            try self.terrain_thread.start();
+            threaded = &self.terrain_thread;
+        } else if (options.stream) {
+            self.terrain.start();
+            streamed = &self.terrain;
+        }
+    }
+
+    /// Terrain first, which reads through the keeper. Crashed, the keeper leaves the files as a
+    /// crash would, committing nothing more.
+    pub fn stopThreads(self: *Server, crashed: bool) void {
+        if (threaded != null) {
+            threaded = null;
+            self.terrain_thread.stop();
+        } else if (streamed != null) {
+            streamed = null;
+            self.terrain.stop();
+        }
+        if (self.generation) |worker| worker.stop();
+        if (crashed) self.keeper.abandon() else self.keeper.stop();
+        self.maintenance.stop();
+    }
+
+    pub fn release(self: *Server) void {
+        self.simulation.deinit(self.backing);
+        if (self.generation) |worker| worker.deinit();
+        self.service.deinit();
+        self.catalog.deinit(self.backing);
+        for (self.cached_files) |file| if (file) |open_file| open_file.close(self.io);
+        self.keeper.close();
+        self.store.deinit();
+        self.memory.deinit();
+    }
+
+    /// Stops as a server does, checkpointing on the way out.
+    pub fn close(self: *Server) void {
+        self.stopThreads(false);
+        self.simulation.close(deadline(self.io)) catch @panic("benchmark shutdown failed");
+        self.release();
+    }
+
+    /// Stops as a crash would: nothing more is committed, and what the store holds past its last
+    /// commit of its pages is in the log alone.
+    pub fn crash(self: *Server) void {
+        self.stopThreads(true);
+        self.simulation.abandon(deadline(self.io)) catch @panic("benchmark crash failed");
+        self.release();
+    }
+};
+
+pub fn deadline(io: std.Io) std.Io.Clock.Timestamp {
+    return .{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + 5 * std.time.ns_per_s } };
+}
+
+/// A packet's id, its first varint: 255 for one too short to have it.
+pub fn packetId(bytes: []const u8) u8 {
+    var at: usize = 0;
+    const id = varint(bytes, &at) orelse return 255;
+    return @intCast(@min(id, 255));
+}
+
+fn varint(bytes: []const u8, at: *usize) ?u32 {
+    var value: u32 = 0;
+    var shift: u5 = 0;
+    while (at.* < bytes.len) {
+        const byte = bytes[at.*];
+        at.* += 1;
+        value |= @as(u32, byte & 0x7f) << shift;
+        if (byte & 0x80 == 0) return value;
+        if (shift == 28) return null;
+        shift += 7;
+    }
+    return null;
+}
+
+pub fn wireDigest() u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(std.mem.sliceAsBytes(wire_streams));
+    return hasher.final();
+}
+
+pub fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const sessions.Handle, payloads: []const [1][]const u8, mode: Mode, packets: *u64, recipients: *u64, tick_time: *u64) !void {
+    for (handles) |handle| {
+        service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active, .release);
+        // A replayed tick takes its input from the record, nothing from the connections.
+        if (replaying == null and mode != .idle and mode != .boundary and (mode != .one_moving or handle.index == 0)) {
+            service.releases[handle.index].store(0, .release);
+            if (!service.push(.{ .input = .{ .handle = handle, .protocol = protocols.implementations[0].protocol_number, .packets = .{ .packets = &payloads[handle.index] } } })) return error.BenchmarkInputFull;
+        }
+    }
+    return tickOnce(simulation, service, handles, mode, packets, recipients, tick_time);
+}
+
+/// A tick, its inputs pushed: run live and recorded, or replayed from the record, then what it sent
+/// taken by its clients.
+pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []const sessions.Handle, mode: Mode, packets: *u64, recipients: *u64, tick_time: *u64) !void {
+    // As a server does: a bound nearly reached stops it before the next tick.
+    if (simulation.stopReason()) |reason| return reason;
+    const tick_started = std.Io.Clock.now(.awake, simulation.io).nanoseconds;
+    const timer = simulation.server_tick.start();
+    if (mode == .boundary) {
+        service.beginTick();
+        service.endTick(true);
+        service.flush();
+    } else if (replaying) |source| {
+        try simulation.replay(try source.nextInputs());
+    } else {
+        try simulation.tick(.{ .milliseconds = 0 });
+        if (recording) |target| try target.keepInputs(simulation.inputs.record());
+    }
+    if (checking_tracking) try simulation.get(vanilla.Tracking).check();
+    if (streamed) |terrain| try terrain.poll();
+    if (threaded) |terrain| try terrain.check();
+    timer.end();
+    tick_time.* += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - tick_started);
+    var batch = service.outputBatch();
+    while (batch.next()) |packet| {
+        // Its clients take each batch of chunks as it comes.
+        if (streamed) |terrain| terrain.streaming.clientsTook(packet) else if (threaded) |terrain| terrain.terrain.streaming.clientsTook(packet);
+        // Packet by packet, as each recipient's client gets them, however they were packed.
+        var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
+        while (pieces.next()) |bytes| {
+            packets.* += 1;
+            if (measuring) measured_bytes += bytes.len * packet.recipients.len;
+            recipients.* += packet.recipients.len;
+            if (wire_streams.len != 0) {
+                // The bench's boss bar shows its tick times, which no two runs share.
+                if (packetId(bytes) == boss_bar_id) continue;
+                var each = packet.recipients.iterator();
+                while (each.next()) |handle| wire_streams[handle.index] = std.hash.Wyhash.hash(wire_streams[handle.index], bytes);
+            }
+        }
+    }
+    for (handles) |handle| _ = service.releases[handle.index].swap(0, .acq_rel);
+}

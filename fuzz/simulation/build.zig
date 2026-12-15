@@ -1,0 +1,143 @@
+//! The simulation fuzz library: the harness module, its program, and the build API packages use.
+//! A package's fuzzer is its own package, next to the code it explores: a build.zig calling
+//! addFuzzer with its explorer, and a fuzzer.zon beside it, by which the suite finds it.
+
+const std = @import("std");
+const protocols_build = @import("protocols");
+
+pub const Options = struct {
+    /// The fuzzer's name: its program is NAME-fuzzer.
+    name: []const u8,
+    /// The package's explorer: a file declaring `pub fn create() ?simulation_fuzz.Explorer`.
+    explorer: std.Build.LazyPath,
+    /// This package's name in the fuzzer's build.zig.zon.
+    dependency: []const u8 = "simulation_fuzz",
+};
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const verify = b.option(bool, "verify", "Check every still path against its full tick, as Debug does") orelse false;
+    const vanilla = b.dependency("vanilla", .{ .target = target, .optimize = optimize }).module("lightning_rod_vanilla_1_21_6");
+    const protocols = protocols_build.select(b, target, optimize, protocols_build.option(b));
+    b.dependency("minecraft_packets", .{ .target = target, .optimize = optimize }).module("minecraft_packets").addImport("protocols", protocols);
+    const sessions = b.dependency("sessions", .{ .target = target, .optimize = optimize }).module("sessions");
+    // The checks of the simulation against itself, in any mode: the entities every package shares
+    // take these options in place of their own.
+    const entities = vanilla.import_table.get("entities").?;
+    if (verify) {
+        const options = b.addOptions();
+        options.addOption(bool, "verify", true);
+        entities.addImport("verify_options", options.createModule());
+    }
+    const lightning_rod = b.dependency("lightning_rod", .{ .target = target, .optimize = optimize });
+    _ = b.addModule("simulation_fuzz", .{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "chunks", .module = b.dependency("chunks", .{ .target = target, .optimize = optimize }).module("chunks") },
+            .{ .name = "inventories", .module = b.dependency("inventories", .{ .target = target, .optimize = optimize }).module("inventories") },
+            .{ .name = "players", .module = b.dependency("players", .{ .target = target, .optimize = optimize }).module("players") },
+            .{ .name = "replication", .module = b.dependency("replication", .{ .target = target, .optimize = optimize }).module("replication") },
+            .{ .name = "lightning_rod", .module = lightning_rod.module("lightning_rod") },
+            .{ .name = "vanilla", .module = vanilla },
+            .{ .name = "game_data", .module = vanilla.import_table.get("game_data").? },
+            .{ .name = "entities", .module = entities },
+            .{ .name = "terrain", .module = vanilla.import_table.get("terrain").? },
+            .{ .name = "sessions", .module = sessions },
+            .{ .name = "networking", .module = sessions.import_table.get("networking").? },
+            .{ .name = "protocols", .module = protocols },
+            .{ .name = "tps", .module = b.dependency("tps", .{ .target = target, .optimize = optimize }).module("tps") },
+        },
+    });
+    b.addNamedLazyPath("runtime", lightning_rod.namedLazyPath("runtime"));
+    if (b.dep_prefix.len != 0) return;
+    // Standalone, this package's own fuzzer, the registry explorer alone, and the suite.
+    program(b, b, "registry", b.path("src/no_explorer.zig"));
+    suite(b);
+}
+
+/// A package's fuzzer: the registry explorer and the package's own, with every check.
+pub fn addFuzzer(b: *std.Build, options: Options) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const verify = b.option(bool, "verify", "Check every still path against its full tick, as Debug does") orelse false;
+    const releases = b.option([]const u8, "releases", "Comma-separated protocol releases, every supported one by default") orelse "";
+    const library = b.dependency(options.dependency, .{ .target = target, .optimize = optimize, .verify = verify, .releases = releases });
+    program(b, library.builder, options.name, options.explorer);
+}
+
+/// The program, and its steps: fuzz runs the seeds asked for, as often as asked.
+fn program(b: *std.Build, library: *std.Build, name: []const u8, explorer: std.Build.LazyPath) void {
+    const fuzz = library.modules.get("simulation_fuzz").?;
+    const executable = b.addExecutable(.{
+        .name = b.fmt("{s}-fuzzer", .{name}),
+        .root_module = b.createModule(.{
+            .root_source_file = library.path("src/fuzzer.zig"),
+            .target = fuzz.resolved_target,
+            .optimize = fuzz.optimize,
+            .imports = &.{
+                .{ .name = "simulation_fuzz", .module = fuzz },
+                .{ .name = "explorer", .module = b.createModule(.{
+                    .root_source_file = explorer,
+                    .target = fuzz.resolved_target,
+                    .optimize = fuzz.optimize,
+                    .imports = &.{.{ .name = "simulation_fuzz", .module = fuzz }},
+                }) },
+            },
+        }),
+    });
+    executable.root_module.addObjectFile(library.named_lazy_paths.get("runtime").?);
+    b.installArtifact(executable);
+    const seeds = b.option([]const u8, "seeds", "Seeds the fuzz step runs, as first-last") orelse "1-4";
+    const mode = b.option([]const u8, "mode", "replay: the straight run replayed from its start, crash: crashed after chosen ticks, sweep: after every tick of a short run") orelse "crash";
+    const ticks = b.option([]const u8, "ticks", "Ticks of events after the warm ticks") orelse "200";
+    const run = b.addRunArtifact(executable);
+    run.addArgs(&.{ b.fmt("--seeds={s}", .{seeds}), b.fmt("--mode={s}", .{mode}), b.fmt("--ticks={s}", .{ticks}) });
+    run.has_side_effects = true;
+    b.step("fuzz", "Run the fuzzer's seeds, every run held to the straight one").dependOn(&run.step);
+}
+
+/// Every fuzzer of the repository, found by its fuzzer.zon, each run one after another through
+/// its own build with the seeds, mode and ticks given here.
+fn suite(b: *std.Build) void {
+    const step = b.step("fuzzers", "Run every package's fuzzer, one after another");
+    const root = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, b.root.joinString(b.allocator, "../..") catch @panic("OOM"), b.allocator) catch @panic("repository root");
+    var directory = std.Io.Dir.cwd().openDir(b.graph.io, root, .{ .iterate = true }) catch @panic("repository root");
+    defer directory.close(b.graph.io);
+    var walker = directory.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    var found: std.ArrayList([]const u8) = .empty;
+    while (walker.next(b.graph.io) catch @panic("walking the repository")) |entry| {
+        // A fuzzer is a package next to the code it explores, three levels down at most.
+        const deep = std.mem.count(u8, entry.path, std.fs.path.sep_str) >= 3;
+        if (entry.kind == .directory and (deep or entry.basename[0] == '.' or std.mem.eql(u8, entry.basename, "zig-pkg") or std.mem.eql(u8, entry.basename, "zig-out"))) {
+            walker.leave(b.graph.io);
+            continue;
+        }
+        if (entry.kind != .file or !std.mem.eql(u8, entry.basename, "fuzzer.zon")) continue;
+        found.append(b.allocator, b.pathJoin(&.{ root, std.fs.path.dirname(entry.path) orelse "." })) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, found.items, {}, struct {
+        fn less(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.less);
+    var arguments: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "seeds", "mode", "ticks", "optimize" }) |name| {
+        const value = b.option([]const u8, b.fmt("suite-{s}", .{name}), b.fmt("The {s} each fuzzer of the suite runs with", .{name})) orelse continue;
+        arguments.append(b.allocator, b.fmt("-D{s}={s}", .{ name, value })) catch @panic("OOM");
+    }
+    var previous: ?*std.Build.Step = null;
+    for (found.items) |path| {
+        const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "fuzz", "-Dverify" });
+        run.setName(b.fmt("fuzz {s}", .{path}));
+        run.setCwd(.{ .cwd_relative = path });
+        run.addArgs(arguments.items);
+        run.has_side_effects = true;
+        if (previous) |before| run.step.dependOn(before);
+        previous = &run.step;
+        step.dependOn(&run.step);
+    }
+}
