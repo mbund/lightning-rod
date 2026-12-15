@@ -26,6 +26,11 @@ pub const Loaded = struct {
     /// By section, its biome cells by (y * 4 + z) * 4 + x, none for one kept without them.
     biomes: []const ?[encoding.biome_cells]u16,
     slot: u8,
+    /// Where it came in the order columns were asked for, the first one asked being 1.
+    order: u64,
+    /// Its blocks and biomes hashed, where the loader is asked to, else zero: what a replay checks
+    /// it took the same column as the tick it replays.
+    version: u64,
 };
 
 const Slot = struct {
@@ -38,6 +43,7 @@ const Slot = struct {
     distance: u32 = 0,
     sections: [sections_max]Packed = undefined,
     biomes: [sections_max]?[encoding.biome_cells]u16 = undefined,
+    version: u64 = 0,
     spaces: *[sections_max]Packed.Space,
 };
 
@@ -48,6 +54,8 @@ pub const Loader = struct {
     slots: []Slot,
     asked: u64 = 0,
     failure: ?anyerror = null,
+    /// Whether each column is hashed as the terrain thread prepares it. Startup only.
+    versions: bool = false,
     /// The terrain thread's, for one section at a time.
     states: [sections_module.cells]u16 = undefined,
     packer: sections_module.Packer = .{},
@@ -92,10 +100,26 @@ pub const Loader = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.failure) |err| return err;
-        const at = self.first(.ready) orelse return null;
+        return self.takeAt(self.first(.ready) orelse return null);
+    }
+
+    /// The column that was asked for at `order`, once it arrived: as a replay takes what the tick it
+    /// replays took.
+    pub fn takeOrder(self: *Loader, order: u64) !?Loaded {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.failure) |err| return err;
+        for (self.slots, 0..) |slot, at| if (slot.order == order and slot.state != .free) {
+            if (slot.state != .ready) return null;
+            return self.takeAt(at);
+        };
+        return error.ReplayDiverged;
+    }
+
+    fn takeAt(self: *Loader, at: usize) Loaded {
         const slot = &self.slots[at];
         slot.state = .taken;
-        return .{ .column = slot.column, .sections = slot.sections[0..slot.column.count], .biomes = slot.biomes[0..slot.column.count], .slot = @intCast(at) };
+        return .{ .column = slot.column, .sections = slot.sections[0..slot.column.count], .biomes = slot.biomes[0..slot.column.count], .slot = @intCast(at), .order = slot.order, .version = slot.version };
     }
 
     pub fn release(self: *Loader, loaded: Loaded) void {
@@ -155,7 +179,22 @@ pub const Loader = struct {
                 break :cells cells;
             } else null;
         }
+        slot.version = if (self.versions) hash(leases[0..count], slot.biomes[0..count]) else 0;
         return true;
+    }
+
+    /// A column's states and biomes, however its sections are stored.
+    fn hash(leases: []const chunks.Lease, biomes: []const ?[encoding.biome_cells]u16) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        for (leases, biomes) |lease, cells| {
+            const view = lease.view();
+            for (0..sections_module.cells / 16) |row| {
+                const states = view.row(@intCast(row));
+                hasher.update(std.mem.asBytes(&states));
+            }
+            if (cells) |found| hasher.update(std.mem.asBytes(&found)) else hasher.update(&.{0});
+        }
+        return hasher.final();
     }
 
     /// A stored section as the tick keeps it. A stored palette of up to 256 states is the table's

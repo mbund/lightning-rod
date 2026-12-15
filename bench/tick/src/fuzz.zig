@@ -1,8 +1,9 @@
-//! Seeded random events thrown at the ground around a player, so two runs of one seed can be
-//! held to each other tick by tick: blocks set and taken under and beside what lies still,
+//! Seeded random events thrown at the ground around a player, so a run and its replay can be held
+//! to each other tick by tick: blocks set and taken under and beside what lies still,
 //! items, orbs, arrows and tridents, boats, sand, TNT, animals, their young growing up and their
 //! breeding, the player walking off and back, checkpoints and restarts. What comes next is drawn
-//! from the seed alone, never from the world, so both runs meet the same events.
+//! from the seed alone, never from the world, so the replay meets the same events, and takes what
+//! reached each tick from outside from the first run's records.
 
 const std = @import("std");
 const vanilla = @import("vanilla");
@@ -144,8 +145,9 @@ pub const Fuzz = struct {
             };
         }
         if (chance(r, 0.4)) {
-            // Every plugin's, which with verification on asserts the tick digest is as it was.
-            try simulation.checkpointNow();
+            // Every plugin's as the next tick ends, which with verification on asserts the tick digest
+            // is as it was. Its record keeps it, so a replay checkpoints where this run did.
+            simulation.requestCheckpoint();
             try run.note(tick, .checkpoint);
         }
         if (chance(r, 0.2)) {
@@ -200,10 +202,28 @@ pub const Run = struct {
     count: usize = 0,
     digests: std.ArrayList(Digests.Snapshot) = .empty,
     events: std.ArrayList(Event) = .empty,
+    /// What reached each tick from outside the simulation, as the tick recorded it, and how many
+    /// ticks of them a replay has taken.
+    inputs: std.ArrayList([]u8) = .empty,
+    replayed: usize = 0,
 
     pub fn deinit(self: *Run) void {
+        for (self.inputs.items) |bytes| self.allocator.free(bytes);
+        self.inputs.deinit(self.allocator);
         self.digests.deinit(self.allocator);
         self.events.deinit(self.allocator);
+    }
+
+    /// A tick's record, kept for the replay.
+    pub fn keepInputs(self: *Run, bytes: []const u8) !void {
+        try self.inputs.append(self.allocator, try self.allocator.dupe(u8, bytes));
+    }
+
+    /// The record of the next tick to replay.
+    pub fn nextInputs(self: *Run) ![]const u8 {
+        if (self.replayed == self.inputs.items.len) return error.ReplayRanOut;
+        self.replayed += 1;
+        return self.inputs.items[self.replayed - 1];
     }
 
     /// The tick digest as the tick ends, every part of it.
@@ -224,8 +244,8 @@ pub const Run = struct {
     }
 };
 
-/// Holds two runs of one seed to each other, tick by tick, on the whole tick digest. Where they
-/// part, the tick is written with the parts that differ and the events of the twenty ticks before it.
+/// Holds a run and its replay to each other, tick by tick, on every part of the tick digest. Where
+/// they part, the tick is written with the parts that differ and the events of the twenty ticks before it.
 pub fn agree(first: *const Run, second: *const Run, writer: *std.Io.Writer) !bool {
     if (first.digests.items.len != second.digests.items.len) return error.RunsDifferInLength;
     if (first.count != second.count) return error.RunsDifferInParts;
@@ -239,7 +259,7 @@ pub fn agree(first: *const Run, second: *const Run, writer: *std.Io.Writer) !boo
         try writer.writeAll("\n");
         return false;
     }
-    try writer.print("fuzz seed={d}: {d} ticks, both runs agree on {d} parts\n", .{ first.seed, first.digests.items.len, first.count });
+    try writer.print("fuzz seed={d}: {d} ticks, the replay agrees on {d} parts\n", .{ first.seed, first.digests.items.len, first.count });
     return true;
 }
 

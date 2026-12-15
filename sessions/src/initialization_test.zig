@@ -8,6 +8,7 @@ const router_module = @import("router.zig");
 const framing = @import("framing.zig");
 const metrics = @import("metrics");
 const system = @import("system");
+const Inputs = @import("lightning_rod").Inputs;
 
 const Endpoint = struct {
     pub const versions = .{};
@@ -96,6 +97,57 @@ test "framed input retains packet boundaries and releases deferred loans on an a
     endpoint.discardInputs();
     try std.testing.expectEqual(@as(u32, 0), endpoint.releases[0].load(.acquire));
 }
+test "a tick's session events replay from its record to the same events" {
+    var hooks: Hooks = .{};
+    const live = try createEndpoint(std.testing.allocator, &hooks);
+    defer live.deinit();
+    const again = try createEndpoint(std.testing.allocator, &hooks);
+    defer again.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var inputs: Inputs = .{};
+    inputs.reserveSession(live.recordBytes());
+    try inputs.allocate(arena.allocator(), std.testing.io);
+
+    const framed = [_]u8{ 2, 'a', 'b', 1, 'c' };
+    const handle: network.Handle = .{ .index = 1, .generation = 3 };
+    try std.testing.expect(live.push(.{ .input = .{ .handle = handle, .protocol = 1, .packets = .{ .framed = &framed } } }));
+    // A player who joined, with the profile the game reads of them, and is ready.
+    const joined: network.Handle = .{ .index = 0, .generation = 2 };
+    live.profiles[0] = .{ .view_distance = 9 };
+    try live.profiles[0].setTextures("skin", "signed");
+    try std.testing.expect(live.push(.{ .joined = .{ .handle = joined, .protocol = 1, .uuid = 7, .name = @splat('p'), .name_len = 1, .cause = .login, .ready = false } }));
+    try std.testing.expect(live.push(.{ .ready = joined }));
+    inputs.begin(1, 0);
+    live.beginRecorded(&inputs);
+    // Departures come first, as the tick reads them.
+    try std.testing.expectEqual(@as(usize, 3), live.input_events.len);
+    try std.testing.expect(live.input_events[0] == .joined and live.input_events[1] == .ready and live.input_events[2] == .input);
+    try inputs.finish(false);
+    const record = try arena.allocator().dupe(u8, inputs.record());
+    live.endTick(true);
+    // Its input is let go to the connection, which the replay has none of.
+    try std.testing.expectEqual(handle.generation, live.releases[1].swap(0, .acquire));
+
+    // Nothing reached the second endpoint: the record is all its tick takes.
+    try inputs.load(record);
+    again.beginRecorded(&inputs);
+    try std.testing.expectEqual(@as(usize, 3), again.input_events.len);
+    var packets = again.input_events[2].input.packets;
+    try std.testing.expectEqual(handle, again.input_events[2].input.handle);
+    try std.testing.expectEqualSlices(u8, "ab", (try packets.next()).?);
+    try std.testing.expectEqualSlices(u8, "c", (try packets.next()).?);
+    try std.testing.expectEqual(null, try packets.next());
+    try std.testing.expectEqual(joined, again.input_events[0].joined.handle);
+    try std.testing.expectEqual(@as(u128, 7), again.input_events[0].joined.uuid);
+    try std.testing.expectEqual(joined, again.input_events[1].ready);
+    try std.testing.expectEqual(@as(u8, 9), again.profiles[0].view_distance);
+    try std.testing.expectEqualStrings("skin", again.profiles[0].textures().?.value);
+    again.endTick(true);
+    try std.testing.expectEqual(@as(usize, 0), again.pending_input_count);
+    try std.testing.expectEqual(@as(u32, 0), again.releases[1].load(.acquire));
+}
+
 fn createWorker(allocator: std.mem.Allocator, hooks: *Hooks, router: *router_module.SingleSimulation, endpoints: []const *service_module.Service) !*Worker {
     return Worker.init(allocator, transport(hooks), .{
         .connections = 2,

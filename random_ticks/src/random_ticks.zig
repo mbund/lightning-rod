@@ -143,6 +143,8 @@ pub const RandomTicks = struct {
         worlds: *Worlds,
         registry: *Registry,
         generators: *lightning_rod.Generators,
+        /// Answers come from the terrain thread when they come: each tick records how many it took.
+        inputs: *lightning_rod.Inputs,
     };
 
     const none = std.math.maxInt(u32);
@@ -234,6 +236,8 @@ pub const RandomTicks = struct {
             .answer_masks = try allocator.create([sections_max]chunks.topology.Mask),
         };
         try deps.generators.keep(id ++ ".random", .xoshiro(&self.random));
+        // A tick takes at most every answer asked for.
+        deps.inputs.reserve(config.requests);
         try deps.world_blocks.follow(.init(RandomTicks, self, blocksChanged));
         return self;
     }
@@ -385,7 +389,7 @@ pub const RandomTicks = struct {
         // Terrain counts what the store holds.
         try self.deps.world_blocks.write();
         self.followDomains();
-        self.collect();
+        try self.collect();
         // Edits since the last tick, by anyone, before the first hit.
         try self.recount();
         const start = self.tick_count * self.config.speed;
@@ -400,9 +404,31 @@ pub const RandomTicks = struct {
         self.cursor = end;
     }
 
-    /// Takes answers and asks for columns still unasked.
-    fn collect(self: *RandomTicks) void {
-        while (self.topology.take(self.answer_masks)) |answer| self.apply(answer);
+    /// Takes answers and asks for columns still unasked. Answers come in the order they were asked
+    /// for, so a replayed tick takes as many as the tick it replays did, waiting for them, and an
+    /// answer that was unavailable then is so again.
+    fn collect(self: *RandomTicks) !void {
+        const inputs = self.deps.inputs;
+        if (inputs.replaying()) {
+            while (inputs.take(.topology)) |named| {
+                const since = inputs.waitStart();
+                var answer = while (true) {
+                    if (self.topology.take(self.answer_masks)) |found| break found;
+                    self.deps.chunks.ready().set(self.deps.chunks.io);
+                    try inputs.wait(since);
+                };
+                if (answer.column.world != named.world or answer.column.x != named.x or answer.column.z != named.z) return error.ReplayDiverged;
+                if (named.sequence == 1) {
+                    answer.result = .unavailable;
+                } else if (answer.result == .unavailable) return error.ReplayDiverged;
+                // One asked for before the last edits near it may be of other blocks, and is not used.
+                if (named.version != 0 and self.used(answer) and self.version(answer) != named.version) return error.ReplayDiverged;
+                self.apply(answer);
+            }
+        } else while (self.topology.take(self.answer_masks)) |answer| {
+            inputs.note(.{ .kind = .topology, .world = answer.column.world, .x = answer.column.x, .z = answer.column.z, .sequence = @intFromBool(answer.result == .unavailable), .version = if (inputs.verify and self.used(answer)) self.version(answer) else 0 });
+            self.apply(answer);
+        }
         if (self.unasked_count == 0) return;
         var columns: [64]chunks.topology.Column = undefined;
         var begin: u32 = 0;
@@ -423,6 +449,21 @@ pub const RandomTicks = struct {
         }
         std.mem.copyForwards(u32, self.unasked[0 .. self.unasked_count - begin], self.unasked[begin..self.unasked_count]);
         self.unasked_count -= begin;
+    }
+
+    /// Whether an answer is taken as what acts in its column.
+    fn used(self: *const RandomTicks, answer: chunks.topology.Answer) bool {
+        const index = self.find(answer.column.world, answer.column.x, answer.column.z) orelse return false;
+        const state = self.column_states[index];
+        return state.asking and !state.answer_stale and answer.result == .counted;
+    }
+
+    /// An answer's counts and the masks it carries, hashed.
+    fn version(self: *const RandomTicks, answer: chunks.topology.Answer) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.sliceAsBytes(answer.counts[0..answer.column.count]));
+        hasher.update(std.mem.sliceAsBytes(self.answer_masks[0..answer.masks]));
+        return hasher.final();
     }
 
     fn apply(self: *RandomTicks, answer: chunks.topology.Answer) void {

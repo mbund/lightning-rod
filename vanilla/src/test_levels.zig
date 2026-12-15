@@ -46,6 +46,13 @@ pub fn digests(allocator: std.mem.Allocator) !*lightning_rod.Digests {
     return made;
 }
 
+/// Inputs of its own, idle as outside a simulation: nothing is recorded and a release frees at once.
+pub fn inputs(allocator: std.mem.Allocator) !*lightning_rod.Inputs {
+    const made = try allocator.create(lightning_rod.Inputs);
+    made.* = .{};
+    return made;
+}
+
 /// Generators of its own, for a plugin a test starts outside a simulation.
 pub fn generators(allocator: std.mem.Allocator) !*lightning_rod.Generators {
     const made = try allocator.create(lightning_rod.Generators);
@@ -65,7 +72,7 @@ pub fn worldBlocks(allocator: std.mem.Allocator, blocks: *Blocks, terrain: *chun
     players.records[0] = .{};
     try players.initIndexes(allocator);
     const domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = players });
-    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .blocks = &blocks.published, .digests = try digests(allocator) });
+    return WorldBlocks.init(allocator, .{ .memory = 16 * 1024 * 1024, .blocks_of = game_data.registry.block_state_to_block }, .{ .chunks = terrain, .domains = domains, .worlds = dimensions, .blocks = &blocks.published, .digests = try digests(allocator), .inputs = try inputs(allocator) });
 }
 
 /// The blocks around a column come into memory, the terrain thread's work done here.

@@ -806,8 +806,15 @@ pub const Tracking = struct {
         try self.ensureSlot(slot);
         const meta = self.metas.at(slot);
         if (meta.tracker == tracker and meta.entity == entity) return meta;
-        // A slot let go and taken by another entity: nobody has the new one yet.
-        assert(!any(self.knownWords(slot)));
+        // A slot let go and taken by another entity: nobody has the new one yet. A replay frees slots
+        // as the run it replays let them go, which may be before what reached its own clients let
+        // them: those who have the old entity are sent the new one, which a client takes in its
+        // place as it has the same id.
+        if (any(self.knownWords(slot))) {
+            assert(if (self.deps.entities.inputs) |inputs| inputs.replaying() else false);
+            @memset(self.knownWords(slot), 0);
+            @memset(self.staleWords(slot), 0);
+        }
         if (meta.work != none) {
             @memset(self.item(meta.work), 0);
             self.work_trackers.at(meta.work).* = tracker;

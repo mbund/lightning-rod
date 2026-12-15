@@ -70,14 +70,15 @@ test "hits land on tickable cells at vanilla's rate, follow edits and read count
     try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
     var digests: lightning_rod.Digests = .{};
+    var inputs: lightning_rod.Inputs = .{};
     var generators: lightning_rod.Generators = .{};
-    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog, .digests = &digests });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog, .digests = &digests, .inputs = &inputs });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
     handlers.include(tickable, 1);
     var counter: Counter = .{};
     try handlers.register(.{ .selected = tickable }, .init(Counter, &counter, Counter.run));
-    const random = try RandomTicks.init(arena.allocator(), .{}, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers, .generators = &generators });
+    const random = try RandomTicks.init(arena.allocator(), .{}, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers, .generators = &generators, .inputs = &inputs });
     try std.testing.expectError(error.RandomTicksStarted, handlers.register(.{ .selected = tickable }, .init(Counter, &counter, Counter.run)));
     terrain.attach();
     defer terrain.stop();
@@ -187,8 +188,9 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
     try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
     var digests: lightning_rod.Digests = .{};
+    var inputs: lightning_rod.Inputs = .{};
     var generators: lightning_rod.Generators = .{};
-    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog, .digests = &digests });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog, .digests = &digests, .inputs = &inputs });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
     const marker = try handlers.addSet();
@@ -196,7 +198,7 @@ test "rules that read around a cell wake only the cells an edit gives work, and 
     handlers.include(marker, 2);
     var marked: Marked = .{ .loaded = loaded };
     try handlers.register(.{ .selected = tickable, .nodes = &.{ .{ .set = marker }, .{ .offset = .{ .of = 0, .by = .{ 0, 1, 0 } } } } }, .init(Marked, &marked, Marked.run));
-    const random = try RandomTicks.init(arena.allocator(), .{ .speed = 255 }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers, .generators = &generators });
+    const random = try RandomTicks.init(arena.allocator(), .{ .speed = 255 }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers, .generators = &generators, .inputs = &inputs });
     terrain.attach();
     defer terrain.stop();
     const reader = try terrain.client(.{ .name = "test", .sections = 2 });
@@ -301,8 +303,9 @@ test "counts kept up by the rows edits reach equal counting every section again"
     try player_plugin.rebuildIndexes();
     const domains = try Domains.init(arena.allocator(), .{}, .{ .players = &player_plugin });
     var digests: lightning_rod.Digests = .{};
+    var inputs: lightning_rod.Inputs = .{};
     var generators: lightning_rod.Generators = .{};
-    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog, .digests = &digests });
+    const loaded = try WorldBlocks.init(arena.allocator(), .{ .memory = 8 * 1024 * 1024, .loads = 8, .blocks_of = &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 } }, .{ .chunks = terrain, .domains = domains, .worlds = catalog, .digests = &digests, .inputs = &inputs });
     const handlers = try RandomTicks.Registry.init(arena.allocator(), .{ .states = 16 });
     const tickable = try handlers.addSet();
     const marker = try handlers.addSet();
@@ -320,7 +323,7 @@ test "counts kept up by the rows edits reach equal counting every section again"
         .{ .both = .{ 0, 3 } },
         .{ .any = .{ .of = 4, .low = .{ -2, -3, -1 }, .high = .{ 1, 2, 2 } } },
     } }, .init(Quiet, &quiet, Quiet.run));
-    const random = try RandomTicks.init(arena.allocator(), .{ .speed = 3 }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers, .generators = &generators });
+    const random = try RandomTicks.init(arena.allocator(), .{ .speed = 3 }, .{ .domains = domains, .chunks = terrain, .world_blocks = loaded, .worlds = catalog, .registry = handlers, .generators = &generators, .inputs = &inputs });
     terrain.attach();
     defer terrain.stop();
     for (0..1500) |_| {

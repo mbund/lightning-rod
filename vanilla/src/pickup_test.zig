@@ -51,7 +51,7 @@ test "pickup batches preserve player priority item order and partial collection"
             const bread = try items.define("minecraft:bread");
             const stone = try items.define("minecraft:stone");
             const apple = try items.define("minecraft:apple");
-            const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = &registry, .storage = try store.openSpace("bodies"), .record_workspaces = workspaces });
+            const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = &registry, .storage = try store.openSpace("bodies"), .record_workspaces = workspaces, .inputs = try test_levels.inputs(allocator) });
             const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
             const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
             const dropped = try ItemEntities.init(allocator, io, .{}, .{

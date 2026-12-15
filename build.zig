@@ -49,7 +49,7 @@ pub fn build(b: *std.Build) void {
     }) }));
     test_step.dependOn(&tick_rate_tests.step);
     core_test_step.dependOn(&tick_rate_tests.step);
-    for ([_][]const u8{ "src/digests.zig", "src/generators.zig" }) |path| {
+    for ([_][]const u8{ "src/digests.zig", "src/generators.zig", "src/inputs.zig" }) |path| {
         const determinism_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = target,

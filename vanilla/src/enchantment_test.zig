@@ -12,7 +12,10 @@ test "transient entity IDs survive a checkpoint without storing transient entity
     try std.testing.expectEqual(first, try bodies.reserveIds(8));
     try bodies.checkpoint(bodies.deps.storage);
     try context.store.waitDurable(try context.store.commit(1));
-    const restored = try entities.Entities.init(arena.allocator(), std.testing.io, .{}, bodies.deps);
+    // A server starting again: inputs of its own.
+    var deps = bodies.deps;
+    deps.inputs = try @import("test_levels.zig").inputs(arena.allocator());
+    const restored = try entities.Entities.init(arena.allocator(), std.testing.io, .{}, deps);
     try std.testing.expectEqual(first + 8, try restored.reserveIds(2));
     try std.testing.expectEqual(@as(usize, 0), restored.directory.count());
     const before = restored.next_id;

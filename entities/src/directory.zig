@@ -141,14 +141,14 @@ pub const Directory = struct {
         self.free(slot);
     }
 
-    /// The entity leaves memory but its slot stays taken: clients still know it by the slot.
-    /// Lookups by its id miss from now on.
+    /// The entity leaves memory but its slot stays taken until it is freed: clients may still know
+    /// it by the slot. Lookups by its id miss from now on.
     pub fn retire(self: *Directory, slot: u32) void {
         const gone = self.entries.at(slot);
-        assert(gone.held and !gone.retired);
+        assert(!gone.retired);
         _ = self.ids.remove(gone.id).?;
         self.unride(slot);
-        gone.* = .{ .held = true, .retired = true };
+        gone.* = .{ .held = gone.held, .retired = true };
     }
 
     /// An entity leaving gets off what it rides. Its own riders got off first, as its kind ejects

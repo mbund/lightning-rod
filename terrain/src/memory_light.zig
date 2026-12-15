@@ -21,6 +21,7 @@ const WorldBlocks = @import("world_blocks").WorldBlocks;
 const Cursor = @import("world_blocks").Cursor;
 const Pages = chunks.section_tables.Pages;
 const system = @import("lightning_rod").system;
+const Inputs = @import("lightning_rod").Inputs;
 
 const assert = std.debug.assert;
 const Lighting = lighting_module.Lighting;
@@ -138,6 +139,10 @@ const PendingEntry = system.Sorted(Pages, u64, void).Entry;
 /// once a tile was kept since.
 const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, waiting: bool = false };
 
+/// Light a replayed tick loads, as its record names it: 0 from the terrain thread, 1 taken back, 2
+/// a world without light kept.
+const Named = struct { key: Key, sequence: u64, version: u64, row: u32 = none, loaded: bool = false };
+
 pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0 };
 
 pub const MemoryLight = struct {
@@ -206,6 +211,10 @@ pub const MemoryLight = struct {
     /// Columns the terrain thread found no frame for, a delivery batch of them at the most.
     requests: [lighting_module.Lighting.delivery_batch_max]Request = undefined,
     request_count: usize = 0,
+    /// What reaches the tick from the terrain thread is recorded, or replayed from a record.
+    inputs: *Inputs,
+    named: []Named,
+    named_count: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, owner: *Lighting, blocks: *WorldBlocks, patch_cells: usize, patch_steps: u64) !*MemoryLight {
         assert(patch_steps != 0);
@@ -236,6 +245,8 @@ pub const MemoryLight = struct {
             .scratch = try allocator.create([capacity][section_bytes]u8),
             .frame_stale = try .initEmpty(allocator, rows),
             .leaving = try allocator.alloc(Key, rows),
+            .inputs = blocks.deps.inputs,
+            .named = try allocator.alloc(Named, rows + in_flight),
             .handover = .{
                 .entries = try allocator.alloc(Handed, Handover.slots(domains.simulation.maximum_radius)),
                 .used = try allocator.alloc(bool, Handover.slots(domains.simulation.maximum_radius)),
@@ -254,6 +265,8 @@ pub const MemoryLight = struct {
         // the terrain thread can read the blocks it is stale for.
         assert(blocks.storing_hook == null);
         blocks.storing_hook = .{ .context = self, .changes = beforeChanges, .direct = beforeDirect };
+        // A tick loads at most every column starting and every answer on its way.
+        blocks.deps.inputs.reserve(rows + in_flight);
         domains.waitForLight();
         return self;
     }
@@ -352,16 +365,38 @@ pub const MemoryLight = struct {
                 asked.stale = true;
             };
         }
+        const replaying = self.inputs.replaying();
+        if (replaying) {
+            self.named_count = 0;
+            while (self.inputs.take(.light)) |named| {
+                self.named[self.named_count] = .{ .key = .{ .world = named.world, .x = named.x, .z = named.z }, .sequence = named.sequence, .version = named.version };
+                self.named_count += 1;
+            }
+        }
         const furthest: usize = @intCast(self.domains.simulation.maximum_radius + 2);
         const started = self.domains.simulation.started(.readable);
         if (started.len > 0) for (0..furthest + 1) |distance| for (started) |change| {
             if (change.distance != distance) continue;
+            const key: Key = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
             // A world without light kept is never lit here, so its columns do not wait for it.
             if (self.shapeOf(change.column.world) == null) {
-                self.domains.lightCame(change.row);
-            } else if (!self.takeBack(.{ .world = change.column.world, .x = change.column.x, .z = change.column.z }, change.row)) self.want(change.row);
+                self.came(key, change.row, 2, 0);
+            } else if (!self.takeBack(key, change.row)) self.want(change.row);
         };
         self.takeResults();
+        // A replayed tick loads the light its record names before it patches, as the tick it
+        // replays did, waiting for what the terrain thread has not brought yet.
+        if (replaying) {
+            const since = self.inputs.waitStart();
+            while (self.unloaded()) {
+                self.ask();
+                _ = self.answerRequests();
+                self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
+                self.inputs.wait(since) catch |err| std.debug.panic("a replayed tick's light never came: {t}", .{err});
+                self.takeResults();
+            }
+            for (self.named[0..self.named_count]) |named| self.domains.lightCame(named.row);
+        }
         self.settle();
         self.offer();
         self.ask();
@@ -384,6 +419,8 @@ pub const MemoryLight = struct {
         handover.used[slot] = false;
         const entry = &handover.entries[slot];
         if (entry.stale or !std.meta.eql(self.shapeOf(key.world), entry.shape)) return false;
+        // A replayed tick takes back only light its record names.
+        if (self.inputs.replaying() and self.namedAt(key) == null) return false;
         var sections: Sections = .{};
         for (0..2) |layer| for (0..entry.shape.sections()) |section| {
             const at = entry.slots[layer][section];
@@ -391,9 +428,51 @@ pub const MemoryLight = struct {
         };
         self.light.load(row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
         if (entry.dirty) self.frame_stale.set(row);
-        self.domains.lightCame(row);
+        self.came(key, row, 1, if (self.inputs.verify) version(entry.shape, &sections) else 0);
         self.counters.taken_back += 1;
         return true;
+    }
+
+    /// A column's light is loaded: live it is there at once and recorded, replayed it is checked
+    /// against the record and is there once the tick has all the record names, in its order.
+    fn came(self: *MemoryLight, key: Key, row: u32, sequence: u64, hashed: u64) void {
+        if (!self.inputs.replaying()) {
+            self.inputs.note(.{ .kind = .light, .world = key.world, .x = key.x, .z = key.z, .sequence = sequence, .version = hashed });
+            self.domains.lightCame(row);
+            return;
+        }
+        const at = self.namedAt(key) orelse std.debug.panic("a replayed tick loaded light its record does not name", .{});
+        const named = &self.named[at];
+        // Light the terrain thread solved and light taken back are the same light.
+        if ((sequence == 2) != (named.sequence == 2) or (hashed != 0 and named.version != 0 and hashed != named.version)) std.debug.panic("a replayed tick loaded other light than its record names", .{});
+        named.row = row;
+        named.loaded = true;
+    }
+
+    /// Where a replayed tick's record names a column whose light is not loaded yet.
+    fn namedAt(self: *const MemoryLight, key: Key) ?usize {
+        for (self.named[0..self.named_count], 0..) |named, at| {
+            if (!named.loaded and std.meta.eql(named.key, key)) return at;
+        }
+        return null;
+    }
+
+    fn unloaded(self: *const MemoryLight) bool {
+        for (self.named[0..self.named_count]) |named| if (!named.loaded) return true;
+        return false;
+    }
+
+    /// A column's light hashed, however its sections are kept.
+    fn version(shape: Shape, sections: *const Sections) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        for (0..2) |layer| for (0..shape.sections()) |section| switch (sections.light[layer][section]) {
+            .uniform => |level| {
+                const bytes: [section_bytes]u8 = @splat(@as(u8, level) * 17);
+                hasher.update(&bytes);
+            },
+            .dense => |bytes| hasher.update(bytes),
+        };
+        return hasher.final();
     }
 
     /// Whether a column beside this one is in memory, where an edit may change its blocks.
@@ -543,6 +622,8 @@ pub const MemoryLight = struct {
 
     fn keep(self: *MemoryLight, asked: Asked, entry: *const Result, place: usize) bool {
         if (self.rowOf(asked.key) != asked.row or (self.light.isLit(asked.row) and !self.relighting.isSet(asked.row))) return true;
+        // A replayed tick loads only light its record names. The rest is asked for again.
+        if (self.inputs.replaying() and self.namedAt(asked.key) == null) return false;
         var sections: Sections = .{};
         for (0..2) |layer| for (0..entry.shape.sections()) |section| {
             const slot = entry.slots[layer][section];
@@ -554,7 +635,7 @@ pub const MemoryLight = struct {
             self.relighting.unset(asked.row);
         }
         self.light.load(asked.row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
-        self.domains.lightCame(asked.row);
+        self.came(asked.key, asked.row, 0, if (self.inputs.verify) version(entry.shape, &sections) else 0);
         return true;
     }
 

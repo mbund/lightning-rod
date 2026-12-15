@@ -58,7 +58,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/initialization_test.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "networking", .module = networking }, .{ .name = "metrics", .module = metrics }, .{ .name = "system", .module = system }, .{ .name = "reload", .module = reload } },
+        .imports = &.{ .{ .name = "lightning_rod", .module = lightning_rod }, .{ .name = "networking", .module = networking }, .{ .name = "metrics", .module = metrics }, .{ .name = "system", .module = system }, .{ .name = "reload", .module = reload } },
     }) });
     test_step.dependOn(&b.addRunArtifact(initialization_tests).step);
     const threaded_tests = b.addTest(.{ .root_module = b.createModule(.{

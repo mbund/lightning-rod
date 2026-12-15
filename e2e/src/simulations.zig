@@ -179,7 +179,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         errdefer if (initialized <= index) registries[index].deinit();
         stores[index] = try .init(allocator, init.io, .{ .path = paths[index], .metrics = &registries[index] });
         errdefer if (initialized <= index) stores[index].deinit();
-        worlds[index] = try Simulation.init(allocator, init.io, &stores[index], .{ .boundary = lightning_rod.Boundary.init(sessions.Service, endpoints[index], sessions.Service.beginTick, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .parent = &registries[index] }, .autosave = config.autosave });
+        worlds[index] = try Simulation.init(allocator, init.io, &stores[index], .{ .boundary = lightning_rod.Boundary.init(sessions.Service, endpoints[index], sessions.Service.beginRecorded, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .parent = &registries[index] }, .autosave = config.autosave });
         const world = worlds[index];
         errdefer if (initialized <= index) {
             world.close(host.timing.shutdownDeadline(init.io)) catch {};

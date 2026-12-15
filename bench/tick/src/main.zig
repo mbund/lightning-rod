@@ -15,6 +15,7 @@ const entities = @import("entities");
 const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Streaming = @import("terrain").streaming.Streaming;
 const Terrain = @import("terrain").terrain.Terrain;
+const ThreadedTerrain = @import("terrain").terrain.ThreadedTerrain;
 const Generation = @import("terrain").generation.Generation;
 const fuzzing_module = @import("fuzz.zig");
 const Fuzz = fuzzing_module.Fuzz;
@@ -22,6 +23,12 @@ const Fuzz = fuzzing_module.Fuzz;
 /// With --stream, the terrain work a server does beside the simulation, done on the same thread
 /// after each tick, so players' streams open and entities reach them, the same every run.
 var streamed: ?*Terrain = null;
+/// The fuzz runner's: the terrain work on a thread of its own, as a server runs it, so what reaches
+/// each tick from it comes when it comes.
+var threaded: ?*ThreadedTerrain = null;
+/// The fuzz runner's: the run whose ticks record their inputs, and the run that replays them.
+var recording: ?*fuzzing_module.Run = null;
+var replaying: ?*fuzzing_module.Run = null;
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -180,9 +187,9 @@ const Options = struct {
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
     /// sends what it would: off, players never see anything.
     stream: bool = false,
-    /// Seeds, first to last, each run twice alike in a scene of its own: random events every tick
-    /// around a player who walks off and back now and then, the two runs held to each other tick
-    /// by tick.
+    /// Seeds, first to last, each run in a scene of its own and replayed from the inputs it
+    /// recorded: random events every tick around a player who walks off and back now and then,
+    /// with terrain on its own thread, the run and its replay held to each other tick by tick.
     fuzz: ?[2]u64 = null,
     /// Print a digest of every projectile and the packets so far after each measured tick, for
     /// runs to be compared line by line.
@@ -773,7 +780,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         lightning_rod.plugin.configured(tps.Tps, .{}),
         lightning_rod.plugin.configured(Policy, .{}),
     });
-    const simulation = try Simulation.init(backing, io, &store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, service, sessions.Service.beginTick, sessions.Service.endAndFlush), .autosave = .{ .ticks = null }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify });
+    const simulation = try Simulation.init(backing, io, &store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, service, sessions.Service.beginRecorded, sessions.Service.endAndFlush), .autosave = .{ .ticks = null }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify });
     try simulation.initialize(plugins, .{ .metrics = &simulation.metrics });
     defer {
         simulation.close(.{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + 5 * std.time.ns_per_s } }) catch @panic("benchmark shutdown failed");
@@ -827,11 +834,18 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     defer if (generation) |worker| worker.stop();
     memory.seal();
     var terrain: Terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = io };
-    if (options.stream) {
+    var terrain_thread: ThreadedTerrain = .{ .terrain = terrain, .io = io };
+    if (options.stream and fuzzing != null) {
+        try terrain_thread.start();
+        threaded = &terrain_thread;
+    } else if (options.stream) {
         terrain.start();
         streamed = &terrain;
     }
-    defer if (options.stream) {
+    defer if (threaded != null) {
+        threaded = null;
+        terrain_thread.stop();
+    } else if (options.stream) {
         streamed = null;
         terrain.stop();
     };
@@ -1274,7 +1288,8 @@ fn wireDigest() u64 {
 fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const sessions.Handle, payloads: []const [1][]const u8, mode: Mode, packets: *u64, recipients: *u64, tick_time: *u64) !void {
     for (handles) |handle| {
         service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active, .release);
-        if (mode != .idle and mode != .boundary and (mode != .one_moving or handle.index == 0)) {
+        // A replayed tick takes its input from the record, nothing from the connections.
+        if (replaying == null and mode != .idle and mode != .boundary and (mode != .one_moving or handle.index == 0)) {
             service.releases[handle.index].store(0, .release);
             if (!service.push(.{ .input = .{ .handle = handle, .protocol = protocols.implementations[0].protocol_number, .packets = .{ .packets = &payloads[handle.index] } } })) return error.BenchmarkInputFull;
         }
@@ -1287,15 +1302,21 @@ fn advance(simulation: *Simulation, service: *sessions.Service, handles: []const
         service.beginTick();
         service.endTick(true);
         service.flush();
-    } else try simulation.tick(.{ .milliseconds = 0 });
+    } else if (replaying) |source| {
+        try simulation.replay(try source.nextInputs());
+    } else {
+        try simulation.tick(.{ .milliseconds = 0 });
+        if (recording) |target| try target.keepInputs(simulation.inputs.record());
+    }
     if (checking_tracking) try simulation.get(vanilla.Tracking).check();
     if (streamed) |terrain| try terrain.poll();
+    if (threaded) |terrain| try terrain.check();
     timer.end();
     tick_time.* += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - tick_started);
     var batch = service.outputBatch();
     while (batch.next()) |packet| {
         // Its clients take each batch of chunks as it comes.
-        if (streamed) |terrain| terrain.streaming.clientsTook(packet);
+        if (streamed) |terrain| terrain.streaming.clientsTook(packet) else if (threaded) |terrain| terrain.terrain.streaming.clientsTook(packet);
         // Packet by packet, as each recipient's client gets them, however they were packed.
         var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
         while (pieces.next()) |bytes| {
@@ -1489,8 +1510,8 @@ pub fn main(init: std.process.Init) !void {
     var output_buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &output_buffer);
     if (options.fuzz) |seeds| {
-        // Two runs alike prove little of a still path or a checkpoint, the simulation checked against
-        // itself as it runs does.
+        // A replay that agrees proves little of a still path or a checkpoint, the simulation checked
+        // against itself as it runs does.
         if (!entities.verify) {
             std.debug.print("the fuzz runner checks every still path against its full tick and every checkpoint against the tick digest: build with -Dverify or in Debug\n", .{});
             return error.SimulationUnchecked;
@@ -1513,8 +1534,16 @@ pub fn main(init: std.process.Init) !void {
             defer first.deinit();
             var second: fuzzing_module.Run = .{ .allocator = std.heap.page_allocator, .seed = seed };
             defer second.deinit();
+            // The first run records what reached each tick, as the terrain thread brought it when it
+            // did. The second, from the same world, replays every tick from those records.
+            recording = &first;
             try run(std.heap.page_allocator, init.io, scene, 1, .one_moving, &quiet.writer, &first);
+            recording = null;
+            replaying = &first;
+            defer replaying = null;
             try run(std.heap.page_allocator, init.io, scene, 1, .one_moving, &quiet.writer, &second);
+            if (first.replayed != first.inputs.items.len) return error.ReplayLeftTicks;
+            replaying = null;
             if (!try fuzzing_module.agree(&first, &second, &output.interface)) parted = true;
             try output.interface.flush();
         }

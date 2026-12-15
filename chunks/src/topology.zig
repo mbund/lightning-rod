@@ -106,7 +106,9 @@ pub const Topology = struct {
     masks: []Mask,
     mask_head: usize = 0,
     mask_count: usize = 0,
-    /// Mask room held for requests not answered or answers not taken, one per section asked for.
+    /// Mask room held for requests not answered or answers not taken, one per section asked for. It
+    /// is given back as the tick takes the answer, never as the terrain thread answers, so the room
+    /// the tick finds is the same however far the terrain thread has come.
     masks_held: usize = 0,
     /// Requests the terrain thread has taken and not answered yet.
     in_flight: usize = 0,
@@ -180,7 +182,7 @@ pub const Topology = struct {
             self.mask_head = (self.mask_head + 1) % self.masks.len;
             self.mask_count -= 1;
         }
-        self.masks_held -= taken.masks;
+        self.masks_held -= taken.column.count;
         return taken;
     }
 
@@ -214,8 +216,6 @@ pub const Topology = struct {
                 self.masks[(self.mask_head + self.mask_count) % self.masks.len] = mask;
                 self.mask_count += 1;
             }
-            // Room for sections without masks is free again at once.
-            self.masks_held -= found.column.count - found.masks;
         }
     }
 

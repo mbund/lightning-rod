@@ -7,6 +7,7 @@ const metrics = @import("metrics");
 const std = @import("std");
 const storage = @import("storage");
 const records = @import("records");
+const Inputs = @import("lightning_rod").Inputs;
 
 const assert = std.debug.assert;
 
@@ -210,9 +211,15 @@ pub const Entities = struct {
         record_workspaces: *records.Workspaces,
         metrics: *metrics.Registry,
         storage: storage.Space,
+        /// When every client was told an entity is gone comes from the connections: a slot frees as a
+        /// tick begins, as the tick before recorded it released.
+        inputs: *Inputs,
     };
 
     deps: Dependencies,
+    /// Where released slots are recorded, none for entities started outside a server, whose slots
+    /// free as they are released.
+    inputs: ?*Inputs = null,
     /// For stores of entity state beside the bodies, which keep caches of their own.
     io: std.Io,
     next_id: Id,
@@ -397,6 +404,8 @@ pub const Entities = struct {
         if (next_id == 0) return error.Corrupt;
         self.next_id = next_id;
         self.checkpointed_id = next_id;
+        self.inputs = deps.inputs;
+        deps.inputs.reserveReleases(self.directory.capacity(), .init(Entities, self, freeSlot));
         return self;
     }
 
@@ -536,19 +545,21 @@ pub const Entities = struct {
         return if (entity == 0) null else entity;
     }
 
-    /// An entity kept in a kind's table leaves memory, its row gone first. A held slot stays
-    /// taken until let go.
+    /// An entity kept in a kind's table leaves memory, its row gone first. Its slot stays taken
+    /// until the tick after every client was told it is gone, as clients answer when they answer.
     pub fn leave(self: *Entities, slot: u32) void {
         const entry = self.directory.entry(slot);
         assert(entry.block == directory.none);
         // Placed, it would stay in the space with no slot to be found by.
         assert(entry.space_column == directory.none);
         self.places.order.leaveSlot(slot);
-        if (entry.held) self.directory.retire(slot) else self.directory.remove(slot);
+        const held = entry.held;
+        self.directory.retire(slot);
+        if (!held) self.release(slot);
     }
 
     /// Keeps a slot, and so the network id clients know its entity by, from any new entity until
-    /// every client was told the entity is gone; or lets it go, freeing it if the entity left.
+    /// every client was told the entity is gone, or lets it go, releasing it if the entity left.
     pub fn holdSlot(self: *Entities, slot: u32, hold: bool) void {
         const entry = self.directory.entry(slot);
         if (hold) {
@@ -556,8 +567,24 @@ pub const Entities = struct {
             entry.held = true;
             return;
         }
-        if (entry.retired) return self.directory.free(slot);
+        const held = entry.held;
         entry.held = false;
+        if (entry.retired and held) self.release(slot);
+    }
+
+    fn release(self: *Entities, slot: u32) void {
+        const inputs = self.inputs orelse return self.freeSlot(slot);
+        inputs.released(slot);
+    }
+
+    /// A released slot is free: no entity holds it and no client knows it. Whom clients know follows
+    /// what reached them, so a replay's own tracking may hold a slot yet that the run it replays let
+    /// go: the record frees it all the same.
+    fn freeSlot(self: *Entities, slot: u32) void {
+        const entry = self.directory.entry(slot);
+        assert(entry.retired);
+        assert(!entry.held or self.inputs.?.replaying());
+        self.directory.free(slot);
     }
 
     /// The entity's entry, its records where they lie until the tick's end.

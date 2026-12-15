@@ -95,6 +95,8 @@ pub const WorldBlocks = struct {
         /// state does.
         blocks: ?*BlockProperties = null,
         digests: *lightning_rod.Digests,
+        /// Columns come from the terrain thread when they come: each tick records which it took.
+        inputs: *lightning_rod.Inputs,
     };
 
     const sections_max = loader_module.sections_max;
@@ -227,6 +229,9 @@ pub const WorldBlocks = struct {
         @memset(self.rows, .{});
         deps.domains.waitForBlocks();
         try deps.digests.register(.init(WorldBlocks, self, id, digest));
+        // A tick takes at most every column on its way.
+        deps.inputs.reserve(configuration.loads);
+        self.loader.versions = deps.inputs.verify;
         // First of all who hear of edits, so the rest read what is so.
         try deps.chunks.observe(.init(self, changed));
         deps.chunks.setWriter(.init(WorldBlocks, self, write));
@@ -731,29 +736,53 @@ pub const WorldBlocks = struct {
         self.wanted_count += 1;
     }
 
-    /// Takes the columns that arrived.
+    /// Takes the columns that arrived, and records which. A replayed tick takes those its record
+    /// names, as they come.
     fn arrive(self: *WorldBlocks) !void {
+        const inputs = self.deps.inputs;
+        if (inputs.replaying()) {
+            while (inputs.take(.blocks)) |named| {
+                const since = inputs.waitStart();
+                const loaded = while (true) {
+                    if (try self.loader.takeOrder(named.sequence)) |found| break found;
+                    self.deps.chunks.ready().set(self.deps.chunks.io);
+                    try inputs.wait(since);
+                };
+                defer self.loader.release(loaded);
+                if (loaded.column.world != named.world or loaded.column.x != named.x or loaded.column.z != named.z) return error.ReplayDiverged;
+                try self.arrived(loaded, named.version);
+            }
+            return;
+        }
         while (try self.loader.take()) |loaded| {
             defer self.loader.release(loaded);
-            const at = for (self.asked[0..self.asked_count], 0..) |asked, at| {
-                if (asked.column.world == loaded.column.world and asked.column.x == loaded.column.x and asked.column.z == loaded.column.z) break at;
-            } else unreachable;
-            const asked = self.asked[at];
-            // In order: a column gone and asked for again is taken by the first that arrives for it.
-            std.mem.copyForwards(Asked, self.asked[at .. self.asked_count - 1], self.asked[at + 1 .. self.asked_count]);
-            self.asked_count -= 1;
-            if (asked.gone) continue;
-            const row = &self.rows[asked.row];
-            assert(row.state == .loading);
-            if (asked.edited) {
-                row.state = .waiting;
-                self.want(asked.row);
-                continue;
-            }
-            try self.keep(asked.row, loaded);
-            row.state = .there;
-            self.deps.domains.blocksCame(asked.row);
+            inputs.note(.{ .kind = .blocks, .world = loaded.column.world, .x = loaded.column.x, .z = loaded.column.z, .sequence = loaded.order, .version = loaded.version });
+            try self.arrived(loaded, loaded.version);
         }
+    }
+
+    /// A column taken, kept if it is still wanted as it was asked for: the version it was recorded
+    /// with, where it was hashed, is the one it is kept at.
+    fn arrived(self: *WorldBlocks, loaded: loader_module.Loaded, version: u64) !void {
+        const at = for (self.asked[0..self.asked_count], 0..) |asked, at| {
+            if (asked.column.world == loaded.column.world and asked.column.x == loaded.column.x and asked.column.z == loaded.column.z) break at;
+        } else unreachable;
+        const asked = self.asked[at];
+        // In order: a column gone and asked for again is taken by the first that arrives for it.
+        std.mem.copyForwards(Asked, self.asked[at .. self.asked_count - 1], self.asked[at + 1 .. self.asked_count]);
+        self.asked_count -= 1;
+        if (asked.gone) return;
+        const row = &self.rows[asked.row];
+        assert(row.state == .loading);
+        if (asked.edited) {
+            row.state = .waiting;
+            self.want(asked.row);
+            return;
+        }
+        if (version != loaded.version) return error.ReplayDiverged;
+        try self.keep(asked.row, loaded);
+        row.state = .there;
+        self.deps.domains.blocksCame(asked.row);
     }
 
     fn keep(self: *WorldBlocks, row: u32, loaded: loader_module.Loaded) !void {

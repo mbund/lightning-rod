@@ -60,6 +60,9 @@ pub const Streaming = struct {
         worlds: *worlds.Worlds,
         lighting: *lighting.Lighting,
         blocks: *BlockProperties,
+        /// Whether a player's terrain is ready to place it comes from the delivery thread: each tick
+        /// records whom it placed.
+        inputs: *lightning_rod.Inputs,
     };
 
     const batch_max = lighting.Lighting.delivery_batch_max;
@@ -1131,6 +1134,8 @@ pub const Streaming = struct {
         try deps.sessions.subscribeOutput(self.changed);
         try deps.chunks.subscribeReady(self.changed);
         deps.players.gateTeleports(players.Players.TeleportGate.init(Streaming, self, teleportReady));
+        // A tick places at most every player.
+        deps.inputs.reserve(deps.players.records.len);
         self.delivery_catalog.metrics = .{
             .stored_bytes = try deps.metrics.counter(.{ .name = "streaming.delivery.stored_bytes", .description = "Bundles of frames baked for a delivery and kept" }),
         };
@@ -1165,7 +1170,12 @@ pub const Streaming = struct {
         const handle = player.handle.?;
         const stream = self.visibility.streams[handle.index];
         assert(player.stage == .teleport);
-        return stream.generation == handle.generation and stream.life == player.life and stream.prepared_teleport == player.teleport_id;
+        // A replayed tick places whom the tick it replays placed.
+        const inputs = self.deps.inputs;
+        if (inputs.replaying()) return inputs.holds(.teleport, handle.index);
+        const ready = stream.generation == handle.generation and stream.life == player.life and stream.prepared_teleport == player.teleport_id;
+        if (ready) inputs.note(.{ .kind = .teleport, .sequence = handle.index });
+        return ready;
     }
 
     fn placementReady(self: *const Streaming, index: usize) bool {

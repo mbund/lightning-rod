@@ -9,6 +9,7 @@ const storage = @import("storage");
 const Checkpoint = @import("checkpoint.zig").Checkpoint;
 const Digests = @import("digests.zig").Digests;
 const Generators = @import("generators.zig").Generators;
+const Inputs = @import("inputs.zig").Inputs;
 const builtin = @import("builtin");
 
 const assert = std.debug.assert;
@@ -24,16 +25,17 @@ pub const Autosave = struct {
 };
 
 /// What a tick lies between, outside the plugins: whoever sends takes the tick's input as it begins,
-/// and sends what it made as it ends, whether it was done or failed.
+/// recording it or replaying it from the tick's record, and sends what it made as it ends, whether
+/// it was done or failed.
 pub const Boundary = struct {
     context: *anyopaque,
-    begin: *const fn (*anyopaque) void,
+    begin: *const fn (*anyopaque, *Inputs) void,
     end: *const fn (*anyopaque, bool) void,
 
-    pub fn init(comptime Context: type, context: *Context, comptime begin: fn (*Context) void, comptime end: fn (*Context, bool) void) Boundary {
+    pub fn init(comptime Context: type, context: *Context, comptime begin: fn (*Context, *Inputs) void, comptime end: fn (*Context, bool) void) Boundary {
         const Adapter = struct {
-            fn beginning(raw: *anyopaque) void {
-                begin(@ptrCast(@alignCast(raw)));
+            fn beginning(raw: *anyopaque, inputs: *Inputs) void {
+                begin(@ptrCast(@alignCast(raw)), inputs);
             }
             fn ending(raw: *anyopaque, completed: bool) void {
                 end(@ptrCast(@alignCast(raw)), completed);
@@ -111,6 +113,8 @@ pub fn Simulation(comptime Selections: type) type {
         /// them through the environment, as the tick's wall time does.
         digests: *Digests,
         generators: *Generators,
+        /// What reaches the tick from outside, recorded as each tick runs or replayed from records.
+        inputs: *Inputs,
         wall_time: WallTime = .{ .milliseconds = 0 },
         verify: bool,
 
@@ -142,10 +146,14 @@ pub fn Simulation(comptime Selections: type) type {
             const generators = try allocator.create(Generators);
             errdefer allocator.destroy(generators);
             generators.* = .{};
+            const inputs = try allocator.create(Inputs);
+            errdefer allocator.destroy(inputs);
+            inputs.* = .{ .verify = configuration.verify };
             try digests.register(.init(Generators, generators, "generators", Generators.digest));
             self.* = .{
                 .digests = digests,
                 .generators = generators,
+                .inputs = inputs,
                 .verify = configuration.verify,
                 .io = io,
                 .owned_scratch = owned_scratch,
@@ -204,16 +212,34 @@ pub fn Simulation(comptime Selections: type) type {
                 .persistence = self.storage,
                 .digests = self.digests,
                 .generators = self.generators,
+                .inputs = self.inputs,
                 .wall_time = @as(*const WallTime, &self.wall_time),
             }, environment));
+            // Every plugin reserved what a tick of it records.
+            try self.inputs.allocate(self.permanent.allocator(), self.io);
             self.metrics.seal();
             self.permanent.seal();
         }
 
-        /// Runs a tick, which reads the wall clock as `wall` says and nowhere else.
+        /// Runs a tick, which reads the wall clock as `wall` says and nowhere else, and records what
+        /// reached it from outside: `inputs.record()` until the next tick ends.
         pub fn tick(self: *Self, wall: WallTime) !void {
             assert(self.state == .ready);
-            self.wall_time = wall;
+            self.inputs.begin(self.completed_tick + 1, wall.milliseconds);
+            try self.run();
+        }
+
+        /// Runs the next tick again from its record, as a tick run live recorded it: it takes what
+        /// the record names and nothing else, and checkpoints as it did.
+        pub fn replay(self: *Self, record: []const u8) !void {
+            assert(self.state == .ready);
+            try self.inputs.load(record);
+            if (self.inputs.tick != self.completed_tick + 1) return error.ReplayOutOfOrder;
+            try self.run();
+        }
+
+        fn run(self: *Self) !void {
+            self.wall_time = .{ .milliseconds = self.inputs.wall };
             const transaction = self.transaction;
             self.metrics.sequence.store(self.completed_tick + 1, .release);
             const duration = self.tick_duration.start();
@@ -229,18 +255,19 @@ pub fn Simulation(comptime Selections: type) type {
             const next_tick = try std.math.add(u64, self.completed_tick, 1);
 
             self.temporary.reset();
-            if (self.boundary) |boundary| boundary.begin(boundary.context);
+            if (self.boundary) |boundary| boundary.begin(boundary.context, self.inputs);
             var tick_finished = false;
             defer if (!tick_finished) if (self.boundary) |boundary| boundary.end(boundary.context, false);
             try runtime.tick(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction);
             try transaction.progress();
-            // Sooner as the store asks, as its WAL fills, so no write finds it full.
+            // Sooner as the store asks, as its WAL fills, so no write finds it full. A checkpoint
+            // changes what later ticks do, so a replay checkpoints where the record says.
             const scheduled = if (self.autosave.ticks) |interval| next_tick - self.saved_tick >= interval or self.storage.commitWanted() else false;
+            const checkpointing = if (self.inputs.replaying()) self.inputs.checkpoint else self.save_requested.requested or scheduled;
             self.completed_tick = next_tick;
-            if (self.save_requested.requested or scheduled) {
-                self.save_requested.requested = true;
-                if (self.scope == null) try self.checkpoint(next_tick, true);
-            }
+            try self.inputs.finish(checkpointing);
+            self.save_requested.requested = checkpointing;
+            if (checkpointing and self.scope == null) try self.checkpoint(next_tick, true);
             if (self.boundary) |boundary| boundary.end(boundary.context, true);
             tick_finished = true;
             self.temporary.reset();
@@ -286,6 +313,11 @@ pub fn Simulation(comptime Selections: type) type {
             try self.transaction.progress();
         }
 
+        /// A checkpoint at the end of the next tick, which its record keeps.
+        pub fn requestCheckpoint(self: *Self) void {
+            self.save_requested.request();
+        }
+
         pub fn checkpointNow(self: *Self) !void {
             assert(self.state == .ready);
             assert(self.scope == null);
@@ -294,6 +326,8 @@ pub fn Simulation(comptime Selections: type) type {
                 self.state = .failed;
             }
             try self.checkpoint(self.completed_tick, true);
+            // Between ticks, as if the last one had ended with it.
+            self.inputs.checkpointed();
         }
 
         pub fn save(self: *Self, deadline: std.Io.Clock.Timestamp) !void {
@@ -382,6 +416,7 @@ pub fn Simulation(comptime Selections: type) type {
             if (self.owned_scratch) |bytes| allocator.free(bytes);
             allocator.destroy(self.digests);
             allocator.destroy(self.generators);
+            allocator.destroy(self.inputs);
             allocator.destroy(self);
         }
     };

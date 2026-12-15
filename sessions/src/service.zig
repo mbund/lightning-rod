@@ -9,6 +9,7 @@ const metrics = @import("metrics");
 const broadcast = @import("broadcast.zig");
 const output_log = @import("output_log.zig");
 const PlayerProfile = @import("profiles.zig").PlayerProfile;
+const Inputs = @import("lightning_rod").Inputs;
 
 const assert = std.debug.assert;
 
@@ -132,6 +133,8 @@ pub const Service = struct {
     batch: []Event,
     input_events: []const Event = &.{},
     tick_active: bool = false,
+    /// The tick under way takes its events from a record, not from the connections.
+    replayed: bool = false,
     /// A tick's packets are published and the next has not begun, held under `publication`: what
     /// the background publishes now is made from the tick that ended, so it goes straight out
     /// after it, as a tick's end would splice it, instead of waiting for the next tick to end.
@@ -1241,6 +1244,115 @@ pub const Service = struct {
         self.instruments.input_pending.set(deferred);
     }
 
+    /// The simulation's boundary: a tick run live takes what was admitted and records it, with the
+    /// profile the game reads of each player joining or ready. A tick replayed takes the events its
+    /// record holds instead, and nothing the connections sent.
+    pub fn beginRecorded(self: *Service, inputs: *Inputs) void {
+        if (inputs.replaying()) return self.replayInputs(inputs) catch |err| std.debug.panic("a replayed tick's session events are corrupt: {t}", .{err});
+        self.beginTick();
+        var writer: std.Io.Writer = .fixed(inputs.session);
+        for (self.input_events) |event| self.recordEvent(&writer, event) catch unreachable;
+        inputs.session_len = writer.end;
+    }
+
+    /// What the session events of a tick take recorded at the most.
+    pub fn recordBytes(self: *const Service) usize {
+        const admitted = self.config.input_work.maximum(self.pending_inputs.len) catch unreachable;
+        // A slot joins at most once a tick, as it frees only as a tick ends, and is ready at most once:
+        // two profiles a slot. Each packet is framed again with its length, a varint of at most five
+        // bytes.
+        return self.batch.len * event_record_bytes + 2 * self.profiles.len * @sizeOf(PlayerProfile) + admitted.bytes + 5 * admitted.operations;
+    }
+
+    const event_record_bytes = 1 + 8 + 4 + 16 + 16 + 3 + 4;
+
+    fn recordEvent(self: *const Service, writer: *std.Io.Writer, event: Event) !void {
+        try writer.writeByte(@intFromEnum(event));
+        switch (event) {
+            .joined => |joined| {
+                try writeHandle(writer, joined.handle);
+                try writer.writeInt(i32, joined.protocol, .little);
+                try writer.writeInt(u128, joined.uuid, .little);
+                try writer.writeAll(&joined.name);
+                try writer.writeAll(&.{ joined.name_len, @intFromEnum(joined.cause), @intFromBool(joined.ready) });
+                try writer.writeAll(std.mem.asBytes(&self.profiles[joined.handle.index]));
+            },
+            .input => |input| {
+                try writeHandle(writer, input.handle);
+                try writer.writeInt(i32, input.protocol, .little);
+                // Framed, as a connection hands them over.
+                const length = writer.end;
+                try writer.writeInt(u32, 0, .little);
+                var packets = input.packets;
+                while (packets.next() catch unreachable) |body| {
+                    try writer.writeUleb128(body.len);
+                    try writer.writeAll(body);
+                }
+                std.mem.writeInt(u32, writer.buffer[length..][0..4], @intCast(writer.end - length - 4), .little);
+            },
+            .left => |handle| try writeHandle(writer, handle),
+            .ready => |handle| {
+                try writeHandle(writer, handle);
+                try writer.writeAll(std.mem.asBytes(&self.profiles[handle.index]));
+            },
+        }
+    }
+
+    fn writeHandle(writer: *std.Io.Writer, handle: network.Handle) !void {
+        try writer.writeInt(u32, @intCast(handle.index), .little);
+        try writer.writeInt(u32, handle.generation, .little);
+    }
+
+    fn readHandle(reader: *std.Io.Reader) !network.Handle {
+        const index = try reader.takeInt(u32, .little);
+        return .{ .index = index, .generation = try reader.takeInt(u32, .little) };
+    }
+
+    /// The events a replayed tick's record holds, as the tick reads them: packets borrowed from the
+    /// record until the tick ends, and the profiles as they were when recorded.
+    fn replayInputs(self: *Service, inputs: *Inputs) !void {
+        assert(!self.tick_active and self.staged_move == null);
+        self.tick_active = true;
+        self.replayed = true;
+        {
+            self.publication.lockUncancelable(self.io);
+            defer self.publication.unlock(self.io);
+            self.between_ticks = false;
+        }
+        var reader: std.Io.Reader = .fixed(inputs.session[0..inputs.session_len]);
+        var count: usize = 0;
+        while (reader.seek < reader.end) : (count += 1) {
+            if (count == self.batch.len) return error.CorruptInputs;
+            const tag = std.enums.fromInt(@typeInfo(Event).@"union".tag_type.?, try reader.takeByte()) orelse return error.CorruptInputs;
+            self.batch[count] = switch (tag) {
+                .joined => joined: {
+                    const handle = try readHandle(&reader);
+                    if (handle.index >= self.profiles.len) return error.CorruptInputs;
+                    const protocol = try reader.takeInt(i32, .little);
+                    const uuid = try reader.takeInt(u128, .little);
+                    const name = (try reader.takeArray(16)).*;
+                    const flags = try reader.takeArray(3);
+                    try reader.readSliceAll(std.mem.asBytes(&self.profiles[handle.index]));
+                    break :joined .{ .joined = .{ .handle = handle, .protocol = protocol, .uuid = uuid, .name = name, .name_len = flags[0], .cause = std.enums.fromInt(@FieldType(@FieldType(Event, "joined"), "cause"), flags[1]) orelse return error.CorruptInputs, .ready = flags[2] != 0 } };
+                },
+                .input => input: {
+                    const handle = try readHandle(&reader);
+                    const protocol = try reader.takeInt(i32, .little);
+                    const length = try reader.takeInt(u32, .little);
+                    break :input .{ .input = .{ .handle = handle, .protocol = protocol, .packets = .{ .framed = try reader.take(length) } } };
+                },
+                .left => .{ .left = try readHandle(&reader) },
+                .ready => ready: {
+                    const handle = try readHandle(&reader);
+                    if (handle.index >= self.profiles.len) return error.CorruptInputs;
+                    try reader.readSliceAll(std.mem.asBytes(&self.profiles[handle.index]));
+                    break :ready .{ .ready = handle };
+                },
+            };
+        }
+        self.input_events = self.batch[0..count];
+    }
+
     fn appendInput(self: *Service, index: usize) void {
         const pending = &self.pending_inputs[index];
         assert(pending.previous == null and pending.next == null);
@@ -1332,7 +1444,10 @@ pub const Service = struct {
         assert(self.tick_active);
 
         var notify = false;
-        for (self.input_events) |event| if (event == .input) {
+        // A replayed tick's events came from its record: no connection waits on them.
+        const live = !self.replayed;
+        self.replayed = false;
+        if (live) for (self.input_events) |event| if (event == .input) {
             const index = event.input.handle.index;
             const pending = &self.pending_inputs[index];
             assert(std.meta.eql(pending.handle.?, event.input.handle));
@@ -1344,7 +1459,7 @@ pub const Service = struct {
             }
         };
 
-        if (completed) for (self.input_events) |event| {
+        if (completed and live) for (self.input_events) |event| {
             if (event == .left) {
                 self.departed[event.left.index].store(event.left.generation, .release);
                 self.vacate(event.left.index, self.held[event.left.index]);

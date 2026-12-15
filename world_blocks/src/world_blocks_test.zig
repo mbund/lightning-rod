@@ -69,6 +69,7 @@ pub const Fixture = struct {
     domains: *Domains,
     blocks: *WorldBlocks,
     digests: lightning_rod.Digests = .{},
+    inputs: lightning_rod.Inputs = .{},
 
     pub fn init(self: *Fixture, path: []const u8, memory: usize) !void {
         self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
@@ -87,7 +88,7 @@ pub const Fixture = struct {
         self.players = .{ .deps = undefined, .config = .{ .render_distance = 2, .simulation_distance = 1 }, .spawn_world = 0, .records = &self.player_records, .dig_handlers = &.{} };
         try self.players.initIndexes(allocator);
         self.domains = try Domains.init(allocator, .{ .forced = 1 }, .{ .players = &self.players });
-        self.blocks = try WorldBlocks.init(allocator, .{ .memory = memory, .blocks_of = &blocks_of, .updates = 4096 }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = worlds, .digests = &self.digests });
+        self.blocks = try WorldBlocks.init(allocator, .{ .memory = memory, .blocks_of = &blocks_of, .updates = 4096 }, .{ .chunks = self.terrain, .domains = self.domains, .worlds = worlds, .digests = &self.digests, .inputs = &self.inputs });
         self.terrain.attach();
     }
 

@@ -129,6 +129,9 @@ pub const Import = struct {
         // What the plugins hash their state into, which nothing here reads.
         const digests = try allocator.create(lightning_rod.Digests);
         digests.* = .{};
+        // Idle, as outside a simulation: an entity's slot frees as it leaves.
+        const inputs = try allocator.create(lightning_rod.Inputs);
+        inputs.* = .{};
         const ownership = try inventories.Inventories.init(allocator, io, .{ .cache_slots = 256, .cache_items = 16 }, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(inventories.Inventories.id), .digests = digests });
         const terrain = try Chunks.init(allocator, io, chunk_configuration, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(Chunks.id) });
         const spawn = try vanilla.Spawn.init(allocator, .{}, .{ .record_workspaces = workspace, .storage = try store.openSpace(vanilla.Spawn.id), .worlds = worlds, .chunks = terrain, .blocks = content.blocks, .dimensions = content.dimensions, .digests = digests });
@@ -150,7 +153,7 @@ pub const Import = struct {
             .lighting = lighting,
             .columns = .empty,
             .items = try vanilla.Items.init(allocator, .{}, .{ .definitions = content.items, .registry_identity = identity, .inventories = ownership }),
-            .entities = try Entities.init(allocator, io, .{}, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(Entities.id) }),
+            .entities = try Entities.init(allocator, io, .{}, .{ .record_workspaces = workspace, .metrics = metrics, .storage = try store.openSpace(Entities.id), .inputs = inputs }),
             .players = records.Table.init(try store.openSpace(Players.id), workspace.resources),
             .player_states = records.Table.init(try store.openSpace(vanilla.PlayerStates.id), workspace.resources),
             .furnaces = try vanilla.furnace_state.Persistence.init(try store.openSpace(vanilla.FurnaceBlocks.id), workspace),
