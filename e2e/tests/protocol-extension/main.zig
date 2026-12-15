@@ -97,7 +97,7 @@ pub fn main(init: std.process.Init) !void {
             .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } },
         },
         .metrics_export = metrics_output,
-        .simulation = .{ .temporary_bytes = 256 * 1024, .autosave = .{ .ticks = null } },
+        .simulation = .{ .temporary_bytes = 256 * 1024 },
         .startup = startup,
         .persistence = &store,
         .reload = .{ .executable = "/proc/self/exe" },

@@ -35,9 +35,9 @@ pub const State = struct {
         return if (self.count == 0) null else self.members[0].uuid;
     }
 
-    pub fn read(space: lightning_rod.storage.Space) !State {
+    pub fn read(space: lightning_rod.storage.Space, resources: *records.Resources) !State {
         var bytes: [9 + maximum_members * 33]u8 = undefined;
-        const length = try records.Value.init(space).read(&bytes) orelse return .{};
+        const length = try records.Value.init(space, resources).read(&bytes) orelse return .{};
         if (length < 9 or !std.mem.eql(u8, bytes[0..8], member_magic)) return error.CorruptIslandMembership;
         const count = bytes[8];
         if (count == 0 or count > maximum_members or length != 9 + @as(usize, count) * 33) return error.CorruptIslandMembership;
@@ -51,7 +51,7 @@ pub const State = struct {
         return self;
     }
 
-    pub fn write(self: *const State, space: lightning_rod.storage.Space) !void {
+    pub fn write(self: *const State, space: lightning_rod.storage.Space, resources: *records.Resources) !void {
         if (self.count == 0) return;
         std.debug.assert(self.count <= maximum_members);
         var bytes: [9 + maximum_members * 33]u8 = undefined;
@@ -63,7 +63,7 @@ pub const State = struct {
             entry[16] = member.name_len;
             @memcpy(entry[17..33], &member.name);
         }
-        try records.Value.init(space).write(bytes[0 .. 9 + self.count * 33]);
+        try records.Value.init(space, resources).write(bytes[0 .. 9 + self.count * 33]);
     }
 };
 
@@ -106,10 +106,13 @@ pub const Catalog = struct {
     states: [endpoints]State = @splat(.{}),
     profiles: [maximum_profiles]Presence = @splat(.{}),
     revision: std.atomic.Value(u64) = .init(1),
+    /// What its row holds as last written, so it is written only when that changes.
+    saved: [10 + endpoints * 16 + maximum_players * 17]u8 = undefined,
+    saved_len: usize = 0,
 
-    pub fn read(space: lightning_rod.storage.Space) !?Catalog {
+    pub fn read(space: lightning_rod.storage.Space, resources: *records.Resources) !?Catalog {
         var bytes: [10 + endpoints * 16 + maximum_players * 17]u8 = undefined;
-        const length = try records.Value.init(space).read(&bytes) orelse return null;
+        const length = try records.Value.init(space, resources).read(&bytes) orelse return null;
         if (length < 10 + endpoints * 16 or !std.mem.eql(u8, bytes[0..8], magic)) return error.CorruptIslandCatalog;
         const count = std.mem.readInt(u16, bytes[8..10], .little);
         if (count > maximum_players or length != 10 + endpoints * 16 + @as(usize, count) * 17) return error.CorruptIslandCatalog;
@@ -128,9 +131,9 @@ pub const Catalog = struct {
         return self;
     }
 
-    pub fn open(store: *lightning_rod.storage.Store) !Catalog {
+    pub fn open(store: *lightning_rod.storage.Store, resources: *records.Resources) !Catalog {
         const space = try store.openSpace("skyblock:islands");
-        if (try read(space)) |self| return self;
+        if (try read(space, resources)) |self| return self;
         var self: Catalog = .{ .io = space.store.io };
         for (&self.ids, 0..) |*id, index| {
             var bytes: [16]u8 = undefined;
@@ -140,11 +143,11 @@ pub const Catalog = struct {
             id.* = std.mem.readInt(u128, &bytes, .big);
             for (self.ids[0..index]) |previous| if (previous == id.*) return error.IslandIdCollision;
         }
-        try self.write(space);
+        try self.write(space, resources);
         return self;
     }
 
-    pub fn write(self: *Catalog, space: lightning_rod.storage.Space) !void {
+    pub fn write(self: *Catalog, space: lightning_rod.storage.Space, resources: *records.Resources) !void {
         var bytes: [10 + endpoints * 16 + maximum_players * 17]u8 = undefined;
         var count: usize = 0;
         {
@@ -163,7 +166,11 @@ pub const Catalog = struct {
             }
             std.mem.writeInt(u16, bytes[8..10], @intCast(count), .little);
         }
-        try records.Value.init(space).write(bytes[0 .. 10 + endpoints * 16 + count * 17]);
+        const length = 10 + endpoints * 16 + count * 17;
+        if (length == self.saved_len and std.mem.eql(u8, bytes[0..length], self.saved[0..length])) return;
+        try records.Value.init(space, resources).write(bytes[0..length]);
+        @memcpy(self.saved[0..length], bytes[0..length]);
+        self.saved_len = length;
     }
 
     pub fn load(self: *Catalog, index: usize, state: State) !void {

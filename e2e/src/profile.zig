@@ -15,10 +15,7 @@ const connection_plugins = @import("connection").plugins;
 const java = @import("minecraft_java");
 const execution = @import("execution");
 
-pub const autosave_disabled: lightning_rod.Autosave = .{ .ticks = null };
-
 pub const Configuration = struct {
-    autosave: lightning_rod.Autosave = autosave_disabled,
     plaintext: bool = false,
     compression_threshold: ?usize = 256,
     reload_executable: ?[]const u8 = null,
@@ -108,7 +105,7 @@ pub fn run(init: std.process.Init, selections: anytype, config: Configuration) !
         },
         .metrics_export = metricsExport(init) orelse return error.MissingMetricsDirectory,
         .startup = startup,
-        .simulation = .{ .temporary_bytes = 256 * 1024, .autosave = config.autosave },
+        .simulation = .{ .temporary_bytes = 256 * 1024 },
         .metrics = .{ .capacity = 512, .parent = &registry },
         .reload = .{ .executable = config.reload_executable },
     };

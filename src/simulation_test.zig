@@ -24,7 +24,7 @@ fn deadline() std.Io.Clock.Timestamp {
     return .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromSeconds(5) });
 }
 
-test "scoped simulations stage independent ticks for one coordinated commit" {
+test "scoped simulations stage each tick for one coordinated commit" {
     var database = try Database.init();
     defer database.deinit();
     const directory = try database.store.openSpace("worlds");
@@ -40,7 +40,6 @@ test "scoped simulations stage independent ticks for one coordinated commit" {
     for (&simulations, &scopes) |*simulation, *scope| {
         simulation.* = try Simulation.init(std.testing.allocator, std.testing.io, &database.store, .{
             .scope = scope,
-            .autosave = .{ .ticks = 1 },
         });
         initialized += 1;
         try simulation.*.initialize(plugins, .{});
@@ -48,17 +47,13 @@ test "scoped simulations stage independent ticks for one coordinated commit" {
     try simulations[0].tick(.{ .milliseconds = 0 });
     try simulations[1].tick(.{ .milliseconds = 0 });
     try simulations[1].tick(.{ .milliseconds = 0 });
-    for (simulations) |simulation| try std.testing.expect(simulation.save_requested.requested);
-    const previous = database.store.lastCommit();
-    for (simulations) |simulation| try simulation.stageCheckpoint();
-    try std.testing.expectEqual(previous, database.store.lastCommit());
+    // Each tick staged, none committed: the owner commits them together.
+    try std.testing.expectEqual(@as(u64, 0), database.store.lastTick());
     try std.testing.expectEqual(@as(u64, 1), scopes[0].tick);
     try std.testing.expectEqual(@as(u64, 2), scopes[1].tick);
     try database.store.waitDurable(try database.store.commit(1));
-    for (simulations) |simulation| {
-        try std.testing.expect(!simulation.save_requested.requested);
-        try std.testing.expectEqual(@as(usize, 1), simulation.get(Probe).checkpoints);
-    }
+    try std.testing.expectEqual(@as(usize, 1), simulations[0].get(Probe).checkpoints);
+    try std.testing.expectEqual(@as(usize, 2), simulations[1].get(Probe).checkpoints);
     for (&scopes, 0..) |scope, index| {
         const restored = try storage.Scope.open(directory, scope.page);
         try std.testing.expectEqual(@as(u64, index + 1), restored.tick);
@@ -67,7 +62,7 @@ test "scoped simulations stage independent ticks for one coordinated commit" {
 const Probe = struct {
     pub const id = "test:checkpoint";
     pub const Configuration = struct {};
-    pub const Dependencies = struct { checkpoint: *lightning_rod.Checkpoint, persistence: *storage.Store };
+    pub const Dependencies = struct { persistence: *storage.Store };
     deps: Dependencies,
     value: u64 = 0,
     saved: u64 = 0,
@@ -91,28 +86,11 @@ const Probe = struct {
     }
 };
 
-test "disabled autosave saves the complete tick on shutdown" {
-    var database = try Database.init();
-    defer database.deinit();
-    const plugins = .{lightning_rod.plugin.configured(Probe, .{})};
-    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, std.testing.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false }, .autosave = .{ .ticks = null } });
-    defer simulation.deinit(std.testing.allocator);
-    try simulation.initialize(plugins, .{});
-    const probe = simulation.get(Probe);
-    try std.testing.expect(probe.deps.persistence == &database.store);
-    for (0..300) |_| try simulation.tick(.{ .milliseconds = 0 });
-    try std.testing.expectEqual(@as(u64, 0), database.store.lastTick());
-    try std.testing.expectEqual(@as(usize, 0), probe.checkpoints);
-    try simulation.close(deadline());
-    try std.testing.expectEqual(@as(u64, 300), database.store.durableTick());
-    try std.testing.expectEqual(@as(usize, 1), probe.checkpoints);
-}
-
 test "shutdown does not save state from a failed tick" {
     var database = try Database.init();
     defer database.deinit();
     const plugins = .{lightning_rod.plugin.configured(Probe, .{})};
-    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, std.testing.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false }, .autosave = .{ .ticks = 2 } });
+    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, std.testing.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false } });
     defer simulation.deinit(std.testing.allocator);
     try simulation.initialize(plugins, .{});
     const probe = simulation.get(Probe);
@@ -168,7 +146,7 @@ test "a failed plugin save cannot publish an earlier plugin's staged pages" {
     var database = try Database.init();
     defer database.deinit();
     const plugins = .{ lightning_rod.plugin.configured(FirstSave, .{}), lightning_rod.plugin.configured(SecondSave, .{}) };
-    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, std.testing.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false }, .autosave = .{ .ticks = 1 } });
+    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, std.testing.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false } });
     try simulation.initialize(plugins, .{});
     try simulation.tick(.{ .milliseconds = 0 });
     try std.testing.expectError(error.InjectedCheckpointFailure, simulation.tick(.{ .milliseconds = 0 }));

@@ -238,6 +238,7 @@ pub const Projectiles = struct {
         hits: *Hits,
         syncs: *entity_sync.EntitySyncs,
         generators: *lightning_rod.Generators,
+        inputs: *lightning_rod.Inputs,
         digests: *lightning_rod.Digests,
     };
     /// ServerEntity's update interval for arrows.
@@ -350,7 +351,7 @@ pub const Projectiles = struct {
 
     pub fn init(allocator: std.mem.Allocator, _: std.Io, configuration: Configuration, deps: Dependencies) !*Projectiles {
         const self = try allocate(allocator, configuration, deps);
-        try self.recover();
+        self.recover();
         return self;
     }
 
@@ -432,14 +433,10 @@ pub const Projectiles = struct {
         return self.deps.entities.networkOf(projectile.id).?;
     }
 
-    /// The clock, from what the world kept. The projectiles come back with their columns, the
+    /// The clock, the simulation's tick. The projectiles come back with their columns, the
     /// indexes and counts from their states. Clients know of none after a restart.
-    fn recover(self: *Projectiles) !void {
-        var clock: [8]u8 = undefined;
-        if (try self.table.get(&.{0}, &clock)) |length| {
-            if (length != 8) return error.Corrupt;
-            self.now = std.mem.readInt(u64, &clock, .little);
-        }
+    fn recover(self: *Projectiles) void {
+        self.now = self.deps.inputs.tick;
     }
 
     /// A column came into memory: its projectiles come back from the store, in id order, as each
@@ -558,8 +555,7 @@ pub const Projectiles = struct {
         self.index.clear();
         @memset(self.cells, 0);
         self.count = 0;
-        self.now = 0;
-        try self.recover();
+        self.recover();
         self.restart_count = column_count;
     }
 
@@ -649,8 +645,7 @@ pub const Projectiles = struct {
         return self.cells[cellIndex(world_id, cell_x, cell_z)] == 0;
     }
 
-    /// Saves what changed since the last checkpoint: projectiles under the column each is in,
-    /// and the clock.
+    /// Saves what changed since the last checkpoint: projectiles under the column each is in.
     pub fn checkpoint(self: *Projectiles, space: storage.Space) !void {
         errdefer space.fail();
         var batch: entities.durable.Batch(@sizeOf(Projectile)) = .{ .table = self.table };
@@ -672,9 +667,6 @@ pub const Projectiles = struct {
         }
         self.dirty_count = 0;
         try batch.flush();
-        var clock: [8]u8 = undefined;
-        std.mem.writeInt(u64, &clock, self.now, .little);
-        try self.table.put(&.{0}, &clock);
     }
 
     /// Puts a projectile in the world, moving as shot, with its pickup stack and weapon in slots of
@@ -846,7 +838,8 @@ pub const Projectiles = struct {
     /// Before entities tick: the clock moves on, edits are seen to, and players who moved noted.
     pub fn prepareTick(self: *Projectiles) !void {
         self.active = false;
-        self.now += 1;
+        // The clock is the tick, so a fresh start from the store goes on from it.
+        self.now = self.deps.inputs.tick;
         self.height_world = null;
         if (self.failure) |err| return err;
         try self.deps.mobs.deps.world_blocks.catchUp();

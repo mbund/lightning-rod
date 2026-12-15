@@ -29,6 +29,7 @@ const Probe = struct {
         control: *e2e.Control,
         reload: *Reload,
         storage: lightning_rod.storage.Space,
+        record_workspaces: *records.Workspaces,
     };
 
     const Snapshot = extern struct {
@@ -53,7 +54,7 @@ const Probe = struct {
         const self = try allocator.create(Probe);
         self.* = .{ .deps = deps, .previous_age = deps.time.game_time };
         var bytes: [@sizeOf(Snapshot)]u8 = undefined;
-        if (try records.Value.init(deps.storage).read(&bytes)) |length| {
+        if (try records.Value.init(deps.storage, deps.record_workspaces.resources).read(&bytes)) |length| {
             if (length != bytes.len or !std.meta.eql(self.snapshot(), std.mem.bytesToValue(Snapshot, &bytes))) return error.EnvironmentReloadMismatch;
             std.log.info("event=environment_restored age={d} day={d} rain={d} thunder={d}", .{ deps.time.game_time, deps.time.day_time, deps.weather.rain_level, deps.weather.thunder_level });
         }
@@ -119,7 +120,7 @@ const Probe = struct {
 
     pub fn checkpoint(self: *Probe, space: lightning_rod.storage.Space) !void {
         const value = self.snapshot();
-        try records.Value.init(space).write(std.mem.asBytes(&value));
+        try records.Value.init(space, self.deps.record_workspaces.resources).write(std.mem.asBytes(&value));
     }
 
     fn snapshot(self: *const Probe) Snapshot {

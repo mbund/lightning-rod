@@ -27,9 +27,11 @@ pub fn read(owner: *world_import.Import, doc: nbt.Document, data: nbt.Node) !voi
         .angle = angle,
         .radius = radius,
     });
-    var clock: vanilla.Time = .{ .game_time = try fields.optionalInt(doc, data, "Time", 0), .day_time = try fields.optionalInt(doc, data, "DayTime", 0), .daylight_cycle = try rule(doc, data, "doDaylightCycle") };
-    try clock.checkpoint(try owner.store.openSpace(vanilla.Time.id));
+    var clock: vanilla.Time = .{ .game_time = try fields.optionalInt(doc, data, "Time", 0), .day_time = try fields.optionalInt(doc, data, "DayTime", 0), .daylight_cycle = try rule(doc, data, "doDaylightCycle"), .resources = owner.workspace.resources };
+    // The import commits as of tick zero, where the server begins.
+    try clock.write(try owner.store.openSpace(vanilla.Time.id), 0);
     var setting = try difficulty(doc, data);
+    setting.resources = owner.workspace.resources;
     try setting.checkpoint(try owner.store.openSpace(vanilla.Difficulty.id));
     const clear = try fields.optionalInt(doc, data, "clearWeatherTime", 0);
     const rain = try fields.optionalInt(doc, data, "rainTime", 0);
@@ -42,11 +44,12 @@ pub fn read(owner: *world_import.Import, doc: nbt.Document, data: nbt.Node) !voi
         .thunder_ticks = std.math.cast(i32, thunder) orelse return error.InvalidWeather,
         .raining = try fields.optionalInt(doc, data, "raining", 0) != 0,
         .thundering = try fields.optionalInt(doc, data, "thundering", 0) != 0,
+        .resources = owner.workspace.resources,
     };
     weather.rain_level = if (weather.raining) 1 else 0;
     weather.thunder_level = if (weather.thundering) 1 else 0;
-    try weather.checkpoint(try owner.store.openSpace(vanilla.Weather.id));
-    try vanilla.WorldBorder.save(try owner.store.openSpace(vanilla.WorldBorder.id), try border(doc, data));
+    try weather.write(try owner.store.openSpace(vanilla.Weather.id), 0);
+    try vanilla.WorldBorder.save(try owner.store.openSpace(vanilla.WorldBorder.id), owner.workspace.resources, try border(doc, data));
 }
 
 /// A number level.dat may hold as any numeric tag, as Dynamic.asDouble reads it.

@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const storage = b.dependency("storage", .{ .target = target, .optimize = optimize });
     const tests = b.createModule(.{ .root_source_file = b.path("src/test.zig"), .target = target, .optimize = optimize });
-    for ([_][]const u8{ "storage", "records", "chunks", "inventories", "metrics" }) |name| {
+    for ([_][]const u8{ "storage", "records", "chunks", "inventories", "metrics", "lightning_rod" }) |name| {
         tests.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     }
     tests.addImport("fault_disk", b.createModule(.{ .root_source_file = storage.path("src/fault_disk.zig"), .target = target, .optimize = optimize }));

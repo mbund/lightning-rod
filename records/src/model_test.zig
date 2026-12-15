@@ -194,7 +194,7 @@ const Records = struct {
         self.resources = try records.Resources.init(allocator, io, self.resources_configuration);
         self.table = records.Table.init(try self.store.openSpace("model"), self.resources);
         if (self.stream) self.table.value_cache = .stream;
-        self.value = records.Value.init(try self.store.openSpace("value"));
+        self.value = records.Value.init(try self.store.openSpace("value"), self.resources);
         self.cache = if (self.pooled)
             .{ .pooled = try Pooled.init(allocator, io, self.table, self.cache_configuration) }
         else

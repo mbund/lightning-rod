@@ -12,6 +12,9 @@ pub const Merger = struct {
         key: [16]u8 = undefined,
         invalidated: bool = false,
         length: usize = 0,
+        /// The sections whose overlays the merged base takes in, a bit each: their rows go as it
+        /// is published, and no other.
+        overlaid: u64 = 0,
     };
     const scan_batch = 64;
     slots: []Slot,
@@ -184,6 +187,7 @@ pub const Merger = struct {
         std.debug.assert(slot.state == .preparing);
         if (slot.invalidated) return self.next_group < self.group_count or self.scan_more;
         slot.length = encoded.len;
+        slot.overlaid = snapshot.overlaid;
         slot.state = .ready;
         store.prepared.add(1);
         ready = true;

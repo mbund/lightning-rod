@@ -3,6 +3,7 @@ const storage = @import("storage");
 const records = @import("records");
 const Players = @import("players").players.Players;
 const Domains = @import("domains").domains.Domains;
+const Inputs = @import("lightning_rod").Inputs;
 const ticks = @import("ticks.zig");
 
 const Ticks = ticks.Ticks;
@@ -25,6 +26,8 @@ const World = struct {
     ticks: *Ticks,
     recorder: Recorder = .{},
     kind: ticks.Kind,
+    /// The simulation's tick, which the store resumes from and each step advances.
+    inputs: Inputs,
 
     fn init(self: *World, allocator: std.mem.Allocator, store: *storage.Store) !void {
         return self.initNamed(allocator, store, null);
@@ -38,7 +41,8 @@ const World = struct {
         try self.plugin.rebuildIndexes();
         self.domains = try Domains.init(allocator, .{}, .{ .players = &self.plugin });
         const workspaces = try records.Workspaces.init(allocator, store.io, .{});
-        self.ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024, .per_tick = 64 }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id) });
+        self.inputs = .{ .tick = store.lastTick() };
+        self.ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024, .per_tick = 64 }, .{ .domains = self.domains, .record_workspaces = workspaces, .storage = try store.openSpace(Ticks.id), .inputs = &self.inputs });
         self.recorder = .{ .owner = self.ticks };
         if (before) |name| _ = try self.ticks.register(name, .block, .init(Recorder, &self.recorder, Recorder.run));
         self.kind = try self.ticks.register("test:mark", .block, .init(Recorder, &self.recorder, Recorder.run));
@@ -46,6 +50,7 @@ const World = struct {
 
     fn step(self: *World) !void {
         self.domains.tick();
+        self.inputs.tick += 1;
         try self.ticks.tick();
     }
 
@@ -89,7 +94,7 @@ test "saved ticks keep their kind by name when kinds register in another order o
             if (run == 1) try std.testing.expectEqual(@as(i32, 7), world.recorder.runs[0].x);
         }
         try world.ticks.checkpoint(try store.openSpace(Ticks.id));
-        try store.waitDurable(try store.commit(run + 1));
+        try store.waitDurable(try store.commit(world.inputs.tick));
     }
 }
 
@@ -191,6 +196,7 @@ test "delays run on while a column is in view and stand still while it is not, a
             }
             std.mem.sort(Expected, expected.items, {}, Expected.before);
             ran.runs.clearRetainingCapacity();
+            world.inputs.tick += 1;
             try world.ticks.tick();
             now += 1;
             try std.testing.expectEqual(now, world.ticks.now());
@@ -204,7 +210,7 @@ test "delays run on while a column is in view and stand still while it is not, a
             if (random.uintLessThan(u8, 60) == 0) try world.ticks.checkpoint(try store.openSpace(Ticks.id));
         }
         try world.ticks.checkpoint(try store.openSpace(Ticks.id));
-        try store.waitDurable(try store.commit(run + 1));
+        try store.waitDurable(try store.commit(now));
     }
     try std.testing.expect(ran_total > 500 and overdue > 100 and stood > 10_000);
 }
@@ -230,7 +236,7 @@ test "imported ticks run their delays from when their column first loads, in the
         });
         try std.testing.expectError(error.InvalidTick, import.column(.{ .world = 0, .x = 1, .z = 0 }, &.{.{ .name = "test:mark", .position = .{ .x = 1, .y = 70, .z = 3 }, .delay = 0, .priority = .normal }}));
         try import.finish();
-        try store.waitDurable(try store.commit(1));
+        try store.waitDurable(try store.commit(0));
     }
     var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
     defer store.deinit();

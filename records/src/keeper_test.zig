@@ -174,8 +174,8 @@ test "a WAL far smaller than what is written is committed early and waits for ch
     var temporary = testing.tmpDir(.{ .iterate = true });
     defer temporary.cleanup();
     var world: World = undefined;
-    // 256 pages, about a page a row over 4,000 keys, and no commit for bytes written: only the
-    // WAL's own room asks for one.
+    // 256 pages, about a page a row over 4,000 keys: the WAL's budget alone says when the store
+    // commits its pages.
     try world.openSized(io, temporary.dir, 256, 1 << 40);
     defer world.close();
     try world.keeper.start();
@@ -193,8 +193,8 @@ test "a WAL far smaller than what is written is committed early and waits for ch
             entry.* = .{ .key = keyOf(key, number), .value = valueOf(value, number, count) };
         }
         try world.tables[0].putBatch(&writes);
-        // As the simulation commits: every twenty ticks, or at once when the store asks.
-        if (tick % 20 == 0 or world.store.commitWanted()) _ = try world.store.commit(tick);
+        // As the simulation commits: every tick.
+        _ = try world.store.commit(tick);
     }
     _ = try world.store.commit(700);
     for (values, 0..) |expected, number| {

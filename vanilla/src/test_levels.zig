@@ -8,6 +8,7 @@ const game_data = @import("game_data");
 const chunks = @import("chunks");
 const worlds = @import("worlds");
 const storage = @import("storage");
+const records = @import("records");
 const Blocks = @import("vanilla_content").blocks.Blocks;
 const Levels = @import("vanilla_bodies").levels.Levels;
 const ItemPhysics = @import("vanilla_item_entities").item_physics.ItemPhysics;
@@ -91,8 +92,8 @@ pub fn bringIn(loaded: *WorldBlocks, world: u32, x: i32) !void {
 }
 
 /// A world of sixteen sections from y 0, the first the test makes.
-pub fn testWorlds(allocator: std.mem.Allocator, space: storage.Space) !*worlds.Worlds {
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = space });
+pub fn testWorlds(allocator: std.mem.Allocator, space: storage.Space, workspaces: *records.Workspaces) !*worlds.Worlds {
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = space, .record_workspaces = workspaces });
     _ = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     return dimensions;
 }

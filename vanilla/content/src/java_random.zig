@@ -93,9 +93,9 @@ pub const JavaRandom = struct {
         return self.nextIntBounded(maximum - minimum + 1) + minimum;
     }
 
-    /// As the simulation's generators keep it: its seed, and the gaussian it holds, if it does.
+    /// As the simulation's digest reads it: its seed, and the gaussian it holds, if it does.
     pub fn generator(self: *JavaRandom) Generators.Generator {
-        return .init(JavaRandom, self, saveState, loadState);
+        return .init(JavaRandom, self, saveState);
     }
 
     fn saveState(self: *const JavaRandom) Generators.State {
@@ -104,12 +104,6 @@ pub const JavaRandom = struct {
         std.mem.writeInt(u64, bytes[8..16], @bitCast(self.next_gaussian), .little);
         bytes[16] = @intFromBool(self.have_next_gaussian);
         return bytes;
-    }
-
-    fn loadState(self: *JavaRandom, bytes: *const Generators.State) error{CorruptGenerator}!void {
-        const seed = std.mem.readInt(u64, bytes[0..8], .little);
-        if (seed & ~mask != 0 or bytes[16] > 1) return error.CorruptGenerator;
-        self.* = .{ .seed = seed, .next_gaussian = @bitCast(std.mem.readInt(u64, bytes[8..16], .little)), .have_next_gaussian = bytes[16] == 1 };
     }
 };
 

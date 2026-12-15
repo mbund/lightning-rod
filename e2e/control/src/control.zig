@@ -14,7 +14,6 @@ pub const Control = struct {
         players: *Players,
         reload: *Reload,
         persistence: *lightning_rod.storage.Store,
-        checkpoint: *lightning_rod.Checkpoint,
     };
     pub const channel = "lightning_rod:e2e";
     pub const message_bytes = 4096;
@@ -101,7 +100,6 @@ pub const Control = struct {
             fence.* = .{ .name = .{ .bytes = undefined, .len = @intCast(name.len) }, .handle = handle };
             if (durable) {
                 fence.durable = try std.math.add(u64, self.deps.persistence.lastTick(), 1);
-                self.deps.checkpoint.request();
             }
             @memcpy(fence.name.bytes[0..fence.name.len], name);
             self.fence_count += 1;

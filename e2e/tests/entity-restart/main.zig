@@ -35,6 +35,7 @@ const Probe = struct {
         reload: *Reload,
         control: *e2e.Control,
         storage: lightning_rod.storage.Space,
+        record_workspaces: *records.Workspaces,
     };
     const Phase = enum { waiting, settling, reloading, resumed, complete };
     /// What each was made with, to be found again after the restart.
@@ -55,7 +56,7 @@ const Probe = struct {
         const self = try allocator.create(Probe);
         self.* = .{ .deps = deps };
         var saved: [@sizeOf(Expected)]u8 = undefined;
-        if (try records.Value.init(deps.storage).read(&saved)) |length| {
+        if (try records.Value.init(deps.storage, deps.record_workspaces.resources).read(&saved)) |length| {
             if (length != saved.len) return error.InvalidEntityRestart;
             self.expected = std.mem.bytesToValue(Expected, &saved);
             self.phase = .resumed;
@@ -88,7 +89,7 @@ const Probe = struct {
 
     pub fn checkpoint(self: *Probe, space: lightning_rod.storage.Space) !void {
         if (self.phase != .reloading and self.phase != .resumed and self.phase != .complete) return;
-        try records.Value.init(space).write(std.mem.asBytes(&self.expected));
+        try records.Value.init(space, self.deps.record_workspaces.resources).write(std.mem.asBytes(&self.expected));
     }
 
     pub fn tick(self: *Probe) !void {

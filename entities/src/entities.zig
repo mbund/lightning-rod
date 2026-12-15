@@ -404,8 +404,6 @@ pub const Entities = struct {
         if (next_id == 0) return error.Corrupt;
         self.next_id = next_id;
         self.checkpointed_id = next_id;
-        self.inputs = deps.inputs;
-        deps.inputs.reserveReleases(self.directory.capacity(), .init(Entities, self, freeSlot));
         return self;
     }
 
@@ -425,7 +423,20 @@ pub const Entities = struct {
         // place: memory is the bound, and this only sizes what is kept by slot.
         self.directory = try .init(allocator, &self.pool, @min((configuration.memory - configuration.player_memory) / min_entity_bytes, std.math.maxInt(i32) - 1));
         self.places = try .init(allocator, &self.pool, &self.directory);
+        // Reserved here, so a reservation holds the room a record of releases takes.
+        self.inputs = deps.inputs;
+        deps.inputs.reserveReleases(self.directory.capacity(), .init(Entities, self, freeSlot));
         return self;
+    }
+
+    /// Entities of their own for tests, with no server around them: `memory` bytes, and inputs
+    /// of their own that no tick records.
+    pub fn forTests(allocator: std.mem.Allocator, io: std.Io, memory: usize) !*Entities {
+        const inputs = try allocator.create(Inputs);
+        inputs.* = .{};
+        var deps: Dependencies = undefined;
+        deps.inputs = inputs;
+        return allocate(allocator, io, .{ .memory = memory }, deps);
     }
 
     /// Reserves a contiguous range of ids.
@@ -712,7 +723,7 @@ pub const EntityTicks = struct {
 test "memory near full stops the server cleanly at the next tick's start" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const held = try Entities.allocate(arena.allocator(), std.testing.io, .{ .memory = 64 * pool.page_bytes }, undefined);
+    const held = try Entities.forTests(arena.allocator(), std.testing.io, 64 * pool.page_bytes);
     try held.settle();
     try std.testing.expectEqual(@as(?anyerror, null), held.stopReason());
     // Entities come until what is left is less than a tick's room.
@@ -738,7 +749,7 @@ test "a pass hands each table's rows in stretches, broken where another table or
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const owner = try Entities.allocate(allocator, std.testing.io, .{ .memory = 256 * pool.page_bytes }, undefined);
+    const owner = try Entities.forTests(allocator, std.testing.io, 256 * pool.page_bytes);
     const Rows = KindTable(struct { body: Body, value: u32 });
     var first = try Rows.init(allocator, &owner.pool, &owner.directory, .of(&.{1}));
     var second = try Rows.init(allocator, &owner.pool, &owner.directory, .of(&.{2}));

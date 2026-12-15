@@ -213,7 +213,6 @@ test "bounded worker batches reuse scratch and retire worlds before admitting de
     try std.testing.expect(worlds[0].slot == &slots.hub);
     try std.testing.expectEqual(@as(u64, 2), worlds[0].simulation.?.completed_tick);
     try pool.apply(&worlds, .pause);
-    try pool.apply(&worlds, .save);
     try pool.apply(&worlds, .close);
     try store.waitDurable(try store.commit(1));
     worlds[0].slot = &slots.hub;
@@ -232,7 +231,7 @@ test "bounded worker batches reuse scratch and retire worlds before admitting de
         try std.testing.expectEqual(@as(u16, game_data.registry.block_dirt_default_state), try Read.run(worlds[0].simulation.?.get(Chunks), section, block_index));
     }
     var restored = (try world_storage.open(1)).?;
-    try std.testing.expectEqual(@as(u128, 1), (try catalog.State.read(try restored.transaction().openSpace(catalog.island_namespace))).owner().?);
+    try std.testing.expectEqual(@as(u128, 1), (try catalog.State.read(try restored.transaction().openSpace(catalog.island_namespace), resources)).owner().?);
     try std.testing.expectEqual(@as(u64, 2), restored.tick);
     try std.testing.expectEqual(reserved, memory.assigned_bytes);
 }

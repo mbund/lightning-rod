@@ -107,7 +107,6 @@ pub const Import = struct {
     source: Column = undefined,
     entity_ids: std.AutoHashMap(u128, void),
     player_ids: std.AutoHashMap(u128, u128),
-    sequence: u64 = 0,
     lighting: *Lighting,
     columns: std.AutoArrayHashMapUnmanaged(chunks.Light.Column, void),
     /// Inhabited times read since the last save.
@@ -117,8 +116,8 @@ pub const Import = struct {
         const content = try vanilla.prepareDefinitions(allocator);
         const kinds = try vanilla.RecipeKinds.init(allocator, content);
         const workspace = try records.Workspaces.init(allocator, io, .{});
-        const identity = try vanilla.RegistryIdentity.init(allocator, .{ .storage = try store.openSpace(vanilla.RegistryIdentity.id) });
-        const worlds = try Worlds.init(allocator, .{}, .{ .storage = try store.openSpace(Worlds.id) });
+        const identity = try vanilla.RegistryIdentity.init(allocator, .{ .storage = try store.openSpace(vanilla.RegistryIdentity.id), .record_workspaces = workspace });
+        const worlds = try Worlds.init(allocator, .{}, .{ .storage = try store.openSpace(Worlds.id), .record_workspaces = workspace });
         _ = try vanilla.VanillaWorlds.init(allocator, .{ .registry_identity = identity, .worlds = worlds, .dimensions = content.dimensions });
         var recipe_names = std.StringHashMap(usize).init(allocator);
         const recipe_identities = try allocator.alloc([32]u8, content.book.table.book.len);
@@ -203,8 +202,8 @@ pub const Import = struct {
         try self.spawn.checkpoint(try self.store.openSpace(vanilla.Spawn.id));
         try vanilla.LocalDifficulty.save(try self.store.openSpace(vanilla.LocalDifficulty.id), self.workspace.resources, self.inhabited.items);
         self.inhabited.clearRetainingCapacity();
-        self.sequence += 1;
-        try self.store.waitDurable(try self.store.commit(self.sequence));
+        // Every commit as of tick zero, where the server begins: clocks are kept from it.
+        try self.store.waitDurable(try self.store.commit(0));
         const threshold = self.store.limits.checkpoint_bytes;
         self.store.limits.checkpoint_bytes = 64;
         defer self.store.limits.checkpoint_bytes = threshold;

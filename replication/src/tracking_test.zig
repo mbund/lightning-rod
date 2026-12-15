@@ -25,7 +25,7 @@ const Fixture = struct {
         const records = try allocator.alloc(Players.Player, count);
         for (records, 0..) |*player, index| player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .stage = .ready, .position = .{ .x = 0, .y = 64, .z = 0 } };
         self.* = .{
-            .entities = try entities.Entities.allocate(allocator, std.testing.io, .{ .memory = 1024 * entities.pool.page_bytes }, undefined),
+            .entities = try entities.Entities.forTests(allocator, std.testing.io, 1024 * entities.pool.page_bytes),
             .records = records,
             .players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 6 }, .spawn_world = 0, .records = records, .dig_handlers = &.{} },
             .tracking = undefined,

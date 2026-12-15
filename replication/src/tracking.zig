@@ -481,7 +481,7 @@ pub const Tracking = struct {
     pub fn forTests(allocator: std.mem.Allocator, players: *Players) !*Tracking {
         // The players' entities, where they placed themselves; or made here, for them to use.
         const owned = players.entities orelse made: {
-            const made = try Entities.allocate(allocator, std.testing.io, .{ .memory = 1024 * entities_module.pool.page_bytes }, undefined);
+            const made = try Entities.forTests(allocator, std.testing.io, 1024 * entities_module.pool.page_bytes);
             players.entities = made;
             break :made made;
         };

@@ -167,8 +167,6 @@ pub const Keeper = struct {
     commits: std.atomic.Value(u64) = .init(0),
     tick: std.atomic.Value(u64),
     rows_since_commit: std.atomic.Value(bool) = .init(false),
-    /// The store's WAL fills, or a commit's worth was written: whoever commits is asked to now.
-    wanted: std.atomic.Value(bool) = .init(false),
     /// Commits in the log, those synced, and those the sync under way covers.
     logged: u64 = 0,
     synced: std.atomic.Value(u64) = .init(0),
@@ -179,9 +177,9 @@ pub const Keeper = struct {
     synced_mutex: std.Io.Mutex = .init,
     synced_changed: std.Io.Condition = .init,
 
-    /// Bytes of the log since the store last committed its pages, and the commit under way: what
-    /// the log no longer needs once it is durable.
-    since_settled: u64 = 0,
+    /// Where the log was as the store last committed its pages, and that commit while under way:
+    /// the log before it is not needed once it is durable.
+    settled_end: log_module.Position = 0,
     settling: ?struct { commit: storage.CommitId, segment: u64 } = null,
     last_tick: u64,
     /// What the log held was left out as it was opened.
@@ -484,7 +482,20 @@ pub const Keeper = struct {
 
     /// Everything handed over is in the store and durable, and the store is the caller's alone.
     pub fn stop(self: *Keeper) void {
-        const thread = self.thread orelse return;
+        if (!self.halt()) return;
+        if (self.failed.load(.acquire)) return;
+        self.settleNow() catch |err| self.fail(err);
+    }
+
+    /// The thread stops as a crash would leave the files: the store commits nothing more, so what
+    /// it holds past its last commit is in the log alone. For crash tests, which open the files again.
+    pub fn abandon(self: *Keeper) void {
+        if (!self.halt()) return;
+        if (self.settling) |settling| self.store.waitDurable(settling.commit) catch {};
+    }
+
+    fn halt(self: *Keeper) bool {
+        const thread = self.thread orelse return false;
         self.stopping.store(true, .release);
         self.wake();
         thread.join();
@@ -494,8 +505,7 @@ pub const Keeper = struct {
         self.sync_ring.deinit();
         _ = linux.close(self.wake_fd);
         self.wake_fd = -1;
-        if (self.failed.load(.acquire)) return;
-        self.settleNow() catch |err| self.fail(err);
+        return true;
     }
 
     pub fn check(self: *const Keeper) !void {
@@ -684,7 +694,7 @@ pub const Keeper = struct {
 
     fn journalState(context: *anyopaque) storage.Journal.State {
         const self: *Keeper = @ptrCast(@alignCast(context));
-        return .{ .tick = self.tick.load(.acquire), .durable = self.durable_tick.load(.acquire), .commits = self.commits.load(.acquire), .written = self.rows_since_commit.load(.acquire), .wanted = self.wanted.load(.acquire) };
+        return .{ .tick = self.tick.load(.acquire), .durable = self.durable_tick.load(.acquire), .commits = self.commits.load(.acquire), .written = self.rows_since_commit.load(.acquire) };
     }
 
     // The keeper's thread.
@@ -779,13 +789,10 @@ pub const Keeper = struct {
         try self.log.append(.rows, &.{bytes});
         var count: usize = 0;
         while (try rows.next()) |row| : (count += 1) self.scratch[count] = .{ .key = row.key, .value = row.value };
-        self.since_settled += bytes.len;
         self.rows_in_commit = true;
         try self.awaitWal();
         if (self.audit) |audit| try auditRows(audit, rows.table, table, self.scratch[0..count]);
         try table.putBatch(self.scratch[0..count]);
-        const use = self.store.walUse();
-        self.wanted.store(self.since_settled >= self.store.settleBytes() or (use.halfFull() and use.uncommitted != 0), .release);
     }
 
     /// Each row held to what its table stores, or to the row before it of the same key, before
@@ -842,8 +849,8 @@ pub const Keeper = struct {
         }
         if (!self.sync_active) try self.beginSync();
         // The store commits its pages only here, between one commit and the next, and only once
-        // the log has all of it synced.
-        if (self.settling == null and (self.since_settled >= self.store.settleBytes() or self.log.full() or self.store.walUse().halfFull())) {
+        // the log has all of it synced: when what a crash would replay reaches its budget.
+        if (self.settling == null and self.unsettled() >= self.settleBudget()) {
             while (self.sync_active) try self.pollSync(true);
             try self.settle();
         }
@@ -877,6 +884,19 @@ pub const Keeper = struct {
         if (self.logged > self.syncing) try self.beginSync();
     }
 
+    /// What a crash would have recovery redo: the log since the store last committed its pages, and
+    /// the pages written since, which the WAL holds uncommitted.
+    fn unsettled(self: *Keeper) u64 {
+        return self.log.end() - self.settled_end + @as(u64, self.store.walUse().uncommitted) * storage.page_size;
+    }
+
+    /// Half the owner's budget for the log on disk, the WAL's: the other half is for what is
+    /// written while the store commits and maintenance folds the WAL into the database. No other
+    /// bound is needed: the log and the WAL are both disk that recovery reads.
+    fn settleBudget(self: *Keeper) u64 {
+        return @as(u64, self.store.walUse().limit) * storage.page_size / 2;
+    }
+
     /// The store commits its pages as of the last marker, and the log begins a segment, so what is
     /// before it can go once the store is durable.
     fn settle(self: *Keeper) !void {
@@ -887,7 +907,7 @@ pub const Keeper = struct {
         const id = try self.store.commit(self.last_tick);
         try self.store.submitSync(id);
         self.counters.settles.add(1);
-        self.since_settled = 0;
+        self.settled_end = self.log.end();
         self.settling = .{ .commit = id, .segment = self.log.segment };
     }
 
@@ -909,7 +929,7 @@ pub const Keeper = struct {
         self.last_tick = @max(self.last_tick, self.store.lastTick());
         try self.store.waitDurable(try self.store.commit(self.last_tick));
         try self.log.cut(self.log.segment);
-        self.since_settled = 0;
+        self.settled_end = self.log.end();
         self.settling = null;
     }
 };

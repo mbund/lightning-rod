@@ -39,9 +39,6 @@ pub const Definition = extern struct {
 
 pub const Commit = extern struct { tick: u64, run: u64, hash: u64 };
 
-/// How long a segment grows before the next commit begins another: what is cut goes a segment at
-/// a time, so it is the granularity of the disk the log holds, not a bound on it.
-pub const segment_bytes = 16 * 1024 * 1024;
 pub const default_buffer_bytes = 256 * 1024;
 
 pub const Log = struct {
@@ -116,11 +113,6 @@ pub const Log = struct {
     /// Where the next byte goes.
     pub fn end(self: *const Log) Position {
         return self.start + self.written + self.buffered;
-    }
-
-    /// Whether a commit should begin another segment.
-    pub fn full(self: *const Log) bool {
-        return self.written + self.buffered >= segment_bytes;
     }
 
     /// The segment ends and the next begins. Between commits alone, with everything synced.

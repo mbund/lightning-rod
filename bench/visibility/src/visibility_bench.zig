@@ -151,7 +151,7 @@ pub fn loadWorld(init: std.process.Init, allocator: std.mem.Allocator, options: 
     defer registry.deinit();
     var store = try storage.Store.init(allocator, init.io, .{ .path = options.world.? });
     defer store.deinit();
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 16 }, .{ .storage = try store.openSpace(worlds.Worlds.id) });
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 16 }, .{ .storage = try store.openSpace(worlds.Worlds.id), .record_workspaces = try records.Workspaces.init(allocator, init.io, .{}) });
     const dimension = (dimensions.find("minecraft:overworld") orelse return error.MissingOverworld).dimension;
     if (dimension.sectionCount() > 24) return error.UnsupportedWorldHeight;
     var feet = options.feet orelse .{ 8500, 65000, 8500 };

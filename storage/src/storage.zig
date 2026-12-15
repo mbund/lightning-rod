@@ -143,6 +143,7 @@ pub const Space = struct {
         return if (root == 0) null else @fromBackingInt(@intCast(root));
     }
     pub fn setRoot(self: Space, root: ?PageId) Error!void {
+        self.store.assertOwned();
         const operation = self.store.enter(.pages);
         defer operation.end();
         const lease = self.store.resources.acquireBuffers(self.store.cache_token);
@@ -662,8 +663,7 @@ pub const DiskCache = struct {
 /// Whoever keeps a store's tables on a thread of its own: from any other thread, commits and waits
 /// go to it.
 pub const Journal = struct {
-    /// `wanted`: the journal asks for a commit at once, as its store's WAL fills.
-    pub const State = struct { tick: u64, durable: u64, commits: u64, written: bool, wanted: bool };
+    pub const State = struct { tick: u64, durable: u64, commits: u64, written: bool };
 
     context: *anyopaque,
     /// Whether this thread uses the store directly.
@@ -711,6 +711,12 @@ pub const Store = struct {
         assert(self.compound_owner.load(.monotonic) == 0);
         self.compound_owner.store(thread, .release);
         return .{ .store = self, .owns = true };
+    }
+
+    /// With a journal, pages change on its thread alone: what another wrote would not be in the
+    /// journal, and a crash would lose it.
+    fn assertOwned(self: *const Store) void {
+        assert(self.handed() == null);
     }
 
     /// The journal, from a thread that does not use the store directly.
@@ -1292,16 +1298,6 @@ pub const Store = struct {
         return .{ .pages = self.locations.count(), .uncommitted = self.dirty_count, .limit = self.limits.maximum_wal_pages };
     }
 
-    /// Whether whoever commits should do so now rather than at its next turn: the WAL is half full,
-    /// or so much was written that its commit is due.
-    pub fn commitWanted(self: *Store) bool {
-        if (self.handed()) |journal| return journal.state(journal.context).wanted;
-        return self.walUse().halfFull();
-    }
-    /// How much may be written before its pages should be committed.
-    pub fn settleBytes(self: *const Store) u64 {
-        return self.limits.checkpoint_bytes;
-    }
     pub fn durableTick(self: *const Store) u64 {
         if (self.handed()) |journal| return journal.state(journal.context).durable;
         return self.published_durable.load(.acquire);
@@ -1945,6 +1941,7 @@ pub const Store = struct {
     }
 
     fn writePages(self: *Store, space: SpaceId, writes: []const Write) Error!void {
+        self.assertOwned();
         try self.check();
         self.page_write_bytes.add(writes.len * page_size);
         errdefer self.failed = true;
@@ -1975,6 +1972,7 @@ pub const Store = struct {
     }
 
     fn allocatePages(self: *Store, space: SpaceId, ids: []PageId) Error!void {
+        self.assertOwned();
         try self.check();
         errdefer self.failed = true;
         var at: usize = 0;
@@ -2024,6 +2022,7 @@ pub const Store = struct {
     }
 
     fn freePages(self: *Store, space: SpaceId, ids: []const PageId) Error!void {
+        self.assertOwned();
         try self.check();
         if (ids.len == 0) return;
         errdefer self.failed = true;

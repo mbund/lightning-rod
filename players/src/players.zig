@@ -185,7 +185,7 @@ pub const Players = struct {
         const owned = self.entities orelse owned: {
             // Made without a server's entities, as in tests: room for its players of its own.
             const pages = @max(64, self.records.len * 2048 / entities.pool.page_bytes + 64);
-            const made = try entities.Entities.allocate(allocator, undefined, .{ .memory = pages * entities.pool.page_bytes }, undefined);
+            const made = try entities.Entities.forTests(allocator, undefined, pages * entities.pool.page_bytes);
             self.entities = made;
             break :owned made;
         };
@@ -1371,7 +1371,7 @@ test "disconnect stages player state until the next complete checkpoint" {
         defer arena.deinit();
         const first = store.transaction();
         const space = try first.openSpace(Players.id);
-        const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try first.openSpace("worlds") });
+        const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try first.openSpace("worlds"), .record_workspaces = record_workspaces });
         const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
         var records: [1]Players.Player = @splat(.{});
         // Players reads what sessions knew of a player as it joins; these know nothing.
@@ -1445,7 +1445,7 @@ test "rotation validation precedes movement and normalizes movement teleports an
     const transaction = store.transaction();
     defer transaction.fail();
     const space = try transaction.openSpace(Players.id);
-    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds") });
+    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = &record_workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     const handle: sessions.Handle = .{ .index = 0, .generation = 1 };
     var records: [1]Players.Player = .{.{ .handle = handle, .uuid = 1, .world = world, .name = @splat(0), .stage = .ready }};
@@ -1531,7 +1531,7 @@ test "a move too far from where the tick began is put back, as vanilla's moved t
     defer arena.deinit();
     const transaction = store.transaction();
     defer transaction.fail();
-    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds") });
+    const dimensions = try worlds.Worlds.init(arena.allocator(), .{ .maximum = 1 }, .{ .storage = try transaction.openSpace("worlds"), .record_workspaces = &record_workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     const handle: sessions.Handle = .{ .index = 0, .generation = 1 };
     var records: [1]Players.Player = .{.{ .handle = handle, .uuid = 1, .world = world, .name = @splat(0), .stage = .ready, .position = .{ .x = 5, .y = 65, .z = 0.5 }, .first_good = .{ .x = 5, .y = 65, .z = 0.5 } }};
@@ -1590,7 +1590,7 @@ test "lifecycle batches preserve saved state and leave rejoin ordering" {
     defer resources.deinit();
     var workspaces: persistent_records.Workspaces = .{ .resources = resources };
     const space = try store.openSpace(Players.id);
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = &workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     var rows: [3]Players.Player = @splat(.{});
     // Players reads what sessions knew of a player as it joins; these know nothing.

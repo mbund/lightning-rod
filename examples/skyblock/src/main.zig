@@ -70,7 +70,9 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
     defer allocator.free(root_path);
     var root_store = try lightning_rod.storage.Store.init(memory.allocator("storage"), init.io, .{ .path = root_path, .metrics = &registry, .readers = pool_size * 2 + 1 });
     defer root_store.deinit();
-    var catalog = try Catalog.open(&root_store);
+    const root_resources = try records.Resources.init(memory.allocator("records"), init.io, .{ .readers = 1, .writers = 1 });
+    defer root_resources.deinit();
+    var catalog = try Catalog.open(&root_store, root_resources);
     var world_storage = try Worlds.init(&root_store, init.io);
     const chat = try allocator.create(ChatChannel);
     defer allocator.destroy(chat);
@@ -213,15 +215,10 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
         try pool.reconcile(worlds);
         try network.check();
         try maintenance.check();
-        var save_requested = false;
-        for (worlds) |*island| if (island.simulation) |simulation| {
-            save_requested = save_requested or simulation.save_requested.requested;
-        };
-        if (save_requested) {
-            try pool.apply(worlds, .save);
-            try catalog.write(try root_store.openSpace("skyblock:islands"));
-            try root_store.submitSync(try root_store.commit(root_store.lastTick() + 1));
-        }
+        // Every tick ends committed: each island staged what its tick changed, and the catalog
+        // is written if it changed.
+        try catalog.write(try root_store.openSpace("skyblock:islands"), root_resources);
+        try root_store.submitSync(try root_store.commit(root_store.lastTick() + 1));
         var requested = reload_requested.swap(false, .acq_rel);
         reply_island = std.math.maxInt(u16);
         for (worlds, 0..) |*island, index| if (island.request.pending) {
@@ -244,8 +241,7 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
             try network.pause(host.timing.shutdownDeadline(init.io));
             try pool.apply(worlds, .pause);
             maintenance.stop();
-            try pool.apply(worlds, .save);
-            try catalog.write(try root_store.openSpace("skyblock:islands"));
+            try catalog.write(try root_store.openSpace("skyblock:islands"), root_resources);
             try root_store.waitDurableUntil(try root_store.commit(root_store.lastTick() + 1), host.timing.shutdownDeadline(init.io));
             const snapshot = try execve.create();
             defer snapshot.close(init.io);
@@ -286,7 +282,7 @@ pub fn run(init: std.process.Init, config: Configuration) !void {
     }
     try pool.apply(worlds, .pause);
     try pool.apply(worlds, .close);
-    try catalog.write(try root_store.openSpace("skyblock:islands"));
+    try catalog.write(try root_store.openSpace("skyblock:islands"), root_resources);
     network.stop();
     try root_store.waitDurableUntil(try root_store.commit(root_store.lastTick() + 1), host.timing.shutdownDeadline(init.io));
 }

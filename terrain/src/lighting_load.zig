@@ -139,7 +139,7 @@ test "cold lighting streams do not block a ready player behind a paused generato
     var path: [256]u8 = undefined;
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/independent-streams", .{directory.sub_path}) });
     defer store.deinit();
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 2 }, .{ .storage = try store.openSpace("worlds") });
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 2 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     for ([_][]const u8{ "test:cold", "test:ready" }) |name| _ = try dimensions.create(.{ .name = name, .dimension = .{ .name = name, .minimum_section = 0, .section_count = 1, .skylight = false } });
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);
@@ -258,7 +258,7 @@ test "edited light reaches holders at the edge of their view exactly, and only w
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = resources });
     const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 3, .section_count = 3, .skylight = true };
     const world = try dimensions.create(.{ .name = "test:edited", .dimension = dimension });
     const light_sections = dimension.sectionCount() + 2;
@@ -505,7 +505,7 @@ test "a column larger than a page goes alone with room for it, and its player st
     var path: [256]u8 = undefined;
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/large-column", .{directory.sub_path}) });
     defer store.deinit();
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     const world = try dimensions.create(.{ .name = "test:large", .dimension = .{ .name = "test:dimension", .minimum_section = -4, .section_count = 24, .skylight = true } });
     var catalog = try protocols.Default.init(allocator);
     defer catalog.deinit(allocator);

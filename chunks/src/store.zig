@@ -367,6 +367,9 @@ pub const Store = struct {
         generation: u64 = 0,
         revision: u64 = 0,
         locations: [maximum_sections]Location = undefined,
+        /// The sections that may have an overlay row, a bit each: all of them once the group is
+        /// loaded, then as written since. It outlives edits in place.
+        overlaid: u64 = std.math.maxInt(u64),
     };
     fn locate(self: *const Store, bytes: ?[]const u8, locations: []Location) !void {
         std.debug.assert(locations.len == self.section_count);
@@ -393,6 +396,7 @@ pub const Store = struct {
             if (layout.generation == lease.generation and layout.revision == revision) continue;
             const bytes = lease.read();
             try self.locate(bytes, layout.locations[0..self.section_count]);
+            if (layout.generation != lease.generation) layout.overlaid = std.math.maxInt(u64);
             layout.generation = lease.generation;
             layout.revision = revision;
             self.layout_builds += 1;
@@ -903,7 +907,10 @@ pub const Store = struct {
                 },
                 else => return err,
             };
-            if (snapshot) |value| value.overlay_bytes += window.overlay_bytes;
+            if (snapshot) |value| {
+                value.overlay_bytes += window.overlay_bytes;
+                value.overlaid |= window.overlaid << @intCast(begin);
+            }
             begin += count;
         }
     }
@@ -958,6 +965,8 @@ pub const Store = struct {
                 if (snapshot) |value| {
                     value.generations[index] = if (bytes) |base| std.mem.readInt(u64, base[0..8], .little) else 0;
                     value.overlay_bytes += overlay_length orelse 0;
+                    std.debug.assert(index < 64);
+                    if (overlay_length != null) value.overlaid |= @as(u64, 1) << @intCast(index);
                 }
                 const location = locations[at.part];
                 const size = location.end - location.begin;
@@ -1325,6 +1334,12 @@ pub const Store = struct {
                         parts[target.part] = value;
                         replaced[target.part] = true;
                     }
+                    // A section that has no overlay row needs no row taken out.
+                    const bit = @as(u64, 1) << @intCast(target.part);
+                    if (overlay_writes[overlay_count].value == null) {
+                        if (layout.overlaid & bit == 0) continue;
+                        layout.overlaid &= ~bit;
+                    } else layout.overlaid |= bit;
                     overlay_count += 1;
                 }
                 var length: usize = self.header_bytes;
@@ -2116,7 +2131,9 @@ pub const Store = struct {
         };
     }
 
-    pub const Snapshot = struct { generations: []u64, overlay_bytes: usize = 0 };
+    /// What a snapshot read found beside the sections: each one's base generation, the bytes of
+    /// their overlays, and which of them, a bit a request, have an overlay row.
+    pub const Snapshot = struct { generations: []u64, overlay_bytes: usize = 0, overlaid: u64 = 0 };
 
     pub fn discoveryRevision(self: *Store) ?u64 {
         self.mutex.lockUncancelable(self.io);
@@ -2206,9 +2223,13 @@ pub const Store = struct {
         const keys = self.writer.publication_keys[0..self.section_count];
         const removals = self.writer.removals[0..self.section_count];
         self.sectionKeys(&selected.key, keys);
-        for (keys, removals) |*key, *remove| remove.* = .{ .key = key, .value = null };
+        var removed: usize = 0;
+        for (keys, 0..) |*key, section| if (selected.overlaid & (@as(u64, 1) << @intCast(section)) != 0) {
+            removals[removed] = .{ .key = key, .value = null };
+            removed += 1;
+        };
         try self.bases.backend.table.putBatch(&.{base});
-        try self.overlays.putBatch(removals);
+        try self.overlays.putBatch(removals[0..removed]);
         self.merged.add(1);
         return 1;
     }

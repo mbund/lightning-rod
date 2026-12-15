@@ -125,7 +125,7 @@ test "lists hold what was appended in order, and give their blocks back" {
     const Lists = BlockLists(Value);
     const owners = 1100;
     // Room for far fewer pages than owners.
-    const held = try entities.Entities.allocate(allocator, std.testing.io, .{ .memory = 64 * entities.pool.page_bytes }, undefined);
+    const held = try entities.Entities.forTests(allocator, std.testing.io, 64 * entities.pool.page_bytes);
     var lists = try Lists.init(allocator, &held.pool, owners);
     const model = try allocator.alloc(std.ArrayList(u32), owners);
     for (model) |*list| list.* = .empty;

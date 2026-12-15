@@ -11,6 +11,7 @@ const std = @import("std");
 const test_levels = @import("test_levels.zig");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const storage = @import("storage");
+const records = @import("records");
 const metrics = @import("metrics");
 const sessions = @import("sessions");
 const RecipeBook = @import("vanilla_containers").recipe_book.RecipeBook;
@@ -76,7 +77,7 @@ test "recipe book packets encode loaded recipes for every selected protocol" {
         .inventory = fixture.menus,
         .inventories = fixture.ownership,
         .items = fixture.items,
-        .world_blocks = try blocksOf(allocator, try chunksOf(allocator, &store, &registry, fixture), &store),
+        .world_blocks = try blocksOf(allocator, try chunksOf(allocator, &store, &registry, fixture), &store, fixture.players.deps.record_workspaces),
         .input = fixture.input,
         .packets = sender,
         .storage = try store.openSpace("recipe_book"),
@@ -125,7 +126,7 @@ test "late dimension overrides update fresh worlds and validate persisted geomet
         const allocator = arena.allocator();
         const content = (try vanilla_content.prepare(allocator)).dimensions;
         const space = try store.openSpace("worlds");
-        const catalog = try worlds.Worlds.init(allocator, .{ .maximum = 3 }, .{ .storage = space });
+        const catalog = try worlds.Worlds.init(allocator, .{ .maximum = 3 }, .{ .storage = space, .record_workspaces = try records.Workspaces.init(allocator, std.testing.io, .{}) });
         const defaults = try VanillaWorlds.init(allocator, .{ .registry_identity = undefined, .worlds = catalog, .dimensions = content });
         if (pass == 1) try std.testing.expectError(error.DimensionIdentityChanged, content.registry.validate());
         try content.addDefinitions(.{ .dimensions = &.{.{ .name = "minecraft:overworld", .definition = .{ .min_y = 0, .height = 256, .logical_height = 256 } }} });
@@ -249,6 +250,6 @@ fn chunksOf(allocator: std.mem.Allocator, store: *storage.Store, registry: *metr
     });
 }
 
-fn blocksOf(allocator: std.mem.Allocator, terrain: *chunks.Chunks, store: *storage.Store) !*WorldBlocks {
-    return test_levels.worldBlocks(allocator, try @import("vanilla_definitions").defaults.blocks(allocator), terrain, try test_levels.testWorlds(allocator, try store.openSpace("recipe_worlds")));
+fn blocksOf(allocator: std.mem.Allocator, terrain: *chunks.Chunks, store: *storage.Store, workspaces: *records.Workspaces) !*WorldBlocks {
+    return test_levels.worldBlocks(allocator, try @import("vanilla_definitions").defaults.blocks(allocator), terrain, try test_levels.testWorlds(allocator, try store.openSpace("recipe_worlds"), workspaces));
 }

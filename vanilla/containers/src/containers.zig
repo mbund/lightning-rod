@@ -242,7 +242,17 @@ pub const Containers = struct {
 
     /// A block entity with work to do, in the order they began, as vanilla's block entity tickers
     /// are. One done stays where it is until the tick's end closes the gap.
-    pub const Resident = struct { key: Key, kind: KindId, gone: bool = false, state: [state_bytes]u8 align(8) };
+    /// A ticking block entity: its state, and the state its row holds, if it has one.
+    pub const Resident = struct { key: Key, kind: KindId, gone: bool = false, stored: bool, state: [state_bytes]u8 align(8), saved: [state_bytes]u8 align(8) };
+
+    /// Whether a ticking block entity changed since its row was written, which its kind writes
+    /// now if it did: a row is written once for each change, never because a commit came.
+    pub fn unsaved(resident: *Resident) bool {
+        if (resident.stored and std.mem.eql(u8, &resident.state, &resident.saved)) return false;
+        resident.saved = resident.state;
+        resident.stored = true;
+        return true;
+    }
 
     allocator: std.mem.Allocator,
     deps: Dependencies,
@@ -341,17 +351,18 @@ pub const Containers = struct {
         return self.active.at(index.*);
     }
 
-    /// A block entity ticks from now on, at the end of the list, with `state`, unless it already
-    /// does. Null when memory holds no more.
-    pub fn start(self: *Containers, kind: KindId, key: Key, state: []const u8) !?*Resident {
+    /// A block entity ticks from now on, at the end of the list, with `state`, which its row holds
+    /// if `stored`, unless it already does. Null when memory holds no more.
+    pub fn start(self: *Containers, kind: KindId, key: Key, state: []const u8, stored: bool) !?*Resident {
         assert(self.kinds.items[kind].ticker != null and state.len <= state_bytes);
         if (self.ticking(key)) |resident| {
             assert(resident.kind == kind);
             return resident;
         }
         if (!self.room()) return null;
-        var resident: Resident = .{ .key = key, .kind = kind, .state = @splat(0) };
+        var resident: Resident = .{ .key = key, .kind = kind, .stored = stored, .state = @splat(0), .saved = undefined };
         @memcpy(resident.state[0..state.len], state);
+        resident.saved = resident.state;
         const index = try self.active.append(resident);
         assert(try self.active_index.add(key.place(), @intCast(index)));
         self.active_count += 1;

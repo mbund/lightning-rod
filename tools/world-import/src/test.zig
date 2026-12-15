@@ -450,20 +450,21 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expectEqual(@as(f32, 0.25), xp.progress);
     const digests = try allocator.create(lightning_rod.Digests);
     digests.* = .{};
-    const clock = try vanilla.Time.init(allocator, .{}, .{ .storage = try store.openSpace(vanilla.Time.id), .digests = digests });
+    var at_start: lightning_rod.Inputs = .{};
+    const clock = try vanilla.Time.init(allocator, .{}, .{ .storage = try store.openSpace(vanilla.Time.id), .record_workspaces = native.workspace, .inputs = &at_start, .digests = digests });
     try std.testing.expectEqual(@as(i64, 90000), clock.game_time);
     try std.testing.expectEqual(@as(i64, 12345), clock.day_time);
     try std.testing.expect(!clock.daylight_cycle);
-    const weather = try vanilla.Weather.init(allocator, .{}, .{ .storage = try store.openSpace(vanilla.Weather.id), .digests = digests });
+    const weather = try vanilla.Weather.init(allocator, .{}, .{ .storage = try store.openSpace(vanilla.Weather.id), .record_workspaces = native.workspace, .inputs = &at_start, .digests = digests });
     try std.testing.expect(weather.raining and !weather.weather_cycle);
     try std.testing.expectEqual(@as(i32, 6000), weather.rain_ticks);
     var border_bytes: [128]u8 = undefined;
-    const border_length = (try records.Value.init(try store.openSpace(vanilla.WorldBorder.id)).read(&border_bytes)).?;
+    const border_length = (try records.Value.init(try store.openSpace(vanilla.WorldBorder.id), native.workspace.resources).read(&border_bytes)).?;
     const border = try vanilla.WorldBorder.Settings.decode(border_bytes[0..border_length]);
     // The time left counts whole ticks.
     try std.testing.expectEqual(vanilla.WorldBorder.Settings{ .center_x = 100.5, .center_z = 300, .size = 512, .damage_per_block = 0.5, .warning_blocks = 8, .target = 256, .remaining = 40 }, border);
     var difficulty_bytes: [3]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, 3), try records.Value.init(try store.openSpace(vanilla.Difficulty.id)).read(&difficulty_bytes));
+    try std.testing.expectEqual(@as(?usize, 3), try records.Value.init(try store.openSpace(vanilla.Difficulty.id), native.workspace.resources).read(&difficulty_bytes));
     try std.testing.expectEqualSlices(u8, &.{ 1, 3, 1 }, &difficulty_bytes);
     const inhabited_space = try store.openSpace(vanilla.LocalDifficulty.id);
     try std.testing.expectEqual(@as(?i64, 4200), try vanilla.LocalDifficulty.stored(inhabited_space, native.workspace.resources, .{ .world = world, .x = -1, .z = -1 }));

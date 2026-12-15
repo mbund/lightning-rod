@@ -10,7 +10,8 @@ const records = @import("records");
 const storage = @import("storage");
 const Domains = @import("domains").domains.Domains;
 const queue = @import("queue.zig");
-const system = @import("lightning_rod").system;
+const lightning_rod = @import("lightning_rod");
+const system = lightning_rod.system;
 
 const assert = std.debug.assert;
 
@@ -37,6 +38,7 @@ pub const Ticks = struct {
         domains: *Domains,
         record_workspaces: *records.Workspaces,
         storage: storage.Space,
+        inputs: *lightning_rod.Inputs,
     };
 
     pub const Handler = struct {
@@ -60,12 +62,12 @@ pub const Ticks = struct {
     /// Before them: the version, the tick the column was unloaded at, `still_loaded` if it was not, and
     /// the run of the server that wrote it, then how many.
     const header_bytes = 1 + 8 + 4 + 4;
-    const record_version = 2;
+    const record_version = 3;
     const still_loaded = std.math.maxInt(u64);
-    /// The keys of what is no column's, whose keys are twelve bytes: the kinds saved, and the clock
-    /// with the run. A run's end is kept under its number.
+    /// The keys of what is no column's, whose keys are twelve bytes: the kinds saved, and the last
+    /// run that saved any. A run's end is kept under its number. The clock is the simulation's tick.
     const kinds_key = "kinds";
-    const clock_key = "clock";
+    const run_key = "run";
     const names_max = 64 * 64;
 
     deps: Dependencies,
@@ -84,12 +86,13 @@ pub const Ticks = struct {
     pool: queue.Pages.Pool,
     /// Columns saved as still loaded, as they are in view but no more in memory.
     away: system.Sorted(queue.Pages, u96, void),
-    /// This run of the server, the clock it began at, and whether that is saved.
+    /// This run of the server, the tick it began at, and whether that is saved. A run that saves
+    /// nothing has no number: what is saved stands still from the end of the run that saved it,
+    /// which is where the next run began.
     run: u32 = 0,
-    begun: u64 = 0,
-    clock_loaded: bool = false,
+    begun: u64,
+    run_loaded: bool = false,
     run_saved: bool = false,
-    saved_now: u64 = 0,
     due: []Event,
     record: []u8,
     pending: []queue.Pending,
@@ -110,12 +113,14 @@ pub const Ticks = struct {
             .due = try allocator.alloc(Event, config.per_tick),
             .record = undefined,
             .pending = undefined,
+            .begun = deps.inputs.tick,
         };
         // A column saves or reads at most what the memory holds, all of it its own.
         const most = queue.Queue.most(&self.pool);
         self.record = try allocator.alloc(u8, header_bytes + most * entry_bytes);
         self.pending = try allocator.alloc(queue.Pending, most);
         self.queue = try .init(allocator, &self.pool, deps.domains.simulation.capacity());
+        self.queue.resumeAt(deps.inputs.tick);
         self.away = try .init(allocator, &self.pool);
         return self;
     }
@@ -228,9 +233,9 @@ pub const Ticks = struct {
     /// Ticks after Domains, so they are current, and before what reacts to block changes.
     pub fn tick(self: *Ticks) !void {
         self.started = true;
-        try self.loadClock();
         try self.followDomains();
         self.queue.advance();
+        assert(self.queue.now == self.deps.inputs.tick);
         // ServerWorld.tick runs the block scheduler and then the fluid one, each taking what is
         // due before it runs any, at most 65536 by default.
         for ([_]Scheduler{ .block, .fluid }) |scheduler| {
@@ -258,6 +263,7 @@ pub const Ticks = struct {
     /// How long a column's delays stood still, saved as unloaded at a tick or as loaded by a run.
     fn stoodStill(self: *Ticks, left: u64, run: u32) !u64 {
         if (left != still_loaded) return self.queue.now -| left;
+        try self.loadRun();
         if (run == self.run) return 0;
         // The server went down with it loaded: from when that run ended.
         var end: [8]u8 = undefined;
@@ -322,7 +328,6 @@ pub const Ticks = struct {
         const length = try self.table().get(&key, self.record) orelse return;
         if (length < header_bytes or self.record[0] != record_version) return error.CorruptTicks;
         std.mem.writeInt(u64, self.record[1..9], self.queue.now, .little);
-        try self.saveClock();
         try self.table().put(&key, self.record[0..length]);
     }
 
@@ -352,7 +357,6 @@ pub const Ticks = struct {
 
     /// Schedules in a column that is not in memory, in its record.
     fn scheduleAway(self: *Ticks, event: Event, delay: u32) !void {
-        try self.loadClock();
         try self.loadNames();
         const column = Column.of(event.world, event.position);
         const count = try self.read(column);
@@ -399,22 +403,18 @@ pub const Ticks = struct {
         };
     }
 
-    /// Reads the clock once. A run begins at the tick the last one saved.
-    fn loadClock(self: *Ticks) !void {
-        if (self.clock_loaded) return;
-        self.clock_loaded = true;
-        var bytes: [12]u8 = undefined;
-        if (try self.table().get(clock_key, &bytes)) |length| {
+    /// Reads once which run last saved: this one is the next.
+    fn loadRun(self: *Ticks) !void {
+        if (self.run_loaded) return;
+        self.run_loaded = true;
+        var bytes: [4]u8 = undefined;
+        if (try self.table().get(run_key, &bytes)) |length| {
             if (length != bytes.len) return error.CorruptTicks;
-            self.queue.resumeAt(std.mem.readInt(u64, bytes[0..8], .little));
-            self.run = std.mem.readInt(u32, bytes[8..12], .little) + 1;
+            self.run = std.mem.readInt(u32, &bytes, .little) + 1;
         }
-        self.begun = self.queue.now;
-        self.saved_now = self.queue.now;
     }
 
     pub fn checkpoint(self: *Ticks, _: storage.Space) !void {
-        try self.loadClock();
         try self.loadNames();
         if (self.names_dirty) {
             // Names of kinds no plugin registers any more stay, so their saved ticks keep their kind.
@@ -422,25 +422,21 @@ pub const Ticks = struct {
             self.names_dirty = false;
         }
         for (self.queue.rows, 0..) |*state, row| if (state.live and state.dirty) try self.save(@intCast(row), still_loaded);
-        // The clock is saved while anything goes by it.
-        if (self.queue.used > 0 or self.away.len > 0 or self.run_saved) try self.saveClock();
     }
 
-    /// Once a tick at most, with whatever goes by it, so what a crash leaves is never of a later time
-    /// than the clock it left.
-    fn saveClock(self: *Ticks) !void {
-        if (self.run_saved and self.saved_now == self.queue.now) return;
-        if (!self.run_saved and self.run > 0) {
+    /// Once a run, as it first saves: the run before ended where this one began.
+    fn saveRun(self: *Ticks) !void {
+        if (self.run_saved) return;
+        try self.loadRun();
+        if (self.run > 0) {
             var end: [8]u8 = undefined;
             std.mem.writeInt(u64, &end, self.begun, .little);
             try self.table().put(&runKey(self.run - 1), &end);
         }
-        var bytes: [12]u8 = undefined;
-        std.mem.writeInt(u64, bytes[0..8], self.queue.now, .little);
-        std.mem.writeInt(u32, bytes[8..12], self.run, .little);
-        try self.table().put(clock_key, &bytes);
+        var bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bytes, self.run, .little);
+        try self.table().put(run_key, &bytes);
         self.run_saved = true;
-        self.saved_now = self.queue.now;
     }
 
     fn save(self: *Ticks, row: u32, left: u64) !void {
@@ -455,7 +451,7 @@ pub const Ticks = struct {
         try self.loadNames();
         const key = columnKey(column);
         if (held.len == 0) return self.table().put(&key, null);
-        try self.saveClock();
+        try self.saveRun();
         encodeHeader(self.record[0..header_bytes], left, self.run, held.len);
         for (held, 0..) |item, index| {
             encodeEntry(self.record[header_bytes + index * entry_bytes ..][0..entry_bytes], item.event.position, self.kinds[item.event.kind].saved.?, item.event.priority, item.trigger, item.order);

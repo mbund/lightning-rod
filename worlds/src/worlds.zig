@@ -38,7 +38,7 @@ pub const Worlds = struct {
 
     pub const Configuration = struct { maximum: usize = 16 };
 
-    pub const Dependencies = struct { storage: storage.Space };
+    pub const Dependencies = struct { storage: storage.Space, record_workspaces: *records.Workspaces };
 
     entries: []World,
     labels: [][64]u8,
@@ -50,11 +50,14 @@ pub const Worlds = struct {
     published: std.atomic.Value(usize) = .init(0),
     checkpointed: usize = 0,
     next_id: u64 = 0,
+    /// What its row is written through, from the server's start on.
+    resources: *records.Resources = undefined,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Worlds {
         const self = try allocate(allocator, config);
+        self.resources = deps.record_workspaces.resources;
         const encoded = self.encoded;
-        if (try records.Value.init(deps.storage).read(encoded)) |length| {
+        if (try records.Value.init(deps.storage, deps.record_workspaces.resources).read(encoded)) |length| {
             try self.decode(length);
         }
         self.published.store(self.count, .release);
@@ -185,7 +188,7 @@ pub const Worlds = struct {
             @memcpy(entry[76..][0..world.dimension.name.len], world.dimension.name);
         }
 
-        try records.Value.init(space).write(encoded);
+        try records.Value.init(space, self.resources).write(encoded);
         self.checkpointed = self.count;
     }
 };

@@ -40,6 +40,7 @@ const Probe = struct {
         reload: *Reload,
         control: *e2e.Control,
         storage: lightning_rod.storage.Space,
+        record_workspaces: *records.Workspaces,
         metrics: *lightning_rod.metrics.Registry,
     };
     const Phase = enum { loading, reloading, resumed, complete };
@@ -70,7 +71,7 @@ const Probe = struct {
             .slow_ticks = try deps.metrics.counter(.{ .name = "e2e.reload.slow_configuration_ticks", .description = "Ticks with the fast client playing and the slow player still configuring" }),
         };
         var saved: [saved_bytes]u8 = undefined;
-        if (try records.Value.init(deps.storage).read(&saved)) |length| {
+        if (try records.Value.init(deps.storage, deps.record_workspaces.resources).read(&saved)) |length| {
             if (length != saved.len) return error.InvalidReloadPlayers;
             for (&self.uuids, 0..) |*uuid, index| uuid.* = std.mem.readInt(u128, saved[index * @sizeOf(u128) ..][0..@sizeOf(u128)], .little);
             if (self.uuids[0] == 0 or self.uuids[1] == 0 or self.uuids[0] == self.uuids[1]) return error.InvalidReloadPlayers;
@@ -131,7 +132,7 @@ const Probe = struct {
         if (self.phase == .loading) return;
         var saved: [saved_bytes]u8 = undefined;
         for (self.uuids, 0..) |uuid, index| std.mem.writeInt(u128, saved[index * @sizeOf(u128) ..][0..@sizeOf(u128)], uuid, .little);
-        try records.Value.init(space).write(&saved);
+        try records.Value.init(space, self.deps.record_workspaces.resources).write(&saved);
     }
 
     pub fn tick(self: *Probe) !void {

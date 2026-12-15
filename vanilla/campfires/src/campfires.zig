@@ -288,7 +288,7 @@ pub const Campfires = struct {
                 const key = try Key.decode(entry.key[0..entry.key_len]);
                 const state = try State.decode(entry.value[0..entry.value_len]);
                 assert(deps.containers.ticking(key) == null);
-                _ = try deps.containers.start(self.kind, key, std.mem.asBytes(&state)) orelse return error.CampfireMemory;
+                _ = try deps.containers.start(self.kind, key, std.mem.asBytes(&state), true) orelse return error.CampfireMemory;
             }
             if (!batch.more) break;
         }
@@ -363,7 +363,7 @@ pub const Campfires = struct {
             if (value.stack == null) break index;
         } else return .applied;
         const empty: State = .{};
-        const resident = (try self.deps.containers.start(self.kind, key, std.mem.asBytes(&empty))) orelse return .denied;
+        const resident = (try self.deps.containers.start(self.kind, key, std.mem.asBytes(&empty), false)) orelse return .denied;
         const state = Containers.stateOf(State, &resident.state);
         state.time[free] = recipe.ticks;
         state.progress[free] = 0;
@@ -442,7 +442,7 @@ pub const Campfires = struct {
         const list = &self.deps.containers.active;
         for (0..list.len) |index| {
             const entry = list.at(index);
-            if (entry.gone or entry.kind != self.kind) continue;
+            if (entry.gone or entry.kind != self.kind or !Containers.unsaved(entry)) continue;
             keys[count] = entry.key.encode();
             writes[count] = .{ .key = &keys[count], .value = Containers.stateOf(State, &entry.state).encode(&values[count]) };
             count += 1;

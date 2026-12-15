@@ -5,6 +5,7 @@ const commands = @import("commands");
 const sessions = @import("sessions");
 const lightning_rod = @import("lightning_rod");
 const catalog = @import("catalog.zig");
+const records = lightning_rod.records;
 
 pub const IslandCommands = struct {
     pub const id = catalog.island_namespace;
@@ -15,6 +16,7 @@ pub const IslandCommands = struct {
         sessions: *sessions.Service,
         chat: *Chat,
         storage: lightning_rod.storage.Space,
+        record_workspaces: *records.Workspaces,
     };
     const None = struct {};
     const Player = struct { player: u128 };
@@ -27,7 +29,7 @@ pub const IslandCommands = struct {
 
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies, config: Configuration) !*IslandCommands {
         const self = try allocate(allocator, deps, config);
-        self.saved = try catalog.State.read(deps.storage);
+        self.saved = try catalog.State.read(deps.storage, deps.record_workspaces.resources);
         return self;
     }
 
@@ -238,7 +240,7 @@ pub const IslandCommands = struct {
     pub fn checkpoint(self: *IslandCommands, space: lightning_rod.storage.Space) !void {
         const state = self.config.catalog.snapshot(self.config.index);
         if (std.meta.eql(state, self.saved)) return;
-        try state.write(space);
+        try state.write(space, self.deps.record_workspaces.resources);
         self.saved = state;
     }
 };

@@ -70,7 +70,7 @@ pub const InventoryFixture = struct {
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
         errdefer service.deinit();
         const input = try Input.init(allocator, .{ .sessions = service });
-        const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
+        const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = workspaces });
         const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
         // Players are entities: the space comes first.
         const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = registry, .storage = try store.openSpace("entities"), .record_workspaces = workspaces, .inputs = try test_levels.inputs(allocator) });
@@ -88,7 +88,7 @@ pub const InventoryFixture = struct {
         try players.rebuildIndexes();
         const gameplay_definitions = try vanilla_content.prepare(allocator);
         const gameplay_definitions_kinds = try RecipeKinds.init(allocator, gameplay_definitions);
-        const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players, .digests = try test_levels.digests(allocator) });
+        const world_border = try WorldBorder.init(allocator, .{}, .{ .storage = try store.openSpace(WorldBorder.id), .record_workspaces = workspaces, .worlds = dimensions, .dimensions = gameplay_definitions.dimensions, .players = players, .digests = try test_levels.digests(allocator) });
         const player_states = try PlayerStates.init(allocator, .{}, .{
             .record_workspaces = workspaces,
             .players = players,

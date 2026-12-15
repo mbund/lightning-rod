@@ -24,6 +24,7 @@ const Probe = struct {
         control: *e2e.Control,
         reload: *Reload,
         storage: lightning_rod.storage.Space,
+        record_workspaces: *records.Workspaces,
     };
     const Phase = enum { waiting, restored, configuring, progressing, released };
     const Round = struct { health: f32, x: f64 };
@@ -40,7 +41,7 @@ const Probe = struct {
         const self = try allocator.create(Probe);
         self.* = .{ .deps = deps };
         var saved: [1]u8 = undefined;
-        if (try records.Value.init(deps.storage).read(&saved)) |length| {
+        if (try records.Value.init(deps.storage, deps.record_workspaces.resources).read(&saved)) |length| {
             if (length != 1 or saved[0] > 2) return error.InvalidReloadRound;
             self.round = saved[0];
             self.phase = .restored;
@@ -73,7 +74,7 @@ const Probe = struct {
     }
 
     pub fn checkpoint(self: *Probe, space: lightning_rod.storage.Space) !void {
-        try records.Value.init(space).write(&.{self.round});
+        try records.Value.init(space, self.deps.record_workspaces.resources).write(&.{self.round});
     }
 
     pub fn tick(self: *Probe) !void {

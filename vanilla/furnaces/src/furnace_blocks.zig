@@ -222,7 +222,7 @@ pub const FurnaceBlocks = struct {
                 const key = try Key.decode(entry.key[0..entry.key_len]);
                 const state = try State.decode(entry.value[0..entry.value_len]);
                 assert(deps.containers.ticking(key) == null);
-                _ = try deps.containers.start(self.kind, key, std.mem.asBytes(&state)) orelse return error.FurnaceMemory;
+                _ = try deps.containers.start(self.kind, key, std.mem.asBytes(&state), true) orelse return error.FurnaceMemory;
             }
             if (!batch.more) break;
         }
@@ -268,7 +268,7 @@ pub const FurnaceBlocks = struct {
     /// Lights a furnace at the end of the list, false when memory holds no more.
     pub fn activate(self: *FurnaceBlocks, key: Key) !bool {
         const state: State = .{ .active = true };
-        return try self.deps.containers.start(self.kind, key, std.mem.asBytes(&state)) != null;
+        return try self.deps.containers.start(self.kind, key, std.mem.asBytes(&state), false) != null;
     }
 
     fn fuelProperties(self: *FurnaceBlocks, key: Key, stacks: [3]?inventories.Stack) !fuel.Properties {
@@ -585,7 +585,7 @@ pub const FurnaceBlocks = struct {
         const list = &self.deps.containers.active;
         for (0..list.len) |index| {
             const entry = list.at(index);
-            if (entry.gone or entry.kind != self.kind) continue;
+            if (entry.gone or entry.kind != self.kind or !Containers.unsaved(entry)) continue;
             keys[count] = entry.key.encode();
             Containers.stateOf(State, &entry.state).encode(&values[count]);
             writes[count] = .{ .key = &keys[count], .value = &values[count] };

@@ -206,7 +206,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
             .definitions = fixture.definitions.blocks,
             .actions = actions,
             .world_blocks = world_blocks,
-            .ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024 }, .{ .domains = domains, .record_workspaces = resources, .storage = try store.openSpace("ticks") }),
+            .ticks = try Ticks.init(allocator, .{ .memory = 2 * 1024 * 1024 }, .{ .domains = domains, .record_workspaces = resources, .storage = try store.openSpace("ticks"), .inputs = try test_levels.inputs(allocator) }),
             .players = fixture.players,
             .player_states = fixture.player_states,
         }),

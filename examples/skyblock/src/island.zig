@@ -72,7 +72,7 @@ fn selections(content: vanilla.definition_provider.Dependencies, config: IslandC
         lightning_rod.plugin.configured(global_chat.GlobalChat, .{ .channel = chat }),
     });
 }
-pub const Operation = enum { open, retire, tick, pause, save, resume_io, close };
+pub const Operation = enum { open, retire, tick, pause, resume_io, close };
 
 pub const Island = struct {
     id: u128,
@@ -105,7 +105,7 @@ pub const Island = struct {
         }
         self.last_tick = self.scope.?.tick;
         if (self.expected_tick) |expected| if (self.last_tick != expected) return error.ResumeCheckpointMismatch;
-        try self.catalog.load(self.index, try catalog.State.read(try self.scope.?.transaction().openSpace(catalog.island_namespace)));
+        try self.catalog.load(self.index, try catalog.State.read(try self.scope.?.transaction().openSpace(catalog.island_namespace), self.record_resources));
     }
 
     pub fn execute(self: *Island, operation: Operation, scratch: []u8) anyerror!void {
@@ -149,9 +149,6 @@ pub const Island = struct {
             .pause => if (self.terrain_active) {
                 self.terrain.?.stop();
                 self.terrain_active = false;
-            },
-            .save => {
-                if (self.simulation) |simulation| try simulation.stageCheckpoint();
             },
             .resume_io => {},
             .close => {

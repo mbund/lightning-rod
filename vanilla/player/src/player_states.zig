@@ -534,7 +534,7 @@ test "vanilla player state survives leaving, checkpoints and restarts, and corru
     const resources = try persistent_records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
     defer resources.deinit();
     var workspaces: persistent_records.Workspaces = .{ .resources = resources };
-    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds") });
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = &workspaces });
     const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
     var rows: [2]Player = @splat(.{});
     // Players reads what sessions knew of a player as it joins; these know nothing.

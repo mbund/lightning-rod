@@ -9,6 +9,7 @@
         .chunks = .{ .path = "../../chunks" },
         .inventories = .{ .path = "../../inventories" },
         .metrics = .{ .path = "../../metrics" },
+        .lightning_rod = .{ .path = "../.." },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

@@ -1,7 +1,7 @@
 //! What reaches the simulation from outside it, one record a tick: the session events admitted as
 //! the tick began, the columns, light and topology answers the terrain thread brought, the players
 //! whose terrain was ready for them to be placed, the entity slots every client was told are gone,
-//! the wall time, and whether a checkpoint ran as the tick ended. A tick reads nothing else it did
+//! the wall time. A tick reads nothing else it did
 //! not compute.
 //!
 //! A tick run live records what arrived. A tick replayed takes exactly what its record names, in
@@ -55,9 +55,8 @@ pub const Inputs = struct {
         }
     };
 
-    const header_bytes = 8 + 8 + 1 + 4 + 4 + 4;
+    const header_bytes = 8 + 8 + 4 + 4 + 4;
     const arrival_bytes = 1 + 4 + 4 + 4 + 8 + 8;
-    const checkpoint_offset = 16;
     /// How long a replayed tick waits for what its record names before it gives up: far longer than
     /// any column, light or answer takes, so only a replay that can never get it stops.
     const stall_ns = 60 * std.time.ns_per_s;
@@ -66,10 +65,9 @@ pub const Inputs = struct {
     /// Whether what arrives is hashed, for a replay to check it took the same.
     verify: bool = false,
     io: std.Io = undefined,
-    /// The tick under way, its wall time, and whether a checkpoint ends it.
+    /// The tick under way, the last one done between ticks, and its wall time.
     tick: u64 = 0,
     wall: i64 = 0,
-    checkpoint: bool = false,
     arrivals: []Arrival = &.{},
     arrival_count: usize = 0,
     /// Where a replay has taken each kind to.
@@ -126,7 +124,6 @@ pub const Inputs = struct {
         self.mode = .record;
         self.tick = tick;
         self.wall = wall;
-        self.checkpoint = false;
         self.session_len = 0;
         self.arrival_count = 0;
         @memcpy(self.freeing[0..self.next_count], self.next[0..self.next_count]);
@@ -143,14 +140,9 @@ pub const Inputs = struct {
         if (bytes.len < header_bytes) return error.CorruptInputs;
         self.tick = std.mem.readInt(u64, bytes[0..8], .little);
         self.wall = std.mem.readInt(i64, bytes[8..16], .little);
-        self.checkpoint = switch (bytes[checkpoint_offset]) {
-            0 => false,
-            1 => true,
-            else => return error.CorruptInputs,
-        };
-        const count = std.mem.readInt(u32, bytes[17..21], .little);
-        const releases = std.mem.readInt(u32, bytes[21..25], .little);
-        const session = std.mem.readInt(u32, bytes[25..29], .little);
+        const count = std.mem.readInt(u32, bytes[16..20], .little);
+        const releases = std.mem.readInt(u32, bytes[20..24], .little);
+        const session = std.mem.readInt(u32, bytes[24..28], .little);
         if (count > self.arrivals.len or releases > self.freeing.len or session > self.session.len or bytes.len != header_bytes + count * arrival_bytes + releases * 4 + session) return error.CorruptInputs;
         var at: usize = header_bytes;
         for (self.arrivals[0..count]) |*arrival| {
@@ -240,25 +232,16 @@ pub const Inputs = struct {
     }
 
     /// The tick ends: live, its record is written, and a replay has taken all its record names.
-    pub fn finish(self: *Inputs, checkpoint: bool) !void {
+    pub fn finish(self: *Inputs) !void {
         switch (self.mode) {
             .idle => {},
             .replay => {
-                assert(checkpoint == self.checkpoint);
                 for ([_]Kind{ .blocks, .light, .topology }) |kind| if (self.take(kind) != null) return error.ReplayLeftInputs;
             },
             .record => {
-                self.checkpoint = checkpoint;
                 self.encode();
             },
         }
-    }
-
-    /// A checkpoint ran after the last tick ended, before the next began.
-    pub fn checkpointed(self: *Inputs) void {
-        if (self.mode != .record) return;
-        self.checkpoint = true;
-        if (self.bytes_len != 0) self.bytes[checkpoint_offset] = 1;
     }
 
     /// The last tick's record, good until the next tick ends.
@@ -271,10 +254,9 @@ pub const Inputs = struct {
         const out = self.bytes;
         std.mem.writeInt(u64, out[0..8], self.tick, .little);
         std.mem.writeInt(i64, out[8..16], self.wall, .little);
-        out[checkpoint_offset] = @intFromBool(self.checkpoint);
-        std.mem.writeInt(u32, out[17..21], @intCast(self.arrival_count), .little);
-        std.mem.writeInt(u32, out[21..25], @intCast(self.freeing_count), .little);
-        std.mem.writeInt(u32, out[25..29], @intCast(self.session_len), .little);
+        std.mem.writeInt(u32, out[16..20], @intCast(self.arrival_count), .little);
+        std.mem.writeInt(u32, out[20..24], @intCast(self.freeing_count), .little);
+        std.mem.writeInt(u32, out[24..28], @intCast(self.session_len), .little);
         var at: usize = header_bytes;
         for (self.arrivals[0..self.arrival_count]) |arrival| {
             const bytes = out[at..][0..arrival_bytes];
@@ -317,14 +299,14 @@ test "a recorded tick replays to the same arrivals" {
     inputs.released(5);
     @memcpy(inputs.session[0..3], "abc");
     inputs.session_len = 3;
-    try inputs.finish(false);
+    try inputs.finish();
     var first: [256]u8 = undefined;
     @memcpy(first[0..inputs.record().len], inputs.record());
     const first_len = inputs.record().len;
     // The release frees as the next tick begins, and is in its record.
     inputs.begin(2, 1050);
     try std.testing.expectEqual(@as(usize, 1), freed.count);
-    try inputs.finish(true);
+    try inputs.finish();
     var second: [256]u8 = undefined;
     @memcpy(second[0..inputs.record().len], inputs.record());
     const second_len = inputs.record().len;
@@ -338,13 +320,12 @@ test "a recorded tick replays to the same arrivals" {
     try std.testing.expectEqual(null, inputs.take(.blocks));
     // A release in a replay frees only from the record.
     inputs.released(6);
-    try inputs.finish(false);
+    try inputs.finish();
     try inputs.load(second[0..second_len]);
-    try std.testing.expect(inputs.checkpoint);
     try std.testing.expectEqual(@as(usize, 2), freed.count);
     try std.testing.expectEqual(@as(u32, 5), freed.slots[1]);
     // A replay that leaves what its record names fails.
     inputs.arrivals[inputs.arrival_count] = .{ .kind = .light };
     inputs.arrival_count += 1;
-    try std.testing.expectError(error.ReplayLeftInputs, inputs.finish(true));
+    try std.testing.expectError(error.ReplayLeftInputs, inputs.finish());
 }

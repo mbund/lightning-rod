@@ -46,6 +46,7 @@ pub const WorldBorder = struct {
 
     pub const Dependencies = struct {
         storage: lightning_rod.storage.Space,
+        record_workspaces: *records.Workspaces,
         worlds: *Worlds,
         dimensions: *Dimensions,
         players: *Players,
@@ -146,7 +147,7 @@ pub const WorldBorder = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*WorldBorder {
         const self = try allocate(allocator, config, deps);
-        if (try records.Value.init(deps.storage).read(&self.saved)) |length| self.apply(try .decode(self.saved[0..length]));
+        if (try records.Value.init(deps.storage, deps.record_workspaces.resources).read(&self.saved)) |length| self.apply(try .decode(self.saved[0..length]));
         self.refreshScales();
         try deps.digests.register(.init(WorldBorder, self, id, digest));
         return self;
@@ -188,10 +189,10 @@ pub const WorldBorder = struct {
     }
 
     /// Saves the border a server is to start with, as importing a world does.
-    pub fn save(space: lightning_rod.storage.Space, value: Settings) !void {
+    pub fn save(space: lightning_rod.storage.Space, resources: *records.Resources, value: Settings) !void {
         if (!value.valid()) return error.InvalidWorldBorder;
         const bytes = value.encode();
-        try records.Value.init(space).write(&bytes);
+        try records.Value.init(space, resources).write(&bytes);
     }
 
     pub fn settings(self: *const WorldBorder) Settings {
@@ -475,7 +476,7 @@ pub const WorldBorder = struct {
     pub fn checkpoint(self: *WorldBorder, space: lightning_rod.storage.Space) !void {
         const bytes = self.settings().encode();
         if (std.mem.eql(u8, &bytes, &self.saved)) return;
-        try records.Value.init(space).write(&bytes);
+        try records.Value.init(space, self.deps.record_workspaces.resources).write(&bytes);
         self.saved = bytes;
     }
 

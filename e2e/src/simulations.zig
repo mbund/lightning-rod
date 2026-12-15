@@ -89,7 +89,6 @@ pub const InitialRoute = struct { player: []const u8, destination: u32 };
 pub const Configuration = struct {
     plaintext: bool = false,
     render_distance: i32 = 2,
-    autosave: lightning_rod.Autosave = profile.autosave_disabled,
     connections: usize = 1,
     routes: []const InitialRoute = &.{ .{ .player = "alice", .destination = 0 }, .{ .player = "bob", .destination = 1 } },
 };
@@ -179,7 +178,7 @@ pub fn run(init: std.process.Init, plugins: anytype, endpoints: []*sessions.Serv
         errdefer if (initialized <= index) registries[index].deinit();
         stores[index] = try .init(allocator, init.io, .{ .path = paths[index], .metrics = &registries[index] });
         errdefer if (initialized <= index) stores[index].deinit();
-        worlds[index] = try Simulation.init(allocator, init.io, &stores[index], .{ .boundary = lightning_rod.Boundary.init(sessions.Service, endpoints[index], sessions.Service.beginRecorded, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .parent = &registries[index] }, .autosave = config.autosave });
+        worlds[index] = try Simulation.init(allocator, init.io, &stores[index], .{ .boundary = lightning_rod.Boundary.init(sessions.Service, endpoints[index], sessions.Service.beginRecorded, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .parent = &registries[index] } });
         const world = worlds[index];
         errdefer if (initialized <= index) {
             world.close(host.timing.shutdownDeadline(init.io)) catch {};

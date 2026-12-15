@@ -21,7 +21,9 @@ pub fn main(init: std.process.Init) !void {
     {
         var store = try lightning_rod.storage.Store.init(allocator, init.io, .{ .path = root_path });
         defer store.deinit();
-        var initial = try catalog.Catalog.open(&store);
+        const resources = try records.Resources.init(allocator, init.io, .{ .readers = 1, .writers = 1 });
+        defer resources.deinit();
+        var initial = try catalog.Catalog.open(&store, resources);
         ids = initial.ids;
         const alice = catalog.Member.named(1, "alice");
         const bob = catalog.Member.named(2, "bob");
@@ -32,8 +34,8 @@ pub fn main(init: std.process.Init) !void {
         try initial.accept(bob, alice.uuid);
         var worlds = try Worlds.init(&store, init.io);
         var world = try worlds.create(index);
-        try records.Value.init(try world.transaction().openSpace("minecraft:registry_identity")).write(&game_data.canonical_identity);
-        try initial.snapshot(index).write(try world.transaction().openSpace(catalog.island_namespace));
+        try records.Value.init(try world.transaction().openSpace("minecraft:registry_identity"), resources).write(&game_data.canonical_identity);
+        try initial.snapshot(index).write(try world.transaction().openSpace(catalog.island_namespace), resources);
         try store.waitDurable(try store.commit(0));
     }
     const log = try std.Io.Dir.cwd().createFile(init.io, try std.fs.path.join(allocator, &.{ directory, "server.log" }), .{});
@@ -58,7 +60,9 @@ pub fn main(init: std.process.Init) !void {
     if (stopped != .exited or stopped.exited != 0) return error.GracefulShutdownFailed;
     var store = try lightning_rod.storage.Store.init(allocator, init.io, .{ .path = root_path });
     defer store.deinit();
-    const restored = try catalog.Catalog.read(try store.openSpace("skyblock:islands")) orelse return error.MissingIslandCatalog;
+    const resources = try records.Resources.init(allocator, init.io, .{ .readers = 1, .writers = 1 });
+    defer resources.deinit();
+    const restored = try catalog.Catalog.read(try store.openSpace("skyblock:islands"), resources) orelse return error.MissingIslandCatalog;
     if (!std.mem.eql(u128, &ids, &restored.ids)) return error.IslandIdentitiesChanged;
     var worlds = try Worlds.init(&store, init.io);
     for (0..ids.len) |index| {
@@ -67,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
         var world = (try worlds.open(index)) orelse return error.MissingWorld;
-        const state = try catalog.State.read(try world.transaction().openSpace(catalog.island_namespace));
+        const state = try catalog.State.read(try world.transaction().openSpace(catalog.island_namespace), resources);
         if (state.count != 2 or state.owner() != 1 or state.members[1].uuid != 2) return error.MembershipChanged;
         if (world.tick != 0) return error.UnoccupiedWorldWasTicked;
     }

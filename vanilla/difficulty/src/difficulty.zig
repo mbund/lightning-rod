@@ -31,7 +31,7 @@ pub const Difficulty = struct {
     pub const id = "minecraft:difficulty";
     /// A dedicated server starts on easy, as server.properties says.
     pub const Configuration = struct { level: Level = .easy, locked: bool = false };
-    pub const Dependencies = struct { players: *Players, storage: lightning_rod.storage.Space, digests: *lightning_rod.Digests };
+    pub const Dependencies = struct { players: *Players, storage: lightning_rod.storage.Space, record_workspaces: *records.Workspaces, digests: *lightning_rod.Digests };
 
     const View = struct { generation: u32 = 0, life: u32 = 0, revision: u64 = 0, told: bool = false };
 
@@ -41,14 +41,19 @@ pub const Difficulty = struct {
     revision: u64 = 0,
     players: ?*Players = null,
     views: []View = &.{},
+    /// What its row holds, and what it is written through, from the server's start on.
+    saved: [3]u8 = @splat(0),
+    resources: *records.Resources = undefined,
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*Difficulty {
         const self = try allocate(allocator, configuration, deps);
         var bytes: [3]u8 = undefined;
-        if (try records.Value.init(deps.storage).read(&bytes)) |length| {
+        self.resources = deps.record_workspaces.resources;
+        if (try records.Value.init(deps.storage, deps.record_workspaces.resources).read(&bytes)) |length| {
             if (length != bytes.len or bytes[0] != 1 or bytes[1] > 3 or bytes[2] > 1) return error.CorruptDifficulty;
             self.level = @fromBackingInt(@intCast(bytes[1]));
             self.locked = bytes[2] != 0;
+            self.saved = bytes;
         }
         try deps.digests.register(.init(Difficulty, self, id, digest));
         return self;
@@ -83,7 +88,10 @@ pub const Difficulty = struct {
     }
 
     pub fn checkpoint(self: *Difficulty, space: lightning_rod.storage.Space) !void {
-        try records.Value.init(space).write(&.{ 1, @backingInt(self.level), @intFromBool(self.locked) });
+        const bytes: [3]u8 = .{ 1, @backingInt(self.level), @intFromBool(self.locked) };
+        if (std.mem.eql(u8, &bytes, &self.saved)) return;
+        try records.Value.init(space, self.resources).write(&bytes);
+        self.saved = bytes;
     }
 
     /// The difficulty as it is saved.
