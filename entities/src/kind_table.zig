@@ -2,7 +2,7 @@
 //! pool, each block one page holding as many rows as fit, every field a column of its own.
 //!
 //! The blocks hold the rows in the tick order, by sequence, and so do the rows in each: going down
-//! the order goes down the columns. An entity asleep, paused or out of the order keeps its row
+//! the order goes down the columns. An entity paused or out of the order keeps its row
 //! where it stands, passed over, and one that was never in it stands at a place no member holds,
 //! drawn as the order draws its own.
 //!
@@ -98,7 +98,7 @@ pub const Core = struct {
     blocks: Array(u32),
     firsts: Array(u64),
     /// Those placed again since the last `maintain`, for the pass to meet at their new places. One
-    /// placed again twice, or woken while moving, is listed again: the pass meets a place once.
+    /// placed again twice, or resumed while moving, is listed again: the pass meets a place once.
     moves: Array(Move),
     move_count: usize = 0,
     /// Where `maintain` holds the rows moving on their way to their new places.
@@ -604,7 +604,7 @@ pub const Core = struct {
         self.cursor.moves_at += 1;
     }
 
-    /// An entity at its place woke during the pass: if the cursor looked past it, it goes back
+    /// An entity at its place resumed during the pass: if the cursor looked past it, it goes back
     /// to it.
     pub fn rewind(self: *Core, slot: u32) void {
         const entry = self.directory.entry(slot);

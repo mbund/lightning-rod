@@ -39,11 +39,7 @@ const BlockLists = @import("block_lists.zig").BlockLists;
 const History = @import("history.zig").History;
 const Records = entities_module.extras.Records;
 const Entry = entities_module.space.Entry;
-const Feet = entities_module.space.Feet;
-const Boxed = entities_module.space.Boxed;
 const Block = entities_module.space.Block;
-const Placed = entities_module.Space.Placed;
-const builtin = @import("builtin");
 const Kinds = entities_module.Kinds;
 const Column = entities_module.Column;
 const assert = std.debug.assert;
@@ -78,9 +74,6 @@ pub const Tracking = struct {
         max_range: ?u32 = null,
     };
 
-    /// One player's answer for an entity anywhere in a box: the same everywhere, or unsure.
-    const Answer = enum { no, yes, unsure };
-
     /// How a column stands against a player's anchor, for one range: wholly within reach wherever
     /// the player is within its slack, wholly out of it, or neither.
     const Class = enum(u2) { no, edge, yes };
@@ -109,7 +102,7 @@ pub const Tracking = struct {
     const tile_side = 8;
     const tile_columns = tile_side * tile_side;
 
-    /// Eight by eight columns: which of them hold tracked entities or boxes, as last seen, and the
+    /// Eight by eight columns: which of them hold tracked entities, as last seen, and the
     /// space's index of each, as last found.
     const Tile = struct {
         world: u32,
@@ -127,9 +120,6 @@ pub const Tracking = struct {
     /// An edge column of a player for one range, while the tile is the same.
     const EdgeRef = struct { tile: u32, generation: u32, column: u8, group: u8 };
 
-    const PlayerBounds = struct { world: u32, low: [2]f64, high: [2]f64 };
-    const bounds_max = 8;
-    const any_world = std.math.maxInt(u32);
     const SeenKey = struct { world: u32, x: i32, z: i32, footprint: Footprint };
     /// A multiply and a fold: keys are small integers, asked of many times a tick.
     const SeenContext = struct {
@@ -156,14 +146,6 @@ pub const Tracking = struct {
         looked: u64 = 0,
         /// Gone from the space, its removal owed to whoever still knows it.
         gone: bool = false,
-        /// The pass it last joined the unsettled, so it joins once.
-        unsettled: u64 = 0,
-        /// The pass a kind was told an entity is settled anywhere in a box, and the box: boxed
-        /// there that pass, it needs no asking again.
-        settled_for: u64 = 0,
-        settled_box: Feet = .{ .low = .{ 0, 0, 0 }, .high = .{ 0, 0, 0 } },
-        /// The players heard when it was settled: heard again since, the answer may be another.
-        settled_heard: u64 = 0,
         /// What the entity says of itself, which the rule reads: its own range, scaled, where it
         /// is not its type's (getEffectiveRange with passengers); the player it is, who never
         /// sees itself; whether only spectators see it (ServerPlayer.broadcastToPlayer); and
@@ -198,7 +180,7 @@ pub const Tracking = struct {
     /// What tracking did, for measuring it against what had to be done.
     pub const Stats = struct {
         passes: u64 = 0,
-        /// Entities placed, moved, removed or boxed, as the log told.
+        /// Entities placed, moved or removed, as the log told.
         logged: u64 = 0,
         /// Of those, answered without measuring anything.
         logged_quiet: u64 = 0,
@@ -214,9 +196,6 @@ pub const Tracking = struct {
         /// Near entities measured, and every entity of edge columns measured again.
         near_measured: u64 = 0,
         edge_walks: u64 = 0,
-        /// Boxes answered for a player, and kinds asked where an entity is.
-        boxes: u64 = 0,
-        exact: u64 = 0,
         tiles_made: u64 = 0,
     };
 
@@ -231,8 +210,6 @@ pub const Tracking = struct {
     tracked: Kinds = .{},
     groups: [max_groups]Group = undefined,
     group_count: usize = 0,
-    /// Boxed entities some player was unsure of this tick: asked again the next.
-    unsettled: Array(u32),
     /// Words of player bits in a row as kept: a power of two, so a slot's rows share a page.
     words: usize,
     /// Words of player bits in the sets handed out: as many as the players need.
@@ -252,8 +229,7 @@ pub const Tracking = struct {
     opened: Array(u32),
     work_empty: usize = 0,
     work_overflowed: bool = false,
-    /// Slots asked about again next pass, as what they said of themselves changed or a box of
-    /// theirs was unsure.
+    /// Slots asked about again next pass, as what they said of themselves changed.
     retry: Array(u32),
     /// Slots of entities gone that clients still know.
     gone: Array(u32),
@@ -273,14 +249,12 @@ pub const Tracking = struct {
     /// Where each player last measured every entity of its edge columns, and its near entities
     /// then: those within `near_band` of its reach, each with the reach it is measured by,
     /// squared, and whether it was within it last time, side by side for a test a vector at a
-    /// time; and the boxes of its edge columns. Past room, it measures every edge entity the next
+    /// time. Past room, it measures every edge entity the next
     /// time it moves.
     measure_x: []f64,
     measure_z: []f64,
     near_chunks: [][]NearChunk,
     near_count: []usize,
-    near_boxes: [][]u32,
-    near_box_count: []usize,
     near_full: []bool,
     /// How many near entities each player had when it last gathered them: grown twice that, by
     /// entities moving near its reach, its near entities are gathered afresh.
@@ -307,23 +281,12 @@ pub const Tracking = struct {
     /// The tile last found, and its key.
     last_tile: u32 = none,
     last_tile_key: u128 = 0,
-    /// Per box of the space, the pass and player it was last answered for.
-    box_stamps: Array(u64),
-    /// The box around each world's ready players this tick, horizontally: an entity whose reach
-    /// misses it is seen by no one, without looking for players. Past room for worlds, the last
-    /// stands for every other and covers everything.
-    bounds: [bounds_max]PlayerBounds = undefined,
-    bounds_count: usize = 0,
-    /// Whether the players were heard since the bounds were gathered.
-    bounds_stale: bool = true,
     /// For entities only some players may see, those players, by slot.
     allowed: Array(u64),
     scratch: []u64,
     /// A row of nobody, for slots never tracked.
     zeros: []u64,
     tick_count: u64 = 0,
-    /// Passes that heard the players.
-    heard_count: u64 = 0,
     /// Players as subjects too, once asked: each in the space while in its world, by a slot of
     /// its own, its tracker's and its kind.
     player_tracker: ?TrackerId = null,
@@ -380,7 +343,6 @@ pub const Tracking = struct {
             .opened = try .init(allocator, pool),
             .work_rows = try .init(allocator, pool),
             .retry = try .init(allocator, pool),
-            .unsettled = try .init(allocator, pool),
             .gone = try .init(allocator, pool),
             .own_ranged = try .init(allocator, pool),
             .seen_footprints = seen_footprints,
@@ -395,8 +357,6 @@ pub const Tracking = struct {
             .measure_z = try allocator.alloc(f64, count),
             .near_chunks = try perPlayer(NearChunk, allocator, count, near_max / near_lanes),
             .near_count = try allocator.alloc(usize, count),
-            .near_boxes = try perPlayer(u32, allocator, count, near_boxes_max),
-            .near_box_count = try allocator.alloc(usize, count),
             .near_full = try allocator.alloc(bool, count),
             .near_gathered = try allocator.alloc(usize, count),
             .anchor_x = try allocator.alloc(f64, count),
@@ -408,7 +368,6 @@ pub const Tracking = struct {
             .tiles = try .init(allocator, pool),
             .tile_buckets = try .init(allocator, pool),
             .tile_masks = try .init(allocator, pool),
-            .box_stamps = try .init(allocator, pool),
             .player_slots = try allocator.alloc(u32, count),
             .subjects = try .init(allocator, count),
             .player_ids = try allocator.alloc(u64, count),
@@ -426,7 +385,6 @@ pub const Tracking = struct {
         @memset(self.anchored, false);
         @memset(self.near_full, false);
         @memset(self.near_count, 0);
-        @memset(self.near_box_count, 0);
         @memset(self.near_gathered, 0);
         @memset(self.player_slots, none);
         @memset(self.player_ids, 0);
@@ -1062,7 +1020,7 @@ pub const Tracking = struct {
         return index;
     }
 
-    /// A column holds tracked entities or boxes: newly so, it joins the edge lists of the players
+    /// A column holds tracked entities: newly so, it joins the edge lists of the players
     /// at its edge.
     fn occupy(self: *Tracking, tile: u32, column: usize) !void {
         const held = self.tiles.at(tile);
@@ -1176,13 +1134,11 @@ pub const Tracking = struct {
     /// How near its reach an edge entity must be, when a player last measured, to be measured each
     /// time the player moves; the player measures everything again once it moved that far.
     pub const near_band = 2.0;
-    /// Near entities and boxes a player keeps at most.
+    /// Near entities a player keeps at most.
     const near_max = 512;
-    const near_boxes_max = 64;
 
     fn resetNear(self: *Tracking, player: usize) void {
         self.near_count[player] = 0;
-        self.near_box_count[player] = 0;
         self.near_full[player] = false;
     }
 
@@ -1205,17 +1161,6 @@ pub const Tracking = struct {
         self.near_count[player] = at + 1;
     }
 
-    fn addNearBox(self: *Tracking, player: usize, slot: u32) !void {
-        if (self.near_full[player]) return;
-        const at = self.near_box_count[player];
-        if (at == near_boxes_max) {
-            self.near_full[player] = true;
-            return;
-        }
-        self.near_boxes[player][at] = slot;
-        self.near_box_count[player] = at + 1;
-    }
-
     /// Whether an entity a player just answered at `squared` distance of a reach is near enough
     /// the reach, as the player last measured, to be measured each time it moves.
     fn nearReach(self: *const Tracking, player: usize, squared: f64, reach: f64) bool {
@@ -1228,7 +1173,7 @@ pub const Tracking = struct {
     }
 
     /// A player's near entities measured where it is: those that went across their reach since
-    /// last measured are answered again, and the near boxes.
+    /// last measured are answered again.
     fn nearTest(self: *Tracking, player: usize) !void {
         const space = &self.deps.entities.places.space;
         const count = self.near_count[player];
@@ -1248,10 +1193,6 @@ pub const Tracking = struct {
                 chunk.within[lane] = @intFromBool(within & (@as(u8, 1) << @intCast(lane)) != 0);
                 const slot = chunk.slot[lane];
                 // Where it is now, which a near entry made before it moved again may not say.
-                if (space.boxOf(slot)) |boxed| {
-                    try self.boxFor(space.box_of[slot], boxed, player);
-                    continue;
-                }
                 const placed = space.atSlot(slot) orelse continue;
                 // One with its own range is asked of every player each pass anyway.
                 if (slot < self.metas.len and self.metas.at(slot).range > 0) continue;
@@ -1259,10 +1200,6 @@ pub const Tracking = struct {
                 const ez = placed.entry.position[2] - self.zs[player];
                 try self.consider(slot, placed.entry, placed.world, player, ex * ex + ez * ez <= chunk.reach[lane]);
             }
-        }
-        for (self.near_boxes[player][0..self.near_box_count[player]]) |slot| {
-            const boxed = space.boxOf(slot) orelse continue;
-            try self.boxFor(space.box_of[slot], boxed, player);
         }
     }
 
@@ -1335,36 +1272,6 @@ pub const Tracking = struct {
                 }
             }
         }
-        var boxes = space.boxesAt(index);
-        while (boxes.next()) |box| {
-            const boxed = space.boxAt(box);
-            if (!self.groups[group].kinds.has(boxed.kind)) continue;
-            if (collect) try self.addNearBox(player, boxed.slot);
-            try self.boxFor(box, boxed, player);
-        }
-    }
-
-    /// A box answered for one player, once a pass whatever columns it is met in.
-    fn boxFor(self: *Tracking, index: u32, boxed: *const Boxed, player: usize) !void {
-        try self.box_stamps.ensureFilled(@as(usize, index) + 1, 0);
-        const stamp = self.tick_count << 16 | player;
-        if (self.box_stamps.at(index).* == stamp) return;
-        self.box_stamps.at(index).* = stamp;
-        const tracker = self.tracker_of[boxed.kind];
-        if (tracker == no_tracker) return;
-        const meta = try self.adoptSlot(boxed.slot, self.deps.entities.directory.entry(boxed.slot).id, tracker);
-        if (meta.gone) return;
-        self.stats.boxes += 1;
-        const wanted = switch (self.boxAnswer(boxed.slot, boxed.world, boxed.feet, boxed.reach(), self.rangeOf(&self.trackers[tracker], boxed.slot), player)) {
-            .no => false,
-            .yes => true,
-            .unsure => wanted: {
-                try self.unsettle(boxed.slot);
-                const placed = try self.exactOf(boxed);
-                break :wanted self.sees(boxed.slot, placed.entry, placed.world, self.rangeOf(&self.trackers[tracker], boxed.slot), player);
-            },
-        };
-        try self.note(boxed.slot, player, wanted);
     }
 
     // Players.
@@ -1521,8 +1428,6 @@ pub const Tracking = struct {
                     const index = self.spaceIndex(tile, @ctz(occupied)) orelse continue;
                     var walk = space.entriesAt(index, self.tracked);
                     while (walk.next()) |entry| try self.nearPair(entry.slot, player, mode);
-                    var boxes = space.boxesAt(index);
-                    while (boxes.next()) |box| try self.nearPair(space.boxAt(box).slot, player, mode);
                 }
             }
         }
@@ -1551,7 +1456,6 @@ pub const Tracking = struct {
     /// An entity answered for one player where it is now, every part of the rule asked.
     fn recheckPair(self: *Tracking, slot: u32, player: usize) !void {
         const space = &self.deps.entities.places.space;
-        if (space.boxOf(slot)) |boxed| return self.boxFor(space.box_of[slot], boxed, player);
         const placed = space.atSlot(slot) orelse return;
         const tracker = self.tracker_of[placed.entry.shape.kind];
         if (tracker == no_tracker) return;
@@ -1591,7 +1495,6 @@ pub const Tracking = struct {
         const directory = &self.deps.entities.directory;
         if (slot >= directory.high()) return;
         const space = &self.deps.entities.places.space;
-        if (space.boxOf(slot)) |boxed| return self.checkBox(slot, boxed);
         if (space.atSlot(slot)) |placed| return self.checkPoint(placed.entry, placed.world, fresh);
         // Gone from the space: whoever has it is told.
         if (slot >= self.metas.len) return;
@@ -1621,7 +1524,6 @@ pub const Tracking = struct {
         const meta = try self.adoptSlot(slot, entry.id, tracker);
         meta.gone = false;
         meta.looked = self.tick_count;
-        meta.settled_for = 0;
         // One with its own range is asked of every player each pass.
         if (meta.range > 0) return self.checkEveryone(entry, world);
         const column = entities_module.space.columnOf(world, entry.position);
@@ -1752,246 +1654,6 @@ pub const Tracking = struct {
         }
     }
 
-    // Boxes.
-
-    /// One player's answer for an entity anywhere in a box: where its feet may be, and its box
-    /// anywhere along.
-    fn boxAnswer(self: *const Tracking, slot: u32, world: u32, feet: Feet, reach_box: Feet, range: f64, player: usize) Answer {
-        if (!self.ready[player] or self.worlds[player] != world) return .no;
-        const meta = self.metas.at(slot);
-        if (!self.admits(meta, slot, player)) return .no;
-        var answer: Answer = switch (distanceAnswer(feet, self.xs[player], self.zs[player], @min(range, self.reaches[player]))) {
-            .no => return .no,
-            else => |value| value,
-        };
-        const streaming = self.deps.streaming orelse return answer;
-        const visibility = streaming.snapshotVisibility();
-        const record = &self.deps.players.records[player];
-        // isChunkTracked for every column the feet may be in.
-        var some = false;
-        var all = true;
-        var x = entities_module.space.coordinate(feet.low[0]);
-        while (x <= entities_module.space.coordinate(feet.high[0])) : (x += 1) {
-            var z = entities_module.space.coordinate(feet.low[2]);
-            while (z <= entities_module.space.coordinate(feet.high[2])) : (z += 1) {
-                const seen = visibility.visible(player, record, world, x, z);
-                some = some or seen;
-                all = all and seen;
-            }
-        }
-        if (!some) return .no;
-        if (!all) answer = .unsure;
-        // Some section of its box not hidden, for every box along: all of them shown is yes,
-        // none is no.
-        const blocks: geometry_bounds.Box = .{
-            .minimum = .{ @intFromFloat(@floor(reach_box.low[0])), @intFromFloat(@floor(reach_box.low[1])), @intFromFloat(@floor(reach_box.low[2])) },
-            .maximum = .{ @intFromFloat(@ceil(reach_box.high[0])), @intFromFloat(@ceil(reach_box.high[1])), @intFromFloat(@ceil(reach_box.high[2])) },
-        };
-        some = false;
-        all = true;
-        var section_x = @divFloor(blocks.minimum[0], 16);
-        while (section_x <= @divFloor(@max(blocks.maximum[0], blocks.minimum[0] + 1) - 1, 16)) : (section_x += 1) {
-            var section_z = @divFloor(blocks.minimum[2], 16);
-            while (section_z <= @divFloor(@max(blocks.maximum[2], blocks.minimum[2] + 1) - 1, 16)) : (section_z += 1) {
-                var section_y = @divFloor(blocks.minimum[1], 16);
-                while (section_y <= @divFloor(@max(blocks.maximum[1], blocks.minimum[1] + 1) - 1, 16)) : (section_y += 1) {
-                    const seen = visibility.sectionVisible(player, record, .{ .world = world, .x = section_x, .y = section_y, .z = section_z });
-                    some = some or seen;
-                    all = all and seen;
-                }
-            }
-        }
-        if (!some) return .no;
-        if (!all) answer = .unsure;
-        return answer;
-    }
-
-    /// The distance test for feet anywhere in a box: all of it within reach, none, or some.
-    fn distanceAnswer(feet: Feet, x: f64, z: f64, reach: f64) Answer {
-        const near_x = @max(0, @max(feet.low[0] - x, x - feet.high[0]));
-        const near_z = @max(0, @max(feet.low[2] - z, z - feet.high[2]));
-        const far_x = @max(@abs(x - feet.low[0]), @abs(x - feet.high[0]));
-        const far_z = @max(@abs(z - feet.low[2]), @abs(z - feet.high[2]));
-        const squared = reach * reach;
-        if (near_x * near_x + near_z * near_z > squared) return .no;
-        if (far_x * far_x + far_z * far_z <= squared) return .yes;
-        return .unsure;
-    }
-
-    /// Where a boxed entity is now along its path, as its kind says.
-    fn exactOf(self: *Tracking, boxed: *const Boxed) !Placed {
-        self.stats.exact += 1;
-        return (try self.deps.entities.sleeping.present(boxed.slot)).?;
-    }
-
-    /// The players a box can be other than a no for: those its columns are not a no for, of the
-    /// range of its kind. Their tiles are made.
-    fn boxCandidates(self: *Tracking, world: u32, reach_box: Feet, group: usize, candidates: []u64, edges: ?[]u64) !void {
-        var x = entities_module.space.coordinate(reach_box.low[0]);
-        while (x <= entities_module.space.coordinate(reach_box.high[0])) : (x += 1) {
-            var z = entities_module.space.coordinate(reach_box.low[2]);
-            while (z <= entities_module.space.coordinate(reach_box.high[2])) : (z += 1) {
-                const tile = try self.tileOf(world, x, z);
-                const index: usize = @intCast((x & 7) + (z & 7) * tile_side);
-                const masks = self.masksOf(tile, index, group);
-                for (candidates, masks.yes, masks.edge) |*word, yes, edge| word.* |= yes | edge;
-                if (edges) |row| for (row, masks.edge) |*word, edge| {
-                    word.* |= edge;
-                };
-            }
-        }
-    }
-
-    /// A boxed entity checked against every player who could see it anywhere in its box and every
-    /// one who has it.
-    fn checkBox(self: *Tracking, slot: u32, boxed: *const Boxed) !void {
-        const tracker = self.tracker_of[boxed.kind];
-        if (tracker == no_tracker) return;
-        // Placed again in the columns it was in, which hold it already, and answered for this
-        // very box as its kind asked this tick: nothing is left to do.
-        if (boxed.in_place and slot < self.metas.len) {
-            const meta = self.metas.at(slot);
-            if (meta.tracker == tracker and meta.settled_for == self.tick_count and meta.settled_heard == self.heard_count and meta.work == none and std.meta.eql(meta.settled_box, boxed.feet)) {
-                meta.gone = false;
-                meta.placed = false;
-                meta.looked = self.tick_count;
-                return;
-            }
-        }
-        const meta = try self.adoptSlot(slot, self.deps.entities.directory.entry(slot).id, tracker);
-        meta.gone = false;
-        meta.placed = false;
-        meta.looked = self.tick_count;
-        // The box's columns hold it, for the walks of players.
-        const reach_box = boxed.reach();
-        var x = entities_module.space.coordinate(reach_box.low[0]);
-        while (x <= entities_module.space.coordinate(reach_box.high[0])) : (x += 1) {
-            var z = entities_module.space.coordinate(reach_box.low[2]);
-            while (z <= entities_module.space.coordinate(reach_box.high[2])) : (z += 1) {
-                try self.occupy(try self.tileOf(boxed.world, x, z), @intCast((x & 7) + (z & 7) * tile_side));
-            }
-        }
-        // Answered for this very box this pass already, as players stood: what they did since
-        // their walks ask about.
-        if (meta.settled_for == self.tick_count and meta.settled_heard == self.heard_count and meta.work == none and std.meta.eql(meta.settled_box, boxed.feet)) return;
-        // Those who have it or are owed it, then whoever its columns may reach.
-        const candidates = self.scratch[0..self.words];
-        @memcpy(candidates, self.knownWords(slot));
-        for (candidates, 0..) |*word, at| word.* |= self.owedSpawns(meta, at);
-        const edges = self.scratch[2 * self.words ..][0..self.words];
-        @memset(edges, 0);
-        try self.boxCandidates(boxed.world, reach_box, self.trackers[tracker].group, candidates, edges);
-        // Players at the edge of its columns answer it as they move.
-        for (edges, 0..) |word, at| {
-            var bits = word;
-            while (bits != 0) : (bits &= bits - 1) {
-                const player = at * 64 + @ctz(bits);
-                if (self.anchored[player]) try self.addNearBox(player, slot);
-            }
-        }
-        var exact: ?Placed = null;
-        const range = self.rangeOf(&self.trackers[tracker], slot);
-        for (candidates, 0..) |word, at| {
-            var bits = word;
-            while (bits != 0) : (bits &= bits - 1) {
-                const player = at * 64 + @ctz(bits);
-                self.stats.boxes += 1;
-                const wanted = switch (self.boxAnswer(slot, boxed.world, boxed.feet, reach_box, range, player)) {
-                    .no => false,
-                    .yes => true,
-                    .unsure => wanted: {
-                        try self.unsettle(slot);
-                        if (exact == null) exact = try self.exactOf(boxed);
-                        break :wanted self.sees(slot, exact.?.entry, exact.?.world, range, player);
-                    },
-                };
-                try self.note(slot, player, wanted);
-            }
-        }
-    }
-
-    fn unsettle(self: *Tracking, slot: u32) !void {
-        const meta = self.metas.at(slot);
-        if (meta.unsettled == self.tick_count) return;
-        meta.unsettled = self.tick_count;
-        _ = try self.unsettled.append(slot);
-    }
-
-    /// Whether an entity anywhere in a box, until its kind places it again, is seen by every
-    /// player as clients have it now: none unsure, none to spawn or remove. What a kind asks before
-    /// boxing one.
-    pub fn settled(self: *Tracking, slot: u32, world: u32, feet: Feet, half_width: f32, height: f32) !bool {
-        const meta = try self.subject(slot);
-        if (meta.work != none) return false;
-        const tracker = meta.tracker;
-        const reach_box: Feet = .{
-            .low = .{ feet.low[0] - half_width, feet.low[1], feet.low[2] - half_width },
-            .high = .{ feet.high[0] + half_width, feet.high[1] + height, feet.high[2] + half_width },
-        };
-        const known_words = self.knownWords(slot);
-        if (self.bounds_stale) self.gatherBounds();
-        // Far from every player, it is settled where no one has it.
-        if (self.awayFromPlayers(world, .{ feet.low[0], feet.low[2] }, .{ feet.high[0], feet.high[2] }) > self.trackers[tracker].max_range + slack) {
-            if (any(known_words)) return false;
-        } else {
-            const candidates = self.scratch[self.words..][0..self.words];
-            @memcpy(candidates, known_words);
-            try self.boxCandidates(world, reach_box, self.trackers[tracker].group, candidates, null);
-            const range = self.rangeOf(&self.trackers[tracker], slot);
-            for (candidates, 0..) |word, at| {
-                var bits = word;
-                while (bits != 0) : (bits &= bits - 1) {
-                    const player = at * 64 + @ctz(bits);
-                    const wanted = switch (self.boxAnswer(slot, world, feet, reach_box, range, player)) {
-                        .unsure => return false,
-                        .yes => true,
-                        .no => false,
-                    };
-                    if (wanted != has(known_words, player)) return false;
-                }
-            }
-        }
-        // Before the tracking pass, which counts on.
-        meta.settled_for = self.tick_count + 1;
-        meta.settled_heard = self.heard_count;
-        meta.settled_box = feet;
-        return true;
-    }
-
-    fn gatherBounds(self: *Tracking) void {
-        self.bounds_stale = false;
-        self.bounds_count = 0;
-        for (self.ready, 0..) |ready, player| {
-            if (!ready) continue;
-            const at: [2]f64 = .{ self.xs[player], self.zs[player] };
-            for (self.bounds[0..self.bounds_count]) |*box| {
-                if (box.world != self.worlds[player] and box.world != any_world) continue;
-                box.low = .{ @min(box.low[0], at[0]), @min(box.low[1], at[1]) };
-                box.high = .{ @max(box.high[0], at[0]), @max(box.high[1], at[1]) };
-                break;
-            } else if (self.bounds_count < bounds_max) {
-                self.bounds[self.bounds_count] = .{ .world = self.worlds[player], .low = at, .high = at };
-                self.bounds_count += 1;
-            } else {
-                const last = &self.bounds[bounds_max - 1];
-                last.* = .{ .world = any_world, .low = @splat(-std.math.inf(f64)), .high = @splat(std.math.inf(f64)) };
-            }
-        }
-    }
-
-    /// How far a box of a world is from every ready player there, horizontally, at least: zero
-    /// when some may be within it, infinite when there is none.
-    fn awayFromPlayers(self: *const Tracking, world: u32, low: [2]f64, high: [2]f64) f64 {
-        var nearest = std.math.inf(f64);
-        for (self.bounds[0..self.bounds_count]) |box| {
-            if (box.world != world and box.world != any_world) continue;
-            const dx = @max(0, @max(box.low[0] - high[0], low[0] - box.high[0]));
-            const dz = @max(0, @max(box.low[1] - high[1], low[1] - box.high[1]));
-            nearest = @min(nearest, @sqrt(dx * dx + dz * dz));
-        }
-        return nearest;
-    }
-
     // The tick.
 
     /// Works out every change of audience since the last tick. Run after players were heard,
@@ -2015,7 +1677,6 @@ pub const Tracking = struct {
         self.seen_count = 0;
         const space = &self.deps.entities.places.space;
         if (heard) {
-            self.heard_count += 1;
             const players = self.deps.players;
             self.changes.update(players);
             for (self.changes.snapshots, 0..) |snapshot, index| {
@@ -2026,7 +1687,6 @@ pub const Tracking = struct {
                 self.worlds[index] = snapshot.world;
                 self.spectating[index] = snapshot.spectator;
             }
-            self.bounds_stale = true;
             // Players as subjects move with the players, asked about as they do.
             try self.syncPlayers();
         }
@@ -2052,7 +1712,7 @@ pub const Tracking = struct {
         // Entities placed before tracking began, once.
         if (!self.primed) {
             self.primed = true;
-            for (0..self.deps.entities.directory.high()) |slot| if (space.atSlot(@intCast(slot)) != null or space.boxOf(@intCast(slot)) != null) try self.look(@intCast(slot), true);
+            for (0..self.deps.entities.directory.high()) |slot| if (space.atSlot(@intCast(slot)) != null) try self.look(@intCast(slot), true);
         }
         // What was offered and not taken first, in full.
         var at: usize = 0;
@@ -2104,22 +1764,6 @@ pub const Tracking = struct {
         }
         self.work_overflowed = false;
         self.finalized = false;
-        // Boxed entities some player was unsure of move along their boxes: asked again.
-        var at: usize = 0;
-        while (at < self.unsettled.len) : (at += 1) _ = try self.retry.append(self.unsettled.at(at).*);
-        self.unsettled.reset();
-        if (builtin.mode == .debug) try self.checkBoxes();
-    }
-
-    /// Every boxed entity is where its box says: what tracking trusts its answers to.
-    fn checkBoxes(self: *Tracking) !void {
-        const space = &self.deps.entities.places.space;
-        if (space.box_count == 0) return;
-        for (0..self.deps.entities.directory.high()) |slot| {
-            const boxed = space.boxOf(@intCast(slot)) orelse continue;
-            if (self.tracker_of[boxed.kind] == no_tracker) continue;
-            _ = try self.exactOf(boxed);
-        }
     }
 
     /// Chunks sent, taken back or hidden: each such column's entities for its player, and every
@@ -2159,7 +1803,7 @@ pub const Tracking = struct {
     }
 
     /// Every entity whose box reaches into a column, for one player: those of its own column and
-    /// its neighbours', which a box may reach across, and the boxes listed there.
+    /// its neighbours', which a box may reach across.
     fn eachTouching(self: *Tracking, world: u32, column_x: i32, column_z: i32, player: usize) !void {
         var x = column_x - 1;
         while (x <= column_x + 1) : (x += 1) {
@@ -2173,7 +1817,7 @@ pub const Tracking = struct {
         }
     }
 
-    /// Entities placed, moved, removed and boxed since the log was last taken.
+    /// Entities placed, moved and removed since the log was last taken.
     fn logged(self: *Tracking) !void {
         const space = &self.deps.entities.places.space;
         const log = space.logged();
@@ -2201,9 +1845,7 @@ pub const Tracking = struct {
             meta.ranged_pass = self.tick_count;
             self.own_ranged.at(kept).* = slot;
             kept += 1;
-            if (space.boxOf(slot)) |boxed| {
-                try self.checkBox(slot, boxed);
-            } else if (space.atSlot(slot)) |placed| try self.checkEveryone(placed.entry, placed.world);
+            if (space.atSlot(slot)) |placed| try self.checkEveryone(placed.entry, placed.world);
         }
         while (self.own_ranged.len > kept) self.own_ranged.pop();
     }
@@ -2219,8 +1861,6 @@ pub const Tracking = struct {
 
     /// Asks about an entity again at the next pass, as something it said of itself changed.
     fn relook(self: *Tracking, slot: u32) !void {
-        // What was settled was settled for what it said before.
-        if (slot < self.metas.len) self.metas.at(slot).settled_for = 0;
         _ = try self.retry.append(slot);
     }
 
@@ -2263,7 +1903,7 @@ pub const Tracking = struct {
             const slot: u32 = @intCast(index);
             const meta = self.metas.at(slot);
             if (meta.tracker == no_tracker or meta.gone) continue;
-            if (space.atSlot(slot) != null and space.boxOf(slot) == null) continue;
+            if (space.atSlot(slot) != null) continue;
             try self.look(slot, true);
         }
     }
@@ -2330,16 +1970,6 @@ pub const Tracking = struct {
         return .{ .slot = slot, .spawn = self.set(rows[0..self.words]), .remove = self.set(rows[self.words..]), .gone = self.metas.at(slot).gone };
     }
 
-    /// Where the entity in a slot is: a boxed one where its kind says.
-    fn placeNow(self: *Tracking, slot: u32) !?Placed {
-        const space = &self.deps.entities.places.space;
-        if (space.boxOf(slot)) |boxed| {
-            if (self.tracker_of[boxed.kind] == no_tracker) return null;
-            return try self.exactOf(boxed);
-        }
-        return space.atSlot(slot);
-    }
-
     /// Asks about an entity again now, after the tick's changes were worked out, as something it
     /// said of itself changed since: its change becomes what it now must be. Every player is
     /// asked, as this is rare.
@@ -2349,7 +1979,7 @@ pub const Tracking = struct {
         const meta = self.metas.at(slot);
         if (meta.tracker == no_tracker or meta.gone) return;
         const tracker = &self.trackers[meta.tracker];
-        const placed = (try self.placeNow(slot)) orelse return;
+        const placed = self.deps.entities.places.space.atSlot(slot) orelse return;
         const wanted = self.scratch[0..self.words];
         @memset(wanted, 0);
         const range = self.rangeOf(tracker, slot);
@@ -2466,7 +2096,7 @@ pub const Tracking = struct {
         for (0..self.metas.len) |index| {
             const slot: u32 = @intCast(index);
             const meta = self.metas.at(slot);
-            const placed = try self.placeNow(slot);
+            const placed = self.deps.entities.places.space.atSlot(slot);
             const tracker_index = if (placed) |value| self.tracker_of[value.entry.shape.kind] else meta.tracker;
             if (tracker_index == no_tracker) continue;
             const known_words = self.knownWords(slot);

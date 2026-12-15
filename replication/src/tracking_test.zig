@@ -18,15 +18,9 @@ const Fixture = struct {
     next_id: u64 = 1,
     live: std.ArrayList(u64) = .empty,
     allocator: std.mem.Allocator,
-    /// Entities of kind 3 sleep along straight paths, boxed, as arrows do.
-    plans: []Plan,
-    now: u64 = 0,
-    sleepy: bool = false,
     /// How far players walk a tick at most, before any jump.
     stride: f64 = 6,
 
-    const Plan = struct { start: [3]f64 = .{ 0, 0, 0 }, velocity: [3]f64 = .{ 0, 0, 0 }, since: u64 = 0 };
-    const swept_kind = 3;
     fn init(self: *Fixture, allocator: std.mem.Allocator, count: usize, work: u32, seed: u64) !void {
         const records = try allocator.alloc(Players.Player, count);
         for (records, 0..) |*player, index| player.* = .{ .handle = .{ .index = @intCast(index), .generation = 1 }, .uuid = index + 1, .stage = .ready, .position = .{ .x = 0, .y = 64, .z = 0 } };
@@ -36,12 +30,10 @@ const Fixture = struct {
             .players = .{ .deps = undefined, .config = .{ .maximum = count, .render_distance = 6 }, .spawn_world = 0, .records = records, .dig_handlers = &.{} },
             .tracking = undefined,
             .modes = try allocator.alloc(minecraft.GameMode, count),
-            .plans = undefined,
             .random = .init(seed),
             .allocator = allocator,
         };
         @memset(self.modes, .survival);
-        try self.entities.sleeping.register(.of(&.{swept_kind}), .{ .context = self, .now = sleeperNow, .ended = sleepEnded, .present = sleeperPresent });
         self.players.setRules(.init(Fixture, self, gameMode, spawnWorld, spawnPoint));
         // Its players place themselves among these entities.
         self.players.entities = self.entities;
@@ -50,24 +42,6 @@ const Fixture = struct {
         self.tracking = try Tracking.init(allocator, .{ .work = work }, .{ .entities = self.entities, .players = &self.players });
         _ = try self.tracking.register(.{ .kinds = .of(&.{1}), .range = 96 });
         _ = try self.tracking.register(.{ .kinds = .of(&.{2}), .range = 160, .max_range = 240 });
-        self.plans = try allocator.alloc(Plan, self.entities.directory.capacity());
-        @memset(self.plans, .{});
-        _ = try self.tracking.register(.{ .kinds = .of(&.{swept_kind}), .range = 64 });
-    }
-
-    fn sleeperNow(context: *anyopaque) u64 {
-        const self: *Fixture = @ptrCast(@alignCast(context));
-        return self.now;
-    }
-
-    fn sleepEnded(_: *anyopaque, _: []const u32, _: entities.sleep.End) anyerror!void {}
-
-    /// Where a sleeping entity is now, along its plan.
-    fn sleeperPresent(context: *anyopaque, slot: u32) anyerror![3]f64 {
-        const self: *Fixture = @ptrCast(@alignCast(context));
-        const plan = self.plans[slot];
-        const ticks: f64 = @floatFromInt(self.now - plan.since);
-        return .{ plan.start[0] + plan.velocity[0] * ticks, plan.start[1], plan.start[2] + plan.velocity[2] * ticks };
     }
 
     fn gameMode(self: *Fixture, slot: usize) minecraft.GameMode {
@@ -90,10 +64,9 @@ const Fixture = struct {
     fn spawn(self: *Fixture) !void {
         const id = self.next_id;
         self.next_id += 1;
-        const kind: u32 = if (self.sleepy and self.random.random().uintLessThan(u8, 3) == 0) swept_kind else if (self.random.random().boolean()) 1 else 2;
+        const kind: u32 = if (self.random.random().boolean()) 1 else 2;
         _ = try self.entities.enter(id, kind);
         try self.entities.places.insert(id, 0, self.point(), .{ .kind = kind, .half_width = 0.25, .height = 0.5 });
-        self.plans[self.entities.directory.slotOf(id).?] = .{};
         try self.live.append(self.allocator, id);
     }
 
@@ -121,7 +94,6 @@ const Fixture = struct {
             }
         }
         try self.players.rebuildIndexes();
-        self.now += 1;
         try self.stir();
     }
 
@@ -130,7 +102,6 @@ const Fixture = struct {
         const random = self.random.random();
         for (self.live.items) |id| {
             if (random.uintLessThan(u8, 3) != 0) continue;
-            // A sleeping one moves along its plan alone.
             const at = (self.entities.places.space.get(id) orelse continue).position;
             const far = random.uintLessThan(u8, 50) == 0;
             const next: [3]f64 = if (far) self.point() else .{ at[0] + (random.float(f64) - 0.5) * 2, at[1], at[2] + (random.float(f64) - 0.5) * 2 };

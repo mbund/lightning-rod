@@ -1,7 +1,6 @@
 //! Debugging views of the work the server spares. `/debug sleep` shows the player who asks it,
-//! every few ticks, a particle over each entity near them that sleeps, where it is now, by how it
-//! sleeps: green resting, sparks along a path, as a flying arrow is, orange a mob at rest, white a
-//! mob idling in the herd. Asked again, it stops.
+//! every few ticks, a particle over each mob near them that spares its work: orange a mob at
+//! rest, white a mob idling in the herd. Asked again, it stops.
 
 const std = @import("std");
 const commands = @import("commands");
@@ -48,7 +47,7 @@ pub const SleepDebug = struct {
         const root = try deps.commands.literal(.{ .name = "debug", .description = "Show debugging views", .permission = &permission });
         _ = try root.add(self, commands.leaf(SleepDebug, NoArguments, .{
             .name = "sleep",
-            .description = "Show or stop showing sleeping entities near you",
+            .description = "Show or stop showing resting and idle mobs near you",
             .handler = toggle,
             .arguments = .{},
         }));
@@ -62,13 +61,13 @@ pub const SleepDebug = struct {
             if (uuid != context.sender) continue;
             self.watching[at] = self.watching[self.watching_count - 1];
             self.watching_count -= 1;
-            context.reply("Stopped showing sleeping entities");
+            context.reply("Stopped showing resting and idle mobs");
             return;
         }
         if (self.watching_count == self.watching.len) return error.TooManyWatching;
         self.watching[self.watching_count] = context.sender;
         self.watching_count += 1;
-        context.reply("Showing sleeping entities: green resting, sparks along a path, orange a resting mob, white an idle mob");
+        context.reply("Showing resting and idle mobs: orange a resting mob, white an idle mob");
     }
 
     pub fn tick(self: *SleepDebug) !void {
@@ -82,9 +81,6 @@ pub const SleepDebug = struct {
             const at: [3]f64 = .{ player.position.x, player.position.y, player.position.z };
             const reach = self.config.radius;
             const around: entities.Feet = .{ .low = .{ at[0] - reach, at[1] - reach, at[2] - reach }, .high = .{ at[0] + reach, at[1] + reach, at[2] + reach } };
-            var asleep: Asleep = .{ .debug = self, .player = player };
-            _ = self.deps.entities.sleeping.each(player.world, around, all, .{ .context = &asleep, .visit = Asleep.visit });
-            if (asleep.failed) |err| return err;
             var resting: Resting = .{ .debug = self, .player = player };
             try self.deps.entities.places.space.each(player.world, .{ .min = around.low, .max = around.high }, all, &resting, Resting.visit);
         }
@@ -98,27 +94,7 @@ pub const SleepDebug = struct {
         });
     }
 
-    /// Every sleeper, shown where it is now.
-    const Asleep = struct {
-        debug: *SleepDebug,
-        player: *const Player,
-        failed: ?anyerror = null,
-
-        fn visit(context: *anyopaque, slot: u32, _: entities.Feet) bool {
-            const asleep: *Asleep = @ptrCast(@alignCast(context));
-            const debug = asleep.debug;
-            const sleeping = &debug.deps.entities.sleeping;
-            const placed = (sleeping.present(slot) catch |err| {
-                asleep.failed = err;
-                return false;
-            }) orelse return true;
-            const particle: Particle = if (sleeping.restingUntil(slot) == null) .enchanted_hit else .happy_villager;
-            debug.show(asleep.player, particle, placed.entry);
-            return true;
-        }
-    };
-
-    /// Mobs at rest or idling, which sleep their own way, awake in the tick order.
+    /// Mobs at rest or idling, which spare their work their own way, awake in the tick order.
     const Resting = struct {
         debug: *SleepDebug,
         player: *const Player,
@@ -126,7 +102,7 @@ pub const SleepDebug = struct {
         fn visit(walk: *Resting, entry: entities.space.Entry) anyerror!bool {
             const debug = walk.debug;
             const placed = debug.deps.entities.directory.entry(entry.slot);
-            // Out of the tick order, as a rider is, it neither ticks nor sleeps.
+            // Out of the tick order, as a rider is, it does not tick.
             if (placed.sequence == 0 or !placed.awake) return false;
             debug.show(walk.player, switch (debug.deps.mobs.restOf(entry.slot) orelse return false) {
                 .awake => return false,

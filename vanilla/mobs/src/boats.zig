@@ -43,9 +43,6 @@ pub const Boats = struct {
     pub const id = "minecraft:boats";
     pub const Configuration = struct {
         seed: u64 = 0x626f617473,
-        /// Whether an empty boat that a tick left as it was rests until something near changes.
-        /// Off, every one ticks every tick, which is what resting must match.
-        sleep: bool = true,
     };
     pub const Dependencies = struct {
         entities: *entities.Entities,
@@ -291,7 +288,7 @@ pub const Boats = struct {
         @memset(self.boarding, 0);
         @memset(self.mob_boarding, 0);
         // EntityType's clientTrackingRange of 10 chunks.
-        try deps.entities.declare(.{ .kinds = kinds, .sleeps = .{ .sleeper = .{ .context = self, .now = sleeperNow, .ended = sleepEnded } }, .tracking_range = 10 * 16 });
+        try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
             .kind = self,
             .order = 40,
@@ -329,11 +326,6 @@ pub const Boats = struct {
     pub fn modelOf(self: *const Boats, kind: u32) ?Model {
         for (self.types, 0..) |known, index| if (known == kind) return Model.at(index);
         return null;
-    }
-
-    /// How many boats rest.
-    pub fn asleepCount(self: *const Boats) usize {
-        return self.deps.entities.sleeping.countOf(self.kinds);
     }
 
     pub fn count(self: *const Boats) usize {
@@ -395,7 +387,6 @@ pub const Boats = struct {
     /// VehicleEntity.hurtServer: the boat wobbles, takes ten times the damage, and breaks past 40,
     /// or at once for a player in creative, who takes nothing from it.
     pub fn hurt(self: *Boats, slot: u32, amount: f32, attacker: Attacker) !bool {
-        self.rouse(slot);
         const row = self.boats.ref(slot);
         const state = row.field("body");
         if (state.removed) return true;
@@ -444,7 +435,6 @@ pub const Boats = struct {
 
     /// Entity.push(x, y, z) on a boat: its velocity changes, and replication sends it.
     fn nudge(self: *Boats, slot: u32, by: [2]f64) void {
-        self.rouse(slot);
         const state = self.boats.group(slot, "body");
         state.velocity[0] += by[0];
         state.velocity[2] += by[1];
@@ -473,7 +463,6 @@ pub const Boats = struct {
 
     /// Entity.push(x, y, z) from a hit: the boat's velocity changes, and replication sends it.
     pub fn knock(self: *Boats, slot: u32, by: [3]f64) void {
-        self.rouse(slot);
         const state = self.boats.group(slot, "body");
         for (&state.velocity, by) |*component, add| component.* += add;
         state.changes.impulse = true;
@@ -483,7 +472,6 @@ pub const Boats = struct {
 
     /// Entity.igniteForSeconds, from Fire Aspect: it burns for at least that long.
     pub fn ignite(self: *Boats, slot: u32, seconds: f32) void {
-        self.rouse(slot);
         const entity = self.boats.group(slot, "entity");
         const ticks = mth.floorFloat(seconds * 20.0);
         if (entity.fire_ticks < ticks) entity.fire_ticks = ticks;
@@ -549,7 +537,7 @@ pub const Boats = struct {
     pub fn tickRun(self: *Boats, stretch: entities.Entities.Stretch) !void {
         const run = stretch.entries;
         errdefer self.deps.storage.fail();
-        for (run) |entry| try self.tickOne(entry.slot);
+        for (run) |entry| _ = try self.tickOne(entry.slot);
         if (self.failure) |err| return err;
     }
 
@@ -560,15 +548,18 @@ pub const Boats = struct {
         try self.forgetRetired();
     }
 
-    fn tickOne(self: *Boats, slot: u32) !void {
+    /// One boat's tick, and whether it was a fixed point: a tick that changed nothing of an empty
+    /// boat, met nothing to push and drew nothing shared is the same tick from then on, until
+    /// something near it changes.
+    fn tickOne(self: *Boats, slot: u32) !bool {
         const row = self.boats.ref(slot);
         const state = row.field("body");
-        if (state.removed) return;
+        if (state.removed) return false;
         const entity = row.field("entity");
         const boat = row.field("boat");
         const vessel = row.field("vessel");
         // Visited but not ticked: moved this tick where nothing ticks.
-        if (!self.places.ticks(entities.space.columnOf(state.world, state.position))) return;
+        if (!self.places.ticks(entities.space.columnOf(state.world, state.position))) return false;
         const before = state.*;
         const entity_before = entity.*;
         const boat_before = boat.*;
@@ -598,17 +589,13 @@ pub const Boats = struct {
         if (before.world != state.world or !std.meta.eql(before.position, state.position) or !std.meta.eql(before.velocity, state.velocity) or before.yaw != state.yaw or before.pitch != state.pitch) {
             state.changes.dirty = true;
             try self.places.move(slot, state.world, state.position);
-            if (!std.meta.eql(before.position, state.position)) try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
         }
         if (!std.meta.eql(replicated_before, replicatedOf(entity, boat))) self.sync.mark(slot);
-        // A tick that changed nothing of an empty boat, met nothing to push and drew nothing
-        // shared is the same tick from then on, until something near it changes.
-        if (!self.config.sleep or pushed or vessel.riders.count != 0 or state.removed or self.isRetired(slot)) return;
-        if (!same(entities.Body, before, state.*) or !same(bodies.Entity, entity_before, entity.*) or !same(Boat, boat_before, boat.*)) return;
-        if (state.changes.impulse or state.changes.hurt_marked) return;
-        if (!std.meta.eql(level_random, self.deps.mobs.levelRandom().*) or !std.meta.eql(sound_seeds.s, self.deps.mobs.sound_seeds.s)) return;
-        if (nearBorder(&level, state.position)) return;
-        try self.deps.entities.sleeping.rest(slot, std.math.maxInt(u64), .{ .blocks = true, .bodies = true, .pushers = true });
+        if (pushed or vessel.riders.count != 0 or state.removed or self.isRetired(slot)) return false;
+        if (!same(entities.Body, before, state.*) or !same(bodies.Entity, entity_before, entity.*) or !same(Boat, boat_before, boat.*)) return false;
+        if (state.changes.impulse or state.changes.hurt_marked) return false;
+        if (!std.meta.eql(level_random, self.deps.mobs.levelRandom().*) or !std.meta.eql(sound_seeds.s, self.deps.mobs.sound_seeds.s)) return false;
+        return !nearBorder(&level, state.position);
     }
 
     /// Whether two values are the same to the bit, as a digest sees them: -0.0 is not 0.0.
@@ -640,24 +627,6 @@ pub const Boats = struct {
         const border = level.border orelse return false;
         const margin = 2.0;
         return position[0] - margin < border.west or position[0] + margin > border.east or position[2] - margin < border.north or position[2] + margin > border.south;
-    }
-
-    /// The tick its pass is on, which sleepers sleep by.
-    fn sleeperNow(context: *anyopaque) u64 {
-        const self: *Boats = @ptrCast(@alignCast(context));
-        return self.now;
-    }
-
-    /// A resting boat whose rest ended, however, is as its last tick left it: nothing to catch up.
-    fn sleepEnded(_: *anyopaque, _: []const u32, _: entities.sleep.End) anyerror!void {}
-
-    /// A boat something changes from outside its tick wakes first, to tick from its next turn.
-    fn rouse(self: *Boats, slot: u32) void {
-        const sleeping = &self.deps.entities.sleeping;
-        if (!sleeping.asleep(slot)) return;
-        sleeping.wake(&.{slot}) catch |err| {
-            self.failure = err;
-        };
     }
 
     fn isRetired(self: *const Boats, slot: u32) bool {
@@ -838,7 +807,6 @@ pub const Boats = struct {
 
     /// Entity.addPassenger: a player goes first, unless one is first already; where it went.
     fn board(self: *Boats, slot: u32, rider: Rider) usize {
-        self.rouse(slot);
         const vessel = self.boats.group(slot, "vessel");
         const first = rider == .player and (vessel.riders.count == 0 or vessel.riders.list[0] != .player);
         const at: usize = if (first) 0 else vessel.riders.count;
@@ -1226,7 +1194,6 @@ pub const Boats = struct {
         state.pitch = @rem(std.math.clamp(turned[1], -90.0, 90.0), 360.0);
         if (kept) |movement| vessel.steer.record(movement);
         try self.places.move(slot, state.world, state.position);
-        if (!std.meta.eql(was, state.position)) try self.deps.collisions.disturb(state.world, boat_module.boxAt(state.position));
         state.changes.dirty = true;
         self.sync.mark(slot);
         const moved: [3]f64 = .{ to[0] - was[0], to[1] - was[1], to[2] - was[2] };

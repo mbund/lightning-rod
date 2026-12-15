@@ -89,40 +89,6 @@ pub const EntityCollisions = struct {
         return .{ .context = self, .gather = gather };
     }
 
-    /// A solid entity moved to `box`: the sleepers about it that listen for bodies wake, a block
-    /// either way, as those it now meets would be pushed out of it.
-    pub fn disturb(self: *EntityCollisions, world: u32, box: Box) !void {
-        const near = box.inflate(1, 1, 1);
-        try self.deps.entities.sleeping.wakeListening(world, .{ .low = near.min, .high = near.max }, .{ .bodies = true }, .all, null);
-    }
-
-    /// A pushable body moved to `box`: the pushable sleepers that listen for pushers wake where
-    /// their boxes, grown by the reach of the push they would make, meet it. An empty boat takes
-    /// aboard or pushes what is within 0.2 of its sides, AbstractBoat.tick's box.
-    pub fn arrived(self: *EntityCollisions, world: u32, box: Box) !void {
-        const sleeping = &self.deps.entities.sleeping;
-        if (sleeping.countOf(self.pushable) == 0) return;
-        const Reach = struct {
-            box: Box,
-            fn reaches(context: *anyopaque, reach: entities.Feet) bool {
-                const mover: *const @This() = @ptrCast(@alignCast(context));
-                const grown: Box = .{ .min = .{ reach.low[0] - push_reach, reach.low[1] - push_reach, reach.low[2] - push_reach }, .max = .{ reach.high[0] + push_reach, reach.high[1] + push_reach, reach.high[2] + push_reach } };
-                return grown.intersects(mover.box);
-            }
-        };
-        var reach: Reach = .{ .box = box };
-        // Sleepers rest by their feet: the query reaches as far as their boxes might, and the
-        // test above takes only those that meet.
-        const near = box.inflate(pushable_extent, pushable_extent, pushable_extent);
-        try sleeping.wakeListening(world, .{ .low = near.min, .high = near.max }, .{ .pushers = true }, self.pushable, .{ .context = &reach, .reaches = Reach.reaches });
-    }
-
-    /// How far a pushable sleeper reaches for what it pushes: AbstractBoat.tick's 0.2.
-    const push_reach = 0.2;
-    /// The farthest a pushable kind's box reaches from its feet, a boat's 1.375 wide box at most,
-    /// with its reach.
-    const pushable_extent = 2.0;
-
     /// Level.getEntities(except, query, selector): those the selector takes whose boxes meet the
     /// query, in the level's order, all found before the first is visited.
     pub fn each(self: *EntityCollisions, world: u32, query: Box, except: u32, test_kind: Test, visitor: Visitor) !void {
@@ -138,8 +104,6 @@ pub const EntityCollisions = struct {
             .living => self.living,
         };
         const kinds = selected.only(within);
-        // What may be hit is found where it is: those along paths there wake.
-        if (test_kind == .pickable) try self.deps.entities.sleeping.wakeBoxes(world, .{ .low = query.min, .high = query.max }, 0, kinds);
         // None of the kinds anywhere, as there are no boats in most worlds, is nothing to look for.
         if (self.deps.entities.places.space.countOf(kinds) == 0) return;
         var walk: Walk = .{ .collisions = self, .query = query, .except = except, .test_kind = test_kind, .visitor = visitor };

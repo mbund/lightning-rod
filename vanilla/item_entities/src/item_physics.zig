@@ -507,7 +507,6 @@ fn crossed(before: [3]f64, after: [3]f64) bool {
 /// ItemEntity.tick's `(age + getId()) % 4 == 0`, in Java's int arithmetic with the network id
 /// the world sends. An item lying still on the ground moves, and so finds out its block went,
 /// only on these ticks: items fall in four groups by their id, which wireless redstone relies on.
-/// Sleeping must keep waking resting items in time for theirs.
 pub fn movesOnPhase(ticks: u32, entity_id: u32) bool {
     assert(entity_id > 0 and entity_id <= std.math.maxInt(i32));
     const network_id: i32 = @intCast(entity_id);

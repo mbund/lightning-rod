@@ -60,7 +60,8 @@ pub const ItemTick = struct {
     };
 
     deps: Dependencies,
-    /// What went wrong waking sleepers from inside a block notification, told at the next tick.
+    /// What went wrong disturbing client models from inside a block notification, told at the next
+    /// tick.
     failure: ?anyerror = null,
     stepped: u64 = 0,
     merged: u64 = 0,
@@ -77,8 +78,6 @@ pub const ItemTick = struct {
     /// What clients have of items, which step them themselves: each item's models are stepped
     /// beside it, as their clients step it.
     client_models: ?*Models = null,
-    /// While entities tick: this tick's number.
-    now: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*ItemTick {
         const self = try allocator.create(ItemTick);
@@ -210,49 +209,20 @@ pub const ItemTick = struct {
         return self.last_ultrawarm;
     }
 
-    /// Before entities tick: the items' clock goes on, which their sleepers due are met by.
+    /// Before entities tick.
     pub fn prepareTick(self: *ItemTick) !void {
-        const dropped = self.deps.dropped;
         if (self.failure) |err| return err;
         try self.deps.physics.deps.levels.deps.world_blocks.catchUp();
-        self.now = dropped.clock.tick + 1;
-        // Items tick in the tick order: others reading one know from this whether it has had
-        // this tick.
-        dropped.clock = .{ .tick = self.now, .running = true };
     }
 
     /// Items next in the tick order.
     pub fn tickRun(self: *ItemTick, stretch: entities.Entities.Stretch) !void {
-        const run = stretch.entries;
-        const dropped = self.deps.dropped;
-        const now = self.now;
-        for (run) |entry| {
-            // Every place before this one has had the tick, sleepers between included.
-            dropped.clock.last = entry.sequence - 1;
-            defer dropped.clock.last = entry.sequence;
-            if (dropped.asleepAt(entry.slot)) |sleep| {
-                const elapsed = now - dropped.deps.entities.sleeping.sinceOf(entry.slot).?;
-                const ticks = sleep.ticks +% @as(u32, @intCast(elapsed));
-                // An age of -32768 stands, and never despawns.
-                const despawning = sleep.age != -32768 and @as(i64, sleep.age) + @as(i64, @intCast(elapsed)) >= 6000;
-                // Due a merge check that would merge nothing, its tick is what its replay
-                // does: it sleeps on.
-                const merging = ticks % 40 == 0 and try dropped.sleeperCouldMerge(entry.id);
-                if (!despawning and !merging) {
-                    try dropped.sleepOn(entry.slot, now);
-                    continue;
-                }
-                try dropped.wake(entry.slot);
-            }
-            try self.tickOne(entry.id, entry.slot, entry.sequence);
-        }
+        for (stretch.entries) |entry| try self.tickOne(entry.id, entry.slot);
     }
 
-    pub fn finishTick(self: *ItemTick) !void {
-        self.deps.dropped.clock.running = false;
-    }
+    pub fn finishTick(_: *ItemTick) !void {}
 
-    fn tickOne(self: *ItemTick, entity: entities.Id, at: u32, sequence: u64) !void {
+    fn tickOne(self: *ItemTick, entity: entities.Id, at: u32) !void {
         const dropped = self.deps.dropped;
         const view = try dropped.readAt(at);
         var metadata = view.metadata;
@@ -261,7 +231,6 @@ pub const ItemTick = struct {
         const level = self.deps.physics.level(body.world);
         // Visited but not ticked: moved this tick where nothing ticks.
         if (!dropped.places.ticks(ItemEntities.columnOf(body))) return;
-        const before = body.position;
         metadata.ticks +%= 1;
 
         // Entity.baseTick: pushed by currents, then burning down.
@@ -300,7 +269,6 @@ pub const ItemTick = struct {
             metadata.revision += 1;
             body = advanced.body;
         }
-        const moved_revision = metadata.revision;
 
         if (subject.removed) {
             // ItemEntity.hurtServer: an item with no health left is destroyed.
@@ -346,12 +314,7 @@ pub const ItemTick = struct {
             try dropped.retire(entity, body, &metadata);
         }
 
-        // Resting where it is, with nothing around to change it, it sleeps until something does.
-        const restful = dropped.sleep and metadata.alive and advanced.moved and advanced.ground.on and !advanced.crossed_block and
-            std.meta.eql(before, body.position) and fluids.water == 0 and fluids.lava == 0 and metadata.fire_ticks == 0 and
-            metadata.ticks_frozen == 0 and !subject.hurt and metadata.stuck == .none and metadata.age < 5999 and metadata.revision == moved_revision;
         if (metadata.alive) try dropped.putAt(entity, at, metadata);
-        if (restful) if (try self.deps.physics.rest(&level, body)) |still| try dropped.lull(entity, sequence, body, metadata, still.speed, still.friction);
     }
 
     /// Steps an item's models, each as the clients holding it step the item, and has them judged
@@ -468,8 +431,8 @@ pub const ItemTick = struct {
         });
         assert(committed);
         own.* = null;
-        try dropped.restacked(entity);
-        try dropped.restacked(other_id);
+        dropped.restacked(entity);
+        dropped.restacked(other_id);
         metadata.revision += 1;
         other_meta.revision += 1;
         const destination = if (merged.destination_is_first) metadata else &other_meta;

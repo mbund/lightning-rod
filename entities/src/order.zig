@@ -7,11 +7,11 @@
 //! A pass sees the list as it stood when it began, as vanilla's copy on first change does:
 //! entities joining during it tick from the next pass; one that left before its turn is passed
 //! over, as vanilla's chunk check passes it over; one that left and joined again before its
-//! turn is still met at its old place, where vanilla's copy meets it in a chunk that ticks. A
-//! sleeper woken before its turn takes it.
+//! turn is still met at its old place, where vanilla's copy meets it in a chunk that ticks. One
+//! paused and resumed before its turn takes it.
 //!
-//! A sleeper, a paused entity and one out of the order keep their rows where they stand, passed
-//! over, until they wake, resume or join again.
+//! A paused entity and one out of the order keep their rows where they stand, passed over, until
+//! they resume or join again.
 
 const std = @import("std");
 const pool_module = @import("pool.zig");
@@ -38,7 +38,7 @@ pub const Order = struct {
     member_count: usize = 0,
     awake_count: usize = 0,
     pass: ?PassState = null,
-    /// Woken during a run whose turn the pass had already taken past: met as soon as the run
+    /// Resumed during a run whose turn the pass had already taken past: met as soon as the run
     /// is done, in place order.
     late: Array(Entry),
     late_count: usize = 0,
@@ -54,7 +54,7 @@ pub const Order = struct {
 
     pub const max_tables = 16;
 
-    /// `floor`: the place before the run under way, past which a sleeper woken behind the pass
+    /// `floor`: the place before the run under way, past which one resumed behind the pass
     /// is met late rather than next pass.
     const PassState = struct { end: u64, last: u64 = 0, floor: u64 = 0 };
 
@@ -139,20 +139,7 @@ pub const Order = struct {
         if (self.coreOf(slot)) |core| core.showAwake(slot);
     }
 
-    /// The entity stops being walked, keeping its place.
-    pub fn sleep(self: *Order, entity: Id) void {
-        self.sleepSlot(self.slotOf(entity) orelse return);
-    }
-
-    pub fn sleepSlot(self: *Order, slot: u32) void {
-        const entry = self.directory.entry(slot);
-        if (entry.sequence == 0 or !entry.awake) return;
-        entry.awake = false;
-        self.awake_count -= 1;
-        if (self.coreOf(slot)) |core| core.showAwake(slot);
-    }
-
-    /// The entity's turns are passed over from now on, its place kept, whatever sleeps or wakes it.
+    /// The entity's turns are passed over from now on, its place kept.
     pub fn pauseSlot(self: *Order, slot: u32) void {
         const entry = self.directory.entry(slot);
         if (entry.sequence == 0 or entry.paused) return;
@@ -162,31 +149,13 @@ pub const Order = struct {
         if (self.coreOf(slot)) |core| core.showAwake(slot);
     }
 
-    /// It takes its turns again, awake.
+    /// It takes its turns again, awake: this pass's turn too, if its place is still to come or
+    /// the run under way passed it.
     pub fn resumeSlot(self: *Order, slot: u32) !void {
         const entry = self.directory.entry(slot);
         if (!entry.paused) return;
         entry.paused = false;
-        try self.wakeSlot(slot);
-    }
-
-    pub fn wake(self: *Order, entity: Id) !void {
-        try self.wakeSlot(self.slotOf(entity) orelse return);
-    }
-
-    /// Whether the member in a slot has had its turn in the pass under way: placed at or before the
-    /// place before the run that is ticking. One placed after it takes its turn this pass still,
-    /// late if the run passed its place.
-    pub fn hadTurn(self: *const Order, slot: u32) bool {
-        const pass = self.pass.?;
-        const sequence = self.directory.entry(slot).sequence;
-        assert(sequence != 0);
-        return sequence <= pass.floor;
-    }
-
-    pub fn wakeSlot(self: *Order, slot: u32) !void {
-        const entry = self.directory.entry(slot);
-        if (entry.sequence == 0 or entry.awake or entry.paused) return;
+        if (entry.sequence == 0 or entry.awake) return;
         entry.awake = true;
         self.awake_count += 1;
         const core = self.coreOf(slot) orelse return;
@@ -201,7 +170,7 @@ pub const Order = struct {
         } else if (!back) core.rewind(slot);
     }
 
-    /// A run of entities is about to tick, all placed after `floor`: a sleeper one of them wakes
+    /// A run of entities is about to tick, all placed after `floor`: one resumed by one of them
     /// that comes before the pass's place but after `floor` is still met, by `takeLate`.
     pub fn beginRun(self: *Order, floor: u64) void {
         const pass = &(self.pass orelse unreachable);
@@ -216,7 +185,7 @@ pub const Order = struct {
         self.pass.?.floor = floor;
     }
 
-    /// The next sleeper woken late in the run just done, in place order, or null.
+    /// The next one resumed late in the run just done, in place order, or null.
     pub fn takeLate(self: *Order) ?Entry {
         const pass = self.pass orelse unreachable;
         if (self.late_at < self.late_count) {
@@ -310,7 +279,7 @@ pub const Order = struct {
                 slot = found.slot;
                 id = found.id;
             }
-            // One asleep and woken again before its turn is met once.
+            // One paused and resumed again before its turn is met once.
             if (best_sequence <= pass.last) continue;
             pass.last = best_sequence;
             if (self.current(slot, id, best_sequence, pass.end)) return .{ .sequence = best_sequence, .id = id, .kind = self.directory.entry(slot).kind, .slot = slot };

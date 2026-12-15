@@ -25,7 +25,7 @@ pub const Entry = struct {
     /// Its place in the tick order, 0 while out of it, and whether the order walks it.
     sequence: u64 = 0,
     awake: bool = false,
-    /// Whether its turns are passed over where it is, its place kept: it neither sleeps nor wakes.
+    /// Whether its turns are passed over where it is, its place kept.
     paused: bool = false,
     /// Where it is in the space: its column's index, and the block and row there, the column
     /// none while it is not placed.

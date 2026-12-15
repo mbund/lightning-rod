@@ -15,6 +15,8 @@ const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Streaming = @import("terrain").streaming.Streaming;
 const Terrain = @import("terrain").terrain.Terrain;
 const Generation = @import("terrain").generation.Generation;
+const fuzzing_module = @import("fuzz.zig");
+const Fuzz = fuzzing_module.Fuzz;
 
 /// With --stream, the terrain work a server does beside the simulation, done on the same thread
 /// after each tick, so players' streams open and entities reach them, the same every run.
@@ -58,7 +60,7 @@ const Policy = struct {
     }
 };
 const defaults = lightning_rod.plugin.compose(.{ vanilla.plugins(), lightning_rod.plugin.configured(tps.Tps, .{}), lightning_rod.plugin.configured(Policy, .{}) });
-const Simulation = lightning_rod.Simulation(@TypeOf(defaults));
+pub const Simulation = lightning_rod.Simulation(@TypeOf(defaults));
 
 /// Ticks the ground items have before measuring, to settle and reach their clients.
 const ground_settle = 200;
@@ -157,8 +159,6 @@ const Options = struct {
     /// Drops stand on a stone platform, and every so many ticks the block under the next one
     /// goes, so it falls, on its own tick of four.
     drop_edits: usize = 0,
-    /// Resting items tick every tick, as sleeping must match.
-    no_item_sleep: bool = false,
     /// Arrows that fly the whole run: high above the world and far from players, they read no
     /// chunks and have no viewers, so what they cost is their ticks and their paging.
     flying: usize = 0,
@@ -166,7 +166,7 @@ const Options = struct {
     /// restart.
     restart_at: ?usize = null,
     /// Measured ticks between item checkpoints, none at zero: a restart then loads records some
-    /// checkpoints old, as sleepers sleeping on are not written again.
+    /// checkpoints old.
     item_checkpoints: usize = 0,
     /// Measured ticks a restart leaves projectiles out of memory before they come back: their
     /// columns tick on without them, as after a restart the players come back later.
@@ -179,11 +179,12 @@ const Options = struct {
     /// Streams chunks to the players after each tick, as the terrain thread does, so replication
     /// sends what it would: off, players never see anything.
     stream: bool = false,
-    /// Flying projectiles and falling blocks with nothing near sleep, and still empty boats and orbs
-    /// rest. Off, every one ticks every tick.
-    sleep: bool = true,
+    /// Seeds, first to last, each run twice alike in a scene of its own: random events every tick
+    /// around a player who walks off and back now and then, the two runs held to each other tick
+    /// by tick.
+    fuzz: ?[2]u64 = null,
     /// Print a digest of every projectile and the packets so far after each measured tick, for
-    /// runs with and without sleeping to be compared line by line.
+    /// runs to be compared line by line.
     digest: bool = false,
     /// Storage through io_uring, as servers run, rather than buffered reads.
     uring: bool = false,
@@ -729,7 +730,7 @@ fn flyers(simulation: *Simulation, world: u32, count: usize, forced: bool) !void
     }
 }
 
-fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize, mode: Mode, writer: *std.Io.Writer) !void {
+fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize, mode: Mode, writer: *std.Io.Writer, fuzzing: ?*fuzzing_module.Run) !void {
     var memory = lightning_rod.Memory.init(allocator, io);
     defer memory.deinit();
     const backing = memory.allocator("tick-bench");
@@ -762,14 +763,9 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = @max(256 * 1024 * 1024, maximum * 441 * 6 * 1024), .blocks_of = game_data.registry.block_state_to_block }),
             lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(maximum)),
             lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
-            lightning_rod.plugin.configured(vanilla.Projectiles, .{ .sleep = options.sleep }),
-            lightning_rod.plugin.configured(vanilla.FallingBlocks, .{ .sleep = options.sleep }),
-            lightning_rod.plugin.configured(vanilla.Boats, .{ .sleep = options.sleep }),
-            lightning_rod.plugin.configured(vanilla.Experience, .{ .sleep = options.sleep }),
             lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),
-            lightning_rod.plugin.configured(vanilla.ItemEntities, .{ .sleep = !options.no_item_sleep }),
             lightning_rod.plugin.configured(vanilla.ItemTick, .{ .vanilla_sync = options.vanilla_item_sync }),
-            lightning_rod.plugin.configured(Inventories, .{ .cache_items = 10 }),
+            lightning_rod.plugin.configured(Inventories, .{ .cache_items = 10, .format = vanilla.item_data.format }),
             lightning_rod.plugin.configured(sessions.World, .{ .endpoint = service }),
             lightning_rod.plugin.configured(vanilla.RecipeBook, .{ .packet_bytes = service.config.page_bytes }),
         }),
@@ -930,7 +926,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
                 .world = spawn_world,
                 .position = .{ 8.5 + @as(f64, @floatFromInt(cell[0])) / 3.0, if (options.ground_blocks) 66 else 65, 8.5 + @as(f64, @floatFromInt(cell[1])) / 3.0 },
                 .stack = .{ .item = kinds[@as(usize, @intCast(@mod(cell[0], 3) * 3 + @mod(cell[1], 3))) % options.ground_kinds], .count = 1 },
-                // Among blocks, some stand for good: they never despawn, merge or wake on their own.
+                // Among blocks, some stand for good: they never despawn or merge on their own.
                 .metadata = .{ .age = if (options.ground_blocks and placed % 7 == 0) -32768 else -32767, .pickup_delay = 0 },
             }};
             var made: [1]u64 = undefined;
@@ -980,7 +976,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         }
         for (0..200) |tick| {
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
-            if (options.digest) try writer.print("settle tick={d} items={x} asleep={d}\n", .{ tick, try simulation.get(vanilla.ItemEntities).digest(), simulation.get(vanilla.ItemEntities).asleepCount() });
+            if (options.digest) try writer.print("settle tick={d} items={x}\n", .{ tick, try simulation.get(vanilla.ItemEntities).digest() });
         }
     }
     if (options.orbs > 0) {
@@ -1013,7 +1009,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         try flyers(simulation, spawn_world, options.flying, !options.unforced);
         for (0..40) |tick| {
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
-            if (options.digest) try writer.print("warm tick={d} projectiles={x} sent={x} sleeping={d}\n", .{ tick, try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.Projectiles).sync.traced, simulation.get(vanilla.Projectiles).sleepingCount() });
+            if (options.digest) try writer.print("warm tick={d} projectiles={x} sent={x}\n", .{ tick, try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.Projectiles).sync.traced });
         }
     }
     var volleys: usize = 0;
@@ -1080,6 +1076,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     measuring = true;
     defer measuring = false;
     var process_cpus: u64 = 0;
+    var fuzz: ?Fuzz = if (fuzzing) |seeded| try Fuzz.init(simulation, seeded.seed) else null;
     for (0..options.samples) |sample| {
         if (options.tnt_cube > 0) try tntCube(simulation, spawn_world, options.tnt_cube, sample);
         if (options.sand_slab > 0) try sandSlab(simulation, spawn_world, options, sample);
@@ -1087,11 +1084,13 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         const process_cpu = std.Io.Clock.now(.cpu_process, io).nanoseconds;
         const wall = std.Io.Clock.now(.awake, io).nanoseconds;
         for (0..options.ticks) |tick| {
-            if (options.walk != 0 and count > 0) {
+            if (fuzz) |*events| try events.step(simulation, spawn_world, tick, fuzzing.?);
+            const out = if (options.walk_back) |back| @min(tick + 1, (2 * back) -| (tick + 1)) else tick + 1;
+            const walk_to: ?f64 = if (fuzz) |*events| events.playerX() else if (options.walk != 0) 8 + options.walk * @as(f64, @floatFromInt(out)) else null;
+            if (walk_to != null and count > 0) {
                 const start = players.records[0].position;
                 const packet = try Protocol.play.toServer.write(&buffers[tick % 2][0]).move_player_pos_rot();
-                const out = if (options.walk_back) |back| @min(tick + 1, (2 * back) -| (tick + 1)) else tick + 1;
-                const x = try packet.x(8 + options.walk * @as(f64, @floatFromInt(out)));
+                const x = try packet.x(walk_to.?);
                 const y = try x.y(start.y);
                 const z = try y.z(start.z);
                 const yaw = try z.yRot(0);
@@ -1165,7 +1164,8 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
             };
-            if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} tnt={x} tnt_sent={x} sand={x} sand_sent={x} packets={d} recipients={d} sleeping={d} items_asleep={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.Projectiles).sync.traced, try simulation.get(vanilla.ItemEntities).digest(), mobs.sync.traced, simulation.get(vanilla.ItemTick).sends.?.sync.traced, simulation.get(vanilla.Experience).sync.traced, try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.Boats).sync.traced, try simulation.get(vanilla.Tnt).digest(), simulation.get(vanilla.Tnt).sync.traced, try simulation.get(vanilla.FallingBlocks).digest(), simulation.get(vanilla.FallingBlocks).sync.traced, packets, recipients, simulation.get(vanilla.Projectiles).sleepingCount(), simulation.get(vanilla.ItemEntities).asleepCount(), try firstInhabited(simulation), wireDigest() });
+            if (fuzzing) |seeded| try seeded.digests.append(seeded.allocator, .{ try mobs.digest(), try simulation.get(vanilla.Experience).digest(), try simulation.get(vanilla.Projectiles).digest(), try simulation.get(vanilla.ItemEntities).digest(), try simulation.get(vanilla.Boats).digest(), try simulation.get(vanilla.Tnt).digest(), try simulation.get(vanilla.FallingBlocks).digest() });
+            if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} tnt={x} tnt_sent={x} sand={x} sand_sent={x} packets={d} recipients={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.Projectiles).sync.traced, try simulation.get(vanilla.ItemEntities).digest(), mobs.sync.traced, simulation.get(vanilla.ItemTick).sends.?.sync.traced, simulation.get(vanilla.Experience).sync.traced, try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.Boats).sync.traced, try simulation.get(vanilla.Tnt).digest(), simulation.get(vanilla.Tnt).sync.traced, try simulation.get(vanilla.FallingBlocks).digest(), simulation.get(vanilla.FallingBlocks).sync.traced, packets, recipients, try firstInhabited(simulation), wireDigest() });
         }
         cpus[sample] = @intCast(std.Io.Clock.now(.cpu_thread, io).nanoseconds - cpu);
         process_cpus += @intCast(std.Io.Clock.now(.cpu_process, io).nanoseconds - process_cpu);
@@ -1179,7 +1179,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     // Cows walk into sections they have not read yet, so only a world without them is steady.
     // Items streaming through caches smaller than they are read on purpose, as are columns streamed.
     // Items kept awake read their stacks every tick.
-    if (!options.stream and !options.no_item_sleep and options.loop == 0 and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and options.block_edits + options.tnt + options.tnt_cube + options.tnt_stack + box_count + options.sand + options.sand_slab == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
+    if (!options.stream and options.loop == 0 and options.cows + options.sheep + options.skeletons == 0 and options.orbs == 0 and options.volley_interval == 0 and options.drop_edits == 0 and options.block_edits + options.tnt + options.tnt_cube + options.tnt_stack + box_count + options.sand + options.sand_slab == 0 and reads != inventories.cache.metrics.reads.value() + inventories.items.metrics.reads.value() + chunks.cache.metrics.reads.value()) return error.UnexpectedSteadyStateReads;
     const snapshots = simulation.metrics.snapshot(stages);
     std.mem.sort(u64, cpus, {}, std.sort.asc(u64));
     std.mem.sort(u64, walls, {}, std.sort.asc(u64));
@@ -1189,7 +1189,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     try writer.print("  process_cpu={d:.2}us/tick (every thread)\n", .{@as(f64, @floatFromInt(process_cpus)) / @as(f64, @floatFromInt(ticks)) / 1000});
     try writer.print("  max_tick={d:.2}us\n", .{@as(f64, @floatFromInt(max_tick)) / 1000});
     if (options.tnt + options.tnt_cube + options.tnt_stack + box_count > 0) try writer.print("  tnt primed={d} explosions={d} arrows_pushed={d} arrows_on_tnt={d}\n", .{ simulation.get(vanilla.Tnt).count(), simulation.get(vanilla.Explosions).explosions, simulation.get(vanilla.Projectiles).pushed, simulation.get(vanilla.Tnt).struck });
-    if (options.boats > 0) try writer.print("  boats now={d} asleep={d}\n", .{ simulation.get(vanilla.Boats).count(), simulation.get(vanilla.Boats).asleepCount() });
+    if (options.boats > 0) try writer.print("  boats now={d}\n", .{simulation.get(vanilla.Boats).count()});
     if (options.sand + options.sand_slab > 0) try writer.print("  falling now={d} peak={d}\n", .{ simulation.get(vanilla.FallingBlocks).count(), falling_peak });
     try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
     var resting: usize = 0;
@@ -1212,9 +1212,9 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         const done = tracking.stats;
         const was = tracking_before;
         const per: f64 = @floatFromInt(ticks);
-        try writer.print("  tracking logged={d:.1} quiet={d:.1} anchored={d:.2} slack_moves={d:.1} columns={d:.1} measured={d:.1} asked={d:.1} changed={d:.1} near={d:.1} walks={d:.2} boxes={d:.1} exact={d:.2} tiles={d} /tick\n", .{ @as(f64, @floatFromInt(done.logged - was.logged)) / per, @as(f64, @floatFromInt(done.logged_quiet - was.logged_quiet)) / per, @as(f64, @floatFromInt(done.anchored - was.anchored)) / per, @as(f64, @floatFromInt(done.slack_moves - was.slack_moves)) / per, @as(f64, @floatFromInt(done.columns - was.columns)) / per, @as(f64, @floatFromInt(done.measured - was.measured)) / per, @as(f64, @floatFromInt(done.asked - was.asked)) / per, @as(f64, @floatFromInt(done.changed - was.changed)) / per, @as(f64, @floatFromInt(done.near_measured - was.near_measured)) / per, @as(f64, @floatFromInt(done.edge_walks - was.edge_walks)) / per, @as(f64, @floatFromInt(done.boxes - was.boxes)) / per, @as(f64, @floatFromInt(done.exact - was.exact)) / per, done.tiles_made });
+        try writer.print("  tracking logged={d:.1} quiet={d:.1} anchored={d:.2} slack_moves={d:.1} columns={d:.1} measured={d:.1} asked={d:.1} changed={d:.1} near={d:.1} walks={d:.2} tiles={d} /tick\n", .{ @as(f64, @floatFromInt(done.logged - was.logged)) / per, @as(f64, @floatFromInt(done.logged_quiet - was.logged_quiet)) / per, @as(f64, @floatFromInt(done.anchored - was.anchored)) / per, @as(f64, @floatFromInt(done.slack_moves - was.slack_moves)) / per, @as(f64, @floatFromInt(done.columns - was.columns)) / per, @as(f64, @floatFromInt(done.measured - was.measured)) / per, @as(f64, @floatFromInt(done.asked - was.asked)) / per, @as(f64, @floatFromInt(done.changed - was.changed)) / per, @as(f64, @floatFromInt(done.near_measured - was.near_measured)) / per, @as(f64, @floatFromInt(done.edge_walks - was.edge_walks)) / per, done.tiles_made });
     }
-    if (options.arrows > 0 or options.flying > 0) try writer.print("  arrows={d} ticking={d} volleys={d} sleeping={d}\n", .{ simulation.get(vanilla.Projectiles).activeCount(), simulation.get(vanilla.Projectiles).tickingCount(), volleys, simulation.get(vanilla.Projectiles).sleepingCount() });
+    if (options.arrows > 0 or options.flying > 0) try writer.print("  arrows={d} volleys={d}\n", .{ simulation.get(vanilla.Projectiles).activeCount(), volleys });
     if (options.cows + options.sheep + options.skeletons > 0) try writer.print("  domain_revision={d} audience_changes={d} cows={d} ticked={d} resting={d} idle_ticks={d} blocks={d} rare_lanes={d} travels_skipped={d} travels_run={d} path_searches={d:.3}/tick edits={d} edit_recomputes={d} edits_answered_early={d}\n", .{ mobs.deps.domains.revision, mobs.audience_changes, mobs.active.count, ticked, resting, mobs.idle_ticks - idle_before, mobs.idle_blocks - blocks_before, mobs.rare_lanes - rare_before, mobs.travels_skipped - skipped_before, mobs.travels_run - run_before, @as(f64, @floatFromInt(mobs.path_searches - searches_before)) / @as(f64, @floatFromInt(ticks)), edits, mobs.edit_recomputes - recomputes_before, mobs.edits_answered_early });
     if (options.detail) for (snapshots, before[0..snapshots.len]) |after, previous| {
         if (after.kind == .counter) {
@@ -1380,8 +1380,6 @@ pub fn main(init: std.process.Init) !void {
             options.drop_stack = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--drop-edits=")) {
             options.drop_edits = try std.fmt.parseInt(usize, argument[13..], 10);
-        } else if (std.mem.eql(u8, argument, "--no-item-sleep")) {
-            options.no_item_sleep = true;
         } else if (std.mem.startsWith(u8, argument, "--drops=")) {
             options.drops = try std.fmt.parseInt(usize, argument[8..], 10);
         } else if (std.mem.eql(u8, argument, "--check-tracking")) {
@@ -1398,8 +1396,11 @@ pub fn main(init: std.process.Init) !void {
             options.edit_interval = try std.fmt.parseInt(usize, argument[16..], 10);
         } else if (std.mem.eql(u8, argument, "--detail")) {
             options.detail = true;
-        } else if (std.mem.eql(u8, argument, "--no-sleep")) {
-            options.sleep = false;
+        } else if (std.mem.startsWith(u8, argument, "--fuzz=")) {
+            const seeds = argument[7..];
+            const dash = std.mem.indexOfScalar(u8, seeds, '-');
+            const first = try std.fmt.parseInt(u64, seeds[0 .. dash orelse seeds.len], 10);
+            options.fuzz = .{ first, if (dash) |at| try std.fmt.parseInt(u64, seeds[at + 1 ..], 10) else first };
         } else if (std.mem.startsWith(u8, argument, "--edit-flood=")) {
             options.edit_flood = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--orbs=")) {
@@ -1485,6 +1486,33 @@ pub fn main(init: std.process.Init) !void {
     }
     var output_buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &output_buffer);
+    if (options.fuzz) |seeds| {
+        // A scene of its own: the player walks, through terrain streamed far around before it starts.
+        var scene = options;
+        scene.players = 1;
+        scene.mode = .one_moving;
+        scene.view_distance = 20;
+        scene.simulation_distance = 7;
+        scene.warm = 800;
+        scene.stream = true;
+        scene.samples = 1;
+        var quiet_buffer: [256]u8 = undefined;
+        var quiet: std.Io.Writer.Discarding = .init(&quiet_buffer);
+        var parted = false;
+        var seed = seeds[0];
+        while (seed <= seeds[1]) : (seed += 1) {
+            var first: fuzzing_module.Run = .{ .allocator = std.heap.page_allocator, .seed = seed };
+            defer first.deinit();
+            var second: fuzzing_module.Run = .{ .allocator = std.heap.page_allocator, .seed = seed };
+            defer second.deinit();
+            try run(std.heap.page_allocator, init.io, scene, 1, .one_moving, &quiet.writer, &first);
+            try run(std.heap.page_allocator, init.io, scene, 1, .one_moving, &quiet.writer, &second);
+            if (!try fuzzing_module.agree(&first, &second, &output.interface)) parted = true;
+            try output.interface.flush();
+        }
+        if (parted) return error.RunsPart;
+        return;
+    }
     try output.interface.writeAll("# Synthetic sessions, vanilla gameplay plus TPS, autosave off, terrain worker excluded. Boundary mode measures Sessions lifecycle without gameplay.\n# CPU/wall columns include harness work. Tick is mean simulation wall time including instrumentation.\n");
     try output.interface.writeAll("mode       players   slots      cpu_us     wall_us     tick_us    packets   recipients\n");
     const counts = [_]usize{ 0, 2, 16, 64, 256 };
@@ -1493,7 +1521,7 @@ pub fn main(init: std.process.Init) !void {
     for (selected) |count| {
         for (std.enums.values(Mode)) |mode| {
             if (options.mode) |chosen| if (chosen != mode) continue;
-            try run(std.heap.page_allocator, init.io, options, count, mode, &output.interface);
+            try run(std.heap.page_allocator, init.io, options, count, mode, &output.interface, null);
         }
     }
     try output.interface.flush();

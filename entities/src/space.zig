@@ -5,18 +5,12 @@
 //! of blocks for each kind it holds; each run has a revision of its own, so what one kind does
 //! leaves caches of another valid.
 //!
-//! Each column that holds entities, boxes or ticks has a dense index of its own, found from the
+//! Each column that holds entities or ticks has a dense index of its own, found from the
 //! column by a hash, and the live ones are listed for walks over them all. An entity's
 //! directory entry says where in its column's blocks it is.
 //!
-//! An entity that does not keep a place every tick, as a sleeping arrow along a path it planned,
-//! may have a box instead: where its feet stay until a tick. A box is listed in every column its
-//! entity's box reaches, and in a wheel by its tick; at the tick its kind places the entity
-//! again. Lookups of entities pass boxes over; those who must know of boxes, as tracking and what
-//! wakes a sleeper, ask for them.
-//!
-//! Whoever needs to know what changed takes the log: each entity placed, moved, removed or boxed,
-//! once a tick each. What moved, for whoever asks what came near, is kept apart.
+//! Whoever needs to know what changed takes the log: each entity placed, moved or removed,
+//! once a tick each.
 
 const std = @import("std");
 const pool_module = @import("pool.zig");
@@ -91,8 +85,7 @@ pub const Change = struct {
     slot: u32,
     event: Event,
 
-    /// `boxed`: its box valid until a tick was placed, taken back or replaced.
-    pub const Event = enum(u8) { placed, moved, removed, boxed };
+    pub const Event = enum(u8) { placed, moved, removed };
 };
 
 pub const Entry = struct {
@@ -279,7 +272,7 @@ fn cellSpan(low: f64, high: f64) ?[2]usize {
     return .{ from / cell_side, to / cell_side };
 }
 
-/// A column holding entities or boxes: its runs, how many it holds, and its revision.
+/// A column holding entities: its runs, how many it holds, and its revision.
 pub const ColumnData = struct {
     column: Column,
     first_run: u32 = none,
@@ -290,9 +283,6 @@ pub const ColumnData = struct {
     gone_revision: u64 = 0,
     /// The kinds of its runs folded, as `Kinds.fold`.
     folded: u64 = 0,
-    /// The boxes listed here, by their links.
-    box_first: u32 = none,
-    box_count: u32 = 0,
     /// The space's columns made when this one was: a column made again at the same index is told
     /// apart.
     made: u64 = 0,
@@ -302,60 +292,6 @@ pub const ColumnData = struct {
     live_at: u32 = 0,
     /// Its tile's dense index.
     tile: u32 = none,
-};
-
-/// Columns of a box's on each axis at most.
-pub const box_span = 3;
-const box_links = box_span * box_span;
-/// Ticks the wheel tells apart; no box is longer.
-pub const wheel_ticks = 64;
-/// Owners whose kinds sleep, each with a wheel of its own. A budget: vanilla has five (items,
-/// projectiles, falling blocks, boats and experience orbs), and plugins have the rest.
-pub const max_wheels = 8;
-const no_wheel = std.math.maxInt(u8);
-
-/// An entity's box: where its feet stay until a tick, and its own size, so its box anywhere along
-/// is the feet's grown by it.
-pub const Boxed = struct {
-    // Two cache lines, all a box placed again in its columns reads and writes: its columns'
-    // dense indices are in the links, for those that walk or leave them.
-    feet: Feet align(64) = .{ .low = .{ 0, 0, 0 }, .high = .{ 0, 0, 0 } },
-    until: u64 = 0,
-    half_width: f32 = 0,
-    height: f32 = 0,
-    slot: u32 = 0,
-    kind: u32 = 0,
-    world: u32 = 0,
-    /// Where it is in its tick's turn of the wheel.
-    wheel_at: u32 = none,
-    /// The columns it is listed in: x and z from these, so many of each, x first.
-    x: i32 = 0,
-    z: i32 = 0,
-    x_count: u8 = 0,
-    z_count: u8 = 0,
-    column_count: u8 = 0,
-    used: bool = false,
-    /// In the wheel, or taken from it as due and waiting to be placed again or taken back.
-    in_wheel: bool = false,
-    /// In its lap's list rather than its tick's turn.
-    far: bool = false,
-    due: bool = false,
-    /// Due, and its sleep ended at its turn: listed where it is until its kind boxes it again or
-    /// places its entity, this turn.
-    taken: bool = false,
-    /// A placed entity resting until its tick: listed in the wheel alone, it keeps its place.
-    resting: bool = false,
-    /// Placed again last in the columns it was in already.
-    in_place: bool = false,
-
-    /// The entity's box anywhere along.
-    pub fn reach(self: *const Boxed) Feet {
-        const half: f64 = self.half_width;
-        return .{
-            .low = .{ self.feet.low[0] - half, self.feet.low[1], self.feet.low[2] - half },
-            .high = .{ self.feet.high[0] + half, self.feet.high[1] + self.height, self.feet.high[2] + half },
-        };
-    }
 };
 
 const Bucket = struct { key: u128 = 0, at: u32 = none };
@@ -432,7 +368,7 @@ pub const Space = struct {
     columns_made: u64 = 0,
     /// What each lookup found, one list for each lookup asked from inside another's visit.
     found: [max_depth]Array(Entry),
-    /// Since the log was last taken: each entity placed, moved, removed or boxed, by slot, while
+    /// Since the log was last taken: each entity placed, moved or removed, by slot, while
     /// the log is kept. Whoever needs to know what changed takes it once a tick.
     log: Array(Change),
     logging: bool = false,
@@ -447,40 +383,6 @@ pub const Space = struct {
     /// The log's tick each slot was last noted in, so it is noted once.
     noted: []u32,
     log_epoch: u32 = 1,
-    /// What was placed, moved or reshaped since last taken, by slot, once each, while kept: for
-    /// whoever asks what came near.
-    movers: Array(u32),
-    keeping_movers: bool = false,
-    movers_overflowed: bool = false,
-    mover_noted: []u32,
-    mover_epoch: u32 = 1,
-    /// Boxes, their links into the columns' lists, the wheel of their ticks, and each slot's.
-    boxes: extras.Records(Boxed),
-    link_next: Array(u32),
-    link_previous: Array(u32),
-    /// The dense index of the column each link is in.
-    link_column: Array(u32),
-    /// The boxes due on each tick of a turn, in no order.
-    wheels: [max_wheels][wheel_ticks]Array(u32),
-    /// The boxes due a lap or more on, by the lap they are due in: a lap of laps, past which
-    /// they wait in theirs again.
-    far: [max_wheels][wheel_ticks]Array(u32),
-    /// The lap each wheel's turns are for: what is due in a later one is in `far`.
-    lap: [max_wheels]u64 = @splat(0),
-    /// The wheel each kind's sleepers are on: one per owner that sleeps its kinds, so a kind
-    /// meeting its due meets only its own.
-    wheel_of: [Kinds.max_kinds]u8 = @splat(no_wheel),
-    wheel_count: u8 = 0,
-    box_count: usize = 0,
-    /// Of each kind.
-    kind_boxed: [Kinds.max_kinds]u32 = @splat(0),
-    /// Of each kind, those due and not yet placed again or taken back.
-    kind_due: [Kinds.max_kinds]u32 = @splat(0),
-    /// Of every kind.
-    due_count: usize = 0,
-    box_of: []u32,
-    /// Each slot's rest, for a placed entity resting until a tick.
-    rest_of: []u32,
     /// Each slot's spot while its run has cells, none otherwise.
     spot_of: []u32,
     /// The spots of the entities of runs with cells, those runs' cells, and the runs, listed for
@@ -496,9 +398,6 @@ pub const Space = struct {
     /// Whether lookups read the cells of crowded runs. Off, they read every block, as a check
     /// that both meet the same.
     read_cells: bool = true,
-    rest_count: usize = 0,
-    /// Of each kind, those resting.
-    kind_resting: [Kinds.max_kinds]u32 = @splat(0),
     /// Columns emptied this tick, let go at its end.
     emptied: Array(u32),
     /// The column last found, which lookups mostly ask again.
@@ -522,16 +421,6 @@ pub const Space = struct {
             .blocks = try .init(allocator, pool),
             .log = try .init(allocator, pool),
             .noted = try allocator.alloc(u32, directory.capacity()),
-            .movers = try .init(allocator, pool),
-            .mover_noted = try allocator.alloc(u32, directory.capacity()),
-            .boxes = try .init(allocator, pool),
-            .link_next = try .init(allocator, pool),
-            .link_previous = try .init(allocator, pool),
-            .link_column = try .init(allocator, pool),
-            .wheels = undefined,
-            .far = undefined,
-            .box_of = try allocator.alloc(u32, directory.capacity()),
-            .rest_of = try allocator.alloc(u32, directory.capacity()),
             .spot_of = try allocator.alloc(u32, directory.capacity()),
             .spots = try .init(allocator, pool),
             .cell_heads = try .init(allocator, pool),
@@ -540,16 +429,7 @@ pub const Space = struct {
             .found = undefined,
         };
         for (&self.found) |*list| list.* = try .init(allocator, pool);
-        for (&self.wheels) |*wheel| for (wheel) |*turn| {
-            turn.* = try .init(allocator, pool);
-        };
-        for (&self.far) |*wheel| for (wheel) |*listed| {
-            listed.* = try .init(allocator, pool);
-        };
         @memset(self.noted, 0);
-        @memset(self.mover_noted, 0);
-        @memset(self.box_of, none);
-        @memset(self.rest_of, none);
         @memset(self.spot_of, none);
         return self;
     }
@@ -809,7 +689,7 @@ pub const Space = struct {
         self.tiles.remove(index);
     }
 
-    /// A column's dense index, if it holds entities, boxes or ticks.
+    /// A column's dense index, if it holds entities or ticks.
     pub fn indexOf(self: *const Space, column: Column) ?u32 {
         return self.lookup(keyOf(column));
     }
@@ -831,11 +711,11 @@ pub const Space = struct {
         return index;
     }
 
-    /// A column that holds neither entities nor boxes lets its index go.
+    /// A column that holds no entities lets its index go.
     pub fn releaseColumn(self: *Space, index: u32) void {
         const held = self.columns.at(index);
         // Listed as emptied, it goes when the list is.
-        if (held.count != 0 or held.box_count != 0 or held.emptied) return;
+        if (held.count != 0 or held.emptied) return;
         const key = keyOf(held.column);
         // The last live column takes its place in the list.
         const last = self.live.at(self.live.len - 1).*;
@@ -855,7 +735,7 @@ pub const Space = struct {
     /// again within a tick keeps its index.
     fn letGo(self: *Space, index: u32) void {
         const held = self.columns.at(index);
-        if (held.count != 0 or held.box_count != 0 or held.emptied) return;
+        if (held.count != 0 or held.emptied) return;
         _ = self.emptied.append(index) catch return self.releaseColumn(index);
         held.emptied = true;
     }
@@ -1205,7 +1085,7 @@ pub const Space = struct {
         while (link.* != dropped) link = &self.runs.at(link.*).next;
         link.* = self.runs.at(dropped).next;
         self.runs.remove(dropped);
-        // Its last run gone, it leaves its tile: boxes alone are found by their columns.
+        // Its last run gone, it leaves its tile: it is found by its column alone.
         if (held.first_run == none) {
             self.leaveTile(held.tile, held.column);
             held.tile = none;
@@ -1224,12 +1104,10 @@ pub const Space = struct {
     /// An entity comes into the world: last of its section.
     pub fn insert(self: *Space, entity: Id, world: u32, position: [3]f64, shape: Shape) !void {
         const slot = self.directory.slotOf(entity) orelse return error.NotInMemory;
-        if (self.box_of[slot] != none) return error.AlreadyBoxed;
         const at = try self.reserve(slot);
         errdefer self.unreserve(slot, at);
         try self.putPlace(entity, world, position, shape);
         self.fill(at, slot, .placed);
-        self.noteMover(slot);
     }
 
     fn putPlace(self: *Space, entity: Id, world: u32, position: [3]f64, shape: Shape) !void {
@@ -1328,44 +1206,9 @@ pub const Space = struct {
         self.log_overflowed = false;
     }
 
-    // Movers.
-
-    /// Keeps what moves from now on, for whoever asks what came near.
-    pub fn keepMovers(self: *Space) void {
-        self.keeping_movers = true;
-    }
-
-    fn noteMover(self: *Space, slot: u32) void {
-        if (!self.keeping_movers or self.mover_noted[slot] == self.mover_epoch) return;
-        _ = self.movers.append(slot) catch {
-            self.movers_overflowed = true;
-            return;
-        };
-        self.mover_noted[slot] = self.mover_epoch;
-    }
-
-    /// What was placed, moved or reshaped since last taken, by slot, once each; and whether some
-    /// could not be kept, when whoever asks must think everything moved. Good until the next
-    /// change.
-    pub fn moversSince(self: *const Space) struct { slots: Array(u32), overflowed: bool } {
-        return .{ .slots = self.movers, .overflowed = self.movers_overflowed };
-    }
-
-    pub fn clearMovers(self: *Space) void {
-        self.movers.reset();
-        self.mover_epoch +%= 1;
-        if (self.mover_epoch == 0) {
-            @memset(self.mover_noted, 0);
-            self.mover_epoch = 1;
-        }
-        self.movers_overflowed = false;
-    }
-
     pub fn remove(self: *Space, entity: Id) void {
         const slot = self.directory.slotOf(entity) orelse return;
         if (self.directory.entry(slot).space_column == none) return;
-        // Gone from its place, it rests no more.
-        if (self.rest_count != 0) _ = self.unrest(slot);
         // A log that cannot grow is where vanilla runs out of heap: the removal still stands,
         // and whoever takes the log looks over everything.
         const at = self.reserve(slot) catch {
@@ -1465,7 +1308,6 @@ pub const Space = struct {
             }
             self.changed(held, self.runs.at(block.run));
             self.fill(at, slot, .moved);
-            self.noteMover(slot);
             return;
         }
         const shape: Shape = .{ .kind = self.runs.at(block.run).kind, .half_width = block.half_width[row], .height = block.height[row] };
@@ -1474,7 +1316,6 @@ pub const Space = struct {
         self.unplace(slot);
         try self.putPlaceSlot(slot, entity, world, position, shape);
         self.fill(at, slot, .moved);
-        self.noteMover(slot);
     }
 
     /// Something of an entity other than its place or its box changed that those asking after
@@ -1502,488 +1343,12 @@ pub const Space = struct {
             run.max_half = @max(run.max_half, shape.half_width);
         }
         self.changed(self.columns.at(entry.space_column), run);
-        self.noteMover(block.slot[entry.space_row]);
     }
-
-    // Boxes.
 
     /// Columns along one axis a range reaches, or null where it is not finite or too far out.
     fn columnRange(low: f64, high: f64) ?[2]i32 {
         if (!std.math.isFinite(low) or !std.math.isFinite(high) or @abs(low) > 3e7 or @abs(high) > 3e7) return null;
         return .{ coordinate(low), coordinate(high) };
-    }
-
-    /// Whether an entity's feet staying in a box keep its box within the columns a box may reach.
-    pub fn boxFits(feet: Feet, half_width: f32) bool {
-        const half: f64 = half_width;
-        const xs = columnRange(feet.low[0] - half, feet.high[0] + half) orelse return false;
-        const zs = columnRange(feet.low[2] - half, feet.high[2] + half) orelse return false;
-        return xs[1] - xs[0] < box_span and zs[1] - zs[0] < box_span;
-    }
-
-    /// An entity's feet stay in a box until a tick, when its kind places it again: it leaves its
-    /// place, if it had one, for the box. False when the box reaches too far, and nothing changed.
-    pub fn box(self: *Space, slot: u32, world: u32, feet: Feet, half_width: f32, height: f32, now: u64, until: u64) !bool {
-        assert(until > now and until - now < wheel_ticks);
-        assert(self.rest_count == 0 or self.rest_of[slot] == none);
-        const half: f64 = half_width;
-        const xs = columnRange(feet.low[0] - half, feet.high[0] + half) orelse return false;
-        const zs = columnRange(feet.low[2] - half, feet.high[2] + half) orelse return false;
-        if (xs[1] - xs[0] >= box_span or zs[1] - zs[0] >= box_span) return false;
-        // Room in its turn first, so nothing after can fail.
-        const turn = self.turnOf(self.directory.entry(slot).kind, until);
-        try turn.reserve(1);
-        // Boxed already, as one due goes on to its next box: in its columns still, it stays
-        // listed where it is. In others, its old box goes only once nothing can fail, so a box that
-        // cannot be made leaves it as it was.
-        var old_box: ?u32 = null;
-        if (self.box_of[slot] != none) {
-            const index = self.box_of[slot];
-            const boxed = self.boxes.at(index);
-            if (boxed.world == world and sameColumns(boxed, xs, zs)) {
-                const at = self.reserve(slot) catch overflowed: {
-                    self.log_overflowed = true;
-                    break :overflowed null;
-                };
-                self.unwheel(index);
-                self.settleDue(boxed);
-                boxed.feet = feet;
-                boxed.half_width = half_width;
-                boxed.height = height;
-                boxed.until = until;
-                boxed.in_place = true;
-                self.enwheel(index);
-                self.fill(at, slot, .boxed);
-                return true;
-            }
-            old_box = index;
-        }
-        const kind = self.directory.entry(slot).kind;
-        // Room for every link first: a box is listed in all its columns or none.
-        const index = try self.boxes.add(.{ .slot = slot, .kind = kind, .world = world, .until = until, .feet = feet, .half_width = half_width, .height = height, .used = true });
-        errdefer self.boxes.remove(index);
-        try self.link_next.ensureFilled((@as(usize, index) + 1) * box_links, none);
-        try self.link_previous.ensureFilled((@as(usize, index) + 1) * box_links, none);
-        try self.link_column.ensureFilled((@as(usize, index) + 1) * box_links, none);
-        var made: [box_links]u32 = undefined;
-        var made_count: usize = 0;
-        errdefer for (made[0..made_count]) |column| self.releaseColumn(column);
-        var x = xs[0];
-        while (x <= xs[1]) : (x += 1) {
-            var z = zs[0];
-            while (z <= zs[1]) : (z += 1) {
-                made[made_count] = try self.ensureColumn(.{ .world = world, .x = x, .z = z });
-                made_count += 1;
-            }
-        }
-        if (old_box) |old| self.dropBox(old);
-        // A log that cannot grow is where vanilla runs out of heap: the box still stands, and
-        // whoever takes the log looks over everything.
-        const at = self.reserve(slot) catch overflowed: {
-            self.log_overflowed = true;
-            break :overflowed null;
-        };
-        const boxed = self.boxes.at(index);
-        for (made[0..made_count], 0..) |column, link_at| {
-            const link: u32 = @intCast(@as(usize, index) * box_links + link_at);
-            self.link_column.at(link).* = column;
-            const held = self.columns.at(column);
-            self.link_next.at(link).* = held.box_first;
-            self.link_previous.at(link).* = none;
-            if (held.box_first != none) self.link_previous.at(held.box_first).* = link;
-            held.box_first = link;
-            held.box_count += 1;
-        }
-        boxed.column_count = @intCast(made_count);
-        boxed.x = xs[0];
-        boxed.z = zs[0];
-        boxed.x_count = @intCast(xs[1] - xs[0] + 1);
-        boxed.z_count = @intCast(zs[1] - zs[0] + 1);
-        // Listed first, so its place going lets none of its columns go.
-        if (self.directory.entry(slot).space_column != none) self.unplace(slot);
-        self.enwheel(index);
-        self.box_count += 1;
-        self.kind_boxed[kind] += 1;
-        self.box_of[slot] = index;
-        self.fill(at, slot, .boxed);
-        return true;
-    }
-
-    /// Whether a box is listed in exactly the columns of a range.
-    fn sameColumns(boxed: *const Boxed, xs: [2]i32, zs: [2]i32) bool {
-        return boxed.x == xs[0] and boxed.z == zs[0] and boxed.x_count == xs[1] - xs[0] + 1 and boxed.z_count == zs[1] - zs[0] + 1;
-    }
-
-    /// Into its tick's turn, or its lap's when that lap is still to come, which has room for it.
-    fn enwheel(self: *Space, index: u32) void {
-        const boxed = self.boxes.at(index);
-        assert(!boxed.in_wheel);
-        boxed.far = self.farOff(boxed.kind, boxed.until);
-        const turn = self.turnOf(boxed.kind, boxed.until);
-        boxed.wheel_at = @intCast(turn.len);
-        _ = turn.append(index) catch unreachable;
-        boxed.in_wheel = true;
-    }
-
-    /// Out of its turn, the last of it taking its place.
-    fn unwheel(self: *Space, index: u32) void {
-        const boxed = self.boxes.at(index);
-        if (!boxed.in_wheel) return;
-        const turn = self.listOf(boxed);
-        const last = turn.at(turn.len - 1).*;
-        if (last != index) {
-            turn.at(boxed.wheel_at).* = last;
-            self.boxes.at(last).wheel_at = boxed.wheel_at;
-        }
-        turn.pop();
-        boxed.in_wheel = false;
-    }
-
-    /// An owner's kinds sleep, boxed or resting, on a wheel of their own. Declared once, as the
-    /// kinds are; kinds of one owner share it.
-    pub fn sleepsOwn(self: *Space, kinds: Kinds) !void {
-        var owned = kinds.bits.iterator(.{});
-        var wheel: ?u8 = null;
-        while (owned.next()) |kind| if (self.wheel_of[kind] != no_wheel) {
-            wheel = self.wheel_of[kind];
-        };
-        const chosen = wheel orelse chosen: {
-            if (self.wheel_count == max_wheels) return error.TooManySleepingOwners;
-            self.wheel_count += 1;
-            break :chosen self.wheel_count - 1;
-        };
-        owned = kinds.bits.iterator(.{});
-        while (owned.next()) |kind| self.wheel_of[kind] = chosen;
-    }
-
-    /// The list a kind's sleeper due at a tick goes in: its tick's turn when due in its wheel's
-    /// lap, else the lap's own, which comes down into the turns as the lap begins.
-    fn turnOf(self: *Space, kind: u32, tick: u64) *Array(u32) {
-        const wheel = self.wheel_of[kind];
-        assert(wheel != no_wheel);
-        if (self.farOff(kind, tick)) return &self.far[wheel][(tick / wheel_ticks) % wheel_ticks];
-        return &self.wheels[wheel][tick % wheel_ticks];
-    }
-
-    /// Whether a tick is in a lap after its wheel's.
-    fn farOff(self: *const Space, kind: u32, tick: u64) bool {
-        return tick / wheel_ticks > self.lap[self.wheel_of[kind]];
-    }
-
-    /// The list a box in the wheel is in.
-    fn listOf(self: *Space, boxed: *const Boxed) *Array(u32) {
-        const wheel = self.wheel_of[boxed.kind];
-        if (boxed.far) return &self.far[wheel][(boxed.until / wheel_ticks) % wheel_ticks];
-        return &self.wheels[wheel][boxed.until % wheel_ticks];
-    }
-
-    /// A wheel on to the lap of a tick: what each lap since lists comes down into its turns, so
-    /// a box is passed over at most once a lap of laps, not once a lap. One that cannot have room
-    /// stays where it is, and the lap is begun again next time.
-    fn beginLap(self: *Space, wheel: u8, now: u64) !void {
-        const target = now / wheel_ticks;
-        // Each lap's list once, so many laps on, the last of them.
-        var lap = @max(self.lap[wheel] + 1, target -| (wheel_ticks - 1));
-        while (lap <= target) : (lap += 1) {
-            const listed = &self.far[wheel][lap % wheel_ticks];
-            var at = listed.len;
-            while (at > 0) {
-                at -= 1;
-                const index = listed.at(at).*;
-                const boxed = self.boxes.at(index);
-                if (boxed.until / wheel_ticks > target) continue;
-                const turn = &self.wheels[wheel][boxed.until % wheel_ticks];
-                try turn.reserve(1);
-                // The last of the list takes its place, and was looked at already.
-                self.unwheel(index);
-                boxed.far = false;
-                boxed.wheel_at = @intCast(turn.len);
-                _ = turn.append(index) catch unreachable;
-                boxed.in_wheel = true;
-            }
-            self.lap[wheel] = lap;
-        }
-    }
-
-    /// A placed entity rests until a tick: it keeps its place, found as any other, and the wheel
-    /// lists it to be met then. Resting again moves its tick; one due rests again or is taken
-    /// back the tick it comes due, as a box is placed again. A tick past the wheel's turns waits
-    /// in its turn through the laps before it, passed over each. One resting for good, until the
-    /// largest tick, is in no turn: only what wakes it, as `eachDormant` finds it, ends its rest.
-    pub fn rest(self: *Space, slot: u32, now: u64, until: u64) !void {
-        assert(until > now);
-        assert(self.box_of[slot] == none and self.directory.entry(slot).space_column != none);
-        const forever = until == std.math.maxInt(u64);
-        if (!forever) try self.turnOf(self.directory.entry(slot).kind, until).reserve(1);
-        if (self.rest_of[slot] != none) {
-            const index = self.rest_of[slot];
-            self.unwheel(index);
-            const resting = self.boxes.at(index);
-            self.settleDue(resting);
-            resting.until = until;
-            if (!forever) self.enwheel(index);
-            return;
-        }
-        const kind = self.directory.entry(slot).kind;
-        const index = try self.boxes.add(.{ .slot = slot, .kind = kind, .until = until, .used = true, .resting = true });
-        if (!forever) self.enwheel(index);
-        self.rest_of[slot] = index;
-        self.rest_count += 1;
-        self.kind_resting[kind] += 1;
-    }
-
-    /// Takes a rest back: the entity ticks again. Whether it rested.
-    pub fn unrest(self: *Space, slot: u32) bool {
-        if (slot >= self.rest_of.len) return false;
-        const index = self.rest_of[slot];
-        if (index == none) return false;
-        self.unwheel(index);
-        const resting = self.boxes.at(index);
-        self.settleDue(resting);
-        self.kind_resting[resting.kind] -= 1;
-        self.boxes.remove(index);
-        self.rest_of[slot] = none;
-        self.rest_count -= 1;
-        return true;
-    }
-
-    pub fn restOf(self: *const Space, slot: u32) ?*const Boxed {
-        if (slot >= self.rest_of.len or self.rest_of[slot] == none) return null;
-        return self.boxes.at(self.rest_of[slot]);
-    }
-
-    /// How many of some kinds rest.
-    pub fn restCountOf(self: *const Space, kinds: Kinds) usize {
-        var total: usize = 0;
-        var set = kinds.bits.iterator(.{});
-        while (set.next()) |kind| total += self.kind_resting[kind];
-        return total;
-    }
-
-    /// How many of some kinds are boxed.
-    pub fn boxCountOf(self: *const Space, kinds: Kinds) usize {
-        var total: usize = 0;
-        var set = kinds.bits.iterator(.{});
-        while (set.next()) |kind| total += self.kind_boxed[kind];
-        return total;
-    }
-
-    /// The box of the entity in a slot, if it has one.
-    pub fn boxOf(self: *const Space, slot: u32) ?*const Boxed {
-        if (slot >= self.box_of.len) return null;
-        const index = self.box_of[slot];
-        return if (index == none) null else self.boxes.at(index);
-    }
-
-    /// The box at an index, as a walk of boxes finds it.
-    pub fn boxAt(self: *const Space, index: u32) *const Boxed {
-        return self.boxes.at(index);
-    }
-
-    /// A due box or rest is no longer due: placed again, or taken back.
-    fn settleDue(self: *Space, boxed: *Boxed) void {
-        if (!boxed.due) return;
-        self.kind_due[boxed.kind] -= 1;
-        self.due_count -= 1;
-        boxed.due = false;
-        boxed.taken = false;
-    }
-
-    /// The due box of the entity in a slot is taken at its turn: its sleep ended, and the box
-    /// stays listed where it is until its kind boxes it again or places its entity, this turn.
-    pub fn takeBox(self: *Space, slot: u32) void {
-        const boxed = self.boxes.at(self.box_of[slot]);
-        assert(boxed.due and !boxed.taken);
-        boxed.taken = true;
-    }
-
-    /// Whether the entity in a slot is due, and neither placed again nor taken back.
-    pub fn dueOf(self: *const Space, slot: u32) bool {
-        if (self.restOf(slot)) |resting| return resting.due;
-        if (self.boxOf(slot)) |boxed| return boxed.due;
-        return false;
-    }
-
-    /// Takes the box of the entity in a slot back: its kind places it, or it is gone. Whether it
-    /// had one.
-    pub fn unbox(self: *Space, slot: u32) bool {
-        const index = self.box_of[slot];
-        if (index == none) return false;
-        self.dropBox(index);
-        return true;
-    }
-
-    fn dropBox(self: *Space, index: u32) void {
-        const boxed = self.boxes.at(index);
-        assert(boxed.used);
-        const slot = boxed.slot;
-        var columns: [box_links]u32 = undefined;
-        const column_count = boxed.column_count;
-        for (0..column_count) |link_at| {
-            const link: u32 = @intCast(@as(usize, index) * box_links + link_at);
-            const column = self.link_column.at(link).*;
-            columns[link_at] = column;
-            const held = self.columns.at(column);
-            const previous = self.link_previous.at(link).*;
-            const next = self.link_next.at(link).*;
-            if (previous != none) self.link_next.at(previous).* = next else held.box_first = next;
-            if (next != none) self.link_previous.at(next).* = previous;
-            held.box_count -= 1;
-        }
-        self.unwheel(index);
-        self.settleDue(boxed);
-        self.kind_boxed[boxed.kind] -= 1;
-        self.boxes.remove(index);
-        self.box_count -= 1;
-        self.box_of[slot] = none;
-        self.note(slot, .boxed);
-        for (columns[0..column_count]) |column| self.letGo(column);
-    }
-
-    /// The boxes of some kinds due on a tick, their slots written to `output`. Each stays listed
-    /// where it is until its kind places it again, boxed or not, which it does this tick: a box
-    /// placed again in the same columns is never taken out of them.
-    pub fn takeDue(self: *Space, now: u64, kinds: Kinds, output: []u32, found: *usize) !void {
-        // The wheels of the kinds asked, each once: no kind meets another owner's due.
-        var met: [max_wheels]bool = @splat(false);
-        var settled = kinds.bits.iterator(.{});
-        while (settled.next()) |kind| assert(self.kind_due[kind] == 0);
-        var waiting = kinds.bits.iterator(.{});
-        while (waiting.next()) |kind| {
-            const wheel = self.wheel_of[kind];
-            if (wheel == no_wheel or met[wheel]) continue;
-            met[wheel] = true;
-            try self.beginLap(wheel, now);
-            self.takeDueOn(&self.wheels[wheel][now % wheel_ticks], now, kinds, output, found);
-        }
-    }
-
-    /// One wheel's turn: every entry of the kinds asked is due now, as none is longer than the
-    /// wheel; those of the owner's other kinds stay, packed to the front.
-    fn takeDueOn(self: *Space, turn: *Array(u32), now: u64, kinds: Kinds, output: []u32, found: *usize) void {
-        var kept: usize = 0;
-        for (0..turn.len) |at| {
-            const index = turn.at(at).*;
-            const boxed = self.boxes.at(index);
-            assert(boxed.used and boxed.in_wheel);
-            // One due a lap or more on waits in its turn.
-            if (kinds.has(boxed.kind) and boxed.until == now) {
-                assert(found.* < output.len);
-                output[found.*] = boxed.slot;
-                found.* += 1;
-                boxed.in_wheel = false;
-                boxed.due = true;
-                self.kind_due[boxed.kind] += 1;
-                self.due_count += 1;
-            } else {
-                boxed.wheel_at = @intCast(kept);
-                turn.at(kept).* = index;
-                kept += 1;
-            }
-        }
-        turn.shrink(kept);
-    }
-
-    /// Whether some box is overdue: none must be, as kinds place their entities again on time.
-    pub fn overdue(self: *const Space, now: u64) bool {
-        for (&self.wheels) |*wheel| for (wheel) |*turn| {
-            for (0..turn.len) |at| if (self.boxes.at(turn.at(at).*).until < now) return true;
-        };
-        for (&self.far) |*wheel| for (wheel) |*listed| {
-            for (0..listed.len) |at| if (self.boxes.at(listed.at(at).*).until < now) return true;
-        };
-        return false;
-    }
-
-    /// The boxes listed in the column at a dense index, by their indices: each box once, as each
-    /// is listed once a column.
-    pub fn boxesAt(self: *const Space, index: u32) BoxesAt {
-        return .{ .space = self, .link = self.columns.at(index).box_first };
-    }
-
-    pub const BoxesAt = struct {
-        space: *const Space,
-        link: u32,
-
-        pub fn next(self: *BoxesAt) ?u32 {
-            if (self.link == none) return null;
-            const link = self.link;
-            self.link = self.space.link_next.at(link).*;
-            return link / box_links;
-        }
-    };
-
-    /// What `eachDormant` visits: a sleeper's slot and its box wherever it may be until it
-    /// wakes, its own for one resting, the whole of its path's for one boxed. Whether to go on.
-    pub const DormantVisitor = struct {
-        context: *anyopaque,
-        visit: *const fn (context: *anyopaque, slot: u32, reach: Feet) bool,
-    };
-
-    /// The dormant entities of some kinds about a box: those resting whose feet are in it, and
-    /// the boxes that meet it, as `eachBox` finds them. What a change there may wake. Whether
-    /// every one was visited.
-    pub fn eachDormant(self: *const Space, world: u32, query: Feet, kinds: Kinds, visitor: DormantVisitor) bool {
-        if (self.rest_count != 0) {
-            const xs = columnRange(query.low[0], query.high[0]) orelse return false;
-            const zs = columnRange(query.low[2], query.high[2]) orelse return false;
-            var x = xs[0];
-            while (x <= xs[1]) : (x += 1) {
-                var z = zs[0];
-                while (z <= zs[1]) : (z += 1) {
-                    var walk = self.entries(.{ .world = world, .x = x, .z = z }, kinds);
-                    while (walk.next()) |entry| {
-                        if (self.rest_of[entry.slot] == none or !query.contains(entry.position)) continue;
-                        const own = entry.box();
-                        if (!visitor.visit(visitor.context, entry.slot, .{ .low = own.min, .high = own.max })) return false;
-                    }
-                }
-            }
-        }
-        return self.eachBox(world, query, 0, kinds, visitor, true);
-    }
-
-    /// The boxes of some kinds that meet a box grown sideways by `reach`, and up and down too
-    /// where `vertical`, each visited once with its slot and reach. Whether every one was.
-    pub fn eachBox(self: *const Space, world: u32, query: Feet, reach: f64, kinds: Kinds, visitor: DormantVisitor, vertical: bool) bool {
-        if (self.box_count == 0) return true;
-        const low_x = query.low[0] - reach;
-        const high_x = query.high[0] + reach;
-        const low_z = query.low[2] - reach;
-        const high_z = query.high[2] + reach;
-        const xs = columnRange(low_x, high_x) orelse return false;
-        const zs = columnRange(low_z, high_z) orelse return false;
-        var x = xs[0];
-        while (x <= xs[1]) : (x += 1) {
-            var z = zs[0];
-            while (z <= zs[1]) : (z += 1) {
-                const index = self.indexOf(.{ .world = world, .x = x, .z = z }) orelse continue;
-                var link = self.columns.at(index).box_first;
-                while (link != none) : (link = self.link_next.at(link).*) {
-                    const box_index = link / box_links;
-                    const boxed = self.boxes.at(box_index);
-                    if (!kinds.has(boxed.kind)) continue;
-                    // Found once: in the first of its columns the walk meets.
-                    if (!firstMet(boxed, xs, zs, link % box_links)) continue;
-                    const c = boxed.reach();
-                    if (c.low[0] > high_x or c.high[0] < low_x or c.low[2] > high_z or c.high[2] < low_z) continue;
-                    if (vertical and (c.low[1] > query.high[1] or c.high[1] < query.low[1])) continue;
-                    if (!visitor.visit(visitor.context, boxed.slot, c)) return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    /// Whether a box's column at `link_at` is the first of its columns within the walked ones, as
-    /// the walk goes, so each box is visited once.
-    fn firstMet(boxed: *const Boxed, xs: [2]i32, zs: [2]i32, link_at: usize) bool {
-        for (0..link_at) |earlier| {
-            const x = boxed.x + @as(i32, @intCast(earlier / boxed.z_count));
-            const z = boxed.z + @as(i32, @intCast(earlier % boxed.z_count));
-            if (x >= xs[0] and x <= xs[1] and z >= zs[0] and z <= zs[1]) return false;
-        }
-        return true;
     }
 
     // Lookups.
@@ -2393,8 +1758,6 @@ const Fixture = struct {
         self.pool = try .init(allocator, 256 * pool_module.page_bytes);
         self.directory = try .init(allocator, &self.pool, 4096);
         self.space = try .init(allocator, &self.pool, &self.directory);
-        // Every kind of these tests sleeps on one wheel.
-        try self.space.sleepsOwn(.all);
     }
 
     fn insertAs(self: *Fixture, entity: Id, position: [3]f64, shape: Shape) !void {
@@ -2458,37 +1821,4 @@ test "lookups meet entities in vanilla's order and pass over what does not meet"
     const in_column = try collect(space, .{ .min = .{ 0, 60, 0 }, .max = .{ 2, 70, 2 } }, &many);
     try testing.expectEqual(@as(usize, 66), in_column.len);
     for (in_column[1..], in_column[0 .. in_column.len - 1]) |later, earlier| try testing.expect(later > earlier);
-}
-test "rests a lap or laps of laps on come due on their ticks, moved again or taken back from afar" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var fixture: Fixture = undefined;
-    try fixture.init(arena.allocator());
-    const space = &fixture.space;
-    const untils = [_]u64{ 105, 170, 163, 4199, 5000, 4296, 9001 };
-    var slots: [untils.len]u32 = undefined;
-    for (untils, &slots, 0..) |until, *slot, at| {
-        try fixture.insert(@intCast(at + 1), .{ 5 + @as(f64, @floatFromInt(at)), 64, 5 });
-        slot.* = fixture.directory.slotOf(@intCast(at + 1)).?;
-        try space.rest(slot.*, 100, until);
-    }
-    var seen: [untils.len]u64 = @splat(0);
-    var due: [8]u32 = undefined;
-    var tick: u64 = 101;
-    while (tick <= 10_000) : (tick += 1) {
-        // Moved nearer from afar, and taken back from afar.
-        if (tick == 3000) try space.rest(slots[4], tick, 3010);
-        if (tick == 3000) try testing.expect(space.unrest(slots[6]));
-        var found: usize = 0;
-        try space.takeDue(tick, .all, &due, &found);
-        for (due[0..found]) |slot| {
-            const at = std.mem.indexOfScalar(u32, &slots, slot).?;
-            try testing.expectEqual(@as(u64, 0), seen[at]);
-            seen[at] = tick;
-            try testing.expect(space.unrest(slot));
-        }
-        try testing.expect(!space.overdue(tick + 1));
-    }
-    try testing.expectEqualSlices(u64, &.{ 105, 170, 163, 4199, 3010, 4296, 0 }, &seen);
-    try testing.expectEqual(@as(usize, 0), space.rest_count);
 }

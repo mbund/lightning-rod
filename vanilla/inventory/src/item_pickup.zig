@@ -74,9 +74,8 @@ pub const ItemPickup = struct {
     };
 
     /// Items a player stands within reach of, by where the area index knows them to be, before
-    /// any record is read: reading a sleeping item brings it up to date, which only those it may
-    /// go to need. In ascending id order, as many as `reach` holds past `after`; `more` says
-    /// whether others remain.
+    /// any record is read, which only those it may go to need. In ascending id order, as many as
+    /// `reach` holds past `after`. `more` says whether others remain.
     fn reachable(self: *ItemPickup, after: entities.Id, more: *bool) ![]const entities.Id {
         const dropped = self.deps.dropped;
         var count: usize = 0;
@@ -219,7 +218,7 @@ pub const ItemPickup = struct {
                     value.collection += 1;
                     value.revision += 1;
                     if (result.remaining == null) try dropped.retire(batch[at], bodies[at], value) else {
-                        try dropped.restacked(batch[at]);
+                        dropped.restacked(batch[at]);
                         try dropped.put(batch[at], value.*);
                     }
                 }

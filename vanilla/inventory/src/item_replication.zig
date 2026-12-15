@@ -135,7 +135,7 @@ pub const ItemReplication = struct {
             }
         }
         dropped.changes.clear();
-        // Items that moved, a sleeper woken among them, are visited on their interval again.
+        // Items that moved are visited on their interval again.
         for (dropped.moved.values()) |slot| self.sync.stir(@intCast(slot));
         dropped.moved.clear();
         // Every stack shows differently: each viewer is owed each again.
@@ -216,9 +216,6 @@ pub const ItemReplication = struct {
             try self.sync.update(slot, .{
                 .data = data,
                 .impulse = self.vanilla_sync and dropped.needs_sync.contains(slot),
-                // A sleeper moves only when it wakes, which stirs it. Vanilla's sends its moves of
-                // nothing all the same.
-                .resting = !self.vanilla_sync and dropped.deps.entities.sleeping.asleep(slot),
             });
         }
     }

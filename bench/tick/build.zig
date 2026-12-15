@@ -35,4 +35,11 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(executable);
     run.addPassthruArgs();
     b.step("bench", "Measure vanilla simulation ticks across player counts and audiences").dependOn(&run.step);
+    // Seeds, as first-last, each run twice alike and held to each other tick by tick.
+    const seeds = b.option([]const u8, "fuzz-seeds", "Seeds the fuzz step runs, as first-last") orelse "1-4";
+    const fuzz = b.addRunArtifact(executable);
+    fuzz.addArg(b.fmt("--fuzz={s}", .{seeds}));
+    fuzz.addPassthruArgs();
+    fuzz.has_side_effects = true;
+    b.step("fuzz", "Hold two runs of a seed to each other under random events, tick by tick").dependOn(&fuzz.step);
 }

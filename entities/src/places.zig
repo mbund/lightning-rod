@@ -9,7 +9,6 @@ const pool_module = @import("pool.zig");
 const space_module = @import("space.zig");
 const order_module = @import("order.zig");
 const directory_module = @import("directory.zig");
-const sleep_module = @import("sleep.zig");
 pub const Id = u64;
 pub const Column = space_module.Column;
 pub const Space = space_module.Space;
@@ -30,8 +29,6 @@ pub const Places = struct {
     order: Order,
     /// A column's entities, sorted to join the order.
     starting: pool_module.Array(space_module.Entry),
-    /// Where sleeps are kept, which end as their entities stop or go.
-    sleeping: ?*sleep_module.Sleep = null,
     /// How far columns are reached, every one simulated without.
     reaching: ?Reaching = null,
     /// While a column's entities come into memory: they join once all are there, in their order.
@@ -57,19 +54,6 @@ pub const Places = struct {
     /// Whether a column's entities take their turns.
     pub fn ticks(self: *const Places, column: Column) bool {
         return self.reach(column) == .simulated;
-    }
-
-    /// Whether every column feet anywhere from `feet.low` to `feet.high` stand in takes its turns.
-    pub fn ticksAcross(self: *const Places, world: u32, feet: space_module.Feet) bool {
-        if (self.reaching == null) return true;
-        const low = space_module.columnOf(world, feet.low);
-        const high = space_module.columnOf(world, feet.high);
-        var x = low.x;
-        while (x <= high.x) : (x += 1) {
-            var z = low.z;
-            while (z <= high.z) : (z += 1) if (!self.ticks(.{ .world = world, .x = x, .z = z })) return false;
-        }
-        return true;
     }
 
     /// A new entity, or one come into memory: placed, and in an ordered column it has a place from
@@ -99,10 +83,10 @@ pub const Places = struct {
     /// Gives an entity the place in the order that the reach of its column asks for.
     fn settle(self: *Places, slot: u32, to: Reach) !void {
         switch (to) {
-            .out => try self.stopOne(slot),
+            .out => self.order.leaveSlot(slot),
             .ordered => {
                 _ = try self.order.joinSlot(slot);
-                try self.pauseOne(slot);
+                self.order.pauseSlot(slot);
             },
             .simulated => {
                 _ = try self.order.joinSlot(slot);
@@ -118,9 +102,8 @@ pub const Places = struct {
     }
 
     /// An entity went, or left memory: it leaves its section at once, as vanilla's do, and the
-    /// order, and a sleep it had ends.
+    /// order.
     pub fn remove(self: *Places, entity: Id) void {
-        if (self.sleeping) |sleeping| if (self.space.directory.slotOf(entity)) |slot| sleeping.remove(slot);
         self.order.leave(entity);
         self.space.remove(entity);
     }
@@ -133,7 +116,7 @@ pub const Places = struct {
             if (self.space.indexOf(column) == null) continue;
             var walk = self.space.entries(column, self.following);
             if (!on) {
-                while (walk.next()) |entry| try self.stopOne(entry.slot);
+                while (walk.next()) |entry| self.order.leaveSlot(entry.slot);
                 continue;
             }
             var held: usize = 0;
@@ -162,20 +145,7 @@ pub const Places = struct {
         for (columns) |column| {
             if (self.space.indexOf(column) == null) continue;
             var walk = self.space.entries(column, self.following);
-            while (walk.next()) |entry| if (on) try self.order.resumeSlot(entry.slot) else try self.pauseOne(entry.slot);
+            while (walk.next()) |entry| if (on) try self.order.resumeSlot(entry.slot) else self.order.pauseSlot(entry.slot);
         }
-    }
-
-    fn stopOne(self: *Places, slot: u32) !void {
-        try self.pauseOne(slot);
-        self.order.leaveSlot(slot);
-    }
-
-    fn pauseOne(self: *Places, slot: u32) !void {
-        const entry = self.space.directory.entry(slot);
-        if (entry.sequence == 0 or entry.paused) return;
-        self.order.pauseSlot(slot);
-        // Passed over, it is met at no turn: a sleep the wheel would meet it at ends.
-        if (self.sleeping) |sleeping| try sleeping.pause(slot);
     }
 };

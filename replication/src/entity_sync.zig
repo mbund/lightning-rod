@@ -413,7 +413,7 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
             /// The equipment slots whose stacks changed this tick, as
             /// LivingEntity.detectEquipmentUpdates finds them: they go to its viewers at once.
             equipment_changed: u6 = 0,
-            /// Nothing of it changes until its kind says so, as a sleeping item or a stuck arrow: it
+            /// Nothing of it changes until its kind says so, as a stuck arrow: it
             /// is not visited on its interval, so the move of nothing ServerEntity sends every 60
             /// ticks and its resync every 400 updates, which tell a client nothing, are left out.
             /// Its kind calls `stir` when it moves again.
