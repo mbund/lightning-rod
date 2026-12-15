@@ -895,6 +895,9 @@ pub const Store = struct {
     read_pages: metrics.Counter = .{},
     checkpoint_bytes: metrics.Counter = .{},
     commits: metrics.Counter = .{},
+    /// Pages the tables wrote, before the WAL has them, and files synced: what reaches the disk.
+    page_write_bytes: metrics.Counter = .{},
+    fsyncs: metrics.Counter = .{},
     sync_wait: metrics.Timer = .{},
     sync_wait_cpu: metrics.Timer = .{},
     commit_metrics: CommitMetrics = .{},
@@ -1095,6 +1098,8 @@ pub const Store = struct {
             self.read_pages = try registry.counter(.{ .namespace = "storage", .name = "read_pages", .description = "Application pages fetched through batched reads" });
             self.checkpoint_bytes = try registry.counter(.{ .namespace = "storage", .name = "checkpoint_bytes", .description = "Committed page bytes copied into the database", .unit = .bytes });
             self.commits = try registry.counter(.{ .namespace = "storage", .name = "commits", .description = "Complete simulation saves published" });
+            self.page_write_bytes = try registry.counter(.{ .namespace = "storage", .name = "page_write_bytes", .description = "Page bytes the tables wrote, as the WAL takes them at the next commit", .unit = .bytes });
+            self.fsyncs = try registry.counter(.{ .namespace = "storage", .name = "fsyncs", .description = "Files synced while running: the WAL at each commit made durable, the database after each copy" });
             const index_pages = try registry.gauge(.{ .namespace = "storage", .name = "restored_index_pages", .description = "Page locations restored during storage initialization" });
             index_pages.set(self.locations.count());
         }
@@ -1932,6 +1937,7 @@ pub const Store = struct {
 
     fn writePages(self: *Store, space: SpaceId, writes: []const Write) Error!void {
         try self.check();
+        self.page_write_bytes.add(writes.len * page_size);
         errdefer self.failed = true;
         var ids: [batch_size]u64 = undefined;
         const owners: [batch_size]u32 = @splat(@backingInt(space));
@@ -2148,6 +2154,7 @@ pub const Store = struct {
         if (self.syncing == .none and self.requested_sequence > self.durable_sequence) {
             self.syncing_sequence = self.saved.sequence;
             self.syncing_tick = self.saved.tick;
+            self.fsyncs.add(1);
             try self.filesystem.startSync(self.wal);
             self.syncing = .wal;
             if (!self.filesystem.pending) try self.progress();
@@ -2306,6 +2313,7 @@ pub const Store = struct {
                 self.releaseMaintenanceBuffers();
                 self.phase = .copying;
                 if (self.checkpoint_at == self.checkpoint_count) {
+                    self.fsyncs.add(1);
                     try self.maintenance_io.submit(&.{.{ .sync = self.database }});
                     self.phase = .database_sync;
                 }

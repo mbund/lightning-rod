@@ -7,6 +7,7 @@ pub const Closing = @import("plugin_lifecycle.zig").Closing;
 pub const metrics = @import("metrics");
 pub const PluginAllocator = @import("plugin_allocator.zig").PluginAllocator;
 pub const storage = @import("storage");
+pub const records = @import("records");
 pub const system = @import("system");
 pub const Memory = system.Memory;
 pub const Checkpoint = @import("checkpoint.zig").Checkpoint;

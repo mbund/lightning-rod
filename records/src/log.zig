@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const storage = @import("storage");
+const metrics = @import("metrics");
 
 const assert = std.debug.assert;
 
@@ -60,6 +61,10 @@ pub const Log = struct {
     buffer: []u8,
     buffered: usize = 0,
     hash: std.hash.Wyhash = .init(0),
+    /// Bytes of each kind of entry appended, headers counted, and files synced.
+    counters: Counters = .{},
+
+    pub const Counters = struct { define: metrics.Counter = .{}, rows: metrics.Counter = .{}, commit: metrics.Counter = .{}, fsyncs: metrics.Counter = .{} };
 
     const name_max = std.fs.max_path_bytes;
 
@@ -102,6 +107,7 @@ pub const Log = struct {
         try self.file.writePositionalAll(self.io, &header, 0);
         try self.file.sync(self.io);
         try syncDirectory(self.io, self.directory);
+        self.counters.fsyncs.add(2);
         self.written = header_bytes;
         self.buffered = 0;
         self.hash = .init(0);
@@ -146,6 +152,12 @@ pub const Log = struct {
         var header: [entry_header_bytes]u8 = undefined;
         std.mem.writeInt(u32, header[0..4], @intCast(length), .little);
         std.mem.writeInt(u32, header[4..8], @backingInt(kind), .little);
+        switch (kind) {
+            .define => self.counters.define.add(entry_header_bytes + length),
+            .rows => self.counters.rows.add(entry_header_bytes + length),
+            .commit => self.counters.commit.add(entry_header_bytes + length),
+            _ => {},
+        }
         try self.bytes(&header);
         for (pieces) |piece| try self.bytes(piece);
     }

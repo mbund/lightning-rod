@@ -94,6 +94,9 @@ pub fn Simulation(comptime Selections: type) type {
         server_work_cpu: metrics.Timer = .{},
         tick_duration: metrics.Timer = .{},
         checkpoint_duration: metrics.Timer = .{},
+        /// What each tick records of its inputs, and the pages each checkpoint writes.
+        input_bytes: metrics.Counter = .{},
+        checkpoint_bytes: metrics.Counter = .{},
         checkpoint_cpu: metrics.Timer = .{},
         submit_duration: metrics.Timer = .{},
         close_hooks: metrics.Timer = .{},
@@ -177,6 +180,8 @@ pub fn Simulation(comptime Selections: type) type {
             self.server_work_cpu = try self.metrics.timer(.{ .name = "server.work.cpu", .description = "Between-tick storage progress on the owning thread", .clock = .thread_cpu });
             self.tick_duration = try self.metrics.timer(.{ .name = "simulation.tick", .description = "Gameplay tick and storage submission" });
             self.checkpoint_duration = try self.metrics.timer(.{ .name = "simulation.checkpoint", .description = "Stage plugin state for submission" });
+            self.input_bytes = try self.metrics.counter(.{ .name = "simulation.input_bytes", .description = "Each tick's record of what reached it from outside", .unit = .bytes });
+            self.checkpoint_bytes = try self.metrics.counter(.{ .name = "simulation.checkpoint_bytes", .description = "Pages the plugins wrote at checkpoints", .unit = .bytes });
             self.checkpoint_cpu = try self.metrics.timer(.{ .name = "simulation.checkpoint.cpu", .description = "Plugin checkpoint work on the owning thread", .clock = .thread_cpu });
             self.submit_duration = try self.metrics.timer(.{ .name = "simulation.submit", .description = "Submit a complete simulation snapshot to storage" });
             self.close_hooks = try self.metrics.timer(.{ .name = "simulation.close.hooks", .description = "Invoke plugin close hooks" });
@@ -266,6 +271,7 @@ pub fn Simulation(comptime Selections: type) type {
             const checkpointing = if (self.inputs.replaying()) self.inputs.checkpoint else self.save_requested.requested or scheduled;
             self.completed_tick = next_tick;
             try self.inputs.finish(checkpointing);
+            if (!self.inputs.replaying()) self.input_bytes.add(self.inputs.bytes_len);
             self.save_requested.requested = checkpointing;
             if (checkpointing and self.scope == null) try self.checkpoint(next_tick, true);
             if (self.boundary) |boundary| boundary.end(boundary.context, true);
@@ -353,9 +359,11 @@ pub fn Simulation(comptime Selections: type) type {
             defer cpu.end();
             // A checkpoint only writes: the state is as it was.
             var before: Digests.Snapshot = undefined;
+            const pages_before = self.storage.page_write_bytes.value();
             if (self.verify) try self.digests.take(&before);
             try runtime.checkpoint(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction);
             try self.generators.checkpoint(try transaction.openSpace(generators_space));
+            self.checkpoint_bytes.add(self.storage.page_write_bytes.value() - pages_before);
             if (self.verify) if (try self.digests.differing(&before)) |part| std.debug.panic("a checkpoint changed the simulation's {s}", .{part});
             if (self.scope) |scope| try scope.setTick(completed);
             self.saved_tick = completed;
@@ -379,6 +387,17 @@ pub fn Simulation(comptime Selections: type) type {
         }
 
         pub fn unload(self: *Self, deadline: std.Io.Clock.Timestamp) !void {
+            try self.finish(deadline, false);
+        }
+
+        /// Stops as a crash would, writing nothing more: what the store holds is the last
+        /// checkpoint, which a simulation started on it again resumes from.
+        pub fn abandon(self: *Self, deadline: std.Io.Clock.Timestamp) !void {
+            assert(self.scope == null);
+            if (self.state == .ready or self.state == .created) {
+                self.transaction.fail();
+                self.state = .failed;
+            }
             try self.finish(deadline, false);
         }
 

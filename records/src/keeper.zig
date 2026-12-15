@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const storage = @import("storage");
+const metrics = @import("metrics");
 const log_module = @import("log.zig");
 const table_module = @import("table.zig");
 
@@ -27,6 +28,8 @@ pub const Keeper = struct {
         ring_bytes: usize = 32 * 1024 * 1024,
         /// How much of the log gathers before it goes to the file, unless a commit ends first.
         buffer_bytes: usize = log_module.default_buffer_bytes,
+        /// Where the log counts what it writes, by kind.
+        metrics: ?*metrics.Registry = null,
     };
 
     const space_name = "lightning_rod:log";
@@ -169,6 +172,12 @@ pub const Keeper = struct {
             .tick = .init(tick),
             .durable_tick = .init(tick),
             .last_tick = tick,
+        };
+        if (configuration.metrics) |registry| self.log.counters = .{
+            .define = try registry.counter(.{ .namespace = "keeper", .name = "define_bytes", .description = "Table definitions logged", .unit = .bytes }),
+            .rows = try registry.counter(.{ .namespace = "keeper", .name = "rows_bytes", .description = "Rows logged", .unit = .bytes }),
+            .commit = try registry.counter(.{ .namespace = "keeper", .name = "commit_bytes", .description = "Commit markers logged", .unit = .bytes }),
+            .fsyncs = try registry.counter(.{ .namespace = "keeper", .name = "fsyncs", .description = "Log files synced" }),
         };
         if (recovered.rows != 0) std.log.info("event=log_replayed rows={d} tick={d}", .{ recovered.rows, tick });
         return self;
@@ -656,6 +665,7 @@ pub const Keeper = struct {
         assert(!self.sync_active);
         self.syncing = self.logged;
         self.syncing_tick = self.last_tick;
+        self.log.counters.fsyncs.add(1);
         _ = try self.sync_ring.fsync(1, self.log.file.handle, linux.IORING_FSYNC_DATASYNC);
         _ = try self.sync_ring.submit();
         self.sync_active = true;

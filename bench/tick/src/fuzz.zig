@@ -6,6 +6,7 @@
 //! reached each tick from outside from the first run's records.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const vanilla = @import("vanilla");
 const game_data = @import("game_data");
 const Simulation = @import("main.zig").Simulation;
@@ -43,6 +44,11 @@ pub const Fuzz = struct {
     out: f64 = 0,
     turn: ?f64 = null,
     returning: bool = false,
+    /// The second player's connection generation while it is here, the last one given, and whether
+    /// it came or went before this tick.
+    guest: ?u32 = null,
+    generation: u32 = 0,
+    presence: ?enum { join, leave } = null,
 
     pub fn init(simulation: *Simulation, seed: u64) !Fuzz {
         var self: Fuzz = .{ .random = .init(seed), .states = undefined, .falling_states = undefined, .items = undefined, .arrow = undefined, .trident = undefined };
@@ -61,7 +67,7 @@ pub const Fuzz = struct {
     }
 
     /// The events before a tick, each noted in the run.
-    pub fn step(self: *Fuzz, simulation: *Simulation, world: u32, tick: usize, run: *Run) !void {
+    pub fn step(self: *Fuzz, simulation: *Simulation, world: u32, tick: usize, run: *Run, slot_free: bool) !void {
         const r = self.random.random();
         if (self.walk(r)) try run.note(tick, .walk_off);
         if (chance(r, 30)) {
@@ -155,6 +161,22 @@ pub const Fuzz = struct {
             try simulation.get(vanilla.ItemEntities).restart();
             try run.note(tick, .restart);
         }
+        // A second player comes and goes, through the sessions as any does.
+        self.presence = null;
+        if (chance(r, 0.5)) {
+            if (self.guest == null and !slot_free) {
+                // The last guest's slot is still held until every observer forgot it.
+            } else if (self.guest == null) {
+                self.generation += 1;
+                self.guest = self.generation;
+                self.presence = .join;
+                try run.note(tick, .join);
+            } else {
+                self.presence = .leave;
+                self.guest = null;
+                try run.note(tick, .leave);
+            }
+        }
     }
 
     /// The player walks a block a tick: now and then off east, past where its columns tick, and
@@ -188,12 +210,27 @@ pub const Fuzz = struct {
     }
 };
 
+/// What the fuzz step does with each seed.
+pub const Mode = enum {
+    /// A straight run, then its replay from the first tick in a fresh simulation, as step 3a checks.
+    replay,
+    /// A straight run, then a trial restarting from each checkpoint it made, at random ticks and
+    /// at the hard ones, and one trial restarting from every checkpoint in turn.
+    restarts,
+    /// A short straight run checkpointing every tick, then a trial restarting from each tick.
+    sweep,
+};
+
 /// What happened before a tick, for a seed whose runs part to be followed by hand.
-pub const What = enum { edits, items, orbs, arrows, tridents, boat, falling, tnt, animal, baby, animal_changed, checkpoint, restart, walk_off };
+pub const What = enum { edits, items, orbs, arrows, tridents, boat, falling, tnt, animal, baby, animal_changed, checkpoint, restart, walk_off, join, leave };
 pub const Event = struct { tick: usize, what: What };
 
+/// Why the straight run checkpointed after a tick: a restart from there is a trial.
+pub const Why = enum { random, first, last, asks, join, leave, fuses, releases, columns, requested, sweep };
+pub const Checkpoint = struct { tick: u64, why: Why };
+
 /// One seed's run: each tick's digest, part by part as the simulation registered them, and the
-/// events before each tick.
+/// events before each tick, both by tick, the first tick being 1.
 pub const Run = struct {
     allocator: std.mem.Allocator,
     seed: u64,
@@ -206,17 +243,27 @@ pub const Run = struct {
     /// ticks of them a replay has taken.
     inputs: std.ArrayList([]u8) = .empty,
     replayed: usize = 0,
+    /// The ticks a checkpoint ended, and why.
+    checkpoints: std.ArrayList(Checkpoint) = .empty,
 
     pub fn deinit(self: *Run) void {
         for (self.inputs.items) |bytes| self.allocator.free(bytes);
         self.inputs.deinit(self.allocator);
         self.digests.deinit(self.allocator);
         self.events.deinit(self.allocator);
+        self.checkpoints.deinit(self.allocator);
     }
 
     /// A tick's record, kept for the replay.
     pub fn keepInputs(self: *Run, bytes: []const u8) !void {
         try self.inputs.append(self.allocator, try self.allocator.dupe(u8, bytes));
+    }
+
+    /// The last tick's record again, after a checkpoint ended it once it had run.
+    pub fn amendInputs(self: *Run, bytes: []const u8) void {
+        const last = self.inputs.items[self.inputs.items.len - 1];
+        assert(last.len == bytes.len);
+        @memcpy(last, bytes);
     }
 
     /// The record of the next tick to replay.
@@ -228,42 +275,53 @@ pub const Run = struct {
 
     /// The tick digest as the tick ends, every part of it.
     pub fn record(self: *Run, simulation: *Simulation) !void {
+        try self.digests.append(self.allocator, try self.take(simulation));
+    }
+
+    fn take(self: *Run, simulation: *Simulation) !Digests.Snapshot {
         const parts = simulation.digests.registered();
-        if (self.digests.items.len == 0) {
+        if (self.count == 0) {
             for (parts, self.names[0..parts.len]) |part, *name| name.* = part.name;
             self.count = parts.len;
         }
         if (parts.len != self.count) return error.DigestPartsChanged;
         var snapshot: Digests.Snapshot = @splat(0);
         try simulation.digests.take(&snapshot);
-        try self.digests.append(self.allocator, snapshot);
+        return snapshot;
     }
 
     pub fn note(self: *Run, tick: usize, what: What) !void {
         try self.events.append(self.allocator, .{ .tick = tick, .what = what });
     }
-};
 
-/// Holds a run and its replay to each other, tick by tick, on every part of the tick digest. Where
-/// they part, the tick is written with the parts that differ and the events of the twenty ticks before it.
-pub fn agree(first: *const Run, second: *const Run, writer: *std.Io.Writer) !bool {
-    if (first.digests.items.len != second.digests.items.len) return error.RunsDifferInLength;
-    if (first.count != second.count) return error.RunsDifferInParts;
-    for (first.names[0..first.count], second.names[0..second.count]) |one, other| if (!std.mem.eql(u8, one, other)) return error.RunsDifferInParts;
-    for (first.digests.items, second.digests.items, 0..) |one_tick, other_tick, tick| {
-        if (std.mem.eql(u64, one_tick[0..first.count], other_tick[0..first.count])) continue;
-        try writer.print("fuzz seed={d}: the runs part at tick {d} in", .{ first.seed, tick });
-        for (first.names[0..first.count], one_tick[0..first.count], other_tick[0..first.count]) |name, one, other| if (one != other) try writer.print(" {s}", .{name});
+    pub fn checkpointed(self: *Run, tick: u64, why: Why) !void {
+        try self.checkpoints.append(self.allocator, .{ .tick = tick, .why = why });
+    }
+
+    pub fn whyAt(self: *const Run, tick: u64) ?Why {
+        for (self.checkpoints.items) |checkpoint| if (checkpoint.tick == tick) return checkpoint.why;
+        return null;
+    }
+
+    /// Holds a replay's tick to this run's, on every part. Where they part, says so with the
+    /// restarts the replay made, the parts that differ and the events of the twenty ticks before.
+    pub fn agrees(self: *Run, simulation: *Simulation, tick: u64, restarts: []const u64, writer: *std.Io.Writer) !bool {
+        const replayed = try self.take(simulation);
+        const straight = &self.digests.items[tick - 1];
+        if (std.mem.eql(u64, straight[0..self.count], replayed[0..self.count])) return true;
+        try writer.print("fuzz seed={d}: a replay restarted at", .{self.seed});
+        for (restarts) |restart| try writer.print(" {d}({s})", .{ restart, if (self.whyAt(restart)) |why| @tagName(why) else "?" });
+        if (restarts.len == 0) try writer.writeAll(" no tick");
+        try writer.print(" parts from the straight run at tick {d} in", .{tick});
+        for (self.names[0..self.count], straight[0..self.count], replayed[0..self.count]) |name, one, other| if (one != other) try writer.print(" {s}", .{name});
         try writer.writeAll(", after");
-        for (first.events.items) |event| if (event.tick <= tick and event.tick + 20 >= tick) try writer.print(" {s}@{d}", .{ @tagName(event.what), event.tick });
+        for (self.events.items) |event| if (event.tick <= tick and event.tick + 20 >= tick) try writer.print(" {s}@{d}", .{ @tagName(event.what), event.tick });
         try writer.writeAll("\n");
         return false;
     }
-    try writer.print("fuzz seed={d}: {d} ticks, the replay agrees on {d} parts\n", .{ first.seed, first.digests.items.len, first.count });
-    return true;
-}
+};
 
 /// True `percent` times in a hundred.
-fn chance(r: std.Random, percent: f64) bool {
+pub fn chance(r: std.Random, percent: f64) bool {
     return r.float(f64) * 100 < percent;
 }

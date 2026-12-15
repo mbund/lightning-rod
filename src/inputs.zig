@@ -227,10 +227,9 @@ pub const Inputs = struct {
         return false;
     }
 
-    /// A replay waits for something its record names: it lets the threads bringing it work, and
-    /// stops once it has waited past any wait a live tick has.
+    /// A replay waits for something its record names, and a restart for what it brings back: it
+    /// lets the threads bringing it work, and stops once it has waited past any wait a live tick has.
     pub fn wait(self: *Inputs, since: i96) !void {
-        assert(self.mode == .replay);
         const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
         if (now - since > stall_ns) return error.ReplayStalled;
         std.Io.sleep(self.io, .fromNanoseconds(20 * std.time.ns_per_us), .awake) catch {};

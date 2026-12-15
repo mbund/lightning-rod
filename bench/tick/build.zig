@@ -47,8 +47,10 @@ pub fn build(b: *std.Build) void {
     // Seeds, as first-last, each run and then replayed from what reached its ticks, the two held to
     // each other tick by tick.
     const seeds = b.option([]const u8, "fuzz-seeds", "Seeds the fuzz step runs, as first-last") orelse "1-4";
+    const mode = b.option([]const u8, "fuzz-mode", "replay: the straight run replayed from its start, restarts: restarted from each checkpoint of a long run, sweep: from every tick of a short one") orelse "replay";
+    const fuzz_ticks = b.option([]const u8, "fuzz-ticks", "Ticks of events after the warm ticks") orelse "1000";
     const fuzz = b.addRunArtifact(executable);
-    fuzz.addArg(b.fmt("--fuzz={s}", .{seeds}));
+    fuzz.addArgs(&.{ b.fmt("--fuzz={s}", .{seeds}), b.fmt("--fuzz-mode={s}", .{mode}), b.fmt("--ticks={s}", .{fuzz_ticks}) });
     fuzz.addPassthruArgs();
     fuzz.has_side_effects = true;
     b.step("fuzz", "Hold a run under random events and its replay to each other, tick by tick").dependOn(&fuzz.step);

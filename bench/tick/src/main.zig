@@ -191,6 +191,13 @@ const Options = struct {
     /// recorded: random events every tick around a player who walks off and back now and then,
     /// with terrain on its own thread, the run and its replay held to each other tick by tick.
     fuzz: ?[2]u64 = null,
+    fuzz_mode: fuzzing_module.Mode = .replay,
+    /// Ticks between checkpoints, none as the bench measures ticks alone.
+    autosave: ?u32 = null,
+    /// Rows go through the log between commits, as a server keeps them.
+    keeper: bool = false,
+    /// Bytes each measured tick makes durable, by kind.
+    durable: bool = false,
     /// Print a digest of every projectile and the packets so far after each measured tick, for
     /// runs to be compared line by line.
     digest: bool = false,
@@ -738,117 +745,304 @@ fn flyers(simulation: *Simulation, world: u32, count: usize, forced: bool) !void
     }
 }
 
-fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize, mode: Mode, writer: *std.Io.Writer, fuzzing: ?*fuzzing_module.Run) !void {
-    var memory = lightning_rod.Memory.init(allocator, io);
-    defer memory.deinit();
-    const backing = memory.allocator("tick-bench");
-    const directory = try std.fmt.allocPrint(backing, ".zig-cache/tick-bench/{d}-{d}-{s}", .{ std.os.linux.getpid(), count, @tagName(mode) });
+/// A server as the bench runs one: its store in a directory, its sessions, its simulation and the
+/// threads beside it. Opened again on the same directory after a crash, it restarts from the
+/// store's last checkpoint, as a server that stopped does.
+/// What each tick wrote that a crash keeps, by kind: sampled after each tick from counters that only
+/// rise, and summed up as bytes a tick.
+const Durable = struct {
+    const Kind = enum { input_record, checkpoint_pages, page_writes, wal, database_copy, log_define, log_rows, log_commit, fsyncs };
+    const kinds = @typeInfo(Kind).@"enum".field_names.len;
+
+    samples: [kinds]std.ArrayList(u64) = @splat(.empty),
+    last: [kinds]u64 = @splat(0),
+
+    fn totals(server: *const Server) [kinds]u64 {
+        const store = &server.store;
+        const log = if (server.keeper) |keeper| keeper.log.counters else lightning_rod.records.log.Log.Counters{};
+        var now: [kinds]u64 = undefined;
+        now[@intFromEnum(Kind.input_record)] = 0;
+        now[@intFromEnum(Kind.checkpoint_pages)] = server.simulation.checkpoint_bytes.value();
+        now[@intFromEnum(Kind.page_writes)] = store.page_write_bytes.value();
+        now[@intFromEnum(Kind.wal)] = store.wal_bytes.value();
+        now[@intFromEnum(Kind.database_copy)] = store.checkpoint_bytes.value();
+        now[@intFromEnum(Kind.log_define)] = log.define.value();
+        now[@intFromEnum(Kind.log_rows)] = log.rows.value();
+        now[@intFromEnum(Kind.log_commit)] = log.commit.value();
+        now[@intFromEnum(Kind.fsyncs)] = store.fsyncs.value() + log.fsyncs.value();
+        return now;
+    }
+
+    /// Where counting begins: what came before is not a tick's.
+    fn begin(self: *Durable, server: *const Server) void {
+        self.last = totals(server);
+    }
+
+    /// After a tick ran: its input record, as it was recorded, and what every counter rose by.
+    fn sample(self: *Durable, allocator: std.mem.Allocator, server: *const Server) !void {
+        const now = totals(server);
+        for (&self.samples, now, self.last, 0..) |*samples, value, before, kind| {
+            const amount = if (kind == @intFromEnum(Kind.input_record)) if (server.simulation.inputs.replaying()) 0 else server.simulation.inputs.bytes_len else value - before;
+            try samples.append(allocator, amount);
+        }
+        self.last = now;
+    }
+
+    fn deinit(self: *Durable, allocator: std.mem.Allocator) void {
+        for (&self.samples) |*samples| samples.deinit(allocator);
+    }
+
+    /// Mean, median, 99th percentile and largest a tick, of each kind and of all bytes together.
+    fn print(self: *Durable, allocator: std.mem.Allocator, writer: *std.Io.Writer, keeper: bool) !void {
+        const ticks = self.samples[0].items.len;
+        if (ticks == 0) return;
+        try writer.print("  durable per tick over {d} ticks{s}: kind mean p50 p99 max total\n", .{ ticks, if (keeper) "" else " (no keeper: the log kinds are not written)" });
+        const all = try allocator.alloc(u64, ticks);
+        defer allocator.free(all);
+        @memset(all, 0);
+        for (&self.samples, 0..) |*samples, kind| {
+            if (counted(@enumFromInt(kind))) for (all, samples.items) |*sum, value| {
+                sum.* += value;
+            };
+            try printRow(allocator, writer, @tagName(@as(Kind, @enumFromInt(kind))), samples.items);
+        }
+        try printRow(allocator, writer, "total", all);
+        try writer.writeAll("    total: the input record, the WAL and the log. Checkpoint pages and page writes go to the WAL, the database copy is the WAL folded in later\n");
+    }
+
+    /// What the total sums: what is written once, each a file of its own.
+    fn counted(kind: Kind) bool {
+        return switch (kind) {
+            .input_record, .wal, .log_define, .log_rows, .log_commit => true,
+            .checkpoint_pages, .page_writes, .database_copy, .fsyncs => false,
+        };
+    }
+
+    fn printRow(allocator: std.mem.Allocator, writer: *std.Io.Writer, name: []const u8, values: []const u64) !void {
+        const sorted = try allocator.dupe(u64, values);
+        defer allocator.free(sorted);
+        std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+        var total: u64 = 0;
+        for (sorted) |value| total += value;
+        const at = struct {
+            fn percentile(items: []const u64, permille: usize) u64 {
+                return items[@min(items.len - 1, items.len * permille / 1000)];
+            }
+        };
+        try writer.print("    {s: <16} {d: >10.1} {d: >8} {d: >8} {d: >9} {d: >11}\n", .{ name, @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(sorted.len)), at.percentile(sorted, 500), at.percentile(sorted, 990), sorted[sorted.len - 1], total });
+    }
+};
+
+const Server = struct {
+    io: std.Io,
+    memory: lightning_rod.Memory,
+    backing: std.mem.Allocator,
+    store: lightning_rod.storage.Store,
+    /// What the store counts of what it writes, and the log that keeps rows between commits if there is one.
+    store_metrics: lightning_rod.metrics.Registry,
+    keeper: ?*lightning_rod.records.Keeper = null,
+    maintenance: ?lightning_rod.storage.Maintenance = null,
+    /// The page cache belongs to the file, so descriptors of our own can drop it.
+    cached_files: [2]?std.Io.File = .{ null, null },
+    sink: Sink = .{},
+    catalog: protocols.Default,
+    service: *sessions.Service,
+    simulation: *Simulation,
+    generation: ?*Generation = null,
+    terrain: Terrain = undefined,
+    terrain_thread: ThreadedTerrain = undefined,
+    handles: []sessions.Handle,
+    buffers: [2][][64]u8,
+    payloads: [2][][1][]const u8,
+
+    const Start = enum { fresh, restart };
+
+    /// Startup, in place: fresh, the players are placed as the scene has them, and restarted, the
+    /// checkpoint has them.
+    fn open(self: *Server, allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize, mode: Mode, path: []const u8, start: Start, fuzzed: bool) !void {
+        self.io = io;
+        self.memory = lightning_rod.Memory.init(allocator, io);
+        errdefer self.memory.deinit();
+        self.cached_files = .{ null, null };
+        self.sink = .{};
+        self.generation = null;
+        const backing = self.memory.allocator("tick-bench");
+        self.backing = backing;
+        self.store_metrics = try .init(backing, io, .{ .capacity = 64 });
+        self.store = try lightning_rod.storage.Store.init(backing, io, .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics });
+        errdefer self.store.deinit();
+        self.keeper = null;
+        self.maintenance = null;
+        if (options.keeper) {
+            self.keeper = try lightning_rod.records.Keeper.open(backing, io, &self.store, .{ .metrics = &self.store_metrics });
+            self.maintenance = .{ .store = &self.store };
+        }
+        errdefer if (self.keeper) |keeper| keeper.close();
+        errdefer for (self.cached_files) |file| if (file) |open_file| open_file.close(io);
+        if (options.drop_page_cache) for (&self.cached_files, [_][]const u8{ "", ".wal" }) |*file, suffix| {
+            const name = try std.fmt.allocPrint(backing, "{s}{s}", .{ path, suffix });
+            file.* = try std.Io.Dir.cwd().openFile(io, name, .{});
+        };
+        self.catalog = try protocols.Default.init(backing);
+        errdefer self.catalog.deinit(backing);
+        const selected = &self.catalog.values;
+        const maximum = @max(32, count);
+        self.service = try sessions.Service.init(backing, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .page_bytes = 65536, .protocols = selected });
+        errdefer self.service.deinit();
+        const plugins = lightning_rod.plugin.compose(.{
+            lightning_rod.plugin.replace(vanilla.plugins(), .{
+                lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),
+                lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
+                // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128 of
+                // them, so past about a hundred the default runs out and their columns never tick.
+                lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = @max(256 * 1024 * 1024, maximum * 441 * 6 * 1024), .blocks_of = game_data.registry.block_state_to_block }),
+                lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(maximum)),
+                lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
+                lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),
+                lightning_rod.plugin.configured(vanilla.ItemTick, .{ .vanilla_sync = options.vanilla_item_sync }),
+                lightning_rod.plugin.configured(Inventories, .{ .cache_items = 10, .format = vanilla.item_data.format }),
+                lightning_rod.plugin.configured(sessions.World, .{ .endpoint = self.service }),
+                lightning_rod.plugin.configured(vanilla.RecipeBook, .{ .packet_bytes = self.service.config.page_bytes }),
+            }),
+            lightning_rod.plugin.configured(tps.Tps, .{}),
+            lightning_rod.plugin.configured(Policy, .{}),
+        });
+        self.simulation = try Simulation.init(backing, io, &self.store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, self.service, sessions.Service.beginRecorded, sessions.Service.endAndFlush), .autosave = .{ .ticks = options.autosave }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify });
+        errdefer self.simulation.deinit(backing);
+        errdefer self.simulation.abandon(deadline(io)) catch {};
+        try self.simulation.initialize(plugins, .{ .metrics = &self.simulation.metrics });
+        const simulation = self.simulation;
+        const players = simulation.get(Players);
+        const player_states = simulation.get(vanilla.PlayerStates);
+        const spawn_world = try players.spawnWorld();
+        self.handles = try backing.alloc(sessions.Handle, count);
+        self.buffers = .{ try backing.alloc([64]u8, count), try backing.alloc([64]u8, count) };
+        self.payloads = .{ try backing.alloc([1][]const u8, count), try backing.alloc([1][]const u8, count) };
+        for (players.records[0..count], 0..) |*player, index| {
+            self.handles[index] = .{ .index = @intCast(index), .generation = 1 };
+            if (start == .fresh) {
+                player.* = .{ .handle = self.handles[index], .uuid = index + 1, .name_len = 1, .protocol = selected[0].number, .world = spawn_world, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = if (mode == .spread) @as(f64, @floatFromInt(index * 512)) + 8 else 8, .y = 65, .z = 8 } };
+                player_states.records[index] = .{ .uuid = player.uuid, .gamemode = if (options.survival) .survival else .creative };
+                player.name[0] = 'p';
+            }
+            for (0..2) |phase| {
+                const packet = try Protocol.play.toServer.write(&self.buffers[phase][index]).move_player_pos_rot();
+                const x = try packet.x(player.position.x + @as(f64, @floatFromInt(phase)) * 0.125);
+                const y = try x.y(player.position.y);
+                const z = try y.z(player.position.z);
+                const yaw = try z.yRot(@as(f32, @floatFromInt(phase)) * 5);
+                const pitch = try yaw.xRot(0);
+                self.payloads[phase][index][0] = (try pitch.value(.{ .onGround = true, .horizontalCollision = false })).finish();
+            }
+        }
+        if (start == .fresh) try players.rebuildIndexes();
+        const visibility = simulation.get(Visibility);
+        const layer = simulation.get(Policy).layer;
+        if (mode == .hidden) try layer.updateMany(&.{.{ .subjects = self.handles[0..count], .channels = &.{visibility.player_entity}, .excluded = true }});
+        // Streaming asks for chunks the tick never reads, which only a worker generates, as the
+        // server's do.
+        if (options.stream) self.generation = try Generation.init(backing, io, simulation.get(Chunks).generation, 1);
+        errdefer if (self.generation) |worker| worker.deinit();
+        if (self.generation) |worker| try worker.start();
+        errdefer if (self.generation) |worker| worker.stop();
+        if (self.maintenance) |*maintenance| try maintenance.start();
+        if (self.keeper) |keeper| try keeper.start();
+        self.memory.seal();
+        self.terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = io };
+        self.terrain_thread = .{ .terrain = self.terrain, .io = io };
+        if (options.stream and fuzzed) {
+            try self.terrain_thread.start();
+            threaded = &self.terrain_thread;
+        } else if (options.stream) {
+            self.terrain.start();
+            streamed = &self.terrain;
+        }
+    }
+
+    fn stopThreads(self: *Server) void {
+        if (self.keeper) |keeper| keeper.stop();
+        if (self.maintenance) |*maintenance| maintenance.stop();
+        if (threaded != null) {
+            threaded = null;
+            self.terrain_thread.stop();
+        } else if (streamed != null) {
+            streamed = null;
+            self.terrain.stop();
+        }
+        if (self.generation) |worker| worker.stop();
+    }
+
+    fn release(self: *Server) void {
+        self.simulation.deinit(self.backing);
+        if (self.generation) |worker| worker.deinit();
+        self.service.deinit();
+        self.catalog.deinit(self.backing);
+        for (self.cached_files) |file| if (file) |open_file| open_file.close(self.io);
+        if (self.keeper) |keeper| keeper.close();
+        self.store.deinit();
+        self.memory.deinit();
+    }
+
+    /// Stops as a server does, checkpointing on the way out.
+    fn close(self: *Server) void {
+        self.stopThreads();
+        self.simulation.close(deadline(self.io)) catch @panic("benchmark shutdown failed");
+        self.release();
+    }
+
+    /// Stops as a crash would: nothing more is written, and what the store holds is its last
+    /// checkpoint.
+    fn crash(self: *Server) void {
+        self.stopThreads();
+        self.simulation.abandon(deadline(self.io)) catch @panic("benchmark crash failed");
+        self.release();
+    }
+};
+
+fn deadline(io: std.Io) std.Io.Clock.Timestamp {
+    return .{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + 5 * std.time.ns_per_s } };
+}
+
+fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize, mode: Mode, writer: *std.Io.Writer) !void {
+    const directory = try std.fmt.allocPrint(allocator, ".zig-cache/tick-bench/{d}-{d}-{s}", .{ std.os.linux.getpid(), count, @tagName(mode) });
+    defer allocator.free(directory);
     try std.Io.Dir.cwd().createDirPath(io, directory);
     defer std.Io.Dir.cwd().deleteTree(io, directory) catch {};
-    const path = try std.fmt.allocPrint(backing, "{s}/world", .{directory});
-    var store = try lightning_rod.storage.Store.init(backing, io, .{ .path = path, .io_mode = if (options.uring) .uring else .standard });
-    defer store.deinit();
-    // The page cache belongs to the file, so descriptors of our own can drop it.
-    var cached_files: [2]?std.Io.File = .{ null, null };
-    defer for (cached_files) |file| if (file) |open| open.close(io);
-    if (options.drop_page_cache) for (&cached_files, [_][]const u8{ "", ".wal" }) |*file, suffix| {
-        const name = try std.fmt.allocPrint(backing, "{s}{s}", .{ path, suffix });
-        file.* = try std.Io.Dir.cwd().openFile(io, name, .{});
-    };
-    var sink: Sink = .{};
-    var catalog = try protocols.Default.init(backing);
-    defer catalog.deinit(backing);
-    const selected = &catalog.values;
-    const maximum = @max(32, count);
-    const service = try sessions.Service.init(backing, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .page_bytes = 65536, .protocols = selected });
-    defer service.deinit();
-    const plugins = lightning_rod.plugin.compose(.{
-        lightning_rod.plugin.replace(vanilla.plugins(), .{
-            lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),
-            lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
-            // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128 of
-            // them, so past about a hundred the default runs out and their columns never tick.
-            lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = @max(256 * 1024 * 1024, maximum * 441 * 6 * 1024), .blocks_of = game_data.registry.block_state_to_block }),
-            lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(maximum)),
-            lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
-            lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),
-            lightning_rod.plugin.configured(vanilla.ItemTick, .{ .vanilla_sync = options.vanilla_item_sync }),
-            lightning_rod.plugin.configured(Inventories, .{ .cache_items = 10, .format = vanilla.item_data.format }),
-            lightning_rod.plugin.configured(sessions.World, .{ .endpoint = service }),
-            lightning_rod.plugin.configured(vanilla.RecipeBook, .{ .packet_bytes = service.config.page_bytes }),
-        }),
-        lightning_rod.plugin.configured(tps.Tps, .{}),
-        lightning_rod.plugin.configured(Policy, .{}),
-    });
-    const simulation = try Simulation.init(backing, io, &store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, service, sessions.Service.beginRecorded, sessions.Service.endAndFlush), .autosave = .{ .ticks = null }, .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify });
-    try simulation.initialize(plugins, .{ .metrics = &simulation.metrics });
-    defer {
-        simulation.close(.{ .clock = .awake, .raw = .{ .nanoseconds = std.Io.Clock.now(.awake, io).nanoseconds + 5 * std.time.ns_per_s } }) catch @panic("benchmark shutdown failed");
-        simulation.deinit(backing);
-    }
+    const path = try std.fmt.allocPrint(allocator, "{s}/world", .{directory});
+    defer allocator.free(path);
+    var server: Server = undefined;
+    try server.open(allocator, io, options, count, mode, path, .fresh, false);
+    defer server.close();
+    const simulation = server.simulation;
+    const service = server.service;
+    const handles = server.handles;
+    const payloads = server.payloads;
+    const buffers = server.buffers;
     const players = simulation.get(Players);
     const player_states = simulation.get(vanilla.PlayerStates);
     const spawn_world = try players.spawnWorld();
-    const handles = try backing.alloc(sessions.Handle, count);
     if (options.digest) {
-        wire_streams = try backing.alloc(u64, count);
+        wire_streams = try allocator.alloc(u64, count);
         @memset(wire_streams, 0);
     }
-    const buffers = [2][][64]u8{ try backing.alloc([64]u8, count), try backing.alloc([64]u8, count) };
-    const payloads = [2][][1][]const u8{ try backing.alloc([1][]const u8, count), try backing.alloc([1][]const u8, count) };
-    for (players.records[0..count], 0..) |*player, index| {
-        handles[index] = .{ .index = @intCast(index), .generation = 1 };
-        player.* = .{ .handle = handles[index], .uuid = index + 1, .name_len = 1, .protocol = selected[0].number, .world = spawn_world, .stage = .ready, .loaded = true, .on_ground = true, .position = .{ .x = if (mode == .spread) @as(f64, @floatFromInt(index * 512)) + 8 else 8, .y = 65, .z = 8 } };
-        player_states.records[index] = .{ .uuid = player.uuid, .gamemode = if (options.survival) .survival else .creative };
-        player.name[0] = 'p';
-        for (0..2) |phase| {
-            const packet = try Protocol.play.toServer.write(&buffers[phase][index]).move_player_pos_rot();
-            const x = try packet.x(player.position.x + @as(f64, @floatFromInt(phase)) * 0.125);
-            const y = try x.y(player.position.y);
-            const z = try y.z(player.position.z);
-            const yaw = try z.yRot(@as(f32, @floatFromInt(phase)) * 5);
-            const pitch = try yaw.xRot(0);
-            payloads[phase][index][0] = (try pitch.value(.{ .onGround = true, .horizontalCollision = false })).finish();
-        }
-    }
-    try players.rebuildIndexes();
-    const visibility = simulation.get(Visibility);
-    const layer = simulation.get(Policy).layer;
-    if (mode == .hidden) try layer.updateMany(&.{.{ .subjects = handles[0..count], .channels = &.{visibility.player_entity}, .excluded = true }});
-    const stages = try backing.alloc(lightning_rod.metrics.Snapshot, simulation.metrics.count);
-    const before = try backing.alloc(lightning_rod.metrics.Snapshot, simulation.metrics.count);
-    const cpus = try backing.alloc(u64, options.samples);
-    const walls = try backing.alloc(u64, options.samples);
+    const stages = try allocator.alloc(lightning_rod.metrics.Snapshot, simulation.metrics.count);
+    defer allocator.free(stages);
+    const before = try allocator.alloc(lightning_rod.metrics.Snapshot, simulation.metrics.count);
+    defer allocator.free(before);
+    const cpus = try allocator.alloc(u64, options.samples);
+    defer allocator.free(cpus);
+    const walls = try allocator.alloc(u64, options.samples);
+    defer allocator.free(walls);
     if (options.detail) {
         const replication = simulation.get(Replication);
         const mining = simulation.get(vanilla.Mining);
         const equipment = simulation.get(vanilla.Equipment);
-        try writer.print("# protocols={d} metrics={d} instrumentation={any} assigned_bytes={d}\n", .{ selected.len, simulation.metrics.count, options.instrumentation, memory.assigned_bytes });
+        try writer.print("# protocols={d} metrics={d} instrumentation={any} assigned_bytes={d}\n", .{ server.catalog.values.len, simulation.metrics.count, options.instrumentation, server.memory.assigned_bytes });
         try writer.print("# replication_records_bytes={d} mining_masks_bytes={d} equipment_masks_bytes={d}\n", .{ replication.lifecycle.memoryBytes(), mining.selections.memoryBytes(), equipment.selections.memoryBytes() });
     }
-    // Streaming asks for chunks the tick never reads, which only a worker generates, as the
-    // server's do.
-    const generation: ?*Generation = if (options.stream) try Generation.init(backing, io, simulation.get(Chunks).generation, 1) else null;
-    defer if (generation) |worker| worker.deinit();
-    if (generation) |worker| try worker.start();
-    defer if (generation) |worker| worker.stop();
-    memory.seal();
-    var terrain: Terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = io };
-    var terrain_thread: ThreadedTerrain = .{ .terrain = terrain, .io = io };
-    if (options.stream and fuzzing != null) {
-        try terrain_thread.start();
-        threaded = &terrain_thread;
-    } else if (options.stream) {
-        terrain.start();
-        streamed = &terrain;
-    }
-    defer if (threaded != null) {
-        threaded = null;
-        terrain_thread.stop();
-    } else if (options.stream) {
-        streamed = null;
-        terrain.stop();
-    };
+    const cached_files = server.cached_files;
+    var durable: Durable = .{};
+    defer durable.deinit(allocator);
     var tick_time: u64 = 0;
     var packets: u64 = 0;
     var recipients: u64 = 0;
@@ -1091,17 +1285,16 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     measuring = true;
     defer measuring = false;
     var process_cpus: u64 = 0;
-    var fuzz: ?Fuzz = if (fuzzing) |seeded| try Fuzz.init(simulation, seeded.seed) else null;
     for (0..options.samples) |sample| {
         if (options.tnt_cube > 0) try tntCube(simulation, spawn_world, options.tnt_cube, sample);
         if (options.sand_slab > 0) try sandSlab(simulation, spawn_world, options, sample);
         const cpu = std.Io.Clock.now(.cpu_thread, io).nanoseconds;
         const process_cpu = std.Io.Clock.now(.cpu_process, io).nanoseconds;
         const wall = std.Io.Clock.now(.awake, io).nanoseconds;
+        if (options.durable) durable.begin(&server);
         for (0..options.ticks) |tick| {
-            if (fuzz) |*events| try events.step(simulation, spawn_world, tick, fuzzing.?);
             const out = if (options.walk_back) |back| @min(tick + 1, (2 * back) -| (tick + 1)) else tick + 1;
-            const walk_to: ?f64 = if (fuzz) |*events| events.playerX() else if (options.walk != 0) 8 + options.walk * @as(f64, @floatFromInt(out)) else null;
+            const walk_to: ?f64 = if (options.walk != 0) 8 + options.walk * @as(f64, @floatFromInt(out)) else null;
             if (walk_to != null and count > 0) {
                 const start = players.records[0].position;
                 const packet = try Protocol.play.toServer.write(&buffers[tick % 2][0]).move_player_pos_rot();
@@ -1171,6 +1364,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             }
             const before_tick = tick_time;
             try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
+            if (options.durable) try durable.sample(allocator, &server);
             max_tick = @max(max_tick, tick_time - before_tick);
             falling_peak = @max(falling_peak, simulation.get(vanilla.FallingBlocks).count());
             if (options.tick_times) try writer.print("tick_time tick={d} us={d:.1}\n", .{ tick, @as(f64, @floatFromInt(tick_time - before_tick)) / 1000 });
@@ -1179,7 +1373,6 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
             for (cached_files) |file| if (file) |open| {
                 _ = std.os.linux.fadvise(open.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
             };
-            if (fuzzing) |seeded| try seeded.record(simulation);
             if (options.digest) try writer.print("digest tick={d} mobs={x} orbs={x} projectiles={x} sent={x} items={x} mob_sent={x} item_sent={x} orb_sent={x} boats={x} boat_sent={x} tnt={x} tnt_sent={x} sand={x} sand_sent={x} packets={d} recipients={d} inhabited={d} wire={x}\n", .{ tick, try mobs.digest(), try simulation.get(vanilla.Experience).digest(), if (options.relative_digests) try simulation.get(vanilla.Projectiles).relativeDigest() else try simulation.get(vanilla.Projectiles).digest(), simulation.get(vanilla.Projectiles).sync.traced, try simulation.get(vanilla.ItemEntities).digest(), mobs.sync.traced, simulation.get(vanilla.ItemTick).sends.?.sync.traced, simulation.get(vanilla.Experience).sync.traced, try simulation.get(vanilla.Boats).digest(), simulation.get(vanilla.Boats).sync.traced, try simulation.get(vanilla.Tnt).digest(), simulation.get(vanilla.Tnt).sync.traced, try simulation.get(vanilla.FallingBlocks).digest(), simulation.get(vanilla.FallingBlocks).sync.traced, packets, recipients, try firstInhabited(simulation), wireDigest() });
         }
         cpus[sample] = @intCast(std.Io.Clock.now(.cpu_thread, io).nanoseconds - cpu);
@@ -1200,13 +1393,14 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     std.mem.sort(u64, walls, {}, std.sort.asc(u64));
     const ticks = options.ticks * options.samples;
     const tick_ns = tick_time / ticks;
-    try writer.print("{s: <10} {d: >7} {d: >7} {d: >11.2} {d: >11.2} {d: >11.2} {d: >10.2} {d: >12.2}\n", .{ @tagName(mode), count, maximum, @as(f64, @floatFromInt(cpus[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(walls[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(tick_ns)) / 1000, @as(f64, @floatFromInt(packets)) / @as(f64, @floatFromInt(ticks)), @as(f64, @floatFromInt(recipients)) / @as(f64, @floatFromInt(ticks)) });
+    try writer.print("{s: <10} {d: >7} {d: >7} {d: >11.2} {d: >11.2} {d: >11.2} {d: >10.2} {d: >12.2}\n", .{ @tagName(mode), count, @max(32, count), @as(f64, @floatFromInt(cpus[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(walls[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(tick_ns)) / 1000, @as(f64, @floatFromInt(packets)) / @as(f64, @floatFromInt(ticks)), @as(f64, @floatFromInt(recipients)) / @as(f64, @floatFromInt(ticks)) });
     try writer.print("  process_cpu={d:.2}us/tick (every thread)\n", .{@as(f64, @floatFromInt(process_cpus)) / @as(f64, @floatFromInt(ticks)) / 1000});
     try writer.print("  max_tick={d:.2}us\n", .{@as(f64, @floatFromInt(max_tick)) / 1000});
     if (options.tnt + options.tnt_cube + options.tnt_stack + box_count > 0) try writer.print("  tnt primed={d} explosions={d} arrows_pushed={d} arrows_on_tnt={d}\n", .{ simulation.get(vanilla.Tnt).count(), simulation.get(vanilla.Explosions).explosions, simulation.get(vanilla.Projectiles).pushed, simulation.get(vanilla.Tnt).struck });
     if (options.boats > 0) try writer.print("  boats now={d}\n", .{simulation.get(vanilla.Boats).count()});
     if (options.sand + options.sand_slab > 0) try writer.print("  falling now={d} peak={d}\n", .{ simulation.get(vanilla.FallingBlocks).count(), falling_peak });
     try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
+    if (options.durable) try durable.print(allocator, writer, options.keeper);
     var resting: usize = 0;
     var ticked: usize = 0;
     for (0..mobs.active.count) |active_at| {
@@ -1259,6 +1453,223 @@ var measuring = false;
 const boss_bar_id: ?u8 = if (protocols.implementations[0].protocol_number == 772) 9 else null;
 
 /// A packet's id, its first varint: 255 for one too short to have it.
+/// The fuzz runner's scene: one player walking through terrain streamed far around before it
+/// starts, a second coming and going. The sweep's is small, so a restart at every tick of it is
+/// quick.
+fn fuzzScene(options: Options) Options {
+    var scene = options;
+    scene.players = 1;
+    scene.mode = .one_moving;
+    scene.stream = true;
+    scene.samples = 1;
+    scene.durable = true;
+    switch (options.fuzz_mode) {
+        .replay, .restarts => {
+            scene.view_distance = 20;
+            scene.simulation_distance = 7;
+            scene.warm = 800;
+        },
+        .sweep => {
+            scene.view_distance = 8;
+            scene.simulation_distance = 7;
+            scene.warm = 60;
+        },
+    }
+    return scene;
+}
+
+/// Where a fuzz run keeps its world, made empty.
+fn fuzzWorld(allocator: std.mem.Allocator, io: std.Io, seed: u64, which: []const u8) ![]u8 {
+    const directory = try std.fmt.allocPrint(allocator, ".zig-cache/tick-bench/{d}-fuzz-{d}-{s}", .{ std.os.linux.getpid(), seed, which });
+    defer allocator.free(directory);
+    std.Io.Dir.cwd().deleteTree(io, directory) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, directory);
+    return std.fmt.allocPrint(allocator, "{s}/world", .{directory});
+}
+
+fn removeWorld(io: std.Io, path: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(io, std.fs.path.dirname(path).?) catch {};
+}
+
+/// The events before a tick and the tick itself, as both the straight run and its replays meet
+/// them: live, the tick's input comes from the connections and is recorded; replayed, from the
+/// record, and the second player's comings and goings are in it.
+const guest_name: [16]u8 = .{'q'} ++ @as([15]u8, @splat(0));
+
+fn fuzzTick(server: *Server, fuzz: *?Fuzz, straight: *fuzzing_module.Run, scene: Options, index: usize, counters: *[3]u64) !void {
+    const simulation = server.simulation;
+    const tick = index + 1;
+    if (index == scene.warm) fuzz.* = try Fuzz.init(simulation, straight.seed);
+    if (fuzz.*) |*events| {
+        const world = try simulation.get(Players).spawnWorld();
+        try events.step(simulation, world, tick, straight, !server.service.occupied[1].load(.acquire));
+        const player = simulation.get(Players).records[0];
+        const packet = try Protocol.play.toServer.write(&server.buffers[index % 2][0]).move_player_pos_rot();
+        const x = try packet.x(events.playerX());
+        const y = try x.y(player.position.y);
+        const z = try y.z(player.position.z);
+        const yaw = try z.yRot(0);
+        const pitch = try yaw.xRot(0);
+        server.payloads[index % 2][0][0] = (try pitch.value(.{ .onGround = true, .horizontalCollision = false })).finish();
+        if (replaying == null) if (events.presence) |presence| {
+            const handle: sessions.Handle = .{ .index = 1, .generation = events.generation };
+            // No connection comes in for the guest: its slot is taken here, as accepting it would.
+            if (presence == .join) server.service.occupied[1].store(true, .release);
+            const event: sessions.Event = switch (presence) {
+                .join => .{ .joined = .{ .handle = handle, .protocol = protocols.implementations[0].protocol_number, .uuid = 2, .name = guest_name, .name_len = 1 } },
+                .leave => .{ .left = handle },
+            };
+            if (!server.service.push(event)) return error.BenchmarkInputFull;
+        };
+    }
+    try advance(simulation, server.service, server.handles[0..1], server.payloads[index % 2], .one_moving, &counters[0], &counters[1], &counters[2]);
+}
+
+/// Why a restart after this tick is hard: something is under way across it.
+fn hardReason(server: *Server, fuzz: ?Fuzz) ?fuzzing_module.Why {
+    const simulation = server.simulation;
+    if (fuzz) |events| if (events.presence) |presence| return switch (presence) {
+        .join => .join,
+        .leave => .leave,
+    };
+    if (simulation.inputs.next_count > 0) return .releases;
+    if (simulation.get(vanilla.Tnt).count() > 0) return .fuses;
+    const blocks = simulation.get(vanilla.WorldBlocks);
+    if (blocks.asked_count > 0) return .asks;
+    const domains = &blocks.deps.domains.simulation;
+    if (domains.started(.readable).len + domains.stopped(.readable).len > 0) return .columns;
+    return null;
+}
+
+/// A seed's straight run: every tick recorded, its digest kept, and a checkpoint after each tick a
+/// trial will restart from.
+fn fuzzStraight(allocator: std.mem.Allocator, io: std.Io, scene: Options, straight: *fuzzing_module.Run, writer: *std.Io.Writer) !void {
+    const path = try fuzzWorld(allocator, io, straight.seed, "straight");
+    defer allocator.free(path);
+    defer removeWorld(io, path);
+    var server: Server = undefined;
+    try server.open(allocator, io, scene, 1, .one_moving, path, .fresh, true);
+    defer server.close();
+    recording = straight;
+    defer recording = null;
+    const total = scene.warm + scene.ticks;
+    // Restarts at random ticks, drawn apart from the events so those are the same with or without.
+    var planner: std.Random.DefaultPrng = .init(straight.seed ^ 0x5eed_7e57_a11);
+    const r = planner.random();
+    var planned: [4]u64 = undefined;
+    for (&planned) |*tick| tick.* = 1 + r.uintLessThan(u64, total - 1);
+    var taken: [@typeInfo(fuzzing_module.Why).@"enum".field_names.len]usize = @splat(0);
+    var durable: Durable = .{};
+    defer durable.deinit(allocator);
+    var fuzz: ?Fuzz = null;
+    var counters: [3]u64 = @splat(0);
+    for (0..total) |index| {
+        const tick: u64 = index + 1;
+        try fuzzTick(&server, &fuzz, straight, scene, index, &counters);
+        if (index == scene.warm) durable.begin(&server) else if (index > scene.warm) try durable.sample(allocator, &server);
+        const simulation = server.simulation;
+        const why: ?fuzzing_module.Why = why: {
+            if (simulation.inputs.checkpoint) break :why .requested;
+            if (tick == total) break :why null;
+            if (scene.fuzz_mode == .replay) break :why null;
+            if (scene.fuzz_mode == .sweep) break :why .sweep;
+            if (tick == 1) break :why .first;
+            if (tick == total - 1) break :why .last;
+            if (std.mem.indexOfScalar(u64, &planned, tick) != null) break :why .random;
+            // Two of each hard kind at the most, spread out.
+            const hard = hardReason(&server, fuzz) orelse break :why null;
+            if (taken[@intFromEnum(hard)] < 2 and fuzzing_module.chance(r, 20)) break :why hard;
+            break :why null;
+        };
+        if (why) |reason| {
+            if (!simulation.inputs.checkpoint) {
+                try simulation.checkpointNow();
+                straight.amendInputs(simulation.inputs.record());
+            }
+            taken[@intFromEnum(reason)] += 1;
+            try straight.checkpointed(tick, reason);
+        }
+        try straight.record(simulation);
+    }
+    if (scene.durable) try durable.print(allocator, writer, false);
+}
+
+/// Replays a straight run from its records, restarting from the store after each tick named, and
+/// holds every tick to the straight run's. Whether all agreed.
+fn fuzzTrial(allocator: std.mem.Allocator, io: std.Io, scene: Options, straight: *fuzzing_module.Run, restarts: []const u64, writer: *std.Io.Writer) !bool {
+    const path = try fuzzWorld(allocator, io, straight.seed, "trial");
+    defer allocator.free(path);
+    defer removeWorld(io, path);
+    var server: Server = undefined;
+    try server.open(allocator, io, scene, 1, .one_moving, path, .fresh, true);
+    var open = true;
+    defer if (open) server.close();
+    replaying = straight;
+    defer replaying = null;
+    straight.replayed = 0;
+    var fuzz: ?Fuzz = null;
+    var counters: [3]u64 = @splat(0);
+    var next: usize = 0;
+    std.log.info("trial seed={d} restarts={any}", .{ straight.seed, restarts });
+    for (0..straight.inputs.items.len) |index| {
+        const tick: u64 = index + 1;
+        fuzzTick(&server, &fuzz, straight, scene, index, &counters) catch |err| {
+            std.log.err("trial seed={d} tick={d} after restarts {any}: {t}", .{ straight.seed, tick, restarts[0..next], err });
+            return err;
+        };
+        if (!try straight.agrees(server.simulation, tick, restarts[0..next], writer)) return false;
+        if (next < restarts.len and restarts[next] == tick) {
+            open = false;
+            server.crash();
+            try server.open(allocator, io, scene, 1, .one_moving, path, .restart, true);
+            open = true;
+            next += 1;
+        }
+    }
+    if (straight.replayed != straight.inputs.items.len) return error.ReplayLeftTicks;
+    return true;
+}
+
+/// Each seed's straight run, then its trials: a restart from each checkpoint alone, then from all
+/// of them in turn. Whether every trial agreed with its straight run.
+fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, seed: u64, writer: *std.Io.Writer) !bool {
+    const scene = fuzzScene(options);
+    var straight: fuzzing_module.Run = .{ .allocator = allocator, .seed = seed };
+    defer straight.deinit();
+    const started = std.Io.Clock.now(.awake, io).nanoseconds;
+    try fuzzStraight(allocator, io, scene, &straight, writer);
+    var agreed = true;
+    var trials: usize = 0;
+    var restarts: usize = 0;
+    if (scene.fuzz_mode == .replay) {
+        trials += 1;
+        if (!try fuzzTrial(allocator, io, scene, &straight, &.{}, writer)) agreed = false;
+    }
+    if (scene.fuzz_mode != .replay) {
+        for (straight.checkpoints.items) |checkpoint| {
+            trials += 1;
+            restarts += 1;
+            if (!try fuzzTrial(allocator, io, scene, &straight, &.{checkpoint.tick}, writer)) {
+                agreed = false;
+                break;
+            }
+            try writer.flush();
+        }
+    }
+    if (agreed and scene.fuzz_mode == .restarts and straight.checkpoints.items.len > 1) {
+        const every = try allocator.alloc(u64, straight.checkpoints.items.len);
+        defer allocator.free(every);
+        for (every, straight.checkpoints.items) |*tick, checkpoint| tick.* = checkpoint.tick;
+        trials += 1;
+        restarts += every.len;
+        if (!try fuzzTrial(allocator, io, scene, &straight, every, writer)) agreed = false;
+    }
+    const seconds = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - started)) / std.time.ns_per_s;
+    try writer.print("fuzz seed={d} mode={s}: {d} ticks, {d} trials, {d} restarts, {s} on {d} parts, {d:.1} s\n", .{ seed, @tagName(scene.fuzz_mode), straight.inputs.items.len, trials, restarts, if (agreed) "every one agrees" else "PARTED", straight.count, seconds });
+    try writer.flush();
+    return agreed;
+}
+
 fn packetId(bytes: []const u8) u8 {
     var at: usize = 0;
     const id = varint(bytes, &at) orelse return 255;
@@ -1424,6 +1835,14 @@ pub fn main(init: std.process.Init) !void {
             const dash = std.mem.indexOfScalar(u8, seeds, '-');
             const first = try std.fmt.parseInt(u64, seeds[0 .. dash orelse seeds.len], 10);
             options.fuzz = .{ first, if (dash) |at| try std.fmt.parseInt(u64, seeds[at + 1 ..], 10) else first };
+        } else if (std.mem.startsWith(u8, argument, "--fuzz-mode=")) {
+            options.fuzz_mode = std.meta.stringToEnum(fuzzing_module.Mode, argument[12..]) orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, argument, "--keeper")) {
+            options.keeper = true;
+        } else if (std.mem.eql(u8, argument, "--durable")) {
+            options.durable = true;
+        } else if (std.mem.startsWith(u8, argument, "--autosave=")) {
+            options.autosave = try std.fmt.parseInt(u32, argument[11..], 10);
         } else if (std.mem.startsWith(u8, argument, "--edit-flood=")) {
             options.edit_flood = try std.fmt.parseInt(usize, argument[13..], 10);
         } else if (std.mem.startsWith(u8, argument, "--orbs=")) {
@@ -1516,36 +1935,10 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("the fuzz runner checks every still path against its full tick and every checkpoint against the tick digest: build with -Dverify or in Debug\n", .{});
             return error.SimulationUnchecked;
         }
-        // A scene of its own: the player walks, through terrain streamed far around before it starts.
-        var scene = options;
-        scene.players = 1;
-        scene.mode = .one_moving;
-        scene.view_distance = 20;
-        scene.simulation_distance = 7;
-        scene.warm = 800;
-        scene.stream = true;
-        scene.samples = 1;
-        var quiet_buffer: [256]u8 = undefined;
-        var quiet: std.Io.Writer.Discarding = .init(&quiet_buffer);
         var parted = false;
         var seed = seeds[0];
         while (seed <= seeds[1]) : (seed += 1) {
-            var first: fuzzing_module.Run = .{ .allocator = std.heap.page_allocator, .seed = seed };
-            defer first.deinit();
-            var second: fuzzing_module.Run = .{ .allocator = std.heap.page_allocator, .seed = seed };
-            defer second.deinit();
-            // The first run records what reached each tick, as the terrain thread brought it when it
-            // did. The second, from the same world, replays every tick from those records.
-            recording = &first;
-            try run(std.heap.page_allocator, init.io, scene, 1, .one_moving, &quiet.writer, &first);
-            recording = null;
-            replaying = &first;
-            defer replaying = null;
-            try run(std.heap.page_allocator, init.io, scene, 1, .one_moving, &quiet.writer, &second);
-            if (first.replayed != first.inputs.items.len) return error.ReplayLeftTicks;
-            replaying = null;
-            if (!try fuzzing_module.agree(&first, &second, &output.interface)) parted = true;
-            try output.interface.flush();
+            if (!try fuzzSeed(std.heap.page_allocator, init.io, options, seed, &output.interface)) parted = true;
         }
         if (parted) return error.RunsPart;
         return;
@@ -1558,7 +1951,7 @@ pub fn main(init: std.process.Init) !void {
     for (selected) |count| {
         for (std.enums.values(Mode)) |mode| {
             if (options.mode) |chosen| if (chosen != mode) continue;
-            try run(std.heap.page_allocator, init.io, options, count, mode, &output.interface, null);
+            try run(std.heap.page_allocator, init.io, options, count, mode, &output.interface);
         }
     }
     try output.interface.flush();
