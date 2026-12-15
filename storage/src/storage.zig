@@ -895,6 +895,9 @@ pub const Store = struct {
     read_pages: metrics.Counter = .{},
     checkpoint_bytes: metrics.Counter = .{},
     commits: metrics.Counter = .{},
+    /// Frames each commit made part of the WAL, a page once however often it was written since the
+    /// commit before: what of the WAL reaches the disk, as the commit syncs it.
+    wal_commit_bytes: metrics.Counter = .{},
     /// Pages the tables wrote, before the WAL has them, and files synced: what reaches the disk.
     page_write_bytes: metrics.Counter = .{},
     fsyncs: metrics.Counter = .{},
@@ -1098,6 +1101,7 @@ pub const Store = struct {
             self.read_pages = try registry.counter(.{ .namespace = "storage", .name = "read_pages", .description = "Application pages fetched through batched reads" });
             self.checkpoint_bytes = try registry.counter(.{ .namespace = "storage", .name = "checkpoint_bytes", .description = "Committed page bytes copied into the database", .unit = .bytes });
             self.commits = try registry.counter(.{ .namespace = "storage", .name = "commits", .description = "Complete simulation saves published" });
+            self.wal_commit_bytes = try registry.counter(.{ .namespace = "storage", .name = "wal_commit_bytes", .description = "Frames each commit made part of the WAL, each page once", .unit = .bytes });
             self.page_write_bytes = try registry.counter(.{ .namespace = "storage", .name = "page_write_bytes", .description = "Page bytes the tables wrote, as the WAL takes them at the next commit", .unit = .bytes });
             self.fsyncs = try registry.counter(.{ .namespace = "storage", .name = "fsyncs", .description = "Files synced while running: the WAL at each commit made durable, the database after each copy" });
             const index_pages = try registry.gauge(.{ .namespace = "storage", .name = "restored_index_pages", .description = "Page locations restored during storage initialization" });
@@ -1258,6 +1262,11 @@ pub const Store = struct {
     /// Whether nothing was ever committed to it.
     pub fn isNew(self: *const Store) bool {
         return self.saved.sequence == 0;
+    }
+    /// A space's name, as it was opened.
+    pub fn spaceName(self: *const Store, id: SpaceId) []const u8 {
+        const space = &self.metadata.spaces[@backingInt(id) - 1];
+        return space.name[0..space.length];
     }
     /// Tells this store from every other.
     pub fn storeIdentity(self: *const Store) [16]u8 {
@@ -2114,6 +2123,7 @@ pub const Store = struct {
             location.uncommitted = 0;
             location.dirty = false;
         }
+        self.wal_commit_bytes.add(self.end - self.committed_end);
         self.dirty_count = 0;
         self.saved = self.metadata;
         self.published_tick.store(self.saved.tick, .release);

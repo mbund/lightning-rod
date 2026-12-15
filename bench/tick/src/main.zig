@@ -198,6 +198,9 @@ const Options = struct {
     keeper: bool = false,
     /// Bytes each measured tick makes durable, by kind.
     durable: bool = false,
+    /// The keeper holds each row handed over to what its table stores: rows written unchanged are
+    /// counted, and each table's rows hashed at each commit. A read a row.
+    audit: bool = false,
     /// Print a digest of every projectile and the packets so far after each measured tick, for
     /// runs to be compared line by line.
     digest: bool = false,
@@ -745,46 +748,66 @@ fn flyers(simulation: *Simulation, world: u32, count: usize, forced: bool) !void
     }
 }
 
-/// A server as the bench runs one: its store in a directory, its sessions, its simulation and the
-/// threads beside it. Opened again on the same directory after a crash, it restarts from the
-/// store's last checkpoint, as a server that stopped does.
-/// What each tick wrote that a crash keeps, by kind: sampled after each tick from counters that only
-/// rise, and summed up as bytes a tick.
+/// What each tick made durable, the rows handed over against what reached the files, sampled after
+/// each tick from counters that only rise, and each table's rows over the whole run.
 const Durable = struct {
-    const Kind = enum { input_record, checkpoint_pages, page_writes, wal, database_copy, log_define, log_rows, log_commit, fsyncs };
+    const Keeper = lightning_rod.records.Keeper;
+    const Kind = enum { rows, logical, log_define, log_rows, log_commit, wal, database_copy, physical, page_writes, fsyncs, commits, empty_commits, settles };
     const kinds = @typeInfo(Kind).@"enum".field_names.len;
+    const tables_max = 256;
 
     samples: [kinds]std.ArrayList(u64) = @splat(.empty),
     last: [kinds]u64 = @splat(0),
+    /// Each table's rows and audit as counting began.
+    handed: [tables_max]Keeper.Handed = @splat(.{}),
+    audits: [tables_max]Keeper.Audit = @splat(.{}),
 
     fn totals(server: *const Server) [kinds]u64 {
         const store = &server.store;
-        const log = if (server.keeper) |keeper| keeper.log.counters else lightning_rod.records.log.Log.Counters{};
-        var now: [kinds]u64 = undefined;
-        now[@intFromEnum(Kind.input_record)] = 0;
-        now[@intFromEnum(Kind.checkpoint_pages)] = server.simulation.checkpoint_bytes.value();
-        now[@intFromEnum(Kind.page_writes)] = store.page_write_bytes.value();
-        now[@intFromEnum(Kind.wal)] = store.wal_bytes.value();
-        now[@intFromEnum(Kind.database_copy)] = store.checkpoint_bytes.value();
-        now[@intFromEnum(Kind.log_define)] = log.define.value();
-        now[@intFromEnum(Kind.log_rows)] = log.rows.value();
-        now[@intFromEnum(Kind.log_commit)] = log.commit.value();
-        now[@intFromEnum(Kind.fsyncs)] = store.fsyncs.value() + log.fsyncs.value();
+        var now: [kinds]u64 = @splat(0);
+        const keeper = server.keeper orelse {
+            now[@backingInt(Kind.wal)] = store.wal_commit_bytes.value();
+            now[@backingInt(Kind.database_copy)] = store.checkpoint_bytes.value();
+            now[@backingInt(Kind.physical)] = now[@backingInt(Kind.wal)] + now[@backingInt(Kind.database_copy)];
+            now[@backingInt(Kind.page_writes)] = store.page_write_bytes.value();
+            now[@backingInt(Kind.fsyncs)] = store.fsyncs.value();
+            return now;
+        };
+        var handed: [tables_max]Keeper.Handed = undefined;
+        var all: Keeper.Handed = .{};
+        for (keeper.handedTables(&handed)) |table| all.add(table);
+        const log = keeper.log.counters;
+        now[@backingInt(Kind.rows)] = all.rows;
+        now[@backingInt(Kind.logical)] = all.bytes;
+        now[@backingInt(Kind.log_define)] = log.define.value();
+        now[@backingInt(Kind.log_rows)] = log.rows.value();
+        now[@backingInt(Kind.log_commit)] = log.commit.value();
+        now[@backingInt(Kind.wal)] = store.wal_commit_bytes.value();
+        now[@backingInt(Kind.database_copy)] = store.checkpoint_bytes.value();
+        now[@backingInt(Kind.page_writes)] = store.page_write_bytes.value();
+        now[@backingInt(Kind.fsyncs)] = store.fsyncs.value() + log.fsyncs.value();
+        now[@backingInt(Kind.commits)] = keeper.counters.commits.value();
+        now[@backingInt(Kind.empty_commits)] = keeper.counters.empty_commits.value();
+        now[@backingInt(Kind.settles)] = keeper.counters.settles.value();
+        var physical: u64 = 0;
+        for ([_]Kind{ .log_define, .log_rows, .log_commit, .wal, .database_copy }) |kind| physical += now[@backingInt(kind)];
+        now[@backingInt(Kind.physical)] = physical;
         return now;
     }
 
     /// Where counting begins: what came before is not a tick's.
     fn begin(self: *Durable, server: *const Server) void {
         self.last = totals(server);
+        if (server.keeper) |keeper| {
+            _ = keeper.handedTables(&self.handed);
+            if (keeper.audit != null) _ = keeper.audited(&self.audits);
+        }
     }
 
-    /// After a tick ran: its input record, as it was recorded, and what every counter rose by.
+    /// After a tick ran: what every counter rose by.
     fn sample(self: *Durable, allocator: std.mem.Allocator, server: *const Server) !void {
         const now = totals(server);
-        for (&self.samples, now, self.last, 0..) |*samples, value, before, kind| {
-            const amount = if (kind == @intFromEnum(Kind.input_record)) if (server.simulation.inputs.replaying()) 0 else server.simulation.inputs.bytes_len else value - before;
-            try samples.append(allocator, amount);
-        }
+        for (&self.samples, now, self.last) |*samples, value, before| try samples.append(allocator, value - before);
         self.last = now;
     }
 
@@ -792,30 +815,62 @@ const Durable = struct {
         for (&self.samples) |*samples| samples.deinit(allocator);
     }
 
-    /// Mean, median, 99th percentile and largest a tick, of each kind and of all bytes together.
-    fn print(self: *Durable, allocator: std.mem.Allocator, writer: *std.Io.Writer, keeper: bool) !void {
+    /// Mean, median, 99th percentile and largest a tick, of each kind, write amplification, and
+    /// each table's rows, the largest writers first.
+    fn print(self: *Durable, allocator: std.mem.Allocator, writer: *std.Io.Writer, server: *const Server) !void {
         const ticks = self.samples[0].items.len;
         if (ticks == 0) return;
-        try writer.print("  durable per tick over {d} ticks{s}: kind mean p50 p99 max total\n", .{ ticks, if (keeper) "" else " (no keeper: the log kinds are not written)" });
-        const all = try allocator.alloc(u64, ticks);
-        defer allocator.free(all);
-        @memset(all, 0);
-        for (&self.samples, 0..) |*samples, kind| {
-            if (counted(@enumFromInt(kind))) for (all, samples.items) |*sum, value| {
-                sum.* += value;
-            };
-            try printRow(allocator, writer, @tagName(@as(Kind, @enumFromInt(kind))), samples.items);
+        try writer.print("  durable per tick over {d} ticks{s}: kind mean p50 p99 max total\n", .{ ticks, if (server.keeper == null) " (no keeper: rows go to pages alone)" else "" });
+        for (&self.samples, 0..) |*samples, kind| try printRow(allocator, writer, @tagName(@as(Kind, @fromBackingInt(@intCast(kind)))), samples.items);
+        const sum = struct {
+            fn of(values: []const u64) u64 {
+                var total: u64 = 0;
+                for (values) |value| total += value;
+                return total;
+            }
+        }.of;
+        const logical = sum(self.samples[@backingInt(Kind.logical)].items);
+        const physical = sum(self.samples[@backingInt(Kind.physical)].items);
+        try writer.print("    logical: keys and values handed over. physical: the log, the WAL's frames as commits of the store's pages sync them, and their copy into the database. page_writes: pages into the file cache\n", .{});
+        if (logical > 0) try writer.print("  write amplification {d:.2} (physical {d} over logical {d})\n", .{ @as(f64, @floatFromInt(physical)) / @as(f64, @floatFromInt(logical)), physical, logical });
+        const keeper = server.keeper orelse return;
+        var handed: [tables_max]Keeper.Handed = undefined;
+        const tables = keeper.handedTables(&handed);
+        var audits: [tables_max]Keeper.Audit = @splat(.{});
+        const auditing = keeper.audit != null;
+        if (auditing) _ = keeper.audited(&audits);
+        var order: [tables_max]usize = undefined;
+        for (order[0..tables.len], 0..) |*slot, index| slot.* = index;
+        const Context = struct {
+            durable: *const Durable,
+            handed: []const Keeper.Handed,
+            fn more(context: @This(), a: usize, b: usize) bool {
+                return context.handed[a].since(context.durable.handed[a]).bytes > context.handed[b].since(context.durable.handed[b]).bytes;
+            }
+        };
+        std.mem.sort(usize, order[0..tables.len], Context{ .durable = self, .handed = tables }, Context.more);
+        try writer.print("  tables by logical bytes: name rows/tick bytes/tick deletes{s} row bytes p50 p99 max\n", .{if (auditing) " unchanged_rows unchanged_bytes" else ""});
+        const per_tick = @as(f64, @floatFromInt(ticks));
+        for (order[0..tables.len]) |number| {
+            const these = tables[number].since(self.handed[number]);
+            if (these.rows == 0) continue;
+            var name_buffer: [128]u8 = undefined;
+            try writer.print("    {s: <40} {d: >9.2} {d: >10.1} {d: >7}", .{ keeper.tableName(number, &name_buffer), @as(f64, @floatFromInt(these.rows)) / per_tick, @as(f64, @floatFromInt(these.bytes)) / per_tick, these.deletes });
+            if (auditing) try writer.print(" {d: >8} {d: >10}", .{ audits[number].unchanged - self.audits[number].unchanged, audits[number].unchanged_bytes - self.audits[number].unchanged_bytes });
+            try writer.print(" {s} {s} {s}\n", .{ classAt(these, 500), classAt(these, 990), classAt(these, 1000) });
         }
-        try printRow(allocator, writer, "total", all);
-        try writer.writeAll("    total: the input record, the WAL and the log. Checkpoint pages and page writes go to the WAL, the database copy is the WAL folded in later\n");
     }
 
-    /// What the total sums: what is written once, each a file of its own.
-    fn counted(kind: Kind) bool {
-        return switch (kind) {
-            .input_record, .wal, .log_define, .log_rows, .log_commit => true,
-            .checkpoint_pages, .page_writes, .database_copy, .fsyncs => false,
-        };
+    /// The size class a row at a permille of the table's rows falls in, as its bound.
+    fn classAt(handed: Keeper.Handed, permille: u64) []const u8 {
+        const names = [Keeper.Handed.size_classes][]const u8{ "<16", "<32", "<64", "<128", "<256", "<512", "<1K", "<2K", "<4K", "<8K", "<16K", "<32K", "<64K", "<128K", "<256K", "more" };
+        const wanted = @max(1, (handed.rows * permille + 999) / 1000);
+        var seen: u64 = 0;
+        for (handed.sizes, 0..) |count, class| {
+            seen += count;
+            if (seen >= wanted) return names[class];
+        }
+        return names[names.len - 1];
     }
 
     fn printRow(allocator: std.mem.Allocator, writer: *std.Io.Writer, name: []const u8, values: []const u64) !void {
@@ -833,6 +888,9 @@ const Durable = struct {
     }
 };
 
+/// A server as the bench runs one: its store in a directory, its sessions, its simulation and the
+/// threads beside it. Opened again on the same directory after a crash, it restarts from the
+/// store's last checkpoint, as a server that stopped does.
 const Server = struct {
     io: std.Io,
     memory: lightning_rod.Memory,
@@ -874,7 +932,7 @@ const Server = struct {
         self.keeper = null;
         self.maintenance = null;
         if (options.keeper) {
-            self.keeper = try lightning_rod.records.Keeper.open(backing, io, &self.store, .{ .metrics = &self.store_metrics });
+            self.keeper = try lightning_rod.records.Keeper.open(backing, io, &self.store, .{ .metrics = &self.store_metrics, .audit = options.audit });
             self.maintenance = .{ .store = &self.store };
         }
         errdefer if (self.keeper) |keeper| keeper.close();
@@ -1400,7 +1458,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     if (options.boats > 0) try writer.print("  boats now={d}\n", .{simulation.get(vanilla.Boats).count()});
     if (options.sand + options.sand_slab > 0) try writer.print("  falling now={d} peak={d}\n", .{ simulation.get(vanilla.FallingBlocks).count(), falling_peak });
     try writer.print("  bytes={d:.1}/tick (every client, measured ticks)\n", .{@as(f64, @floatFromInt(measured_bytes)) / @as(f64, @floatFromInt(ticks))});
-    if (options.durable) try durable.print(allocator, writer, options.keeper);
+    if (options.durable) try durable.print(allocator, writer, &server);
     var resting: usize = 0;
     var ticked: usize = 0;
     for (0..mobs.active.count) |active_at| {
@@ -1463,6 +1521,10 @@ fn fuzzScene(options: Options) Options {
     scene.stream = true;
     scene.samples = 1;
     scene.durable = true;
+    // Rows through the log, each held to what its table stores, so each table's writes are counted.
+    scene.keeper = options.fuzz_mode == .replay;
+    scene.audit = scene.keeper;
+    scene.uring = scene.keeper;
     switch (options.fuzz_mode) {
         .replay, .restarts => {
             scene.view_distance = 20;
@@ -1578,7 +1640,7 @@ fn fuzzStraight(allocator: std.mem.Allocator, io: std.Io, scene: Options, straig
             if (std.mem.indexOfScalar(u64, &planned, tick) != null) break :why .random;
             // Two of each hard kind at the most, spread out.
             const hard = hardReason(&server, fuzz) orelse break :why null;
-            if (taken[@intFromEnum(hard)] < 2 and fuzzing_module.chance(r, 20)) break :why hard;
+            if (taken[@backingInt(hard)] < 2 and fuzzing_module.chance(r, 20)) break :why hard;
             break :why null;
         };
         if (why) |reason| {
@@ -1586,12 +1648,12 @@ fn fuzzStraight(allocator: std.mem.Allocator, io: std.Io, scene: Options, straig
                 try simulation.checkpointNow();
                 straight.amendInputs(simulation.inputs.record());
             }
-            taken[@intFromEnum(reason)] += 1;
+            taken[@backingInt(reason)] += 1;
             try straight.checkpointed(tick, reason);
         }
         try straight.record(simulation);
     }
-    if (scene.durable) try durable.print(allocator, writer, false);
+    if (scene.durable) try durable.print(allocator, writer, &server);
 }
 
 /// Replays a straight run from its records, restarting from the store after each tick named, and
@@ -1841,6 +1903,8 @@ pub fn main(init: std.process.Init) !void {
             options.keeper = true;
         } else if (std.mem.eql(u8, argument, "--durable")) {
             options.durable = true;
+        } else if (std.mem.eql(u8, argument, "--audit")) {
+            options.audit = true;
         } else if (std.mem.startsWith(u8, argument, "--autosave=")) {
             options.autosave = try std.fmt.parseInt(u32, argument[11..], 10);
         } else if (std.mem.startsWith(u8, argument, "--edit-flood=")) {

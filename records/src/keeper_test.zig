@@ -332,3 +332,61 @@ test "a log is left out once another program committed to the store it continues
         try expectHolds(&stopped.tables, &model);
     }
 }
+
+test "auditing counts the rows handed over unchanged and hashes each table as a scan of it does" {
+    const io = testing.io;
+    var temporary = testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fs.path.join(allocator, &.{ buffer[0..try temporary.dir.realPath(io, &buffer)], "world" });
+    var store = try storage.Store.init(allocator, io, .{ .path = path });
+    defer store.deinit();
+    const resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 1 });
+    defer resources.deinit();
+    const table = records.Table.init(try store.openSpace("first"), resources);
+    // Rows there before the keeper starts are part of the table's hash all the same.
+    try table.put("before", "kept");
+    const keeper = try Keeper.open(allocator, io, &store, .{ .ring_bytes = 1024 * 1024, .audit = true });
+    defer keeper.close();
+    try keeper.start();
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    var unchanged: u64 = 0;
+    var values: [16]?u8 = @splat(null);
+    for (1..40) |tick| {
+        var key_bytes: [8][1]u8 = undefined;
+        var bytes: [8][1]u8 = undefined;
+        var writes: [8]records.Write = undefined;
+        for (&writes, &key_bytes, &bytes) |*row, *key, *value| {
+            const number = random.uintLessThan(u8, values.len);
+            key.* = .{number};
+            const next: ?u8 = if (random.uintLessThan(u8, 4) == 0) null else random.uintLessThan(u8, 3);
+            if (std.meta.eql(values[number], next)) unchanged += 1;
+            values[number] = next;
+            value.* = .{next orelse 0};
+            row.* = .{ .key = key, .value = if (next == null) null else value };
+        }
+        try table.putBatch(&writes);
+        try store.waitDurable(try store.commit(tick));
+        var audits: [4]Keeper.Audit = undefined;
+        const seen = keeper.audited(&audits);
+        try testing.expectEqual(@as(u64, tick), seen.tick);
+        try testing.expectEqual(unchanged, seen.tables[0].unchanged);
+        var expected: u64 = Keeper.rowHash("before", "kept");
+        for (values, 0..) |value, number| if (value) |held| {
+            expected +%= Keeper.rowHash(&.{@intCast(number)}, &.{held});
+        };
+        try testing.expectEqual(expected, seen.tables[0].rows_hash);
+    }
+    var handed: [4]Keeper.Handed = undefined;
+    const tables = keeper.handedTables(&handed);
+    try testing.expectEqual(@as(u64, 39 * 8), tables[0].rows);
+    keeper.stop();
+    try keeper.check();
+    var value: [16]u8 = undefined;
+    var audits: [4]Keeper.Audit = undefined;
+    try testing.expectEqual(keeper.audited(&audits).tables[0].rows_hash, try Keeper.tableHash(table, &value));
+}

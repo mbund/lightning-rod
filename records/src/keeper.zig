@@ -30,6 +30,84 @@ pub const Keeper = struct {
         buffer_bytes: usize = log_module.default_buffer_bytes,
         /// Where the log counts what it writes, by kind.
         metrics: ?*metrics.Registry = null,
+        /// Each row is held to what its table stores before it goes in: rows handed over unchanged
+        /// are counted, and every table's rows are hashed as they stand at each commit. A read a
+        /// row, for benches and the fuzzer.
+        audit: bool = false,
+    };
+
+    /// What one table was handed, counted as it is handed over: the logical bytes, keys and
+    /// values, against which what reaches the disk is held.
+    pub const Handed = struct {
+        /// Rows by size, key and value: under 16 bytes, then each power of two, the last holding
+        /// every larger one.
+        pub const size_classes = 16;
+        rows: u64 = 0,
+        deletes: u64 = 0,
+        bytes: u64 = 0,
+        sizes: [size_classes]u64 = @splat(0),
+
+        pub fn sizeClass(bytes: usize) usize {
+            if (bytes < 16) return 0;
+            return @min(size_classes - 1, std.math.log2_int(usize, bytes) - 3);
+        }
+
+        pub fn add(self: *Handed, other: Handed) void {
+            self.rows += other.rows;
+            self.deletes += other.deletes;
+            self.bytes += other.bytes;
+            for (&self.sizes, other.sizes) |*mine, theirs| mine.* += theirs;
+        }
+
+        pub fn since(self: Handed, before: Handed) Handed {
+            var result: Handed = .{ .rows = self.rows - before.rows, .deletes = self.deletes - before.deletes, .bytes = self.bytes - before.bytes };
+            for (&result.sizes, self.sizes, before.sizes) |*left, now, then| left.* = now - then;
+            return result;
+        }
+    };
+
+    /// What auditing found of one table, as of the last commit: rows handed over that changed
+    /// nothing, and every row it holds hashed, each with its key, summed so no order counts.
+    pub const Audit = struct {
+        unchanged: u64 = 0,
+        unchanged_bytes: u64 = 0,
+        rows_hash: u64 = 0,
+        begun: bool = false,
+    };
+
+    /// A row's part of its table's hash.
+    pub fn rowHash(key: []const u8, value: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(&.{@as(u8, @intCast(key.len))});
+        hasher.update(key);
+        hasher.update(value);
+        return hasher.final();
+    }
+
+    /// The largest value auditing reads back: past it a row is not audited but fails.
+    pub const audit_value_max = 16 * 1024 * 1024;
+
+    /// Every row a table holds, hashed as `Audit.rows_hash` sums them. Reads through the table's
+    /// keeper if one runs. `buffer` holds a value at a time.
+    pub fn tableHash(table: Table, buffer: []u8) storage.Error!u64 {
+        var after: [table_module.maximum_key]u8 = undefined;
+        var key: [table_module.maximum_key]u8 = undefined;
+        var cursor: table_module.ScanCursor = .{ .after = &after };
+        var sum: u64 = 0;
+        while (true) {
+            var entry: [1]table_module.ScanEntry = .{.{ .key = &key, .value = buffer }};
+            const result = try table.scan(&cursor, &entry);
+            if (result.count == 1) sum +%= rowHash(key[0..entry[0].key_len], buffer[0..entry[0].value_len]);
+            if (!result.more) return sum;
+        }
+    }
+
+    /// What the keeper counts of its commits.
+    pub const Counters = struct {
+        /// Commits, those with no rows in them, and the store's commits of its pages.
+        commits: metrics.Counter = .{},
+        empty_commits: metrics.Counter = .{},
+        settles: metrics.Counter = .{},
     };
 
     const space_name = "lightning_rod:log";
@@ -119,6 +197,23 @@ pub const Keeper = struct {
     sync_ring: linux.IoUring = undefined,
     scratch: [apply_max]table_module.Write = undefined,
 
+    counters: Counters = .{},
+    /// Rows went in since the last commit, as the keeper applied them.
+    rows_in_commit: bool = false,
+    /// Each table's rows as handed over, under `producing`.
+    handed: [tables_max]Handed = @splat(.{}),
+    /// Auditing: the keeper's own count, and what it was at the last commit, under `audit_mutex`.
+    audit: ?*AuditState = null,
+    audit_mutex: std.Io.Mutex = .init,
+
+    const AuditState = struct {
+        tables: [tables_max]Audit = @splat(.{}),
+        committed: [tables_max]Audit = @splat(.{}),
+        committed_tick: u64 = 0,
+        /// A stored value, read back to be held to the row that replaces it.
+        value: []u8,
+    };
+
     /// Opens a store's log and brings the store up to the last whole commit in it. Before any
     /// table is read.
     pub fn open(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, configuration: Configuration) !*Keeper {
@@ -179,6 +274,16 @@ pub const Keeper = struct {
             .commit = try registry.counter(.{ .namespace = "keeper", .name = "commit_bytes", .description = "Commit markers logged", .unit = .bytes }),
             .fsyncs = try registry.counter(.{ .namespace = "keeper", .name = "fsyncs", .description = "Log files synced" }),
         };
+        if (configuration.metrics) |registry| self.counters = .{
+            .commits = try registry.counter(.{ .namespace = "keeper", .name = "commits", .description = "Commits logged" }),
+            .empty_commits = try registry.counter(.{ .namespace = "keeper", .name = "empty_commits", .description = "Commits logged with no rows in them" }),
+            .settles = try registry.counter(.{ .namespace = "keeper", .name = "settles", .description = "Commits of the store's own pages" }),
+        };
+        if (configuration.audit) {
+            const audit = try allocator.create(AuditState);
+            audit.* = .{ .value = try allocator.alloc(u8, audit_value_max) };
+            self.audit = audit;
+        }
         if (recovered.rows != 0) std.log.info("event=log_replayed rows={d} tick={d}", .{ recovered.rows, tick });
         return self;
     }
@@ -190,7 +295,48 @@ pub const Keeper = struct {
         self.resources.deinit();
         self.allocator.free(self.ring);
         const allocator = self.allocator;
+        if (self.audit) |audit| {
+            allocator.free(audit.value);
+            allocator.destroy(audit);
+        }
         allocator.destroy(self);
+    }
+
+    /// The tables handed rows so far, by number, with what each was handed.
+    pub fn handedTables(self: *Keeper, output: []Handed) []Handed {
+        self.producing.lockUncancelable(self.io);
+        defer self.producing.unlock(self.io);
+        const count = @min(output.len, self.tables_count);
+        @memcpy(output[0..count], self.handed[0..count]);
+        return output[0..count];
+    }
+
+    /// A table's name for printing: its space's, and where in it its root is kept if it shares one.
+    pub fn tableName(self: *Keeper, number: usize, buffer: []u8) []const u8 {
+        self.producing.lockUncancelable(self.io);
+        const table = self.tables[number];
+        self.producing.unlock(self.io);
+        const space = self.store.spaceName(table.space.id);
+        if (table.directory) |directory| return std.fmt.bufPrint(buffer, "{s}@{d}+{d}", .{ space, @backingInt(directory), table.root_offset }) catch space;
+        return space;
+    }
+
+    /// Auditing's count as of the last commit, by table number, and the tick of that commit.
+    pub fn audited(self: *Keeper, output: []Audit) struct { tables: []Audit, tick: u64 } {
+        const audit = self.audit.?;
+        self.audit_mutex.lockUncancelable(self.io);
+        defer self.audit_mutex.unlock(self.io);
+        const count = @min(output.len, self.tables_count);
+        @memcpy(output[0..count], audit.committed[0..count]);
+        return .{ .tables = output[0..count], .tick = audit.committed_tick };
+    }
+
+    /// The table a number names.
+    pub fn tableOfNumber(self: *Keeper, number: usize) Table {
+        self.producing.lockUncancelable(self.io);
+        defer self.producing.unlock(self.io);
+        assert(number < self.tables_count);
+        return self.tables[number];
     }
 
     const Replayed = struct { tick: ?u64 = null, position: u64 = 0, rows: u64 = 0 };
@@ -449,6 +595,14 @@ pub const Keeper = struct {
         defer self.producing.unlock(self.io);
         if (self.failed.load(.acquire)) return error.FailedTransaction;
         const number = try self.numberOf(table);
+        const handed = &self.handed[number];
+        for (writes) |entry| {
+            const bytes = entry.key.len + if (entry.value) |value| value.len else 0;
+            handed.rows += 1;
+            handed.deletes += @intFromBool(entry.value == null);
+            handed.bytes += bytes;
+            handed.sizes[Handed.sizeClass(bytes)] += 1;
+        }
         const largest = self.ring.len / 8;
         var begin: usize = 0;
         while (begin < writes.len) {
@@ -626,10 +780,35 @@ pub const Keeper = struct {
         var count: usize = 0;
         while (try rows.next()) |row| : (count += 1) self.scratch[count] = .{ .key = row.key, .value = row.value };
         self.since_settled += bytes.len;
+        self.rows_in_commit = true;
         try self.awaitWal();
+        if (self.audit) |audit| try auditRows(audit, rows.table, table, self.scratch[0..count]);
         try table.putBatch(self.scratch[0..count]);
         const use = self.store.walUse();
         self.wanted.store(self.since_settled >= self.store.settleBytes() or (use.halfFull() and use.uncommitted != 0), .release);
+    }
+
+    /// Each row held to what its table stores, or to the row before it of the same key, before
+    /// they go in: those equal are counted, and the table's hash moves from each old row to its new.
+    fn auditRows(audit: *AuditState, number: usize, table: Table, writes: []const table_module.Write) !void {
+        const counts = &audit.tables[number];
+        if (!counts.begun) {
+            counts.rows_hash = try tableHash(table, audit.value);
+            counts.begun = true;
+        }
+        for (writes, 0..) |write, at| {
+            const earlier: ?table_module.Write = for (0..at) |back| {
+                if (std.mem.eql(u8, writes[at - 1 - back].key, write.key)) break writes[at - 1 - back];
+            } else null;
+            const old: ?[]const u8 = if (earlier) |row| row.value else if (try table.get(write.key, audit.value)) |length| audit.value[0..length] else null;
+            const same = if (old) |was| if (write.value) |now| std.mem.eql(u8, was, now) else false else write.value == null;
+            if (same) {
+                counts.unchanged += 1;
+                counts.unchanged_bytes += write.key.len + if (write.value) |value| value.len else 0;
+            }
+            if (old) |was| counts.rows_hash -%= rowHash(write.key, was);
+            if (write.value) |now| counts.rows_hash +%= rowHash(write.key, now);
+        }
     }
 
     /// Rows go into pages the store's WAL holds until a checkpoint lets go of them, which it does
@@ -652,6 +831,15 @@ pub const Keeper = struct {
         try self.log.commit(tick);
         self.logged += 1;
         self.last_tick = tick;
+        self.counters.commits.add(1);
+        if (!self.rows_in_commit) self.counters.empty_commits.add(1);
+        self.rows_in_commit = false;
+        if (self.audit) |audit| {
+            self.audit_mutex.lockUncancelable(self.io);
+            defer self.audit_mutex.unlock(self.io);
+            audit.committed = audit.tables;
+            audit.committed_tick = tick;
+        }
         if (!self.sync_active) try self.beginSync();
         // The store commits its pages only here, between one commit and the next, and only once
         // the log has all of it synced.
@@ -698,6 +886,7 @@ pub const Keeper = struct {
         try writeControl(self.space, self.root, .{ .run = self.log.run, .position = self.log.end(), .segment = self.log.segment, .commit = nextCommit(self.store) });
         const id = try self.store.commit(self.last_tick);
         try self.store.submitSync(id);
+        self.counters.settles.add(1);
         self.since_settled = 0;
         self.settling = .{ .commit = id, .segment = self.log.segment };
     }
