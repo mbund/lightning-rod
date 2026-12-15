@@ -225,7 +225,7 @@ pub const Mobs = struct {
     effects: world_effects.Effects,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *entities.durable.Prefetch(encoded_size) = undefined,
+    column_reads: *Kept.Prefetch = undefined,
     /// Whether every kept mob was brought in at once, where nothing follows the loaded domain.
     air_state: u16,
     /// The working memory of path searches, one at a time on the simulation thread.
@@ -366,7 +366,7 @@ pub const Mobs = struct {
         // Mobs take their turns in the one tick order, as many as fill a pass's run, each species'
         // kind added as it registers.
         try deps.entities.addTicker(.init(Mobs, self, .{}, entities.Entities.run_max));
-        self.column_reads = try allocator.create(entities.durable.Prefetch(encoded_size));
+        self.column_reads = try allocator.create(Kept.Prefetch);
         try deps.entities.addColumnHolder(.init(Mobs, self, loadColumns, unloadColumns));
         if (deps.effect_commands) |effect_commands| try effect_commands.useOthers(mob_effects.commandTargets(self));
         try deps.collisions.registerRule(.of(&.{Players.entityKind()}), .{ .context = self, .pushable = playerPushable, .pickable = playerPickable, .living = playerPickable, .position = playerPosition });
@@ -2087,24 +2087,29 @@ pub const Mobs = struct {
 
     // Saving.
 
-    const encoded_size = 160;
+    /// A mob's rows: its motion and its random state, which it rolls nearly every tick, and its
+    /// identity and the rest. A change of its random state alone writes nothing: vanilla keeps
+    /// none, and after a restart the mob goes on from the one its rows last held.
+    const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = 8, .quiet = 8, .rest = rest_bytes });
+    const kin_bytes = @typeInfo(@FieldType(mob_state.Kin, "bytes")).array.len;
+    const rest_bytes = 85 + kin_bytes;
 
-    /// A mob's record as read back, before its species is found by its entity type.
+    /// A mob's rows as read back, before its species is found by its entity type.
     const Saved = struct { state: MobState, entity_type: u32 };
 
-    /// The record format written, its first byte. The second is 0.
-    const record_version = 3;
+    /// The rest row's format, its first byte. The second is 0.
+    const record_version = 4;
 
-    fn encode(mob: *const MobState, entity_type: u32) [encoded_size]u8 {
-        var bytes: [encoded_size]u8 = @splat(0);
-        var writer = std.Io.Writer.fixed(&bytes);
+    fn encode(mob: *const MobState, entity_type: u32) Kept.Record {
+        var record: Kept.Record = undefined;
+        const motion: entities.durable.Motion = .{ .position = mob.motion.position, .velocity = mob.motion.velocity, .yaw = mob.motion.yaw, .pitch = mob.motion.pitch };
+        record.motion[0..entities.durable.Motion.bytes].* = motion.encode();
+        std.mem.writeInt(u64, record.motion[entities.durable.Motion.bytes..][0..8], mob.idle.random.state(), .little);
+        var writer = std.Io.Writer.fixed(&record.rest);
         writer.writeByte(record_version) catch unreachable;
         writer.writeByte(0) catch unreachable;
         writer.writeInt(u128, mob.entity.uuid, .little) catch unreachable;
         writer.writeInt(u32, mob.motion.world, .little) catch unreachable;
-        for (mob.motion.position ++ mob.motion.velocity) |value| writer.writeInt(u64, @bitCast(value), .little) catch unreachable;
-        writer.writeInt(u32, @bitCast(mob.motion.yaw), .little) catch unreachable;
-        writer.writeInt(u32, @bitCast(mob.motion.pitch), .little) catch unreachable;
         writer.writeInt(u64, @bitCast(mob.motion.fall_distance), .little) catch unreachable;
         writer.writeInt(i16, @intCast(std.math.clamp(mob.entity.fire_ticks, std.math.minInt(i16), std.math.maxInt(i16))), .little) catch unreachable;
         writer.writeInt(i16, @intCast(std.math.clamp(mob.living.air_supply, std.math.minInt(i16), std.math.maxInt(i16))), .little) catch unreachable;
@@ -2119,28 +2124,25 @@ pub const Mobs = struct {
         writer.writeInt(u128, breeding.love_cause orelse 0, .little) catch unreachable;
         writer.writeByte(@as(u8, @intFromBool(breeding.love_cause != null)) | @as(u8, @intFromBool(mob.control.persistence_required)) << 1 | @as(u8, @intFromBool(mob.control.left_handed)) << 2 | @as(u8, @intFromBool(mob.control.no_ai)) << 3 | @as(u8, @intFromBool(mob.rare.effects != null)) << 4) catch unreachable;
         writer.writeInt(u64, @bitCast(mob.living.follow_range_bonus), .little) catch unreachable;
-        writer.writeByte(mob.kin.bytes[0]) catch unreachable;
-        writer.writeInt(u64, mob.idle.random.state(), .little) catch unreachable;
-        writer.writeAll(mob.kin.bytes[1..]) catch unreachable;
+        writer.writeAll(&mob.kin.bytes) catch unreachable;
         writer.writeInt(u16, @intCast(entity_type), .little) catch unreachable;
-        // From version 3, what it holds and whether it picks things up, and what surely drops:
-        // the stacks themselves lie in the inventories.
+        // What it holds and whether it picks things up, and what surely drops: the stacks
+        // themselves lie in the inventories.
         writer.writeByte(@as(u8, mob.gear.held()) | @as(u8, @intFromBool(mob.gear.can_pick_up_loot)) << 6) catch unreachable;
         writer.writeByte(mob.gear.guaranteed) catch unreachable;
         writer.writeByte(mob.gear.never_drops) catch unreachable;
-        return bytes;
+        assert(writer.end == rest_bytes);
+        return record;
     }
 
-    fn decode(entity: u64, bytes: []const u8) !Saved {
-        if (bytes.len != encoded_size or bytes[0] != record_version) return error.CorruptMob;
-        var reader = std.Io.Reader.fixed(bytes[1..]);
+    fn decode(entity: u64, record: *const Kept.Record) !Saved {
+        const motion = entities.durable.Motion.decode(record.motion[0..entities.durable.Motion.bytes]) catch return error.CorruptMob;
+        const random_state = std.mem.readInt(u64, record.motion[entities.durable.Motion.bytes..][0..8], .little);
+        if (record.rest[0] != record_version) return error.CorruptMob;
+        var reader = std.Io.Reader.fixed(record.rest[1..]);
         if (try reader.takeByte() != 0) return error.CorruptMob;
         const uuid = try reader.takeInt(u128, .little);
         const world = try reader.takeInt(u32, .little);
-        var vectors: [6]f64 = undefined;
-        for (&vectors) |*value| value.* = @bitCast(try reader.takeInt(u64, .little));
-        const yaw: f32 = @bitCast(try reader.takeInt(u32, .little));
-        const pitch: f32 = @bitCast(try reader.takeInt(u32, .little));
         const fall_distance: f64 = @bitCast(try reader.takeInt(u64, .little));
         const fire_ticks = try reader.takeInt(i16, .little);
         const air_supply = try reader.takeInt(i16, .little);
@@ -2155,18 +2157,17 @@ pub const Mobs = struct {
         const flags = try reader.takeByte();
         const follow_range_bonus: f64 = @bitCast(try reader.takeInt(u64, .little));
         var kin: mob_state.Kin = .{};
-        kin.bytes[0] = try reader.takeByte();
-        const random_state = try reader.takeInt(u64, .little);
-        try reader.readSliceAll(kin.bytes[1..]);
+        try reader.readSliceAll(&kin.bytes);
         const stored_type = try reader.takeInt(u16, .little);
         const held = try reader.takeByte();
         const guaranteed = try reader.takeByte();
         const never_drops = try reader.takeByte();
         if (held >> 7 != 0 or guaranteed >> 6 != 0 or never_drops >> 6 != 0) return error.CorruptMob;
         const entity_type: u32 = stored_type;
-        for (vectors) |value| if (!std.math.isFinite(value)) return error.CorruptMob;
-        if (!std.math.isFinite(yaw) or !std.math.isFinite(pitch) or !std.math.isFinite(health) or on_ground > 1) return error.CorruptMob;
-        const position: [3]f64 = vectors[0..3].*;
+        if (!std.math.isFinite(fall_distance) or !std.math.isFinite(health) or on_ground > 1) return error.CorruptMob;
+        const yaw = motion.yaw;
+        const pitch = motion.pitch;
+        const position = motion.position;
         return .{
             .entity_type = entity_type,
             .state = .{
@@ -2187,7 +2188,7 @@ pub const Mobs = struct {
                     .world = world,
                     .position = position,
                     .old_position = position,
-                    .velocity = vectors[3..6].*,
+                    .velocity = motion.velocity,
                     .yaw = yaw,
                     .pitch = pitch,
                     .old_yaw = yaw,
@@ -2221,8 +2222,8 @@ pub const Mobs = struct {
     }
 
     /// A record read back as a mob of its species, which must be registered.
-    fn restore(self: *Mobs, entity: u64, bytes: []const u8) !MobState {
-        const saved = try decode(entity, bytes);
+    fn restore(self: *Mobs, entity: u64, record: *const Kept.Record) !MobState {
+        const saved = try decode(entity, record);
         var state = saved.state;
         state.entity.species = self.speciesOfType(saved.entity_type) orelse return error.UnknownSpecies;
         if (state.rare.effects != null) state.rare.effects = try self.loadEffects(state.entity.uuid);
@@ -2248,43 +2249,22 @@ pub const Mobs = struct {
     /// scan: written as their column leaves memory and at checkpoints, read as it comes back.
     const record_prefix = 3;
 
-    /// Where a mob's record lies in the store, once it has been saved, and what it said there
-    /// but for its random state.
-    const Stored = struct { column: entities.Column = .{ .world = 0, .x = 0, .z = 0 }, kept: bool = false, said: u64 = 0, effects_kept: bool = false };
-
-    /// Where a record's random state lies. A mob rolls it nearly every tick, so a change of it
-    /// alone writes nothing: vanilla keeps none, and after a restart the mob goes on from the one
-    /// its last record held.
-    const random_bytes = .{ 137, 145 };
-
-    fn said(bytes: *const [encoded_size]u8) u64 {
-        var hash = std.hash.Wyhash.init(0);
-        hash.update(bytes[0..random_bytes[0]]);
-        hash.update(bytes[random_bytes[1]..]);
-        return hash.final();
-    }
-
     /// A column came into memory: its mobs come back from the store. One whose column left a
     /// moment ago and is still going stays; a record left behind by a mob since gone elsewhere is
     /// passed over.
     fn loadColumns(self: *Mobs, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, record_prefix, columns, Mobs, self, loadColumn);
+        try self.column_reads.load(self.table, columns, Mobs, self, loadColumn);
     }
 
     fn unloadColumns(self: *Mobs, columns: []const entities.Column) anyerror!void {
         for (columns) |column| try self.unloadColumn(column);
     }
 
-    fn loadColumn(self: *Mobs, column: entities.Column, reader: *entities.durable.Prefetch(encoded_size).Reader) anyerror!void {
-        var rows: [16]entities.durable.ColumnReader(encoded_size).Row = undefined;
-        while (true) {
-            const found = try reader.next(&rows);
-            if (found.len == 0) return;
-            for (found) |row| try self.loadRow(column, row.id, row.value);
-        }
+    fn loadColumn(self: *Mobs, column: entities.Column, reader: *Kept.Reader) anyerror!void {
+        while (try reader.next()) |found| try self.loadRow(column, found.id, found.record);
     }
 
-    fn loadRow(self: *Mobs, column: entities.Column, entity: u64, value: []const u8) !void {
+    fn loadRow(self: *Mobs, column: entities.Column, entity: u64, record: *const Kept.Record) !void {
         if (self.slotOf(entity)) |index| {
             const mob = try self.inSlot(index);
             if (!mob.entity.unloaded) return;
@@ -2295,11 +2275,12 @@ pub const Mobs = struct {
             try self.locate(index);
             return;
         }
-        const restored = try self.restore(entity, value);
+        const restored = try self.restore(entity, record);
         if (self.deps.worlds.get(restored.motion.world) == null) return error.CorruptMob;
         _ = try self.insert(restored);
-        const record: *const [encoded_size]u8 = value[0..encoded_size];
-        self.trackingOf(self.slotOf(entity).?).stored = .{ .column = column, .kept = true, .said = said(record), .effects_kept = restored.rare.effects != null };
+        const slot = self.slotOf(entity).?;
+        self.deps.entities.stored(slot).* = Kept.said(record, column);
+        self.trackingOf(slot).effects_kept = restored.rare.effects != null;
     }
 
     /// A column left memory: its mobs are saved under it and go, told to their viewers as gone
@@ -2316,34 +2297,27 @@ pub const Mobs = struct {
                 count += 1;
             }
             if (count == 0) return;
-            var batch: entities.durable.Batch(encoded_size) = .{ .table = self.table };
+            var writer: Kept.Writer = .init(self.table);
             for (leaving[0..count]) |entity| {
                 const index = self.slotOf(entity) orelse return error.CorruptMob;
                 const mob = try self.inSlot(index);
                 self.trackingOf(index).idling = false;
                 var state = mob.state();
-                try self.save(&batch, index, &state);
+                try self.save(&writer, index, &state);
                 mob.entity.unloaded = true;
                 mob.entity.removed = true;
                 self.sync.mark(index);
                 try self.locate(index);
             }
-            try batch.flush();
+            try writer.flush();
         }
     }
 
-    /// A mob's record put under the column it stands in, the one it left behind removed.
-    fn save(self: *Mobs, batch: *entities.durable.Batch(encoded_size), index: u32, state: *const MobState) !void {
+    /// A mob's rows put under the column it stands in, the ones it left behind removed.
+    fn save(self: *Mobs, writer: *Kept.Writer, index: u32, state: *const MobState) !void {
         try self.saveEffects(index, state);
         const here = entities.space.columnOf(state.motion.world, state.motion.position);
-        const stored = &self.trackingOf(index).stored;
-        const record = encode(state, self.traits(state.entity.species).entity_type);
-        const now = said(&record);
-        // Written already: only its random state moved on.
-        if (stored.kept and std.meta.eql(stored.column, here) and stored.said == now) return;
-        if (stored.kept and !std.meta.eql(stored.column, here)) try batch.delete(entities.durable.key(record_prefix, stored.column, state.entity.id));
-        try batch.put(entities.durable.key(record_prefix, here, state.entity.id), &record);
-        stored.* = .{ .column = here, .kept = true, .said = now };
+        try writer.save(state.entity.id, self.deps.entities.stored(index), here, &encode(state, self.traits(state.entity.species).entity_type));
     }
 
     /// A mob's effects are kept apart from its record, by its uuid, as long as it has any: they
@@ -2358,7 +2332,7 @@ pub const Mobs = struct {
     }
 
     fn saveEffects(self: *Mobs, index: u32, state: *const MobState) !void {
-        const stored = &self.trackingOf(index).stored;
+        const stored = self.trackingOf(index);
         const part = state.rare.effects orelse {
             if (stored.effects_kept) try self.forgetEffects(index);
             return;
@@ -2369,7 +2343,7 @@ pub const Mobs = struct {
     }
 
     fn forgetEffects(self: *Mobs, index: u32) !void {
-        const stored = &self.trackingOf(index).stored;
+        const stored = self.trackingOf(index);
         const key = effectsKey(self.rows.ref(index).field("entity").uuid);
         try self.table.putBatch(&.{.{ .key = &key, .value = null }});
         stored.effects_kept = false;
@@ -2383,35 +2357,30 @@ pub const Mobs = struct {
         return mob_effects.decodeRow(self, self.effect_row[0..(length[0] orelse return error.CorruptMob)]);
     }
 
-    /// A removed mob's record goes from the store, if it has one.
+    /// A removed mob's rows go from the store, if it has any.
     fn forgetRecord(self: *Mobs, index: u32, entity: u64) !void {
-        const stored = &self.trackingOf(index).stored;
-        if (stored.effects_kept) try self.forgetEffects(index);
-        if (!stored.kept) return;
-        var batch: entities.durable.Batch(encoded_size) = .{ .table = self.table };
-        try batch.delete(entities.durable.key(record_prefix, stored.column, entity));
-        try batch.flush();
-        stored.kept = false;
+        if (self.trackingOf(index).effects_kept) try self.forgetEffects(index);
+        var writer: Kept.Writer = .init(self.table);
+        try writer.forget(entity, self.deps.entities.stored(index));
+        try writer.flush();
     }
 
     /// Saves every mob in memory, and removes the records of the removed whose viewers are not yet
     /// told. Those whose columns left were saved as they did.
     pub fn checkpoint(self: *Mobs, space: storage.Space) !void {
         errdefer space.fail();
-        var batch: entities.durable.Batch(encoded_size) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         for (0..self.active.count) |active_at| {
             const index = self.active.at(active_at);
             var current = try self.copyAt(@intCast(index));
             if (current.entity.removed) {
                 if (current.entity.unloaded) continue;
-                const stored = &self.trackingOf(index).stored;
-                if (stored.kept) try batch.delete(entities.durable.key(record_prefix, stored.column, current.entity.id));
-                stored.kept = false;
+                try writer.forget(current.entity.id, self.deps.entities.stored(@intCast(index)));
                 continue;
             }
-            try self.save(&batch, @intCast(index), &current);
+            try self.save(&writer, @intCast(index), &current);
         }
-        try batch.flush();
+        try writer.flush();
     }
 
     /// A mob a world import brings, as vanilla saved it: what a record keeps of one, but its
@@ -2451,13 +2420,13 @@ pub const Mobs = struct {
     /// Imported mobs' records under the columns they stand in, as `save` writes them, each with
     /// an entity random of its own, as vanilla gives a mob it loads a new one.
     pub fn storeImported(table: records.Table, imported: []const Imported) !void {
-        var batch: entities.durable.Batch(encoded_size) = .{ .table = table };
+        var writer: Kept.Writer = .init(table);
         for (imported) |mob| {
             const state = importedState(mob);
-            const record = encode(&state, mob.entity_type);
-            try batch.put(entities.durable.key(record_prefix, entities.space.columnOf(mob.world, mob.position), mob.entity), &record);
+            var stored: entities.durable.Stored = .{};
+            try writer.save(mob.entity, &stored, entities.space.columnOf(mob.world, mob.position), &encode(&state, mob.entity_type));
         }
-        try batch.flush();
+        try writer.flush();
     }
 
     fn importedState(mob: Imported) MobState {
@@ -2529,8 +2498,8 @@ test "imported mobs are recorded as saved ones are" {
         .never_drops = 0b100000,
         .can_pick_up_loot = true,
     };
-    const bytes = Mobs.encode(&Mobs.importedState(imported), sheep_type);
-    const saved = try Mobs.decode(9, &bytes);
+    const record = Mobs.encode(&Mobs.importedState(imported), sheep_type);
+    const saved = try Mobs.decode(9, &record);
     try std.testing.expectEqual(sheep_type, saved.entity_type);
     try std.testing.expectEqual(@as(u128, 0xabcd), saved.state.entity.uuid);
     try std.testing.expectEqual(imported.position, saved.state.motion.position);
@@ -2574,7 +2543,8 @@ const Tracking = struct {
     column: ColumnTicks = .{},
     /// The domains revision as of which its column did not tick, so it waits unread.
     dormant_revision: u64 = std.math.maxInt(u64),
-    stored: Mobs.Stored = .{},
+    /// Whether its effects have a row of their own in the store.
+    effects_kept: bool = false,
 };
 
 /// A row of the mobs' table: each group of a mob's state a column, and what the mobs keep beside.
@@ -2612,29 +2582,28 @@ const path_capacity = 320;
 /// A player's box, standing or sneaking, as its pose makes it.
 pub const playerBox = body.playerBox;
 
-test "a mob record changed in its random state alone says the same, in anything else not" {
+test "a mob's rows changed in its random state alone say the same, in anything else not" {
     var state: MobState = .{
         .idle = .{ .random = JavaRandom.init(7), .age = -100 },
         .motion = .{ .world = 1, .position = .{ 1.5, 64, -3.25 }, .old_position = .{ 1.5, 64, -3.25 }, .velocity = .{ 0, -0.0784, 0 }, .yaw = 90 },
         .entity = .{ .id = 5, .uuid = 0x1234, .species = @fromBackingInt(@intCast(0)) },
         .living = .{ .health = 7.5 },
     };
+    const column: entities.Column = .{ .world = 1, .x = 0, .z = -1 };
     const before = Mobs.encode(&state, 3);
     _ = state.idle.random.nextInt();
     const rolled = Mobs.encode(&state, 3);
     // Only the random state's bytes differ, and they do.
-    var differ = false;
-    for (before, rolled, 0..) |a, b, at| if (a != b) {
-        try std.testing.expect(at >= Mobs.random_bytes[0] and at < Mobs.random_bytes[1]);
-        differ = true;
-    };
-    try std.testing.expect(differ);
-    try std.testing.expectEqual(Mobs.said(&before), Mobs.said(&rolled));
+    try std.testing.expectEqualSlices(u8, &before.rest, &rolled.rest);
+    try std.testing.expect(!std.mem.eql(u8, &before.motion, &rolled.motion));
+    try std.testing.expectEqualSlices(u8, before.motion[0..entities.durable.Motion.bytes], rolled.motion[0..entities.durable.Motion.bytes]);
+    try std.testing.expectEqual(Mobs.Kept.said(&before, column), Mobs.Kept.said(&rolled, column));
     state.living.health = 7;
     const hurt = Mobs.encode(&state, 3);
-    try std.testing.expect(Mobs.said(&hurt) != Mobs.said(&rolled));
+    try std.testing.expect(Mobs.Kept.said(&hurt, column).rest != Mobs.Kept.said(&rolled, column).rest);
     state.living.health = 7.5;
-    state.idle.age += 1;
-    const older = Mobs.encode(&state, 3);
-    try std.testing.expect(Mobs.said(&older) != Mobs.said(&rolled));
+    state.motion.position[0] += 1;
+    const moved = Mobs.encode(&state, 3);
+    try std.testing.expect(Mobs.Kept.said(&moved, column).motion != Mobs.Kept.said(&rolled, column).motion);
+    try std.testing.expectEqual(Mobs.Kept.said(&moved, column).rest, Mobs.Kept.said(&rolled, column).rest);
 }

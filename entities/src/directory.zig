@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const pool_module = @import("pool.zig");
+const durable = @import("durable.zig");
 const Ids = @import("storage").system.HashIndex(pool_module.Pages, Id, u32);
 
 const assert = std.debug.assert;
@@ -43,6 +44,8 @@ pub const Entry = struct {
     held: bool = false,
     /// Whether the entity left memory while held: the slot frees once let go.
     retired: bool = false,
+    /// Where its rows lie in the store and what they said, as its kind last saved it.
+    stored: durable.Stored = .{},
 };
 
 /// An entity held by another: its slot, and its id to tell it from a later one in the slot.

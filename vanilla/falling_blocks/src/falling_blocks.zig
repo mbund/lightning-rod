@@ -72,7 +72,9 @@ pub const Row = struct { body: entities.Body, entity: bodies.Entity, falling: Fa
 /// What a falling block keeps in the store beside its body, as FallingBlockEntity saves its
 /// block, time and drops, and Entity its fall, fire, frost and ground.
 pub const Saved = struct {
-    pub const encoded_size = 46;
+    pub const encoded_size = 26;
+    /// What changes every tick as it falls, kept after its motion: its time and fall.
+    pub const tail_bytes = 12;
     state: u16,
     time: i32,
     drop_item: bool,
@@ -103,39 +105,44 @@ pub const Saved = struct {
     }
 
     pub fn encode(self: Saved) [encoded_size]u8 {
-        var bytes: [encoded_size]u8 = @splat(0);
+        var bytes: [encoded_size]u8 = undefined;
         bytes[0] = 1;
         std.mem.writeInt(u16, bytes[1..3], self.state, .little);
-        std.mem.writeInt(i32, bytes[3..7], self.time, .little);
-        bytes[7] = @as(u8, @intFromBool(self.drop_item)) | @as(u8, @intFromBool(self.cancel_drop)) << 1 | @as(u8, @intFromBool(self.hurt_entities)) << 2 | @as(u8, @intFromBool(self.on_ground)) << 3;
-        std.mem.writeInt(u32, bytes[8..12], @bitCast(self.fall_damage_per_distance), .little);
-        std.mem.writeInt(i32, bytes[12..16], self.fall_damage_max, .little);
-        std.mem.writeInt(i32, bytes[16..20], self.start.x, .little);
-        std.mem.writeInt(i32, bytes[20..24], self.start.y, .little);
-        std.mem.writeInt(i32, bytes[24..28], self.start.z, .little);
-        std.mem.writeInt(u64, bytes[28..36], @bitCast(self.fall_distance), .little);
-        std.mem.writeInt(i16, bytes[36..38], self.fire_ticks, .little);
+        bytes[3] = @as(u8, @intFromBool(self.drop_item)) | @as(u8, @intFromBool(self.cancel_drop)) << 1 | @as(u8, @intFromBool(self.hurt_entities)) << 2 | @as(u8, @intFromBool(self.on_ground)) << 3;
+        std.mem.writeInt(u32, bytes[4..8], @bitCast(self.fall_damage_per_distance), .little);
+        std.mem.writeInt(i32, bytes[8..12], self.fall_damage_max, .little);
+        std.mem.writeInt(i32, bytes[12..16], self.start.x, .little);
+        std.mem.writeInt(i32, bytes[16..20], self.start.y, .little);
+        std.mem.writeInt(i32, bytes[20..24], self.start.z, .little);
+        std.mem.writeInt(i16, bytes[24..26], self.fire_ticks, .little);
         return bytes;
     }
 
-    pub fn decode(bytes: []const u8) !Saved {
-        if (bytes.len != encoded_size or bytes[0] != 1 or bytes[7] > 0xf) return error.CorruptFallingBlock;
+    pub fn encodeTail(self: Saved) [tail_bytes]u8 {
+        var bytes: [tail_bytes]u8 = undefined;
+        std.mem.writeInt(i32, bytes[0..4], self.time, .little);
+        std.mem.writeInt(u64, bytes[4..12], @bitCast(self.fall_distance), .little);
+        return bytes;
+    }
+
+    pub fn decode(bytes: []const u8, tail: *const [tail_bytes]u8) !Saved {
+        if (bytes.len != encoded_size or bytes[0] != 1 or bytes[3] > 0xf) return error.CorruptFallingBlock;
         const state = std.mem.readInt(u16, bytes[1..3], .little);
-        const per_distance: f32 = @bitCast(std.mem.readInt(u32, bytes[8..12], .little));
-        const fall_distance: f64 = @bitCast(std.mem.readInt(u64, bytes[28..36], .little));
+        const per_distance: f32 = @bitCast(std.mem.readInt(u32, bytes[4..8], .little));
+        const fall_distance: f64 = @bitCast(std.mem.readInt(u64, tail[4..12], .little));
         if (state >= registry.block_state_names.len or !std.math.isFinite(per_distance) or !std.math.isFinite(fall_distance)) return error.CorruptFallingBlock;
         return .{
             .state = state,
-            .time = std.mem.readInt(i32, bytes[3..7], .little),
-            .drop_item = bytes[7] & 1 != 0,
-            .cancel_drop = bytes[7] & 2 != 0,
-            .hurt_entities = bytes[7] & 4 != 0,
-            .on_ground = bytes[7] & 8 != 0,
+            .time = std.mem.readInt(i32, tail[0..4], .little),
+            .drop_item = bytes[3] & 1 != 0,
+            .cancel_drop = bytes[3] & 2 != 0,
+            .hurt_entities = bytes[3] & 4 != 0,
+            .on_ground = bytes[3] & 8 != 0,
             .fall_damage_per_distance = per_distance,
-            .fall_damage_max = std.mem.readInt(i32, bytes[12..16], .little),
-            .start = .{ .x = std.mem.readInt(i32, bytes[16..20], .little), .y = std.mem.readInt(i32, bytes[20..24], .little), .z = std.mem.readInt(i32, bytes[24..28], .little) },
+            .fall_damage_max = std.mem.readInt(i32, bytes[8..12], .little),
+            .start = .{ .x = std.mem.readInt(i32, bytes[12..16], .little), .y = std.mem.readInt(i32, bytes[16..20], .little), .z = std.mem.readInt(i32, bytes[20..24], .little) },
             .fall_distance = fall_distance,
-            .fire_ticks = std.mem.readInt(i16, bytes[36..38], .little),
+            .fire_ticks = std.mem.readInt(i16, bytes[24..26], .little),
         };
     }
 };
@@ -204,7 +211,8 @@ pub const FallingBlocks = struct {
     };
 
     const record_prefix = 0x46;
-    pub const record_bytes = entities.encoded_bytes + Saved.encoded_size;
+    /// Its rows: its motion, time and fall, and its identity and the rest.
+    const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = Saved.tail_bytes, .rest = entities.identity_bytes + Saved.encoded_size });
 
     deps: Dependencies,
     config: Configuration,
@@ -216,7 +224,7 @@ pub const FallingBlocks = struct {
     seeds: std.Random.DefaultPrng,
     sound_seeds: std.Random.DefaultPrng,
     table: records.Table,
-    column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
+    column_reads: *Kept.Prefetch = undefined,
     retired: []entities.Id,
     retired_count: usize = 0,
     /// What clients are sent of falling blocks.
@@ -290,7 +298,7 @@ pub const FallingBlocks = struct {
             .client = .{ .unpredictable = .{ .update_interval = 20 } },
         });
         try deps.entities.addTicker(.init(FallingBlocks, self, kinds, 1));
-        self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
+        self.column_reads = try allocator.create(Kept.Prefetch);
         try deps.entities.addColumnHolder(.init(FallingBlocks, self, loadColumns, unloadColumns));
         try self.falling.register(deps.entities);
         // FallingBlockEntity.isPickable: what projectiles hit, and where no boat is placed.
@@ -866,13 +874,14 @@ pub const FallingBlocks = struct {
     /// Removed, they leave the world and the store at once. Their slots stay until replication has
     /// told every client, as a slot taken again before then would be another entity to them.
     fn forgetRetired(self: *FallingBlocks) !void {
+        var writer: Kept.Writer = .init(self.table);
         for (self.retired[0..self.retired_count]) |entity| {
-            const state = self.falling.group(self.falling.slotOf(entity) orelse continue, "body");
-            assert(state.removed);
-            if (state.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
-            state.stored = null;
+            const slot = self.falling.slotOf(entity) orelse continue;
+            assert(self.falling.group(slot, "body").removed);
+            try writer.forget(entity, self.deps.entities.stored(slot));
             self.deps.entities.places.remove(entity);
         }
+        try writer.flush();
         self.retired_count = 0;
     }
 
@@ -953,7 +962,7 @@ pub const FallingBlocks = struct {
     }
 
     fn unloadColumn(self: *FallingBlocks, column: entities.Column) anyerror!void {
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         var leaving_count: usize = 0;
         var walk = self.places.space.entries(column, self.kinds);
         while (walk.next()) |entry| {
@@ -963,85 +972,79 @@ pub const FallingBlocks = struct {
         for (self.scratch[0..leaving_count]) |entity| {
             const slot = self.falling.slotOf(entity).?;
             const row = self.falling.ref(slot).get();
-            self.falling.leave(self.deps.entities, slot);
+            const stored = self.deps.entities.stored(slot);
             if (row.body.removed) {
-                if (row.body.stored) |was| try batch.delete(entities.durable.key(record_prefix, was, entity));
-                continue;
+                try writer.forget(entity, stored);
+            } else {
+                try writer.save(entity, stored, entities.space.columnOf(row.body.world, row.body.position), &record(self.kind, row));
             }
-            try save(&batch, self.kind, entity, row);
+            self.falling.leave(self.deps.entities, slot);
         }
-        try batch.flush();
+        try writer.flush();
     }
 
     fn loadColumns(self: *FallingBlocks, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, record_prefix, columns, FallingBlocks, self, loadColumn);
+        try self.column_reads.load(self.table, columns, FallingBlocks, self, loadColumn);
     }
 
     fn unloadColumns(self: *FallingBlocks, columns: []const entities.Column) anyerror!void {
         for (columns) |column| try self.unloadColumn(column);
     }
 
-    fn loadColumn(self: *FallingBlocks, column: entities.Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
-        var records_read: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
-        while (true) {
-            const found = try reader.next(&records_read);
-            if (found.len == 0) break;
-            for (found) |record| {
-                if (self.falling.contains(record.id)) continue;
-                if (record.value.len != record_bytes) return error.CorruptFallingBlock;
-                const decoded = try entities.decode(record.value[0..entities.encoded_bytes]);
-                if (decoded.kind != self.kind) return error.CorruptFallingBlock;
-                const saved = try Saved.decode(record.value[entities.encoded_bytes..]);
-                var state = decoded.body;
-                if (!entities.valid(state)) return error.InvalidEntity;
-                state.on_ground = saved.on_ground;
-                state.stored = column;
-                state.changes.dirty = false;
-                _ = try self.falling.enter(self.deps.entities, record.id, self.shape(), .{
-                    .body = state,
-                    .entity = .{
-                        .random = JavaRandom.init(@bitCast(self.seeds.next())),
-                        .old_position = state.position,
-                        .fall_distance = saved.fall_distance,
-                        .fire_ticks = saved.fire_ticks,
-                    },
-                    .falling = .{
-                        .state = saved.state,
-                        .time = saved.time,
-                        .drop_item = saved.drop_item,
-                        .cancel_drop = saved.cancel_drop,
-                        .hurt_entities = saved.hurt_entities,
-                        .fall_damage_per_distance = saved.fall_damage_per_distance,
-                        .fall_damage_max = saved.fall_damage_max,
-                        .start = saved.start,
-                    },
-                });
-            }
+    fn loadColumn(self: *FallingBlocks, column: entities.Column, reader: *Kept.Reader) anyerror!void {
+        while (try reader.next()) |found| {
+            if (self.falling.contains(found.id)) continue;
+            const decoded = try entities.decode(found.record.rest[0..entities.identity_bytes], found.record.motion[0..entities.durable.Motion.bytes]);
+            if (decoded.kind != self.kind) return error.CorruptFallingBlock;
+            const saved = try Saved.decode(found.record.rest[entities.identity_bytes..], found.record.motion[entities.durable.Motion.bytes..]);
+            var state = decoded.body;
+            state.on_ground = saved.on_ground;
+            state.changes.dirty = false;
+            const slot = try self.falling.enter(self.deps.entities, found.id, self.shape(), .{
+                .body = state,
+                .entity = .{
+                    .random = JavaRandom.init(@bitCast(self.seeds.next())),
+                    .old_position = state.position,
+                    .fall_distance = saved.fall_distance,
+                    .fire_ticks = saved.fire_ticks,
+                },
+                .falling = .{
+                    .state = saved.state,
+                    .time = saved.time,
+                    .drop_item = saved.drop_item,
+                    .cancel_drop = saved.cancel_drop,
+                    .hurt_entities = saved.hurt_entities,
+                    .fall_damage_per_distance = saved.fall_damage_per_distance,
+                    .fall_damage_max = saved.fall_damage_max,
+                    .start = saved.start,
+                },
+            });
+            self.deps.entities.stored(slot).* = Kept.said(found.record, column);
         }
     }
 
-    fn save(batch: *entities.durable.Batch(record_bytes), kind: u32, entity: entities.Id, row: Row) !void {
-        const here = entities.space.columnOf(row.body.world, row.body.position);
-        if (row.body.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
-        var value: [record_bytes]u8 = undefined;
-        entities.encode(kind, row.body, value[0..entities.encoded_bytes]);
-        @memcpy(value[entities.encoded_bytes..], &Saved.of(row).encode());
-        try batch.put(entities.durable.key(record_prefix, here, entity), &value);
+    /// Its rows as they would be written now.
+    fn record(kind: u32, row: Row) Kept.Record {
+        var out: Kept.Record = undefined;
+        const saved = Saved.of(row);
+        entities.encode(kind, row.body, out.rest[0..entities.identity_bytes], out.motion[0..entities.durable.Motion.bytes]);
+        out.motion[entities.durable.Motion.bytes..].* = saved.encodeTail();
+        out.rest[entities.identity_bytes..].* = saved.encode();
+        return out;
     }
 
     pub fn checkpoint(self: *FallingBlocks, space: storage.Space) !void {
         errdefer space.fail();
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         for (self.ids()) |entity| {
             const slot = self.falling.slotOf(entity).?;
             const state = self.falling.group(slot, "body");
             if (state.removed or !state.changes.dirty) continue;
             const now = try self.present(slot);
-            try save(&batch, self.kind, entity, now);
-            state.stored = entities.space.columnOf(now.body.world, now.body.position);
+            try writer.save(entity, self.deps.entities.stored(slot), entities.space.columnOf(now.body.world, now.body.position), &record(self.kind, now));
             state.changes.dirty = false;
         }
-        try batch.flush();
+        try writer.flush();
     }
 };
 
@@ -1059,5 +1062,5 @@ test "a saved falling block reads back as written" {
         .fire_ticks = -1,
         .on_ground = true,
     };
-    try std.testing.expectEqualDeep(saved, try Saved.decode(&saved.encode()));
+    try std.testing.expectEqualDeep(saved, try Saved.decode(&saved.encode(), &saved.encodeTail()));
 }

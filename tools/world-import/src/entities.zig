@@ -62,9 +62,10 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
             if (!try owner.inventories.editMany(&.{.{ .slot = vanilla.ItemEntities.slot(body), .revision = 0, .stack = stack }})) return error.DuplicateEntity;
             var metadata: vanilla.ItemEntities.Metadata = .{ .age = @intCast(age), .health = @intCast(health), .pickup_delay = @intCast(delay), .on_ground = ground };
             if (entity.childNamed(doc.nodes, "Owner")) |uuid| metadata.owner = owner.mappedUuid(try fields.uuid(uuid));
-            var bytes: [vanilla.ItemEntities.record_bytes]u8 = undefined;
-            const key = vanilla.ItemEntities.storeRecord(id, body, metadata, &bytes);
-            try owner.dropped.put(&key, &bytes);
+            var writer: vanilla.ItemEntities.Kept.Writer = .init(owner.dropped);
+            var stored: entities.durable.Stored = .{};
+            try writer.save(id, &stored, vanilla.ItemEntities.columnOf(body), &vanilla.ItemEntities.record(body, metadata, .{ .given = 0, .rest = .{ .speed = 0, .friction = 0 } }, null));
+            try writer.flush();
             owner.counts.items += 1;
         } else {
             const value = try fields.integer(try fields.field(doc, entity, "Value"));
@@ -74,9 +75,10 @@ pub fn column(owner: *world_import.Import, scratch: std.mem.Allocator, doc: nbt.
             const state: vanilla.Experience.Orb = .{ .value = @intCast(value), .count = @intCast(count), .age = @intCast(age), .health = @intCast(health), .fire = @intCast(fire), .on_ground = ground };
             if (!entities.valid(body)) return error.InvalidExperienceOrb;
             const id = try owner.entities.reserveIds(1);
-            var bytes: [vanilla.Experience.record_bytes]u8 = undefined;
-            const key = vanilla.Experience.storeRecord(id, body, state, &bytes);
-            try owner.orbs.put(&key, &bytes);
+            var writer: vanilla.Experience.Kept.Writer = .init(owner.orbs);
+            var stored: entities.durable.Stored = .{};
+            try writer.save(id, &stored, entities.space.columnOf(body.world, body.position), &vanilla.Experience.record(body, state, .{ .speed = 0, .friction = 0 }, null));
+            try writer.flush();
             owner.counts.orbs += 1;
         }
         if ((owner.counts.items + owner.counts.orbs) % 128 == 0) try owner.save();

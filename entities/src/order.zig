@@ -143,19 +143,42 @@ pub const Order = struct {
         return entry.sequence;
     }
 
+    /// An entity going from memory leaves the order: its kind hears nothing, as its rows go
+    /// with it or were written as it went.
     pub fn leave(self: *Order, entity: Id) void {
-        self.leaveSlot(self.slotOf(entity) orelse return);
+        self.dropSlot(self.slotOf(entity) orelse return);
     }
 
+    /// An entity staying in memory leaves the order: its kind hears it stopped its turns.
     pub fn leaveSlot(self: *Order, slot: u32) void {
+        if (!self.quitSlot(slot)) return;
+        if (self.coreOf(slot)) |core| core.owe(slot);
+    }
+
+    /// As `leave`, by slot.
+    pub fn dropSlot(self: *Order, slot: u32) void {
+        _ = self.quitSlot(slot);
+    }
+
+    fn quitSlot(self: *Order, slot: u32) bool {
         const entry = self.directory.entry(slot);
-        if (entry.sequence == 0) return;
+        if (entry.sequence == 0) return false;
         if (entry.awake) self.awake_count -= 1;
         self.member_count -= 1;
         entry.sequence = 0;
         entry.awake = false;
         entry.paused = false;
         if (self.coreOf(slot)) |core| core.showAwake(slot);
+        return true;
+    }
+
+    /// What the entity in a slot read may have changed: it is still no longer, and its kind hears.
+    pub fn stirSlot(self: *Order, slot: u32) void {
+        const entry = self.directory.entry(slot);
+        if (entry.block == directory_module.none) return;
+        const core = self.cores[entry.kind] orelse return;
+        core.setStill(core.page(entry.block), entry.row, false);
+        core.owe(slot);
     }
 
     /// The entity's turns are passed over from now on, its place kept.
@@ -165,7 +188,9 @@ pub const Order = struct {
         if (entry.awake) self.awake_count -= 1;
         entry.awake = false;
         entry.paused = true;
-        if (self.coreOf(slot)) |core| core.showAwake(slot);
+        const core = self.coreOf(slot) orelse return;
+        core.showAwake(slot);
+        core.owe(slot);
     }
 
     /// It takes its turns again, awake: this pass's turn too, if its place is still to come or

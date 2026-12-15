@@ -55,8 +55,6 @@ pub const Body = struct {
     removed: bool = false,
     /// What replication and persistence read of it, set by its kind.
     changes: Changes = .{},
-    /// The column its record lies under in the store, if it has one there.
-    stored: ?Column = null,
 
     pub const Changes = packed struct(u8) {
         data: bool = false,
@@ -171,14 +169,21 @@ pub const Entities = struct {
     /// form until something that tick read may have changed. Whatever changes it clears the bit
     /// here: block edits near, bodies coming near or pushing, explosions, and each kind's own
     /// events. A still entity keeps its real place in the space, so those near a change are
-    /// found as any are. Entities without a row have no bit.
+    /// found as any are. Entities without a row have no bit. Its kind hears of it, as it does of
+    /// an entity starting or stopping its turns (`KindTable.Core.owe`).
     pub fn stir(self: *Entities, slots: []const u32) void {
-        for (slots) |slot| {
-            const entry = self.directory.entry(slot);
-            if (entry.block == directory.none) continue;
-            const core = self.places.order.cores[entry.kind] orelse continue;
-            core.setStill(self.pool.bytes(entry.block), entry.row, false);
-        }
+        for (slots) |slot| self.places.order.stirSlot(slot);
+    }
+
+    /// Whether the entity in a slot takes its turns: in the tick order, its column simulated.
+    /// Kinds that keep their own turns have their own say.
+    pub fn runs(self: *const Entities, slot: u32) bool {
+        return self.directory.entry(slot).awake;
+    }
+
+    /// The tick under way, or between ticks the last one run.
+    pub fn now(self: *const Entities) u64 {
+        return self.inputs.?.tick;
     }
 
     /// Stirs every entity of some kinds whose box meets `box`.
@@ -563,7 +568,7 @@ pub const Entities = struct {
         assert(entry.block == directory.none);
         // Placed, it would stay in the space with no slot to be found by.
         assert(entry.space_column == directory.none);
-        self.places.order.leaveSlot(slot);
+        self.places.order.dropSlot(slot);
         const held = entry.held;
         self.directory.retire(slot);
         if (!held) self.release(slot);
@@ -601,6 +606,11 @@ pub const Entities = struct {
     /// The entity's entry, its records where they lie until the tick's end.
     pub fn resident(self: *Entities, slot: u32) *directory.Entry {
         return self.directory.entry(slot);
+    }
+
+    /// Where the entity's rows lie in the store and what they said, for its kind's saves.
+    pub fn stored(self: *Entities, slot: u32) *durable.Stored {
+        return &self.directory.entry(slot).stored;
     }
 
     /// Why the server should stop after this tick, if a bound is nearly reached: past it, vanilla
@@ -644,7 +654,8 @@ pub const Entities = struct {
     }
 };
 
-pub const encoded_bytes = 81;
+/// What of a body begins its kind's rest row: its uuid, kind and world. The rest is its motion.
+pub const identity_bytes = 16 + 4 + 4;
 
 pub fn valid(state: Body) bool {
     var finite = std.math.isFinite(state.yaw) and std.math.isFinite(state.pitch);
@@ -652,36 +663,33 @@ pub fn valid(state: Body) bool {
     return finite;
 }
 
-/// A body as kept in a kind's record, beside its kind.
-pub fn encode(kind: u32, state: Body, bytes: []u8) void {
-    assert(bytes.len == encoded_bytes);
+/// A body as kept in a kind's rows: its identity, beside its kind, and its motion.
+pub fn encode(kind: u32, state: Body, identity: *[identity_bytes]u8, motion: *[durable.Motion.bytes]u8) void {
     assert(valid(state));
-    std.mem.writeInt(u128, bytes[0..16], state.uuid, .little);
-    std.mem.writeInt(u32, bytes[16..20], kind, .little);
-    std.mem.writeInt(u32, bytes[20..24], state.world, .little);
-    for (state.position ++ state.velocity, 0..) |value, i| std.mem.writeInt(u64, bytes[24 + i * 8 ..][0..8], @bitCast(value), .little);
-    std.mem.writeInt(u32, bytes[72..76], @bitCast(state.yaw), .little);
-    std.mem.writeInt(u32, bytes[76..80], @bitCast(state.pitch), .little);
-    bytes[80] = 0;
+    std.mem.writeInt(u128, identity[0..16], state.uuid, .little);
+    std.mem.writeInt(u32, identity[16..20], kind, .little);
+    std.mem.writeInt(u32, identity[20..24], state.world, .little);
+    motion.* = motionOf(state).encode();
 }
 
-/// A body read back from a record, and the kind it was kept with.
+pub fn motionOf(state: Body) durable.Motion {
+    return .{ .position = state.position, .velocity = state.velocity, .yaw = state.yaw, .pitch = state.pitch };
+}
+
+/// A body read back from its rows, and the kind it was kept with.
 pub const Decoded = struct { kind: u32, body: Body };
 
-pub fn decode(bytes: []const u8) !Decoded {
-    if (bytes.len != encoded_bytes) return error.Corrupt;
-    var state: Body = .{
-        .uuid = std.mem.readInt(u128, bytes[0..16], .little),
-        .world = std.mem.readInt(u32, bytes[20..24], .little),
-        .position = undefined,
-        .velocity = undefined,
-        .yaw = @bitCast(std.mem.readInt(u32, bytes[72..76], .little)),
-        .pitch = @bitCast(std.mem.readInt(u32, bytes[76..80], .little)),
+pub fn decode(identity: *const [identity_bytes]u8, motion: *const [durable.Motion.bytes]u8) !Decoded {
+    const moving = try durable.Motion.decode(motion);
+    const state: Body = .{
+        .uuid = std.mem.readInt(u128, identity[0..16], .little),
+        .world = std.mem.readInt(u32, identity[20..24], .little),
+        .position = moving.position,
+        .velocity = moving.velocity,
+        .yaw = moving.yaw,
+        .pitch = moving.pitch,
     };
-    for (&state.position, 0..) |*value, i| value.* = @bitCast(std.mem.readInt(u64, bytes[24 + i * 8 ..][0..8], .little));
-    for (&state.velocity, 0..) |*value, i| value.* = @bitCast(std.mem.readInt(u64, bytes[48 + i * 8 ..][0..8], .little));
-    if (!valid(state)) return error.Corrupt;
-    return .{ .kind = std.mem.readInt(u32, bytes[16..20], .little), .body = state };
+    return .{ .kind = std.mem.readInt(u32, identity[16..20], .little), .body = state };
 }
 
 /// A body into a digest as the bench has always hashed one: its identity, kind, place, motion and
@@ -695,9 +703,10 @@ pub fn hashBody(hasher: *std.hash.Wyhash, kind: u32, state: Body) void {
 
 test "a body round trips through its encoding" {
     const original: Body = .{ .uuid = 7, .world = 1, .position = .{ 1.5, 64, -2 }, .velocity = .{ 0, -0.08, 0.25 }, .yaw = 90, .pitch = -5 };
-    var bytes: [encoded_bytes]u8 = undefined;
-    encode(3, original, &bytes);
-    try std.testing.expectEqual(Decoded{ .kind = 3, .body = original }, try decode(&bytes));
+    var identity: [identity_bytes]u8 = undefined;
+    var motion: [durable.Motion.bytes]u8 = undefined;
+    encode(3, original, &identity, &motion);
+    try std.testing.expectEqual(Decoded{ .kind = 3, .body = original }, try decode(&identity, &motion));
 }
 
 /// Where in the tick entities take their turns: placed after what players do and the world's

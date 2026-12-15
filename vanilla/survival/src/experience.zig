@@ -144,10 +144,9 @@ pub const Experience = struct {
         was: ?entities.Body,
     };
 
-    /// An orb in memory, and where its record in the store lies.
+    /// An orb in memory, and whether its rows no longer hold it.
     pub const Stored = struct {
         orb: Orb,
-        stored: ?entities.Column = null,
         dirty: bool = true,
         /// While it is still: what the block it lies on does to its slide.
         drag: ItemPhysics.Rest = .{ .speed = 1, .friction = 1 },
@@ -165,14 +164,64 @@ pub const Experience = struct {
     /// What lookups of orbs are after, among every kind in the space.
     pub const kinds: entities.Kinds = .of(&.{kind});
     const record_prefix = 0x30;
-    pub const record_bytes = entities.encoded_bytes + Orb.encoded_size;
+    /// ExperienceOrb.LIFETIME: the age an orb goes at, and so the most ticks one lies still through.
+    pub const lifetime = 6000;
+    /// Its rows: its motion, then its age and ticks, and its identity and the rest of its state,
+    /// then what its still ticks go by. Lying still, its rows stand for its ticks there, so its
+    /// counts going on write nothing.
+    pub const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = 6, .rest = entities.identity_bytes + Orb.encoded_size - 6 + 16, .still = lifetime });
 
-    /// An orb as the store keeps it, for tools that write worlds: its key under its column,
-    /// and its body and state.
-    pub fn storeRecord(entity: entities.Id, body: entities.Body, orb: Orb, value: *[record_bytes]u8) entities.durable.Key {
-        entities.encode(kind, body, value[0..entities.encoded_bytes]);
-        @memcpy(value[entities.encoded_bytes..], &orb.encode());
-        return entities.durable.key(record_prefix, entities.space.columnOf(body.world, body.position), entity);
+    /// An orb's rows as they would be written now, standing for the still ticks after `running`
+    /// where it takes its turns, on `drag`. Its state's encoding is split: its age at 9 and its
+    /// ticks at 16 follow the motion, the rest goes in the rest row.
+    pub fn record(body: entities.Body, orb: Orb, drag: ItemPhysics.Rest, running: ?u64) Kept.Record {
+        const encoded = orb.encode();
+        var out: Kept.Record = undefined;
+        entities.encode(kind, body, out.rest[0..entities.identity_bytes], out.motion[0..entities.durable.Motion.bytes]);
+        const tail = out.motion[entities.durable.Motion.bytes..][0..6];
+        tail[0..2].* = encoded[9..11].*;
+        tail[2..6].* = encoded[16..20].*;
+        const rest = out.rest[entities.identity_bytes..];
+        rest[0..9].* = encoded[0..9].*;
+        rest[9..14].* = encoded[11..16].*;
+        rest[14..34].* = encoded[20..].*;
+        // What still ticks go by, only where its rows stand for any.
+        const still_at = rest[34..50];
+        @memset(still_at, 0);
+        if (running != null) {
+            std.mem.writeInt(u64, still_at[0..8], @bitCast(drag.speed), .little);
+            std.mem.writeInt(u64, still_at[8..16], @bitCast(drag.friction), .little);
+        }
+        Kept.anchor(&out, running);
+        return out;
+    }
+
+    fn orbOf(from: *const Kept.Record) !Orb {
+        var encoded: [Orb.encoded_size]u8 = undefined;
+        const tail = from.motion[entities.durable.Motion.bytes..][0..6];
+        const rest = from.rest[entities.identity_bytes..];
+        encoded[0..9].* = rest[0..9].*;
+        encoded[9..11].* = tail[0..2].*;
+        encoded[11..16].* = rest[9..14].*;
+        encoded[16..20].* = tail[2..6].*;
+        encoded[20..].* = rest[14..34].*;
+        return Orb.decode(&encoded);
+    }
+
+    fn dragOf(from: *const Kept.Record) !ItemPhysics.Rest {
+        const still_at = from.rest[entities.identity_bytes + 34 ..][0..16];
+        const drag: ItemPhysics.Rest = .{ .speed = @bitCast(std.mem.readInt(u64, still_at[0..8], .little)), .friction = @bitCast(std.mem.readInt(u64, still_at[8..16], .little)) };
+        if (!std.math.isFinite(drag.speed) or !std.math.isFinite(drag.friction)) return error.CorruptExperienceOrb;
+        return drag;
+    }
+
+    /// A still orb's tick, as far as its rows go: ExperienceOrb.tick's closed form for one lying
+    /// still, but for the merge check, which folded nothing or its rows would have been written.
+    pub fn still(body: *entities.Body, orb: *Orb, drag: ItemPhysics.Rest) void {
+        orb.ticks +%= 1;
+        lie(body, drag);
+        if (orb.ticks % 20 == 0) orb.revision +%= 1;
+        orb.age += 1;
     }
 
     const Death = struct { handle: ?sessions.Handle = null, life: u32 = 0 };
@@ -190,7 +239,7 @@ pub const Experience = struct {
     random: std.Random.DefaultPrng,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
+    column_reads: *Kept.Prefetch = undefined,
     deaths: []Death,
     sounds: []Sound,
     /// Orbs gone since their records were last let go.
@@ -263,9 +312,10 @@ pub const Experience = struct {
             .client = .{ .unpredictable = .{ .update_interval = 20 } },
         });
         try deps.entities.addTicker(.init(Experience, self, kinds, entities.Entities.whole_blocks));
-        self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
+        self.column_reads = try allocator.create(Kept.Prefetch);
         try deps.entities.addColumnHolder(.init(Experience, self, loadColumns, unloadColumns));
         try self.orbs.register(self.deps.entities);
+        self.orbs.core.owing = .init(Experience, self, owe);
         return self;
     }
 
@@ -633,10 +683,11 @@ pub const Experience = struct {
     /// until every client that had it was told it went.
     pub fn forget(self: *Experience, entity: entities.Id) !void {
         const at = self.orbs.slotOf(entity) orelse return error.UnknownExperienceOrb;
-        const stored = self.orbs.group(at, "stored").*;
+        assert(!self.orbs.group(at, "stored").orb.alive);
+        var writer: Kept.Writer = .init(self.table);
+        try writer.forget(entity, self.deps.entities.stored(at));
+        try writer.flush();
         self.orbs.leave(self.deps.entities, at);
-        assert(!stored.orb.alive);
-        if (stored.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
         self.places.remove(entity);
     }
 
@@ -671,10 +722,10 @@ pub const Experience = struct {
                 break :drag try self.tickOne(&held[0], &held);
             };
             try self.settle(&held[0]);
-            const still = drag orelse continue;
+            const resting = drag orelse continue;
             // A merge check this tick that folded nothing need not look again until orbs near change.
             const quiet = if (held[0].orb.ticks % 20 == 1) self.revisionAround(held[0].body.?) else 0;
-            stored[index].drag = still;
+            stored[index].drag = resting;
             stored[index].quiet = quiet;
             rows.setStill(index, true);
         }
@@ -694,23 +745,17 @@ pub const Experience = struct {
     fn stillTick(self: *Experience, slot: u32, body: *entities.Body, stored: *Stored) !bool {
         var orb = stored.orb;
         assert(orb.alive and orb.following == null);
-        if (orb.age + 1 >= 6000) return false;
-        orb.ticks +%= 1;
+        if (orb.age + 1 >= lifetime) return false;
+        var lain = body.*;
+        still(&lain, &orb, stored.drag);
         if (orb.ticks % 20 == 1) {
             if (stored.quiet != self.revisionAround(body.*)) return false;
             if (entities.verify) try self.verifyQuiet(slot, body.*, orb);
         }
-        var lain = body.*;
-        lie(&lain, stored.drag);
         if (entities.verify) try self.verifyLie(slot, body.*, stored.orb, lain);
-        if (orb.ticks % 20 == 0) {
-            orb.revision +%= 1;
-            self.sync.mark(slot);
-        }
-        orb.age += 1;
+        if (orb.ticks % 20 == 0) self.sync.mark(slot);
         body.velocity = lain.velocity;
         stored.orb = orb;
-        stored.dirty = true;
         return true;
     }
 
@@ -800,7 +845,7 @@ pub const Experience = struct {
     }
 
     fn unloadColumn(self: *Experience, column: entities.Column) anyerror!void {
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         var leaving_count: usize = 0;
         var walk = self.places.space.entries(column, kinds);
         while (walk.next()) |entry| {
@@ -810,48 +855,66 @@ pub const Experience = struct {
         for (self.scratch[0..leaving_count]) |entity| {
             const at = self.orbs.slotOf(entity).?;
             const body = (try self.deps.entities.getById(entity)).?;
-            const stored = self.orbs.group(at, "stored").*;
+            if (entities.verify) try self.verifyStood(entity, at, body);
+            try writer.save(entity, self.deps.entities.stored(at), entities.space.columnOf(body.world, body.position), &self.recordAt(at, body, false));
             self.orbs.leave(self.deps.entities, at);
-            try save(&batch, entity, body, stored);
             self.places.remove(entity);
         }
-        try batch.flush();
+        try writer.flush();
     }
 
     fn loadColumns(self: *Experience, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, record_prefix, columns, Experience, self, loadColumn);
+        try self.column_reads.load(self.table, columns, Experience, self, loadColumn);
     }
 
     fn unloadColumns(self: *Experience, columns: []const entities.Column) anyerror!void {
         for (columns) |column| try self.unloadColumn(column);
     }
 
-    fn loadColumn(self: *Experience, column: entities.Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
-        var rows: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
-        while (true) {
-            const found = try reader.next(&rows);
-            if (found.len == 0) break;
-            for (found) |row| {
-                // Still in memory, moved to another column since it was saved: its record was left behind.
-                if (self.orbs.contains(row.id)) continue;
-                if (row.value.len != record_bytes) return error.CorruptExperienceOrb;
-                const decoded = try entities.decode(row.value[0..entities.encoded_bytes]);
-                const body = decoded.body;
-                const orb = try Orb.decode(row.value[entities.encoded_bytes..]);
-                if (decoded.kind != kind) return error.CorruptExperienceOrb;
-                if (!entities.valid(body)) return error.InvalidEntity;
-                _ = try self.orbs.enter(self.deps.entities, row.id, shape, .{ .body = body, .stored = .{ .orb = orb, .stored = column, .dirty = false } });
-            }
+    fn loadColumn(self: *Experience, column: entities.Column, reader: *Kept.Reader) anyerror!void {
+        while (try reader.next()) |found| {
+            // Still in memory, moved to another column since it was saved: its rows were left behind.
+            if (self.orbs.contains(found.id)) continue;
+            const decoded = try entities.decode(found.record.rest[0..entities.identity_bytes], found.record.motion[0..entities.durable.Motion.bytes]);
+            if (decoded.kind != kind) return error.CorruptExperienceOrb;
+            var body = decoded.body;
+            var orb = try orbOf(found.record);
+            const drag = try dragOf(found.record);
+            // Its rows stood for the still ticks it lay through since they were written.
+            for (0..try Kept.stillTicks(found.record, self.deps.entities.now())) |_| still(&body, &orb, drag);
+            const at = try self.orbs.enter(self.deps.entities, found.id, shape, .{ .body = body, .stored = .{ .orb = orb, .dirty = false, .drag = drag } });
+            self.deps.entities.stored(at).* = Kept.said(found.record, column);
         }
     }
 
-    fn save(batch: *entities.durable.Batch(record_bytes), entity: entities.Id, body: entities.Body, stored: Stored) !void {
-        const here = entities.space.columnOf(body.world, body.position);
-        if (stored.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
-        var value: [record_bytes]u8 = undefined;
-        entities.encode(kind, body, value[0..entities.encoded_bytes]);
-        @memcpy(value[entities.encoded_bytes..], &stored.orb.encode());
-        try batch.put(entities.durable.key(record_prefix, here, entity), &value);
+    /// Its rows as last written, taken through the still ticks they stand for as a fresh start
+    /// takes them, held to the orb as it is: nothing changed it since they were written but its
+    /// still ticks, or they would have been written again.
+    fn verifyStood(self: *Experience, entity: entities.Id, at: u32, body: entities.Body) !void {
+        const stored = self.orbs.group(at, "stored");
+        if (stored.dirty) return;
+        var kept: Kept.Record = undefined;
+        if (!try Kept.fetch(self.table, entity, self.deps.entities.stored(at).*, &kept)) return;
+        var stood = (try entities.decode(kept.rest[0..entities.identity_bytes], kept.motion[0..entities.durable.Motion.bytes])).body;
+        var orb = try orbOf(&kept);
+        const drag = try dragOf(&kept);
+        for (0..try Kept.stillTicks(&kept, self.deps.entities.now())) |_| still(&stood, &orb, drag);
+        const expected = record(stood, orb, drag, null);
+        const actual = record(body, stored.orb, drag, null);
+        if (!std.mem.eql(u8, &expected.motion, &actual.motion) or !std.mem.eql(u8, &expected.rest, &actual.rest))
+            std.debug.panic("orb {d}'s rows taken through their still ticks part from it: {any} {any}, it is {any} {any}", .{ entity, stood, orb, body, stored.orb });
+    }
+
+    /// The rows of the orb in a slot as they would be written now: standing for its still ticks
+    /// from now on where it takes its turns, for none where it does not.
+    fn recordAt(self: *const Experience, at: u32, body: entities.Body, running: bool) Kept.Record {
+        const stored = self.orbs.group(at, "stored");
+        return record(body, stored.orb, stored.drag, if (running) self.deps.entities.now() else null);
+    }
+
+    /// An orb stirred, or starting or stopping its turns: its rows are written again.
+    fn owe(self: *Experience, at: u32) void {
+        self.orbs.group(at, "stored").dirty = true;
     }
 
     /// ExperienceOrb.tick. When it lay still, what its block does to its slide: it followed no
@@ -1199,25 +1262,21 @@ pub const Experience = struct {
 
     pub fn checkpoint(self: *Experience, space: storage.Space) !void {
         errdefer space.fail();
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         for (self.ids()) |entity| {
             const at = self.orbs.slotOf(entity).?;
-            var stored = self.orbs.group(at, "stored").*;
+            const stored = self.orbs.group(at, "stored");
             if (!stored.orb.alive) {
-                // Gone but not yet forgotten: its record goes now, and nothing comes back.
-                if (stored.stored) |column| try batch.delete(entities.durable.key(record_prefix, column, entity));
-                stored.stored = null;
-                self.orbs.group(self.orbs.slotOf(entity).?, "stored").* = stored;
+                // Gone but not yet forgotten: its rows go now, and nothing comes back.
+                try writer.forget(entity, self.deps.entities.stored(at));
                 continue;
             }
             if (!stored.dirty) continue;
             const body = (try self.deps.entities.getById(entity)).?;
-            try save(&batch, entity, body, stored);
-            stored.stored = entities.space.columnOf(body.world, body.position);
+            try writer.save(entity, self.deps.entities.stored(at), entities.space.columnOf(body.world, body.position), &self.recordAt(at, body, self.deps.entities.runs(at)));
             stored.dirty = false;
-            self.orbs.group(self.orbs.slotOf(entity).?, "stored").* = stored;
         }
-        try batch.flush();
+        try writer.flush();
     }
 };
 

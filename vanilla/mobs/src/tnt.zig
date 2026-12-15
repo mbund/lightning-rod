@@ -56,10 +56,11 @@ pub const Primed = struct {
 /// A primed TNT in memory: its body, vanilla's Entity, and its own.
 pub const Row = struct { body: entities.Body, entity: bodies.Entity, tnt: Primed };
 
-/// What TNT keeps in the store beside its body, as PrimedTnt saves its fuse, owner and power,
-/// and Entity its fall, fire, frost and ground.
+/// What TNT keeps beside its body, as PrimedTnt saves its fuse, owner and power, and Entity its
+/// fall, fire, frost and ground. Its fuse and fall, which change every tick, follow its motion.
 pub const Saved = struct {
-    pub const encoded_size = 39;
+    pub const encoded_size = 29;
+    pub const tail_bytes = 10;
     fuse: i16,
     owner: ?u128,
     power: f32,
@@ -81,32 +82,37 @@ pub const Saved = struct {
     }
 
     pub fn encode(self: Saved) [encoded_size]u8 {
-        var bytes: [encoded_size]u8 = @splat(0);
+        var bytes: [encoded_size]u8 = undefined;
         bytes[0] = 1;
-        std.mem.writeInt(i16, bytes[1..3], self.fuse, .little);
-        bytes[3] = @intFromBool(self.owner != null);
-        std.mem.writeInt(u128, bytes[4..20], self.owner orelse 0, .little);
-        std.mem.writeInt(u32, bytes[20..24], @bitCast(self.power), .little);
-        std.mem.writeInt(u64, bytes[24..32], @bitCast(self.fall_distance), .little);
-        std.mem.writeInt(i16, bytes[32..34], self.fire_ticks, .little);
-        std.mem.writeInt(i32, bytes[34..38], self.ticks_frozen, .little);
-        bytes[38] = @intFromBool(self.on_ground);
+        bytes[1] = @intFromBool(self.owner != null);
+        std.mem.writeInt(u128, bytes[2..18], self.owner orelse 0, .little);
+        std.mem.writeInt(u32, bytes[18..22], @bitCast(self.power), .little);
+        std.mem.writeInt(i16, bytes[22..24], self.fire_ticks, .little);
+        std.mem.writeInt(i32, bytes[24..28], self.ticks_frozen, .little);
+        bytes[28] = @intFromBool(self.on_ground);
         return bytes;
     }
 
-    pub fn decode(bytes: []const u8) !Saved {
-        if (bytes.len != encoded_size or bytes[0] != 1 or bytes[3] > 1 or bytes[38] > 1) return error.CorruptTnt;
-        const power: f32 = @bitCast(std.mem.readInt(u32, bytes[20..24], .little));
-        const fall_distance: f64 = @bitCast(std.mem.readInt(u64, bytes[24..32], .little));
+    pub fn encodeTail(self: Saved) [tail_bytes]u8 {
+        var bytes: [tail_bytes]u8 = undefined;
+        std.mem.writeInt(i16, bytes[0..2], self.fuse, .little);
+        std.mem.writeInt(u64, bytes[2..10], @bitCast(self.fall_distance), .little);
+        return bytes;
+    }
+
+    pub fn decode(bytes: []const u8, tail: *const [tail_bytes]u8) !Saved {
+        if (bytes.len != encoded_size or bytes[0] != 1 or bytes[1] > 1 or bytes[28] > 1) return error.CorruptTnt;
+        const power: f32 = @bitCast(std.mem.readInt(u32, bytes[18..22], .little));
+        const fall_distance: f64 = @bitCast(std.mem.readInt(u64, tail[2..10], .little));
         if (!std.math.isFinite(power) or power <= 0 or power > Explosions.max_radius or !std.math.isFinite(fall_distance)) return error.CorruptTnt;
         return .{
-            .fuse = std.mem.readInt(i16, bytes[1..3], .little),
-            .owner = if (bytes[3] == 1) std.mem.readInt(u128, bytes[4..20], .little) else null,
+            .fuse = std.mem.readInt(i16, tail[0..2], .little),
+            .owner = if (bytes[1] == 1) std.mem.readInt(u128, bytes[2..18], .little) else null,
             .power = power,
             .fall_distance = fall_distance,
-            .fire_ticks = std.mem.readInt(i16, bytes[32..34], .little),
-            .ticks_frozen = std.mem.readInt(i32, bytes[34..38], .little),
-            .on_ground = bytes[38] == 1,
+            .fire_ticks = std.mem.readInt(i16, bytes[22..24], .little),
+            .ticks_frozen = std.mem.readInt(i32, bytes[24..28], .little),
+            .on_ground = bytes[28] == 1,
         };
     }
 };
@@ -162,7 +168,8 @@ pub const Tnt = struct {
     };
 
     const record_prefix = 0x54;
-    pub const record_bytes = entities.encoded_bytes + Saved.encoded_size;
+    /// Its rows: its motion, fuse and fall, and its identity and the rest.
+    const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = Saved.tail_bytes, .rest = entities.identity_bytes + Saved.encoded_size });
 
     deps: Dependencies,
     config: Configuration,
@@ -173,7 +180,7 @@ pub const Tnt = struct {
     scratch: []entities.Id,
     seeds: std.Random.DefaultPrng,
     table: records.Table,
-    column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
+    column_reads: *Kept.Prefetch = undefined,
     retired: []entities.Id,
     retired_count: usize = 0,
     /// Hits on primed TNT, which projectiles bounce off, all told.
@@ -230,7 +237,7 @@ pub const Tnt = struct {
             .client = .{ .unpredictable = .{ .update_interval = 10 } },
         });
         try deps.entities.addTicker(.init(Tnt, self, kinds, 1));
-        self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
+        self.column_reads = try allocator.create(Kept.Prefetch);
         try deps.entities.addColumnHolder(.init(Tnt, self, loadColumns, unloadColumns));
         try self.primed.register(deps.entities);
         // PrimedTnt.isPickable: what projectiles hit and bounce off, and where no boat is placed.
@@ -663,13 +670,14 @@ pub const Tnt = struct {
     /// Removed, they leave the world and the store at once. Their slots stay until replication has
     /// told every client, as a slot taken again before then would be another entity to them.
     fn forgetRetired(self: *Tnt) !void {
+        var writer: Kept.Writer = .init(self.table);
         for (self.retired[0..self.retired_count]) |entity| {
-            const state = self.primed.group(self.primed.slotOf(entity) orelse continue, "body");
-            assert(state.removed);
-            if (state.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
-            state.stored = null;
+            const slot = self.primed.slotOf(entity) orelse continue;
+            assert(self.primed.group(slot, "body").removed);
+            try writer.forget(entity, self.deps.entities.stored(slot));
             self.deps.entities.places.remove(entity);
         }
+        try writer.flush();
         self.retired_count = 0;
     }
 
@@ -743,7 +751,7 @@ pub const Tnt = struct {
     }
 
     fn unloadColumn(self: *Tnt, column: entities.Column) anyerror!void {
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         var leaving_count: usize = 0;
         var walk = self.places.space.entries(column, self.kinds);
         while (walk.next()) |entry| {
@@ -753,80 +761,75 @@ pub const Tnt = struct {
         for (self.scratch[0..leaving_count]) |entity| {
             const slot = self.primed.slotOf(entity).?;
             const row = self.primed.ref(slot).get();
-            self.primed.leave(self.deps.entities, slot);
+            const stored = self.deps.entities.stored(slot);
             if (row.body.removed) {
-                if (row.body.stored) |was| try batch.delete(entities.durable.key(record_prefix, was, entity));
-                continue;
+                try writer.forget(entity, stored);
+            } else {
+                try writer.save(entity, stored, entities.space.columnOf(row.body.world, row.body.position), &record(self.kind, row));
             }
-            try save(&batch, self.kind, entity, row);
+            self.primed.leave(self.deps.entities, slot);
         }
-        try batch.flush();
+        try writer.flush();
     }
 
     fn loadColumns(self: *Tnt, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, record_prefix, columns, Tnt, self, loadColumn);
+        try self.column_reads.load(self.table, columns, Tnt, self, loadColumn);
     }
 
     fn unloadColumns(self: *Tnt, columns: []const entities.Column) anyerror!void {
         for (columns) |column| try self.unloadColumn(column);
     }
 
-    fn loadColumn(self: *Tnt, column: entities.Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
-        var records_read: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
-        while (true) {
-            const found = try reader.next(&records_read);
-            if (found.len == 0) break;
-            for (found) |record| {
-                if (self.primed.contains(record.id)) continue;
-                if (record.value.len != record_bytes) return error.CorruptTnt;
-                const decoded = try entities.decode(record.value[0..entities.encoded_bytes]);
-                if (decoded.kind != self.kind) return error.CorruptTnt;
-                const saved = try Saved.decode(record.value[entities.encoded_bytes..]);
-                var state = decoded.body;
-                if (!entities.valid(state)) return error.InvalidEntity;
-                state.on_ground = saved.on_ground;
-                state.stored = column;
-                state.changes.dirty = false;
-                _ = try self.primed.enter(self.deps.entities, record.id, self.shape(), .{
-                    .body = state,
-                    .entity = .{
-                        .random = JavaRandom.init(@bitCast(self.seeds.next())),
-                        .old_position = state.position,
-                        .fall_distance = saved.fall_distance,
-                        .fire_ticks = saved.fire_ticks,
-                        .ticks_frozen = saved.ticks_frozen,
-                    },
-                    .tnt = .{ .fuse = saved.fuse, .owner = saved.owner, .power = saved.power },
-                });
-            }
+    fn loadColumn(self: *Tnt, column: entities.Column, reader: *Kept.Reader) anyerror!void {
+        while (try reader.next()) |found| {
+            if (self.primed.contains(found.id)) continue;
+            const decoded = try entities.decode(found.record.rest[0..entities.identity_bytes], found.record.motion[0..entities.durable.Motion.bytes]);
+            if (decoded.kind != self.kind) return error.CorruptTnt;
+            const saved = try Saved.decode(found.record.rest[entities.identity_bytes..], found.record.motion[entities.durable.Motion.bytes..]);
+            var state = decoded.body;
+            state.on_ground = saved.on_ground;
+            state.changes.dirty = false;
+            const slot = try self.primed.enter(self.deps.entities, found.id, self.shape(), .{
+                .body = state,
+                .entity = .{
+                    .random = JavaRandom.init(@bitCast(self.seeds.next())),
+                    .old_position = state.position,
+                    .fall_distance = saved.fall_distance,
+                    .fire_ticks = saved.fire_ticks,
+                    .ticks_frozen = saved.ticks_frozen,
+                },
+                .tnt = .{ .fuse = saved.fuse, .owner = saved.owner, .power = saved.power },
+            });
+            self.deps.entities.stored(slot).* = Kept.said(found.record, column);
         }
     }
 
-    fn save(batch: *entities.durable.Batch(record_bytes), kind: u32, entity: entities.Id, row: Row) !void {
-        const here = entities.space.columnOf(row.body.world, row.body.position);
-        if (row.body.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
-        var value: [record_bytes]u8 = undefined;
-        entities.encode(kind, row.body, value[0..entities.encoded_bytes]);
-        @memcpy(value[entities.encoded_bytes..], &Saved.of(row).encode());
-        try batch.put(entities.durable.key(record_prefix, here, entity), &value);
+    /// Its rows as they would be written now.
+    fn record(kind: u32, row: Row) Kept.Record {
+        var out: Kept.Record = undefined;
+        entities.encode(kind, row.body, out.rest[0..entities.identity_bytes], out.motion[0..entities.durable.Motion.bytes]);
+        const saved = Saved.of(row);
+        out.motion[entities.durable.Motion.bytes..].* = saved.encodeTail();
+        out.rest[entities.identity_bytes..].* = saved.encode();
+        return out;
     }
 
     pub fn checkpoint(self: *Tnt, space: storage.Space) !void {
         errdefer space.fail();
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         for (self.ids()) |entity| {
-            const row = self.primed.ref(self.primed.slotOf(entity).?);
+            const slot = self.primed.slotOf(entity).?;
+            const row = self.primed.ref(slot);
             const state = row.field("body");
             if (state.removed or !state.changes.dirty) continue;
-            try save(&batch, self.kind, entity, row.get());
-            state.stored = entities.space.columnOf(state.world, state.position);
+            try writer.save(entity, self.deps.entities.stored(slot), entities.space.columnOf(state.world, state.position), &record(self.kind, row.get()));
             state.changes.dirty = false;
         }
-        try batch.flush();
+        try writer.flush();
     }
 };
 
 test "saved TNT reads back as written" {
     const saved: Saved = .{ .fuse = 37, .owner = 0x1234, .power = 4, .fall_distance = 1.5, .fire_ticks = -1, .ticks_frozen = 3, .on_ground = true };
-    try std.testing.expectEqualDeep(saved, try Saved.decode(&saved.encode()));
+    try std.testing.expectEqualDeep(saved, try Saved.decode(&saved.encode(), &saved.encodeTail()));
 }

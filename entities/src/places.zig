@@ -146,6 +146,10 @@ pub const Places = struct {
             if (self.space.indexOf(column) == null) continue;
             var walk = self.space.entries(column, self.following);
             while (walk.next()) |entry| if (on) try self.order.resumeSlot(entry.slot) else self.order.pauseSlot(entry.slot);
+            // Kinds that keep their own turns see to them themselves: a still one of theirs takes
+            // its next turn in full, which finds whether its column ticks.
+            var own = self.space.entries(column, .{ .bits = self.following.bits.complement() });
+            while (own.next()) |entry| self.order.stirSlot(entry.slot);
         }
     }
 };

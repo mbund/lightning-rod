@@ -95,9 +95,27 @@ pub const Move = struct { sequence: u64, id: Id, slot: u32 };
 /// Where a row lies.
 pub const Spot = struct { block: Page, row: u32 };
 
+/// A kind told of an entity, by slot, whose rows may say less than it now is.
+pub const Owing = struct {
+    context: *anyopaque,
+    function: *const fn (*anyopaque, u32) void,
+
+    pub fn init(comptime Context: type, context: *Context, comptime function: fn (*Context, u32) void) Owing {
+        const Adapter = struct {
+            fn owe(raw: *anyopaque, slot: u32) void {
+                function(@ptrCast(@alignCast(raw)), slot);
+            }
+        };
+        return .{ .context = context, .function = Adapter.owe };
+    }
+};
+
 pub const Core = struct {
     pool: *Pool,
     directory: *Directory,
+    /// Who hears of an entity whose rows may say less than it now is: stirred, or starting or
+    /// stopping its turns. None for a kind whose rows stand for no still ticks.
+    owing: ?Owing = null,
     layout: *const Layout,
     /// The blocks in sequence order, and the sequence of each one's first row.
     blocks: Array(u32),
@@ -291,6 +309,14 @@ pub const Core = struct {
         self.setBit(self.page(entry.block), self.layout.still, entry.row, false);
     }
 
+    /// Its kind hears its rows may say less than the entity in a slot now is. One without a row
+    /// yet is coming into memory, and its kind sees to it.
+    pub fn owe(self: *const Core, slot: u32) void {
+        const owing = self.owing orelse return;
+        if (self.directory.entry(slot).block == none) return;
+        owing.function(owing.context, slot);
+    }
+
     /// Whether the row was marked still by its kind.
     pub fn isStill(self: *const Core, block: Page, row: u32) bool {
         return self.bit(block, self.layout.still, row);
@@ -317,6 +343,7 @@ pub const Core = struct {
         const block = self.page(entry.block);
         self.setBit(block, self.layout.awake, entry.row, entry.awake);
         self.setBit(block, self.layout.still, entry.row, false);
+        self.owe(slot);
         if (self.sequences(block)[entry.row] == entry.sequence) return false;
         try self.moves.ensure(self.move_count + 1);
         self.setBit(block, self.layout.moving, entry.row, true);

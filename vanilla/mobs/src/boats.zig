@@ -181,7 +181,9 @@ pub const Boats = struct {
     /// it fell, its fire, how frozen it is, and whether it was on the ground. The rest begins anew
     /// when it is read, as vanilla's does. A chest's contents are kept as its owner's slots.
     pub const Saved = struct {
-        pub const encoded_size = 18;
+        pub const encoded_size = 10;
+        /// What changes every tick it bobs or falls, kept after its motion: its fall.
+        pub const tail_bytes = 8;
         fall_distance: f64 = 0,
         fire_ticks: i16 = 0,
         ticks_frozen: i32 = 0,
@@ -194,33 +196,39 @@ pub const Boats = struct {
         }
 
         pub fn encode(self: Saved) [encoded_size]u8 {
-            var bytes: [encoded_size]u8 = @splat(0);
+            var bytes: [encoded_size]u8 = undefined;
             bytes[0] = 1;
-            std.mem.writeInt(u64, bytes[1..9], @bitCast(self.fall_distance), .little);
-            std.mem.writeInt(i16, bytes[9..11], self.fire_ticks, .little);
-            std.mem.writeInt(i32, bytes[11..15], self.ticks_frozen, .little);
-            bytes[15] = @intFromBool(self.on_ground);
-            bytes[16] = @backingInt(self.model.variant);
-            bytes[17] = @intFromBool(self.model.chest);
+            std.mem.writeInt(i16, bytes[1..3], self.fire_ticks, .little);
+            std.mem.writeInt(i32, bytes[3..7], self.ticks_frozen, .little);
+            bytes[7] = @intFromBool(self.on_ground);
+            bytes[8] = @backingInt(self.model.variant);
+            bytes[9] = @intFromBool(self.model.chest);
             return bytes;
         }
 
-        pub fn decode(bytes: []const u8) !Saved {
-            if (bytes.len != encoded_size or bytes[0] != 1 or bytes[15] > 1 or bytes[16] >= variant_count or bytes[17] > 1) return error.CorruptBoat;
-            const fall_distance: f64 = @bitCast(std.mem.readInt(u64, bytes[1..9], .little));
+        pub fn encodeTail(self: Saved) [tail_bytes]u8 {
+            var bytes: [tail_bytes]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, @bitCast(self.fall_distance), .little);
+            return bytes;
+        }
+
+        pub fn decode(bytes: []const u8, tail: *const [tail_bytes]u8) !Saved {
+            if (bytes.len != encoded_size or bytes[0] != 1 or bytes[7] > 1 or bytes[8] >= variant_count or bytes[9] > 1) return error.CorruptBoat;
+            const fall_distance: f64 = @bitCast(std.mem.readInt(u64, tail, .little));
             if (!std.math.isFinite(fall_distance)) return error.CorruptBoat;
             return .{
                 .fall_distance = fall_distance,
-                .fire_ticks = std.mem.readInt(i16, bytes[9..11], .little),
-                .ticks_frozen = std.mem.readInt(i32, bytes[11..15], .little),
-                .on_ground = bytes[15] == 1,
-                .model = .{ .variant = @fromBackingInt(@intCast(bytes[16])), .chest = bytes[17] == 1 },
+                .fire_ticks = std.mem.readInt(i16, bytes[1..3], .little),
+                .ticks_frozen = std.mem.readInt(i32, bytes[3..7], .little),
+                .on_ground = bytes[7] == 1,
+                .model = .{ .variant = @fromBackingInt(@intCast(bytes[8])), .chest = bytes[9] == 1 },
             };
         }
     };
 
     const record_prefix = 0x42;
-    pub const record_bytes = entities.encoded_bytes + Saved.encoded_size;
+    /// Its rows: its motion and fall, and its identity and the rest.
+    const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = Saved.tail_bytes, .rest = entities.identity_bytes + Saved.encoded_size });
 
     deps: Dependencies,
     config: Configuration,
@@ -237,7 +245,7 @@ pub const Boats = struct {
     seeds: std.Random.DefaultPrng,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
+    column_reads: *Kept.Prefetch = undefined,
     /// Boats gone since their records were last let go.
     retired: []entities.Id,
     retired_count: usize = 0,
@@ -309,7 +317,7 @@ pub const Boats = struct {
         // A player riding a boat is paired with the boat's passengers.
         try deps.replication.addVehicles(.{ .context = self, .carrying = carrying });
         try deps.entities.addTicker(.init(Boats, self, kinds, 1));
-        self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
+        self.column_reads = try allocator.create(Kept.Prefetch);
         try deps.entities.addColumnHolder(.init(Boats, self, loadColumns, unloadColumns));
         try self.boats.register(deps.entities);
         // AbstractBoat: canBeCollidedWith, isPushable and isPickable while it is in the world, and
@@ -1264,11 +1272,13 @@ pub const Boats = struct {
 
     /// The records of boats that went go too, and their bodies and places with them.
     fn forgetRetired(self: *Boats) !void {
+        var writer: Kept.Writer = .init(self.table);
         for (self.retired[0..self.retired_count]) |entity| {
             const slot = self.boats.slotOf(entity) orelse continue;
-            if (self.boats.group(slot, "body").stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
+            try writer.forget(entity, self.deps.entities.stored(slot));
             self.boats.leave(self.deps.entities, slot);
         }
+        try writer.flush();
         self.retired_count = 0;
     }
 
@@ -1363,7 +1373,7 @@ pub const Boats = struct {
     }
 
     fn unloadColumn(self: *Boats, column: entities.Column) anyerror!void {
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         var leaving_count: usize = 0;
         var walk = self.places.space.entries(column, self.kinds);
         while (walk.next()) |entry| {
@@ -1377,79 +1387,73 @@ pub const Boats = struct {
             const kind = self.deps.entities.directory.entry(slot).kind;
             while (riders.count > 0) self.letGo(slot, riders.count - 1);
             const row = self.boats.ref(slot).get();
-            self.boats.leave(self.deps.entities, slot);
+            const stored = self.deps.entities.stored(slot);
             if (row.body.removed) {
-                if (row.body.stored) |was| try batch.delete(entities.durable.key(record_prefix, was, entity));
-                continue;
+                try writer.forget(entity, stored);
+            } else {
+                try writer.save(entity, stored, entities.space.columnOf(row.body.world, row.body.position), &record(kind, row));
             }
-            try save(&batch, kind, entity, row);
+            self.boats.leave(self.deps.entities, slot);
         }
-        try batch.flush();
+        try writer.flush();
     }
 
     fn loadColumns(self: *Boats, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, record_prefix, columns, Boats, self, loadColumn);
+        try self.column_reads.load(self.table, columns, Boats, self, loadColumn);
     }
 
     fn unloadColumns(self: *Boats, columns: []const entities.Column) anyerror!void {
         for (columns) |column| try self.unloadColumn(column);
     }
 
-    fn loadColumn(self: *Boats, column: entities.Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
-        var records_read: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
-        while (true) {
-            const found = try reader.next(&records_read);
-            if (found.len == 0) break;
-            for (found) |record| {
-                // Still in memory, moved to another column since it was saved: its record was left behind.
-                if (self.boats.contains(record.id)) continue;
-                if (record.value.len != record_bytes) return error.CorruptBoat;
-                const decoded = try entities.decode(record.value[0..entities.encoded_bytes]);
-                const saved = try Saved.decode(record.value[entities.encoded_bytes..]);
-                if (!std.meta.eql(self.modelOf(decoded.kind), saved.model)) return error.CorruptBoat;
-                var state = decoded.body;
-                if (!entities.valid(state)) return error.InvalidEntity;
-                state.on_ground = saved.on_ground;
-                state.stored = column;
-                state.changes.dirty = false;
-                _ = try self.boats.enter(self.deps.entities, record.id, shapeOf(decoded.kind), .{
-                    .body = state,
-                    .entity = .{
-                        .random = JavaRandom.init(@bitCast(self.seeds.next())),
-                        .old_position = state.position,
-                        .fall_distance = saved.fall_distance,
-                        .fire_ticks = saved.fire_ticks,
-                        .ticks_frozen = saved.ticks_frozen,
-                    },
-                    .boat = .{},
-                    .vessel = .{ .model = saved.model },
-                });
-            }
+    fn loadColumn(self: *Boats, column: entities.Column, reader: *Kept.Reader) anyerror!void {
+        while (try reader.next()) |found| {
+            // Still in memory, moved to another column since it was saved: its rows were left behind.
+            if (self.boats.contains(found.id)) continue;
+            const decoded = try entities.decode(found.record.rest[0..entities.identity_bytes], found.record.motion[0..entities.durable.Motion.bytes]);
+            const saved = try Saved.decode(found.record.rest[entities.identity_bytes..], found.record.motion[entities.durable.Motion.bytes..]);
+            if (!std.meta.eql(self.modelOf(decoded.kind), saved.model)) return error.CorruptBoat;
+            var state = decoded.body;
+            state.on_ground = saved.on_ground;
+            state.changes.dirty = false;
+            const slot = try self.boats.enter(self.deps.entities, found.id, shapeOf(decoded.kind), .{
+                .body = state,
+                .entity = .{
+                    .random = JavaRandom.init(@bitCast(self.seeds.next())),
+                    .old_position = state.position,
+                    .fall_distance = saved.fall_distance,
+                    .fire_ticks = saved.fire_ticks,
+                    .ticks_frozen = saved.ticks_frozen,
+                },
+                .boat = .{},
+                .vessel = .{ .model = saved.model },
+            });
+            self.deps.entities.stored(slot).* = Kept.said(found.record, column);
         }
     }
 
-    fn save(batch: *entities.durable.Batch(record_bytes), kind: u32, entity: entities.Id, row: Row) !void {
-        const here = entities.space.columnOf(row.body.world, row.body.position);
-        if (row.body.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
-        var value: [record_bytes]u8 = undefined;
-        entities.encode(kind, row.body, value[0..entities.encoded_bytes]);
-        @memcpy(value[entities.encoded_bytes..], &Saved.of(row).encode());
-        try batch.put(entities.durable.key(record_prefix, here, entity), &value);
+    /// Its rows as they would be written now.
+    fn record(kind: u32, row: Row) Kept.Record {
+        var out: Kept.Record = undefined;
+        const saved = Saved.of(row);
+        entities.encode(kind, row.body, out.rest[0..entities.identity_bytes], out.motion[0..entities.durable.Motion.bytes]);
+        out.motion[entities.durable.Motion.bytes..].* = saved.encodeTail();
+        out.rest[entities.identity_bytes..].* = saved.encode();
+        return out;
     }
 
     pub fn checkpoint(self: *Boats, space: storage.Space) !void {
         errdefer space.fail();
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         for (self.ids()) |entity| {
             const slot = self.boats.slotOf(entity).?;
             const row = self.boats.ref(slot);
             const state = row.field("body");
             if (state.removed or !state.changes.dirty) continue;
-            try save(&batch, self.deps.entities.directory.entry(slot).kind, entity, row.get());
-            state.stored = entities.space.columnOf(state.world, state.position);
+            try writer.save(entity, self.deps.entities.stored(slot), entities.space.columnOf(state.world, state.position), &record(self.deps.entities.directory.entry(slot).kind, row.get()));
             state.changes.dirty = false;
         }
-        try batch.flush();
+        try writer.flush();
     }
 };
 

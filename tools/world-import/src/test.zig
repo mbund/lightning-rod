@@ -548,14 +548,16 @@ test "Java world import reopens terrain players containers items and orbs throug
     try std.testing.expectEqual(@as(?u128, mapped), metadata.owner);
     try std.testing.expectEqual(@as(u16, 7), metadata.pickup_delay);
     // The orb is kept as the orbs' store keeps it, under its column.
-    var orb_bytes: [vanilla.Experience.record_bytes]u8 = undefined;
-    const orb_key = entity_store.durable.key(0x30, .{ .world = world, .x = -1, .z = -1 }, 2);
-    try std.testing.expectEqual(@as(?usize, orb_bytes.len), try records.Table.init(try store.openSpace(vanilla.Experience.id), native.workspace.resources).get(&orb_key, &orb_bytes));
-    const body = try entity_store.decode(orb_bytes[0..entity_store.encoded_bytes]);
+    var orb: vanilla.Experience.Kept.Record = undefined;
+    const orb_column: entity_store.Column = .{ .world = world, .x = -1, .z = -1 };
+    const orb_table = records.Table.init(try store.openSpace(vanilla.Experience.id), native.workspace.resources);
+    try std.testing.expectEqual(@as(?usize, orb.rest.len), try orb_table.get(&entity_store.durable.key(0x30, orb_column, 2, .rest), &orb.rest));
+    try std.testing.expectEqual(@as(?usize, orb.motion.len), try orb_table.get(&entity_store.durable.key(0x30, orb_column, 2, .motion), &orb.motion));
+    const body = try entity_store.decode(orb.rest[0..entity_store.identity_bytes], orb.motion[0..entity_store.durable.Motion.bytes]);
     try std.testing.expectEqual(@as(u128, 1001), body.body.uuid);
     try std.testing.expectEqual(@as(u32, @intCast(game_data.registry.entityId("minecraft:experience_orb").?)), body.kind);
-    // The mobs are kept as the mobs' store keeps them, under their column: a record's uuid from
-    // its third byte and its first kin byte at 136.
+    // The mobs are kept as the mobs' store keeps them, under their column: a rest row's uuid from
+    // its third byte and its first kin byte at 80.
     const mob_table = records.Table.init(try store.openSpace(vanilla.Mobs.id), native.workspace.resources);
     var warm: ?u8 = null;
     for (game_data.registry.named_registries) |named| {
@@ -565,11 +567,11 @@ test "Java world import reopens terrain players containers items and orbs throug
         };
     }
     for ([_]u8{ warm.?, 14 | vanilla.SheepWool.sheared_bit, 0 }, 0..) |kin, index| {
-        var record: [160]u8 = undefined;
-        const mob_key = entity_store.durable.key(3, .{ .world = world, .x = -1, .z = -1 }, 3 + index);
-        try std.testing.expectEqual(@as(?usize, record.len), try mob_table.get(&mob_key, &record));
+        var record: [256]u8 = undefined;
+        const mob_key = entity_store.durable.key(3, .{ .world = world, .x = -1, .z = -1 }, 3 + index, .rest);
+        try std.testing.expect(try mob_table.get(&mob_key, &record) != null);
         try std.testing.expectEqual(@as(u128, 2000 + index), std.mem.readInt(u128, record[2..18], .little));
-        try std.testing.expectEqual(kin, record[136]);
+        try std.testing.expectEqual(kin, record[80]);
     }
     // The furnace column's pending ticks, blocks then fluids, the overdue one due at once, and their
     // kinds by name in the order first met.

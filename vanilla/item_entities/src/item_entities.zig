@@ -113,11 +113,9 @@ pub const ItemEntities = struct {
     /// is not living.
     pub const Stuck = @import("vanilla_bodies").block_effects.Stuck;
 
-    /// An item in memory: its state, and where its record in the store lies, which a move to
-    /// another column leaves behind until the next save.
+    /// An item in memory: its state, and whether its rows no longer hold it.
     pub const Item = struct {
         metadata: Metadata,
-        stored: ?Column = null,
         dirty: bool = true,
         /// While it is still: what the block it rests on takes from its move ticks.
         rest: Rest = .{ .speed = 1, .friction = 1 },
@@ -160,7 +158,7 @@ pub const ItemEntities = struct {
     /// The store: each item kept under its column.
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *entities.durable.Prefetch(record_bytes) = undefined,
+    column_reads: *Kept.Prefetch = undefined,
     /// Items read, for measuring what each system looks at.
     reads: u64 = 0,
     /// Room for the columns holding any, for a restart to load again.
@@ -169,14 +167,78 @@ pub const ItemEntities = struct {
     restart_run: [256]Column = undefined,
 
     const record_prefix = 0x30;
-    pub const record_bytes = entities.encoded_bytes + Metadata.encoded_size;
+    /// ItemEntity.LIFETIME: the age an item goes at, and so the most ticks one lies still through.
+    /// One that never goes has its rows written again as often.
+    pub const lifetime = 6000;
+    /// Its rows: its motion, then its ticks and age and its revision, and its identity and the
+    /// rest of its state, then what its still ticks go by. Lying still, its rows stand for its
+    /// ticks there, so its fall and counts going on write nothing.
+    pub const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = 16, .rest = entities.identity_bytes + Metadata.encoded_size - 16 + Stillness.bytes, .still = lifetime });
 
-    /// An item as the store keeps it, for tools that write worlds: its key under its column,
-    /// and its body and state.
-    pub fn storeRecord(entity: entities.Id, body: entities.Body, metadata: Metadata, value: *[record_bytes]u8) entities.durable.Key {
-        entities.encode(kind, body, value[0..entities.encoded_bytes]);
-        metadata.encode(value[entities.encoded_bytes..]);
-        return entities.durable.key(record_prefix, columnOf(body), entity);
+    /// What a still item's ticks go by besides its state: the id clients know it by, whose phase
+    /// says which of them move it, and what the block it rests on takes from those.
+    pub const Stillness = struct {
+        given: u32,
+        rest: Rest,
+
+        const bytes = 4 + 8 + 8;
+    };
+
+    /// An item's rows as they would be written now, standing for the still ticks after `running`
+    /// where it takes its turns. Its state's encoding is split: its ticks and age at 1 and its
+    /// revision at 31 follow the motion, the rest goes in the rest row.
+    pub fn record(body: entities.Body, metadata: Metadata, stillness: Stillness, running: ?u64) Kept.Record {
+        var encoded: [Metadata.encoded_size]u8 = undefined;
+        metadata.encode(&encoded);
+        var out: Kept.Record = undefined;
+        entities.encode(kind, body, out.rest[0..entities.identity_bytes], out.motion[0..entities.durable.Motion.bytes]);
+        const tail = out.motion[entities.durable.Motion.bytes..][0..16];
+        tail[0..8].* = encoded[1..9].*;
+        tail[8..16].* = encoded[31..39].*;
+        const state = out.rest[entities.identity_bytes..];
+        state[0] = encoded[0];
+        state[1..23].* = encoded[9..31].*;
+        state[23..][0 .. encoded.len - 39].* = encoded[39..].*;
+        // What still ticks go by, only where its rows stand for any: its id changes as it comes
+        // into memory again.
+        const kept = state[23 + encoded.len - 39 ..][0..Stillness.bytes];
+        @memset(kept, 0);
+        if (running != null) {
+            std.mem.writeInt(u32, kept[0..4], stillness.given, .little);
+            std.mem.writeInt(u64, kept[4..12], @bitCast(stillness.rest.speed), .little);
+            std.mem.writeInt(u64, kept[12..20], @bitCast(stillness.rest.friction), .little);
+        }
+        Kept.anchor(&out, running);
+        return out;
+    }
+
+    fn metadataOf(from: *const Kept.Record) !Metadata {
+        var encoded: [Metadata.encoded_size]u8 = undefined;
+        const tail = from.motion[entities.durable.Motion.bytes..][0..16];
+        const state = from.rest[entities.identity_bytes..];
+        encoded[0] = state[0];
+        encoded[1..9].* = tail[0..8].*;
+        encoded[9..31].* = state[1..23].*;
+        encoded[31..39].* = tail[8..16].*;
+        encoded[39..].* = state[23..][0 .. encoded.len - 39].*;
+        return decode(&encoded);
+    }
+
+    fn stillnessOf(from: *const Kept.Record) !Stillness {
+        const kept = from.rest[from.rest.len - Stillness.bytes ..][0..Stillness.bytes];
+        const stillness: Stillness = .{
+            .given = std.mem.readInt(u32, kept[0..4], .little),
+            .rest = .{ .speed = @bitCast(std.mem.readInt(u64, kept[4..12], .little)), .friction = @bitCast(std.mem.readInt(u64, kept[12..20], .little)) },
+        };
+        if (!std.math.isFinite(stillness.rest.speed) or !std.math.isFinite(stillness.rest.friction)) return error.Corrupt;
+        return stillness;
+    }
+
+    /// A still item's tick, as far as its rows go: ItemTick's closed form for one at rest, but
+    /// for the merge check, which found nothing or its rows would have been written.
+    pub fn still(body: *entities.Body, metadata: *Metadata, stillness: Stillness) void {
+        rest(body, metadata, stillness.given, stillness.rest.speed, stillness.rest.friction);
+        if (metadata.age != -32768) metadata.age += 1;
     }
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*ItemEntities {
@@ -202,9 +264,11 @@ pub const ItemEntities = struct {
         };
         try deps.digests.register(.init(ItemEntities, self, id, ItemEntities.digest));
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 6 * 16 });
-        self.column_reads = try allocator.create(entities.durable.Prefetch(record_bytes));
+        self.column_reads = try allocator.create(Kept.Prefetch);
         try deps.entities.addColumnHolder(.init(ItemEntities, self, loadColumns, unloadColumns));
         try self.items.register(self.deps.entities);
+        // An item stirred, or starting or stopping its turns, has its rows written again.
+        self.items.core.owing = .init(ItemEntities, self, markDirty);
         return self;
     }
 
@@ -347,12 +411,13 @@ pub const ItemEntities = struct {
     }
 
     /// A still item's state after its tick: its counts and its motion, which its clients step
-    /// alike, are nothing new to replication.
+    /// alike, are nothing new to replication, and its rows stand for them (`still`).
     pub fn restAt(self: *ItemEntities, at: u32, metadata: Metadata) void {
         const item = self.items.group(at, "item");
         assert(item.metadata.on_ground == metadata.on_ground and item.metadata.fire_ticks == metadata.fire_ticks and item.metadata.collection == metadata.collection);
         item.metadata = metadata;
-        self.markDirty(at);
+        // Its rows stand for its still ticks, but for at most a lifetime of them.
+        if (metadata.ticks % lifetime == 0) self.markDirty(at);
     }
 
     /// Its state written where it is kept.
@@ -405,7 +470,6 @@ pub const ItemEntities = struct {
     fn canMerge(metadata: Metadata) bool {
         return metadata.alive and metadata.pickup_delay != 32767 and metadata.age != -32768;
     }
-
 
     pub fn isStill(self: *const ItemEntities, at: u32) bool {
         return self.items.isStill(at);
@@ -481,19 +545,17 @@ pub const ItemEntities = struct {
         self.changes.remove(at);
         self.moved.remove(at);
         self.dirty_slots.remove(at);
-        const item = self.items.group(at, "item").*;
+        assert(!self.items.group(at, "item").metadata.alive);
+        var writer: Kept.Writer = .init(self.table);
+        try writer.forget(entity, self.deps.entities.stored(at));
+        try writer.flush();
         self.items.leave(self.deps.entities, at);
-        assert(!item.metadata.alive);
-        if (item.stored) |column| try self.table.putBatch(&.{.{ .key = &entities.durable.key(record_prefix, column, entity), .value = null }});
     }
 
-    fn unloadColumn(self: *ItemEntities, column: Column) anyerror!void {
-        return self.dropColumn(column, true);
-    }
-
-    /// A column's items go from memory, written to the store first when `kept`.
-    fn dropColumn(self: *ItemEntities, column: Column, kept: bool) !void {
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+    /// A column's items go from memory, written to the store first, standing for no still ticks:
+    /// nothing ticks them out of memory.
+    fn unloadColumn(self: *ItemEntities, column: Column) !void {
+        var writer: Kept.Writer = .init(self.table);
         // Copied, as each leaving changes the column.
         var leaving_count: usize = 0;
         var walk = self.places.space.entries(column, kinds);
@@ -506,17 +568,17 @@ pub const ItemEntities = struct {
             const at = self.items.slotOf(entity).?;
             self.changes.remove(at);
             self.moved.remove(at);
+            if (entities.verify) try self.verifyStood(entity, at, body);
             self.dirty_slots.remove(at);
-            const item = self.items.group(at, "item").*;
+            try writer.save(entity, self.deps.entities.stored(at), columnOf(body), &self.recordAt(at, body, false));
             self.items.leave(self.deps.entities, at);
-            if (kept) try save(&batch, entity, body, item);
             self.places.remove(entity);
         }
-        try batch.flush();
+        try writer.flush();
     }
 
     /// As on a restart, for benches to hold the records to: checkpointed, every item of the columns
-    /// held let go unwritten, and the columns loaded again from the store.
+    /// held written as it leaves memory and let go, and the columns loaded again from the store.
     pub fn restart(self: *ItemEntities) !void {
         try self.checkpoint(self.deps.storage);
         self.restart_columns.reset();
@@ -538,7 +600,7 @@ pub const ItemEntities = struct {
             }
         };
         std.sort.pdqContext(0, held, Sort{ .values = &self.restart_columns });
-        for (0..held) |at| try self.dropColumn(self.restart_columns.at(at).*, false);
+        for (0..held) |at| try self.unloadColumn(self.restart_columns.at(at).*);
         // Read back a run at a time, as columns coming into memory are.
         const run = &self.restart_run;
         var start: usize = 0;
@@ -551,63 +613,74 @@ pub const ItemEntities = struct {
     }
 
     fn loadColumns(self: *ItemEntities, columns: []const Column) anyerror!void {
-        try self.column_reads.load(self.table, record_prefix, columns, ItemEntities, self, loadColumn);
+        try self.column_reads.load(self.table, columns, ItemEntities, self, loadColumn);
     }
 
     fn unloadColumns(self: *ItemEntities, columns: []const Column) anyerror!void {
         for (columns) |column| try self.unloadColumn(column);
     }
 
-    fn loadColumn(self: *ItemEntities, column: Column, reader: *entities.durable.Prefetch(record_bytes).Reader) anyerror!void {
-        var found_rows: [16]entities.durable.ColumnReader(record_bytes).Row = undefined;
-        while (true) {
-            const found = try reader.next(&found_rows);
-            if (found.len == 0) break;
-            for (found) |row| {
-                // Still in memory, moved to another column since it was saved: its record was left behind.
-                if (self.items.contains(row.id)) continue;
-                if (row.value.len != record_bytes) return error.Corrupt;
-                const decoded = try entities.decode(row.value[0..entities.encoded_bytes]);
-                const body = decoded.body;
-                const metadata = try decode(row.value[entities.encoded_bytes..record_bytes]);
-                if (!entities.valid(body)) return error.InvalidEntity;
-                _ = try self.items.enter(self.deps.entities, row.id, shape, .{ .body = body, .item = .{ .metadata = metadata, .stored = column, .dirty = false } });
-                self.changes.insert(self.items.slotOf(row.id).?);
-            }
+    fn loadColumn(self: *ItemEntities, column: Column, reader: *Kept.Reader) anyerror!void {
+        while (try reader.next()) |found| {
+            // Still in memory, moved to another column since it was saved: its rows were left behind.
+            if (self.items.contains(found.id)) continue;
+            const decoded = try entities.decode(found.record.rest[0..entities.identity_bytes], found.record.motion[0..entities.durable.Motion.bytes]);
+            if (decoded.kind != kind) return error.Corrupt;
+            var body = decoded.body;
+            var metadata = try metadataOf(found.record);
+            const stillness = try stillnessOf(found.record);
+            // Its rows stood for the still ticks it lay through since they were written.
+            for (0..try Kept.stillTicks(found.record, self.deps.entities.now())) |_| still(&body, &metadata, stillness);
+            const at = try self.items.enter(self.deps.entities, found.id, shape, .{ .body = body, .item = .{ .metadata = metadata, .dirty = false, .rest = stillness.rest } });
+            self.deps.entities.stored(at).* = Kept.said(found.record, column);
+            self.changes.insert(at);
         }
     }
 
-    /// An item's record put where it is now, and the one it left behind removed.
-    fn save(batch: *entities.durable.Batch(record_bytes), entity: entities.Id, body: entities.Body, item: Item) !void {
-        const here = columnOf(body);
-        if (item.stored) |was| if (!std.meta.eql(was, here)) try batch.delete(entities.durable.key(record_prefix, was, entity));
-        var value: [record_bytes]u8 = undefined;
-        entities.encode(kind, body, value[0..entities.encoded_bytes]);
-        item.metadata.encode(value[entities.encoded_bytes..]);
-        try batch.put(entities.durable.key(record_prefix, here, entity), &value);
+    /// Its rows as last written, taken through the still ticks they stand for as a fresh start
+    /// takes them, held to the item as it is: nothing changed it since they were written but
+    /// its still ticks, or they would have been written again.
+    fn verifyStood(self: *ItemEntities, entity: entities.Id, at: u32, body: entities.Body) !void {
+        const item = self.items.group(at, "item");
+        if (item.dirty) return;
+        var kept: Kept.Record = undefined;
+        if (!try Kept.fetch(self.table, entity, self.deps.entities.stored(at).*, &kept)) return;
+        var stood = (try entities.decode(kept.rest[0..entities.identity_bytes], kept.motion[0..entities.durable.Motion.bytes])).body;
+        var metadata = try metadataOf(&kept);
+        const stillness = try stillnessOf(&kept);
+        for (0..try Kept.stillTicks(&kept, self.deps.entities.now())) |_| still(&stood, &metadata, stillness);
+        const expected = record(stood, metadata, stillness, null);
+        const actual = record(body, item.metadata, stillness, null);
+        if (!std.mem.eql(u8, &expected.motion, &actual.motion) or !std.mem.eql(u8, &expected.rest, &actual.rest))
+            std.debug.panic("item {d}'s rows taken through their still ticks part from it: {any} {any}, it is {any} {any}", .{ entity, stood, metadata, body, item.metadata });
+    }
+
+    /// The rows of the item in a slot as they would be written now: standing for its still
+    /// ticks from now on where it takes its turns, for none where it does not.
+    fn recordAt(self: *const ItemEntities, at: u32, body: entities.Body, running: bool) Kept.Record {
+        const item = self.items.group(at, "item");
+        return record(body, item.metadata, .{ .given = self.givenIdAt(at), .rest = item.rest }, if (running) self.deps.entities.now() else null);
     }
 
     /// Writes the items changed since the last checkpoint, and only those: the rest are not looked
     /// at.
     pub fn checkpoint(self: *ItemEntities, _: lightning_rod.storage.Space) !void {
-        var batch: entities.durable.Batch(record_bytes) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         for (self.dirty_slots.values()) |index| {
             const at: u32 = @intCast(index);
             const entity = self.deps.entities.directory.entry(at).id;
             const item = self.items.group(at, "item");
             if (!item.metadata.alive) {
-                // Gone but not yet forgotten: its record goes now, and nothing comes back.
-                if (item.stored) |column| try batch.delete(entities.durable.key(record_prefix, column, entity));
-                item.stored = null;
+                // Gone but not yet forgotten: its rows go now, and nothing comes back.
+                try writer.forget(entity, self.deps.entities.stored(at));
                 continue;
             }
             if (!item.dirty) continue;
             const body = (self.deps.entities.body(at) orelse return error.Corrupt).*;
-            try save(&batch, entity, body, item.*);
-            item.stored = columnOf(body);
+            try writer.save(entity, self.deps.entities.stored(at), columnOf(body), &self.recordAt(at, body, self.deps.entities.runs(at)));
             item.dirty = false;
         }
-        try batch.flush();
+        try writer.flush();
         // Written: none is changed since. A failed write leaves them for the next.
         self.dirty_slots.clear();
     }

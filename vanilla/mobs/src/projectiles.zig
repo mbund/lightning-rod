@@ -148,18 +148,6 @@ const Projectile = extern struct {
     owner_mob: u64 = 0,
     /// AbstractArrow.baseDamage.
     base_damage: f64 = 2.0,
-    /// The tick its times hold through while it is out of memory: the one it left memory on, or
-    /// the checkpoint that last kept it, which every tick in memory dirties it for. Out of memory
-    /// nothing ticks it, so it comes back that far behind.
-    saved_at: u64 = 0,
-
-    /// Its times moved on by `ticks` it stood still for out of memory: as old as it was. Zero is
-    /// a time it never had.
-    fn standStill(self: *Projectile, ticks: u64) void {
-        if (ticks == 0) return;
-        self.born_at += ticks;
-        if (self.landed_at != 0) self.landed_at += ticks;
-    }
 };
 
 /// A record in hand for a batch: the projectile where memory keeps it, edited in place, and
@@ -192,18 +180,10 @@ const IndexOp = struct {
     mark: bool,
 };
 
-/// What the store holds of a projectile, after its record in memory: the column it was
-/// last saved under, and whether it changed since.
+/// What memory keeps of a projectile after its record: whether it changed since its rows were
+/// written.
 const Stored = extern struct {
-    world: u32 = 0,
-    x: i32 = 0,
-    z: i32 = 0,
-    stored: bool = false,
     dirty: bool = false,
-
-    fn column(self: Stored) entities.space.Column {
-        return .{ .world = self.world, .x = self.x, .z = self.z };
-    }
 };
 
 /// A saved projectile to delete at the checkpoint.
@@ -266,6 +246,32 @@ pub const Projectiles = struct {
     /// A projectile as memory keeps it: its record, then `Stored`.
     const Record = struct { bytes: [record_max]u8 align(16) };
     const record_max = std.mem.alignForward(usize, @sizeOf(Projectile) + @sizeOf(Stored), 16);
+    /// Its rows: its motion, then its life and time in the ground, and the rest of its record,
+    /// those fields zeroed there and its times as ages. Stuck still, its rows stand for its ticks
+    /// there, so its counts going on write nothing.
+    const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = 8, .rest = @sizeOf(Projectile), .still = despawn_ticks });
+    const counts_at = @offsetOf(Projectile, "life");
+
+    /// Its rows as they would be written at `now`, the tick its clock reads, standing for the
+    /// still ticks after it where it takes its turns. Its times go as ages as of `now`, so they
+    /// say the same while it stands out of turn, its times moving on with the clock.
+    fn rowsOf(projectile: *const Projectile, now: u64, running: bool) Kept.Record {
+        var out: Kept.Record = .{ .motion = undefined, .rest = std.mem.asBytes(projectile).* };
+        out.motion[0..entities.durable.Motion.bytes].* = (entities.durable.Motion{ .position = projectile.position, .velocity = projectile.velocity, .yaw = projectile.yaw, .pitch = projectile.pitch }).encode();
+        out.motion[entities.durable.Motion.bytes..][0..8].* = out.rest[counts_at..][0..8].*;
+        // Position then velocity, yaw then pitch, and life then time in the ground, each pair side
+        // by side.
+        comptime assert(@offsetOf(Projectile, "velocity") == @offsetOf(Projectile, "position") + 24 and @offsetOf(Projectile, "pitch") == @offsetOf(Projectile, "yaw") + 4 and @offsetOf(Projectile, "in_ground_time") == counts_at + 4);
+        @memset(out.rest[@offsetOf(Projectile, "position")..][0..48], 0);
+        @memset(out.rest[@offsetOf(Projectile, "yaw")..][0..8], 0);
+        @memset(out.rest[counts_at..][0..8], 0);
+        assert(projectile.born_at <= now and projectile.landed_at <= now);
+        std.mem.writeInt(u64, out.rest[@offsetOf(Projectile, "born_at")..][0..8], now - projectile.born_at, .little);
+        // One past the age since it landed, none where it never did.
+        std.mem.writeInt(u64, out.rest[@offsetOf(Projectile, "landed_at")..][0..8], if (projectile.landed_at == 0) 0 else now - projectile.landed_at + 1, .little);
+        Kept.anchor(&out, if (running) now else null);
+        return out;
+    }
 
     deps: Dependencies,
     /// Every projectile. Read and written as copies, but for the batch in hand.
@@ -287,7 +293,7 @@ pub const Projectiles = struct {
     restart_count: usize = 0,
     table: records.Table,
     /// Columns read from the store a run at a time, as they come into memory.
-    column_reads: *entities.durable.Prefetch(@sizeOf(Projectile)) = undefined,
+    column_reads: *Kept.Prefetch = undefined,
     /// A projectile as memory keeps it, `Stored` past it.
     record_bytes: usize,
     /// How many projectiles there are.
@@ -413,10 +419,12 @@ pub const Projectiles = struct {
             // A client flies an arrow as the server does, from its spawn's rounded velocity.
             .client = .{ .simulates = .{} },
         });
-        self.column_reads = try allocator.create(entities.durable.Prefetch(@sizeOf(Projectile)));
+        self.column_reads = try allocator.create(Kept.Prefetch);
         try deps.entities.addColumnHolder(.init(Projectiles, self, loadColumns, unloadColumns));
         self.records.kinds = self.kinds;
         try self.records.register(self.deps.entities);
+        // One stirred, or whose column starts or stops ticking, has its rows written again.
+        self.records.core.owing = .init(Projectiles, self, owe);
         try deps.mobs.deps.world_blocks.follow(.init(Projectiles, self, blocksChanged));
         try deps.explosions.registerTarget(self.kinds, .{ .context = self, .look = lookExploded, .hit = hitExploded });
         // Mobs shoot through the projectiles once they start.
@@ -442,53 +450,74 @@ pub const Projectiles = struct {
     /// A column came into memory: its projectiles come back from the store, in id order, as each
     /// joined when shot. One still in memory, its record left behind, is passed over.
     fn loadColumns(self: *Projectiles, columns: []const entities.Column) anyerror!void {
-        try self.column_reads.load(self.table, record_prefix, columns, Projectiles, self, loadColumn);
+        try self.column_reads.load(self.table, columns, Projectiles, self, loadColumn);
     }
 
     fn unloadColumns(self: *Projectiles, columns: []const entities.Column) anyerror!void {
         for (columns) |column| try self.unloadColumn(column);
     }
 
-    fn loadColumn(self: *Projectiles, _: entities.Column, reader: *entities.durable.Prefetch(@sizeOf(Projectile)).Reader) anyerror!void {
-        try self.loadRows(reader);
-    }
-
-    fn loadRows(self: *Projectiles, reader: *entities.durable.ColumnReader(@sizeOf(Projectile))) !void {
-        var rows: [16]entities.durable.ColumnReader(@sizeOf(Projectile)).Row = undefined;
-        while (true) {
-            const found = try reader.next(&rows);
-            if (found.len == 0) break;
-            for (found, reader.keys[0..found.len]) |row, key| {
-                if (row.value.len != @sizeOf(Projectile)) return error.Corrupt;
-                if (self.records.contains(row.id)) continue;
-                var kept: Record = .{ .bytes = @splat(0) };
-                const bytes: []align(16) u8 = &kept.bytes;
-                @memcpy(bytes[0..row.value.len], row.value);
-                const column = entities.durable.columnOf(&key);
-                storedOf(self, bytes).* = .{ .world = column.world, .x = column.x, .z = column.z, .stored = true };
-                const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
-                if (projectile.id != row.id) return error.Corrupt;
-                // Out of memory nothing ticked it: it comes back as it left, its times moved on by
-                // as long.
-                if (projectile.saved_at > self.now) return error.Corrupt;
-                projectile.standStill(self.now - projectile.saved_at);
-                if (self.op_count + keys_per_projectile > self.ops.len) try self.applyIndex();
-                self.restoreEntries(projectile);
-                try self.addRecord(row.id, self.entity_types[@backingInt(projectile.kind)], kept);
-                const slot = self.records.slotOf(row.id).?;
-                try self.locate(slot, projectile);
-                // Its record is of an earlier run, or out of memory: this run keeps it again.
-                self.touch(row.id, &self.records.group(slot, "record").bytes);
-            }
+    fn loadColumn(self: *Projectiles, column: entities.Column, reader: *Kept.Reader) anyerror!void {
+        while (try reader.next()) |found| {
+            if (self.records.contains(found.id)) continue;
+            var record: Record = .{ .bytes = @splat(0) };
+            const projectile: *Projectile = @ptrCast(record.bytes[0..@sizeOf(Projectile)]);
+            try self.fromRows(found.id, found.record, projectile);
+            if (self.op_count + keys_per_projectile > self.ops.len) try self.applyIndex();
+            self.restoreEntries(projectile);
+            try self.addRecord(found.id, self.entity_types[@backingInt(projectile.kind)], record);
+            const slot = self.records.slotOf(found.id).?;
+            self.deps.entities.stored(slot).* = Kept.said(found.record, column);
+            try self.locate(slot, projectile);
+            // Its rows are of an earlier run, or out of memory: this run keeps it again.
+            self.touch(found.id, &self.records.group(slot, "record").bytes);
         }
         try self.applyIndex();
+    }
+
+    /// A projectile as its rows say it is before its first turn this tick.
+    fn fromRows(self: *const Projectiles, entity: u64, kept: *const Kept.Record, projectile: *Projectile) !void {
+        const bytes = std.mem.asBytes(projectile);
+        @memcpy(bytes, &kept.rest);
+        if (projectile.id != entity) return error.Corrupt;
+        const motion = try entities.durable.Motion.decode(kept.motion[0..entities.durable.Motion.bytes]);
+        bytes[counts_at..][0..8].* = kept.motion[entities.durable.Motion.bytes..][0..8].*;
+        projectile.position = motion.position;
+        projectile.velocity = motion.velocity;
+        projectile.yaw = motion.yaw;
+        projectile.pitch = motion.pitch;
+        // Its times, kept as ages, come back as of the tick its rows were written after, or out of
+        // turn as of now: nothing ticked it since. Then the still ticks its rows stood for.
+        const still_ticks = try Kept.stillTicks(kept, self.deps.inputs.tick);
+        if (still_ticks != 0 and (!projectile.in_ground or self.now + 1 != self.deps.inputs.tick)) return error.Corrupt;
+        const written = self.now - still_ticks;
+        if (projectile.born_at > written or (projectile.landed_at != 0 and projectile.landed_at - 1 > written)) return error.Corrupt;
+        projectile.born_at = written - projectile.born_at;
+        if (projectile.landed_at != 0) projectile.landed_at = written - (projectile.landed_at - 1);
+        projectile.in_ground_time += @intCast(still_ticks);
+        if (despawns(projectile)) projectile.life += @intCast(still_ticks);
+    }
+
+    /// Its rows as last written, taken through the still ticks they stand for as a fresh start
+    /// takes them, held to the projectile as it is: nothing changed it since they were written
+    /// but its still ticks, or they would have been written again.
+    fn verifyStood(self: *Projectiles, entity: u64) !void {
+        const slot = self.records.slotOf(entity) orelse return;
+        const bytes: []align(16) u8 = &self.records.group(slot, "record").bytes;
+        if (self.storedOf(bytes).dirty) return;
+        var kept: Kept.Record = undefined;
+        if (!try Kept.fetch(self.table, entity, self.deps.entities.stored(slot).*, &kept)) return;
+        var stood: Projectile = undefined;
+        try self.fromRows(entity, &kept, &stood);
+        const actual: *const Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
+        if (!std.meta.eql(stood, actual.*)) std.debug.panic("projectile {d}'s rows taken through their still ticks part from it: {any}, it is {any}", .{ entity, stood, actual.* });
     }
 
     /// A column left memory: its projectiles are saved under it and go, viewers told as of any
     /// removal, their stacks kept with the inventories.
     fn unloadColumn(self: *Projectiles, column: entities.Column) anyerror!void {
         if (self.count == 0) return;
-        var batch: entities.durable.Batch(@sizeOf(Projectile)) = .{ .table = self.table };
+        var writer: Kept.Writer = .init(self.table);
         const all = self.recordIds();
         var at: usize = 0;
         while (at < all.len) {
@@ -498,6 +527,7 @@ pub const Projectiles = struct {
                 const kept = self.recordOf(all[at]) orelse continue;
                 const projectile: *const Projectile = @ptrCast(kept.bytes[0..@sizeOf(Projectile)]);
                 if (!std.meta.eql(entities.space.columnOf(projectile.world, projectile.position), column)) continue;
+                if (entities.verify) try self.verifyStood(all[at]);
                 ids[count] = all[at];
                 count += 1;
             }
@@ -511,17 +541,14 @@ pub const Projectiles = struct {
             for (self.held[0..self.held_count]) |*held| {
                 defer self.held_settled += 1;
                 const entity = held.projectile.id;
-                const stored = self.storedOf(held.bytes);
-                if (stored.stored and !std.meta.eql(stored.column(), column)) try batch.delete(entities.durable.key(record_prefix, stored.column(), entity));
                 // Out of memory from now: nothing ticks it until it comes back.
-                held.projectile.saved_at = self.now;
-                try batch.put(entities.durable.key(record_prefix, column, entity), held.bytes[0..@sizeOf(Projectile)]);
+                try writer.save(entity, self.deps.entities.stored(self.records.slotOf(entity).?), column, &rowsOf(held.projectile, self.now, false));
                 try self.forgetEntries(held, .keep);
                 self.removeRecord(entity);
             }
         }
         try self.applyIndex();
-        try batch.flush();
+        try writer.flush();
     }
 
     /// Saves, forgets everything memory holds, and takes it back from the store, as a restart
@@ -549,8 +576,10 @@ pub const Projectiles = struct {
                 columns[column_count] = column;
                 column_count += 1;
             }
+            // Each written as it leaves memory, as a column's are.
+            self.touch(entity, &self.records.group(self.records.slotOf(entity).?, "record").bytes);
         }
-        try self.checkpoint(self.deps.storage);
+        try self.save(.leaving);
         self.clearRecords();
         self.index.clear();
         @memset(self.cells, 0);
@@ -585,6 +614,11 @@ pub const Projectiles = struct {
         return @ptrCast(@alignCast(bytes[self.record_bytes..][0..@sizeOf(Stored)]));
     }
 
+    /// A projectile stirred, or whose column starts or stops ticking: its rows are written again.
+    fn owe(self: *Projectiles, slot: u32) void {
+        self.touch(self.deps.entities.directory.entry(slot).id, &self.records.group(slot, "record").bytes);
+    }
+
     /// Notes a projectile as changed for the checkpoint to save.
     fn touch(self: *Projectiles, entity: u64, bytes: []align(16) u8) void {
         const stored = self.storedOf(bytes);
@@ -617,10 +651,9 @@ pub const Projectiles = struct {
 
     /// A projectile's record goes, as its record in hand says it was saved; the checkpoint
     /// deletes what was saved of it.
-    fn drop(self: *Projectiles, entity: u64, bytes: []align(16) u8) void {
-        const stored = self.storedOf(bytes);
-        if (stored.stored) {
-            self.gone[self.gone_count] = .{ .column = stored.column(), .id = entity };
+    fn drop(self: *Projectiles, entity: u64) void {
+        if (self.deps.entities.stored(self.records.slotOf(entity).?).column) |column| {
+            self.gone[self.gone_count] = .{ .column = column, .id = entity };
             self.gone_count += 1;
         }
         self.removeRecord(entity);
@@ -648,25 +681,30 @@ pub const Projectiles = struct {
     /// Saves what changed since the last checkpoint: projectiles under the column each is in.
     pub fn checkpoint(self: *Projectiles, space: storage.Space) !void {
         errdefer space.fail();
-        var batch: entities.durable.Batch(@sizeOf(Projectile)) = .{ .table = self.table };
-        for (self.gone[0..self.gone_count]) |gone| try batch.delete(entities.durable.key(record_prefix, gone.column, gone.id));
+        try self.save(.turns);
+    }
+
+    /// Whether the rows saved stand for the still ticks after them where their projectiles take
+    /// their turns, or for none, as the projectiles leave memory.
+    const Saving = enum { turns, leaving };
+
+    fn save(self: *Projectiles, saving: Saving) !void {
+        var writer: Kept.Writer = .init(self.table);
+        for (self.gone[0..self.gone_count]) |gone| {
+            var stored: entities.durable.Stored = .{ .column = gone.column };
+            try writer.forget(gone.id, &stored);
+        }
         self.gone_count = 0;
         for (self.dirty[0..self.dirty_count]) |entity| {
-            var kept = try self.loadRecord(entity) orelse continue;
-            const slot = self.records.slotOf(entity) orelse return error.Corrupt;
-            const bytes: []align(16) u8 = &kept.bytes;
-            const stored = self.storedOf(bytes);
-            const projectile: *Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
-            const here = entities.space.columnOf(projectile.world, projectile.position);
-            if (stored.stored and !std.meta.eql(stored.column(), here)) try batch.delete(entities.durable.key(record_prefix, stored.column(), entity));
-            // Kept in memory: its times hold through this checkpoint, which the clock reaches.
-            projectile.saved_at = self.now;
-            try batch.put(entities.durable.key(record_prefix, here, entity), bytes[0..@sizeOf(Projectile)]);
-            stored.* = .{ .world = here.world, .x = here.x, .z = here.z, .stored = true };
-            self.records.group(slot, "record").* = kept;
+            const slot = self.records.slotOf(entity) orelse continue;
+            const bytes: []align(16) u8 = &self.records.group(slot, "record").bytes;
+            const projectile: *const Projectile = @ptrCast(bytes[0..@sizeOf(Projectile)]);
+            const running = saving == .turns and self.ticksAt(projectile.world, projectile.position);
+            try writer.save(entity, self.deps.entities.stored(slot), entities.space.columnOf(projectile.world, projectile.position), &rowsOf(projectile, self.now, running));
+            self.storedOf(bytes).dirty = false;
         }
         self.dirty_count = 0;
-        try batch.flush();
+        try writer.flush();
     }
 
     /// Puts a projectile in the world, moving as shot, with its pickup stack and weapon in slots of
@@ -913,7 +951,8 @@ pub const Projectiles = struct {
         if (entities.verify) try self.verifyStill(slot, kept);
         projectile.in_ground_time += 1;
         if (despawns(projectile)) projectile.life += 1;
-        self.touch(projectile.id, bytes);
+        // Its rows stand for its still ticks, but for at most as many as one that goes lives.
+        if (@rem(projectile.in_ground_time, despawn_ticks) == 0) self.touch(projectile.id, bytes);
         return true;
     }
 
@@ -978,7 +1017,7 @@ pub const Projectiles = struct {
             if (projectile.removed) {
                 // Its entries and slots go while the record is still in hand, then the record.
                 try self.forgetEntries(held, .forget);
-                self.drop(projectile.id, held.bytes);
+                self.drop(projectile.id);
                 continue;
             }
             self.moveEntries(held);
@@ -1157,11 +1196,7 @@ pub const Projectiles = struct {
                     if (projectile.landed_at != 0) projectile.landed_at = self.now -% projectile.landed_at;
                 }
                 // Field by field: padding holds whatever the bytes held.
-                inline for (@typeInfo(Projectile).@"struct".field_names) |name| {
-                    // A save's marks are not its state.
-                    if (comptime std.mem.eql(u8, name, "saved_at")) continue;
-                    hasher.update(std.mem.asBytes(&@field(projectile, name)));
-                }
+                inline for (@typeInfo(Projectile).@"struct".field_names) |name| hasher.update(std.mem.asBytes(&@field(projectile, name)));
             }
         }
         return hasher.final();

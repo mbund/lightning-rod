@@ -1,6 +1,7 @@
-//! Entities kept for good: one record each, under the column it was in when saved, so a column
-//! comes back with one scan. Written at checkpoints and as a column leaves memory, read as one
-//! comes back; nothing here is touched while entities tick.
+//! Entities kept for good: two rows each, under the column it was in when saved, so a column
+//! comes back with one scan. Its motion row holds what changes nearly every tick, its rest row
+//! what seldom does, and a row is handed over only when it says something new. Written at
+//! checkpoints and as a column leaves memory, read as one comes back.
 
 const std = @import("std");
 const records = @import("records");
@@ -11,18 +12,22 @@ const space_module = @import("space.zig");
 pub const Id = u64;
 pub const Column = space_module.Column;
 
-pub const key_bytes = 1 + 4 + 4 + 4 + 8;
+pub const key_bytes = 1 + 4 + 4 + 4 + 8 + 1;
 
 pub const Key = [key_bytes]u8;
 
+/// Which of an entity's rows a key names: its rest first, so a scan meets it before its motion.
+pub const Part = enum(u8) { rest = 0, motion = 1 };
+
 /// Columns in key order by world, then x, then z, each flipped to sort as unsigned.
-pub fn key(prefix: u8, column: Column, entity: Id) Key {
+pub fn key(prefix: u8, column: Column, entity: Id, part: Part) Key {
     var bytes: Key = undefined;
     bytes[0] = prefix;
     std.mem.writeInt(u32, bytes[1..5], column.world, .big);
     std.mem.writeInt(u32, bytes[5..9], @as(u32, @bitCast(column.x)) ^ 0x8000_0000, .big);
     std.mem.writeInt(u32, bytes[9..13], @as(u32, @bitCast(column.z)) ^ 0x8000_0000, .big);
     std.mem.writeInt(u64, bytes[13..21], entity, .big);
+    bytes[21] = @backingInt(part);
     return bytes;
 }
 
@@ -35,6 +40,202 @@ pub fn columnOf(bytes: []const u8) Column {
         .world = std.mem.readInt(u32, bytes[1..5], .big),
         .x = @bitCast(std.mem.readInt(u32, bytes[5..9], .big) ^ 0x8000_0000),
         .z = @bitCast(std.mem.readInt(u32, bytes[9..13], .big) ^ 0x8000_0000),
+    };
+}
+
+fn partOf(bytes: []const u8) !Part {
+    return std.enums.fromInt(Part, bytes[21]) orelse error.Corrupt;
+}
+
+/// A body's motion as its motion row begins: position, velocity, yaw and pitch, nothing between.
+pub const Motion = struct {
+    position: [3]f64,
+    velocity: [3]f64,
+    yaw: f32,
+    pitch: f32,
+
+    pub const bytes = 3 * 8 + 3 * 8 + 4 + 4;
+
+    pub fn encode(self: Motion) [bytes]u8 {
+        var out: [bytes]u8 = undefined;
+        for (self.position ++ self.velocity, 0..) |value, at| std.mem.writeInt(u64, out[at * 8 ..][0..8], @bitCast(value), .little);
+        std.mem.writeInt(u32, out[48..52], @bitCast(self.yaw), .little);
+        std.mem.writeInt(u32, out[52..56], @bitCast(self.pitch), .little);
+        return out;
+    }
+
+    pub fn decode(from: *const [bytes]u8) !Motion {
+        var self: Motion = .{
+            .position = undefined,
+            .velocity = undefined,
+            .yaw = @bitCast(std.mem.readInt(u32, from[48..52], .little)),
+            .pitch = @bitCast(std.mem.readInt(u32, from[52..56], .little)),
+        };
+        for (&self.position, 0..) |*value, at| value.* = @bitCast(std.mem.readInt(u64, from[at * 8 ..][0..8], .little));
+        for (&self.velocity, 0..) |*value, at| value.* = @bitCast(std.mem.readInt(u64, from[24 + at * 8 ..][0..8], .little));
+        var finite = std.math.isFinite(self.yaw) and std.math.isFinite(self.pitch);
+        for (self.position ++ self.velocity) |value| finite = finite and std.math.isFinite(value);
+        if (!finite) return error.Corrupt;
+        return self;
+    }
+};
+
+/// Where an entity's rows lie in the store, none before its first save, and what each said as
+/// last written, by its hash: a row that would say the same again is not handed over.
+pub const Stored = struct {
+    column: ?Column = null,
+    motion: u64 = 0,
+    rest: u64 = 0,
+};
+
+/// How a kind's entities are kept: the prefix of their keys, and the bytes of each row.
+pub const Layout = struct {
+    prefix: u8,
+    /// What follows the motion in its row: what of the kind changes as often.
+    tail: usize = 0,
+    /// The tail's last bytes, whose change alone writes nothing: a mob's random state, which
+    /// vanilla keeps none of.
+    quiet: usize = 0,
+    rest: usize,
+    /// For a kind whose still entities change every tick on a closed form, as a resting item's
+    /// fall and counts do: the most still ticks a row may stand for. The motion row then ends in
+    /// its anchor, the tick it was written after while its entity was taking its turns, or 0
+    /// where it was not. A fresh start takes the still ticks since the anchor on the closed form,
+    /// so a still entity's rows are written only when something else changes, when it stops or
+    /// starts taking its turns, and at least once every `still` ticks.
+    still: u64 = 0,
+};
+
+/// A kind's rows: written only where they say something new, read back an entity at a time.
+pub fn Rows(comptime layout: Layout) type {
+    assert(layout.quiet <= layout.tail);
+    assert(layout.still == 0 or layout.quiet == 0);
+    return struct {
+        const anchor_bytes = if (layout.still == 0) 0 else 8;
+        pub const motion_row = Motion.bytes + layout.tail + anchor_bytes;
+        pub const rest_row = layout.rest;
+        const value_bytes = @max(motion_row, rest_row);
+
+        /// An entity's two rows, as written and as read back.
+        pub const Record = struct { motion: [motion_row]u8, rest: [rest_row]u8 };
+
+        /// Its rows stand for the still ticks after `running`, the tick they are written after
+        /// while its entity takes its turns, or for none.
+        pub fn anchor(record: *Record, running: ?u64) void {
+            comptime assert(layout.still != 0);
+            assert(running != 0);
+            std.mem.writeInt(u64, record.motion[motion_row - 8 ..][0..8], running orelse 0, .little);
+        }
+
+        /// The still ticks a fresh start takes a record read back on, as its rows stood for
+        /// them, before its entity's first turn in `tick`.
+        pub fn stillTicks(record: *const Record, tick: u64) !u64 {
+            comptime assert(layout.still != 0);
+            const written = std.mem.readInt(u64, record.motion[motion_row - 8 ..][0..8], .little);
+            if (written == 0) return 0;
+            if (written >= tick or tick - 1 - written > layout.still) return error.Corrupt;
+            return tick - 1 - written;
+        }
+
+        /// The rows last written for an entity, where `stored` says they are, into `record`:
+        /// for checks. False for one with none.
+        pub fn fetch(table: records.Table, entity: Id, stored: Stored, record: *Record) !bool {
+            const column = stored.column orelse return false;
+            const rest = try table.get(&key(layout.prefix, column, entity, .rest), &record.rest) orelse return error.Corrupt;
+            const motion = try table.get(&key(layout.prefix, column, entity, .motion), &record.motion) orelse return error.Corrupt;
+            if (rest != rest_row or motion != motion_row) return error.Corrupt;
+            return true;
+        }
+
+        /// What a record's rows say, kept under a column.
+        pub fn said(record: *const Record, column: Column) Stored {
+            return .{
+                .column = column,
+                .motion = std.hash.Wyhash.hash(0, record.motion[0 .. motion_row - layout.quiet]),
+                .rest = std.hash.Wyhash.hash(0, &record.rest),
+            };
+        }
+
+        pub const Writer = struct {
+            batch: Batch(value_bytes),
+
+            pub fn init(table: records.Table) Writer {
+                return .{ .batch = .{ .table = table } };
+            }
+
+            /// An entity's rows under the column it is in: each handed over only if it says
+            /// something new, and both where it moved to another column, whose rows go.
+            pub fn save(self: *Writer, entity: Id, stored: *Stored, here: Column, record: *const Record) !void {
+                const now = said(record, here);
+                const moved = if (stored.column) |was| !std.meta.eql(was, here) else true;
+                if (moved) if (stored.column) |was| try self.drop(entity, was);
+                if (moved or now.rest != stored.rest) try self.batch.put(key(layout.prefix, here, entity, .rest), &record.rest);
+                if (moved or now.motion != stored.motion) try self.batch.put(key(layout.prefix, here, entity, .motion), &record.motion);
+                stored.* = now;
+            }
+
+            /// An entity's rows gone from the store, if it has any.
+            pub fn forget(self: *Writer, entity: Id, stored: *Stored) !void {
+                const column = stored.column orelse return;
+                try self.drop(entity, column);
+                stored.* = .{};
+            }
+
+            fn drop(self: *Writer, entity: Id, column: Column) !void {
+                try self.batch.delete(key(layout.prefix, column, entity, .rest));
+                try self.batch.delete(key(layout.prefix, column, entity, .motion));
+            }
+
+            pub fn flush(self: *Writer) !void {
+                try self.batch.flush();
+            }
+        };
+
+        /// A column's entities, each its two rows joined.
+        pub const Reader = struct {
+            rows: ColumnReader(value_bytes),
+            found: [16]ColumnReader(value_bytes).Row = undefined,
+            count: usize = 0,
+            at: usize = 0,
+            record: Record = undefined,
+
+            pub const Entity = struct { id: Id, record: *const Record };
+
+            pub fn init(table: records.Table, column: Column) Reader {
+                return .{ .rows = .init(table, layout.prefix, column) };
+            }
+
+            /// The next entity, good until the next call.
+            pub fn next(self: *Reader) !?Entity {
+                var rest: ?Id = null;
+                while (true) {
+                    if (self.at == self.count) {
+                        self.count = (try self.rows.next(&self.found)).len;
+                        self.at = 0;
+                        if (self.count == 0) {
+                            if (rest != null) return error.Corrupt;
+                            return null;
+                        }
+                    }
+                    const row = self.found[self.at];
+                    self.at += 1;
+                    switch (row.part) {
+                        .rest => {
+                            if (rest != null or row.value.len != rest_row) return error.Corrupt;
+                            @memcpy(&self.record.rest, row.value);
+                            rest = row.id;
+                        },
+                        .motion => {
+                            if ((rest orelse return error.Corrupt) != row.id or row.value.len != motion_row) return error.Corrupt;
+                            @memcpy(&self.record.motion, row.value);
+                            return .{ .id = row.id, .record = &self.record };
+                        },
+                    }
+                }
+            }
+        };
+
+        pub const Prefetch = PrefetchOf(value_bytes, layout.prefix, Reader);
     };
 }
 
@@ -76,8 +277,7 @@ pub fn Batch(comptime value_bytes: usize) type {
     };
 }
 
-/// The records of one column, or of every column, a batch at a time: each row's key and value
-/// are the reader's own.
+/// The rows of one column, a batch at a time: each row's key and value are the reader's own.
 pub fn ColumnReader(comptime value_bytes: usize) type {
     return struct {
         const Self = @This();
@@ -92,21 +292,12 @@ pub fn ColumnReader(comptime value_bytes: usize) type {
         entries: [16]records.ScanEntry = undefined,
         more: bool = true,
 
-        pub const Row = struct { id: Id, value: []const u8 };
+        pub const Row = struct { id: Id, part: Part, value: []const u8 };
 
         pub fn init(table: records.Table, prefix: u8, column: Column) Self {
             const range = columnRange(prefix, column);
             var self: Self = .{ .table = table, .after = undefined, .after_len = 13, .before = range.next };
             @memcpy(self.after[0..13], &range.first);
-            return self;
-        }
-
-        /// Every record under a prefix, column by column.
-        pub fn all(table: records.Table, prefix: u8) Self {
-            std.debug.assert(prefix < std.math.maxInt(u8));
-            var self: Self = .{ .table = table, .after = undefined, .after_len = 1, .before = undefined, .before_len = 1 };
-            self.after[0] = prefix;
-            self.before[0] = prefix + 1;
             return self;
         }
 
@@ -120,7 +311,7 @@ pub fn ColumnReader(comptime value_bytes: usize) type {
             self.more = result.more;
             for (self.entries[0..result.count], rows[0..result.count]) |entry, *row| {
                 if (entry.key_len != key_bytes) return error.Corrupt;
-                row.* = .{ .id = idOf(entry.key[0..key_bytes]), .value = entry.value[0..entry.value_len] };
+                row.* = .{ .id = idOf(entry.key[0..key_bytes]), .part = try partOf(entry.key[0..key_bytes]), .value = entry.value[0..entry.value_len] };
             }
             return rows[0..result.count];
         }
@@ -131,7 +322,7 @@ pub fn ColumnReader(comptime value_bytes: usize) type {
 /// for each column going on from them: most columns hold fewer, so need nothing more.
 /// Where a column's records begin, and where the next column's do, which bounds them.
 fn columnRange(prefix: u8, column: Column) struct { first: [13]u8, next: [13]u8 } {
-    const first = key(prefix, column, 0)[0..13].*;
+    const first = key(prefix, column, 0, .rest)[0..13].*;
     var next = first;
     var at: usize = 12;
     while (true) : (at -= 1) {
@@ -146,11 +337,10 @@ fn columnRange(prefix: u8, column: Column) struct { first: [13]u8, next: [13]u8 
 /// whole: most columns hold none, and a turn costs a wake and a wait however little it reads.
 /// Columns next to each other along z lie next to each other in the store, so a run of them is
 /// one range: a player's square is a range a row.
-pub fn Prefetch(comptime value_bytes: usize) type {
+fn PrefetchOf(comptime value_bytes: usize, comptime prefix: u8, comptime Reader: type) type {
     return struct {
         const Self = @This();
         pub const batch = 192;
-        pub const Reader = ColumnReader(value_bytes);
         keys: [batch]Key = undefined,
         values: [batch][value_bytes]u8 = undefined,
         entries: [batch]records.ScanEntry = undefined,
@@ -160,7 +350,7 @@ pub fn Prefetch(comptime value_bytes: usize) type {
 
         /// Every column's records, to `each` a column at a time, in the order given. A column
         /// that holds none is not given.
-        pub fn load(self: *Self, table: records.Table, prefix: u8, columns: []const Column, comptime Context: type, context: *Context, comptime each: fn (*Context, Column, *Reader) anyerror!void) !void {
+        pub fn load(self: *Self, table: records.Table, columns: []const Column, comptime Context: type, context: *Context, comptime each: fn (*Context, Column, *Reader) anyerror!void) !void {
             var start: usize = 0;
             while (start < columns.len) {
                 var ends: [batch]usize = undefined;
@@ -191,7 +381,7 @@ pub fn Prefetch(comptime value_bytes: usize) type {
                         const holder = columnOf(entry.key[0..key_bytes]);
                         while (index < end and !std.meta.eql(columns[index], holder)) index += 1;
                         if (index == end) return error.Corrupt;
-                        self.reader = .init(table, prefix, holder);
+                        self.reader = .init(table, holder);
                         try each(context, holder, &self.reader);
                         index += 1;
                         if (index == end) break;
@@ -209,77 +399,134 @@ pub fn Prefetch(comptime value_bytes: usize) type {
     };
 }
 
-test "columns read a run at a time give each column's rows as reading it alone does" {
-    const io = std.testing.io;
+/// Rows of a test kind: a motion with four bytes of tail, the last two quiet, and four bytes of
+/// rest.
+const Test = Rows(.{ .prefix = 3, .tail = 4, .quiet = 2, .rest = 4 });
+/// The same rows under another prefix, which a reader of the first may not give.
+const Other = Rows(.{ .prefix = 4, .tail = 4, .quiet = 2, .rest = 4 });
+
+fn testRecord(value: u32) Test.Record {
+    var record: Test.Record = .{ .motion = undefined, .rest = undefined };
+    record.motion[0..Motion.bytes].* = (Motion{ .position = .{ @floatFromInt(value), 64, 0 }, .velocity = @splat(0), .yaw = 0, .pitch = 0 }).encode();
+    std.mem.writeInt(u32, record.motion[Motion.bytes..][0..4], value, .little);
+    std.mem.writeInt(u32, &record.rest, value, .little);
+    return record;
+}
+
+const TestStore = struct {
+    arena: std.heap.ArenaAllocator,
+    store: storage.Store,
+    table: records.Table,
+
+    fn init(self: *TestStore, sub_path: []const u8) !void {
+        const io = std.testing.io;
+        self.arena = .init(std.testing.allocator);
+        const path = try std.fmt.allocPrint(self.arena.allocator(), ".zig-cache/tmp/{s}/rows", .{sub_path});
+        self.store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+        const workspaces = try records.Workspaces.init(self.arena.allocator(), io, .{});
+        self.table = records.Table.init(try self.store.openSpace("rows"), workspaces.resources);
+    }
+
+    fn deinit(self: *TestStore) void {
+        self.store.deinit();
+        self.arena.deinit();
+    }
+};
+
+test "a row is handed over only when it says something new, both when the column changes" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/columns", .{temporary.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-    defer store.deinit();
-    const workspaces = try records.Workspaces.init(arena.allocator(), io, .{});
-    const table = records.Table.init(try store.openSpace("columns"), workspaces.resources);
+    var test_store: TestStore = undefined;
+    try test_store.init(&temporary.sub_path);
+    defer test_store.deinit();
+    var writer: Test.Writer = .init(test_store.table);
+    var stored: Stored = .{};
+    const here: Column = .{ .world = 0, .x = 1, .z = 2 };
+    var record = testRecord(7);
+    try writer.save(9, &stored, here, &record);
+    try std.testing.expectEqual(@as(usize, 2), writer.batch.count);
+    try writer.save(9, &stored, here, &record);
+    try std.testing.expectEqual(@as(usize, 2), writer.batch.count);
+    // The quiet bytes alone write nothing.
+    record.motion[Test.motion_row - 1] +%= 1;
+    try writer.save(9, &stored, here, &record);
+    try std.testing.expectEqual(@as(usize, 2), writer.batch.count);
+    // A motion writes its row alone.
+    record.motion[0] +%= 1;
+    try writer.save(9, &stored, here, &record);
+    try std.testing.expectEqual(@as(usize, 3), writer.batch.count);
+    // Another column: both rows go from the old and come under the new.
+    try writer.save(9, &stored, .{ .world = 0, .x = 1, .z = 3 }, &record);
+    try std.testing.expectEqual(@as(usize, 7), writer.batch.count);
+    try writer.flush();
+    var buffer: [Test.motion_row]u8 = undefined;
+    try std.testing.expectEqual(@as(?usize, null), try test_store.table.get(&key(3, here, 9, .rest), &buffer));
+    try std.testing.expectEqual(@as(?usize, Test.motion_row), try test_store.table.get(&key(3, .{ .world = 0, .x = 1, .z = 3 }, 9, .motion), &buffer));
+    try writer.forget(9, &stored);
+    try writer.flush();
+    try std.testing.expectEqual(@as(?usize, null), try test_store.table.get(&key(3, .{ .world = 0, .x = 1, .z = 3 }, 9, .motion), &buffer));
+    try std.testing.expectEqual(@as(?Column, null), stored.column);
+}
+
+test "columns read a run at a time give each column's entities, their rows joined" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var test_store: TestStore = undefined;
+    try test_store.init(&temporary.sub_path);
+    defer test_store.deinit();
     var random = std.Random.DefaultPrng.init(91);
     // More columns than a run, some empty, some with more rows than one scan takes, and rows of
-    // another prefix around them that neither may give.
+    // another prefix around them that may not be given.
     var columns: [70]Column = undefined;
     for (&columns, 0..) |*column, at| column.* = .{ .world = @intCast(at % 2), .x = @as(i32, @intCast(at)) - 35, .z = @as(i32, @intCast(at * 7 % 11)) - 5 };
-    for (columns) |column| {
-        const rows = random.random().uintLessThan(usize, 40);
-        for (0..rows) |row| {
-            var value: [4]u8 = undefined;
-            std.mem.writeInt(u32, &value, @intCast(row), .little);
-            try table.put(&key(3, column, row + 1), &value);
-            try table.put(&key(4, column, row + 1), &value);
+    var counts: [columns.len]usize = undefined;
+    var writer: Test.Writer = .init(test_store.table);
+    var other: Other.Writer = .init(test_store.table);
+    var total: usize = 0;
+    for (columns, &counts) |column, *count| {
+        count.* = random.random().uintLessThan(usize, 40);
+        total += count.*;
+        for (0..count.*) |row| {
+            var stored: Stored = .{};
+            try writer.save(row + 1, &stored, column, &testRecord(@intCast(row)));
+            var other_stored: Stored = .{};
+            const record = testRecord(@intCast(row));
+            try other.save(row + 1, &other_stored, column, @ptrCast(&record));
         }
     }
+    try writer.flush();
+    try other.flush();
     const Context = struct {
-        table: records.Table,
+        columns: []const Column,
+        counts: []const usize,
         seen: usize = 0,
 
-        fn each(self: *@This(), column: Column, reader: *Prefetch(4).Reader) anyerror!void {
-            var alone: ColumnReader(4) = .init(self.table, 3, column);
-            var rows: [16]ColumnReader(4).Row = undefined;
-            var expected: [16]ColumnReader(4).Row = undefined;
-            while (true) {
-                const found = try reader.next(&rows);
-                const wanted = try alone.next(&expected);
-                try std.testing.expectEqual(wanted.len, found.len);
-                for (wanted, found) |a, b| {
-                    try std.testing.expectEqual(a.id, b.id);
-                    try std.testing.expectEqualSlices(u8, a.value, b.value);
-                }
-                self.seen += found.len;
-                if (found.len == 0) return;
+        fn each(self: *@This(), column: Column, reader: *Test.Reader) anyerror!void {
+            const at = for (self.columns, 0..) |candidate, at| {
+                if (std.meta.eql(candidate, column)) break at;
+            } else return error.TestUnexpectedResult;
+            var row: usize = 0;
+            while (try reader.next()) |entity| : (row += 1) {
+                try std.testing.expectEqual(@as(Id, row + 1), entity.id);
+                try std.testing.expectEqualSlices(u8, &testRecord(@intCast(row)).motion, &entity.record.motion);
+                try std.testing.expectEqualSlices(u8, &testRecord(@intCast(row)).rest, &entity.record.rest);
             }
+            try std.testing.expectEqual(self.counts[at], row);
+            self.seen += row;
         }
     };
-    var reads = try arena.allocator().create(Prefetch(4));
-    var context: Context = .{ .table = table };
-    try reads.load(table, 3, &columns, Context, &context, Context.each);
-    var total: usize = 0;
-    var all: ColumnReader(4) = .all(table, 3);
-    var rows: [16]ColumnReader(4).Row = undefined;
-    while (true) {
-        const found = try all.next(&rows);
-        if (found.len == 0) break;
-        total += found.len;
-    }
+    const reads = try test_store.arena.allocator().create(Test.Prefetch);
+    var context: Context = .{ .columns = &columns, .counts = &counts };
+    try reads.load(test_store.table, &columns, Context, &context, Context.each);
     try std.testing.expectEqual(total, context.seen);
 }
 
-test "a square read a row at a time gives the columns holding records, in order, and none beside it" {
-    const io = std.testing.io;
+test "a square read a row at a time gives the columns holding entities, in order, and none beside it" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}/square", .{temporary.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
-    defer store.deinit();
-    const workspaces = try records.Workspaces.init(arena.allocator(), io, .{});
-    const table = records.Table.init(try store.openSpace("square"), workspaces.resources);
+    var test_store: TestStore = undefined;
+    try test_store.init(&temporary.sub_path);
+    defer test_store.deinit();
     var random = std.Random.DefaultPrng.init(17);
     // A square of 20 by 20 in key order, more columns than a batch, as an area hands them over.
     const side = 20;
@@ -287,48 +534,68 @@ test "a square read a row at a time gives the columns holding records, in order,
     for (&columns, 0..) |*column, at| column.* = .{ .world = 1, .x = @as(i32, @intCast(at / side)) - 10, .z = @as(i32, @intCast(at % side)) - 10 };
     var holding: [side * side]bool = @splat(false);
     var held: usize = 0;
+    var writer: Test.Writer = .init(test_store.table);
     for (columns, &holding) |column, *holds| {
         if (random.random().uintLessThan(u8, 5) != 0) continue;
         holds.* = true;
         held += 1;
         // Some with more rows than one scan takes.
-        for (0..1 + random.random().uintLessThan(usize, 20)) |row| try table.put(&key(3, column, row + 1), &@as([4]u8, @splat(@intCast(row))));
+        for (0..1 + random.random().uintLessThan(usize, 20)) |row| {
+            var stored: Stored = .{};
+            try writer.save(row + 1, &stored, column, &testRecord(@intCast(row)));
+        }
     }
     // Rows beside the square, on its rows and past its ends, of another world, and of another prefix.
+    var other: Other.Writer = .init(test_store.table);
     for (0..side) |row| {
         const x = @as(i32, @intCast(row)) - 10;
-        try table.put(&key(3, .{ .world = 1, .x = x, .z = -11 }, 1), &@as([4]u8, @splat(9)));
-        try table.put(&key(3, .{ .world = 1, .x = x, .z = side - 10 }, 1), &@as([4]u8, @splat(9)));
-        try table.put(&key(3, .{ .world = 2, .x = x, .z = 0 }, 1), &@as([4]u8, @splat(9)));
-        try table.put(&key(4, .{ .world = 1, .x = x, .z = 0 }, 1), &@as([4]u8, @splat(9)));
+        for ([_]Column{ .{ .world = 1, .x = x, .z = -11 }, .{ .world = 1, .x = x, .z = side - 10 }, .{ .world = 2, .x = x, .z = 0 } }) |beside| {
+            var stored: Stored = .{};
+            try writer.save(1, &stored, beside, &testRecord(9));
+        }
+        var stored: Stored = .{};
+        const record = testRecord(9);
+        try other.save(1, &stored, .{ .world = 1, .x = x, .z = 0 }, @ptrCast(&record));
     }
+    try writer.flush();
+    try other.flush();
     const Context = struct {
-        table: records.Table,
         given: [side * side]Column = undefined,
         count: usize = 0,
 
-        fn each(self: *@This(), column: Column, reader: *Prefetch(4).Reader) anyerror!void {
+        fn each(self: *@This(), column: Column, reader: *Test.Reader) anyerror!void {
             self.given[self.count] = column;
             self.count += 1;
-            var alone: ColumnReader(4) = .init(self.table, 3, column);
-            var rows: [16]ColumnReader(4).Row = undefined;
-            var expected: [16]ColumnReader(4).Row = undefined;
-            while (true) {
-                const found = try reader.next(&rows);
-                const wanted = try alone.next(&expected);
-                try std.testing.expectEqual(wanted.len, found.len);
-                for (wanted, found) |a, b| try std.testing.expectEqual(a.id, b.id);
-                if (found.len == 0) return;
-            }
+            var found: usize = 0;
+            while (try reader.next()) |_| found += 1;
+            try std.testing.expect(found != 0);
         }
     };
-    var reads = try arena.allocator().create(Prefetch(4));
-    var context: Context = .{ .table = table };
-    try reads.load(table, 3, &columns, Context, &context, Context.each);
+    const reads = try test_store.arena.allocator().create(Test.Prefetch);
+    var context: Context = .{};
+    try reads.load(test_store.table, &columns, Context, &context, Context.each);
     try std.testing.expectEqual(held, context.count);
     var next: usize = 0;
     for (columns, holding) |column, holds| if (holds) {
         try std.testing.expectEqual(column, context.given[next]);
         next += 1;
     };
+}
+
+/// Rows of a test kind whose still entities' rows stand for at most 10 still ticks.
+const Still = Rows(.{ .prefix = 5, .tail = 4, .rest = 4, .still = 10 });
+
+test "rows stand for the still ticks after their anchor, none out of turn, and no more than the most" {
+    var record: Still.Record = .{ .motion = @splat(0), .rest = @splat(0) };
+    Still.anchor(&record, 20);
+    try std.testing.expectEqual(@as(u64, 0), try Still.stillTicks(&record, 21));
+    try std.testing.expectEqual(@as(u64, 10), try Still.stillTicks(&record, 31));
+    try std.testing.expectError(error.Corrupt, Still.stillTicks(&record, 32));
+    try std.testing.expectError(error.Corrupt, Still.stillTicks(&record, 20));
+    // Where it takes its turns is part of what its rows say.
+    const here: Column = .{ .world = 0, .x = 0, .z = 0 };
+    var frozen = record;
+    Still.anchor(&frozen, null);
+    try std.testing.expectEqual(@as(u64, 0), try Still.stillTicks(&frozen, 1000));
+    try std.testing.expect(Still.said(&record, here).motion != Still.said(&frozen, here).motion);
 }
