@@ -636,7 +636,9 @@ pub const Generation = struct {
     }
 
     pub fn wait(self: *Generation, io: std.Io, expected: u64) !void {
-        if (try self.process(io, true, chunks.Source.batch_max, expected) != 0) return;
+        // With no workers nothing else frees a slot, and what the waiter needs may want one
+        // streaming sections hold: it generates whatever is queued, required first.
+        if (try self.process(io, self.parallel.load(.acquire), chunks.Source.batch_max, expected) != 0) return;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (self.completion_version == expected and self.ready_count.load(.acquire) == 0) {
@@ -778,4 +780,40 @@ test "a generated section is available while the next section is blocked" {
     try std.testing.expectEqual(@as(usize, 2), try worker.result);
     const second = queue.take(testSection(1)).?;
     queue.release(second);
+}
+
+test "with no workers a waiter generates the streaming sections that hold every slot" {
+    const Source = struct {
+        fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
+            for (batch.requests, 0..) |*request, index| {
+                @memcpy(request.output[0..3], &[_]u8{ 0, 7, 0 });
+                request.result = 3;
+                batch.complete(batch.requests[index..][0..1]);
+            }
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var notified: std.Io.Event = .unset;
+    const queue = try Generation.init(arena.allocator(), std.testing.io, 2, &notified, &registry);
+    var source: Source = .{};
+    queue.setSource(chunks.Source.init(&source, Source.read));
+    queue.start(false);
+    defer queue.finish();
+    var destinations: [3][section_bytes]u8 = undefined;
+    for (destinations[0..2], 0..) |*destination, index| {
+        try std.testing.expectEqual(@as(usize, 1), queue.submit(&.{.{ .section = testSection(@intCast(index)), .destination = destination, .token = index }}, .{}));
+    }
+    // Every slot is held, so a section the waiter requires finds none.
+    const required: Generation.Request = .{ .section = testSection(2), .destination = &destinations[2], .token = 2 };
+    try std.testing.expectEqual(@as(usize, 0), queue.submit(&.{required}, .{ .urgency = .required }));
+    try queue.wait(std.testing.io, queue.version());
+    for (0..2) |index| {
+        const done = queue.take(testSection(@intCast(index))) orelse return error.SectionNotGenerated;
+        try std.testing.expectEqualSlices(u8, &.{ 0, 7, 0 }, try done.result);
+        queue.release(done);
+    }
+    try std.testing.expectEqual(@as(usize, 1), queue.submit(&.{required}, .{ .urgency = .required }));
 }
