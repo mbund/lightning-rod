@@ -1,7 +1,7 @@
 //! A fuzzer's program: the registry explorer and the package's own, if it has one, over the seeds
 //! asked for, in the mode asked for.
 //!
-//!   --seeds=FIRST-LAST  --mode=replay|crash|sweep  --ticks=N
+//!   --seeds=FIRST-LAST  --mode=replay|crash|sweep|power  --ticks=N
 
 const std = @import("std");
 const fuzz = @import("simulation_fuzz");

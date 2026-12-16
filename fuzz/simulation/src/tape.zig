@@ -21,6 +21,10 @@ pub const Mode = enum {
     crash,
     /// A short straight run, then a crash after every tick of it.
     sweep,
+    /// A straight run on a simulated disk, one thread, power cut at I/O operations and after ticks
+    /// it chose: each disk as the cut left it opened again and held to a commit at least the last
+    /// synced one, never a mix.
+    power,
 };
 
 /// What an explorer did before a tick, for a seed whose runs part to be followed by hand: the
@@ -29,7 +33,7 @@ pub const Event = struct { tick: u64, explorer: []const u8, what: []const u8 };
 
 /// Why the straight run chose to crash after a tick: chosen so, or something was under way across
 /// it, as the simulation's own substrates count it.
-pub const Why = enum { random, first, last, sweep, players, columns, removed, scheduled, block_events, moving, processing };
+pub const Why = enum { random, first, last, sweep, operation, players, columns, removed, scheduled, block_events, moving, processing };
 pub const Crash = struct { tick: u64, why: Why };
 
 /// A table as a store opened again finds it: its space by name, and where in it its root is kept
@@ -126,7 +130,10 @@ pub const Tape = struct {
         var audits: [256]Keeper.Audit = undefined;
         var found = keeper.audited(&audits);
         while (found.tick < tick) {
-            io.sleep(.fromMilliseconds(1), .awake) catch {};
+            // A stepped keeper takes the tick when stepped, one on its thread when it comes to it.
+            if (keeper.stepped) {
+                if (!keeper.step(std.math.maxInt(usize))) return error.KeeperStalled;
+            } else io.sleep(.fromMilliseconds(1), .awake) catch {};
             found = keeper.audited(&audits);
         }
         assert(found.tick == tick);
@@ -135,10 +142,10 @@ pub const Tape = struct {
         try self.rows.append(self.allocator, hashes);
     }
 
-    /// Where each table the keeper was handed rows for is, for a store opened again.
+    /// Where each table the keeper was handed rows for is, for a store opened again: those not kept yet.
     pub fn keepTables(self: *Tape, keeper: *Keeper, store: *storage.Store) !void {
         const last = self.rows.items[self.rows.items.len - 1];
-        for (0..last.len) |number| {
+        for (self.tables.items.len..last.len) |number| {
             const table = keeper.tableOfNumber(number);
             try self.tables.append(self.allocator, .{ .space = try self.allocator.dupe(u8, store.spaceName(table.space.id)), .directory = table.directory, .offset = table.root_offset });
         }

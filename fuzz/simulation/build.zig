@@ -91,7 +91,7 @@ fn program(b: *std.Build, library: *std.Build, name: []const u8, explorer: std.B
     executable.root_module.addObjectFile(library.named_lazy_paths.get("runtime").?);
     b.installArtifact(executable);
     const seeds = b.option([]const u8, "seeds", "Seeds the fuzz step runs, as first-last") orelse "1-4";
-    const mode = b.option([]const u8, "mode", "replay: the straight run replayed from its start, crash: crashed after chosen ticks, sweep: after every tick of a short run") orelse "crash";
+    const mode = b.option([]const u8, "mode", "replay: the straight run replayed from its start, crash: crashed after chosen ticks, sweep: after every tick of a short run, power: power cut at chosen I/O operations on a simulated disk") orelse "crash";
     const ticks = b.option([]const u8, "ticks", "Ticks of events after the warm ticks") orelse "200";
     const run = b.addRunArtifact(executable);
     run.addArgs(&.{ b.fmt("--seeds={s}", .{seeds}), b.fmt("--mode={s}", .{mode}), b.fmt("--ticks={s}", .{ticks}) });

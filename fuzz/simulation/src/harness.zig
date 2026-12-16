@@ -2,6 +2,8 @@
 //! explorers' events, every tick's digest, rows and ground kept, then as the mode says its replay
 //! from the first tick, or a crash after chosen ticks: what the run left on disk opened again,
 //! its rows held to those the tick committed, and two fresh starts from them held to each other.
+//! Or, on a simulated disk, power cut at chosen I/O operations and after chosen ticks: each disk
+//! the cut left opened again and held to a whole commit, at least the last synced one.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -88,6 +90,16 @@ fn setup(mode: Mode) struct { setup: server_module.Setup, warm: usize } {
         .crash, .sweep => .{ .setup = blk: {
             scene.view_distance = 8;
             scene.simulation_distance = 7;
+            break :blk scene;
+        }, .warm = 60 },
+        // As a crash's scene, on one thread, its storage through std.Io and so the simulated disk.
+        .power => .{ .setup = blk: {
+            scene.view_distance = 8;
+            scene.simulation_distance = 7;
+            scene.uring = false;
+            scene.stepped = true;
+            // Its own pages committed and its WAL replaced every few ticks, so cuts land in those too.
+            scene.budgets = .{ .maximum_wal_pages = lightning_rod.storage.batch_size, .checkpoint_bytes = 8 * 1024 };
             break :blk scene;
         }, .warm = 60 },
     };
@@ -514,12 +526,205 @@ fn copyWorld(io: std.Io, from_path: []const u8, to_path: []const u8) !void {
     }
 }
 
+const SimulatedDisk = lightning_rod.storage.system.SimulatedDisk;
+const DeterministicIo = lightning_rod.storage.system.DeterministicIo;
+
+/// Where a power cut run keeps its world, on its simulated disk.
+const power_path = "fuzz/world";
+
+/// I/O operations between power cuts, on average.
+const operations_per_cut = 16;
+
+/// The disk a power cut left, kept until every tick it may hold is on the tape.
+const Cut = struct {
+    disk: SimulatedDisk,
+    /// The operation it came after, none for one after a tick.
+    operation: ?u64,
+    /// The tick under way, or just ended.
+    tick: u64,
+    /// What it must hold: a commit synced by then at least, and no commit not yet made.
+    durable: u64,
+    committed: u64,
+    policy: SimulatedDisk.Crash,
+};
+
+/// Power cut the straight run's disk at operations drawn at random, and after ticks drawn so.
+const Cuts = struct {
+    allocator: std.mem.Allocator,
+    random: std.Random,
+    server: ?*Server = null,
+    tick: u64 = 0,
+    pending: std.ArrayList(Cut) = .empty,
+    failure: ?anyerror = null,
+
+    fn deinit(self: *Cuts) void {
+        for (self.pending.items) |*cut| cut.disk.deinit();
+        self.pending.deinit(self.allocator);
+    }
+
+    fn hook(self: *Cuts) SimulatedDisk.Hook {
+        return .{ .context = self, .run = operation };
+    }
+
+    fn operation(context: *anyopaque, disk: *SimulatedDisk) void {
+        const self: *Cuts = @ptrCast(@alignCast(context));
+        if (self.server == null or self.random.uintLessThan(u64, operations_per_cut) != 0) return;
+        self.take(disk, disk.operations);
+    }
+
+    /// The disk as a power cut now would leave it, as a policy drawn says.
+    fn take(self: *Cuts, disk: *SimulatedDisk, at: ?u64) void {
+        const server = self.server.?;
+        const modes = std.enums.values(SimulatedDisk.Mode);
+        const policy: SimulatedDisk.Crash = .{ .mode = modes[self.random.uintLessThan(usize, modes.len)], .seed = self.random.int(u64) };
+        // The keeper's counts while it runs, the store's once it stopped.
+        const keeper = server.keeper;
+        const running = keeper.running.load(.acquire);
+        const durable = if (running) keeper.durable_tick.load(.acquire) else server.store.durableTick();
+        const committed = if (running) keeper.tick.load(.acquire) else server.store.lastTick();
+        const image = disk.image(self.allocator, policy) catch |err| {
+            self.failure = err;
+            return;
+        };
+        self.pending.append(self.allocator, .{ .disk = image, .operation = at, .tick = self.tick, .durable = durable, .committed = committed, .policy = policy }) catch |err| {
+            var dropped = image;
+            dropped.deinit();
+            self.failure = err;
+        };
+    }
+};
+
+/// Between ticks the keeper and maintenance take their turns, as many and in the order drawn, as
+/// their threads would.
+fn interleave(server: *Server, random: std.Random) !void {
+    for (0..random.uintLessThan(usize, 4)) |_| {
+        if (random.boolean()) {
+            _ = server.keeper.step(1 + random.uintLessThan(usize, 16));
+        } else _ = try server.maintenance.step();
+    }
+    try server.keeper.check();
+}
+
+/// What a power cut run checked: its cuts, those at an operation, the operations of the run and
+/// the commits of the store's own pages among them.
+const Checked = struct { cuts: usize = 0, at_operations: usize = 0, operations: u64 = 0, settles: u64 = 0 };
+
+/// A seed's straight run on a simulated disk, power cut at operations and after ticks as drawn,
+/// each disk the cut left checked as soon as every tick it may hold is on the tape. What was
+/// checked, or null if a cut parted.
+fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random, writer: *std.Io.Writer) !?Checked {
+    const scene = setup(.power);
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    // Drawn apart from the events, so those are the same wherever power is cut.
+    var planner: std.Random.DefaultPrng = .init(tape.seed ^ 0x9043_c07_5eed);
+    var cuts: Cuts = .{ .allocator = allocator, .random = planner.random() };
+    defer cuts.deinit();
+    var checked: Checked = .{};
+    var server: Server = undefined;
+    // The store makes its directory, durable, as a server's does: none is made for it here.
+    try server.open(allocator, io, scene.setup, 1, .one_moving, power_path, .fresh, true);
+    var open = true;
+    defer if (open) server.close();
+    // A run that failed is thrown away as a crash would: closing it would commit what failed.
+    errdefer {
+        open = false;
+        deterministic.disk.hook = null;
+        server.crash();
+    }
+    server_module.recording = tape;
+    defer server_module.recording = null;
+    cuts.server = &server;
+    deterministic.disk.hook = cuts.hook();
+    defer deterministic.disk.hook = null;
+    var events: Events = .init(explorers, source, .fresh);
+    var counters: [3]u64 = @splat(0);
+    const total = scene.warm + options.ticks;
+    for (0..total) |index| {
+        const tick: u64 = index + 1;
+        cuts.tick = tick;
+        fuzzTick(&server, &events, tape, scene.warm, index, &counters) catch |err| {
+            std.debug.print("fuzz seed={d} tick={d} in the power cut run: {t}\n", .{ tape.seed, tick, err });
+            if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+            return err;
+        };
+        try tape.record(server.simulation);
+        try interleave(&server, cuts.random);
+        try tape.keepRows(server.keeper, io, tick);
+        try interleave(&server, cuts.random);
+        if (tick == 1 or tick == total or cuts.random.uintLessThan(u8, 16) == 0) cuts.take(&deterministic.disk, null);
+        if (cuts.failure) |err| return err;
+        // Every tick a cut so far may hold is on the tape.
+        try tape.keepTables(server.keeper, &server.store);
+        while (cuts.pending.pop()) |cut| {
+            checked.cuts += 1;
+            if (cut.operation != null) checked.at_operations += 1;
+            if (!try powerCut(allocator, tape, cut, writer)) return null;
+        }
+    }
+    checked.operations = deterministic.disk.operations;
+    checked.settles = server.keeper.counters.settles.value();
+    return checked;
+}
+
+/// One power cut: its disk opened again, which brings back what its log holds, held to a commit
+/// between the last synced when power was cut and the last made, every table's rows those the
+/// straight run committed at it, then a server started from it and stopped. Whether all agreed.
+fn powerCut(allocator: std.mem.Allocator, straight: *Tape, cut: Cut, writer: *std.Io.Writer) !bool {
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = straight.seed ^ cut.tick, .disk = cut.disk });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const where = "fuzz seed={d}: power cut in tick {d} at operation {?d} ({t}, seed {d})";
+    const arguments = .{ straight.seed, cut.tick, cut.operation, cut.policy.mode, cut.policy.seed };
+    {
+        var store = lightning_rod.storage.Store.init(allocator, io, .{ .path = power_path, .io_mode = .standard }) catch |err| {
+            try writer.print(where ++ " could not open the store: {t}\n", arguments ++ .{err});
+            return false;
+        };
+        defer store.deinit();
+        const keeper = lightning_rod.records.Keeper.open(allocator, io, &store, .{}) catch |err| {
+            try writer.print(where ++ " could not recover the log: {t}\n", arguments ++ .{err});
+            return false;
+        };
+        defer keeper.close();
+        const held = store.lastTick();
+        if (held < cut.durable or held > cut.committed) {
+            try writer.print(where ++ " recovered tick {d}, not one of {d} to {d}\n", arguments ++ .{ held, cut.durable, cut.committed });
+            return false;
+        }
+        if (held != 0 and !try straight.rowsAgree(&store, keeper.resources, .{ .tick = held, .why = .operation }, writer)) {
+            try writer.print(where ++ " parted at tick {d}\n", arguments ++ .{held});
+            return false;
+        }
+    }
+    // A server starts from it and stops, as one would after the cut.
+    var scene = setup(.power).setup;
+    scene.stream = false;
+    var server: Server = undefined;
+    server.open(allocator, io, scene, 1, .one_moving, power_path, .restart, true) catch |err| {
+        try writer.print(where ++ " could not start a server: {t}\n", arguments ++ .{err});
+        return false;
+    };
+    server.close();
+    return true;
+}
+
 /// Each seed's straight run, then its replay, or a trial for each crash it chose. Whether every
 /// trial agreed with its straight run.
 fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorers: []const Explorer, seed: u64, source: std.Random, writer: *std.Io.Writer) !bool {
     var straight: Tape = .{ .allocator = allocator, .seed = seed };
     defer straight.deinit();
     const started = std.Io.Clock.now(.awake, io).nanoseconds;
+    if (options.mode == .power) {
+        const checked = try fuzzPower(allocator, options, explorers, &straight, source, writer);
+        const seconds = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - started)) / std.time.ns_per_s;
+        if (checked) |counts| {
+            try writer.print("fuzz seed={d} mode=power: {d} ticks, {d} operations, {d} power cuts ({d} at an operation), {d} settles, every one agrees, {d:.1} s\n", .{ seed, straight.inputs.items.len, counts.operations, counts.cuts, counts.at_operations, counts.settles, seconds });
+        } else try writer.print("fuzz seed={d} mode=power: {d} ticks, PARTED, {d:.1} s\n", .{ seed, straight.inputs.items.len, seconds });
+        try writer.flush();
+        return checked != null;
+    }
     var recorded: std.ArrayList(u8) = .empty;
     defer recorded.deinit(allocator);
     var tee: Tee = .{ .source = source, .kept = &recorded, .allocator = allocator };
@@ -536,6 +741,7 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
             var again: Bytes = .{ .bytes = recorded.items };
             agreed = try replayTo(allocator, io, options, explorers, &straight, again.random(), path, "the replay", writer);
         },
+        .power => unreachable,
         .crash, .sweep => for (straight.crashes.items) |crash| {
             trials += 1;
             if (!try fuzzCrash(allocator, io, options, explorers, &straight, crash, writer)) {

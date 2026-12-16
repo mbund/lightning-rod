@@ -102,6 +102,12 @@ pub const Setup = struct {
     digest: bool = false,
     /// Storage through io_uring, as servers run, rather than buffered reads.
     uring: bool = false,
+    /// One thread, as a simulated disk needs: the keeper and maintenance stepped by the caller
+    /// between ticks, and terrain and its generation on the tick's thread.
+    stepped: bool = false,
+    /// The store's budgets in place of its own: small, a short run commits its pages and replaces
+    /// its WAL many times.
+    budgets: ?struct { maximum_wal_pages: u32, checkpoint_bytes: u64 } = null,
 };
 
 /// A server as the bench runs one: its store in a directory, its sessions, its simulation and the
@@ -143,7 +149,12 @@ pub const Server = struct {
         const backing = self.memory.allocator("tick-bench");
         self.backing = backing;
         self.store_metrics = try .init(backing, io, .{ .capacity = 64 });
-        self.store = try lightning_rod.storage.Store.init(backing, io, .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics });
+        var store_options: lightning_rod.storage.Store.Options = .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics };
+        if (options.budgets) |budgets| {
+            store_options.maximum_wal_pages = budgets.maximum_wal_pages;
+            store_options.checkpoint_bytes = budgets.checkpoint_bytes;
+        }
+        self.store = try lightning_rod.storage.Store.init(backing, io, store_options);
         errdefer self.store.deinit();
         // Rows go through the log, committed every tick, as a server keeps them.
         self.keeper = try lightning_rod.records.Keeper.open(backing, io, &self.store, .{ .metrics = &self.store_metrics, .audit = options.audit });
@@ -212,16 +223,20 @@ pub const Server = struct {
         if (mode == .hidden) try layer.updateMany(&.{.{ .subjects = self.handles[0..count], .channels = &.{visibility.player_entity}, .excluded = true }});
         // Streaming asks for chunks the tick never reads, which only a worker generates, as the
         // server's do.
-        if (options.stream) self.generation = try Generation.init(backing, io, simulation.get(Chunks).generation, 1);
+        if (options.stream) self.generation = try Generation.init(backing, io, simulation.get(Chunks).generation, if (options.stepped) 0 else 1);
         errdefer if (self.generation) |worker| worker.deinit();
         if (self.generation) |worker| try worker.start();
         errdefer if (self.generation) |worker| worker.stop();
-        try self.maintenance.start();
-        try self.keeper.start();
+        if (options.stepped) {
+            try self.keeper.startStepped();
+        } else {
+            try self.maintenance.start();
+            try self.keeper.start();
+        }
         self.memory.seal();
         self.terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = io };
         self.terrain_thread = .{ .terrain = self.terrain, .io = io };
-        if (options.stream and fuzzed) {
+        if (options.stream and fuzzed and !options.stepped) {
             try self.terrain_thread.start();
             threaded = &self.terrain_thread;
         } else if (options.stream) {
@@ -233,10 +248,11 @@ pub const Server = struct {
     /// Terrain first, which reads through the keeper. Crashed, the keeper leaves the files as a
     /// crash would, committing nothing more.
     pub fn stopThreads(self: *Server, crashed: bool) void {
-        if (threaded != null) {
+        // Its own: another server may be open beside it, as one started from a power cut's disk.
+        if (threaded == &self.terrain_thread) {
             threaded = null;
             self.terrain_thread.stop();
-        } else if (streamed != null) {
+        } else if (streamed == &self.terrain) {
             streamed = null;
             self.terrain.stop();
         }
