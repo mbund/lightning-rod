@@ -1,0 +1,10 @@
+.{
+    .name = .columns_fuzz,
+    .version = "0.1.0",
+    .fingerprint = 0x183fd69091f26771,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .simulation_fuzz = .{ .path = "../../../fuzz/simulation" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "fuzzer.zon", "columns.zig" },
+}

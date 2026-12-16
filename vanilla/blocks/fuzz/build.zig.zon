@@ -1,0 +1,10 @@
+.{
+    .name = .explosions_fuzz,
+    .version = "0.1.0",
+    .fingerprint = 0xaa2ca8be9a11242,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .simulation_fuzz = .{ .path = "../../../fuzz/simulation" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "fuzzer.zon", "explosions.zig" },
+}

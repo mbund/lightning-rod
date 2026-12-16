@@ -8,6 +8,7 @@ const sessions = @import("sessions");
 const protocols = @import("protocols");
 const entities = @import("entities");
 const game_data = @import("game_data");
+const vanilla = @import("vanilla");
 const server = @import("server.zig");
 const Tape = @import("tape.zig").Tape;
 
@@ -160,6 +161,36 @@ pub const Player = struct {
     pub fn swing(self: *Player, hand: i32) !void {
         self.sent((try (try Protocol.play.toServer.write(try self.next()).swing()).hand(hand)).finish());
     }
+
+    /// A click in a menu, as a client sends it: its window, the state it last saw, the slot (-999
+    /// outside, -1 none), the button and the kind, 0 pickup to 6 pickup all. What the client
+    /// thinks changed is left out: the server works it out and says so.
+    pub fn click(self: *Player, window: i32, state: i32, slot: i16, button: i8, kind: i32) !void {
+        const packet = try Protocol.play.toServer.write(try self.next()).container_click();
+        const a = try packet.containerId(window);
+        const b = try a.stateId(state);
+        const c = try b.slotNum(slot);
+        const d = try c.buttonNum(button);
+        const e = try d.clickType(kind);
+        var changed = try e.changedSlots(0);
+        var carried = try (try changed.finish()).carriedItem();
+        // Nothing carried, as the hashed stack of none is: its presence byte alone.
+        var none = (try carried.begin())._cursor;
+        if (none.rest.len == 0) return error.FuzzPacketsFull;
+        none.rest[0] = 0;
+        none.rest = none.rest[1..];
+        self.sent((try carried.advance(.{ ._cursor = none })).finish());
+    }
+
+    /// A menu closed, as a client does on escape.
+    pub fn closeMenu(self: *Player, window: i32) !void {
+        self.sent((try (try Protocol.play.toServer.write(try self.next()).container_close()).containerId(window)).finish());
+    }
+
+    /// Respawn asked for, 0, or statistics, 1.
+    pub fn command(self: *Player, which: i32) !void {
+        self.sent((try (try Protocol.play.toServer.write(try self.next()).client_command()).action(which)).finish());
+    }
 };
 
 pub const Presence = enum { join, leave };
@@ -204,6 +235,15 @@ pub const World = struct {
         if (!self.players[1].present or self.presence != null) return false;
         self.presence = .leave;
         return true;
+    }
+
+    /// The menu the host has open, the state it was last sent and its slots: its own inventory,
+    /// window 0, while it has none open.
+    pub fn menu(self: *World) struct { window: i32, state: i32, slots: usize } {
+        const view = self.simulation.get(vanilla.Containers).views[0];
+        // The player's own: crafting, armour, its 36 and the offhand.
+        if (!view.opened) return .{ .window = 0, .state = 0, .slots = 46 };
+        return .{ .window = view.window, .state = view.revision, .slots = view.container_slots + 36 };
     }
 
     /// The next block interaction's sequence.

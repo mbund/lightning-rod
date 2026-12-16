@@ -24,3 +24,4 @@ pub const game_data = @import("game_data");
 pub const entities = @import("entities");
 pub const protocols = @import("protocols");
 pub const sessions = @import("sessions");
+pub const players = @import("players");
