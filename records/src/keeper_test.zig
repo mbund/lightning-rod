@@ -59,15 +59,15 @@ const World = struct {
     tables: [2]records.Table,
 
     fn open(self: *World, io: std.Io, directory: std.Io.Dir) !void {
-        return self.openSized(io, directory, 4096, 2 * 1024 * 1024);
+        return self.openSized(io, directory, 4096, 2 * 1024 * 1024, .uring);
     }
 
-    fn openSized(self: *World, io: std.Io, directory: std.Io.Dir, wal_pages: u32, checkpoint_bytes: u64) !void {
+    fn openSized(self: *World, io: std.Io, directory: std.Io.Dir, wal_pages: u32, checkpoint_bytes: u64, io_mode: storage.system.FileBatch.Mode) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = try std.fs.path.join(allocator, &.{ buffer[0..try directory.realPath(io, &buffer)], "world" });
-        self.store = try storage.Store.init(allocator, io, .{ .path = path, .maximum_wal_pages = wal_pages, .checkpoint_bytes = checkpoint_bytes });
+        self.store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = io_mode, .maximum_wal_pages = wal_pages, .checkpoint_bytes = checkpoint_bytes });
         self.keeper = try Keeper.open(allocator, io, &self.store, .{ .ring_bytes = 1024 * 1024, .buffer_bytes = 512 });
         self.resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 1 });
         self.tables = .{ records.Table.init(try self.store.openSpace("first"), self.resources), records.Table.init(try self.store.openSpace("second"), self.resources) };
@@ -167,6 +167,89 @@ test "rows handed to the keeper are read back at once, and a copy of the files h
     }
 }
 
+/// Disks as a power cut at an operation would leave them, each with the commits it must hold one of.
+const Cuts = struct {
+    const maximum = 48;
+    random: std.Random,
+    keeper: ?*Keeper = null,
+    images: [maximum]storage.system.SimulatedDisk = undefined,
+    durable: [maximum]u64 = undefined,
+    committed: [maximum]u64 = undefined,
+    count: usize = 0,
+
+    fn hook(self: *Cuts) storage.system.SimulatedDisk.Hook {
+        return .{ .context = self, .run = cut };
+    }
+
+    fn cut(context: *anyopaque, disk: *storage.system.SimulatedDisk) void {
+        const self: *Cuts = @ptrCast(@alignCast(context));
+        const keeper = self.keeper orelse return;
+        if (self.count == maximum or self.random.uintLessThan(u16, 1000) != 0) return;
+        const modes = std.enums.values(storage.system.SimulatedDisk.Mode);
+        const policy: storage.system.SimulatedDisk.Crash = .{ .mode = modes[self.random.uintLessThan(usize, modes.len)], .seed = self.random.int(u64) };
+        self.images[self.count] = disk.image(testing.allocator, policy) catch @panic("out of memory");
+        self.durable[self.count] = keeper.durable_tick.load(.acquire);
+        self.committed[self.count] = keeper.tick.load(.acquire);
+        self.count += 1;
+    }
+};
+
+test "a stepped keeper leaves a whole commit, at least the last synced, wherever power is cut" {
+    for (0..3) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        var deterministic: storage.system.DeterministicIo = try .init(testing.allocator, .{ .seed = seed });
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        var cuts: Cuts = .{ .random = random };
+        defer for (cuts.images[0..cuts.count]) |*image| image.deinit();
+        var states: std.ArrayList(Model) = .empty;
+        defer states.deinit(testing.allocator);
+        var model: Model = .{};
+        try states.append(testing.allocator, model);
+        {
+            var world: World = undefined;
+            // A small WAL, so the store commits its pages and maintenance replaces the WAL.
+            try world.openSized(io, std.Io.Dir.cwd(), 256, 64 * 1024, .standard);
+            defer world.close();
+            var maintenance: storage.Maintenance = .{ .store = &world.store };
+            try world.keeper.startStepped();
+            cuts.keeper = world.keeper;
+            deterministic.disk.hook = cuts.hook();
+            defer deterministic.disk.hook = null;
+            var count: u32 = 0;
+            for (1..160) |tick| {
+                for (0..1 + random.uintLessThan(usize, 6)) |_| try write(&world.tables, &model, random, &count);
+                _ = try world.store.commit(tick);
+                try states.append(testing.allocator, model);
+                // The keeper and maintenance take their turns between the ticks, as many as drawn.
+                for (0..random.uintLessThan(usize, 4)) |_| _ = world.keeper.step(1 + random.uintLessThan(usize, 8));
+                for (0..random.uintLessThan(usize, 3)) |_| _ = try maintenance.step();
+                if (random.uintLessThan(u8, 30) == 0) try expectHolds(&world.tables, &model);
+                if (random.uintLessThan(u8, 40) == 0) try world.store.waitDurable(world.store.lastCommit());
+            }
+            cuts.keeper = null;
+            world.keeper.stop();
+            try world.keeper.check();
+            try expectHolds(&world.tables, &model);
+        }
+        try testing.expect(cuts.count > 0);
+        for (cuts.images[0..cuts.count], cuts.durable[0..cuts.count], cuts.committed[0..cuts.count]) |*image, durable, committed| {
+            var restarted: storage.system.DeterministicIo = try .init(testing.allocator, .{ .disk = try image.image(testing.allocator, .{ .mode = .persist }) });
+            defer restarted.deinit();
+            var copy: World = undefined;
+            try copy.openSized(restarted.io(), std.Io.Dir.cwd(), 256, 64 * 1024, .standard);
+            defer copy.close();
+            const held: usize = @intCast(copy.store.lastTick());
+            if (held < durable or held > committed) {
+                std.debug.print("seed {d}: a cut with ticks {d} to {d} durable held tick {d}\n", .{ seed, durable, committed, held });
+                return error.TestUnexpectedResult;
+            }
+            try expectHolds(&copy.tables, &states.items[held]);
+        }
+    }
+}
+
 test "a WAL far smaller than what is written is committed early and waits for checkpoints, never full" {
     const io = testing.io;
     var prng: std.Random.DefaultPrng = .init(11);
@@ -176,7 +259,7 @@ test "a WAL far smaller than what is written is committed early and waits for ch
     var world: World = undefined;
     // 256 pages, about a page a row over 4,000 keys: the WAL's budget alone says when the store
     // commits its pages.
-    try world.openSized(io, temporary.dir, 256, 1 << 40);
+    try world.openSized(io, temporary.dir, 256, 1 << 40, .uring);
     defer world.close();
     try world.keeper.start();
     const spread = 4000;

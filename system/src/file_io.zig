@@ -21,6 +21,8 @@ pub const FileBatch = struct {
         rename: struct { directory: std.Io.Dir, from: [:0]const u8, to: [:0]const u8 },
         close: std.Io.File,
         sync: std.Io.File,
+        /// Its data, and what of its metadata reading it back needs. Through std.Io, a whole sync.
+        sync_data: std.Io.File,
         exists: struct { directory: std.Io.Dir, path: [:0]const u8, result: *bool },
     };
     io: std.Io,
@@ -78,6 +80,7 @@ pub const FileBatch = struct {
             .rename => |rename| sqe.prep_renameat(rename.directory.handle, rename.from, rename.directory.handle, rename.to, 0),
             .close => |file| sqe.prep_close(file.handle),
             .sync => |file| sqe.prep_fsync(file.handle, 0),
+            .sync_data => |file| sqe.prep_fsync(file.handle, linux.IORING_FSYNC_DATASYNC),
             .exists => |exists| sqe.prep_statx(exists.directory.handle, exists.path, 0, .{ .TYPE = true }, &self.stat),
         }
         sqe.user_data = index;
@@ -162,7 +165,7 @@ pub const FileBatch = struct {
             .open => |open| self.opened = open.directory.createFile(self.io, open.path, .{ .read = true, .truncate = true }) catch return error.IoFailure,
             .rename => |rename| rename.directory.rename(rename.from, rename.directory, rename.to, self.io) catch return error.IoFailure,
             .close => |file| file.close(self.io),
-            .sync => |file| file.sync(self.io) catch return error.IoFailure,
+            .sync, .sync_data => |file| file.sync(self.io) catch return error.IoFailure,
             .exists => |exists| {
                 exists.result.* = true;
                 exists.directory.access(self.io, exists.path, .{}) catch |err| switch (err) {

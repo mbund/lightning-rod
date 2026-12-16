@@ -82,12 +82,18 @@ pub const Maintenance = struct {
             }
             self.notified.store(false, .release);
             while (!self.stopping.load(.acquire)) {
-                self.blocked.store(true, .release);
-                const result = try self.store.pollMaintenance(self.store.maintenanceBudget());
-                if (result != .pending) self.blocked.store(false, .release);
-                if (result != .progressed) break;
+                if (try self.step() != .progressed) break;
             }
         }
+    }
+
+    /// One unit of maintenance, a budget's worth. Its thread loops on it, and a simulation, with
+    /// no thread, calls it in turn with its other work.
+    pub fn step(self: *Maintenance) !storage.MaintenanceResult {
+        self.blocked.store(true, .release);
+        const result = try self.store.pollMaintenance(self.store.maintenanceBudget());
+        if (result != .pending) self.blocked.store(false, .release);
+        return result;
     }
 
     pub fn check(self: *const Maintenance) !void {

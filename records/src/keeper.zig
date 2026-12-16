@@ -186,13 +186,16 @@ pub const Keeper = struct {
     left_out: bool,
 
     thread: ?std.Thread = null,
+    /// No thread: its owner calls `step`, and whoever waits for it steps it.
+    stepped: bool = false,
     thread_id: std.atomic.Value(std.Thread.Id) = .init(0),
     running: std.atomic.Value(bool) = .init(false),
     stopping: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
     wake_fd: i32 = -1,
-    sync_ring: linux.IoUring = undefined,
+    /// The log's syncs, through the store's way of doing I/O.
+    syncs: storage.system.FileBatch = undefined,
     scratch: [apply_max]table_module.Write = undefined,
 
     counters: Counters = .{},
@@ -456,28 +459,46 @@ pub const Keeper = struct {
 
     // Starting and stopping, while nobody else uses the store.
 
+    /// The keeper on a thread of its own, as a server runs it.
     pub fn start(self: *Keeper) !void {
         if (comptime builtin.single_threaded) @compileError("the keeper requires a multithreaded application");
-        assert(self.thread == null and self.store.journal == null);
-        // What was written to the store directly so far is durable before the log counts on it.
-        self.store.fresh = false;
-        try self.settleNow();
-        self.sync_ring = try linux.IoUring.init(4, 0);
-        errdefer self.sync_ring.deinit();
+        try self.beginRunning(false);
+        errdefer self.endRunning();
         const fd = linux.eventfd(0, linux.EFD.CLOEXEC);
         if (linux.errno(fd) != .SUCCESS) return error.EventFdFailed;
         self.wake_fd = @intCast(fd);
-        errdefer _ = linux.close(self.wake_fd);
-        try self.sync_ring.register_eventfd(self.wake_fd);
+        errdefer {
+            _ = linux.close(self.wake_fd);
+            self.wake_fd = -1;
+        }
+        if (self.syncs.ring) |*ring| try ring.register_eventfd(self.wake_fd);
+        self.thread = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, main, .{self});
+        self.thread.?.setName(self.io, "keeper") catch {};
+    }
+
+    /// The keeper with no thread, as a simulation runs it: the caller steps it, interleaved with
+    /// its own work as it chooses, and whoever waits for it steps it until done.
+    pub fn startStepped(self: *Keeper) !void {
+        try self.beginRunning(true);
+    }
+
+    fn beginRunning(self: *Keeper, stepped: bool) !void {
+        assert(!self.running.load(.acquire) and self.store.journal == null);
+        // What was written to the store directly so far is durable before the log counts on it.
+        self.store.fresh = false;
+        try self.settleNow();
+        self.syncs = try .init(self.io, self.store.io_mode);
+        self.stepped = stepped;
         self.stopping.store(false, .release);
         self.running.store(true, .release);
         self.store.journal = &self.journal;
-        errdefer {
-            self.store.journal = null;
-            self.running.store(false, .release);
-        }
-        self.thread = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, main, .{self});
-        self.thread.?.setName(self.io, "keeper") catch {};
+    }
+
+    fn endRunning(self: *Keeper) void {
+        self.running.store(false, .release);
+        self.store.journal = null;
+        self.syncs.deinit();
+        self.stepped = false;
     }
 
     /// Everything handed over is in the store and durable, and the store is the caller's alone.
@@ -495,16 +516,20 @@ pub const Keeper = struct {
     }
 
     fn halt(self: *Keeper) bool {
-        const thread = self.thread orelse return false;
+        if (!self.running.load(.acquire)) return false;
         self.stopping.store(true, .release);
-        self.wake();
-        thread.join();
-        self.thread = null;
-        self.running.store(false, .release);
-        self.store.journal = null;
-        self.sync_ring.deinit();
-        _ = linux.close(self.wake_fd);
-        self.wake_fd = -1;
+        if (self.thread) |thread| {
+            self.wake();
+            thread.join();
+            self.thread = null;
+            _ = linux.close(self.wake_fd);
+            self.wake_fd = -1;
+        } else {
+            // What its thread would do before it ends.
+            while (!self.failed.load(.acquire) and self.read.load(.monotonic) != self.published.load(.acquire)) _ = self.step(std.math.maxInt(usize));
+            self.within(finish);
+        }
+        self.endRunning();
         return true;
     }
 
@@ -538,6 +563,8 @@ pub const Keeper = struct {
     }
 
     fn wake(self: *Keeper) void {
+        // Stepped, whoever waits steps it.
+        if (self.stepped) return;
         const value: u64 = 1;
         while (true) {
             const result = linux.write(self.wake_fd, std.mem.asBytes(&value).ptr, @sizeOf(u64));
@@ -571,6 +598,13 @@ pub const Keeper = struct {
         if (self.write + length - self.read.load(.acquire) <= self.ring.len) return;
         // All that is written is the keeper's to read: it is what makes room.
         self.published.store(self.write, .release);
+        if (self.stepped) {
+            while (self.write + length - self.read.load(.acquire) > self.ring.len) {
+                if (self.failed.load(.acquire)) return error.FailedTransaction;
+                if (!self.step(std.math.maxInt(usize))) @panic("keeper: no room and nothing to take");
+            }
+            return;
+        }
         self.wake();
         self.room_mutex.lockUncancelable(self.io);
         defer self.room_mutex.unlock(self.io);
@@ -658,6 +692,11 @@ pub const Keeper = struct {
             @as(*Entry, @ptrCast(bytes.ptr)).* = .{ .length = entry_bytes, .kind = @backingInt(EntryKind.call), .argument = @intFromPtr(request) };
             self.publish(true);
         }
+        if (self.stepped) {
+            // Taking what is before it answers it, or failing does.
+            while (!request.done.isSet()) if (!self.step(std.math.maxInt(usize)) and !request.done.isSet()) @panic("keeper: a call nothing answers");
+            return;
+        }
         request.done.waitUncancelable(self.io);
     }
 
@@ -679,6 +718,14 @@ pub const Keeper = struct {
 
     fn journalWait(context: *anyopaque, through: storage.CommitId, deadline: ?std.Io.Clock.Timestamp) storage.Error!void {
         const self: *Keeper = @ptrCast(@alignCast(context));
+        if (self.stepped) {
+            while (self.synced.load(.acquire) < @backingInt(through)) {
+                if (self.failed.load(.acquire)) return error.FailedTransaction;
+                // All taken, the commit is logged and its sync under way, if a step did not end it.
+                if (!self.step(std.math.maxInt(usize)) and self.synced.load(.acquire) < @backingInt(through)) self.within(awaitSync);
+            }
+            return;
+        }
         self.synced_mutex.lockUncancelable(self.io);
         defer self.synced_mutex.unlock(self.io);
         while (self.synced.load(.acquire) < @backingInt(through)) {
@@ -697,7 +744,7 @@ pub const Keeper = struct {
         return .{ .tick = self.tick.load(.acquire), .durable = self.durable_tick.load(.acquire), .commits = self.commits.load(.acquire), .written = self.rows_since_commit.load(.acquire) };
     }
 
-    // The keeper's thread.
+    // The keeper's work, on its thread or stepped.
 
     fn main(self: *Keeper) void {
         self.thread_id.store(std.Thread.getCurrentId(), .release);
@@ -711,10 +758,7 @@ pub const Keeper = struct {
 
     fn execute(self: *Keeper) !void {
         while (true) {
-            const progressed = try self.take();
-            try self.pollSync(false);
-            try self.pollSettled();
-            if (progressed) continue;
+            if (try self.work(std.math.maxInt(usize))) continue;
             if (self.stopping.load(.acquire) and self.read.load(.monotonic) == self.published.load(.acquire)) break;
             var value: u64 = undefined;
             const result = linux.read(self.wake_fd, std.mem.asBytes(&value).ptr, @sizeOf(u64));
@@ -723,20 +767,69 @@ pub const Keeper = struct {
                 else => return error.EventFdFailed,
             }
         }
+        try self.finish();
+    }
+
+    /// One step of a stepped keeper, on the caller's thread: up to `limit` entries handed over
+    /// taken, then the log's sync and the store's commit of its pages looked at. Whether an entry
+    /// was taken. A failure is the keeper's, as on its thread, and calls are answered after it.
+    pub fn step(self: *Keeper, limit: usize) bool {
+        assert(self.stepped and limit > 0);
+        if (self.failed.load(.acquire)) {
+            self.answerCalls();
+            return false;
+        }
+        self.thread_id.store(std.Thread.getCurrentId(), .release);
+        defer self.thread_id.store(0, .release);
+        return self.work(limit) catch |err| {
+            self.fail(err);
+            self.answerCalls();
+            return false;
+        };
+    }
+
+    /// Keeper work on the caller's thread, the tables its own meanwhile, as on the keeper's.
+    fn within(self: *Keeper, comptime run_work: fn (*Keeper) anyerror!void) void {
+        if (self.failed.load(.acquire)) return;
+        self.thread_id.store(std.Thread.getCurrentId(), .release);
+        defer self.thread_id.store(0, .release);
+        run_work(self) catch |err| self.fail(err);
+    }
+
+    /// What one turn of the keeper's loop does.
+    fn work(self: *Keeper, limit: usize) !bool {
+        const progressed = try self.take(limit);
+        try self.pollSync(false);
+        try self.pollSettled();
+        return progressed;
+    }
+
+    /// What the keeper does last: the log on disk and synced.
+    fn finish(self: *Keeper) !void {
         try self.log.flush();
         while (self.sync_active) try self.pollSync(true);
     }
 
+    fn awaitSync(self: *Keeper) !void {
+        if (!self.sync_active) @panic("keeper: a sync waited for that never began");
+        try self.pollSync(true);
+    }
+
     fn drainCalls(self: *Keeper) void {
-        while (!self.stopping.load(.acquire) or self.read.load(.monotonic) != self.published.load(.acquire)) {
-            while (self.read.load(.monotonic) != self.published.load(.acquire)) {
-                const entry = self.entryAt(self.read.load(.monotonic));
-                if (entry.kind == .call) self.answer(entry.argument);
-                self.advance(entry.length);
-            }
+        while (true) {
+            self.answerCalls();
             if (self.stopping.load(.acquire)) return;
             var value: u64 = undefined;
             _ = linux.read(self.wake_fd, std.mem.asBytes(&value).ptr, @sizeOf(u64));
+        }
+    }
+
+    /// After a failure nothing is applied, and only calls are answered.
+    fn answerCalls(self: *Keeper) void {
+        while (self.read.load(.monotonic) != self.published.load(.acquire)) {
+            const entry = self.entryAt(self.read.load(.monotonic));
+            if (entry.kind == .call) self.answer(entry.argument);
+            self.advance(entry.length);
         }
     }
 
@@ -761,11 +854,12 @@ pub const Keeper = struct {
         request.done.set(self.io);
     }
 
-    /// What was handed over, some of it: whether there was any.
-    fn take(self: *Keeper) !bool {
+    /// What was handed over, up to `limit` entries of it: whether there was any.
+    fn take(self: *Keeper, limit: usize) !bool {
         const until = self.published.load(.acquire);
         if (self.read.load(.monotonic) == until) return false;
-        while (self.read.load(.monotonic) != until) {
+        var taken: usize = 0;
+        while (self.read.load(.monotonic) != until and taken < limit) : (taken += 1) {
             const entry = self.entryAt(self.read.load(.monotonic));
             switch (entry.kind) {
                 .skip => {},
@@ -861,20 +955,14 @@ pub const Keeper = struct {
         self.syncing = self.logged;
         self.syncing_tick = self.last_tick;
         self.log.counters.fsyncs.add(1);
-        _ = try self.sync_ring.fsync(1, self.log.file.handle, linux.IORING_FSYNC_DATASYNC);
-        _ = try self.sync_ring.submit();
+        try self.syncs.submit(&.{.{ .sync_data = self.log.file }});
         self.sync_active = true;
     }
 
     /// The sync under way, waited for or only looked at, and the next begun if more was logged.
     fn pollSync(self: *Keeper, wait: bool) !void {
         if (!self.sync_active) return;
-        if (!wait and self.sync_ring.cq_ready() == 0) return;
-        const completion = self.sync_ring.copy_cqe() catch |err| switch (err) {
-            error.SignalInterrupt => return,
-            else => return err,
-        };
-        if (completion.res < 0) return error.IoFailure;
+        if (wait) try self.syncs.drain() else if (!try self.syncs.poll()) return;
         self.sync_active = false;
         self.synced_mutex.lockUncancelable(self.io);
         self.synced.store(self.syncing, .release);
