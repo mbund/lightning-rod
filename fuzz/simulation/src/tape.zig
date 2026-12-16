@@ -75,6 +75,8 @@ pub const Tape = struct {
     /// ticks of them a replay has taken.
     inputs: std.ArrayList([]u8) = .empty,
     replayed: usize = 0,
+    /// The ticks before the explorers began, once the run learned them.
+    warm: ?usize = null,
     /// The ticks a crash is tried after.
     crashes: std.ArrayList(Crash) = .empty,
     /// Each tick's rows as committed: every table's hash by its number, none for one never written.

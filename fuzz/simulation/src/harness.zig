@@ -77,23 +77,43 @@ pub fn runBytes(allocator: std.mem.Allocator, io: std.Io, bytes: []const u8, exp
     return fuzzSeed(allocator, io, .{ .mode = .sweep, .ticks = 20 }, explorers, 0, source.random(), writer);
 }
 
-/// The scene: one player at home in terrain streamed around it, a second coming and going. One
-/// thread: the keeper and maintenance stepped between ticks, terrain and its generation after each
-/// tick on the tick's thread, the store on a simulated disk.
-fn setup(mode: Mode) struct { setup: server_module.Setup, warm: usize } {
-    var scene: server_module.Setup = .{ .stream = true, .audit = true, .stepped = true, .view_distance = 8, .simulation_distance = 7 };
-    return switch (mode) {
-        .replay => .{ .setup = blk: {
-            scene.view_distance = 20;
-            break :blk scene;
-        }, .warm = 800 },
-        .crash, .sweep => .{ .setup = scene, .warm = 60 },
-        .power => .{ .setup = blk: {
-            // Its own pages committed and its WAL replaced every few ticks, so cuts land in those too.
-            scene.budgets = .{ .maximum_wal_pages = lightning_rod.storage.batch_size, .checkpoint_bytes = 8 * 1024 };
-            break :blk scene;
-        }, .warm = 60 },
+/// The scene: one player at home in terrain streamed around it, a second coming and going. Players
+/// see as far as columns are simulated: the fuzzer checks the simulation, which what clients are
+/// sent does not change. One thread: the keeper and maintenance stepped between ticks, terrain and
+/// its generation after each tick on the tick's thread, the store on a simulated disk.
+fn setup(mode: Mode) server_module.Setup {
+    var scene: server_module.Setup = .{ .stream = true, .audit = true, .stepped = true, .view_distance = 7, .simulation_distance = 7 };
+    // Its own pages committed and its WAL replaced every few ticks, so cuts land in those too.
+    if (mode == .power) scene.budgets = .{ .maximum_wal_pages = lightning_rod.storage.batch_size, .checkpoint_bytes = 8 * 1024 };
+    return scene;
+}
+
+/// Ticks a straight run waits at most for its ground to tick: past them terrain stalled.
+const warm_max = 4096;
+
+/// The ticks before the explorers begin, as the straight run learns them: until every column of
+/// the ground runs entities, which is all the scene needs. Kept on the tape, so the runs that
+/// follow begin where it did.
+fn warmUntilGround(server: *Server, tape: *Tape, index: usize) !usize {
+    if (tape.warm) |warm| return warm;
+    const simulation = server.simulation;
+    const domains = simulation.get(vanilla.WorldBlocks).deps.domains;
+    const world = try simulation.get(Players).spawnWorld();
+    const half = tape_module.ground_columns / 2;
+    const ground = all: {
+        var x: i32 = -half;
+        while (x <= half) : (x += 1) {
+            var z: i32 = -half;
+            while (z <= half) : (z += 1) if (!domains.ticks(.{ .world = world, .x = x, .z = z })) break :all false;
+        }
+        break :all true;
     };
+    if (ground) {
+        tape.warm = index;
+        return index;
+    }
+    if (index == warm_max) return error.GroundNeverTicked;
+    return std.math.maxInt(usize);
 }
 
 /// Where every run keeps its world, on a simulated disk of its own.
@@ -293,7 +313,7 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed });
     defer deterministic.deinit();
     var server: Server = undefined;
-    try server.open(allocator, deterministic.io(), scene.setup, 1, .one_moving, world_path, .fresh, true);
+    try server.open(allocator, deterministic.io(), scene, 1, .one_moving, world_path, .fresh, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -303,20 +323,25 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
     }
     server_module.recording = tape;
     defer server_module.recording = null;
-    const total = scene.warm + options.ticks;
     // Drawn apart from the events, so those are the same whichever ticks crash.
     var planner: std.Random.DefaultPrng = .init(tape.seed ^ 0x5eed_7e57_a11);
     const r = planner.random();
     var turns = turnsOf(tape.seed);
-    var planned: [3]u64 = undefined;
-    for (&planned) |*tick| tick.* = 1 + r.uintLessThan(u64, total);
+    var planned: [3]u64 = @splat(0);
     var taken: [@typeInfo(tape_module.Why).@"enum".field_names.len]usize = @splat(0);
     var events: Events = .init(explorers, source, .fresh);
     var counters: [3]u64 = @splat(0);
     var seen: Pending = .{};
-    for (0..total) |index| {
+    var index: usize = 0;
+    while (true) : (index += 1) {
         const tick: u64 = index + 1;
-        fuzzTick(&server, &events, tape, scene.warm, index, &counters) catch |err| {
+        const warm = try warmUntilGround(&server, tape, index);
+        const total = warm +| options.ticks;
+        if (index == total) break;
+        if (index == warm) for (&planned) |*at| {
+            at.* = warm + 1 + r.uintLessThan(u64, options.ticks);
+        };
+        fuzzTick(&server, &events, tape, warm, index, &counters) catch |err| {
             std.debug.print("fuzz seed={d} tick={d} in the straight run: {t}\n", .{ tape.seed, tick, err });
             if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
             return err;
@@ -327,9 +352,10 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
         try tape.keepRows(server.keeper, tick);
         const hard = hardReason(server.simulation, &seen);
         const why: ?tape_module.Why = why: {
-            if (options.mode == .sweep) break :why .sweep;
             if (tick == 1) break :why .first;
             if (tick == total) break :why .last;
+            // The sweep's short run of events, each tick of it.
+            if (options.mode == .sweep) break :why if (index >= warm) .sweep else null;
             if (std.mem.indexOfScalar(u64, &planned, tick) != null) break :why .random;
             const reason = hard orelse break :why null;
             if (taken[@backingInt(reason)] < 2 and r.float(f64) < 0.2) break :why reason;
@@ -358,7 +384,7 @@ fn replayTo(allocator: std.mem.Allocator, options: Options, explorers: []const E
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = straight.seed });
     defer deterministic.deinit();
     var server: Server = undefined;
-    try server.open(allocator, deterministic.io(), scene.setup, 1, .one_moving, world_path, .fresh, true);
+    try server.open(allocator, deterministic.io(), scene, 1, .one_moving, world_path, .fresh, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -376,7 +402,7 @@ fn replayTo(allocator: std.mem.Allocator, options: Options, explorers: []const E
     var ignored: Tape = .{ .allocator = allocator, .seed = straight.seed };
     defer ignored.deinit();
     for (0..straight.inputs.items.len) |index| {
-        fuzzTick(&server, &events, &ignored, scene.warm, index, &counters) catch |err| {
+        fuzzTick(&server, &events, &ignored, straight.warm.?, index, &counters) catch |err| {
             try writer.print("fuzz seed={d} tick={d} in the replay: {t}\n", .{ straight.seed, index + 1, err });
             return err;
         };
@@ -402,7 +428,7 @@ fn fuzzCrash(allocator: std.mem.Allocator, explorers: []const Explorer, straight
         server_module.streamed = terrain;
         server_module.recording = recording;
     }
-    const scene = setup(.crash).setup;
+    const scene = setup(.crash);
     const after_seed = straight.seed ^ (crash.tick *% 0x9e37_79b9_7f4a_7c15);
     var first: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = image });
     defer first.deinit();
@@ -607,7 +633,7 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
     var checked: Checked = .{};
     var server: Server = undefined;
     // The store makes its directory, durable, as a server's does: none is made for it here.
-    try server.open(allocator, io, scene.setup, 1, .one_moving, world_path, .fresh, true);
+    try server.open(allocator, io, scene, 1, .one_moving, world_path, .fresh, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -623,11 +649,14 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
     defer deterministic.disk.hook = null;
     var events: Events = .init(explorers, source, .fresh);
     var counters: [3]u64 = @splat(0);
-    const total = scene.warm + options.ticks;
-    for (0..total) |index| {
+    var index: usize = 0;
+    while (true) : (index += 1) {
         const tick: u64 = index + 1;
+        const warm = try warmUntilGround(&server, tape, index);
+        const total = warm +| options.ticks;
+        if (index == total) break;
         cuts.tick = tick;
-        fuzzTick(&server, &events, tape, scene.warm, index, &counters) catch |err| {
+        fuzzTick(&server, &events, tape, warm, index, &counters) catch |err| {
             std.debug.print("fuzz seed={d} tick={d} in the power cut run: {t}\n", .{ tape.seed, tick, err });
             if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
             return err;
@@ -696,7 +725,7 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
         const checked = try fuzzPower(allocator, options, explorers, &straight, source, &clock, writer);
         const ticks = straight.inputs.items.len;
         if (checked) |counts| {
-            try writer.print("fuzz seed={d} mode=power: {d} ticks at {d} a second, {d} operations, {d} power cuts ({d} at an operation) at {d} us each, {d} settles, every one agrees, {d:.1} s\n", .{ seed, ticks, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, clock.microsecondsPerCheck(), counts.settles, clock.seconds() });
+            try writer.print("fuzz seed={d} mode=power: {d} ticks ({?d} warm) at {d} a second, {d} operations, {d} power cuts ({d} at an operation) at {d} us each, {d} settles, every one agrees, {d:.1} s\n", .{ seed, ticks, straight.warm, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, clock.microsecondsPerCheck(), counts.settles, clock.seconds() });
         } else try writer.print("fuzz seed={d} mode=power: {d} ticks, PARTED, {d:.1} s\n", .{ seed, ticks, clock.seconds() });
         try writer.flush();
         return checked != null;
@@ -712,7 +741,7 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
         agreed = try replayTo(allocator, options, explorers, &straight, again.random(), writer);
         ticks *= 2;
     }
-    try writer.print("fuzz seed={d} mode={t}: {d} ticks at {d} a second, {d} crashes at {d} us each, {s} on {d} parts, {d:.1} s, crashes after", .{ seed, options.mode, ticks, clock.ticksPerSecond(ticks), clock.checks, clock.microsecondsPerCheck(), if (agreed) "every one agrees" else "PARTED", straight.count, clock.seconds() });
+    try writer.print("fuzz seed={d} mode={t}: {d} ticks ({?d} warm) at {d} a second, {d} crashes at {d} us each, {s} on {d} parts, {d:.1} s, crashes after", .{ seed, options.mode, ticks, straight.warm, clock.ticksPerSecond(ticks), clock.checks, clock.microsecondsPerCheck(), if (agreed) "every one agrees" else "PARTED", straight.count, clock.seconds() });
     for (straight.crashes.items) |crash| try writer.print(" {d}({t})", .{ crash.tick, crash.why });
     try writer.writeAll("\n");
     try writer.flush();
