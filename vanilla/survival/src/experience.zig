@@ -218,8 +218,28 @@ pub const Experience = struct {
     /// A still orb's tick, as far as its rows go: ExperienceOrb.tick's closed form for one lying
     /// still, but for the merge check, which folded nothing or its rows would have been written.
     pub fn still(body: *entities.Body, orb: *Orb, drag: ItemPhysics.Rest) void {
-        orb.ticks +%= 1;
         lie(body, drag);
+        age(orb);
+    }
+
+    /// `ticks` still ticks, as `still` takes them one by one. Its velocity shrinks every tick
+    /// until it sits on a fixed point, often a denormal that costs a slow multiply each time,
+    /// and a tick that leaves the velocity's bits as it found them leaves them so for every
+    /// tick after: from there only counters move. It is looked for every sixteenth tick, as
+    /// looking costs more than lying.
+    pub fn stillFor(body: *entities.Body, orb: *Orb, drag: ItemPhysics.Rest, ticks: u64) void {
+        var left = ticks;
+        while (left > 0) {
+            const velocity: [3]u64 = @bitCast(body.velocity);
+            still(body, orb, drag);
+            left -= 1;
+            if (left % 16 == 0 and std.mem.eql(u64, &velocity, &@as([3]u64, @bitCast(body.velocity)))) break;
+        }
+        for (0..left) |_| age(orb);
+    }
+
+    fn age(orb: *Orb) void {
+        orb.ticks +%= 1;
         if (orb.ticks % 20 == 0) orb.revision +%= 1;
         orb.age += 1;
     }
@@ -881,7 +901,7 @@ pub const Experience = struct {
             var orb = try orbOf(found.record);
             const drag = try dragOf(found.record);
             // Its rows stood for the still ticks it lay through since they were written.
-            for (0..try Kept.stillTicks(found.record, self.deps.entities.now())) |_| still(&body, &orb, drag);
+            stillFor(&body, &orb, drag, try Kept.stillTicks(found.record, self.deps.entities.now()));
             const at = try self.orbs.enter(self.deps.entities, found.id, shape, .{ .body = body, .stored = .{ .orb = orb, .dirty = false, .drag = drag } });
             self.deps.entities.stored(at).* = Kept.said(found.record, column);
         }
@@ -898,7 +918,7 @@ pub const Experience = struct {
         var stood = (try entities.decode(kept.rest[0..entities.identity_bytes], kept.motion[0..entities.durable.Motion.bytes])).body;
         var orb = try orbOf(&kept);
         const drag = try dragOf(&kept);
-        for (0..try Kept.stillTicks(&kept, self.deps.entities.now())) |_| still(&stood, &orb, drag);
+        stillFor(&stood, &orb, drag, try Kept.stillTicks(&kept, self.deps.entities.now()));
         const expected = record(stood, orb, drag, null);
         const actual = record(body, stored.orb, drag, null);
         if (!std.mem.eql(u8, &expected.motion, &actual.motion) or !std.mem.eql(u8, &expected.rest, &actual.rest))
@@ -1296,4 +1316,24 @@ fn writeLevelSound(packet: wire.play.toClient.packet_sound.Writer, mapping: pack
     const category = try (try sound.advance(selected)).source(7);
     const located = try (try (try category.x(@intFromFloat(position.x * 8))).y(@intFromFloat(position.y * 8))).z(@intFromFloat(position.z * 8));
     return (try (try (try located.volume(volume)).pitch(1)).seed(seed)).finish();
+}
+
+test "an orb lying still for many ticks at once is where its ticks one by one take it" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    for (0..200) |trial| {
+        const scale = std.math.pow(f64, 10, -@as(f64, @floatFromInt(random.uintLessThan(u32, 320))));
+        var body: entities.Body = .{ .uuid = 1, .world = 0, .position = .{ 0.5, 65, 0.5 }, .velocity = .{ (random.float(f64) - 0.5) * scale, if (trial % 3 == 0) -0.03 else 0, (random.float(f64) - 0.5) * scale } };
+        if (trial % 7 == 0) body.velocity = .{ 0, -0.0, 0 };
+        var orb: Experience.Orb = .{ .value = 1, .count = 1, .ticks = random.int(u32), .age = random.uintLessThan(u16, 100), .revision = random.int(u32) };
+        const drag: ItemPhysics.Rest = .{ .speed = 0.6, .friction = if (trial % 2 == 0) 0.98 else 0.989 };
+        const ticks = random.uintLessThan(u64, Experience.lifetime - orb.age + 1);
+        var stepped = body;
+        var stepped_orb = orb;
+        for (0..ticks) |_| Experience.still(&stepped, &stepped_orb, drag);
+        Experience.stillFor(&body, &orb, drag, ticks);
+        try std.testing.expectEqual(@as([3]u64, @bitCast(stepped.velocity)), @as([3]u64, @bitCast(body.velocity)));
+        try std.testing.expectEqualDeep(stepped_orb, orb);
+        try std.testing.expectEqualDeep(stepped, body);
+    }
 }

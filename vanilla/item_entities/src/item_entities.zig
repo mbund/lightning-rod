@@ -241,6 +241,31 @@ pub const ItemEntities = struct {
         if (metadata.age != -32768) metadata.age += 1;
     }
 
+    /// `ticks` still ticks, as `still` takes them one by one. Its velocity shrinks on every
+    /// fourth tick until it sits on a fixed point, often a denormal that costs a slow multiply
+    /// each time, and a cycle of four that leaves the velocity's bits as it found them leaves
+    /// them so for every cycle after, as the phase comes round with them: from there only
+    /// counters move, each cycle as the last.
+    pub fn stillFor(body: *entities.Body, metadata: *Metadata, stillness: Stillness, ticks: u64) void {
+        var left = ticks;
+        while (left >= 4) {
+            const velocity: [3]u64 = @bitCast(body.velocity);
+            const revision = metadata.revision;
+            for (0..4) |_| still(body, metadata, stillness);
+            left -= 4;
+            if (!std.mem.eql(u64, &velocity, &@as([3]u64, @bitCast(body.velocity)))) continue;
+            const cycles = left / 4;
+            const skipped = cycles * 4;
+            metadata.revision += (metadata.revision - revision) * cycles;
+            metadata.ticks +%= @truncate(skipped);
+            if (metadata.pickup_delay != 32767) metadata.pickup_delay -= @intCast(@min(metadata.pickup_delay, skipped));
+            if (metadata.age != -32768) metadata.age += @intCast(skipped);
+            left -= skipped;
+            break;
+        }
+        for (0..left) |_| still(body, metadata, stillness);
+    }
+
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Configuration, deps: Dependencies) !*ItemEntities {
         return allocate(allocator, io, config, deps);
     }
@@ -630,7 +655,7 @@ pub const ItemEntities = struct {
             var metadata = try metadataOf(found.record);
             const stillness = try stillnessOf(found.record);
             // Its rows stood for the still ticks it lay through since they were written.
-            for (0..try Kept.stillTicks(found.record, self.deps.entities.now())) |_| still(&body, &metadata, stillness);
+            stillFor(&body, &metadata, stillness, try Kept.stillTicks(found.record, self.deps.entities.now()));
             const at = try self.items.enter(self.deps.entities, found.id, shape, .{ .body = body, .item = .{ .metadata = metadata, .dirty = false, .rest = stillness.rest } });
             self.deps.entities.stored(at).* = Kept.said(found.record, column);
             self.changes.insert(at);
@@ -648,7 +673,7 @@ pub const ItemEntities = struct {
         var stood = (try entities.decode(kept.rest[0..entities.identity_bytes], kept.motion[0..entities.durable.Motion.bytes])).body;
         var metadata = try metadataOf(&kept);
         const stillness = try stillnessOf(&kept);
-        for (0..try Kept.stillTicks(&kept, self.deps.entities.now())) |_| still(&stood, &metadata, stillness);
+        stillFor(&stood, &metadata, stillness, try Kept.stillTicks(&kept, self.deps.entities.now()));
         const expected = record(stood, metadata, stillness, null);
         const actual = record(body, item.metadata, stillness, null);
         if (!std.mem.eql(u8, &expected.motion, &actual.motion) or !std.mem.eql(u8, &expected.rest, &actual.rest))
@@ -739,4 +764,25 @@ fn decode(bytes: []const u8) !ItemEntities.Metadata {
     if (bytes[61] == 1) value.supporting = .{ std.mem.readInt(i32, bytes[62..66], .little), std.mem.readInt(i32, bytes[66..70], .little), std.mem.readInt(i32, bytes[70..74], .little) };
     if (value.pickup_delay > 32767 or value.revision == 0) return error.Corrupt;
     return value;
+}
+
+test "an item standing still for many ticks at once is where its ticks one by one take it" {
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    for (0..200) |trial| {
+        const scale = std.math.pow(f64, 10, -@as(f64, @floatFromInt(random.uintLessThan(u32, 320))));
+        var body: entities.Body = .{ .uuid = 1, .world = 0, .position = .{ 0.5, 65, 0.5 }, .velocity = .{ (random.float(f64) - 0.5) * scale, if (trial % 3 == 0) -0.04 else 0, (random.float(f64) - 0.5) * scale } };
+        if (trial % 7 == 0) body.velocity = .{ 0, -0.0, 0 };
+        const delays = [_]u16{ 0, 1, 3, 10, 40, 32767 };
+        var metadata: ItemEntities.Metadata = .{ .ticks = random.int(u32), .age = if (trial % 11 == 0) -32768 else @intCast(random.uintLessThan(u32, 100)), .pickup_delay = delays[trial % delays.len] };
+        const stillness: ItemEntities.Stillness = .{ .given = 1 + random.uintLessThan(u32, 1000), .rest = .{ .speed = 0.6, .friction = if (trial % 2 == 0) 0.98 else 0.989 } };
+        const ticks = random.uintLessThan(u64, ItemEntities.lifetime + 1);
+        var stepped = body;
+        var stepped_metadata = metadata;
+        for (0..ticks) |_| ItemEntities.still(&stepped, &stepped_metadata, stillness);
+        ItemEntities.stillFor(&body, &metadata, stillness, ticks);
+        try std.testing.expectEqual(@as([3]u64, @bitCast(stepped.velocity)), @as([3]u64, @bitCast(body.velocity)));
+        try std.testing.expectEqualDeep(stepped_metadata, metadata);
+        try std.testing.expectEqualDeep(stepped, body);
+    }
 }
