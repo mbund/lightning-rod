@@ -1463,7 +1463,11 @@ pub fn main(init: std.process.Init) !void {
 /// What of the options the server reads.
 fn setupOf(options: Options) server_module.Setup {
     var setup: server_module.Setup = .{};
-    inline for (@typeInfo(server_module.Setup).@"struct".field_names) |name| @field(setup, name) = @field(options, name);
+    inline for (@typeInfo(server_module.Setup).@"struct".field_names) |name| {
+        // One thread and small budgets are the fuzzer's power cuts: the bench runs a server's.
+        if (comptime std.mem.eql(u8, name, "stepped") or std.mem.eql(u8, name, "budgets")) continue;
+        @field(setup, name) = @field(options, name);
+    }
     return setup;
 }
 
