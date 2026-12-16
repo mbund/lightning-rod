@@ -72,8 +72,12 @@ pub const InventoryFixture = struct {
         const input = try Input.init(allocator, .{ .sessions = service });
         const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = workspaces });
         const world = try dimensions.create(.{ .name = "test:world", .dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 16 } });
+        // The tick after the last committed is under way, as in a simulation: entities load
+        // with the ticks since their anchor and are anchored at it when written.
+        const inputs = try test_levels.inputs(allocator);
+        inputs.begin(store.lastTick() + 1, 0);
         // Players are entities: the space comes first.
-        const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = registry, .storage = try store.openSpace("entities"), .record_workspaces = workspaces, .inputs = try test_levels.inputs(allocator) });
+        const bodies = try entities.Entities.init(allocator, io, .{}, .{ .metrics = registry, .storage = try store.openSpace("entities"), .record_workspaces = workspaces, .inputs = inputs });
         const players = try Players.init(allocator, .{ .maximum = 2, .world = world }, .{
             .record_workspaces = workspaces,
             .sessions = service,

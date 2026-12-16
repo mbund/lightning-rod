@@ -73,9 +73,6 @@ fn verifyAtomicExperience(mode: SimulatedDisk.Mode) !void {
         defer arena.deinit();
         const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
         defer fixture.service.deinit();
-        // The tick after the last committed is under way, as in a simulation: orbs come back
-        // and take their turns in it, and their rows are anchored at it.
-        fixture.bodies.inputs.?.begin(store.lastTick() + 1, 0);
         const experience = (try blockContainers(arena.allocator(), &store, &registry, fixture)).experience;
         const player = &fixture.players.records[0];
         player.position = .{ .x = 0.5, .y = 8, .z = 0.5 };
