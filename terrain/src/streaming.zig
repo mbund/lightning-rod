@@ -1286,7 +1286,42 @@ pub const Streaming = struct {
         self.changed.set(self.io);
     }
 
+    /// The producer's steps, each on its own so a tick may come between them: a tile's window
+    /// copied, or the blocks around a column whose light was handed, then the tile solved, then
+    /// the frames kept.
+    pub const Produce = enum { copy, solve, publish };
+
+    /// A pass: the producer's steps, then the send that reads what they made.
     pub fn poll(self: *Streaming, io: std.Io) !bool {
+        var produced = false;
+        for (std.enums.values(Produce)) |stage| produced = try self.produce(stage) or produced;
+        return try self.send(io) or produced;
+    }
+
+    /// A tile is made every pass, just before the send that reads it: edits restart a flood each
+    /// tick and stale a tile made a pass ahead, so either a pass that waited for idle or one that
+    /// made tiles after sending would never send a column a player keeps editing. A send that
+    /// found a column with no frame has its tile made by the next pass, which comes at once.
+    /// Answers whether the step did anything.
+    pub fn produce(self: *Streaming, stage: Produce) !bool {
+        const cpu = self.cpu.poll.start();
+        defer cpu.end();
+        if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
+        const progressed = switch (stage) {
+            .copy => try self.copy(),
+            // Copied and solved is not yet made: the frames are kept, or not, by the publish after.
+            .solve => solve: {
+                _ = try self.deps.lighting.solveTile();
+                break :solve false;
+            },
+            .publish => try self.publishHeld(),
+        };
+        if (progressed) self.changed.set(self.io);
+        return progressed;
+    }
+
+    /// Sends what the producer made ready. Answers whether it did anything.
+    pub fn send(self: *Streaming, io: std.Io) !bool {
         const cpu = self.cpu.poll.start();
         defer cpu.end();
         const builds = self.geometry.builds;
@@ -1324,32 +1359,29 @@ pub const Streaming = struct {
         if (!self.deps.chunks.ownsCurrentThread()) return error.InvalidChunkOwner;
         defer self.deps.sessions.retryBackground(self.epoch);
         const turn = self.config.work.maximum(1) catch unreachable;
-        // A tile is made every pass, just before the send that reads it: edits restart a flood each
-        // tick and stale a tile made a pass ahead, so either a pass that waited for idle or one that
-        // made tiles after sending would never send a column a player keeps editing. A send that
-        // found a column with no frame has its tile made by the next pass, which comes at once.
-        const produced = try self.produce();
         const misses = self.misses_counted;
         const sent = try self.sendBatch(io, turn.operations);
-        const progressed = sent or produced or self.misses_counted != misses;
+        const progressed = sent or self.misses_counted != misses;
         self.waits_for_ticks.store(self.pending, .release);
         if (progressed) self.changed.set(io);
         return progressed;
     }
 
-    /// Makes the tile of a column read and found with no frame kept for its blocks as they are, so a
-    /// stored world is only read: nothing is made or checked ahead of a read. The tick waiting for
-    /// light comes first, then the flood, then deliveries in the order they missed. One tile is in
-    /// hand at a time, as the solver has one window and a tile left half loaded for another would be
-    /// loaded again, unless part of its window is being generated: generation goes on without it.
-    /// Answers whether it did anything.
-    fn produce(self: *Streaming) !bool {
-        // Frames made from light the tick handed come first: they cost no solve, and a tile they are
-        // of is left for them meanwhile.
-        switch (try self.deps.lighting.bakeHanded()) {
+    /// The first step: what the window is to hold next, so a stored world is only read: nothing is
+    /// made or checked ahead of a read. Frames made from light the tick handed come first: they
+    /// cost no solve, and a tile they are of is left for them meanwhile. Then the tile of a column
+    /// the tick waits on for light, then the flood's, then deliveries' in the order they missed.
+    /// One tile is in hand at a time, as the solver has one window and a tile left half loaded for
+    /// another would be loaded again, unless part of its window is being generated: generation goes
+    /// on without it. Whether it finished anything: what it copied is finished by the publish.
+    fn copy(self: *Streaming) !bool {
+        // What the window holds is made first.
+        if (self.deps.lighting.held != null) return false;
+        switch (try self.deps.lighting.copyHanded()) {
             .none => {},
             .waiting => return false,
-            .done => return true,
+            .dropped => return true,
+            .copied => return false,
         }
         if (self.producing == null) {
             if (try self.deps.lighting.waitingTile()) |column| {
@@ -1375,19 +1407,35 @@ pub const Streaming = struct {
             self.producing = null;
             return true;
         }
-        return switch (try self.deps.lighting.prepareTile(held.world, held.at.x * warm_tile, held.at.z * warm_tile, world.dimension, held.priority)) {
-            .kept => kept: {
-                self.producing = null;
-                break :kept true;
-            },
-            // Its window still loads, or an edit came while it was made: the same tile again.
-            .pending, .dirty => false,
+        const status = (try self.deps.lighting.copyTile(held.world, held.at.x * warm_tile, held.at.z * warm_tile, world.dimension, held.priority)) orelse return false;
+        switch (status) {
+            // Its window still loads: the same tile again.
+            .pending => return false,
             // Generation goes on without it. The read that missed it misses again once it is done.
-            .generating => set_aside: {
+            .generating => {
                 self.producing = null;
-                break :set_aside true;
+                return true;
             },
-        };
+            .kept, .dirty => unreachable,
+        }
+    }
+
+    /// The last step: the frames made of what the window held kept.
+    fn publishHeld(self: *Streaming) !bool {
+        const published = (try self.deps.lighting.publishHeld()) orelse return false;
+        switch (published) {
+            // Its frames were made, unless something around it waits to be written.
+            .handed => |done| return done != null,
+            .tile => |status| switch (status) {
+                .kept => {
+                    self.producing = null;
+                    return true;
+                },
+                // An edit came while it was made: the same tile again.
+                .dirty => return false,
+                .pending, .generating => unreachable,
+            },
+        }
     }
 
     /// A tile someone read a column of and found no frame kept for its blocks as they are.
@@ -2704,7 +2752,7 @@ pub const Streaming = struct {
         // A tick that begins during a send voids it. The end of that tick wakes this thread again.
         defer if (!self.lightSettled()) self.deps.sessions.retryBackground(self.epoch);
         // The light store's disk work does not depend on the blocks clients were sent.
-        const stored = try self.deps.lighting.pollMemory();
+        const stored = try self.deps.lighting.readMemory();
         if (stored) self.changed.set(self.io);
         if (self.epoch != self.deps.sessions.backgroundEpoch()) return stored;
         const patched = (try self.sendLightDeltas()) or stored;

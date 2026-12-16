@@ -21,8 +21,10 @@ const Generation = @import("terrain").generation.Generation;
 const Tape = @import("tape.zig").Tape;
 
 /// With --stream, the terrain work a server does beside the simulation, done on the same thread
-/// after each tick, so players' streams open and entities reach them, the same every run.
+/// after each tick, so players' streams open and entities reach them, the same every run. Stepped,
+/// its steps are the caller's to take between ticks.
 pub var streamed: ?*Terrain = null;
+pub var stepping = false;
 /// The fuzz runner's: the run whose ticks record their inputs, and the run that replays them.
 pub var recording: ?*Tape = null;
 pub var replaying: ?*Tape = null;
@@ -101,7 +103,7 @@ pub const Setup = struct {
     /// Storage through io_uring, as servers run, rather than buffered reads.
     uring: bool = false,
     /// One thread, as a simulated disk needs: the keeper and maintenance stepped by the caller
-    /// between ticks, and terrain and its generation on the tick's thread.
+    /// between ticks, and terrain and its generation too, on the tick's thread.
     stepped: bool = false,
     /// The store's budgets in place of its own: small, a short run commits its pages and replaces
     /// its WAL many times.
@@ -128,6 +130,8 @@ pub const Server = struct {
     simulation: *Simulation,
     generation: ?*Generation = null,
     terrain: Terrain = undefined,
+    /// The terrain step a stepped server takes next.
+    terrain_next: usize = 0,
     handles: []sessions.Handle,
     buffers: [2][][64]u8,
     payloads: [2][][1][]const u8,
@@ -234,6 +238,8 @@ pub const Server = struct {
         if (options.stream) {
             self.terrain.start();
             streamed = &self.terrain;
+            stepping = options.stepped;
+            self.terrain_next = 0;
         }
     }
 
@@ -337,7 +343,7 @@ pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []
         if (recording) |target| try target.keepInputs(simulation.inputs.record());
     }
     if (checking_tracking) try simulation.get(vanilla.Tracking).check();
-    if (streamed) |terrain| try terrain.poll();
+    if (streamed) |terrain| if (!stepping) try terrain.poll();
     timer.end();
     tick_time.* += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - tick_started);
     var batch = service.outputBatch();

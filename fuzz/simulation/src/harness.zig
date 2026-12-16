@@ -23,6 +23,7 @@ const Tape = tape_module.Tape;
 const explorer = @import("explorer.zig");
 const Explorer = explorer.Explorer;
 const Player = explorer.Player;
+const Terrain = @import("terrain").terrain.Terrain;
 const World = explorer.World;
 
 pub const Mode = tape_module.Mode;
@@ -79,8 +80,8 @@ pub fn runBytes(allocator: std.mem.Allocator, io: std.Io, bytes: []const u8, exp
 
 /// The scene: one player at home in terrain streamed around it, a second coming and going. Players
 /// see as far as columns are simulated: the fuzzer checks the simulation, which what clients are
-/// sent does not change. One thread: the keeper and maintenance stepped between ticks, terrain and
-/// its generation after each tick on the tick's thread, the store on a simulated disk.
+/// sent does not change. One thread: the keeper, maintenance, terrain and its generation stepped
+/// between ticks, the store on a simulated disk.
 fn setup(mode: Mode) server_module.Setup {
     // Room for its two players alone: a server is sized by the players it has room for.
     var scene: server_module.Setup = .{ .slots = 2, .stream = true, .audit = true, .stepped = true, .view_distance = 7, .simulation_distance = 7 };
@@ -289,13 +290,35 @@ fn hardReason(simulation: *Simulation, seen: *Pending) ?tape_module.Why {
     return null;
 }
 
-/// Between ticks the keeper and maintenance take their turns, as many and in the order drawn, as
-/// their threads would.
+/// Terrain steps a gap takes at most: past them it never ran out of work, and the next gap goes on.
+const terrain_steps_max = 4096;
+
+/// What a server's threads do between ticks, in an order the seed draws: the keeper's and
+/// maintenance's turns, as many as drawn, and terrain's steps. Terrain takes passes until one does
+/// nothing, as its thread does between ticks, but some gaps stop it at a drawn step, so a tick comes
+/// between any two of them: a tile copied and solved, or light taken and read.
 fn interleave(server: *Server, random: std.Random) !void {
-    for (0..random.uintLessThan(usize, 4)) |_| {
-        if (random.boolean()) {
-            _ = server.keeper.step(1 + random.uintLessThan(usize, 16));
-        } else _ = try server.maintenance.step();
+    const steps = comptime std.enums.values(Terrain.Step);
+    const terrain = server_module.streamed;
+    assert(terrain == null or terrain == &server.terrain);
+    const stop: usize = if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(usize, 2 * steps.len) else terrain_steps_max;
+    var turns = random.uintLessThan(usize, 4);
+    var quiet: usize = 0;
+    var taken: usize = 0;
+    while (true) {
+        const stepping = terrain != null and quiet < steps.len and taken < stop;
+        if (turns == 0 and !stepping) break;
+        if (turns > 0 and (!stepping or random.uintLessThan(u8, 4) == 0)) {
+            turns -= 1;
+            if (random.boolean()) {
+                _ = server.keeper.step(1 + random.uintLessThan(usize, 16));
+            } else _ = try server.maintenance.step();
+            continue;
+        }
+        const progressed = try terrain.?.step(steps[server.terrain_next]);
+        server.terrain_next = (server.terrain_next + 1) % steps.len;
+        quiet = if (progressed) 0 else quiet + 1;
+        taken += 1;
     }
     try server.keeper.check();
 }

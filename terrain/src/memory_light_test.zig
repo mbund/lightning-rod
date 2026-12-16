@@ -127,20 +127,22 @@ const Fixture = struct {
             _ = try self.terrain.generation.processBatch(testing.io);
             try self.terrain.poll();
         }
-        _ = try self.service.pollMemory();
+        _ = self.service.takeMemory();
+        _ = try self.service.readMemory();
         if (self.baking) try self.bakeHanded();
         if (self.producing) try self.prepareWaiting();
     }
 
     /// Makes frames from the light handed as columns went, as the producer does before any tile.
     fn bakeHanded(self: *Fixture) !void {
-        for (0..1024) |_| switch (try self.service.bakeHanded()) {
+        for (0..1024) |_| switch (try self.service.copyHanded()) {
             .none => return,
             .waiting => {
                 while (try self.terrain.generation.processOne(testing.io)) {}
                 try self.terrain.poll();
             },
-            .done => |baked| if (baked.kept and self.handed_count < self.handed.len) {
+            .dropped => {},
+            .copied => if ((try self.service.publishHeld()).?.handed) |baked| if (baked.kept and self.handed_count < self.handed.len) {
                 self.handed[self.handed_count] = baked.column;
                 self.handed_count += 1;
             },
@@ -463,4 +465,41 @@ test "a column's light is its blocks' alone, whichever columns around it are in 
             };
         };
     }
+}
+
+test "light read as a write of blocks begins is read again, not left waiting for a tile" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    // Every tile kept before anyone comes, and none after: a frame found missing would wait for one
+    // forever.
+    fixture.producing = false;
+    fixture.baking = false;
+    var x: i32 = -lighting_module.tile;
+    while (x <= 3) : (x += lighting_module.tile) {
+        var z: i32 = -lighting_module.tile;
+        while (z <= 3) : (z += lighting_module.tile) try testing.expect(try fixture.bake(x, z));
+    }
+    fixture.place(0, 0);
+    // The tick comes between the terrain thread's steps: the light it asked for is taken, then a
+    // write of blocks far off begins, then the light is read.
+    var writes: i32 = 0;
+    for (0..64) |_| {
+        fixture.domains.update();
+        try fixture.blocks.tick();
+        fixture.service.finishTick();
+        for (0..8) |_| {
+            _ = try fixture.terrain.generation.processBatch(testing.io);
+            try fixture.terrain.poll();
+        }
+        if (fixture.service.takeMemory()) {
+            try fixture.terrain.setBlock(0, .{ .x = 160, .y = 8, .z = writes }, state("minecraft:glowstone"));
+            try fixture.checkpoint();
+            writes += 1;
+        }
+        _ = try fixture.service.readMemory();
+        if (fixture.service.memoryIdle() and fixture.allThere()) break;
+    } else return error.TestLightDidNotSettle;
+    try testing.expect(writes > 0);
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }

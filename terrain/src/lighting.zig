@@ -505,6 +505,9 @@ pub const Lighting = struct {
     deps: Dependencies,
     /// The window tiles are prepared in, the only one light is solved in.
     tiles: *Workspace,
+    /// What the window holds between the steps that make frames: a tile's blocks copied and then
+    /// solved, or the blocks around a column copied to frame the light it was handed.
+    held: ?Held = null,
     /// Tiles kept so far: a column that had no frame may have one once it changes. Read by the tick.
     tiles_kept: std.atomic.Value(u64) = .init(0),
     /// The tick's: light in memory, for edits and gameplay.
@@ -588,6 +591,11 @@ pub const Lighting = struct {
         self.stored_view = null;
         for (&self.prepared) |*entry| entry.region = null;
         self.tiles.forget(self.deps.blocks.light);
+        if (self.held) |held| switch (held) {
+            .tile => {},
+            .handed => |copied| _ = self.memory.?.releaseHanded(copied.handed.stamp),
+        };
+        self.held = null;
         if (self.memory) |memory| memory.changeRules();
     }
 
@@ -763,76 +771,133 @@ pub const Lighting = struct {
         return true;
     }
 
+    /// What the window holds between the steps that keep frames, a tick perhaps coming between them.
+    pub const Held = union(enum) {
+        /// A storage tile's blocks copied, by its first column, then solved.
+        tile: struct { world: u32, x: i32, z: i32, solved: bool = false },
+        /// The blocks around a column copied, to frame the light it was handed as it went.
+        handed: struct { handed: memory_light.Handed, light: memory_light.Sections },
+    };
+
+    /// What publishing what the window held ended with.
+    pub const Published = union(enum) {
+        tile: TileStatus,
+        /// The column's handed light done with, its frame kept if the light was still of its
+        /// blocks. None if something around it waits to be written: it is handed again.
+        handed: ?struct { column: chunks.Light.Column, kept: bool },
+    };
+
     /// Solves a storage tile once and keeps the frame of each of its columns, which deliveries and
-    /// memory light then read. The tile is given by its first column. Terrain thread.
+    /// memory light then read: the steps the producer takes, one after another. The tile is given
+    /// by its first column. Terrain thread.
     pub fn prepareTile(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !TileStatus {
+        if (try self.copyTile(world, x, z, dimension, priority)) |status| return status;
+        assert(try self.solveTile());
+        return (try self.publishHeld()).?.tile;
+    }
+
+    /// The first step of a tile: its window's blocks copied, those generated or edited and not
+    /// written yet written first. Null once they are, a status if the tile goes no further now.
+    /// Terrain thread.
+    pub fn copyTile(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension, priority: chunks.GenerationPriority) !?TileStatus {
         const terrain = self.deps.chunks;
-        assert(terrain.ownsCurrentThread() and @mod(x, tile) == 0 and @mod(z, tile) == 0);
+        assert(terrain.ownsCurrentThread() and @mod(x, tile) == 0 and @mod(z, tile) == 0 and self.held == null);
         const count = dimension.sectionCount();
         if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
         if (try terrain.generatingIn(world, .{ x - 1, z - 1 }, .{ x + tile, z + tile })) return .generating;
-        const workspace = self.tiles;
         // A frame is kept only from written blocks, so what was generated or edited in the window and
         // not written yet is written before the window is read. What is generated while it is read
         // is written at the next try.
         try terrain.writeBox(world, .{ x - 1, z - 1 }, .{ x + tile, z + tile });
-        if (!try workspace.prepareInputsMode(terrain, world, x, z, dimension, priority, .window)) return .pending;
-        try workspace.solve(std.math.maxInt(u32));
-        for (0..tile * tile) |index| {
-            const column: chunks.Light.Column = .{ .world = world, .x = x + @as(i32, @intCast(index % tile)), .z = z + @as(i32, @intCast(index / tile)) };
-            workspace.select(column.x, column.z);
-            const inputs = try self.frameInputs(workspace);
-            if (!inputs.clean) return .dirty;
-            assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, null));
-            const frame = try self.tile_workspace.finish();
-            if (!try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame)) return .dirty;
-            self.kept_frames.add(1);
-        }
-        _ = self.tiles_kept.fetchAdd(1, .release);
-        return .kept;
+        if (!try self.tiles.prepareInputsMode(terrain, world, x, z, dimension, priority, .window)) return .pending;
+        self.held = .{ .tile = .{ .world = world, .x = x, .z = z } };
+        return null;
     }
 
-    pub const Bake = union(enum) {
-        /// No light was handed.
-        none,
-        /// The blocks around the column are on their way.
-        waiting,
-        /// The column's handed light is done with, its frame kept if the light was still of its blocks.
-        done: struct { column: chunks.Light.Column, kept: bool },
-    };
+    /// The second step of a tile: its copied blocks solved. Whether there was a tile to solve.
+    /// Terrain thread.
+    pub fn solveTile(self: *Lighting) !bool {
+        const held = if (self.held) |*held| switch (held.*) {
+            .tile => |*copied| copied,
+            .handed => return false,
+        } else return false;
+        if (held.solved) return false;
+        try self.tiles.solve(std.math.maxInt(u32));
+        held.solved = true;
+        return true;
+    }
 
-    /// Makes the frame of a column gone from memory from the light it had there, which is the light
-    /// of its blocks as they are, so its tile is not solved. Light an edit near it left stale since
-    /// is let go, and its tile is solved when it is next needed. Terrain thread.
-    pub fn bakeHanded(self: *Lighting) !Bake {
+    /// What the first step of a frame made from handed light did: there was none, the blocks around
+    /// it are on their way, its world was gone so it was let go, or they are copied.
+    pub const Copied = enum { none, waiting, dropped, copied };
+
+    /// The first step of a frame made from light a column was handed as it went from memory, which
+    /// is the light of its blocks as they are, so its tile is not solved: the blocks around it
+    /// copied. Terrain thread.
+    pub fn copyHanded(self: *Lighting) !Copied {
+        assert(self.held == null);
         const memory = self.memory orelse return .none;
         var light: memory_light.Sections = .{};
         const handed = memory.nextHanded(&light) orelse return .none;
         const key = handed.key;
-        const column: chunks.Light.Column = .{ .world = key.world, .x = key.x, .z = key.z };
-        const world = self.deps.worlds.get(key.world) orelse {
+        const dimension = (self.deps.worlds.get(key.world) orelse {
+            // Its world is gone: nothing is made of it.
             _ = memory.releaseHanded(handed.stamp);
-            return .{ .done = .{ .column = column, .kept = false } };
-        };
-        const dimension = world.dimension;
+            return .dropped;
+        }).dimension;
         assert(std.meta.eql(memory_light.Shape.of(dimension), handed.shape));
         const terrain = self.deps.chunks;
         assert(terrain.ownsCurrentThread());
         try terrain.writeBox(key.world, .{ key.x - 1, key.z - 1 }, .{ key.x + 1, key.z + 1 });
+        if (!try self.tiles.prepareInputsMode(terrain, key.world, key.x, key.z, dimension, .{}, .around)) return .waiting;
+        self.held = .{ .handed = .{ .handed = handed, .light = light } };
+        return .copied;
+    }
+
+    /// The last step of what the window held: the frames made of it kept, unless a block they are
+    /// made of changed since it was copied, or for handed light, an edit near changed the light.
+    /// Null if nothing is held ready. Terrain thread.
+    pub fn publishHeld(self: *Lighting) !?Published {
+        const held = self.held orelse return null;
+        const terrain = self.deps.chunks;
+        assert(terrain.ownsCurrentThread());
         const workspace = self.tiles;
-        if (!try workspace.prepareInputsMode(terrain, key.world, key.x, key.z, dimension, .{}, .around)) return .waiting;
-        const inputs = try self.frameInputs(workspace);
-        // Something around it waits to be written: it is read again once it is.
-        if (!inputs.clean) return .waiting;
-        assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, &light));
-        const frame = try self.tile_workspace.finish();
-        // Its blocks are read, so an edit that changed its light since is known.
-        const kept = memory.releaseHanded(handed.stamp) and try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
-        if (kept) {
-            self.handed_frames.add(1);
-            _ = self.tiles_kept.fetchAdd(1, .release);
+        switch (held) {
+            .tile => |copied| {
+                if (!copied.solved) return null;
+                self.held = null;
+                for (0..tile * tile) |index| {
+                    const column: chunks.Light.Column = .{ .world = copied.world, .x = copied.x + @as(i32, @intCast(index % tile)), .z = copied.z + @as(i32, @intCast(index / tile)) };
+                    workspace.select(column.x, column.z);
+                    const inputs = try self.frameInputs(workspace);
+                    if (!inputs.clean) return .{ .tile = .dirty };
+                    assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, null));
+                    const frame = try self.tile_workspace.finish();
+                    if (!try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame)) return .{ .tile = .dirty };
+                    self.kept_frames.add(1);
+                }
+                _ = self.tiles_kept.fetchAdd(1, .release);
+                return .{ .tile = .kept };
+            },
+            .handed => |*handed| {
+                self.held = null;
+                const memory = self.memory.?;
+                const key = handed.handed.key;
+                const column: chunks.Light.Column = .{ .world = key.world, .x = key.x, .z = key.z };
+                const inputs = try self.frameInputs(workspace);
+                // Something around it waits to be written: it is read again once it is.
+                if (!inputs.clean) return .{ .handed = null };
+                assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, &handed.light));
+                const frame = try self.tile_workspace.finish();
+                // Its blocks are read, so an edit that changed its light since is known.
+                const kept = memory.releaseHanded(handed.handed.stamp) and try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
+                if (kept) {
+                    self.handed_frames.add(1);
+                    _ = self.tiles_kept.fetchAdd(1, .release);
+                }
+                return .{ .handed = .{ .column = column, .kept = kept } };
+            },
         }
-        return .{ .done = .{ .column = column, .kept = kept } };
     }
 
     /// The frame kept for a column, if it is of what its neighbourhood holds now. Borrowed until
@@ -1092,9 +1157,15 @@ pub const Lighting = struct {
         return if (self.memory) |memory| memory.isIdle() else true;
     }
 
-    /// Terrain thread. Reads the light the tick asked for. Answers whether it did any.
-    pub fn pollMemory(self: *Lighting) !bool {
-        return if (self.memory) |memory| try memory.poll() else false;
+    /// Terrain thread. Takes the light the tick asked for, for the next step to read. Whether there
+    /// was any.
+    pub fn takeMemory(self: *Lighting) bool {
+        return if (self.memory) |memory| memory.take() else false;
+    }
+
+    /// Terrain thread. Reads the light taken. Answers whether it did any.
+    pub fn readMemory(self: *Lighting) !bool {
+        return if (self.memory) |memory| try memory.read() else false;
     }
 
     /// Terrain thread. A read found no frame kept for this column. Whether its frame comes from light
@@ -1801,17 +1872,16 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
     } else return error.LightingDidNotSettle;
-    // The terrain thread copies the window and solves it, as a tile is made before its frames are.
-    const workspace = service.tiles;
-    try std.testing.expect(try workspace.prepareInputsMode(terrain, 0, 0, 0, dimension, .{}, .window));
-    try workspace.solve(std.math.maxInt(u32));
-    workspace.select(0, 0);
-    try std.testing.expect((try service.frameInputs(workspace)).clean);
-    // Meanwhile the tick edits a block of the window and its checkpoint writes it: the store is
-    // clean again, its revisions those of a block the solve never saw.
+    // The terrain thread's steps, the tick between them: the tile's window copied, then the tick
+    // edits a block of it and its checkpoint writes it, so the store is clean again, its revisions
+    // those of a block the copy never saw. The tile is solved, and none of its frames kept.
+    try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
     try terrain.setBlock(0, .{ .x = 3, .y = 8, .z = 3 }, glowstone);
     try terrain.checkpoint(space);
-    try std.testing.expect(!(try service.frameInputs(workspace)).clean);
+    try std.testing.expect(try service.solveTile());
+    try std.testing.expectEqual(Lighting.TileStatus.dirty, (try service.publishHeld()).?.tile);
+    try std.testing.expectEqual(null, try service.publishHeld());
+    const workspace = service.tiles;
     // A frame made from light handed from memory reads the blocks around its column alone.
     try std.testing.expect(try workspace.prepareInputsMode(terrain, 0, 0, 0, dimension, .{}, .around));
     try std.testing.expect((try service.frameInputs(workspace)).clean);

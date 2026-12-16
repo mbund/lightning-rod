@@ -194,8 +194,12 @@ pub const MemoryLight = struct {
     results: *Results,
     taken: *Results,
     idle: bool = true,
-    /// The terrain thread's.
+    /// The terrain thread's: the light taken to read, and the tiles kept and the writes begun as it
+    /// was taken. Its count is under `mutex`, as it is work on its way.
     working: [in_flight]Op = undefined,
+    working_count: usize = 0,
+    working_kept: u64 = 0,
+    working_written: u64 = 0,
     /// The columns waiting for their tile, for the terrain thread to prepare first. Under `mutex`.
     waiting: [in_flight]Key = undefined,
     waiting_count: usize = 0,
@@ -590,7 +594,7 @@ pub const MemoryLight = struct {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         for (self.handover.entries, self.handover.used) |entry, used| if (used and entry.ready) return false;
-        return self.idle and self.op_count == 0 and self.results.count == 0;
+        return self.idle and self.op_count == 0 and self.working_count == 0 and self.results.count == 0;
     }
 
     fn takeResults(self: *MemoryLight) void {
@@ -1042,27 +1046,39 @@ pub const MemoryLight = struct {
         sink.unlit(sink.context, key.world, key.x, key.z);
     }
 
-    /// Terrain thread. Reads the light asked for from the frames kept for its blocks. Answers whether
-    /// it did any.
-    pub fn poll(self: *MemoryLight) !bool {
+    /// Terrain thread. Takes the light the tick asked for, as the tiles kept and the writes begun
+    /// stand now, for the next step to read. Whether there was any.
+    pub fn take(self: *MemoryLight) bool {
+        const terrain = self.owner.deps.chunks;
+        self.mutex.lockUncancelable(terrain.io);
+        defer self.mutex.unlock(terrain.io);
+        // What was taken is read first.
+        if (self.working_count != 0 or self.op_count == 0) return false;
+        @memcpy(self.working[0..self.op_count], self.ops[0..self.op_count]);
+        self.working_count = self.op_count;
+        self.op_count = 0;
+        self.working_kept = self.owner.tiles_kept.load(.acquire);
+        self.working_written = terrain.writeMark();
+        return true;
+    }
+
+    /// Terrain thread. Reads the light taken from the frames kept for its blocks, and answers.
+    /// Whether there was any.
+    pub fn read(self: *MemoryLight) !bool {
         const io = self.owner.deps.chunks.io;
-        const count = count: {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            // Every op was counted as on its way, so its answer has room.
-            const count = self.op_count;
-            @memcpy(self.working[0..count], self.ops[0..count]);
-            self.op_count = 0;
-            break :count count;
-        };
+        const count = self.working_count;
+        if (count == 0) return false;
+        var written = self.working_written;
         for (self.working[0..count]) |op| {
             var sections: Sections = .{};
-            const kept = self.owner.tiles_kept.load(.acquire);
-            const found = try self.readFrame(op, &sections);
+            const found = try self.readFrame(op, &written, &sections);
             if (found) self.counters.frames += 1;
-            self.answer(op.stamp, op.shape, kept, if (found) &sections else null);
+            self.answer(op.stamp, op.shape, self.working_kept, if (found) &sections else null);
         }
-        return count > 0;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.working_count = 0;
+        return true;
     }
 
     /// Terrain thread. The columns the tick waits on for light that no kept frame lights yet.
@@ -1073,21 +1089,22 @@ pub const MemoryLight = struct {
         return output[0..self.waiting_count];
     }
 
-    /// The light a frame holds, if it is of the blocks as they are: all around it is saved.
-    fn readFrame(self: *MemoryLight, op: Op, output: *Sections) !bool {
+    /// The light a frame holds, if it is of the blocks as they are: all around it is saved. Read
+    /// again while a write since `written` may have saved an edit into the frame's blocks, as a
+    /// miss would wait for a tile kept, and none is if the frame is of its blocks.
+    fn readFrame(self: *MemoryLight, op: Op, written: *u64, output: *Sections) !bool {
         const terrain = self.owner.deps.chunks;
         const column: chunks.Light.Column = .{ .world = op.key.world, .x = op.key.x, .z = op.key.z };
         var frames: [1]?[]const u8 = undefined;
         var complete: [1]bool = undefined;
         var clean: [1]bool = undefined;
         while (true) {
-            const written = terrain.writeMark();
             if (!terrain.lightClean(column, op.shape.minimum, op.shape.count)) return false;
-            var read: chunks.Light.FrameBatch = .{ .bytes = self.frames.raw, .frames = &frames, .complete = &complete, .clean = &clean };
-            try terrain.lightFrames(&.{.{ .column = column, .minimum = op.shape.minimum, .count = op.shape.count }}, &read);
-            // A write meanwhile may have saved an edit into the frame's blocks: it is read again, as
-            // a miss would wait for a tile kept, and none is if the frame is of its blocks.
-            if (terrain.writeMark() == written) break;
+            var read_batch: chunks.Light.FrameBatch = .{ .bytes = self.frames.raw, .frames = &frames, .complete = &complete, .clean = &clean };
+            try terrain.lightFrames(&.{.{ .column = column, .minimum = op.shape.minimum, .count = op.shape.count }}, &read_batch);
+            const now = terrain.writeMark();
+            if (now == written.*) break;
+            written.* = now;
         }
         if (!complete[0] or !clean[0]) return false;
         if (!terrain.lightClean(column, op.shape.minimum, op.shape.count)) return false;

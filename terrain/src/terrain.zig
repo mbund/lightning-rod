@@ -10,17 +10,38 @@ pub const Terrain = struct {
     blocks: *BlockSynchronization,
     io: std.Io,
 
+    /// The terrain thread's work in the order a pass takes it, each step handing what it made to
+    /// the next or to the tick: blocks generated, the chunk store's own work, the producer's steps,
+    /// the send that reads what they made, block changes, then the light the tick asked for taken
+    /// and read. A thread runs whole passes. A test may run the tick between any two steps.
+    pub const Step = enum { generate, chunks, copy, solve, publish, send, blocks, take_light, read_light };
+
     pub fn start(self: *Terrain) void {
         self.chunks.attach();
         self.chunks.ready().set(self.io);
     }
 
     pub fn poll(self: *Terrain) !void {
-        if (!self.chunks.generation.parallel.load(.acquire)) _ = try self.chunks.generation.processBatch(self.io);
-        try self.chunks.poll();
-        _ = try self.streaming.poll(self.io);
-        _ = try self.blocks.poll(self.io);
-        _ = try self.streaming.pollLight();
+        for (std.enums.values(Step)) |which| _ = try self.step(which);
+    }
+
+    /// One step. Whether it did anything: the chunk store's own work is not counted, as it is done
+    /// for the steps around it.
+    pub fn step(self: *Terrain, which: Step) !bool {
+        return switch (which) {
+            .generate => !self.chunks.generation.parallel.load(.acquire) and try self.chunks.generation.processBatch(self.io) != 0,
+            .chunks => store: {
+                try self.chunks.poll();
+                break :store false;
+            },
+            .copy => try self.streaming.produce(.copy),
+            .solve => try self.streaming.produce(.solve),
+            .publish => try self.streaming.produce(.publish),
+            .send => try self.streaming.send(self.io),
+            .blocks => try self.blocks.poll(self.io),
+            .take_light => self.streaming.deps.lighting.takeMemory(),
+            .read_light => try self.streaming.pollLight(),
+        };
     }
 
     pub fn stop(self: *Terrain) void {

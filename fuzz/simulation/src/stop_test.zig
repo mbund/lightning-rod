@@ -16,13 +16,14 @@ const count = 6;
 const setup: server.Setup = .{ .view_distance = 8, .simulation_distance = 7, .stream = true, .uring = false, .stepped = true };
 const path = "stop/world";
 
-/// The blocks the simulation waits on brought in, as the terrain thread would, a tick, then the
-/// keeper's turns until it has taken all it was handed.
+/// The blocks the simulation waits on brought in, as the terrain thread would, a tick and a pass of
+/// terrain, then the keeper's turns until it has taken all it was handed.
 fn tick(running: *Server, counters: *[3]u64, index: usize) !void {
     const chunks = running.simulation.get(vanilla.WorldBlocks).deps.chunks;
     while (try chunks.generation.processBatch(running.io) != 0) try chunks.poll();
     try chunks.poll();
     try server.advance(running.simulation, running.service, running.handles[0..1], running.payloads[index % 2], .idle, &counters[0], &counters[1], &counters[2]);
+    try running.terrain.poll();
     while (running.keeper.step(64)) {}
     try running.keeper.check();
 }
