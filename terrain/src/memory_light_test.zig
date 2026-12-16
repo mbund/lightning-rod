@@ -389,3 +389,78 @@ test "a frame made from the light a column had as it went equals one solved from
     }
     try testing.expect(compared > 0 and asked > 0);
 }
+
+/// Every light section of a column, both layers, as levels.
+const ColumnLight = [2][count_sections][2048]u8;
+const count_sections = Fixture.count + 2;
+
+/// The light memory holds for a column.
+fn heldLight(fixture: *Fixture, x: i32, z: i32, output: *ColumnLight) !void {
+    var held: memory_light.Sections = .{};
+    try testing.expect(fixture.service.storedLight(0, x, z, &held));
+    for (output, held.light) |*layer, sections| for (layer, sections[0..count_sections]) |*levels, section| switch (section) {
+        .dense => |bytes| levels.* = bytes.*,
+        .uniform => |value| @memset(levels, @as(u8, value) * 17),
+    };
+}
+
+/// A column's light solved from its blocks alone, in its tile's window.
+fn solvedLight(fixture: *Fixture, x: i32, z: i32, output: *ColumnLight) !void {
+    try fixture.solve(fixture.reference, x, z);
+    inline for (.{ lighting.Layer.block, lighting.Layer.sky }, 0..) |layer, index| for (0..count_sections) |section| {
+        fixture.reference.engine.packSection(layer, fixture.reference.targetSection(section), &output[index][section]);
+    };
+}
+
+test "a column's light is its blocks' alone, whichever columns around it are in memory" {
+    // The columns at x = 3: the edge of what a player at 0, 0 holds, the middle of what one at
+    // 3, 0 does. Column 4 beside them is out of memory for the first.
+    const targets = 7;
+    const lights = try testing.allocator.alloc([targets]ColumnLight, 4);
+    defer testing.allocator.free(lights);
+    for ([_]u64{ 1, 2, 3 }) |seed| {
+        // 0: edited held from 0, 0. 1: edited held from 3, 0. 2: edited held from 0, 0, then held
+        // from 3, 0. 3: edited with nothing in memory and solved.
+        for (lights, 0..) |*light, way| {
+            var fixture: Fixture = undefined;
+            try fixture.init(1 << 15);
+            defer fixture.deinit();
+            if (way != 3) {
+                fixture.place(if (way == 1) 3 else 0, 0);
+                try fixture.settle();
+            }
+            // The same blocks every way: sources, shade and water about the border of columns 3
+            // and 4, as gameplay sets them.
+            var prng: std.Random.DefaultPrng = .init(seed);
+            const random = prng.random();
+            const kinds = [_]u16{ 0, state("minecraft:stone"), state("minecraft:glowstone"), state("minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]"), state("minecraft:torch"), state("minecraft:oak_slab[type=bottom,waterlogged=false]"), state("minecraft:water[level=0]") };
+            for (0..240) |_| {
+                const x = random.intRangeAtMost(i32, 2 * 16, 5 * 16 - 1);
+                const z = random.intRangeAtMost(i32, -4 * 16, 4 * 16 - 1);
+                try fixture.blocks.set(0, &.{.{ .position = .{ .x = x, .y = random.intRangeAtMost(i32, 8, 40), .z = z }, .state = kinds[random.uintLessThan(usize, kinds.len)] }}, .{});
+            }
+            if (way == 2) {
+                try fixture.settle();
+                fixture.place(3, 0);
+            }
+            if (way != 3) try fixture.settle();
+            for (light, 0..) |*column, at| {
+                const z = @as(i32, @intCast(at)) - 3;
+                if (way == 3) try solvedLight(&fixture, 3, z, column) else try heldLight(&fixture, 3, z, column);
+            }
+        }
+        // The blocks light some of them.
+        var glowing: usize = 0;
+        for (lights[3]) |column| for (column[0]) |levels| {
+            glowing += levels.len - std.mem.count(u8, &levels, &.{0});
+        };
+        try testing.expect(glowing > 0);
+        for (lights[0..3], 0..) |light, way| for (light, lights[3], 0..) |column, solved, at| {
+            for (column, solved, 0..) |layer, solved_layer, index| for (layer, solved_layer, 0..) |levels, solved_levels, section| {
+                if (std.mem.eql(u8, &levels, &solved_levels)) continue;
+                std.debug.print("seed {d} way {d}: light of column 3,{d} differs from its blocks' in layer {d} section {d}\n", .{ seed, way, @as(i32, @intCast(at)) - 3, index, section });
+                return error.TestUnexpectedResult;
+            };
+        };
+    }
+}
