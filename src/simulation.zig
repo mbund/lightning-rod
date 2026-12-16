@@ -49,6 +49,9 @@ pub const Configuration = struct {
     /// Whether every checkpoint is held to the state's digest, which it must leave as it was. On in
     /// Debug, and wherever still paths are verified.
     verify: bool = builtin.mode == .debug,
+    /// Whether each tick keeps its record of what reached it from outside, `inputs.record()`, for
+    /// a second run to replay. Only the fuzzer reads one.
+    keep_inputs: bool = false,
     boundary: ?Boundary = null,
     /// The caller commits scoped simulations together after staging every checkpoint.
     scope: ?*storage.Scope = null,
@@ -82,8 +85,6 @@ pub fn Simulation(comptime Selections: type) type {
         server_work_cpu: metrics.Timer = .{},
         tick_duration: metrics.Timer = .{},
         checkpoint_duration: metrics.Timer = .{},
-        /// What each tick records of its inputs.
-        input_bytes: metrics.Counter = .{},
         checkpoint_cpu: metrics.Timer = .{},
         submit_duration: metrics.Timer = .{},
         close_hooks: metrics.Timer = .{},
@@ -134,7 +135,7 @@ pub fn Simulation(comptime Selections: type) type {
             generators.* = .{};
             const inputs = try allocator.create(Inputs);
             errdefer allocator.destroy(inputs);
-            inputs.* = .{ .verify = configuration.verify, .tick = if (configuration.scope) |scope| scope.tick else store.lastTick() };
+            inputs.* = .{ .verify = configuration.verify, .keep = configuration.keep_inputs, .tick = if (configuration.scope) |scope| scope.tick else store.lastTick() };
             try digests.register(.init(Generators, generators, "generators", Generators.digest));
             self.* = .{
                 .digests = digests,
@@ -161,7 +162,6 @@ pub fn Simulation(comptime Selections: type) type {
             self.server_work_cpu = try self.metrics.timer(.{ .name = "server.work.cpu", .description = "Between-tick storage progress on the owning thread", .clock = .thread_cpu });
             self.tick_duration = try self.metrics.timer(.{ .name = "simulation.tick", .description = "Gameplay tick and storage submission" });
             self.checkpoint_duration = try self.metrics.timer(.{ .name = "simulation.checkpoint", .description = "Stage plugin state for submission" });
-            self.input_bytes = try self.metrics.counter(.{ .name = "simulation.input_bytes", .description = "Each tick's record of what reached it from outside", .unit = .bytes });
             self.checkpoint_cpu = try self.metrics.timer(.{ .name = "simulation.checkpoint.cpu", .description = "Plugin checkpoint work on the owning thread", .clock = .thread_cpu });
             self.submit_duration = try self.metrics.timer(.{ .name = "simulation.submit", .description = "Submit a complete simulation snapshot to storage" });
             self.close_hooks = try self.metrics.timer(.{ .name = "simulation.close.hooks", .description = "Invoke plugin close hooks" });
@@ -244,7 +244,6 @@ pub fn Simulation(comptime Selections: type) type {
             try transaction.progress();
             self.completed_tick = next_tick;
             try self.inputs.finish();
-            if (!self.inputs.replaying()) self.input_bytes.add(self.inputs.bytes_len);
             // Every tick ends committed, with the rows it changed: a crash loses no tick the store
             // took. Scoped simulations stage theirs, which their owner commits together.
             if (self.scope == null) try self.checkpoint(next_tick, true) else try self.serialize(next_tick);

@@ -105,7 +105,7 @@ test "a tick's session events replay from its record to the same events" {
     defer again.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var inputs: Inputs = .{};
+    var inputs: Inputs = .{ .keep = true };
     inputs.reserveSession(live.recordBytes());
     try inputs.allocate(arena.allocator(), std.testing.io);
 
@@ -123,7 +123,7 @@ test "a tick's session events replay from its record to the same events" {
     // Departures come first, as the tick reads them.
     try std.testing.expectEqual(@as(usize, 3), live.input_events.len);
     try std.testing.expect(live.input_events[0] == .joined and live.input_events[1] == .ready and live.input_events[2] == .input);
-    try inputs.finish(false);
+    try inputs.finish();
     const record = try arena.allocator().dupe(u8, inputs.record());
     live.endTick(true);
     // Its input is let go to the connection, which the replay has none of.

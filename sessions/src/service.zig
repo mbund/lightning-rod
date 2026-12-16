@@ -1250,6 +1250,9 @@ pub const Service = struct {
     pub fn beginRecorded(self: *Service, inputs: *Inputs) void {
         if (inputs.replaying()) return self.replayInputs(inputs) catch |err| std.debug.panic("a replayed tick's session events are corrupt: {t}", .{err});
         self.beginTick();
+        // Kept only where a second run replays it: a server copies nothing.
+        inputs.session_len = 0;
+        if (!inputs.keep) return;
         var writer: std.Io.Writer = .fixed(inputs.session);
         for (self.input_events) |event| self.recordEvent(&writer, event) catch unreachable;
         inputs.session_len = writer.end;

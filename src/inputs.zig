@@ -62,6 +62,9 @@ pub const Inputs = struct {
     const stall_ns = 60 * std.time.ns_per_s;
 
     mode: Mode = .idle,
+    /// Whether a tick run live keeps its record, as the fuzzer asks to replay it. A server never
+    /// reads one, so its ticks copy nothing for it.
+    keep: bool = false,
     /// Whether what arrives is hashed, for a replay to check it took the same.
     verify: bool = false,
     io: std.Io = undefined,
@@ -238,15 +241,13 @@ pub const Inputs = struct {
             .replay => {
                 for ([_]Kind{ .blocks, .light, .topology }) |kind| if (self.take(kind) != null) return error.ReplayLeftInputs;
             },
-            .record => {
-                self.encode();
-            },
+            .record => if (self.keep) self.encode(),
         }
     }
 
     /// The last tick's record, good until the next tick ends.
     pub fn record(self: *const Inputs) []const u8 {
-        assert(self.mode == .record);
+        assert(self.mode == .record and self.keep);
         return self.bytes[0..self.bytes_len];
     }
 
@@ -289,7 +290,7 @@ test "a recorded tick replays to the same arrivals" {
         }
     };
     var freed: Freed = .{};
-    var inputs: Inputs = .{};
+    var inputs: Inputs = .{ .keep = true };
     inputs.reserve(4);
     inputs.reserveReleases(2, .init(Freed, &freed, Freed.free));
     inputs.reserveSession(8);

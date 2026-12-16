@@ -178,7 +178,7 @@ pub const Server = struct {
             lightning_rod.plugin.configured(tps.Tps, .{}),
             lightning_rod.plugin.configured(Policy, .{}),
         });
-        self.simulation = try Simulation.init(backing, io, &self.store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, self.service, sessions.Service.beginRecorded, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify });
+        self.simulation = try Simulation.init(backing, io, &self.store, .{ .boundary = lightning_rod.Boundary.init(sessions.Service, self.service, sessions.Service.beginRecorded, sessions.Service.endAndFlush), .temporary_bytes = 256 * 1024, .metrics = .{ .capacity = 512, .enabled = options.instrumentation }, .verify = entities.verify, .keep_inputs = fuzzed });
         errdefer self.simulation.deinit(backing);
         errdefer self.simulation.abandon(deadline(io)) catch {};
         try self.simulation.initialize(plugins, .{ .metrics = &self.simulation.metrics });
