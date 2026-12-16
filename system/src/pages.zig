@@ -29,8 +29,10 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             pub fn init(allocator: std.mem.Allocator, size: usize) !Pool {
                 const count = size / page_bytes;
                 if (count == 0 or count >= std.math.maxInt(u32)) return error.InvalidConfiguration;
-                const memory = try allocator.alignedAlloc(u8, .fromByteUnits(page_bytes), count * page_bytes);
-                errdefer allocator.free(memory);
+                // Raw, as the poison below is the only write: safe builds would write every byte
+                // twice, and again on free.
+                const memory: []align(page_bytes) u8 = @alignCast((allocator.rawAlloc(count * page_bytes, .fromByteUnits(page_bytes), @returnAddress()) orelse return error.OutOfMemory)[0 .. count * page_bytes]);
+                errdefer allocator.rawFree(memory, .fromByteUnits(page_bytes), @returnAddress());
                 const self: Pool = .{
                     .memory = memory,
                     .free = try allocator.alloc(u32, count),
@@ -45,7 +47,7 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             }
 
             pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
-                allocator.free(self.memory);
+                allocator.rawFree(self.memory, .fromByteUnits(page_bytes), @returnAddress());
                 allocator.free(self.free);
                 self.* = undefined;
             }
