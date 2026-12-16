@@ -62,7 +62,7 @@ test "survival cursor placements drops and close preserve ownership across resta
                 try std.testing.expect((try fixture.ownership.get(slots[PlayerInventory.cursor])).stack == null);
             }
             try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
-            try fixture.bodies.checkpoint(fixture.bodies.deps.storage);
+            try fixture.bodies.checkpoint(fixture.bodies.deps.storage, .tick);
             try fixture.dropped.checkpoint(fixture.dropped.deps.storage);
             _ = try store.commit(1);
             try store.waitDurable(store.lastCommit());

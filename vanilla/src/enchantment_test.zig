@@ -10,7 +10,7 @@ test "transient entity IDs survive a checkpoint without storing transient entity
     const bodies = context.fixture.bodies;
     const first = bodies.next_id;
     try std.testing.expectEqual(first, try bodies.reserveIds(8));
-    try bodies.checkpoint(bodies.deps.storage);
+    try bodies.checkpoint(bodies.deps.storage, .tick);
     try context.store.waitDurable(try context.store.commit(1));
     // A server starting again: inputs of its own.
     var deps = bodies.deps;

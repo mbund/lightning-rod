@@ -197,7 +197,7 @@ pub const Import = struct {
     pub fn save(self: *Import) !void {
         try self.chunks.checkpoint(try self.store.openSpace(Chunks.id));
         try self.inventories.checkpoint(self.inventories.deps.storage);
-        try self.entities.checkpoint(self.entities.deps.storage);
+        try self.entities.checkpoint(self.entities.deps.storage, .tick);
         try self.worlds.checkpoint(try self.store.openSpace(Worlds.id));
         try self.spawn.checkpoint(try self.store.openSpace(vanilla.Spawn.id));
         try vanilla.LocalDifficulty.save(try self.store.openSpace(vanilla.LocalDifficulty.id), self.workspace.resources, self.inhabited.items);

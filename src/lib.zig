@@ -4,6 +4,7 @@ pub const plugin = @import("plugin.zig");
 pub const Simulation = @import("simulation.zig").Simulation;
 pub const Configuration = @import("simulation.zig").Configuration;
 pub const Closing = @import("plugin_lifecycle.zig").Closing;
+pub const Checkpoint = @import("plugin_lifecycle.zig").Checkpoint;
 pub const metrics = @import("metrics");
 pub const PluginAllocator = @import("plugin_allocator.zig").PluginAllocator;
 pub const storage = @import("storage");

@@ -108,6 +108,11 @@ pub const Order = struct {
         return self.cores[self.directory.entry(slot).kind];
     }
 
+    /// Every entity's kind hears its rows may say less than it now is.
+    pub fn oweAll(self: *const Order) void {
+        for (0..self.directory.high()) |slot| if (self.coreOf(@intCast(slot))) |core| core.owe(@intCast(slot));
+    }
+
     pub fn sequenceOf(self: *const Order, entity: Id) ?u64 {
         return self.sequenceAt(self.slotOf(entity) orelse return null);
     }

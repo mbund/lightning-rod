@@ -53,9 +53,21 @@ pub fn build(b: *std.Build) void {
     });
     b.addNamedLazyPath("runtime", lightning_rod.namedLazyPath("runtime"));
     if (b.dep_prefix.len != 0) return;
-    // Standalone, this package's own fuzzer, the registry explorer alone, and the suite.
+    // Standalone, this package's own fuzzer, the registry explorer alone, the suite, and the
+    // tests of the server the fuzzer runs.
     program(b, b, "registry", b.path("src/no_explorer.zig"));
     suite(b);
+    const tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/stop_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "simulation_fuzz", .module = b.modules.get("simulation_fuzz").? },
+            .{ .name = "lightning_rod", .module = lightning_rod.module("lightning_rod") },
+        },
+    }) });
+    tests.root_module.addObjectFile(b.named_lazy_paths.get("runtime").?);
+    b.step("test", "Run the tests of the server the fuzzer runs").dependOn(&b.addRunArtifact(tests).step);
 }
 
 /// A package's fuzzer: the registry explorer and the package's own, with every check.

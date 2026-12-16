@@ -420,14 +420,14 @@ fn validateCheckpoint(comptime Plugin: type) void {
     const result = info.return_type orelse
         @compileError(Plugin.id ++ ".checkpoint must return !void");
 
-    if (info.param_types.len < 2 or info.param_types.len > 4 or info.param_types[0] != *Plugin or
+    if (info.param_types.len < 2 or info.param_types.len > 5 or info.param_types[0] != *Plugin or
         @typeInfo(result) != .error_union or
         @typeInfo(result).error_union.payload != void)
-        @compileError(Plugin.id ++ ".checkpoint requires *Self, storage.Space, optional Allocator and std.Io, and an error union void result");
+        @compileError(Plugin.id ++ ".checkpoint requires *Self, storage.Space, optional Allocator, std.Io and Checkpoint, and an error union void result");
     var seen: u8 = 0;
 
     for (info.param_types[1..]) |parameter| {
-        const bit: u8 = if (parameter == storage.Space) 1 else if (parameter == std.Io) 2 else if (parameter == std.mem.Allocator) 4 else @compileError(Plugin.id ++ ".checkpoint accepts only storage.Space, std.Io and Allocator after *Self");
+        const bit: u8 = if (parameter == storage.Space) 1 else if (parameter == std.Io) 2 else if (parameter == std.mem.Allocator) 4 else if (parameter == lifecycle.Checkpoint) 8 else @compileError(Plugin.id ++ ".checkpoint accepts only storage.Space, std.Io, Allocator and Checkpoint after *Self");
 
         if (seen & bit != 0) @compileError(Plugin.id ++ ".checkpoint has a duplicate injected parameter");
         seen |= bit;

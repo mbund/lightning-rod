@@ -8,6 +8,7 @@ const std = @import("std");
 const storage = @import("storage");
 const records = @import("records");
 const Inputs = @import("lightning_rod").Inputs;
+const Checkpoint = @import("lightning_rod").Checkpoint;
 
 const assert = std.debug.assert;
 
@@ -645,7 +646,12 @@ pub const Entities = struct {
         self.checkBounds();
     }
 
-    pub fn checkpoint(self: *Entities, at: storage.Space) !void {
+    /// The next id, and at a stop every kind hears each of its entities' rows may say less than
+    /// it is: the kinds checkpoint after this, so a still entity's rows are written anchored at
+    /// the stop, and a newer binary takes none of its still ticks. Crash recovery alone takes
+    /// still ticks from an older anchor.
+    pub fn checkpoint(self: *Entities, at: storage.Space, why: Checkpoint) !void {
+        if (why == .stop) self.places.order.oweAll();
         if (self.next_id == self.checkpointed_id) return;
         var sequence: [8]u8 = undefined;
         std.mem.writeInt(Id, &sequence, self.next_id, .little);

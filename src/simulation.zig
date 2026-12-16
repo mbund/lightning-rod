@@ -246,7 +246,7 @@ pub fn Simulation(comptime Selections: type) type {
             try self.inputs.finish();
             // Every tick ends committed, with the rows it changed: a crash loses no tick the store
             // took. Scoped simulations stage theirs, which their owner commits together.
-            if (self.scope == null) try self.checkpoint(next_tick, true) else try self.serialize(next_tick);
+            if (self.scope == null) try self.checkpoint(next_tick, .tick, true) else try self.serialize(next_tick, .tick);
             if (self.boundary) |boundary| boundary.end(boundary.context, true);
             tick_finished = true;
             self.temporary.reset();
@@ -291,13 +291,15 @@ pub fn Simulation(comptime Selections: type) type {
             try self.transaction.progress();
         }
 
-        /// Waits until every tick run is durable, each committed as it ended.
+        /// As a reload hands over: the stop's checkpoint, then every tick run durable, each
+        /// committed as it ended.
         pub fn save(self: *Self, deadline: std.Io.Clock.Timestamp) !void {
             assert(self.state == .ready and self.scope == null);
+            try self.checkpoint(self.completed_tick, .stop, true);
             try self.storage.waitDurableUntil(self.storage.lastCommit(), deadline);
         }
 
-        fn serialize(self: *Self, completed: u64) !void {
+        fn serialize(self: *Self, completed: u64, why: lifecycle.Checkpoint) !void {
             const transaction = self.transaction;
             const duration = self.checkpoint_duration.start();
             defer duration.end();
@@ -306,14 +308,18 @@ pub fn Simulation(comptime Selections: type) type {
             // A checkpoint only writes: the state is as it was.
             var before: Digests.Snapshot = undefined;
             if (self.verify) try self.digests.take(&before);
-            try runtime.checkpoint(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction);
+            try runtime.checkpoint(&self.instances, &self.temporary, &self.plugin_metrics, self.io, transaction, why);
             if (self.verify) if (try self.digests.differing(&before)) |part| std.debug.panic("a checkpoint changed the simulation's {s}", .{part});
             if (self.scope) |scope| try scope.setTick(completed);
         }
 
-        fn checkpoint(self: *Self, completed: u64, sync: bool) !void {
+        /// A tick's checkpoint is committed whatever it wrote. A stop's, which a reload takes too,
+        /// writes every still entity anchored at the last tick, and is committed only where it
+        /// wrote something.
+        fn checkpoint(self: *Self, completed: u64, why: lifecycle.Checkpoint, sync: bool) !void {
             assert(self.scope == null);
-            try self.serialize(completed);
+            try self.serialize(completed, why);
+            if (why == .stop and !self.storage.hasWrites()) return;
             {
                 const duration = self.submit_duration.start();
                 defer duration.end();
@@ -350,8 +356,11 @@ pub fn Simulation(comptime Selections: type) type {
                 if (self.state == .created or self.state == .ready) {
                     errdefer self.state = .failed;
                     if (self.state == .created) self.transaction.fail();
-                    if (self.state == .ready and (self.storage.hasWrites())) {
-                        if (self.scope != null) try self.serialize(self.completed_tick) else try self.checkpoint(self.completed_tick, durable);
+                    // A stop re-anchors what lies still, so it checkpoints whatever was written.
+                    if (self.state == .ready and self.scope == null and durable) {
+                        try self.checkpoint(self.completed_tick, .stop, true);
+                    } else if (self.state == .ready and (self.storage.hasWrites())) {
+                        if (self.scope != null) try self.serialize(self.completed_tick, .tick) else try self.checkpoint(self.completed_tick, .tick, durable);
                     }
                 }
                 self.state = .closing;

@@ -83,8 +83,9 @@ pub fn tick(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instr
     }
 }
 
-/// Scratch allocations expire when each plugin's checkpoint returns.
-pub fn checkpoint(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instruments: []Instruments, io: std.Io, transaction: storage.Transaction) !void {
+/// Scratch allocations expire when each plugin's checkpoint returns. A checkpoint may take why it
+/// is taken.
+pub fn checkpoint(instances: anytype, temporary: *std.heap.FixedBufferAllocator, instruments: []Instruments, io: std.Io, transaction: storage.Transaction, why: lifecycle.Checkpoint) !void {
     const Selections = @TypeOf(instances.*).selections;
     defer temporary.reset();
 
@@ -99,7 +100,7 @@ pub fn checkpoint(instances: anytype, temporary: *std.heap.FixedBufferAllocator,
             args[0] = instances.get(Plugin);
 
             inline for (@typeInfo(@TypeOf(Plugin.checkpoint)).@"fn".param_types[1..], 1..) |parameter, argument| {
-                args[argument] = if (parameter == std.Io) io else if (parameter == storage.Space) try transaction.openSpace(Plugin.id) else if (parameter == std.mem.Allocator) temporary.allocator() else @compileError("unsupported checkpoint parameter in plugin " ++ Plugin.id);
+                args[argument] = if (parameter == std.Io) io else if (parameter == storage.Space) try transaction.openSpace(Plugin.id) else if (parameter == std.mem.Allocator) temporary.allocator() else if (parameter == lifecycle.Checkpoint) why else @compileError("unsupported checkpoint parameter in plugin " ++ Plugin.id);
             }
 
             const result = @call(.never_inline, Plugin.checkpoint, args);

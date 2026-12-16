@@ -63,3 +63,8 @@ pub const Closing = struct {
         }
     };
 };
+
+/// Why a checkpoint is taken, which a plugin's checkpoint may take as a parameter: after a tick,
+/// or as the server stops or reloads, when this binary ticks on no further. Rows a stop writes
+/// stand for no tick a newer binary would have to take on physics that may have changed.
+pub const Checkpoint = enum { tick, stop };

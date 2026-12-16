@@ -119,7 +119,7 @@ fn verifyAtomicExperience(mode: SimulatedDisk.Mode) !void {
         try fixture.player_states.checkpoint(fixture.player_states.deps.storage);
         try fixture.ownership.checkpoint(fixture.ownership.deps.storage);
         // Orb bodies are entities, saved with every other body.
-        try fixture.bodies.checkpoint(fixture.bodies.deps.storage);
+        try fixture.bodies.checkpoint(fixture.bodies.deps.storage, .tick);
         try experience.checkpoint(experience.deps.storage);
         if (phase != 1) try store.waitDurable(try store.commit(if (phase == 0) 1 else 2));
     }
@@ -242,7 +242,7 @@ fn checkpointMenus(fixture: InventoryFixture, containers: *const BlockScene, sto
     ends[0] = store.end;
     try containers.checkpoint();
     ends[1] = store.end;
-    try fixture.bodies.checkpoint(fixture.bodies.deps.storage);
+    try fixture.bodies.checkpoint(fixture.bodies.deps.storage, .tick);
     ends[2] = store.end;
     try fixture.dropped.checkpoint(fixture.dropped.deps.storage);
     ends[3] = store.end;
