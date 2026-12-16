@@ -233,6 +233,21 @@ pub const Workspace = struct {
         return true;
     }
 
+    /// Whether no block the target's frame is made from changed since it was copied: the window's
+    /// for a solve, the target's and those around it for a frame made from light kept elsewhere.
+    fn copiesCurrent(self: *const Workspace) bool {
+        assert(self.input_ready);
+        const count = (self.pending orelse self.region.?).count;
+        const read: Read = .{ .extent = if (self.partial) .around else .window, .x = @intCast(self.target % window_columns), .z = @intCast(self.target / window_columns) };
+        for (0..columns) |column| for (0..count) |section| {
+            if (!read.includes(column)) continue;
+            const at = column * maximum_sections + section;
+            assert(self.copied[at]);
+            if (self.versions[at] != self.watch.revision(column * count + section)) return false;
+        };
+        return true;
+    }
+
     /// The window columns a preparation reads.
     const Read = struct {
         extent: Extent,
@@ -978,6 +993,10 @@ pub const Lighting = struct {
             inputs.metadata_length = try codec.encode(&summaries[0], inputs.metadata[0..codec.maximum]);
             assert(inputs.metadata_length > 0 and inputs.metadata_length <= codec.maximum);
         }
+        // An edit applied and written since the blocks were copied leaves the store clean with its
+        // revisions bumped, so the frame would claim blocks it was not made from. Edits are watched
+        // as they are applied, before they are written, so read after the revisions the watch sees them.
+        inputs.clean = inputs.clean and workspace.copiesCurrent();
         return inputs;
     }
 
@@ -1749,235 +1768,60 @@ fn settle(workspace: *Workspace, terrain: *chunks.Chunks, dimension: worlds.Worl
     return error.LightingDidNotSettle;
 }
 
-const ConcurrentLighting = struct {
-    directory: std.testing.TmpDir = undefined,
-    arena: std.heap.ArenaAllocator = undefined,
-    bounded: std.testing.FailingAllocator = undefined,
-    registry: metrics.Registry = undefined,
-    store: storage.Store = undefined,
-    terrain: *chunks.Chunks = undefined,
-    dimensions: *worlds.Worlds = undefined,
-    service: *Lighting = undefined,
-    generation: *Generation = undefined,
-    source: Source = .{},
-    configuration: Lighting.Configuration = .{ .chunk_sections = 6 },
-    metrics_enabled: bool = false,
-    path: [256]u8 = undefined,
-    delivery_bytes: []u8 = undefined,
-
-    const Source = struct {
-        reads: std.atomic.Value(usize) = .init(0),
-
-        fn read(self: *Source, _: std.Io, batch: chunks.Source.Batch) void {
-            for (batch.requests) |*request| {
-                _ = self.reads.fetchAdd(1, .monotonic);
-                request.result = chunks.uniform(0, request.output);
-            }
+test "a frame is kept only from blocks no edit changed since they were copied" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/copied", .{directory.sub_path});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
+    defer registry.deinit();
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    defer store.deinit();
+    const space = try store.openSpace("chunks");
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 64 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    const Air = struct {
+        fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
+            for (batch.requests) |*request| request.result = chunks.uniform(0, request.output);
         }
     };
-
-    fn init(self: *ConcurrentLighting) !void {
-        return self.initHeight(1);
-    }
-
-    fn initHeight(self: *ConcurrentLighting, sections: u16) !void {
-        const io = std.testing.io;
-        self.directory = std.testing.tmpDir(.{});
-        errdefer self.directory.cleanup();
-        self.arena = .init(std.testing.allocator);
-        errdefer self.arena.deinit();
-        self.bounded = .init(self.arena.allocator(), .{});
-        const allocator = self.bounded.allocator();
-        self.registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = self.metrics_enabled });
-        errdefer self.registry.deinit();
-        self.store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&self.path, ".zig-cache/tmp/{s}/concurrent-lighting", .{self.directory.sub_path}) });
-        errdefer self.store.deinit();
-        // The cache holds the budgets and nothing more, so every read past them evicts.
-        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 1 + self.configuration.chunk_sections, .cache_groups = 2 }, .{
-            .metrics = &self.registry,
-            .storage = try self.store.openSpace("chunks"),
-            .record_workspaces = try records.Workspaces.init(allocator, io, .{}),
-        });
-        self.dimensions = try worlds.Worlds.allocate(allocator, .{ .maximum = 2 });
-        for ([_][]const u8{ "test:sky", "test:dark" }, 0..) |name, index| {
-            const world = try self.dimensions.create(.{ .name = name, .dimension = .{ .name = name, .minimum_section = 0, .section_count = sections, .skylight = index == 0 } });
-            assert(world == index);
-        }
-        self.service = try Lighting.init(allocator, self.configuration, .{ .metrics = &self.registry, .blocks = try test_blocks.vanilla(allocator), .chunks = self.terrain, .worlds = self.dimensions });
-        self.delivery_bytes = try allocator.alloc(u8, 2 * chunks.Light.maximum_read_bytes);
-        self.terrain.setSource(chunks.Source.init(&self.source, Source.read));
-        self.generation = try Generation.init(allocator, io, self.terrain.generation, 1);
-        self.bounded.fail_index = self.bounded.alloc_index;
-        try self.generation.start();
-    }
-
-    fn prepareDeliveries(self: *ConcurrentLighting, deliveries: []const Lighting.Delivery) !void {
-        assert(deliveries.len <= 2);
-        var keys: [2][chunks.Delivery.key_bytes]u8 = undefined;
-        var values: [2]?[]const u8 = undefined;
-        var complete: [2]bool = undefined;
-        for (deliveries, keys[0..deliveries.len]) |delivery, *key| key.* = chunks.Delivery.key(.{ .world = delivery.world, .x = delivery.x, .z = delivery.z });
-        var output: records.PackedRead = .{ .bytes = self.delivery_bytes, .values = values[0..deliveries.len], .complete = complete[0..deliveries.len] };
-        var batch: chunks.Delivery.ReadBatch = .{ .keys = keys[0..deliveries.len], .output = &output };
-        try self.service.prepareDeliveries(deliveries, &batch);
-    }
-
-    fn deinit(self: *ConcurrentLighting) void {
-        self.generation.stop();
-        self.store.deinit();
-        self.registry.deinit();
-        self.arena.deinit();
-        self.directory.cleanup();
-    }
-};
-
-const LightingWorker = struct {
-    const Mode = enum { prepare, snapshot, settle, selected, bake, delivery, batch_delivery, batch_prepare, tile };
-    const Command = struct { mode: Mode, reverse: bool = false, world: u32 = 0, x: i32 = 0, selection: u32 = std.math.maxInt(u32), additional: ?u32 = null };
-
-    fixture: *ConcurrentLighting,
-    thread: ?std.Thread = null,
-    ready: std.Io.Event = .unset,
-    request: std.Io.Event = .unset,
-    entered: std.Io.Event = .unset,
-    done: std.Io.Event = .unset,
-    stopping: std.atomic.Value(bool) = .init(false),
-    command: Command = undefined,
-    result: anyerror!void = {},
-    baked_delivery: bool = false,
-    states: [maximum_sections]u16 = @splat(0),
-
-    fn deliveredState(self: *LightingWorker, terrain: chunk_encoding.Sections, section: usize) !u16 {
-        const cell = 8 * 256 + 8 * 16 + 8;
-        const baked = terrain.baked;
-        if (baked.view.header.uniform & (@as(u32, 1) << @intCast(section)) != 0) return baked.view.header.states[section];
-        var words: [8192]u8 = undefined;
-        var states: [4096]u16 = undefined;
-        try baked.view.terrain[section].?.view().materialize(&self.fixture.service.stored_workspace.fragment_decoder, &words, &states);
-        return states[cell];
-    }
-
-    fn start(self: *LightingWorker) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
-        self.ready.waitUncancelable(std.testing.io);
-    }
-
-    fn run(self: *LightingWorker) void {
-        const io = std.testing.io;
-        self.fixture.terrain.attach();
-        defer self.fixture.terrain.stop();
-        self.ready.set(io);
-        while (true) {
-            self.request.waitUncancelable(io);
-            self.request.reset();
-            if (self.stopping.load(.acquire)) return;
-            self.entered.set(io);
-            self.result = self.execute();
-            self.done.set(io);
-        }
-    }
-
-    fn execute(self: *LightingWorker) !void {
-        const fixture = self.fixture;
-        const command = self.command;
-        const dimension = fixture.dimensions.get(command.world).?.dimension;
-        defer fixture.service.releaseDelivery();
-        switch (command.mode) {
-            .batch_delivery, .batch_prepare => {
-                var deliveries: [2]Lighting.Delivery = undefined;
-                for (&deliveries, 0..) |*delivery, index| delivery.* = .{ .world = command.world, .x = command.x + @as(i32, @intCast(if (command.reverse) 1 - index else index)), .z = 0, .dimension = dimension, .selection = command.selection };
-                try fixture.prepareDeliveries(&deliveries);
-                if (command.mode == .batch_prepare) return;
-                for (deliveries, 0..) |delivery, index| {
-                    try std.testing.expectEqual(.ready, try fixture.service.prepareDelivery(delivery.world, delivery.x, delivery.z, dimension));
-                    try std.testing.expect(fixture.service.validateDelivery());
-                    if (command.additional != null) try std.testing.expect(fixture.service.validateDelivery());
-                    const terrain = fixture.service.deliveryTerrain(command.selection | (command.additional orelse 0));
-                    self.baked_delivery = terrain == .baked;
-                    self.states[index] = try self.deliveredState(terrain, 0);
-                    if (command.additional != null) self.states[index + 2] = try self.deliveredState(terrain, 1);
-                }
-            },
-            .prepare => _ = try fixture.service.tiles.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
-            // Keeps the frame of the window's target column, as a tile keeps each of its own.
-            .bake => {
-                const service = fixture.service;
-                const workspace = service.tiles;
-                const region = workspace.region orelse return error.LightDependenciesDirty;
-                const at = workspace.targetColumn();
-                if (workspace.coverage != (@as(u32, 1) << @intCast(region.count)) - 1 or !workspace.current(fixture.terrain, region.world, at.x, at.z, dimension)) return error.LightDependenciesDirty;
-                const inputs = try service.frameInputs(workspace);
-                if (!inputs.clean) return error.LightDependenciesDirty;
-                assert(try service.encodeFrame(workspace, &service.tile_workspace, service.terrain_baker, &inputs, null));
-                const frame = try service.tile_workspace.finish();
-                if (!try fixture.terrain.putLight(.{ .world = region.world, .x = at.x, .z = at.z }, try chunks.Light.Prefix.revisions(frame), frame)) return error.LightDependenciesDirty;
-            },
-            .tile => for (0..128) |_| {
-                fixture.terrain.ready().reset();
-                switch (try fixture.service.prepareTile(command.world, command.x, 0, dimension, .{})) {
-                    .kept => return,
-                    .dirty => return error.LightDependenciesDirty,
-                    .pending, .generating => {
-                        try fixture.terrain.ready().waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
-                        try fixture.terrain.poll();
-                    },
-                }
-            } else return error.LightingDidNotSettle,
-            .snapshot, .settle, .selected, .delivery => {
-                for (0..128) |_| {
-                    fixture.terrain.ready().reset();
-                    const complete = switch (command.mode) {
-                        .snapshot => try fixture.service.tiles.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
-                        .selected => try fixture.service.tiles.prepareInputsMode(fixture.terrain, command.world, command.x, 0, dimension, .{ .player = 0 }, .window),
-                        .delivery => switch (try fixture.service.prepareDelivery(command.world, command.x, 0, dimension)) {
-                            .ready => fixture.service.validateDelivery(),
-                            .reading, .missing => return error.NoKeptFrame,
-                        },
-                        else => try fixture.service.tiles.prepare(fixture.terrain, command.world, command.x, 0, dimension, 0),
-                    };
-                    if (complete) {
-                        if (command.mode == .selected) try fixture.service.tiles.solve(command.selection);
-                        if (command.mode == .delivery) {
-                            if (command.additional != null) {
-                                if (!fixture.service.validateDelivery()) continue;
-                            }
-                            const selection = command.selection | (command.additional orelse 0);
-                            const terrain = fixture.service.deliveryTerrain(selection);
-                            self.baked_delivery = terrain == .baked;
-                            for (0..dimension.sectionCount()) |index| {
-                                if (selection & (@as(u32, 1) << @intCast(index)) != 0) self.states[index] = try self.deliveredState(terrain, index);
-                            }
-                        }
-                        return;
-                    }
-                    try fixture.terrain.ready().waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
-                    try fixture.terrain.poll();
-                }
-                return error.LightingDidNotSettle;
-            },
-        }
-    }
-
-    fn begin(self: *LightingWorker, command: Command) !void {
-        self.done.reset();
-        self.entered.reset();
-        self.command = command;
-        self.request.set(std.testing.io);
-        try self.entered.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
-    }
-
-    fn finish(self: *LightingWorker) !void {
-        try self.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
-        try self.result;
-    }
-
-    fn stop(self: *LightingWorker) void {
-        self.stopping.store(true, .release);
-        self.request.set(std.testing.io);
-        self.thread.?.join();
-        self.thread = null;
-    }
-};
+    var air: Air = .{};
+    terrain.setSource(chunks.Source.init(&air, Air.read));
+    const catalog = try worlds.Worlds.allocate(allocator, .{});
+    const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 1, .skylight = true };
+    assert(try catalog.create(.{ .name = "test:lit", .dimension = dimension }) == 0);
+    const service = try Lighting.init(allocator, .{ .chunk_sections = 48 }, .{ .metrics = &registry, .blocks = try test_blocks.vanilla(allocator), .chunks = terrain, .worlds = catalog });
+    const glowstone: u16 = @intCast(game_data.registry.blockStateId("minecraft:glowstone").?);
+    // The tile kept once, so its window is generated and written.
+    for (0..64) |_| {
+        if (try service.prepareTile(0, 0, 0, dimension, .{}) == .kept) break;
+        while (try terrain.generation.processOne(io)) {}
+        try terrain.poll();
+    } else return error.LightingDidNotSettle;
+    // The terrain thread copies the window and solves it, as a tile is made before its frames are.
+    const workspace = service.tiles;
+    try std.testing.expect(try workspace.prepareInputsMode(terrain, 0, 0, 0, dimension, .{}, .window));
+    try workspace.solve(std.math.maxInt(u32));
+    workspace.select(0, 0);
+    try std.testing.expect((try service.frameInputs(workspace)).clean);
+    // Meanwhile the tick edits a block of the window and its checkpoint writes it: the store is
+    // clean again, its revisions those of a block the solve never saw.
+    try terrain.setBlock(0, .{ .x = 3, .y = 8, .z = 3 }, glowstone);
+    try terrain.checkpoint(space);
+    try std.testing.expect(!(try service.frameInputs(workspace)).clean);
+    // A frame made from light handed from memory reads the blocks around its column alone.
+    try std.testing.expect(try workspace.prepareInputsMode(terrain, 0, 0, 0, dimension, .{}, .around));
+    try std.testing.expect((try service.frameInputs(workspace)).clean);
+    try terrain.setBlock(0, .{ .x = 50, .y = 8, .z = 50 }, glowstone);
+    try terrain.checkpoint(space);
+    try std.testing.expect((try service.frameInputs(workspace)).clean);
+    try terrain.setBlock(0, .{ .x = 20, .y = 8, .z = 3 }, glowstone);
+    try terrain.checkpoint(space);
+    try std.testing.expect(!(try service.frameInputs(workspace)).clean);
+}
 
 test "persisted lighting and generated eviction fit the worker stack without runtime allocation" {
     if (builtin.single_threaded) return error.SkipZigTest;
