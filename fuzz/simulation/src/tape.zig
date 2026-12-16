@@ -33,7 +33,7 @@ pub const Event = struct { tick: u64, explorer: []const u8, what: []const u8 };
 
 /// Why the straight run chose to crash after a tick: chosen so, or something was under way across
 /// it, as the simulation's own substrates count it.
-pub const Why = enum { random, first, last, sweep, operation, players, columns, removed, scheduled, block_events, moving, processing };
+pub const Why = enum { random, first, last, sweep, operation, stop, players, columns, removed, scheduled, block_events, moving, processing };
 /// A crash after a tick and why, with the ground as the tick committed it.
 pub const Crash = struct { tick: u64, why: Why, ground: ?Ground = null };
 
@@ -84,9 +84,17 @@ pub const Tape = struct {
     tables: std.ArrayList(TableName) = .empty,
     /// Room for the largest value a table holds, taken at the first check of rows and kept.
     value: ?[]u8 = null,
+    /// The rows a store opened again holds, by table number, as the last check found them.
+    held: []?u64 = &.{},
+    /// The rows a stop left: it commits the last tick again, what lies still anchored at it.
+    stopped: ?[]?u64 = null,
+    /// Cuts as it stopped that left the stop's commit.
+    stops_held: usize = 0,
 
     pub fn deinit(self: *Tape) void {
         if (self.value) |value| self.allocator.free(value);
+        self.allocator.free(self.held);
+        if (self.stopped) |stopped| self.allocator.free(stopped);
         for (self.inputs.items) |bytes| self.allocator.free(bytes);
         self.inputs.deinit(self.allocator);
         self.digests.deinit(self.allocator);
@@ -153,23 +161,53 @@ pub const Tape = struct {
 
     /// Holds every table of a store opened again after a crash to its rows as the crash's tick
     /// committed them. Whether all agreed.
+    /// A cut while a stop runs leaves the last tick's commit or the stop's, whole: rows of either.
     pub fn rowsAgree(self: *Tape, store: *storage.Store, resources: *records.Resources, crash: Crash, writer: *std.Io.Writer) !bool {
-        if (self.value == null) self.value = try self.allocator.alloc(u8, Keeper.audit_value_max);
-        const buffer = self.value.?;
+        const held = try self.rowsHeld(store, resources, crash.tick);
+        if (crash.why == .stop) if (self.stopped) |stopped| if (same(held, stopped)) {
+            self.stops_held += 1;
+            return true;
+        };
         var agreed = true;
-        for (self.rows.items[crash.tick - 1], 0..) |expected, number| {
-            const hash = expected orelse continue;
+        for (self.rows.items[crash.tick - 1], held, 0..) |expected, found, number| {
+            const hash = found orelse continue;
+            if (hash == expected.?) continue;
             const name = self.tables.items[number];
-            if (name.terrainTimed()) continue;
-            const space = try store.openSpace(name.space);
-            const table = if (name.directory) |directory| records.Table.rooted(space, directory, name.offset, resources) else records.Table.init(space, resources);
-            if (try Keeper.tableHash(table, buffer) == hash) continue;
             try writer.print("fuzz seed={d}: a crash after tick {d} ({t}) recovered other rows of {s}", .{ self.seed, crash.tick, crash.why, name.space });
             if (name.directory) |directory| try writer.print("@{d}+{d}", .{ @backingInt(directory), name.offset });
             try writer.writeAll(" than the tick committed\n");
             agreed = false;
         }
         return agreed;
+    }
+
+    /// The rows the stop left, from the store it closed, opened again.
+    pub fn keepStopped(self: *Tape, store: *storage.Store, resources: *records.Resources) !void {
+        assert(self.stopped == null);
+        self.stopped = try self.allocator.dupe(?u64, try self.rowsHeld(store, resources, self.rows.items.len));
+    }
+
+    /// Every table's rows a store opened again holds, hashed as the keeper audits them, by number:
+    /// none for a table the tick never wrote, nor for one terrain times.
+    fn rowsHeld(self: *Tape, store: *storage.Store, resources: *records.Resources, tick: u64) ![]?u64 {
+        if (self.value == null) self.value = try self.allocator.alloc(u8, Keeper.audit_value_max);
+        const expected = self.rows.items[tick - 1];
+        if (self.held.len < expected.len) {
+            self.allocator.free(self.held);
+            self.held = &.{};
+            self.held = try self.allocator.alloc(?u64, expected.len);
+        }
+        const held = self.held[0..expected.len];
+        for (expected, held, 0..) |hash, *found, number| {
+            found.* = null;
+            if (hash == null) continue;
+            const name = self.tables.items[number];
+            if (name.terrainTimed()) continue;
+            const space = try store.openSpace(name.space);
+            const table = if (name.directory) |directory| records.Table.rooted(space, directory, name.offset, resources) else records.Table.init(space, resources);
+            found.* = try Keeper.tableHash(table, self.value.?);
+        }
+        return held;
     }
 
     /// Holds the ground a store opened again after a crash holds to the ground as the crash's tick
@@ -208,6 +246,15 @@ pub const Tape = struct {
         return false;
     }
 };
+
+fn same(one: []const ?u64, two: []const ?u64) bool {
+    if (one.len != two.len) return false;
+    for (one, two) |a, b| {
+        if ((a == null) != (b == null)) return false;
+        if (a != null and a.? != b.?) return false;
+    }
+    return true;
+}
 
 /// True `percent` times in a hundred.
 pub fn chance(r: std.Random, percent: f64) bool {
