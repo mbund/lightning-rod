@@ -128,3 +128,47 @@ test "crafting output clicks conserve ingredients including overflow drops" {
         }
     };
 }
+
+test "shift-click from the inventory into a crafting table fills its grid first, as CraftingMenu" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/quick", .{directory.sub_path});
+    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    defer store.deinit();
+    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
+    const fixture = try InventoryFixture.init(arena.allocator(), &store, &registry, &selected);
+    defer fixture.service.deinit();
+    const bread = try fixture.items.define("minecraft:bread");
+    const beef = try fixture.items.define("minecraft:cooked_beef");
+    const Case = struct { from: usize, grid: [9]?inventories.Stack, expect_grid: [9]?inventories.Stack, expect_at: usize, expect_left: ?inventories.Stack };
+    const full: inventories.Stack = .{ .item = beef, .count = 64 };
+    const cases = [_]Case{
+        // An empty grid takes the whole stack into its first slot, from the inventory or the hotbar.
+        .{ .from = 10, .grid = @splat(null), .expect_grid = .{ .{ .item = bread, .count = 5 }, null, null, null, null, null, null, null, null }, .expect_at = 1, .expect_left = null },
+        .{ .from = 40, .grid = @splat(null), .expect_grid = .{ .{ .item = bread, .count = 5 }, null, null, null, null, null, null, null, null }, .expect_at = 1, .expect_left = null },
+        // A full grid sends it on: the inventory to the hotbar, the hotbar to the inventory.
+        .{ .from = 10, .grid = @splat(full), .expect_grid = @splat(full), .expect_at = 37, .expect_left = null },
+        .{ .from = 40, .grid = @splat(full), .expect_grid = @splat(full), .expect_at = 11, .expect_left = null },
+        // What the grid cannot take goes to the hotbar, as doClick repeats quickMoveStack.
+        .{ .from = 10, .grid = .{ .{ .item = bread, .count = 62 }, full, full, full, full, full, full, full, full }, .expect_grid = .{ .{ .item = bread, .count = 64 }, full, full, full, full, full, full, full, full }, .expect_at = 37, .expect_left = .{ .item = bread, .count = 3 } },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("quick move case {d}\n", .{index});
+        var next: [48]?inventories.Stack = @splat(null);
+        var drag: menu_click.Drag = .{};
+        const menu: menu_click.Menu = .{ .inventory = fixture.menu, .player = fixture.players.records[0].uuid, .location = fixture.location(.crafting), .rules = fixture.rules(.crafting), .container_slots = 10, .stacks = next[0..48], .drag = &drag, .creative = false };
+        @memcpy(next[1..10], &case.grid);
+        // The slot a full grid sends to is taken, so the stack goes one further.
+        if (case.from == 40) next[10] = full;
+        next[case.from] = .{ .item = bread, .count = 5 };
+        _ = try menu.apply(.{ .window_id = 1, .state_id = -1, .slot = @intCast(case.from), .button = 0, .mode = 1 });
+        try std.testing.expectEqual(null, next[case.from]);
+        try std.testing.expectEqualDeep(case.expect_grid, next[1..10].*);
+        if (case.expect_at >= 10) try std.testing.expectEqualDeep(@as(?inventories.Stack, case.expect_left orelse .{ .item = bread, .count = 5 }), next[case.expect_at]);
+    }
+}

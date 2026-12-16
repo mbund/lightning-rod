@@ -310,6 +310,9 @@ pub const Menu = struct {
                         try self.transfer(at, range.begin, range.end, false);
                         return result;
                     };
+                    // CraftingMenu.quickMoveStack fills the grid first. doClick repeats it while
+                    // some of the stack moved, so what the grid cannot take goes on as below.
+                    if (self.rules.grid != 0) try self.transfer(at, 1, 1 + @as(usize, self.rules.grid) * self.rules.grid, false);
                     try self.transfer(at, if (at < self.hotbar()) self.hotbar() else self.container_slots, if (at < self.hotbar()) self.visible() else self.hotbar(), false);
                 }
             },
