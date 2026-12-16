@@ -143,7 +143,8 @@ pub const Slots = struct {
         assert(count <= writes.len and count <= values.len);
         try self.index.getBatch(reads[0..count], sizes[0..count]);
         var next: usize = 0;
-        for (keys[0..count], values[0..count], sizes[0..count], updates[0..count]) |*key, *value, size, *update| {
+        var written: usize = 0;
+        for (keys[0..count], values[0..count], sizes[0..count]) |*key, *value, size| {
             var mask: u16 = 0;
             if (size) |length| {
                 if (length < 2) return error.Corrupt;
@@ -164,6 +165,8 @@ pub const Slots = struct {
                 } else mask &= ~bit;
                 next += 1;
             }
+            // A block goes only where it changes: a slot comes or goes, or one says another thing.
+            var changed = mask != old_mask;
             const old = &self.old;
             if (mask != old_mask) @memcpy(old[0 .. size orelse 0], value[0 .. size orelse 0]);
             std.mem.writeInt(u16, value[0..2], mask, .little);
@@ -172,6 +175,7 @@ pub const Slots = struct {
                 const bit = @as(u16, 1) << @intCast(at);
                 if (mask & bit == 0) continue;
                 if (replacement) |bytes| {
+                    changed = changed or !std.mem.eql(u8, value[length..][0..slot_bytes], bytes);
                     @memcpy(value[length..][0..slot_bytes], bytes);
                 } else if (mask != old_mask) {
                     const offset = 2 + @as(usize, @popCount(old_mask & (bit - 1))) * slot_bytes;
@@ -179,9 +183,11 @@ pub const Slots = struct {
                 }
                 length += slot_bytes;
             }
-            update.* = .{ .key = key, .value = if (mask == 0) null else value[0..length] };
+            if (!changed) continue;
+            updates[written] = .{ .key = key, .value = if (mask == 0) null else value[0..length] };
+            written += 1;
         }
-        try self.index.putBatch(updates[0..count]);
+        if (written > 0) try self.index.putBatch(updates[0..written]);
     }
 
     pub fn fail(self: *Slots) void {
