@@ -1,37 +1,24 @@
 //! What each fuzz input runs in: a deterministic Io, whose time and randomness come from the
-//! input's seed, and a workspace of its own, emptied between inputs.
+//! input's seed, and whose disk is simulated and the input's alone.
 const std = @import("std");
-const DeterministicIo = @import("system").DeterministicIo;
+const system = @import("system");
 
 pub const Environment = struct {
-    deterministic: DeterministicIo,
-    path: []const u8,
-    lock: std.Io.File,
+    deterministic: system.DeterministicIo,
 
-    pub fn init(comptime name: []const u8, seed: u64) !Environment {
+    pub fn init(seed: u64) !Environment {
         @disableInstrumentation();
-        var deterministic: DeterministicIo = .init(std.testing.allocator, .{ .seed = seed });
-        errdefer deterministic.deinit();
-        const path = ".zig-cache/fuzz-work/" ++ name;
-        // The workspace is the real file system's, through the Io beneath the deterministic one.
-        const native = deterministic.threaded.io();
-        try std.Io.Dir.cwd().createDirPath(native, ".zig-cache/fuzz-work");
-        const lock = try std.Io.Dir.cwd().createFile(native, path ++ ".lock", .{ .truncate = false, .lock = .exclusive });
-        errdefer lock.close(native);
-        try std.Io.Dir.cwd().deleteTree(native, path);
-        try std.Io.Dir.cwd().createDirPath(native, path);
-        return .{ .deterministic = deterministic, .path = path ++ "/world", .lock = lock };
+        return .{ .deterministic = try .init(std.testing.allocator, .{ .seed = seed }) };
     }
 
     pub fn deinit(self: *Environment) void {
         @disableInstrumentation();
-        std.Io.Dir.cwd().deleteTree(self.io(), std.fs.path.dirname(self.path).?) catch @panic("cannot clean fuzz workspace");
-        self.lock.close(self.io());
         self.deterministic.deinit();
     }
 
-    pub fn io(self: *Environment) std.Io {
+    /// What a model runs in, a path of its own on the disk.
+    pub fn model(self: *Environment, comptime name: []const u8) system.model.Environment {
         @disableInstrumentation();
-        return self.deterministic.io();
+        return .{ .io = self.deterministic.io(), .disk = &self.deterministic.disk, .path = name ++ "/world" };
     }
 };

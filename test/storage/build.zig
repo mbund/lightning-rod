@@ -8,7 +8,6 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "storage", "records", "chunks", "inventories", "metrics", "lightning_rod" }) |name| {
         tests.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     }
-    tests.addImport("fault_disk", b.createModule(.{ .root_source_file = storage.path("src/fault_disk.zig"), .target = target, .optimize = optimize }));
     tests.addImport("storage_testing", b.createModule(.{ .root_source_file = storage.path("src/testing.zig"), .target = target, .optimize = optimize }));
     const filter = b.option([]const u8, "test-filter", "Run matching mixed storage tests");
     const artifact = b.addTest(.{ .root_module = tests, .filters = if (filter) |value| &.{value} else &.{} });

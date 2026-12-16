@@ -3,7 +3,8 @@ const Domains = @import("domains").domains.Domains;
 const EntityColumns = @import("domains").entity_columns.EntityColumns;
 const storage = @import("storage");
 const test_levels = @import("test_levels.zig");
-const fault = @import("fault_disk");
+const DeterministicIo = storage.system.DeterministicIo;
+const SimulatedDisk = storage.system.SimulatedDisk;
 const metrics = @import("metrics");
 const packets = @import("minecraft_packets");
 const sessions = @import("sessions");
@@ -42,41 +43,31 @@ fn kind(name: []const u8) u32 {
 }
 
 test "experience pickup mending and remaining orbs commit atomically across interrupted checkpoints" {
-    for ([_]fault.Disk.Mode{ .discard, .torn, .torn_inverse }) |mode| try verifyAtomicExperience(mode);
+    for ([_]SimulatedDisk.Mode{ .discard, .torn, .torn_inverse }) |mode| try verifyAtomicExperience(mode);
 }
 
-fn verifyAtomicExperience(mode: fault.Disk.Mode) !void {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/experience-atomic", .{directory.sub_path});
+fn verifyAtomicExperience(mode: SimulatedDisk.Mode) !void {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const path = "experience-atomic/world";
     var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
     defer registry.deinit();
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
     var entity: u64 = undefined;
     var repaired_item: inventories.Item = undefined;
     const options: storage.Store.Options = .{ .path = path, .io_mode = .standard };
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
-    var disk = fault.Disk.init(std.testing.allocator, std.testing.io, &.{ store.database, store.wal }, std.math.maxInt(usize), false) catch |err| {
-        store.deinit();
-        return err;
-    };
+    var store = try storage.Store.init(std.testing.allocator, deterministic.io(), options);
     var opened = true;
-    defer {
-        if (opened) store.deinit();
-        disk.deinit();
-    }
-    store.bindIo(disk.interface());
+    defer if (opened) store.deinit();
     for (0..4) |phase| {
         if (phase > 0) {
-            store = try storage.Store.init(std.testing.allocator, disk.interface(), options);
+            store = try storage.Store.init(std.testing.allocator, deterministic.io(), options);
             opened = true;
         }
         defer {
             store.deinit();
             opened = false;
-            disk.detach();
-            if (phase > 0) disk.crash(mode);
+            if (phase > 0) deterministic.disk.crash(.{ .mode = mode }) catch @panic("out of memory");
         }
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();

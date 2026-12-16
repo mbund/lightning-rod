@@ -14,6 +14,8 @@ pub const Cursor = cursor_list.Cursor;
 pub const BuddyAllocator = @import("buddy_allocator.zig").BuddyAllocator;
 /// A std.Io for tests, with virtual time and seeded randomness.
 pub const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
+/// The in-memory disk of a DeterministicIo, whose power a test can cut.
+pub const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
 /// Seeded models of a subject against a reference, run from seeds or fuzzer bytes.
 pub const model = @import("model.zig");
 
@@ -27,6 +29,7 @@ test {
     _ = @import("cursor_list.zig");
     _ = @import("buddy_allocator.zig");
     _ = @import("deterministic_io.zig");
+    _ = @import("simulated_disk.zig");
     _ = @import("model.zig");
     _ = @import("index_set.zig");
     _ = @import("bit_sets.zig");

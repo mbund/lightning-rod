@@ -3,7 +3,7 @@
 //! room and leases out of cache, and power is lost at any write or sync of a window of work.
 const std = @import("std");
 const storage = @import("storage");
-const fault = @import("fault_disk.zig");
+const SimulatedDisk = storage.system.SimulatedDisk;
 const model = storage.system.model;
 
 const spaces_max = 4;
@@ -461,45 +461,23 @@ const Storage = struct {
         return outcome;
     }
 
-    /// Power is lost at a write or sync of a window of work, or just after it. The disk keeps
-    /// what was synced and any part of what was not. The WAL's name may be either one when a
-    /// replacement renamed it unsynced.
+    /// Power is lost at a write, sync or change of names of a window of work, or just after it.
+    /// The disk keeps what was synced and, as the drawn mode says, some of what was not.
     fn crash(self: *Storage, source: *model.Source, note: *model.Note) !model.Outcome {
-        const io = self.environment.io;
-        // Opened afresh, so no I/O is under way as the disk is put beneath the store.
-        try self.reopen(self.options, io);
-        const directory = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(self.environment.path).?, .{});
-        defer directory.close(io);
-        var names_buffer: [2][64]u8 = undefined;
-        const base = std.fs.path.basename(self.environment.path);
-        const wal = try std.fmt.bufPrintSentinel(&names_buffer[0], "{s}.wal", .{base}, 0);
-        const temporary = try std.fmt.bufPrintSentinel(&names_buffer[1], "{s}.wal.next", .{base}, 0);
-        const previous = "previous.wal";
-        const spare = "spare.wal";
-        try linkAt(directory, wal, previous);
-        // Two files for replacements: the second is put under the staging name once the first
-        // has become the WAL. The window ends at a second replacement.
-        const staging = try directory.createFile(io, temporary, .{ .read = true });
-        defer staging.close(io);
-        const second = try directory.createFile(io, spare, .{ .read = true });
-        defer second.close(io);
+        const disk = self.environment.disk;
+        // Opened afresh, so no I/O is under way as power is lost.
+        try self.reopen(self.options, self.environment.io);
         const cut = 1 + source.below(400);
         const short = source.chance(50);
-        const mode = source.pick(fault.Disk.Mode, std.enums.values(fault.Disk.Mode));
-        note.print(" cut={d} short={} mode={t}:", .{ cut, short, mode });
-        var disk = try fault.Disk.init(std.heap.page_allocator, io, &.{ self.store.database, self.store.wal, staging, second }, cut, short);
-        var attached = true;
+        const policy: SimulatedDisk.Crash = .{ .mode = source.pick(SimulatedDisk.Mode, std.enums.values(SimulatedDisk.Mode)), .seed = source.below(1 << 32) };
+        note.print(" cut={d} short={} mode={t} seed={d}:", .{ cut, short, policy.mode, policy.seed });
+        disk.cut = disk.operations + cut;
+        disk.short_writes = short;
         defer {
-            // On a failure, the store goes back to the real disk before the model is let go.
-            if (attached) {
-                if (self.open) self.store.bindIo(io);
-                disk.detach();
-            }
-            disk.deinit();
+            disk.cut = std.math.maxInt(u64);
+            disk.failed = false;
+            disk.short_writes = false;
         }
-        self.store.bindIo(disk.interface());
-        var inode = (try self.store.wal.stat(io)).inode;
-        var replacements: usize = 0;
         for (0..1 + source.below(12)) |at| {
             // Often a whole replacement first, so power is lost during or after one.
             const operation = if (at == 0 and source.chance(30)) .settle else draw(source, true);
@@ -509,30 +487,13 @@ const Storage = struct {
                 else => return err,
             };
             if (disk.failed) break;
-            const now = (try self.store.wal.stat(io)).inode;
-            if (now == inode) continue;
-            inode = now;
-            replacements += 1;
-            if (replacements == 2) break;
-            try linkAt(directory, spare, temporary);
         }
         self.close();
-        disk.detach();
-        attached = false;
-        disk.crash(mode);
-        if (replacements == 1 and disk.directory_syncs == 0 and source.chance(50)) {
-            note.print(" old name", .{});
-            try directory.rename(previous, directory, wal, io);
-        }
-        disk.cut = std.math.maxInt(usize);
+        try disk.crash(policy);
+        disk.cut = std.math.maxInt(u64);
         disk.failed = false;
-        attached = true;
-        try self.reopen(self.options, disk.interface());
-        try disk.writeBack(&.{ self.store.database, self.store.wal });
-        for ([_][]const u8{ previous, spare }) |name| directory.deleteFile(io, name) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
+        disk.short_writes = false;
+        try self.reopen(self.options, self.environment.io);
         return .crashed;
     }
 
@@ -566,12 +527,6 @@ const Storage = struct {
 /// A full WAL or file refuses the other program's transaction, and it changes nothing.
 fn full(err: anyerror) !model.Outcome {
     return if (err == error.NoSpace) .exhausted else err;
-}
-
-fn linkAt(directory: std.Io.Dir, from: [:0]const u8, to: [:0]const u8) !void {
-    const linux = std.os.linux;
-    _ = linux.unlinkat(directory.handle, to, 0);
-    if (linux.errno(linux.linkat(directory.handle, from, directory.handle, to, 0)) != .SUCCESS) return error.LinkFailed;
 }
 
 test "storage holds what each commit held through exhaustion, maintenance and power loss" {

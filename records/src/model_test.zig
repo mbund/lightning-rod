@@ -6,7 +6,7 @@
 const std = @import("std");
 const records = @import("records");
 const storage = @import("storage");
-const fault = @import("fault_disk");
+const SimulatedDisk = storage.system.SimulatedDisk;
 const structure = @import("structure_test.zig");
 const model = storage.system.model;
 
@@ -833,34 +833,23 @@ const Records = struct {
         if (value) |bytes| if (!std.mem.eql(u8, row.bytes(), bytes)) return error.CacheDiffers;
     }
 
-    /// Power is lost at a write or sync of a window of work, or just after it.
+    /// Power is lost at a write, sync or change of names of a window of work, or just after it.
+    /// The disk keeps what was synced and, as the drawn mode says, some of what was not.
     fn crash(self: *Records, source: *model.Source, note: *model.Note) !model.Outcome {
-        const io = self.environment.io;
-        // Opened afresh, so no I/O is under way as the disk is put beneath the store.
-        try self.reopen(io);
-        const directory = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(self.environment.path).?, .{});
-        defer directory.close(io);
-        var name: [64]u8 = undefined;
-        const staging = try directory.createFile(io, try std.fmt.bufPrint(&name, "{s}.wal.next", .{std.fs.path.basename(self.environment.path)}), .{ .read = true });
-        defer staging.close(io);
+        const disk = self.environment.disk;
+        // Opened afresh, so no I/O is under way as power is lost.
+        try self.reopen(self.environment.io);
         const cut = 1 + source.below(300);
         const short = source.chance(50);
-        const mode = source.pick(fault.Disk.Mode, std.enums.values(fault.Disk.Mode));
-        note.print(" cut={d} short={} mode={t}:", .{ cut, short, mode });
-        var disk = try fault.Disk.init(std.heap.page_allocator, io, &.{ self.store.database, self.store.wal, staging }, cut, short);
-        var attached = true;
+        const policy: SimulatedDisk.Crash = .{ .mode = source.pick(SimulatedDisk.Mode, std.enums.values(SimulatedDisk.Mode)), .seed = source.below(1 << 32) };
+        note.print(" cut={d} short={} mode={t} seed={d}:", .{ cut, short, policy.mode, policy.seed });
+        disk.cut = disk.operations + cut;
+        disk.short_writes = short;
         defer {
-            // On a failure, the store goes back to the real disk before the model is let go.
-            if (attached) {
-                if (self.open) self.store.bindIo(io);
-                disk.detach();
-            }
-            disk.deinit();
+            disk.cut = std.math.maxInt(u64);
+            disk.failed = false;
+            disk.short_writes = false;
         }
-        self.store.bindIo(disk.interface());
-        // The window ends once the WAL is replaced: the next replacement would be a file the
-        // disk does not model. The storage model loses power across replacements.
-        const inode = (try self.store.wal.stat(io)).inode;
         for (0..1 + source.below(12)) |_| {
             const operation = draw(source, true);
             note.print(" {t}", .{operation});
@@ -868,17 +857,14 @@ const Records = struct {
                 error.IoFailure, error.FailedTransaction, error.NoSpace, error.CachePinned => break,
                 else => return err,
             };
-            if (disk.failed or (try self.store.wal.stat(io)).inode != inode) break;
+            if (disk.failed) break;
         }
         self.close();
-        disk.detach();
-        attached = false;
-        disk.crash(mode);
-        disk.cut = std.math.maxInt(usize);
+        try disk.crash(policy);
+        disk.cut = std.math.maxInt(u64);
         disk.failed = false;
-        attached = true;
-        try self.reopen(disk.interface());
-        try disk.writeBack(&.{ self.store.database, self.store.wal });
+        disk.short_writes = false;
+        try self.reopen(self.environment.io);
         return .crashed;
     }
 

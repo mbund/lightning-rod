@@ -5,9 +5,9 @@ const environment = @import("environment.zig");
 fn fuzz(_: void, smith: *std.testing.Smith) !void {
     var input: [512]u8 = undefined;
     smith.bytesWithHash(&input, 1);
-    var state = try environment.Environment.init("storage", std.hash.Wyhash.hash(0, &input));
+    var state = try environment.Environment.init(std.hash.Wyhash.hash(0, &input));
     defer state.deinit();
-    try model.fuzz(.{ .io = state.io(), .path = state.path }, &input);
+    try model.fuzz(state.model("storage"), &input);
 }
 
 test "fuzz the storage model" {

@@ -11,7 +11,6 @@ pub fn build(b: *std.Build) void {
     const chunks = b.dependency("chunks", .{ .target = target, .optimize = optimize });
     const system = b.dependency("system", .{ .target = target, .optimize = optimize }).module("system");
     const storage_model = b.createModule(.{ .root_source_file = storage.path("src/model_test.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "storage", .module = storage.module("storage") }} });
-    const fault = b.createModule(.{ .root_source_file = storage.path("src/fault_disk.zig"), .target = target, .optimize = optimize });
     const records_model = b.createModule(.{
         .root_source_file = records.path("src/model_test.zig"),
         .target = target,
@@ -19,7 +18,6 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "records", .module = records.module("records") },
             .{ .name = "storage", .module = storage.module("storage") },
-            .{ .name = "fault_disk", .module = fault },
         },
     });
     const encoding = b.createModule(.{

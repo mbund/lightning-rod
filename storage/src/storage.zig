@@ -1006,10 +1006,7 @@ pub const Store = struct {
         const database_started = database_timer.start();
         const database = try directory.createFile(io, name, .{ .read = true, .truncate = false });
         errdefer closeDatabase(io, database);
-        if (builtin.os.tag == .linux) {
-            const result = std.os.linux.flock(database.handle, std.posix.LOCK.EX | std.posix.LOCK.NB);
-            if (std.os.linux.errno(result) != .SUCCESS) return error.DatabaseLocked;
-        }
+        if (!(database.tryLock(io, .exclusive) catch false)) return error.DatabaseLocked;
         database_started.end();
         const header_started = header_timer.start();
         var metadata: format.Metadata = undefined;
@@ -1129,11 +1126,8 @@ pub const Store = struct {
     }
 
     fn closeDatabase(io: std.Io, file: std.Io.File) void {
-        if (builtin.os.tag == .linux) {
-            // io_uring can retain the open file description after the ring closes.
-            const result = std.os.linux.flock(file.handle, std.posix.LOCK.UN);
-            assert(std.os.linux.errno(result) == .SUCCESS);
-        }
+        // io_uring can retain the open file description after the ring closes.
+        file.unlock(io);
         file.close(io);
     }
 

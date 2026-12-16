@@ -6,6 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
+const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
 
 /// What operations are drawn from: a seeded generator, or fuzzer bytes until they run out.
 pub const Source = struct {
@@ -77,8 +78,8 @@ pub const Note = struct {
     }
 };
 
-/// Where a run works: its Io and a path nothing else uses.
-pub const Environment = struct { io: std.Io, path: []const u8 };
+/// Where a run works: its Io, whose disk is simulated, and a path nothing else uses.
+pub const Environment = struct { io: std.Io, disk: *SimulatedDisk, path: []const u8 };
 
 /// A subject and its reference, driven by the same operations.
 pub const Model = struct {
@@ -156,19 +157,10 @@ pub fn seeds(model: Model, options: Options) !void {
     var counts: Counts = .initFill(0);
     for (first..last) |seed| {
         errdefer std.debug.print("model {s}: seed {d} failed, LR_SEED={d} runs it alone\n", .{ model.name, seed, seed });
-        var deterministic: DeterministicIo = .init(std.testing.allocator, .{ .seed = seed });
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed });
         defer deterministic.deinit();
-        // Power is lost only where a model says so, through a modeled disk: the host's syncs
-        // would cost time and prove nothing.
-        var vtable = deterministic.io().vtable.*;
-        vtable.fileSync = skipSync;
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
         var path: [256]u8 = undefined;
-        const environment: Environment = .{
-            .io = .{ .userdata = deterministic.io().userdata, .vtable = &vtable },
-            .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/{s}", .{ temporary.sub_path, model.name }),
-        };
+        const environment: Environment = .{ .io = deterministic.io(), .disk = &deterministic.disk, .path = try std.fmt.bufPrint(&path, "model/{s}", .{model.name}) };
         var source: Source = .seeded(seed);
         const seen = try run(model, environment, &source, options.steps);
         for (std.enums.values(Outcome)) |outcome| counts.getPtr(outcome).* += seen.get(outcome);
@@ -180,7 +172,6 @@ pub fn seeds(model: Model, options: Options) !void {
     };
 }
 
-fn skipSync(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {}
 
 /// The fuzz target: fuzzer bytes are the operations.
 pub fn fuzz(model: Model, environment: Environment, bytes: []const u8) !void {

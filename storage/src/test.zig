@@ -1,6 +1,7 @@
 const std = @import("std");
 const storage = @import("storage");
-const fault = @import("fault_disk.zig");
+const DeterministicIo = storage.system.DeterministicIo;
+const SimulatedDisk = storage.system.SimulatedDisk;
 const testing = @import("testing.zig");
 
 test "stores retain exclusive shared buffers across native threads" {
@@ -456,7 +457,7 @@ test "a paused read preserves its WAL image while foreground work and rotation p
     const Reader = struct {
         space: storage.Space,
         id: storage.PageId,
-        gate: *fault.Disk.IoGate,
+        gate: *SimulatedDisk.Gate,
         bytes: storage.Page = undefined,
         result: storage.Error!void = {},
         fn run(self: *@This()) void {
@@ -484,12 +485,11 @@ test "a paused read preserves its WAL image while foreground work and rotation p
             try std.testing.expectEqualSlices(u8, &next, &actual);
         }
     };
-    const io = std.testing.io;
     for ([_]bool{ false, true }) |rotate| {
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
-        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/paused", .{temporary.sub_path});
-        defer std.testing.allocator.free(path);
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const path = "paused/world";
         const resources = try storage.Resources.init(std.testing.allocator, io, .{ .cache_pages = 1, .readers = 2, .io_mode = .standard });
         defer resources.deinit();
         var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .resources = resources, .io_mode = .standard, .maximum_wal_pages = 64, .checkpoint_bytes = 64 });
@@ -501,11 +501,6 @@ test "a paused read preserves its WAL image while foreground work and rotation p
         const second: storage.Page = @splat(22);
         try space.writePages(&.{ .{ .id = ids[0], .source = &first }, .{ .id = ids[1], .source = &second } });
         try store.waitDurable(try store.commit(1));
-        var disk = try fault.Disk.init(std.testing.allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), false);
-        defer disk.deinit();
-        const modeled = disk.interface();
-        defer disk.detach();
-        store.bindIo(modeled);
         const staged: storage.Page = @splat(33);
         try space.writePages(&.{.{ .id = ids[0], .source = &staged }});
         if (rotate) {
@@ -518,9 +513,9 @@ test "a paused read preserves its WAL image while foreground work and rotation p
         var warm: storage.Page = undefined;
         try space.readPages(&.{.{ .id = ids[1], .destination = &warm }});
         const offset = store.locations.get(@backingInt(ids[0])).?.current;
-        var gate: fault.Disk.IoGate = .{ .file = store.wal, .offset = offset + 32 };
-        disk.read_gate = &gate;
-        defer disk.read_gate = null;
+        var gate: SimulatedDisk.Gate = .{ .file = store.wal, .offset = offset + 32 };
+        deterministic.disk.read_gate = &gate;
+        defer deterministic.disk.read_gate = null;
         var reader: Reader = .{ .space = space, .id = ids[0], .gate = &gate };
         const background = try std.Thread.spawn(.{}, Reader.run, .{&reader});
         var joined = false;
@@ -578,7 +573,7 @@ test "cache misses and read completions each notify a blocked maintenance owner"
     const Reader = struct {
         space: storage.Space,
         id: storage.PageId,
-        gate: *fault.Disk.IoGate,
+        gate: *SimulatedDisk.Gate,
         bytes: storage.Page = undefined,
         result: storage.Error!void = {},
         fn run(self: *@This()) void {
@@ -586,11 +581,10 @@ test "cache misses and read completions each notify a blocked maintenance owner"
             self.result = self.space.readPages(&.{.{ .id = self.id, .destination = &self.bytes }});
         }
     };
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/read-notifications", .{directory.sub_path});
-    defer std.testing.allocator.free(path);
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "read-notifications/world";
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 64 });
     defer store.deinit();
     const space = try store.openSpace("pages");
@@ -600,20 +594,16 @@ test "cache misses and read completions each notify a blocked maintenance owner"
     try space.writePages(&.{.{ .id = ids[0], .source = &bytes }});
     try store.waitDurable(try store.commit(1));
     const offset = store.locations.get(@backingInt(ids[0])).?.current + 32;
-    var disk = try fault.Disk.init(std.testing.allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), false);
-    defer disk.deinit();
-    defer disk.detach();
-    store.bindIo(disk.interface());
     store.resources.cache_index.clearRetainingCapacity();
     const raw = std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK);
     try std.testing.expectEqual(.SUCCESS, std.os.linux.errno(raw));
     const wake: std.Io.File = .{ .handle = @intCast(raw), .flags = .{ .nonblocking = true } };
-    defer wake.close(io);
+    defer wake.close(std.testing.io);
     var owner: storage.Maintenance = .{ .store = &store, .wake = wake.handle, .blocked = .init(true) };
     store.resources.background.store(&owner, .release);
     defer store.resources.background.store(null, .release);
-    var gate: fault.Disk.IoGate = .{ .file = store.wal, .offset = offset };
-    disk.read_gate = &gate;
+    var gate: SimulatedDisk.Gate = .{ .file = store.wal, .offset = offset };
+    deterministic.disk.read_gate = &gate;
     var reader: Reader = .{ .space = space, .id = ids[0], .gate = &gate };
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
     var joined = false;
@@ -646,7 +636,7 @@ test "concurrent cache publication preserves both leases and indexes the current
     const Reader = struct {
         space: storage.Space,
         id: storage.PageId,
-        gate: *fault.Disk.IoGate,
+        gate: *SimulatedDisk.Gate,
         leases: [1]storage.PageLease = undefined,
         result: storage.Error!void = {},
 
@@ -655,11 +645,10 @@ test "concurrent cache publication preserves both leases and indexes the current
             self.result = self.space.borrowPages(&.{self.id}, &self.leases);
         }
     };
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/concurrent-publication", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "concurrent-publication/world";
     const resources = try storage.Resources.init(std.testing.allocator, io, .{ .cache_pages = 2, .readers = 2, .io_mode = .standard });
     defer resources.deinit();
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .resources = resources, .io_mode = .standard, .maximum_wal_pages = 64 });
@@ -671,14 +660,10 @@ test "concurrent cache publication preserves both leases and indexes the current
     try space.writePages(&.{.{ .id = ids[0], .source = &first }});
     try store.waitDurable(try store.commit(1));
     resources.cache_index.clearRetainingCapacity();
-    var disk = try fault.Disk.init(std.testing.allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), false);
-    defer disk.deinit();
-    store.bindIo(disk.interface());
-    defer disk.detach();
     const offset = store.locations.get(@backingInt(ids[0])).?.current;
-    var gate: fault.Disk.IoGate = .{ .file = store.wal, .offset = offset + 32 };
-    disk.read_gate = &gate;
-    defer disk.read_gate = null;
+    var gate: SimulatedDisk.Gate = .{ .file = store.wal, .offset = offset + 32 };
+    deterministic.disk.read_gate = &gate;
+    defer deterministic.disk.read_gate = null;
     var reader: Reader = .{ .space = space, .id = ids[0], .gate = &gate };
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
     var joined = false;

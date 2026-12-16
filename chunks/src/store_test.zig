@@ -3,7 +3,8 @@ const light = @import("light.zig");
 const storage = @import("storage");
 const records = @import("records");
 const metrics = @import("metrics");
-const fault = @import("fault_disk");
+const DeterministicIo = storage.system.DeterministicIo;
+const SimulatedDisk = storage.system.SimulatedDisk;
 const chunks = @import("chunks.zig");
 const encoding = @import("encoding.zig");
 const ChunkStore = @import("store.zig").Store;
@@ -376,61 +377,48 @@ fn scenario(store: *storage.Store, acknowledged: *u64) !void {
 }
 
 test "power loss while repacking spatial records recovers an atomic save" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/crash", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .io_mode = .standard, .path = path, .maximum_wal_pages = 1024 };
+    const allocator = std.testing.allocator;
+    const options: storage.Store.Options = .{ .io_mode = .standard, .path = "crash/world", .maximum_wal_pages = 1024 };
+    var base: DeterministicIo = try .init(allocator, .{});
+    defer base.deinit();
     {
-        var store = try storage.Store.init(std.testing.allocator, io, options);
+        var store = try storage.Store.init(allocator, base.io(), options);
         defer store.deinit();
         try change(&store, 1);
         try store.waitDurable(store.lastCommit());
     }
     for ([_]bool{ false, true }) |short| {
-        var events: usize = 0;
+        var events: u64 = 0;
         {
-            var store = try storage.Store.init(std.testing.allocator, io, options);
+            var trial: DeterministicIo = try .init(allocator, .{ .disk = try base.disk.image(allocator, .{ .mode = .persist }) });
+            defer trial.deinit();
+            trial.disk.short_writes = short;
+            var store = try storage.Store.init(allocator, trial.io(), options);
             _ = try store.openCache(".cache", .{});
-            var disk = try fault.Disk.init(std.testing.allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), short);
-            defer disk.deinit();
-            const modeled = disk.interface();
-            store.io = modeled;
-            store.filesystem.io = modeled;
-            store.maintenance_io.io = modeled;
+            const before = trial.disk.operations;
             var acknowledged: u64 = 1;
             try scenario(&store, &acknowledged);
-            events = disk.events;
+            events = trial.disk.operations - before;
             store.deinit();
-            disk.detach();
         }
         try std.testing.expect(events != 0);
-        for (1..events + 1) |cut| for (std.enums.values(fault.Disk.Mode)) |mode| {
+        for (1..events + 1) |cut| for (std.enums.values(SimulatedDisk.Mode)) |mode| {
             errdefer std.debug.print("chunk power loss short={} cut={d}/{d} mode={t}\n", .{ short, cut, events, mode });
-            var store = try storage.Store.init(std.testing.allocator, io, options);
+            var trial: DeterministicIo = try .init(allocator, .{ .disk = try base.disk.image(allocator, .{ .mode = .persist }) });
+            defer trial.deinit();
+            var store = try storage.Store.init(allocator, trial.io(), options);
             _ = try store.openCache(".cache", .{});
-            var disk = try fault.Disk.init(std.testing.allocator, io, &.{ store.database, store.wal }, cut, short);
-            defer disk.deinit();
-            const modeled = disk.interface();
-            store.io = modeled;
-            store.filesystem.io = modeled;
-            store.maintenance_io.io = modeled;
+            trial.disk.short_writes = short;
+            trial.disk.cut = trial.disk.operations + cut;
             var acknowledged: u64 = 1;
             scenario(&store, &acknowledged) catch |err| switch (err) {
                 error.IoFailure, error.FailedTransaction, error.NoSpace => {},
                 else => return err,
             };
             store.deinit();
-            disk.detach();
-            disk.crash(mode);
-            disk.cut = std.math.maxInt(usize);
-            disk.failed = false;
-            var recovered = try storage.Store.init(std.testing.allocator, disk.interface(), options);
-            defer {
-                recovered.deinit();
-                disk.detach();
-            }
+            try trial.disk.crash(.{ .mode = mode, .seed = cut });
+            var recovered = try storage.Store.init(allocator, trial.io(), options);
+            defer recovered.deinit();
             try std.testing.expect(recovered.lastTick() >= acknowledged and recovered.lastTick() <= 3);
             try verify(&recovered, recovered.lastTick());
         };

@@ -4,7 +4,6 @@ const storage = @import("storage");
 const metrics = @import("metrics");
 const structure = @import("structure_test.zig");
 const testing = @import("storage_testing");
-const fault = @import("fault_disk");
 
 test "record decoding rejects invalid inline prefixes and older node versions" {
     const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
@@ -104,7 +103,7 @@ test "independent lookups and mutations progress around a paused read on small s
         length: usize,
         expected: u8,
         write: bool = false,
-        gate: ?*fault.Disk.IoGate = null,
+        gate: ?*storage.system.SimulatedDisk.Gate = null,
         bytes: [8193]u8 = undefined,
         done: std.Io.Event = .unset,
         result: anyerror!void = {},
@@ -123,11 +122,10 @@ test "independent lookups and mutations progress around a paused read on small s
         }
     };
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/readers", .{temporary.sub_path});
-    defer allocator.free(path);
+    var deterministic: storage.system.DeterministicIo = try .init(allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "readers/world";
     const pages = try storage.Resources.init(allocator, io, .{ .cache_pages = 1, .readers = 2, .io_mode = .standard });
     defer pages.deinit();
     var store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard, .resources = pages, .maximum_wal_pages = 128 });
@@ -146,13 +144,8 @@ test "independent lookups and mutations progress around a paused read on small s
     try second.put("key", &small);
     const root = (try a.getRoot()).?;
     const offset = store.locations.get(@backingInt(root)).?.current;
-    var disk = try fault.Disk.init(allocator, io, &.{ store.database, store.wal }, std.math.maxInt(usize), false);
-    defer disk.deinit();
-    const modeled = disk.interface();
-    defer disk.detach();
-    store.bindIo(modeled);
-    var gate: fault.Disk.IoGate = .{ .file = store.wal, .offset = offset + 32 };
-    disk.read_gate = &gate;
+    var gate: storage.system.SimulatedDisk.Gate = .{ .file = store.wal, .offset = offset + 32 };
+    deterministic.disk.read_gate = &gate;
     var paused: Actor = .{ .table = first, .length = large.len, .expected = 31, .gate = &gate };
     const background = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Actor.run, .{&paused});
     defer background.join();

@@ -19,7 +19,6 @@ pub fn build(b: *std.Build) void {
 
     const filter = b.option([]const u8, "test-filter", "Run matching tests");
     const test_step = b.step("test", "Verify vanilla gameplay across its packages");
-    const fault_disk = b.createModule(.{ .root_source_file = b.dependency("storage", .{ .target = target, .optimize = optimize }).path("src/fault_disk.zig"), .target = target, .optimize = optimize });
     const Root = struct { source: []const u8, step: ?[]const u8 = null, description: []const u8 = "" };
     for ([_]Root{
         .{ .source = "batch_test" },
@@ -35,7 +34,6 @@ pub fn build(b: *std.Build) void {
     }) |root| {
         const test_module = b.createModule(.{ .root_source_file = b.path(b.fmt("src/{s}.zig", .{root.source})), .target = target, .optimize = optimize });
         for (module.import_table.keys(), module.import_table.values()) |name, dependency| test_module.addImport(name, dependency);
-        test_module.addImport("fault_disk", fault_disk);
         const run = b.addRunArtifact(b.addTest(.{ .root_module = test_module, .filters = if (filter) |value| &.{value} else &.{} }));
         test_step.dependOn(&run.step);
         if (root.step) |name| b.step(name, root.description).dependOn(&run.step);

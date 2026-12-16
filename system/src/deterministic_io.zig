@@ -1,45 +1,58 @@
-//! A std.Io for tests whose time and randomness belong to the test. Time is virtual: every clock
-//! reads it, and it moves only when the code under test reads it, sleeps, waits with a timeout,
-//! or the test advances it, so nothing ever waits in real time. Randomness, even what asks to be
-//! secure, comes from a seed, so a run replays exactly. Files and the rest are std.Io.Threaded's,
-//! run on the calling thread alone: with nothing else running, a wait nothing can end is a
-//! deadlock, and panics rather than hangs.
+//! A std.Io for tests whose time, randomness and disk belong to the test. Time is virtual: every
+//! clock reads it, and it moves only when the code under test reads it, sleeps, waits with a
+//! timeout, or the test advances it, so nothing ever waits in real time. Randomness, even what
+//! asks to be secure, comes from a seed, so a run replays exactly. Files and directories are a
+//! SimulatedDisk in memory: nothing touches a real disk, and power can be cut at any operation.
+//! The rest is std.Io.Threaded's, run on the calling thread alone: with nothing else running, a
+//! wait nothing can end is a deadlock, and panics rather than hangs.
 const std = @import("std");
 const assert = std.debug.assert;
+const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
 
 pub const DeterministicIo = struct {
     pub const Options = struct {
         seed: u64 = 0,
         /// What the real clock reads at the start; the others start at zero.
         start: std.Io.Timestamp = .{ .nanoseconds = 0 },
+        /// The disk to begin with, taken over: empty if none.
+        disk: ?SimulatedDisk = null,
+        /// Other threads run beside the caller, as in tests of what one does while another waits:
+        /// clocks, sleeps and waits are the real ones, the disk still the simulated one.
+        threads: bool = false,
     };
 
     threaded: std.Io.Threaded,
     vtable: std.Io.VTable,
     prng: std.Random.DefaultPrng,
+    disk: SimulatedDisk,
     /// Virtual nanoseconds since the start.
     elapsed: i96 = 0,
     start: i96,
 
     /// Ready once in its final place: `io` refers back to it.
-    pub fn init(allocator: std.mem.Allocator, options: Options) DeterministicIo {
+    pub fn init(allocator: std.mem.Allocator, options: Options) error{OutOfMemory}!DeterministicIo {
         @disableInstrumentation();
         // Nothing runs beside the caller, so waiting is the only way for time to pass.
         var threaded = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
         var vtable = threaded.io().vtable.*;
         vtable.random = random;
         vtable.randomSecure = randomSecure;
-        vtable.now = now;
-        vtable.clockResolution = clockResolution;
-        vtable.sleep = sleep;
-        vtable.futexWait = futexWait;
-        vtable.futexWaitUncancelable = futexWaitUncancelable;
+        if (!options.threads) {
+            vtable.now = now;
+            vtable.clockResolution = clockResolution;
+            vtable.sleep = sleep;
+            vtable.futexWait = futexWait;
+            vtable.futexWaitUncancelable = futexWaitUncancelable;
+        }
+        SimulatedDisk.install(&vtable, diskOf);
         assert(options.start.nanoseconds >= 0);
-        return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .start = options.start.nanoseconds };
+        const disk = options.disk orelse try SimulatedDisk.init(allocator);
+        return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .disk = disk, .start = options.start.nanoseconds };
     }
 
     pub fn deinit(self: *DeterministicIo) void {
         @disableInstrumentation();
+        self.disk.deinit();
         self.threaded.deinit();
         self.* = undefined;
     }
@@ -60,6 +73,10 @@ pub const DeterministicIo = struct {
         @disableInstrumentation();
         const threaded: *std.Io.Threaded = @ptrCast(@alignCast(raw.?));
         return @alignCast(@fieldParentPtr("threaded", threaded));
+    }
+
+    fn diskOf(raw: ?*anyopaque) *SimulatedDisk {
+        return &owner(raw).disk;
     }
 
     fn random(raw: ?*anyopaque, buffer: []u8) void {
@@ -107,3 +124,22 @@ pub const DeterministicIo = struct {
         if (@atomicLoad(u32, pointer, .acquire) == expected) @panic("deterministic io: a wait nothing can end");
     }
 };
+
+test "files live on the simulated disk and a crash keeps what was synced" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const file = try std.Io.Dir.cwd().createFile(io, "kept", .{});
+    try file.writePositionalAll(io, "synced", 0);
+    try file.sync(io);
+    file.close(io);
+    try (std.Io.File{ .handle = std.posix.AT.FDCWD, .flags = .{ .nonblocking = false } }).sync(io);
+    var image = try deterministic.disk.image(std.testing.allocator, .{ .mode = .discard });
+    var restarted: DeterministicIo = try .init(std.testing.allocator, .{ .disk = image });
+    defer restarted.deinit();
+    image = undefined;
+    var buffer: [8]u8 = undefined;
+    const reopened = try std.Io.Dir.cwd().openFile(restarted.io(), "kept", .{});
+    defer reopened.close(restarted.io());
+    try std.testing.expectEqualStrings("synced", buffer[0..try reopened.readPositionalAll(restarted.io(), &buffer, 0)]);
+}
