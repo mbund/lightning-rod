@@ -79,6 +79,8 @@ pub const Simulation = lightning_rod.Simulation(@TypeOf(defaults));
 
 /// What a server is opened with: the bench's options a server reads, the rest being its scenes'.
 pub const Setup = struct {
+    /// Players the server has room for, and is sized by, those it places among them.
+    slots: usize = 32,
     /// Columns players keep in view, and simulate, each way.
     view_distance: i32 = 8,
     simulation_distance: i32 = 8,
@@ -163,16 +165,15 @@ pub const Server = struct {
         self.catalog = try protocols.Default.init(backing);
         errdefer self.catalog.deinit(backing);
         const selected = &self.catalog.values;
-        const maximum = @max(32, count);
+        const maximum = @max(options.slots, count);
         self.service = try sessions.Service.init(backing, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .page_bytes = 65536, .protocols = selected });
         errdefer self.service.deinit();
         const plugins = lightning_rod.plugin.compose(.{
             lightning_rod.plugin.replace(vanilla.plugins(), .{
                 lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),
                 lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
-                // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128 of
-                // them, so past about a hundred the default runs out and their columns never tick.
-                lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = @max(256 * 1024 * 1024, maximum * 441 * 6 * 1024), .blocks_of = game_data.registry.block_state_to_block }),
+                // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128.
+                lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = maximum * 441 * 6 * 1024, .blocks_of = game_data.registry.block_state_to_block }),
                 lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(maximum)),
                 lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
                 lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),

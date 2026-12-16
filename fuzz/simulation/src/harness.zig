@@ -82,7 +82,8 @@ pub fn runBytes(allocator: std.mem.Allocator, io: std.Io, bytes: []const u8, exp
 /// sent does not change. One thread: the keeper and maintenance stepped between ticks, terrain and
 /// its generation after each tick on the tick's thread, the store on a simulated disk.
 fn setup(mode: Mode) server_module.Setup {
-    var scene: server_module.Setup = .{ .stream = true, .audit = true, .stepped = true, .view_distance = 7, .simulation_distance = 7 };
+    // Room for its two players alone: a server is sized by the players it has room for.
+    var scene: server_module.Setup = .{ .slots = 2, .stream = true, .audit = true, .stepped = true, .view_distance = 7, .simulation_distance = 7 };
     // Its own pages committed and its WAL replaced every few ticks, so cuts land in those too.
     if (mode == .power) scene.budgets = .{ .maximum_wal_pages = lightning_rod.storage.batch_size, .checkpoint_bytes = 8 * 1024 };
     return scene;

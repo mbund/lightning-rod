@@ -1225,7 +1225,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     std.mem.sort(u64, walls, {}, std.sort.asc(u64));
     const ticks = options.ticks * options.samples;
     const tick_ns = tick_time / ticks;
-    try writer.print("{s: <10} {d: >7} {d: >7} {d: >11.2} {d: >11.2} {d: >11.2} {d: >10.2} {d: >12.2}\n", .{ @tagName(mode), count, @max(32, count), @as(f64, @floatFromInt(cpus[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(walls[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(tick_ns)) / 1000, @as(f64, @floatFromInt(packets)) / @as(f64, @floatFromInt(ticks)), @as(f64, @floatFromInt(recipients)) / @as(f64, @floatFromInt(ticks)) });
+    try writer.print("{s: <10} {d: >7} {d: >7} {d: >11.2} {d: >11.2} {d: >11.2} {d: >10.2} {d: >12.2}\n", .{ @tagName(mode), count, @max(@as(server_module.Setup, .{}).slots, count), @as(f64, @floatFromInt(cpus[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(walls[options.samples / 2])) / @as(f64, @floatFromInt(options.ticks)) / 1000, @as(f64, @floatFromInt(tick_ns)) / 1000, @as(f64, @floatFromInt(packets)) / @as(f64, @floatFromInt(ticks)), @as(f64, @floatFromInt(recipients)) / @as(f64, @floatFromInt(ticks)) });
     try writer.print("  process_cpu={d:.2}us/tick (every thread)\n", .{@as(f64, @floatFromInt(process_cpus)) / @as(f64, @floatFromInt(ticks)) / 1000});
     try writer.print("  max_tick={d:.2}us\n", .{@as(f64, @floatFromInt(max_tick)) / 1000});
     if (options.tnt + options.tnt_cube + options.tnt_stack + box_count > 0) try writer.print("  tnt primed={d} explosions={d} arrows_pushed={d} arrows_on_tnt={d}\n", .{ simulation.get(vanilla.Tnt).count(), simulation.get(vanilla.Explosions).explosions, simulation.get(vanilla.Projectiles).pushed, simulation.get(vanilla.Tnt).struck });
@@ -1464,8 +1464,9 @@ pub fn main(init: std.process.Init) !void {
 fn setupOf(options: Options) server_module.Setup {
     var setup: server_module.Setup = .{};
     inline for (@typeInfo(server_module.Setup).@"struct".field_names) |name| {
-        // One thread and small budgets are the fuzzer's power cuts: the bench runs a server's.
-        if (comptime std.mem.eql(u8, name, "stepped") or std.mem.eql(u8, name, "budgets")) continue;
+        // One thread, small budgets and room for two players are the fuzzer's: the bench runs a
+        // server's.
+        if (comptime std.mem.eql(u8, name, "stepped") or std.mem.eql(u8, name, "budgets") or std.mem.eql(u8, name, "slots")) continue;
         @field(setup, name) = @field(options, name);
     }
     return setup;
