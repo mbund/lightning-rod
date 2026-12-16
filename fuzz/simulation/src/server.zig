@@ -17,16 +17,12 @@ const entities = @import("entities");
 const BlockSynchronization = @import("terrain").block_sync.BlockSynchronization;
 const Streaming = @import("terrain").streaming.Streaming;
 const Terrain = @import("terrain").terrain.Terrain;
-const ThreadedTerrain = @import("terrain").terrain.ThreadedTerrain;
 const Generation = @import("terrain").generation.Generation;
 const Tape = @import("tape.zig").Tape;
 
 /// With --stream, the terrain work a server does beside the simulation, done on the same thread
 /// after each tick, so players' streams open and entities reach them, the same every run.
 pub var streamed: ?*Terrain = null;
-/// The fuzz runner's: the terrain work on a thread of its own, as a server runs it, so what reaches
-/// each tick from it comes when it comes.
-pub var threaded: ?*ThreadedTerrain = null;
 /// The fuzz runner's: the run whose ticks record their inputs, and the run that replays them.
 pub var recording: ?*Tape = null;
 pub var replaying: ?*Tape = null;
@@ -130,7 +126,6 @@ pub const Server = struct {
     simulation: *Simulation,
     generation: ?*Generation = null,
     terrain: Terrain = undefined,
-    terrain_thread: ThreadedTerrain = undefined,
     handles: []sessions.Handle,
     buffers: [2][][64]u8,
     payloads: [2][][1][]const u8,
@@ -235,11 +230,7 @@ pub const Server = struct {
         }
         self.memory.seal();
         self.terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = io };
-        self.terrain_thread = .{ .terrain = self.terrain, .io = io };
-        if (options.stream and fuzzed and !options.stepped) {
-            try self.terrain_thread.start();
-            threaded = &self.terrain_thread;
-        } else if (options.stream) {
+        if (options.stream) {
             self.terrain.start();
             streamed = &self.terrain;
         }
@@ -248,11 +239,7 @@ pub const Server = struct {
     /// Terrain first, which reads through the keeper. Crashed, the keeper leaves the files as a
     /// crash would, committing nothing more.
     pub fn stopThreads(self: *Server, crashed: bool) void {
-        // Its own: another server may be open beside it, as one started from a power cut's disk.
-        if (threaded == &self.terrain_thread) {
-            threaded = null;
-            self.terrain_thread.stop();
-        } else if (streamed == &self.terrain) {
+        if (streamed == &self.terrain) {
             streamed = null;
             self.terrain.stop();
         }
@@ -350,13 +337,12 @@ pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []
     }
     if (checking_tracking) try simulation.get(vanilla.Tracking).check();
     if (streamed) |terrain| try terrain.poll();
-    if (threaded) |terrain| try terrain.check();
     timer.end();
     tick_time.* += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - tick_started);
     var batch = service.outputBatch();
     while (batch.next()) |packet| {
         // Its clients take each batch of chunks as it comes.
-        if (streamed) |terrain| terrain.streaming.clientsTook(packet) else if (threaded) |terrain| terrain.terrain.streaming.clientsTook(packet);
+        if (streamed) |terrain| terrain.streaming.clientsTook(packet);
         // Packet by packet, as each recipient's client gets them, however they were packed.
         var pieces = sessions.Pieces.ofBytes(packet.bytes, packet.meta.pieces);
         while (pieces.next()) |bytes| {

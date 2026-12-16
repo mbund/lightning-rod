@@ -1,6 +1,6 @@
 //! What a fuzz run keeps of each tick: its digest part by part, what reached it from outside,
-//! the rows each table committed, the ground as the chunk store holds it, and the events the
-//! explorers noted before it. Runs that follow it, a replay or a fresh start after a crash, are
+//! the rows each table committed, the ground as the chunk store holds it at a crash, and the events
+//! the explorers noted before it. Runs that follow it, a replay or a fresh start after a crash, are
 //! held to it.
 
 const std = @import("std");
@@ -34,7 +34,8 @@ pub const Event = struct { tick: u64, explorer: []const u8, what: []const u8 };
 /// Why the straight run chose to crash after a tick: chosen so, or something was under way across
 /// it, as the simulation's own substrates count it.
 pub const Why = enum { random, first, last, sweep, operation, players, columns, removed, scheduled, block_events, moving, processing };
-pub const Crash = struct { tick: u64, why: Why };
+/// A crash after a tick and why, with the ground as the tick committed it.
+pub const Crash = struct { tick: u64, why: Why, ground: ?Ground = null };
 
 /// A table as a store opened again finds it: its space by name, and where in it its root is kept
 /// if it shares one.
@@ -79,8 +80,6 @@ pub const Tape = struct {
     /// Each tick's rows as committed: every table's hash by its number, none for one never written.
     rows: std.ArrayList([]?u64) = .empty,
     tables: std.ArrayList(TableName) = .empty,
-    /// Each tick's ground as the chunk store holds it.
-    grounds: std.ArrayList(Ground) = .empty,
 
     pub fn deinit(self: *Tape) void {
         for (self.inputs.items) |bytes| self.allocator.free(bytes);
@@ -92,7 +91,6 @@ pub const Tape = struct {
         self.rows.deinit(self.allocator);
         for (self.tables.items) |table| self.allocator.free(table.space);
         self.tables.deinit(self.allocator);
-        self.grounds.deinit(self.allocator);
     }
 
     /// A tick's record, kept for the replay.
@@ -124,16 +122,13 @@ pub const Tape = struct {
         return snapshot;
     }
 
-    /// Every table's rows as the tick's commit left them, once the keeper has taken it.
-    pub fn keepRows(self: *Tape, keeper: *Keeper, io: std.Io, tick: u64) !void {
+    /// Every table's rows as the tick's commit left them, the keeper stepped until it took it.
+    pub fn keepRows(self: *Tape, keeper: *Keeper, tick: u64) !void {
         assert(self.rows.items.len + 1 == tick);
         var audits: [256]Keeper.Audit = undefined;
         var found = keeper.audited(&audits);
         while (found.tick < tick) {
-            // A stepped keeper takes the tick when stepped, one on its thread when it comes to it.
-            if (keeper.stepped) {
-                if (!keeper.step(std.math.maxInt(usize))) return error.KeeperStalled;
-            } else io.sleep(.fromMilliseconds(1), .awake) catch {};
+            if (!keeper.step(std.math.maxInt(usize))) return error.KeeperStalled;
             found = keeper.audited(&audits);
         }
         assert(found.tick == tick);
@@ -176,7 +171,7 @@ pub const Tape = struct {
     /// committed it, section by section where both have the section. Whether all agreed.
     pub fn groundAgrees(self: *Tape, found_ground: *const Ground, crash: Crash, writer: *std.Io.Writer) !bool {
         var agreed = true;
-        for (self.grounds.items[crash.tick - 1], found_ground, 0..) |kept, found, index| {
+        for (crash.ground.?, found_ground, 0..) |kept, found, index| {
             const one = kept orelse continue;
             const two = found orelse continue;
             if (one == two) continue;
@@ -190,8 +185,8 @@ pub const Tape = struct {
         try self.events.append(self.allocator, .{ .tick = tick, .explorer = explorer, .what = what });
     }
 
-    pub fn crashAfter(self: *Tape, tick: u64, why: Why) !void {
-        try self.crashes.append(self.allocator, .{ .tick = tick, .why = why });
+    pub fn crashAfter(self: *Tape, tick: u64, why: Why, ground: Ground) !void {
+        try self.crashes.append(self.allocator, .{ .tick = tick, .why = why, .ground = ground });
     }
 
     /// Holds another run's tick to this run's, on every part. Where they part, says so with the

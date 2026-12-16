@@ -1,9 +1,9 @@
 //! The fuzz harness: everything that is not about content. A seed's straight run under the
-//! explorers' events, every tick's digest, rows and ground kept, then as the mode says its replay
-//! from the first tick, or a crash after chosen ticks: what the run left on disk opened again,
-//! its rows held to those the tick committed, and two fresh starts from them held to each other.
-//! Or, on a simulated disk, power cut at chosen I/O operations and after chosen ticks: each disk
-//! the cut left opened again and held to a whole commit, at least the last synced one.
+//! explorers' events, every tick's digest and rows kept, then as the mode says its replay from the
+//! first tick, or a crash after chosen ticks: the disk the run left opened again, its rows held to
+//! those the tick committed, and two fresh starts from them held to each other. Or power cut at
+//! chosen I/O operations and after chosen ticks: each disk the cut left opened again and held to a
+//! whole commit, at least the last synced one. Every run is one thread on a simulated disk.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -77,27 +77,18 @@ pub fn runBytes(allocator: std.mem.Allocator, io: std.Io, bytes: []const u8, exp
     return fuzzSeed(allocator, io, .{ .mode = .sweep, .ticks = 20 }, explorers, 0, source.random(), writer);
 }
 
-/// The scene: one player at home in terrain streamed around it on a thread of its own, a second
-/// coming and going.
+/// The scene: one player at home in terrain streamed around it, a second coming and going. One
+/// thread: the keeper and maintenance stepped between ticks, terrain and its generation after each
+/// tick on the tick's thread, the store on a simulated disk.
 fn setup(mode: Mode) struct { setup: server_module.Setup, warm: usize } {
-    var scene: server_module.Setup = .{ .stream = true, .audit = true, .uring = true };
+    var scene: server_module.Setup = .{ .stream = true, .audit = true, .stepped = true, .view_distance = 8, .simulation_distance = 7 };
     return switch (mode) {
         .replay => .{ .setup = blk: {
             scene.view_distance = 20;
-            scene.simulation_distance = 7;
             break :blk scene;
         }, .warm = 800 },
-        .crash, .sweep => .{ .setup = blk: {
-            scene.view_distance = 8;
-            scene.simulation_distance = 7;
-            break :blk scene;
-        }, .warm = 60 },
-        // As a crash's scene, on one thread, its storage through std.Io and so the simulated disk.
+        .crash, .sweep => .{ .setup = scene, .warm = 60 },
         .power => .{ .setup = blk: {
-            scene.view_distance = 8;
-            scene.simulation_distance = 7;
-            scene.uring = false;
-            scene.stepped = true;
             // Its own pages committed and its WAL replaced every few ticks, so cuts land in those too.
             scene.budgets = .{ .maximum_wal_pages = lightning_rod.storage.batch_size, .checkpoint_bytes = 8 * 1024 };
             break :blk scene;
@@ -105,26 +96,44 @@ fn setup(mode: Mode) struct { setup: server_module.Setup, warm: usize } {
     };
 }
 
-/// Where a fuzz run keeps its world, made empty.
-fn fuzzWorld(allocator: std.mem.Allocator, io: std.Io, seed: u64, which: []const u8) ![]u8 {
-    const directory = try std.fmt.allocPrint(allocator, ".zig-cache/fuzz/{d}-{d}-{s}", .{ std.os.linux.getpid(), seed, which });
-    defer allocator.free(directory);
-    std.Io.Dir.cwd().deleteTree(io, directory) catch {};
-    try std.Io.Dir.cwd().createDirPath(io, directory);
-    return std.fmt.allocPrint(allocator, "{s}/world", .{directory});
-}
+/// Where every run keeps its world, on a simulated disk of its own.
+const world_path = "fuzz/world";
 
-/// Where the straight run leaves what a crash after a tick would, made empty or as it was kept.
-fn crashWorld(allocator: std.mem.Allocator, io: std.Io, seed: u64, tick: u64, which: enum { fresh, kept }) ![]u8 {
-    var buffer: [32]u8 = undefined;
-    const name = try std.fmt.bufPrint(&buffer, "crash-{d}", .{tick});
-    if (which == .fresh) return fuzzWorld(allocator, io, seed, name);
-    return std.fmt.allocPrint(allocator, ".zig-cache/fuzz/{d}-{d}-{s}/world", .{ std.os.linux.getpid(), seed, name });
-}
+/// Real time a seed spent, for its summary: in all, and in checking its crashes or cuts.
+const Clock = struct {
+    io: std.Io,
+    started: i96,
+    checks: usize = 0,
+    checking: i96 = 0,
 
-fn removeWorld(io: std.Io, path: []const u8) void {
-    std.Io.Dir.cwd().deleteTree(io, std.fs.path.dirname(path).?) catch {};
-}
+    fn init(io: std.Io) Clock {
+        return .{ .io = io, .started = std.Io.Clock.now(.awake, io).nanoseconds };
+    }
+
+    fn now(self: *const Clock) i96 {
+        return std.Io.Clock.now(.awake, self.io).nanoseconds;
+    }
+
+    /// One crash or cut checked, from `since`.
+    fn checked(self: *Clock, since: i96) void {
+        self.checks += 1;
+        self.checking += self.now() - since;
+    }
+
+    fn seconds(self: *const Clock) f64 {
+        return @as(f64, @floatFromInt(self.now() - self.started)) / std.time.ns_per_s;
+    }
+
+    /// Ticks a second outside the checks.
+    fn ticksPerSecond(self: *const Clock, ticks: usize) u64 {
+        const ticking = @max(1, self.now() - self.started - self.checking);
+        return @intCast(@divFloor(@as(i96, @intCast(ticks)) * std.time.ns_per_s, ticking));
+    }
+
+    fn microsecondsPerCheck(self: *const Clock) u64 {
+        return @intCast(@divFloor(self.checking, @max(1, self.checks) * std.time.ns_per_us));
+    }
+};
 
 /// The explorers and their players across a run's ticks.
 const Events = struct {
@@ -256,16 +265,32 @@ fn hardReason(simulation: *Simulation, seen: *Pending) ?tape_module.Why {
     return null;
 }
 
+/// Between ticks the keeper and maintenance take their turns, as many and in the order drawn, as
+/// their threads would.
+fn interleave(server: *Server, random: std.Random) !void {
+    for (0..random.uintLessThan(usize, 4)) |_| {
+        if (random.boolean()) {
+            _ = server.keeper.step(1 + random.uintLessThan(usize, 16));
+        } else _ = try server.maintenance.step();
+    }
+    try server.keeper.check();
+}
+
+/// Turns drawn apart from the events, so those are the same whichever turns are taken.
+fn turnsOf(seed: u64) std.Random.DefaultPrng {
+    return .init(seed ^ 0x7ac3_5eed);
+}
+
 /// A seed's straight run: every tick recorded, its digest and the rows each table committed kept,
-/// and the ticks a crash is tried after chosen: the first and last, a few at random, the sweep's
-/// every one, and some of those with something under way, what a crash then would leave copied.
-fn fuzzStraight(allocator: std.mem.Allocator, io: std.Io, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random) !void {
+/// and a crash tried after chosen ticks: the first and last, a few at random, the sweep's every
+/// one, and some of those with something under way. Each crash is checked at its tick, on what
+/// the disk then holds. Whether every crash agreed.
+fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random, clock: *Clock, writer: *std.Io.Writer) !bool {
     const scene = setup(options.mode);
-    const path = try fuzzWorld(allocator, io, tape.seed, "straight");
-    defer allocator.free(path);
-    defer removeWorld(io, path);
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed });
+    defer deterministic.deinit();
     var server: Server = undefined;
-    try server.open(allocator, io, scene.setup, 1, .one_moving, path, .fresh, true);
+    try server.open(allocator, deterministic.io(), scene.setup, 1, .one_moving, world_path, .fresh, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -279,6 +304,7 @@ fn fuzzStraight(allocator: std.mem.Allocator, io: std.Io, options: Options, expl
     // Drawn apart from the events, so those are the same whichever ticks crash.
     var planner: std.Random.DefaultPrng = .init(tape.seed ^ 0x5eed_7e57_a11);
     const r = planner.random();
+    var turns = turnsOf(tape.seed);
     var planned: [3]u64 = undefined;
     for (&planned) |*tick| tick.* = 1 + r.uintLessThan(u64, total);
     var taken: [@typeInfo(tape_module.Why).@"enum".field_names.len]usize = @splat(0);
@@ -293,9 +319,9 @@ fn fuzzStraight(allocator: std.mem.Allocator, io: std.Io, options: Options, expl
             return err;
         };
         try tape.record(server.simulation);
+        try interleave(&server, turns.random());
         if (options.mode == .replay) continue;
-        try tape.keepRows(server.keeper, io, tick);
-        try tape.grounds.append(allocator, try groundOf(&server));
+        try tape.keepRows(server.keeper, tick);
         const hard = hardReason(server.simulation, &seen);
         const why: ?tape_module.Why = why: {
             if (options.mode == .sweep) break :why .sweep;
@@ -306,23 +332,30 @@ fn fuzzStraight(allocator: std.mem.Allocator, io: std.Io, options: Options, expl
             if (taken[@backingInt(reason)] < 2 and r.float(f64) < 0.2) break :why reason;
             break :why null;
         };
-        if (why) |reason| {
-            taken[@backingInt(reason)] += 1;
-            try tape.crashAfter(tick, reason);
-            const image = try crashWorld(allocator, io, tape.seed, tick, .fresh);
-            defer allocator.free(image);
-            try crashImage(&server, path, image);
-        }
+        const reason = why orelse continue;
+        taken[@backingInt(reason)] += 1;
+        const since = clock.now();
+        // What a crash now leaves: the last commit synced, and every write since, as the kernel
+        // keeps a process's writes it was handed.
+        try server.store.waitDurable(server.store.lastCommit());
+        try tape.keepTables(server.keeper, &server.store);
+        try tape.crashAfter(tick, reason, try groundOf(&server));
+        const image = try deterministic.disk.image(allocator, .{ .mode = .persist });
+        const agreed = try fuzzCrash(allocator, explorers, tape, tape.crashes.items[tape.crashes.items.len - 1], image, writer);
+        clock.checked(since);
+        if (!agreed) return false;
     }
-    if (options.mode != .replay) try tape.keepTables(server.keeper, &server.store);
+    return true;
 }
 
-/// Replays a straight run's first `ticks` ticks in a fresh server at `path`, each held to the
-/// straight run's. Whether all agreed.
-fn replayTo(allocator: std.mem.Allocator, io: std.Io, options: Options, explorers: []const Explorer, straight: *Tape, source: std.Random, path: []const u8, label: []const u8, writer: *std.Io.Writer) !bool {
+/// Replays a straight run in a fresh server, each tick held to the straight run's. Whether all
+/// agreed.
+fn replayTo(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, straight: *Tape, source: std.Random, writer: *std.Io.Writer) !bool {
     const scene = setup(options.mode);
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = straight.seed });
+    defer deterministic.deinit();
     var server: Server = undefined;
-    try server.open(allocator, io, scene.setup, 1, .one_moving, path, .fresh, true);
+    try server.open(allocator, deterministic.io(), scene.setup, 1, .one_moving, world_path, .fresh, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -336,14 +369,16 @@ fn replayTo(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
     // The events again, as the explorers' own changes to the world are made again.
     var events: Events = .init(explorers, source, .fresh);
     var counters: [3]u64 = @splat(0);
+    var turns = turnsOf(straight.seed);
     var ignored: Tape = .{ .allocator = allocator, .seed = straight.seed };
     defer ignored.deinit();
     for (0..straight.inputs.items.len) |index| {
         fuzzTick(&server, &events, &ignored, scene.warm, index, &counters) catch |err| {
-            try writer.print("fuzz seed={d} tick={d} in {s}: {t}\n", .{ straight.seed, index + 1, label, err });
+            try writer.print("fuzz seed={d} tick={d} in the replay: {t}\n", .{ straight.seed, index + 1, err });
             return err;
         };
-        if (!try straight.agrees(server.simulation, index + 1, label, writer)) return false;
+        if (!try straight.agrees(server.simulation, index + 1, "the replay", writer)) return false;
+        try interleave(&server, turns.random());
     }
     return true;
 }
@@ -351,26 +386,31 @@ fn replayTo(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
 /// Ticks each fresh start after a crash runs on.
 const after_crash_ticks = 40;
 
-/// One crash: what the straight run left on disk after its tick, durable there, with the process
-/// state thrown away. The rows the store recovers are held to those the straight run committed at
-/// the tick, then two fresh starts from them, one with events of its own recorded and one replaying
-/// it, to each other tick by tick. Whether all agreed.
-fn fuzzCrash(allocator: std.mem.Allocator, io: std.Io, options: Options, explorers: []const Explorer, straight: *Tape, crash: tape_module.Crash, writer: *std.Io.Writer) !bool {
-    const scene = setup(options.mode);
-    const path = try crashWorld(allocator, io, straight.seed, crash.tick, .kept);
-    defer allocator.free(path);
-    if (!try recovered(allocator, io, scene.setup, straight, crash, path, writer)) return false;
-    const copy = try fuzzWorld(allocator, io, straight.seed, "copy");
-    defer allocator.free(copy);
-    defer removeWorld(io, copy);
-    try copyWorld(io, path, copy);
+/// One crash, checked while the straight run waits: the disk it left opened again, which brings
+/// back what its log holds, every table's rows held to those the straight run committed at the
+/// tick, then two fresh starts from what it recovered, one with events of its own recorded and one
+/// replaying it, to each other tick by tick. Takes the disk over. Whether all agreed.
+fn fuzzCrash(allocator: std.mem.Allocator, explorers: []const Explorer, straight: *Tape, crash: tape_module.Crash, image: SimulatedDisk, writer: *std.Io.Writer) !bool {
+    // The straight run's, put back once its server is the one ticking again.
+    const terrain = server_module.streamed;
+    const recording = server_module.recording;
+    server_module.streamed = null;
+    defer {
+        server_module.streamed = terrain;
+        server_module.recording = recording;
+    }
+    const scene = setup(.crash).setup;
     const after_seed = straight.seed ^ (crash.tick *% 0x9e37_79b9_7f4a_7c15);
+    var first: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = image });
+    defer first.deinit();
+    if (!try recovered(allocator, first.io(), straight, crash, writer)) return false;
+    var second: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = try first.disk.image(allocator, .{ .mode = .persist }) });
+    defer second.deinit();
     var after: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after.deinit();
-    var label_buffer: [128]u8 = undefined;
     {
         var server: Server = undefined;
-        try server.open(allocator, io, scene.setup, 1, .one_moving, path, .restart, true);
+        try server.open(allocator, first.io(), scene, 1, .one_moving, world_path, .restart, true);
         var open = true;
         defer if (open) server.close();
         // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -382,21 +422,24 @@ fn fuzzCrash(allocator: std.mem.Allocator, io: std.Io, options: Options, explore
         const ground = try groundOf(&server);
         if (!try straight.groundAgrees(&ground, crash, writer)) return false;
         server_module.recording = &after;
-        defer server_module.recording = null;
         var generator: std.Random.DefaultPrng = .init(after_seed);
         var events: Events = .init(explorers, generator.random(), .restart);
         var counters: [3]u64 = @splat(0);
+        var turns = turnsOf(after_seed);
         for (0..after_crash_ticks) |index| {
             fuzzTick(&server, &events, &after, 0, index, &counters) catch |err| {
                 try writer.print("fuzz seed={d} tick={d} after a crash after tick {d} ({t}): {t}\n", .{ straight.seed, index + 1, crash.tick, crash.why, err });
                 return err;
             };
             try after.record(server.simulation);
+            try interleave(&server, turns.random());
         }
+        server_module.recording = null;
     }
-    const second = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
+    var label_buffer: [128]u8 = undefined;
+    const label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
     var server: Server = undefined;
-    try server.open(allocator, io, scene.setup, 1, .one_moving, copy, .restart, true);
+    try server.open(allocator, second.io(), scene, 1, .one_moving, world_path, .restart, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -409,22 +452,24 @@ fn fuzzCrash(allocator: std.mem.Allocator, io: std.Io, options: Options, explore
     var generator: std.Random.DefaultPrng = .init(after_seed);
     var events: Events = .init(explorers, generator.random(), .restart);
     var counters: [3]u64 = @splat(0);
+    var turns = turnsOf(after_seed);
     var ignored: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer ignored.deinit();
     for (0..after_crash_ticks) |index| {
         fuzzTick(&server, &events, &ignored, 0, index, &counters) catch |err| {
-            try writer.print("fuzz seed={d} tick={d} in {s}: {t}\n", .{ straight.seed, index + 1, second, err });
+            try writer.print("fuzz seed={d} tick={d} in {s}: {t}\n", .{ straight.seed, index + 1, label, err });
             return err;
         };
-        if (!try after.agrees(server.simulation, index + 1, second, writer)) return false;
+        if (!try after.agrees(server.simulation, index + 1, label, writer)) return false;
+        try interleave(&server, turns.random());
     }
     return true;
 }
 
 /// Opens the store a crash left, which brings back what its log holds, and holds every table's
 /// rows to those the straight run committed at the crash's tick. Whether they agreed.
-fn recovered(allocator: std.mem.Allocator, io: std.Io, scene: server_module.Setup, straight: *Tape, crash: tape_module.Crash, path: []const u8, writer: *std.Io.Writer) !bool {
-    var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = path, .io_mode = if (scene.uring) .uring else .standard });
+fn recovered(allocator: std.mem.Allocator, io: std.Io, straight: *Tape, crash: tape_module.Crash, writer: *std.Io.Writer) !bool {
+    var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = world_path, .io_mode = .standard });
     defer store.deinit();
     const keeper = try lightning_rod.records.Keeper.open(allocator, io, &store, .{});
     defer keeper.close();
@@ -475,62 +520,8 @@ fn groundOf(server: *Server) !tape_module.Ground {
     return ground;
 }
 
-/// What a crash right after the last tick would leave of a running server's world, copied to
-/// `to` from inside its keeper's turn, so no write of the keeper lands part way through: the log
-/// through the last commit, durable, and whatever the keeper wrote after it. A page commit or
-/// its checkpoint under way is let finish first, since the keeper drives it.
-fn crashImage(server: *Server, from: []const u8, to: []const u8) !void {
-    try server.store.waitDurable(server.store.lastCommit());
-    const Copy = struct {
-        server: *Server,
-        from: []const u8,
-        to: []const u8,
-        result: anyerror!void = {},
-
-        fn run(context: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            if (self.server.keeper.settling != null or self.server.store.maintenanceStatus().pending) {
-                self.result = error.Busy;
-                return;
-            }
-            self.result = copyWorld(self.server.io, self.from, self.to);
-        }
-    };
-    while (true) {
-        var copy: Copy = .{ .server = server, .from = from, .to = to };
-        var request: lightning_rod.records.Keeper.Call = .{ .context = &copy, .run = Copy.run };
-        server.keeper.call(&request);
-        copy.result catch |err| switch (err) {
-            error.Busy => {
-                try server.io.sleep(.fromMilliseconds(1), .awake);
-                continue;
-            },
-            else => return err,
-        };
-        return;
-    }
-}
-
-/// Copies a world's files as a second machine would get them.
-fn copyWorld(io: std.Io, from_path: []const u8, to_path: []const u8) !void {
-    var from = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(from_path).?, .{ .iterate = true });
-    defer from.close(io);
-    var to = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(to_path).?, .{});
-    defer to.close(io);
-    var iterator = from.iterate();
-    while (try iterator.next(io)) |entry| {
-        if (entry.kind != .file) return error.UnexpectedWorldEntry;
-        // Terrain's cache is derived and a crash may lose it.
-        if (std.mem.endsWith(u8, entry.name, ".cache")) continue;
-        try from.copyFile(entry.name, to, entry.name, io, .{});
-    }
-}
-
 const SimulatedDisk = lightning_rod.storage.system.SimulatedDisk;
 const DeterministicIo = lightning_rod.storage.system.DeterministicIo;
-
-/// Where a power cut run keeps its world, on its simulated disk.
-const power_path = "fuzz/world";
 
 /// I/O operations between power cuts, on average.
 const operations_per_cut = 16;
@@ -594,25 +585,14 @@ const Cuts = struct {
     }
 };
 
-/// Between ticks the keeper and maintenance take their turns, as many and in the order drawn, as
-/// their threads would.
-fn interleave(server: *Server, random: std.Random) !void {
-    for (0..random.uintLessThan(usize, 4)) |_| {
-        if (random.boolean()) {
-            _ = server.keeper.step(1 + random.uintLessThan(usize, 16));
-        } else _ = try server.maintenance.step();
-    }
-    try server.keeper.check();
-}
-
 /// What a power cut run checked: its cuts, those at an operation, the operations of the run and
 /// the commits of the store's own pages among them.
 const Checked = struct { cuts: usize = 0, at_operations: usize = 0, operations: u64 = 0, settles: u64 = 0 };
 
-/// A seed's straight run on a simulated disk, power cut at operations and after ticks as drawn,
-/// each disk the cut left checked as soon as every tick it may hold is on the tape. What was
-/// checked, or null if a cut parted.
-fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random, writer: *std.Io.Writer) !?Checked {
+/// A seed's straight run, power cut at operations and after ticks as drawn, each disk the cut
+/// left checked as soon as every tick it may hold is on the tape. What was checked, or null if a
+/// cut parted.
+fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random, clock: *Clock, writer: *std.Io.Writer) !?Checked {
     const scene = setup(.power);
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed });
     defer deterministic.deinit();
@@ -624,7 +604,7 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
     var checked: Checked = .{};
     var server: Server = undefined;
     // The store makes its directory, durable, as a server's does: none is made for it here.
-    try server.open(allocator, io, scene.setup, 1, .one_moving, power_path, .fresh, true);
+    try server.open(allocator, io, scene.setup, 1, .one_moving, world_path, .fresh, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -651,16 +631,19 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
         };
         try tape.record(server.simulation);
         try interleave(&server, cuts.random);
-        try tape.keepRows(server.keeper, io, tick);
+        try tape.keepRows(server.keeper, tick);
         try interleave(&server, cuts.random);
         if (tick == 1 or tick == total or cuts.random.uintLessThan(u8, 16) == 0) cuts.take(&deterministic.disk, null);
         if (cuts.failure) |err| return err;
         // Every tick a cut so far may hold is on the tape.
         try tape.keepTables(server.keeper, &server.store);
         while (cuts.pending.pop()) |cut| {
+            const since = clock.now();
             checked.cuts += 1;
             if (cut.operation != null) checked.at_operations += 1;
-            if (!try powerCut(allocator, tape, cut, writer)) return null;
+            const agreed = try powerCut(allocator, tape, cut, writer);
+            clock.checked(since);
+            if (!agreed) return null;
         }
     }
     checked.operations = deterministic.disk.operations;
@@ -670,95 +653,64 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
 
 /// One power cut: its disk opened again, which brings back what its log holds, held to a commit
 /// between the last synced when power was cut and the last made, every table's rows those the
-/// straight run committed at it, then a server started from it and stopped. Whether all agreed.
+/// straight run committed at it. Those rows are what a server starts from, as one started after
+/// a crash after that tick does. Takes the disk over. Whether all agreed.
 fn powerCut(allocator: std.mem.Allocator, straight: *Tape, cut: Cut, writer: *std.Io.Writer) !bool {
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = straight.seed ^ cut.tick, .disk = cut.disk });
     defer deterministic.deinit();
     const io = deterministic.io();
     const where = "fuzz seed={d}: power cut in tick {d} at operation {?d} ({t}, seed {d})";
     const arguments = .{ straight.seed, cut.tick, cut.operation, cut.policy.mode, cut.policy.seed };
-    {
-        var store = lightning_rod.storage.Store.init(allocator, io, .{ .path = power_path, .io_mode = .standard }) catch |err| {
-            try writer.print(where ++ " could not open the store: {t}\n", arguments ++ .{err});
-            return false;
-        };
-        defer store.deinit();
-        const keeper = lightning_rod.records.Keeper.open(allocator, io, &store, .{}) catch |err| {
-            try writer.print(where ++ " could not recover the log: {t}\n", arguments ++ .{err});
-            return false;
-        };
-        defer keeper.close();
-        const held = store.lastTick();
-        if (held < cut.durable or held > cut.committed) {
-            try writer.print(where ++ " recovered tick {d}, not one of {d} to {d}\n", arguments ++ .{ held, cut.durable, cut.committed });
-            return false;
-        }
-        if (held != 0 and !try straight.rowsAgree(&store, keeper.resources, .{ .tick = held, .why = .operation }, writer)) {
-            try writer.print(where ++ " parted at tick {d}\n", arguments ++ .{held});
-            return false;
-        }
-    }
-    // A server starts from it and stops, as one would after the cut.
-    var scene = setup(.power).setup;
-    scene.stream = false;
-    var server: Server = undefined;
-    server.open(allocator, io, scene, 1, .one_moving, power_path, .restart, true) catch |err| {
-        try writer.print(where ++ " could not start a server: {t}\n", arguments ++ .{err});
+    var store = lightning_rod.storage.Store.init(allocator, io, .{ .path = world_path, .io_mode = .standard }) catch |err| {
+        try writer.print(where ++ " could not open the store: {t}\n", arguments ++ .{err});
         return false;
     };
-    server.close();
+    defer store.deinit();
+    const keeper = lightning_rod.records.Keeper.open(allocator, io, &store, .{}) catch |err| {
+        try writer.print(where ++ " could not recover the log: {t}\n", arguments ++ .{err});
+        return false;
+    };
+    defer keeper.close();
+    const held = store.lastTick();
+    if (held < cut.durable or held > cut.committed) {
+        try writer.print(where ++ " recovered tick {d}, not one of {d} to {d}\n", arguments ++ .{ held, cut.durable, cut.committed });
+        return false;
+    }
+    if (held != 0 and !try straight.rowsAgree(&store, keeper.resources, .{ .tick = held, .why = .operation }, writer)) {
+        try writer.print(where ++ " parted at tick {d}\n", arguments ++ .{held});
+        return false;
+    }
     return true;
 }
 
-/// Each seed's straight run, then its replay, or a trial for each crash it chose. Whether every
-/// trial agreed with its straight run.
+/// Each seed's straight run, then its replay, or a check of each crash or cut it chose. Whether
+/// every one agreed with its straight run.
 fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorers: []const Explorer, seed: u64, source: std.Random, writer: *std.Io.Writer) !bool {
     var straight: Tape = .{ .allocator = allocator, .seed = seed };
     defer straight.deinit();
-    const started = std.Io.Clock.now(.awake, io).nanoseconds;
+    var clock: Clock = .init(io);
     if (options.mode == .power) {
-        const checked = try fuzzPower(allocator, options, explorers, &straight, source, writer);
-        const seconds = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - started)) / std.time.ns_per_s;
+        const checked = try fuzzPower(allocator, options, explorers, &straight, source, &clock, writer);
+        const ticks = straight.inputs.items.len;
         if (checked) |counts| {
-            try writer.print("fuzz seed={d} mode=power: {d} ticks, {d} operations, {d} power cuts ({d} at an operation), {d} settles, every one agrees, {d:.1} s\n", .{ seed, straight.inputs.items.len, counts.operations, counts.cuts, counts.at_operations, counts.settles, seconds });
-        } else try writer.print("fuzz seed={d} mode=power: {d} ticks, PARTED, {d:.1} s\n", .{ seed, straight.inputs.items.len, seconds });
+            try writer.print("fuzz seed={d} mode=power: {d} ticks at {d} a second, {d} operations, {d} power cuts ({d} at an operation) at {d} us each, {d} settles, every one agrees, {d:.1} s\n", .{ seed, ticks, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, clock.microsecondsPerCheck(), counts.settles, clock.seconds() });
+        } else try writer.print("fuzz seed={d} mode=power: {d} ticks, PARTED, {d:.1} s\n", .{ seed, ticks, clock.seconds() });
         try writer.flush();
         return checked != null;
     }
     var recorded: std.ArrayList(u8) = .empty;
     defer recorded.deinit(allocator);
     var tee: Tee = .{ .source = source, .kept = &recorded, .allocator = allocator };
-    try fuzzStraight(allocator, io, options, explorers, &straight, tee.random());
+    var agreed = try fuzzStraight(allocator, options, explorers, &straight, tee.random(), &clock, writer);
     if (tee.failed) return error.OutOfMemory;
-    var agreed = true;
-    var trials: usize = 0;
-    switch (options.mode) {
-        .replay => {
-            trials += 1;
-            const path = try fuzzWorld(allocator, io, seed, "replay");
-            defer allocator.free(path);
-            defer removeWorld(io, path);
-            var again: Bytes = .{ .bytes = recorded.items };
-            agreed = try replayTo(allocator, io, options, explorers, &straight, again.random(), path, "the replay", writer);
-        },
-        .power => unreachable,
-        .crash, .sweep => for (straight.crashes.items) |crash| {
-            trials += 1;
-            if (!try fuzzCrash(allocator, io, options, explorers, &straight, crash, writer)) {
-                agreed = false;
-                break;
-            }
-            try writer.flush();
-        },
+    var ticks = straight.inputs.items.len;
+    if (options.mode == .replay) {
+        var again: Bytes = .{ .bytes = recorded.items };
+        agreed = try replayTo(allocator, options, explorers, &straight, again.random(), writer);
+        ticks *= 2;
     }
-    for (straight.crashes.items) |crash| {
-        const image = try crashWorld(allocator, io, seed, crash.tick, .kept);
-        defer allocator.free(image);
-        removeWorld(io, image);
-    }
-    const seconds = @as(f64, @floatFromInt(std.Io.Clock.now(.awake, io).nanoseconds - started)) / std.time.ns_per_s;
-    try writer.print("fuzz seed={d} mode={t}: {d} ticks, {d} trials, {s} on {d} parts, {d:.1} s, crashes after", .{ seed, options.mode, straight.inputs.items.len, trials, if (agreed) "every one agrees" else "PARTED", straight.count, seconds });
-    for (straight.crashes.items[0..if (options.mode == .replay) 0 else trials]) |crash| try writer.print(" {d}({t})", .{ crash.tick, crash.why });
+    try writer.print("fuzz seed={d} mode={t}: {d} ticks at {d} a second, {d} crashes at {d} us each, {s} on {d} parts, {d:.1} s, crashes after", .{ seed, options.mode, ticks, clock.ticksPerSecond(ticks), clock.checks, clock.microsecondsPerCheck(), if (agreed) "every one agrees" else "PARTED", straight.count, clock.seconds() });
+    for (straight.crashes.items) |crash| try writer.print(" {d}({t})", .{ crash.tick, crash.why });
     try writer.writeAll("\n");
     try writer.flush();
     return agreed;
