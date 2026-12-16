@@ -396,6 +396,26 @@ test "prepared column metadata equals section prefixes and rejects malformed mas
     try std.testing.expect(!bounded.has_induced_failure);
 }
 
+test "a column known in part learns from stored summaries only what it did not know" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var world = try World.init(arena.allocator(), .{ .columns = 1, .views = 1, .radius = 0, .summary_columns = 4 });
+    const column: chunks.classification.Column = .{ .world = 0, .x = 0, .z = 0, .minimum = 0, .count = 2 };
+    const key: Column = .{ .world = 0, .x = 0, .z = 0, .minimum = 0 };
+    world.learnSection(key, 2, 0, .{ .uniform = 0 });
+    try std.testing.expectEqual(@as(u32, 1), world.knownTopology(key, 2));
+    // Nothing stored of the section it lacks: it learned nothing.
+    var input: chunks.classification.ColumnSummary = .{ .known = 1, .prefixed = 0, .prefix_bytes = prepared_codec.prefix_bytes };
+    input.common[0] = open_property | air_property;
+    try std.testing.expect(!try world.learnColumnTopology(&.{column}, &.{input}));
+    // The section it lacks is stored: it learned that.
+    input.known = 3;
+    input.common[1] = occluder_property | stone_property;
+    try std.testing.expect(try world.learnColumnTopology(&.{column}, &.{input}));
+    try std.testing.expectEqual(@as(u32, 3), world.knownTopology(key, 2));
+    try std.testing.expect(!try world.learnColumnTopology(&.{column}, &.{input}));
+}
+
 test "visibility snapshot completes while unrelated columns compete for the shared cache" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -935,6 +955,8 @@ pub const World = struct {
             };
             const tile: ?*Tile = if (self.lookup.get(key)) |slot| &self.tiles[slot] else if (self.summary_values.len == 0) self.acquire(key, column.count) else null;
             if (tile) |value| {
+                const topology_before = value.topology_known;
+                const known_before = value.known;
                 var selected = summary_.known & ~value.topology_known;
                 while (selected != 0) : (selected &= selected - 1) {
                     const offset = @ctz(selected);
@@ -950,7 +972,9 @@ pub const World = struct {
                     }
                 }
                 self.remember(value);
-                learned = learned or value.topology_known != 0;
+                // What it knew before is not learned again: the flood waiting on a column known in
+                // part asks for it again only once something new is known.
+                learned = learned or value.topology_known != topology_before or value.known != known_before;
                 continue;
             }
             const target = self.reserveSummary(key, column.count) orelse unreachable;
