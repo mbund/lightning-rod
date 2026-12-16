@@ -433,6 +433,9 @@ pub const Chunks = struct {
     /// By cache entry, the client whose budget a section being generated counts against, or
     /// `unowned` when generation fills a section its requester holds a lease on.
     generating_owner: []u8,
+    /// The entries being generated, the first `generating_count`, and where each is among them.
+    generating_slots: []usize,
+    generating_positions: []u32,
     generating_count: usize = 0,
     borrowed_count: usize = 0,
     cache: Cache,
@@ -515,6 +518,8 @@ pub const Chunks = struct {
             .generation = undefined,
             .generating = try allocator.alloc(?Cache.Fill, configuration.cache_sections),
             .generating_owner = try allocator.alloc(u8, configuration.cache_sections),
+            .generating_slots = try allocator.alloc(usize, configuration.cache_sections),
+            .generating_positions = try allocator.alloc(u32, configuration.cache_sections),
             .writing = try allocator.alloc(bool, configuration.cache_sections),
             .checkpoint_leases = try allocator.alloc(Cache.Lease, configuration.cache_sections),
             .box_leases = try allocator.alloc(Cache.Lease, configuration.cache_sections),
@@ -654,11 +659,10 @@ pub const Chunks = struct {
             const key = self.cache.keys[index * self.cache.key_bytes ..][0..16];
             if (column.contains(key, minimum, count)) return false;
         }
-        if (self.generating_count != 0) for (self.generating, 0..) |fill, index| {
-            if (fill == null) continue;
+        for (self.generating_slots[0..self.generating_count]) |index| {
             const key = self.cache.keys[index * self.cache.key_bytes ..][0..16];
             if (column.contains(key, minimum, count)) return false;
-        };
+        }
         return true;
     }
 
@@ -934,6 +938,8 @@ pub const Chunks = struct {
         const accepted = self.generation.submit(requests[0..count], priority);
         for (held[0..count], 0..) |fill, index| {
             if (index < accepted) {
+                self.generating_slots[self.generating_count] = fill.lease.index;
+                self.generating_positions[fill.lease.index] = @intCast(self.generating_count);
                 self.generating_count += 1;
                 self.generating_owner[fill.lease.index] = owner;
                 if (owner != unowned) {
@@ -1552,7 +1558,12 @@ pub const Chunks = struct {
             for (completions[0..count]) |completion| {
                 const fill = self.generating[completion.token].?;
                 self.generating[completion.token] = null;
+                const position = self.generating_positions[completion.token];
+                assert(self.generating_slots[position] == completion.token);
                 self.generating_count -= 1;
+                const last = self.generating_slots[self.generating_count];
+                self.generating_slots[position] = last;
+                self.generating_positions[last] = position;
                 const owner = self.generating_owner[completion.token];
                 self.generating_owner[completion.token] = unowned;
                 if (owner != unowned) {
@@ -1669,9 +1680,7 @@ pub const Chunks = struct {
         defer self.mutex.unlock(self.io);
         // What finished generating is taken in first, so it is not counted as still going.
         try self.collectGenerated();
-        if (self.generating_count == 0) return false;
-        for (self.generating, 0..) |fill, index| {
-            if (fill == null) continue;
+        for (self.generating_slots[0..self.generating_count]) |index| {
             const key = self.cache.keys[index * self.cache.key_bytes ..][0..16];
             if (std.mem.readInt(u32, key[0..4], .big) != world) continue;
             const x = std.mem.readInt(i32, key[4..8], .big);
