@@ -80,6 +80,9 @@ const Result = struct {
     stamp: u64,
     shape: Shape,
     kind: enum { lit, missing },
+    /// Tiles kept when the frame was read for. Tiles are kept on the thread that reads frames, so one
+    /// kept after a frame was found missing counts past it.
+    kept: u64,
     dense: [2]u32 = .{ 0, 0 },
     /// The level of a uniform section, or the index in the result's bytes of a dense one.
     slots: [2][sections_max]u8 = undefined,
@@ -135,9 +138,9 @@ const Handover = struct {
     }
 };
 const PendingEntry = system.Sorted(Pages, u64, void).Entry;
-/// A column whose light is on its way. One no frame lit yet waits for its tile, and is read again
-/// once a tile was kept since.
-const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, waiting: bool = false };
+/// A column whose light is on its way. One no frame lit yet waits for a tile kept after the tiles
+/// kept when its frame was found missing, and is read again once one is.
+const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, waiting: bool = false, kept: u64 = 0 };
 
 /// Light a replayed tick loads, as its record names it: 0 from the terrain thread, 1 taken back, 2
 /// a world without light kept.
@@ -196,8 +199,6 @@ pub const MemoryLight = struct {
     /// The columns waiting for their tile, for the terrain thread to prepare first. Under `mutex`.
     waiting: [in_flight]Key = undefined,
     waiting_count: usize = 0,
-    /// Tiles kept when what waits was last read for.
-    kept_seen: u64 = 0,
     frames: chunks.Light.Workspace,
     scratch: *[capacity][section_bytes]u8,
     /// Rows an edit near left the frame of, since their light was read from it.
@@ -549,7 +550,7 @@ pub const MemoryLight = struct {
                 if (self.rowOf(gone.key) == gone.row and (!self.light.isLit(gone.row) or self.relighting.isSet(gone.row))) self.want(gone.row);
                 continue;
             }
-            if (kept != self.kept_seen) {
+            if (kept != asked.kept) {
                 asked.waiting = false;
                 // Every world that asked has a shape, as it has until it is gone.
                 self.ops[self.op_count] = .{ .key = asked.key, .shape = self.shapeOf(asked.key.world) orelse {
@@ -564,7 +565,6 @@ pub const MemoryLight = struct {
             }
             at += 1;
         }
-        self.kept_seen = kept;
         while (self.wanted_count > 0 and self.asked_count < in_flight and self.room()) {
             const row = self.wanted[self.wanted_head];
             self.listed.unset(row);
@@ -609,6 +609,7 @@ pub const MemoryLight = struct {
             // No frame lights it yet: it waits for its tile.
             if (entry.kind == .missing and !asked.stale) {
                 asked.waiting = true;
+                asked.kept = entry.kept;
                 continue;
             }
             const answered = asked.*;
@@ -1056,9 +1057,10 @@ pub const MemoryLight = struct {
         };
         for (self.working[0..count]) |op| {
             var sections: Sections = .{};
+            const kept = self.owner.tiles_kept.load(.acquire);
             const found = try self.readFrame(op, &sections);
             if (found) self.counters.frames += 1;
-            self.answer(op.stamp, op.shape, if (found) &sections else null);
+            self.answer(op.stamp, op.shape, kept, if (found) &sections else null);
         }
         return count > 0;
     }
@@ -1075,15 +1077,19 @@ pub const MemoryLight = struct {
     fn readFrame(self: *MemoryLight, op: Op, output: *Sections) !bool {
         const terrain = self.owner.deps.chunks;
         const column: chunks.Light.Column = .{ .world = op.key.world, .x = op.key.x, .z = op.key.z };
-        const written = terrain.writeMark();
-        if (!terrain.lightClean(column, op.shape.minimum, op.shape.count)) return false;
         var frames: [1]?[]const u8 = undefined;
         var complete: [1]bool = undefined;
         var clean: [1]bool = undefined;
-        var read: chunks.Light.FrameBatch = .{ .bytes = self.frames.raw, .frames = &frames, .complete = &complete, .clean = &clean };
-        try terrain.lightFrames(&.{.{ .column = column, .minimum = op.shape.minimum, .count = op.shape.count }}, &read);
-        // A write meanwhile may have saved an edit into the frame's blocks.
-        if (terrain.writeMark() != written or !complete[0] or !clean[0]) return false;
+        while (true) {
+            const written = terrain.writeMark();
+            if (!terrain.lightClean(column, op.shape.minimum, op.shape.count)) return false;
+            var read: chunks.Light.FrameBatch = .{ .bytes = self.frames.raw, .frames = &frames, .complete = &complete, .clean = &clean };
+            try terrain.lightFrames(&.{.{ .column = column, .minimum = op.shape.minimum, .count = op.shape.count }}, &read);
+            // A write meanwhile may have saved an edit into the frame's blocks: it is read again, as
+            // a miss would wait for a tile kept, and none is if the frame is of its blocks.
+            if (terrain.writeMark() == written) break;
+        }
+        if (!complete[0] or !clean[0]) return false;
         if (!terrain.lightClean(column, op.shape.minimum, op.shape.count)) return false;
         return self.frameLight(frames[0] orelse return false, op.shape, output);
     }
@@ -1106,14 +1112,14 @@ pub const MemoryLight = struct {
         return true;
     }
 
-    fn answer(self: *MemoryLight, stamp: u64, shape: Shape, found: ?*const Sections) void {
+    fn answer(self: *MemoryLight, stamp: u64, shape: Shape, kept: u64, found: ?*const Sections) void {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         const results = self.results;
         // Every stamp is of a column on its way, which has one answer waiting at the most.
         assert(results.count < in_flight);
         const entry = &results.entries[results.count];
-        entry.* = .{ .stamp = stamp, .shape = shape, .kind = if (found == null) .missing else .lit };
+        entry.* = .{ .stamp = stamp, .shape = shape, .kind = if (found == null) .missing else .lit, .kept = kept };
         const light = found orelse {
             results.count += 1;
             return;
