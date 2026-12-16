@@ -98,6 +98,9 @@ fn setup(mode: Mode) struct { setup: server_module.Setup, warm: usize } {
 
 /// Where every run keeps its world, on a simulated disk of its own.
 const world_path = "fuzz/world";
+/// A keeper opened to check what a crash or cut left: it recovers and is closed, handed no rows,
+/// so its ring is the smallest.
+const check_keeper: lightning_rod.records.Keeper.Configuration = .{ .ring_bytes = 1024 * 1024 };
 
 /// Real time a seed spent, for its summary: in all, and in checking its crashes or cuts.
 const Clock = struct {
@@ -471,7 +474,7 @@ fn fuzzCrash(allocator: std.mem.Allocator, explorers: []const Explorer, straight
 fn recovered(allocator: std.mem.Allocator, io: std.Io, straight: *Tape, crash: tape_module.Crash, writer: *std.Io.Writer) !bool {
     var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = world_path, .io_mode = .standard });
     defer store.deinit();
-    const keeper = try lightning_rod.records.Keeper.open(allocator, io, &store, .{});
+    const keeper = try lightning_rod.records.Keeper.open(allocator, io, &store, check_keeper);
     defer keeper.close();
     if (store.lastTick() != crash.tick) {
         try writer.print("fuzz seed={d}: a crash after tick {d} ({t}) recovered tick {d}\n", .{ straight.seed, crash.tick, crash.why, store.lastTick() });
@@ -666,7 +669,7 @@ fn powerCut(allocator: std.mem.Allocator, straight: *Tape, cut: Cut, writer: *st
         return false;
     };
     defer store.deinit();
-    const keeper = lightning_rod.records.Keeper.open(allocator, io, &store, .{}) catch |err| {
+    const keeper = lightning_rod.records.Keeper.open(allocator, io, &store, check_keeper) catch |err| {
         try writer.print(where ++ " could not recover the log: {t}\n", arguments ++ .{err});
         return false;
     };

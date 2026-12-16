@@ -80,8 +80,11 @@ pub const Tape = struct {
     /// Each tick's rows as committed: every table's hash by its number, none for one never written.
     rows: std.ArrayList([]?u64) = .empty,
     tables: std.ArrayList(TableName) = .empty,
+    /// Room for the largest value a table holds, taken at the first check of rows and kept.
+    value: ?[]u8 = null,
 
     pub fn deinit(self: *Tape) void {
+        if (self.value) |value| self.allocator.free(value);
         for (self.inputs.items) |bytes| self.allocator.free(bytes);
         self.inputs.deinit(self.allocator);
         self.digests.deinit(self.allocator);
@@ -149,8 +152,8 @@ pub const Tape = struct {
     /// Holds every table of a store opened again after a crash to its rows as the crash's tick
     /// committed them. Whether all agreed.
     pub fn rowsAgree(self: *Tape, store: *storage.Store, resources: *records.Resources, crash: Crash, writer: *std.Io.Writer) !bool {
-        const buffer = try self.allocator.alloc(u8, Keeper.audit_value_max);
-        defer self.allocator.free(buffer);
+        if (self.value == null) self.value = try self.allocator.alloc(u8, Keeper.audit_value_max);
+        const buffer = self.value.?;
         var agreed = true;
         for (self.rows.items[crash.tick - 1], 0..) |expected, number| {
             const hash = expected orelse continue;
