@@ -113,7 +113,7 @@ pub const Keeper = struct {
         settles: metrics.Counter = .{},
     };
 
-    const space_name = "lightning_rod:log";
+    pub const space_name = "lightning_rod:log";
     const control_magic = "LRKEEP01";
     const tables_max = 256;
     const entry_bytes = 16;
@@ -230,7 +230,14 @@ pub const Keeper = struct {
         const resources = configuration.resources orelse try table_module.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
         errdefer if (configuration.resources == null) resources.deinit();
         const space = try store.openSpace(space_name);
+        const identity = store.storeIdentity();
+        var recovery = try log_module.Recovery.open(allocator, io, store.directory, store.name, identity);
+        // Commits the store lost show in the log it was cut after: the WAL, if recovery took a
+        // damaged commit for a torn tail. Found before anything is written.
+        const lost: ?[]const u8 = if (store.torn_tail) store.wal_name else null;
         const root = try space.getRoot() orelse made: {
+            // No keeper opened this store, so nothing was logged for it.
+            if (try recovery.logged()) return storage.Damage.found(store.damage, lost orelse store.name);
             var ids: [1]storage.PageId = undefined;
             try space.allocatePages(&ids);
             try writeControl(space, ids[0], .{});
@@ -238,14 +245,13 @@ pub const Keeper = struct {
             break :made ids[0];
         };
         const control = try readControl(space, root);
-        const identity = store.storeIdentity();
-        var recovery = try log_module.Recovery.open(allocator, io, store.directory, store.name, identity);
         // A store committed to since is another program's, as of one that knows no logs: what the log
         // holds is of a time that ended, and must not come over what that one wrote.
         // A clean stop commits once more after the log was emptied, which leaves nothing out.
         const continues = control.commit == @backingInt(store.lastCommit());
         const left_out = !continues and recovery.written;
         if (left_out) std.log.warn("event=log_left_out reason=store_committed_since commit={d} expected={d}", .{ @backingInt(store.lastCommit()), control.commit });
+        if (continues and control.segment != 0) recovery.from(control.segment, store.damage, lost);
         const recovered: Replayed = if (continues) try replay(allocator, &recovery, store, resources, control) else .{};
         const tick = @max(recovered.tick orelse 0, store.lastTick());
         const next: Control = .{
@@ -254,11 +260,14 @@ pub const Keeper = struct {
             .segment = @max(control.segment, recovery.last) + 1,
             .commit = nextCommit(store),
         };
+        // The segment is there, synced, before the control naming it is, as when the log rolls.
+        var log = try Log.create(allocator, io, store.directory, store.name, identity, next.run, next.segment, next.position, configuration.buffer_bytes);
+        errdefer log.deinit(allocator);
         try writeControl(space, root, next);
         try store.waitDurable(try store.commit(tick));
         // All it held is in the store now, synced, so a run begins with none before it.
         recovery.last = 0;
-        try recovery.discardAfter();
+        try recovery.discardAfter(next.segment);
         self.* = .{
             .allocator = allocator,
             .io = io,
@@ -268,7 +277,7 @@ pub const Keeper = struct {
             .space = space,
             .root = root,
             .left_out = left_out,
-            .log = try Log.create(allocator, io, store.directory, store.name, identity, next.run, next.segment, next.position, configuration.buffer_bytes),
+            .log = log,
             .journal = .{ .context = self, .owned = owned, .commit = journalCommit, .wait = journalWait, .state = journalState },
             .ring = try allocator.alignedAlloc(u8, .@"8", configuration.ring_bytes),
             .tick = .init(tick),

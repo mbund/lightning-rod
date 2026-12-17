@@ -216,6 +216,10 @@ pub const Recovery = struct {
     found: bool = false,
     /// Anything was written into some segment past its header.
     written: bool = false,
+    /// The next segment is the one a store's control names, and must be there, sound.
+    named: bool = false,
+    damage: ?*storage.Damage = null,
+    lost: ?[]const u8 = null,
 
     /// Segments there are, by number, and any file that looks like one.
     pub fn open(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, name: []const u8, identity: [16]u8) !Recovery {
@@ -232,6 +236,38 @@ pub const Recovery = struct {
         return .{ .io = io, .directory = directory, .name = name, .identity = identity, .allocator = allocator, .next = least orelse 0, .found = least != null, .written = written };
     }
 
+    /// Reading begins at the segment a store's control names: what is before it is in the store.
+    /// Its header was synced before the control naming it was. Missing, the store lost the commits
+    /// the log was cut after, and `lost` names the store's file whose tail it took for torn, if
+    /// any. Unsound, the segment itself was damaged. Either way nothing may be replayed.
+    pub fn from(self: *Recovery, number: u64, damage: ?*storage.Damage, lost: ?[]const u8) void {
+        assert(number != 0);
+        self.next = number;
+        self.found = true;
+        self.named = true;
+        self.damage = damage;
+        self.lost = lost;
+    }
+
+    /// Some sound segment of this world begins past the start of the log or holds more than its
+    /// header: a keeper ran. Every segment begun before one first opened the store is its header
+    /// alone, at zero.
+    pub fn logged(self: *const Recovery) !bool {
+        var iterator = self.directory.iterate();
+        while (try iterator.next(self.io)) |entry| {
+            const number = numberOf(entry.name, self.name) orelse continue;
+            const file = try self.directory.openFile(self.io, entry.name, .{});
+            defer file.close(self.io);
+            var header: [header_bytes]u8 = undefined;
+            if (try file.readPositionalAll(self.io, &header, 0) != header.len) continue;
+            const sound = std.mem.eql(u8, header[0..8], magic) and std.mem.eql(u8, header[8..24], &self.identity) and
+                std.mem.readInt(u64, header[56..64], .little) == std.hash.Wyhash.hash(0, header[0..56]) and
+                std.mem.readInt(u64, header[32..40], .little) == number;
+            if (sound and (std.mem.readInt(u64, header[40..48], .little) != 0 or (try file.stat(self.io)).size > header_bytes)) return true;
+        }
+        return false;
+    }
+
     fn numberOf(file: []const u8, name: []const u8) ?u64 {
         if (!std.mem.startsWith(u8, file, name)) return null;
         const rest = file[name.len..];
@@ -246,13 +282,16 @@ pub const Recovery = struct {
     pub fn segment(self: *Recovery) !?Segment {
         if (!self.found) return null;
         var buffer: [Log.name_max]u8 = undefined;
-        const file = self.directory.openFile(self.io, Log.segmentName(&buffer, self.name, self.next), .{}) catch |err| switch (err) {
-            error.FileNotFound => return null,
+        const file_name = Log.segmentName(&buffer, self.name, self.next);
+        const named = self.named;
+        self.named = false;
+        const file = self.directory.openFile(self.io, file_name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return if (named) storage.Damage.found(self.damage, self.lost orelse file_name) else null,
             else => return err,
         };
         defer file.close(self.io);
         const size: usize = @intCast((try file.stat(self.io)).size);
-        if (size < header_bytes) return null;
+        if (size < header_bytes) return if (named) storage.Damage.found(self.damage, file_name) else null;
         const bytes = try self.allocator.alloc(u8, size);
         errdefer self.allocator.free(bytes);
         if (try file.readPositionalAll(self.io, bytes, 0) != size) return error.Corrupt;
@@ -264,6 +303,7 @@ pub const Recovery = struct {
         // One that does not go on from the one before was begun after a crash lost what is
         // between, or is another world's: nothing from it on is part of this.
         if (!sound or (self.expected != null and self.expected.? != start)) {
+            if (named) return storage.Damage.found(self.damage, file_name);
             self.allocator.free(bytes);
             return null;
         }
@@ -299,12 +339,13 @@ pub const Recovery = struct {
     }
 
     /// Every segment after the last sound one goes, so a run begun now is not followed by what
-    /// was lost.
-    pub fn discardAfter(self: *Recovery) !void {
+    /// was lost, all but the one kept.
+    pub fn discardAfter(self: *Recovery, kept: ?u64) !void {
         var iterator = self.directory.iterate();
         while (try iterator.next(self.io)) |entry| {
             const number = numberOf(entry.name, self.name) orelse continue;
             if (number <= self.last and self.last != 0) continue;
+            if (number == kept) continue;
             try self.directory.deleteFile(self.io, entry.name);
         }
     }
@@ -446,6 +487,6 @@ test "segments follow each other, and one a crash left behind follows nothing" {
     }
     try testing.expectEqual(@as(usize, 2), count);
     try testing.expectEqual(@as(u64, 2), recovery.last);
-    try recovery.discardAfter();
+    try recovery.discardAfter(null);
     try testing.expectError(error.FileNotFound, temporary.dir.openFile(io, "w.log.000000000003", .{}));
 }
