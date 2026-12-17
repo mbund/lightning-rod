@@ -217,9 +217,10 @@ pub const SimulatedDisk = struct {
             };
             if (!keep) continue;
             const stop = if (mode == .torn or mode == .torn_inverse) offset + (end - offset) / 2 else end;
-            const from = @min(stop, working_len);
+            // A kept sector past the working length is zeros from its own offset, never before it.
+            const from = @max(offset, @min(stop, working_len));
             if (from > offset) @memcpy(bytes.items[offset..from], node.working.items[offset..from]);
-            if (stop > from) @memset(bytes.items[from..stop], 0);
+            @memset(bytes.items[from..stop], 0);
         }
         return bytes;
     }
@@ -1013,6 +1014,34 @@ test "torn and alternating crashes keep sectors of what was written since the sy
     var persist = try disk.image(testing.allocator, .{ .mode = .persist });
     defer persist.deinit();
     try expect.sectors(&persist, &.{ 2, 2, 2, 2 });
+}
+
+test "a torn crash of a truncation keeps the durable bytes of every sector it does not keep" {
+    var disk = try SimulatedDisk.init(testing.allocator);
+    defer disk.deinit();
+    var vtable: std.Io.VTable = undefined;
+    const io = testIo(&disk, &vtable);
+    const file = try Dir.cwd().createFile(io, "f", .{});
+    try (File{ .handle = std.posix.AT.FDCWD, .flags = .{ .nonblocking = false } }).sync(io);
+    try file.writePositionalAll(io, &@as([2048]u8, @splat(1)), 0);
+    try file.sync(io);
+    try file.setLength(io, 0);
+    file.close(io);
+    var torn = try disk.image(testing.allocator, .{ .mode = .torn });
+    defer torn.deinit();
+    var torn_vtable: std.Io.VTable = undefined;
+    const after = testIo(&torn, &torn_vtable);
+    const opened = try Dir.cwd().openFile(after, "f", .{});
+    defer opened.close(after);
+    var bytes: [2048]u8 = undefined;
+    try testing.expectEqual(bytes.len, try opened.readPositionalAll(after, &bytes, 0));
+    // The file's node is 1: its odd sectors are kept, torn, their first halves cut to zeros. The
+    // even sectors are not kept and hold what was durable.
+    for (0..4) |sector| {
+        const kept = sector % 2 == 1;
+        try testing.expectEqual(@as(u8, if (kept) 0 else 1), bytes[sector * 512 + 1]);
+        try testing.expectEqual(@as(u8, 1), bytes[sector * 512 + 300]);
+    }
 }
 
 test "a cut fails its operation and every one after it" {
