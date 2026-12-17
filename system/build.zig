@@ -25,4 +25,14 @@ pub fn build(b: *std.Build) void {
         run.expectStdErrEqual(case.message);
         step.dependOn(&run.step);
     }
+    // A read past what reserved room holds, and a page given back that was never taken, stop the
+    // process.
+    const reserved_guard = b.addExecutable(.{ .name = "reserved-guard", .root_module = b.createModule(.{ .root_source_file = b.path("src/reserved_guard.zig"), .target = target, .optimize = optimize }) });
+    for ([_][]const u8{ "past_high", "past_room", "set_past_room", "give_never_taken" }) |operation| {
+        const run = b.addRunArtifact(reserved_guard);
+        run.addArg(operation);
+        run.expectExitCode(86);
+        run.expectStdErrEqual("reached unreachable code\n");
+        step.dependOn(&run.step);
+    }
 }

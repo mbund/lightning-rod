@@ -3,6 +3,8 @@ pub const Memory = @import("memory.zig").Memory;
 pub const work = @import("work.zig");
 pub const BatchIndex = @import("batch_index.zig").BatchIndex;
 pub const IndexSet = @import("index_set.zig").IndexSet;
+/// Room a bound sizes, written only up to a high-water mark as it is used.
+pub const Reserved = @import("reserved.zig").Reserved;
 pub const bit_sets = @import("bit_sets.zig");
 pub const Pages = @import("pages.zig").Pages;
 pub const Sorted = @import("sorted.zig").Sorted;
@@ -33,6 +35,7 @@ test {
     _ = @import("simulated_disk_test.zig");
     _ = @import("model.zig");
     _ = @import("index_set.zig");
+    _ = @import("reserved.zig");
     _ = @import("bit_sets.zig");
     _ = @import("file_io.zig");
 }

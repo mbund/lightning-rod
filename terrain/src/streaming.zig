@@ -2051,7 +2051,7 @@ pub const Streaming = struct {
         count = stored;
         const last_owner = pending[count - 1].owner;
         assert(self.background_players.contains(last_owner));
-        self.next_player = (self.background_players.positions[last_owner] + 1) % self.background_players.count;
+        self.next_player = (self.background_players.placeOf(last_owner) + 1) % self.background_players.count;
 
         var publications: [batch_max]sessions.Service.Publication = undefined;
         var accepted: [batch_max]usize = undefined;
@@ -2255,7 +2255,7 @@ pub const Streaming = struct {
             publications[encoded_count] = .{ .packet = packet, .length = encoded.len, .recipients = targets[0..recipients] };
             encoded_count += 1;
             if (service.backgroundEpoch() != self.epoch) {
-                self.next_player = self.background_players.positions[item.owner];
+                self.next_player = self.background_players.placeOf(item.owner);
                 break;
             }
         }
@@ -2280,13 +2280,13 @@ pub const Streaming = struct {
         for (encoded_indices[0..encoded_count], publications[0..encoded_count], accepted[0..encoded_count]) |item_index, publication, admitted| {
             const item = &pending[item_index];
             if (admitted != 0 and self.occupied_players.contains(item.owner)) {
-                const position = self.occupied_players.positions[item.owner];
+                const position = self.occupied_players.placeOf(item.owner);
                 assert(position < self.occupied_players.count and self.occupied_players.indices[position] == item.owner);
                 self.next_occupied_player = (position + 1) % self.occupied_players.count;
             }
             if (admitted != 0) {
                 assert(self.background_players.contains(item.owner));
-                self.next_player = (self.background_players.positions[item.owner] + 1) % self.background_players.count;
+                self.next_player = (self.background_players.placeOf(item.owner) + 1) % self.background_players.count;
             }
             for (publication.recipients[0..admitted]) |handle| {
                 assert(self.streams[handle.index].delivered != 0 or std.meta.eql(item.at, self.streams[handle.index].center));

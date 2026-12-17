@@ -486,7 +486,7 @@ pub const Models = struct {
     /// The entity in a slot is let go.
     pub fn forget(self: *Models, slot: u32) void {
         if (slot < self.held.len) self.held.at(slot).* = .{};
-        if (slot < self.owing.positions.len) self.owing.remove(slot);
+        if (slot < self.owing.capacity()) self.owing.remove(slot);
     }
 };
 

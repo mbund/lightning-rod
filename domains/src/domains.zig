@@ -76,7 +76,7 @@ pub const Domains = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: Configuration, deps: Dependencies) !*Domains {
         // The domains follow the players indexed as there: without an index they would see none.
-        assert(deps.players.connected.positions.len == deps.players.records.len);
+        assert(deps.players.connected.capacity() == deps.players.records.len);
         const self = try allocator.create(Domains);
         const players = deps.players.config;
         const sources = deps.players.records.len;

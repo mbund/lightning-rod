@@ -7,6 +7,7 @@
 const std = @import("std");
 
 const assert = std.debug.assert;
+const Reserved = @import("reserved.zig").Reserved;
 
 /// What every byte holds until a table writes it, so a read of memory never written stands out.
 pub const poison: u8 = 0xaa;
@@ -21,8 +22,12 @@ pub fn Pages(comptime bytes_in_page: usize) type {
 
         pub const Pool = struct {
             memory: []align(page_bytes) u8,
-            free: []u32,
-            free_count: usize,
+            /// Pages given back, a stack valid below `freed_count` and taken before any never
+            /// used. Its room is reserved, not written.
+            freed: []u32,
+            freed_count: usize = 0,
+            /// Pages below it were taken at some time, those from it on never were.
+            next_unused: usize = 0,
             /// Page tables handed out, each begun a cache line further than the last.
             tables: usize = 0,
 
@@ -33,43 +38,45 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 // twice, and again on free.
                 const memory: []align(page_bytes) u8 = @alignCast((allocator.rawAlloc(count * page_bytes, .fromByteUnits(page_bytes), @returnAddress()) orelse return error.OutOfMemory)[0 .. count * page_bytes]);
                 errdefer allocator.rawFree(memory, .fromByteUnits(page_bytes), @returnAddress());
-                const self: Pool = .{
-                    .memory = memory,
-                    .free = try allocator.alloc(u32, count),
-                    .free_count = count,
-                };
+                var freed: Reserved(u32) = try .init(allocator, count);
+                const self: Pool = .{ .memory = memory, .freed = freed.first(count) };
                 // Touched throughout: the memory is the process's from now on, and not the system's to
                 // find later.
                 @memset(self.memory, poison);
-                // Taken from the back, the lowest first.
-                for (self.free, 0..) |*page, at| page.* = @intCast(count - 1 - at);
                 return self;
             }
 
             pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
                 allocator.rawFree(self.memory, .fromByteUnits(page_bytes), @returnAddress());
-                allocator.free(self.free);
+                var freed: Reserved(u32) = .{ .room = self.freed };
+                freed.deinit(allocator);
                 self.* = undefined;
             }
 
             pub fn pageCount(self: *const Pool) usize {
-                return self.free.len;
+                return self.freed.len;
             }
 
             pub fn freeCount(self: *const Pool) usize {
-                return self.free_count;
+                return self.freed_count + (self.freed.len - self.next_unused);
             }
 
+            /// The last given back, else the lowest never used.
             pub fn take(self: *Pool) error{MemoryExhausted}!u32 {
-                if (self.free_count == 0) return error.MemoryExhausted;
-                self.free_count -= 1;
-                return self.free[self.free_count];
+                assert(self.freed_count <= self.next_unused and self.next_unused <= self.freed.len);
+                if (self.freed_count > 0) {
+                    self.freed_count -= 1;
+                    return self.freed[self.freed_count];
+                }
+                if (self.next_unused == self.freed.len) return error.MemoryExhausted;
+                self.next_unused += 1;
+                return @intCast(self.next_unused - 1);
             }
 
             pub fn give(self: *Pool, page: u32) void {
-                assert(page < self.free.len and self.free_count < self.free.len);
-                self.free[self.free_count] = page;
-                self.free_count += 1;
+                assert(page < self.next_unused and self.freed_count < self.next_unused);
+                self.freed[self.freed_count] = page;
+                self.freed_count += 1;
             }
 
             pub fn bytes(self: *const Pool, page: u32) Page {
@@ -247,4 +254,26 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             }
         };
     };
+}
+
+test "a pool hands out its lowest pages first, those given back before them, and then runs out" {
+    const Small = Pages(4096);
+    var pool: Small.Pool = try .init(std.testing.allocator, 4 * Small.page_bytes);
+    defer pool.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 4), pool.freeCount());
+    try std.testing.expectEqual(@as(u32, 0), try pool.take());
+    try std.testing.expectEqual(@as(u32, 1), try pool.take());
+    try std.testing.expectEqual(@as(u32, 2), try pool.take());
+    pool.give(0);
+    pool.give(2);
+    try std.testing.expectEqual(@as(usize, 3), pool.freeCount());
+    try std.testing.expectEqual(@as(u32, 2), try pool.take());
+    try std.testing.expectEqual(@as(u32, 0), try pool.take());
+    try std.testing.expectEqual(@as(u32, 3), try pool.take());
+    try std.testing.expectEqual(@as(usize, 0), pool.freeCount());
+    try std.testing.expectError(error.MemoryExhausted, pool.take());
+    pool.give(1);
+    try std.testing.expectEqual(@as(u32, 1), try pool.take());
+    try std.testing.expectError(error.MemoryExhausted, pool.take());
+    try std.testing.expectEqual(poison, pool.bytes(3)[100]);
 }

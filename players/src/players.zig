@@ -110,7 +110,7 @@ pub const Players = struct {
     presence_observers: [presence_observers_max]PresenceObserver = undefined,
     presence_observer_count: usize = 0,
     ticks: u64 = 0,
-    connected: IndexSet = .{ .indices = &.{}, .positions = &.{} },
+    connected: IndexSet = .empty,
     /// Players are entities of the space, as vanilla's level holds its players: the one index of
     /// where they are, which every query of who is near reads. Its own, in tests made without one.
     entities: ?*entities.Entities = null,
@@ -944,7 +944,7 @@ pub const Players = struct {
     }
 
     fn track(self: *Players, index: usize) void {
-        std.debug.assert(self.connected.positions.len == self.records.len);
+        std.debug.assert(self.connected.capacity() == self.records.len);
         if (self.records[index].inWorld()) {
             self.connected.insert(index);
         } else self.connected.remove(index);

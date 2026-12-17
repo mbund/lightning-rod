@@ -22,7 +22,7 @@ pub fn Grid(comptime cell_width: i32) type {
         // Different spatial cells can share a hash bucket. Queries match the exact cell before yielding.
         heads: []usize = &.{},
         nodes: []Node = &.{},
-        active: IndexSet = .{ .indices = &.{}, .positions = &.{} },
+        active: IndexSet = .empty,
         revision: u64 = 0,
 
         pub fn init(allocator: std.mem.Allocator, capacity: usize) !Self {
