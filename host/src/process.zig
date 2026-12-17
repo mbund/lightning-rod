@@ -160,6 +160,9 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
         pub fn deinit(self: *Self) void {
             if (self.exporter) |*value| value.deinit(self.export_allocator, self.io, &self.simulation.metrics) catch |err| std.debug.panic("metrics shutdown: {t}", .{err});
             if (self.simulation.state != .closed) timing.closeSimulation(self.simulation, self.io) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
+            // The keeper is the last to write: the stop's commit went through it, and it settles
+            // what it holds into the store, so a damaged last commit is found by the log it cut.
+            if (self.keeper) |keeper| keeper.stop();
             self.simulation.deinit(self.simulation_allocator);
             self.allocator.free(self.descriptors);
             self.network.deinit();

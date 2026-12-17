@@ -64,8 +64,8 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             var maintenance: storage.Maintenance = .{ .store = process.store };
             try maintenance.start();
             defer maintenance.stop();
+            // The process stops it after the simulation's last commit, which goes through it.
             if (process.keeper) |keeper| try keeper.start();
-            defer if (process.keeper) |keeper| keeper.stop();
             var background: ThreadedTerrain = .{
                 .terrain = .{ .chunks = simulation.get(Chunks), .streaming = simulation.get(Streaming), .blocks = simulation.get(BlockSynchronization), .io = init.io },
                 .io = init.io,

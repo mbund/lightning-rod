@@ -144,7 +144,8 @@ test "a damaged world file stops the server, named, with nothing written, and a 
     try std.testing.expect(header_bytes + frames * frame_bytes == wal.len);
     // A clean stop leaves the world in the WAL: the database holds its header page alone.
     try std.testing.expectEqual(@as(usize, 4096), stopped.find("world").?.len);
-    // The keeper's last commit, which named the log segment a stop leaves, then the stop's own.
+    // The keeper's commit as it started, then its last as it stopped, which named the log segment
+    // a stop leaves: the keeper is the last to write.
     var markers: [2]u64 = @splat(0);
     var commits: usize = 0;
     for (0..frames) |index| {
@@ -163,6 +164,9 @@ test "a damaged world file stops the server, named, with nothing written, and a 
     // The marker of the keeper's last commit: the store goes back to a commit whose log segment
     // was cut after it.
     try expectRefused(allocator, deterministic.disk, "world.wal", markers[0] + 64 + 100, "world.wal");
+    // The marker of the last commit, the keeper's as it stopped: the store goes back to the commit
+    // before, whose log segment the stop cut.
+    try expectRefused(allocator, deterministic.disk, "world.wal", markers[1] + 64 + 100, "world.wal");
 
     // The cache is derived: damaged, it is replaced and the server starts.
     {

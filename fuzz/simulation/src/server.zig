@@ -246,14 +246,25 @@ pub const Server = struct {
     }
 
     /// Terrain first, which reads through the keeper. Crashed, the keeper leaves the files as a
-    /// crash would, committing nothing more.
+    /// crash would, committing nothing more. Stopping, the keeper runs on until `stopKeeper`.
     pub fn stopThreads(self: *Server, crashed: bool) void {
         if (streamed == &self.terrain) {
             streamed = null;
             self.terrain.stop();
         }
         if (self.generation) |worker| worker.stop();
-        if (crashed) self.keeper.abandon() else self.keeper.stop();
+        if (crashed) {
+            self.keeper.abandon();
+            self.maintenance.stop();
+        }
+    }
+
+    /// The keeper last, after the simulation's stop commit went through it. The store's last commit
+    /// is then the keeper's, and recovery to an earlier one finds the log segment it named was cut.
+    pub fn stopKeeper(self: *Server) void {
+        std.debug.assert(self.simulation.state == .closed);
+        self.keeper.stop();
+        self.keeper.check() catch |err| std.debug.panic("keeper stop failed: {t}", .{err});
         self.maintenance.stop();
     }
 
@@ -272,6 +283,7 @@ pub const Server = struct {
     pub fn close(self: *Server) void {
         self.stopThreads(false);
         self.simulation.close(deadline(self.io)) catch @panic("benchmark shutdown failed");
+        self.stopKeeper();
         self.release();
     }
 

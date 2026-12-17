@@ -881,12 +881,14 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
         }
     }
     checked.settles = server.keeper.counters.settles.value();
-    // Power cut as it stops too: the keeper settling what it holds, then the stop's commit of the
-    // last tick, what lies still anchored at it. None once the keeper and the store are let go.
+    // Power cut as it stops too: the stop's commit of the last tick, what lies still anchored at
+    // it, through the log, then the keeper settling what it holds into the store, the last to
+    // write. None once the keeper and the store are let go.
     cuts.stopping = true;
     open = false;
     server.stopThreads(false);
     server.simulation.close(server_module.deadline(server.io)) catch @panic("fuzz shutdown failed");
+    server.stopKeeper();
     cuts.take(deterministic.disk, null);
     cuts.server = null;
     deterministic.disk.hook = null;
