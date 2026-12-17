@@ -10,6 +10,7 @@
 //! a digest of it, never its bytes, which follow from the store and the simulation's own edits.
 
 const std = @import("std");
+const system = @import("storage").system;
 
 const assert = std.debug.assert;
 
@@ -116,11 +117,16 @@ pub const Inputs = struct {
     /// room whether kept or not, since a replay loads them from a record made elsewhere.
     pub fn allocate(self: *Inputs, allocator: std.mem.Allocator, io: std.Io) !void {
         self.io = io;
-        self.arrivals = try allocator.alloc(Arrival, self.arrivals_max);
-        self.freeing = try allocator.alloc(u32, self.releases_max);
-        self.next = try allocator.alloc(u32, self.releases_max);
-        self.session = try allocator.alloc(u8, self.session_max);
-        if (self.keep) self.bytes = try allocator.alloc(u8, header_bytes + self.arrivals_max * arrival_bytes + self.releases_max * 4 + self.session_max);
+        // Each is valid below its count, so its room is reserved and never written whole.
+        self.arrivals = try room(Arrival, allocator, self.arrivals_max);
+        self.freeing = try room(u32, allocator, self.releases_max);
+        self.next = try room(u32, allocator, self.releases_max);
+        self.session = try room(u8, allocator, self.session_max);
+        if (self.keep) self.bytes = try room(u8, allocator, header_bytes + self.arrivals_max * arrival_bytes + self.releases_max * 4 + self.session_max);
+    }
+
+    fn room(comptime T: type, allocator: std.mem.Allocator, count: usize) ![]T {
+        return (try system.Reserved(T).init(allocator, count)).first(count);
     }
 
     /// A tick run live begins: what was released last tick is free from now on.

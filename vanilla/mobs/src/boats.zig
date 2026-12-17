@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
+const Reserved = lightning_rod.system.Reserved;
 const game_data = @import("game_data");
 const entities = @import("entities");
 const records = @import("records");
@@ -255,8 +256,9 @@ pub const Boats = struct {
     now: u64 = 0,
     /// By player slot, the tick before which it may not board, as Entity.boardingCooldown.
     boarding: []u64,
-    /// By slot, the tick before which a mob may not board, the mobs riding, and what each rides.
-    mob_boarding: []u64,
+    /// By slot, the tick before which a mob may not board: known up to the highest slot that
+    /// alighted, none past it waits.
+    mob_boarding: Reserved(u64),
     /// The boat ticking, for the world's answers to its tick.
     ticking: ?Ticking = null,
     /// How the boat ticking moves: by itself, or by its rider, until an eject frees it.
@@ -288,17 +290,16 @@ pub const Boats = struct {
             .kinds = kinds,
             .boats = try .init(allocator, &deps.entities.pool, &deps.entities.directory, kinds),
             .places = &deps.entities.places,
-            .scratch = try allocator.alloc(entities.Id, bound),
+            .scratch = (try Reserved(entities.Id).init(allocator, bound)).first(bound),
             .seeds = .init(config.seed),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
-            .retired = try allocator.alloc(entities.Id, bound),
+            .retired = (try Reserved(entities.Id).init(allocator, bound)).first(bound),
             .boarding = try allocator.alloc(u64, deps.players.records.len),
-            .mob_boarding = try allocator.alloc(u64, bound),
+            .mob_boarding = try .init(allocator, bound),
         };
         try deps.digests.register(.init(Boats, self, id, Boats.digest));
         try deps.generators.keep(id ++ ".seeds", .xoshiro(&self.seeds));
         @memset(self.boarding, 0);
-        @memset(self.mob_boarding, 0);
         // EntityType's clientTrackingRange of 10 chunks.
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
@@ -826,7 +827,8 @@ pub const Boats = struct {
     /// AbstractBoat.tick taking a small living thing aboard, as Entity.startRiding does for it.
     fn mountMob(self: *Boats, slot: u32, mob: u32) !void {
         // Entity.canRide: not just off a vehicle; mobs never sneak.
-        if (self.now < self.mob_boarding[mob]) return;
+        assert(mob < self.deps.entities.directory.high());
+        if (mob < self.mob_boarding.high and self.now < self.mob_boarding.at(mob).*) return;
         if (!self.roomFor(slot)) return;
         _ = self.board(slot, .{ .mob = .{ .slot = mob, .id = self.deps.entities.directory.entry(mob).id } });
         self.deps.entities.ride(mob, slot);
@@ -1051,7 +1053,8 @@ pub const Boats = struct {
             },
             .mob => |carried| {
                 self.deps.entities.alight(carried.slot);
-                self.mob_boarding[carried.slot] = self.now + 60;
+                self.mob_boarding.fillTo(carried.slot + 1, 0) catch unreachable;
+                self.mob_boarding.at(carried.slot).* = self.now + 60;
                 const mob = try self.deps.mobs.inSlot(carried.slot);
                 const width = living.width(self.deps.mobs, mob);
                 const position = try self.dismountLocation(slot, mob.motion.position, mob.motion.yaw, width, &.{living.height(self.deps.mobs, mob)});

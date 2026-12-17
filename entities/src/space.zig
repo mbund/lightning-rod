@@ -16,6 +16,7 @@ const std = @import("std");
 const pool_module = @import("pool.zig");
 const directory_module = @import("directory.zig");
 const extras = @import("extras.zig");
+const Reserved = @import("storage").system.Reserved;
 
 const assert = std.debug.assert;
 const Array = pool_module.Array;
@@ -380,11 +381,12 @@ pub const Space = struct {
     unstored: Kinds = .{},
     /// Whether a change could not be logged: whoever takes the log then looks over everything.
     log_overflowed: bool = false,
-    /// The log's tick each slot was last noted in, so it is noted once.
-    noted: []u32,
+    /// The log's tick each slot was last noted in, so it is noted once. Known up to the highest
+    /// slot placed, as is `spot_of`.
+    noted: Reserved(u32),
     log_epoch: u32 = 1,
     /// Each slot's spot while its run has cells, none otherwise.
-    spot_of: []u32,
+    spot_of: Reserved(u32),
     /// The spots of the entities of runs with cells, those runs' cells, and the runs, listed for
     /// the sweep that lets go of cells no lookup read.
     spots: extras.Records(Spot),
@@ -420,8 +422,8 @@ pub const Space = struct {
             .runs = try .init(allocator, pool),
             .blocks = try .init(allocator, pool),
             .log = try .init(allocator, pool),
-            .noted = try allocator.alloc(u32, directory.capacity()),
-            .spot_of = try allocator.alloc(u32, directory.capacity()),
+            .noted = try .init(allocator, directory.capacity()),
+            .spot_of = try .init(allocator, directory.capacity()),
             .spots = try .init(allocator, pool),
             .cell_heads = try .init(allocator, pool),
             .celled = try .init(allocator, pool),
@@ -429,8 +431,6 @@ pub const Space = struct {
             .found = undefined,
         };
         for (&self.found) |*list| list.* = try .init(allocator, pool);
-        @memset(self.noted, 0);
-        @memset(self.spot_of, none);
         return self;
     }
 
@@ -476,18 +476,18 @@ pub const Space = struct {
             .half_width = block.half_width[row],
             .height = block.height[row],
         }) catch return self.dropCells(run_index);
-        self.spot_of[slot] = spot;
+        self.spot_of.at(slot).* = spot;
         run.max_half = @max(run.max_half, block.half_width[row]);
         self.join(run, spot, cellIn(block.position(row)));
     }
 
     /// A slot leaves its spot, as it leaves its run.
     fn cellUnlink(self: *Space, run: *const Run, slot: u32) void {
-        const spot = self.spot_of[slot];
+        const spot = self.spot_of.at(slot).*;
         if (spot == none) return;
         self.leave(run, spot, cellIn(self.spots.at(spot).position()));
         self.spots.remove(spot);
-        self.spot_of[slot] = none;
+        self.spot_of.at(slot).* = none;
     }
 
     /// A crowded run a lookup reads makes its cells from its blocks. Without room for them,
@@ -522,10 +522,10 @@ pub const Space = struct {
         while (at != none) {
             const block = self.blocks.at(at);
             for (block.slot[0..block.count]) |slot| {
-                const spot = self.spot_of[slot];
+                const spot = self.spot_of.at(slot).*;
                 if (spot == none) continue;
                 self.spots.remove(spot);
-                self.spot_of[slot] = none;
+                self.spot_of.at(slot).* = none;
             }
             at = block.next;
         }
@@ -1104,6 +1104,9 @@ pub const Space = struct {
     /// An entity comes into the world: last of its section.
     pub fn insert(self: *Space, entity: Id, world: u32, position: [3]f64, shape: Shape) !void {
         const slot = self.directory.slotOf(entity) orelse return error.NotInMemory;
+        // Below the directory's capacity, which is the room of each.
+        self.noted.fillTo(slot + 1, 0) catch unreachable;
+        self.spot_of.fillTo(slot + 1, none) catch unreachable;
         const at = try self.reserve(slot);
         errdefer self.unreserve(slot, at);
         try self.putPlace(entity, world, position, shape);
@@ -1164,9 +1167,9 @@ pub const Space = struct {
     /// never made unlogged.
     /// Once a tick for a slot: whoever takes the log looks at the slot as it then is.
     fn reserve(self: *Space, slot: u32) !?usize {
-        if (!self.logging or self.noted[slot] == self.log_epoch) return null;
+        if (!self.logging or self.noted.at(slot).* == self.log_epoch) return null;
         const at = try self.log.grow();
-        self.noted[slot] = self.log_epoch;
+        self.noted.at(slot).* = self.log_epoch;
         return at;
     }
 
@@ -1174,7 +1177,7 @@ pub const Space = struct {
         if (at) |index| {
             assert(index + 1 == self.log.len);
             self.log.pop();
-            self.noted[slot] = 0;
+            self.noted.at(slot).* = 0;
         }
     }
 
@@ -1200,7 +1203,7 @@ pub const Space = struct {
         self.log.reset();
         self.log_epoch +%= 1;
         if (self.log_epoch == 0) {
-            @memset(self.noted, 0);
+            @memset(self.noted.valid(), 0);
             self.log_epoch = 1;
         }
         self.log_overflowed = false;
@@ -1291,7 +1294,7 @@ pub const Space = struct {
             block.y[row] = position[1];
             block.z[row] = position[2];
             // Its spot moves with it, into another cell's list if it came into another cell.
-            const spot = self.spot_of[slot];
+            const spot = self.spot_of.at(slot).*;
             if (spot != none) {
                 const moved = self.spots.at(spot);
                 const from = cellIn(moved.position());
@@ -1336,7 +1339,7 @@ pub const Space = struct {
         block.half_width[entry.space_row] = shape.half_width;
         block.height[entry.space_row] = shape.height;
         const run = self.runs.at(block.run);
-        const spot = self.spot_of[block.slot[entry.space_row]];
+        const spot = self.spot_of.at(block.slot[entry.space_row]).*;
         if (spot != none) {
             self.spots.at(spot).half_width = shape.half_width;
             self.spots.at(spot).height = shape.height;

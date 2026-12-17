@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
+const Reserved = lightning_rod.system.Reserved;
 const IndexSet = @import("lightning_rod").system.IndexSet;
 const builtin = @import("builtin");
 const chunks = @import("chunks");
@@ -375,9 +376,9 @@ pub const Projectiles = struct {
             .index = try store.Index.init(allocator, &deps.entities.pool),
             .tick_order = &deps.entities.places.order,
             .kinds = .{},
-            .dirty = try allocator.alloc(u64, bound),
-            .gone = try allocator.alloc(Gone, bound),
-            .id_scratch = try allocator.alloc(u64, bound),
+            .dirty = (try Reserved(u64).init(allocator, bound)).first(bound),
+            .gone = (try Reserved(Gone).init(allocator, bound)).first(bound),
+            .id_scratch = (try Reserved(u64).init(allocator, bound)).first(bound),
             .restart_columns = try allocator.alloc(entities.Column, deps.domains.view.capacity()),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
             .record_bytes = record_bytes,
