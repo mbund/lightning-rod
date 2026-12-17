@@ -30,6 +30,7 @@ test {
     _ = @import("buddy_allocator.zig");
     _ = @import("deterministic_io.zig");
     _ = @import("simulated_disk.zig");
+    _ = @import("simulated_disk_test.zig");
     _ = @import("model.zig");
     _ = @import("index_set.zig");
     _ = @import("bit_sets.zig");
