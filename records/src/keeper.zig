@@ -232,6 +232,7 @@ pub const Keeper = struct {
         const space = try store.openSpace(space_name);
         const identity = store.storeIdentity();
         var recovery = try log_module.Recovery.open(allocator, io, store.directory, store.name, identity);
+        recovery.damage = store.damage;
         // Commits the store lost show in the log it was cut after: the WAL, if recovery took a
         // damaged commit for a torn tail. Found before anything is written.
         const lost: ?[]const u8 = if (store.torn_tail) store.wal_name else null;
@@ -1025,7 +1026,7 @@ pub const Keeper = struct {
 
     /// Everything in the store is durable, and the log holds nothing. With the keeper not running.
     fn settleNow(self: *Keeper) !void {
-        assert(self.thread == null and !self.sync_active);
+        assert(self.thread == null and !self.sync_active and self.synced.load(.monotonic) == self.logged);
         try self.log.flush();
         try self.log.roll();
         self.defined = .empty;

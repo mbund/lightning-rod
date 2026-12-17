@@ -102,13 +102,39 @@ fn flip(io: std.Io, file: []const u8, offset: u64) !void {
     try opened.writePositionalAll(io, &byte, offset);
 }
 
+/// After a log segment, the one a roll begins: of the same run, numbered next, beginning where it
+/// ends, its header alone as a roll leaves it until the next commit.
+fn follow(io: std.Io, segment: []const u8) !void {
+    const prefix = "world.log.";
+    const number = try std.fmt.parseInt(u64, segment[prefix.len..], 10);
+    const dir = try std.Io.Dir.cwd().openDir(io, directory, .{});
+    defer dir.close(io);
+    var header: [header_bytes]u8 = undefined;
+    const size = size: {
+        const file = try dir.openFile(io, segment, .{});
+        defer file.close(io);
+        try std.testing.expectEqual(@as(usize, header_bytes), try file.readPositionalAll(io, &header, 0));
+        break :size (try file.stat(io)).size;
+    };
+    const start = std.mem.readInt(u64, header[40..48], .little);
+    std.mem.writeInt(u64, header[32..40], number + 1, .little);
+    std.mem.writeInt(u64, header[40..48], start + size - header_bytes, .little);
+    std.mem.writeInt(u64, header[56..64], std.hash.Wyhash.hash(0, header[0..56]), .little);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try dir.createFile(io, try std.fmt.bufPrint(&buffer, "{s}{d:0>12}", .{ prefix, number + 1 }), .{});
+    defer file.close(io);
+    try file.writePositionalAll(io, &header, 0);
+}
+
 /// On a copy of the disk, its files as the stop left them, synced or not, as a restart without a
-/// power cut finds them, a byte of a file flipped: the server refuses to start, with the file
-/// named and every byte on the disk as it was after the flip.
-fn expectRefused(allocator: std.mem.Allocator, disk: *storage.system.SimulatedDisk, file: []const u8, offset: u64, blamed: []const u8) !void {
+/// power cut finds them, a byte of a file flipped, after a roll begun past the log segment
+/// `followed` if one is named: the server refuses to start, with the file named and every byte on
+/// the disk as it was after the flip.
+fn expectRefused(allocator: std.mem.Allocator, disk: *storage.system.SimulatedDisk, file: []const u8, offset: u64, blamed: []const u8, followed: ?[]const u8) !void {
     var copy: DeterministicIo = try .init(allocator, .{ .seed = 2, .disk = disk.image(.{ .mode = .persist }) });
     defer copy.deinit();
     const io = copy.io();
+    if (followed) |segment| try follow(io, segment);
     try flip(io, file, offset);
     var before = try Files.read(allocator, io);
     defer before.deinit(allocator);
@@ -157,16 +183,16 @@ test "a damaged world file stops the server, named, with nothing written, and a 
     try std.testing.expect(commits >= 3 and markers[0] > header_bytes);
 
     // The WAL's header, read first: its base commit, under its checksum.
-    try expectRefused(allocator, deterministic.disk, "world.wal", 24, "world.wal");
+    try expectRefused(allocator, deterministic.disk, "world.wal", 24, "world.wal", null);
     // A page in the WAL's first frame, read by recovery: what follows it looks torn, and the log
     // shows a keeper ran on what the store no longer holds.
-    try expectRefused(allocator, deterministic.disk, "world.wal", header_bytes + 64 + 100, "world.wal");
+    try expectRefused(allocator, deterministic.disk, "world.wal", header_bytes + 64 + 100, "world.wal", null);
     // The marker of the keeper's last commit: the store goes back to a commit whose log segment
     // was cut after it.
-    try expectRefused(allocator, deterministic.disk, "world.wal", markers[0] + 64 + 100, "world.wal");
+    try expectRefused(allocator, deterministic.disk, "world.wal", markers[0] + 64 + 100, "world.wal", null);
     // The marker of the last commit, the keeper's as it stopped: the store goes back to the commit
     // before, whose log segment the stop cut.
-    try expectRefused(allocator, deterministic.disk, "world.wal", markers[1] + 64 + 100, "world.wal");
+    try expectRefused(allocator, deterministic.disk, "world.wal", markers[1] + 64 + 100, "world.wal", null);
 
     // The cache is derived: damaged, it is replaced and the server starts.
     {
@@ -211,7 +237,10 @@ test "a damaged world file stops the server, named, with nothing written, and a 
         const segment = files.segment();
         try std.testing.expect(files.find(segment).?.len > header_bytes);
         // Its header, read before any replay.
-        try expectRefused(allocator, crashed.disk, segment, 40, segment);
+        try expectRefused(allocator, crashed.disk, segment, 40, segment, null);
+        // A commit in it, with a segment of its run after it: the log rolled, which syncs the
+        // segment whole before the next begins, so this is damage and not a tail a crash tore.
+        try expectRefused(allocator, crashed.disk, segment, header_bytes + 8 + 2, segment, segment);
     }
 
     // Folded into the database, the WAL left with its header alone, the world is read from the
@@ -232,7 +261,7 @@ test "a damaged world file stops the server, named, with nothing written, and a 
     try std.testing.expectEqual(@as(usize, header_bytes), folded.find("world.wal").?.len);
     try std.testing.expect(folded.find("world").?.len > (control + 1) * 4096 - 1);
     // The database's header page, the commit the WAL begins after.
-    try expectRefused(allocator, deterministic.disk, "world", 60, "world");
+    try expectRefused(allocator, deterministic.disk, "world", 60, "world", null);
     // The keeper's control page, the first page of a table opening reads.
-    try expectRefused(allocator, deterministic.disk, "world", control * 4096 + 64, "world");
+    try expectRefused(allocator, deterministic.disk, "world", control * 4096 + 64, "world", null);
 }

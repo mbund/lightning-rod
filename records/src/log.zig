@@ -115,9 +115,12 @@ pub const Log = struct {
         return self.start + self.written + self.buffered;
     }
 
-    /// The segment ends and the next begins. Between commits alone, with everything synced.
+    /// The segment ends, synced, and the next begins: a segment followed by one of its run is
+    /// whole on the disk, so damage in it is never taken for a tail a crash tore.
     pub fn roll(self: *Log) !void {
         try self.flush();
+        try self.file.sync(self.io);
+        self.counters.fsyncs.add(1);
         const start = self.end();
         self.file.close(self.io);
         self.segment += 1;
@@ -211,6 +214,8 @@ pub const Recovery = struct {
     expected: ?Position = null,
     /// The run of the last whole commit read, the last segment found, and where it ended.
     run: u64 = 0,
+    /// The run in the header of the last segment read, none before one is.
+    header_run: ?u64 = null,
     last: u64 = 0,
     end: Position = 0,
     found: bool = false,
@@ -260,10 +265,7 @@ pub const Recovery = struct {
             defer file.close(self.io);
             var header: [header_bytes]u8 = undefined;
             if (try file.readPositionalAll(self.io, &header, 0) != header.len) continue;
-            const sound = std.mem.eql(u8, header[0..8], magic) and std.mem.eql(u8, header[8..24], &self.identity) and
-                std.mem.readInt(u64, header[56..64], .little) == std.hash.Wyhash.hash(0, header[0..56]) and
-                std.mem.readInt(u64, header[32..40], .little) == number;
-            if (sound and (std.mem.readInt(u64, header[40..48], .little) != 0 or (try file.stat(self.io)).size > header_bytes)) return true;
+            if (self.sound(&header, number) and (std.mem.readInt(u64, header[40..48], .little) != 0 or (try file.stat(self.io)).size > header_bytes)) return true;
         }
         return false;
     }
@@ -278,7 +280,9 @@ pub const Recovery = struct {
     pub const Segment = struct { number: u64, start: Position, bytes: []u8, commits: usize };
 
     /// The next segment's whole commits, or null past the last one that continues the one before.
-    /// The bytes are the caller's to free.
+    /// The bytes are the caller's to free. Reading stops at damage only where no segment of the
+    /// same run follows: a segment is synced before the next of its run begins, so one following
+    /// shows the damage came after it was whole, and that stops the server.
     pub fn segment(self: *Recovery) !?Segment {
         if (!self.found) return null;
         var buffer: [Log.name_max]u8 = undefined;
@@ -291,51 +295,86 @@ pub const Recovery = struct {
         };
         defer file.close(self.io);
         const size: usize = @intCast((try file.stat(self.io)).size);
-        if (size < header_bytes) return if (named) storage.Damage.found(self.damage, file_name) else null;
+        if (size < header_bytes) {
+            if (named or try self.followed(self.next, self.header_run)) return storage.Damage.found(self.damage, file_name);
+            return null;
+        }
         const bytes = try self.allocator.alloc(u8, size);
         errdefer self.allocator.free(bytes);
         if (try file.readPositionalAll(self.io, bytes, 0) != size) return error.Corrupt;
         const header = bytes[0..header_bytes];
         const start = std.mem.readInt(u64, header[40..48], .little);
-        const sound = std.mem.eql(u8, header[0..8], magic) and std.mem.eql(u8, header[8..24], &self.identity) and
-            std.mem.readInt(u64, header[56..64], .little) == std.hash.Wyhash.hash(0, header[0..56]) and
-            std.mem.readInt(u64, header[32..40], .little) == self.next;
+        const run = std.mem.readInt(u64, header[24..32], .little);
+        const whole_header = self.sound(header, self.next);
         // One that does not go on from the one before was begun after a crash lost what is
-        // between, or is another world's: nothing from it on is part of this.
-        if (!sound or (self.expected != null and self.expected.? != start)) {
+        // between, or is another world's: nothing from it on is part of this. Of the same run as
+        // the one before, that one lost its end after it was synced.
+        if (!whole_header or (self.expected != null and self.expected.? != start)) {
             if (named) return storage.Damage.found(self.damage, file_name);
+            if (!whole_header and try self.followed(self.next, self.header_run)) return storage.Damage.found(self.damage, file_name);
+            if (whole_header and self.header_run == run) {
+                assert(self.next > 1);
+                var before: [Log.name_max]u8 = undefined;
+                return storage.Damage.found(self.damage, Log.segmentName(&before, self.name, self.next - 1));
+            }
             self.allocator.free(bytes);
             return null;
         }
         const whole = wholeCommits(bytes);
+        // A torn segment is the last of it, whatever files follow, unless one of its run does.
+        if (whole.end != size and whole.damaged and try self.followed(self.next, run)) return storage.Damage.found(self.damage, file_name);
         self.last = self.next;
         self.end = start + whole.end;
         self.expected = if (whole.end == size) self.end else null;
-        // A torn segment is the last of it, whatever files follow.
         if (whole.end != size) self.found = false;
-        if (whole.run) |run| self.run = @max(self.run, run);
-        self.run = @max(self.run, std.mem.readInt(u64, header[24..32], .little));
+        if (whole.run) |marked| self.run = @max(self.run, marked);
+        self.run = @max(self.run, run);
+        self.header_run = run;
         self.next += 1;
         return .{ .number = self.last, .start = start, .bytes = bytes[0..size], .commits = whole.end };
     }
 
-    /// How far whole commits reach.
-    fn wholeCommits(bytes: []const u8) struct { end: usize, run: ?u64 } {
+    /// A header that is this world's, as written, for the segment of that number.
+    fn sound(self: *const Recovery, header: *const [header_bytes]u8, number: u64) bool {
+        return std.mem.eql(u8, header[0..8], magic) and std.mem.eql(u8, header[8..24], &self.identity) and
+            std.mem.readInt(u64, header[56..64], .little) == std.hash.Wyhash.hash(0, header[0..56]) and
+            std.mem.readInt(u64, header[32..40], .little) == number;
+    }
+
+    /// Some sound segment numbered past `after` is of `run`, none if the run is not known.
+    fn followed(self: *const Recovery, after: u64, run: ?u64) !bool {
+        const wanted = run orelse return false;
+        var iterator = self.directory.iterate();
+        while (try iterator.next(self.io)) |entry| {
+            const number = numberOf(entry.name, self.name) orelse continue;
+            if (number <= after) continue;
+            const file = try self.directory.openFile(self.io, entry.name, .{});
+            defer file.close(self.io);
+            var header: [header_bytes]u8 = undefined;
+            if (try file.readPositionalAll(self.io, &header, 0) != header.len) continue;
+            if (self.sound(&header, number) and std.mem.readInt(u64, header[24..32], .little) == wanted) return true;
+        }
+        return false;
+    }
+
+    /// How far whole commits reach, and whether what is past them is damaged rather than entries
+    /// of a commit not ended, whole to the end of the file.
+    fn wholeCommits(bytes: []const u8) struct { end: usize, run: ?u64, damaged: bool } {
         var entries: Entries = .{ .bytes = bytes };
         var hash: std.hash.Wyhash = .init(0);
         var end: usize = header_bytes;
         var run: ?u64 = null;
         while (entries.next()) |entry| {
             if (entry.kind == .commit) {
-                if (entry.bytes.len != @sizeOf(Commit)) break;
+                if (entry.bytes.len != @sizeOf(Commit)) return .{ .end = end, .run = run, .damaged = true };
                 const marker = std.mem.bytesToValue(Commit, entry.bytes[0..@sizeOf(Commit)]);
-                if (marker.hash != hash.final()) break;
+                if (marker.hash != hash.final()) return .{ .end = end, .run = run, .damaged = true };
                 hash = .init(0);
                 end = entries.at;
                 run = marker.run;
             } else hash.update(entry.whole);
         }
-        return .{ .end = end, .run = run };
+        return .{ .end = end, .run = run, .damaged = entries.at != bytes.len };
     }
 
     /// Every segment after the last sound one goes, so a run begun now is not followed by what
@@ -461,32 +500,58 @@ test "whole commits are read back, and a torn one is as if never written" {
     try testing.expectEqual(null, try other.segment());
 }
 
-test "segments follow each other, and one a crash left behind follows nothing" {
-    const io = testing.io;
-    var temporary = testing.tmpDir(.{ .iterate = true });
-    defer temporary.cleanup();
-    const identity: [16]u8 = @splat(1);
-    var log = try Log.create(testing.allocator, io, temporary.dir, "w", identity, 1, 1, 0, 64);
+/// Three segments of one run, each with a commit, and the one the last roll began.
+fn rolled(directory: std.Io.Dir, name: []const u8, identity: [16]u8) !void {
+    var log = try Log.create(testing.allocator, testing.io, directory, name, identity, 1, 1, 0, 64);
+    defer log.deinit(testing.allocator);
     for (0..3) |part| {
         try log.append(.rows, &.{"\x01\x00\x00\x00"});
         try log.commit(part + 1);
         try log.roll();
     }
-    log.deinit(testing.allocator);
-    // The second segment loses its end.
-    {
-        const file = try temporary.dir.openFile(io, "w.log.000000000002", .{ .mode = .read_write });
-        defer file.close(io);
-        try file.setLength(io, (try file.stat(io)).size - 1);
-    }
-    var recovery = try Recovery.open(testing.allocator, io, temporary.dir, "w", identity);
+}
+
+fn readAll(recovery: *Recovery) !usize {
     var count: usize = 0;
     while (try recovery.segment()) |segment| {
         testing.allocator.free(segment.bytes);
         count += 1;
     }
-    try testing.expectEqual(@as(usize, 2), count);
-    try testing.expectEqual(@as(u64, 2), recovery.last);
+    return count;
+}
+
+test "segments follow each other, one a crash left behind follows nothing, and damage followed by its run stops" {
+    const io = testing.io;
+    var temporary = testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    const identity: [16]u8 = @splat(1);
+    // The third segment, the last written, loses its end in a crash, and a new run begins after it.
+    try rolled(temporary.dir, "w", identity);
+    {
+        const file = try temporary.dir.openFile(io, "w.log.000000000003", .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setLength(io, (try file.stat(io)).size - 1);
+        try temporary.dir.deleteFile(io, "w.log.000000000004");
+        var log = try Log.create(testing.allocator, io, temporary.dir, "w", identity, 2, 4, 1000, 64);
+        log.deinit(testing.allocator);
+    }
+    var recovery = try Recovery.open(testing.allocator, io, temporary.dir, "w", identity);
+    try testing.expectEqual(@as(usize, 3), try readAll(&recovery));
+    try testing.expectEqual(@as(u64, 3), recovery.last);
     try recovery.discardAfter(null);
-    try testing.expectError(error.FileNotFound, temporary.dir.openFile(io, "w.log.000000000003", .{}));
+    try testing.expectError(error.FileNotFound, temporary.dir.openFile(io, "w.log.000000000004", .{}));
+
+    // The second loses its end with the third of its run after it: it was synced whole before the
+    // third began, so this is damage, named, not a tail.
+    try rolled(temporary.dir, "d", identity);
+    {
+        const file = try temporary.dir.openFile(io, "d.log.000000000002", .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setLength(io, (try file.stat(io)).size - 1);
+    }
+    var damage: storage.Damage = .{};
+    var damaged = try Recovery.open(testing.allocator, io, temporary.dir, "d", identity);
+    damaged.damage = &damage;
+    try testing.expectError(error.Corrupt, readAll(&damaged));
+    try testing.expectEqualStrings("d.log.000000000002", damage.name().?);
 }
