@@ -999,11 +999,14 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
     var straight: Tape = .{ .allocator = allocator, .seed = seed };
     defer straight.deinit();
     var clock: Clock = .init(io);
+    var starts: server_module.Starts = .{ .io = io };
+    server_module.starts = &starts;
+    defer server_module.starts = null;
     if (options.mode == .power) {
         const checked = try fuzzPower(allocator, options, explorers, &straight, source, &clock, writer);
         const ticks = straight.inputs.items.len;
         if (checked) |counts| {
-            try writer.print("fuzz seed={d} mode=power: {d} ticks ({?d} warm) at {d} a second, {d} operations, {d} power cuts ({d} at an operation, {d} as it stopped, {d} of those holding its rows, {d} more drawn and left out of samples of {d}) at {d} us each, {d} settles, every one agrees, {d:.1} s\n", .{ seed, ticks, straight.warm, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, counts.stopping, straight.stops_held, counts.not_taken, Cuts.sample_max, clock.microsecondsPerCheck(), counts.settles, clock.seconds() });
+            try writer.print("fuzz seed={d} mode=power: {d} ticks ({?d} warm) at {d} a second, {d} operations, {d} power cuts ({d} at an operation, {d} as it stopped, {d} of those holding its rows, {d} more drawn and left out of samples of {d}) at {d} us each, {d} settles, every one agrees, {d:.1} s, {d} opens at {d:.1} ms, {d} releases at {d:.1} ms\n", .{ seed, ticks, straight.warm, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, counts.stopping, straight.stops_held, counts.not_taken, Cuts.sample_max, clock.microsecondsPerCheck(), counts.settles, clock.seconds(), starts.opens.count, starts.opens.meanMilliseconds(), starts.releases.count, starts.releases.meanMilliseconds() });
         } else try writer.print("fuzz seed={d} mode=power: {d} ticks, PARTED, {d:.1} s\n", .{ seed, ticks, clock.seconds() });
         try writer.flush();
         return checked != null;
@@ -1019,7 +1022,7 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
         if (!try replayTo(allocator, options, explorers, &straight, again.random(), writer)) agreed = false;
         ticks *= 2;
     }
-    try writer.print("fuzz seed={d} mode={t}: {d} ticks ({?d} warm) at {d} a second, {d} crashes at {d} us each, {s} on {d} parts, {d:.1} s, crashes after", .{ seed, options.mode, ticks, straight.warm, clock.ticksPerSecond(ticks), clock.checks, clock.microsecondsPerCheck(), if (agreed) "every one agrees" else "PARTED", straight.count, clock.seconds() });
+    try writer.print("fuzz seed={d} mode={t}: {d} ticks ({?d} warm) at {d} a second, {d} crashes at {d} us each, {s} on {d} parts, {d:.1} s, {d} opens at {d:.1} ms, {d} releases at {d:.1} ms, crashes after", .{ seed, options.mode, ticks, straight.warm, clock.ticksPerSecond(ticks), clock.checks, clock.microsecondsPerCheck(), if (agreed) "every one agrees" else "PARTED", straight.count, clock.seconds(), starts.opens.count, starts.opens.meanMilliseconds(), starts.releases.count, starts.releases.meanMilliseconds() });
     for (straight.crashes.items) |crash| try writer.print(" {d}({t})", .{ crash.tick, crash.why });
     try writer.writeAll("\n");
     try writer.flush();

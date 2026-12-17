@@ -38,6 +38,36 @@ pub var wire_streams: []u64 = &.{};
 /// Bytes every client got over the measured ticks, every packet's, for runs to be held to.
 pub var measured_bytes: u64 = 0;
 pub var measuring = false;
+/// Where server opens and releases are counted and timed, for whoever reports them.
+pub var starts: ?*Starts = null;
+
+/// Server opens and releases, counted and timed by a real clock: a server's own may be simulated.
+pub const Starts = struct {
+    io: std.Io,
+    opens: Timed = .{},
+    releases: Timed = .{},
+
+    pub const Timed = struct {
+        count: u64 = 0,
+        nanoseconds: u64 = 0,
+
+        fn add(self: *Timed, since: i96, until: i96) void {
+            std.debug.assert(until >= since);
+            self.count += 1;
+            self.nanoseconds += @intCast(until - since);
+        }
+
+        pub fn meanMilliseconds(self: Timed) f64 {
+            if (self.count == 0) return 0;
+            return @as(f64, @floatFromInt(self.nanoseconds)) / @as(f64, @floatFromInt(self.count)) / std.time.ns_per_ms;
+        }
+    };
+
+    fn now(self: *const Starts) i96 {
+        return std.Io.Clock.now(.awake, self.io).nanoseconds;
+    }
+};
+
 /// boss_bar in 1.21.8, the release the check builds: other releases hash it too.
 const boss_bar_id: ?u8 = if (protocols.implementations[0].protocol_number == 772) 9 else null;
 
@@ -143,6 +173,7 @@ pub const Server = struct {
     /// Startup, in place: fresh, the players are placed as the scene has them, and restarted, the
     /// checkpoint has them.
     pub fn open(self: *Server, allocator: std.mem.Allocator, io: std.Io, options: Setup, count: usize, mode: Mode, path: []const u8, start: Start, fuzzed: bool) !void {
+        const opening = if (starts) |timing| timing.now() else 0;
         self.io = io;
         self.memory = lightning_rod.Memory.init(allocator, io);
         errdefer self.memory.deinit();
@@ -243,6 +274,7 @@ pub const Server = struct {
             stepping = options.stepped;
             self.terrain_next = 0;
         }
+        if (starts) |timing| timing.opens.add(opening, timing.now());
     }
 
     /// Terrain first, which reads through the keeper. Crashed, the keeper leaves the files as a
@@ -269,6 +301,8 @@ pub const Server = struct {
     }
 
     pub fn release(self: *Server) void {
+        const releasing = if (starts) |timing| timing.now() else 0;
+        defer if (starts) |timing| timing.releases.add(releasing, timing.now());
         self.simulation.deinit(self.backing);
         if (self.generation) |worker| worker.deinit();
         self.service.deinit();
