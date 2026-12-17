@@ -1151,7 +1151,7 @@ pub const Chunks = struct {
 
     /// A batch of each queue a poll, so what the terrain thread does besides takes its turn
     /// between batches however many columns are asked for at once.
-    fn answerTopologies(self: *Chunks) bool {
+    fn answerTopologies(self: *Chunks) !bool {
         var answered = false;
         var cursor = self.topologies;
         while (cursor) |queue| : (cursor = queue.next) {
@@ -1159,10 +1159,12 @@ pub const Chunks = struct {
             if (count == 0) continue;
             const columns = queue.claimed[0..count];
             const answers = queue.found[0..count];
-            // A failed read is answered too, so the asker may try again.
+            // A failed read is answered too, so the asker does not wait, and stops the terrain
+            // thread: what it reads is the world's own.
             self.countColumns(queue, columns, answers) catch |err| {
-                std.log.warn("event=topology_count_failed reason={t}", .{err});
                 for (answers, columns) |*result, column| result.* = .{ .column = column, .result = .unavailable };
+                queue.answer(answers, queue.found_masks[0..count]);
+                return err;
             };
             queue.answer(answers, queue.found_masks[0..count]);
             answered = true;
@@ -1390,7 +1392,7 @@ pub const Chunks = struct {
                 }
             }
         }
-        if (make) try self.cache.backend.store.summarize(columns, output, properties, selected) else self.cache.backend.store.storedSummaries(columns, output, properties, selected);
+        if (make) try self.cache.backend.store.summarize(columns, output, properties, selected) else try self.cache.backend.store.storedSummaries(columns, output, properties, selected);
         for (output, dirty[0..output.len], available[0..output.len], common[0..output.len]) |*summary, pending, known, *flags| {
             assert(known & ~pending == 0);
             summary.known = (summary.known & ~pending) | known;
@@ -1781,7 +1783,7 @@ pub const Chunks = struct {
         self.mutex.unlock(self.io);
         try collected;
         var progressed = try self.cache.backend.store.prepareMerge();
-        progressed = self.answerTopologies() or progressed;
+        progressed = try self.answerTopologies() or progressed;
         if (self.column_loader) |queue| progressed = queue.poll() or progressed;
         if (self.writeback_mutex.tryLock()) {
             defer self.writeback_mutex.unlock(self.io);

@@ -601,15 +601,17 @@ pub const Store = struct {
     }
 
     /// What is stored of the sections of columns, without making what is not.
-    pub fn storedSummaries(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) void {
+    pub fn storedSummaries(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) !void {
         self.derived_mutex.lockUncancelable(self.io);
         defer self.derived_mutex.unlock(self.io);
-        self.readSummaries(columns, output, properties, selected);
+        try self.readSummaries(columns, output, properties, selected);
     }
 
-    fn readSummaries(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) void {
+    fn readSummaries(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) !void {
         const generation = self.derived.generation.load(.acquire);
         self.summarizeCached(columns, output, properties, selected) catch |err| {
+            // The revisions it reads are the world's own, not derived: failing, they failed the store.
+            if (self.revisions.space.store.failed) return err;
             self.failDerivedSince(err, generation);
             @memset(output, .{});
         };
@@ -619,7 +621,7 @@ pub const Store = struct {
     pub fn summarize(self: *Store, columns: []const classification.Column, output: []classification.ColumnSummary, properties: []const u8, selected: u8) !void {
         self.derived_mutex.lockUncancelable(self.io);
         defer self.derived_mutex.unlock(self.io);
-        self.readSummaries(columns, output, properties, selected);
+        try self.readSummaries(columns, output, properties, selected);
         const index = self.findClassification(properties, selected) orelse return;
         var keys: [192][16]u8 = undefined;
         var reads: [192]ClassificationRead = undefined;
@@ -1578,7 +1580,10 @@ pub const Store = struct {
         try self.revisions.getBatch(reads[0..keys.len], lengths[0..keys.len]);
         for (keys, values[0..keys.len], lengths[0..keys.len]) |*key, value, length| {
             if (length) |n| {
-                if (n != 8) return error.Corrupt;
+                if (n != 8) {
+                    self.revisions.fail();
+                    return error.Corrupt;
+                }
                 @memcpy(key[17..], &value);
             } else @memset(key[17..], 0);
         }
