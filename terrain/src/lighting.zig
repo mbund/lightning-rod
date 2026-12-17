@@ -1146,6 +1146,27 @@ pub const Lighting = struct {
         return memory.view(.{ .world = world, .x = x, .z = z }, output);
     }
 
+    /// A check that light is a function of the blocks: whether the light in memory of a column
+    /// equals light solved again from its blocks, null while the blocks it reads are not all ready.
+    /// It solves in the tiles' workspace, so only once terrain holds no tile. Terrain thread.
+    pub fn memoryExact(self: *Lighting, world: u32, x: i32, z: i32) !?bool {
+        assert(self.held == null);
+        const dimension = self.deps.worlds.get(world).?.dimension;
+        var held: memory_light.Sections = .{};
+        if (!self.storedLight(world, x, z, &held)) return false;
+        if (!try self.tiles.prepare(self.deps.chunks, world, x, z, dimension, 0)) return null;
+        var truth: [2048]u8 = undefined;
+        for ([_]lighting.Layer{ .block, .sky }, 0..) |layer, index| for (0..dimension.sectionCount() + 2) |section| {
+            self.tiles.engine.packSection(layer, self.tiles.targetSection(section), &truth);
+            const same = switch (held.light[index][section]) {
+                .dense => |levels| std.mem.eql(u8, &truth, levels),
+                .uniform => |value| std.mem.allEqual(u8, &truth, @as(u8, value) * 17),
+            };
+            if (!same) return false;
+        };
+        return true;
+    }
+
     /// Simulation thread, when a tick ends: light comes in and goes with its columns, and the
     /// tick's edits are patched. Nothing here does IO.
     pub fn finishTick(self: *Lighting) void {

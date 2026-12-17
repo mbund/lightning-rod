@@ -324,6 +324,62 @@ fn interleave(server: *Server, random: std.Random) !void {
     try server.keeper.check();
 }
 
+/// Ticks without events that light and streaming get to settle in, after a run's last tick. Past
+/// them something waits forever: a change it waits on was never told of.
+const settle_max = 200;
+
+/// Light is a function of the blocks, and nothing waits forever: once events end, ticks and
+/// terrain's passes go on until no player's stream, flood or light waits on anything and every
+/// column the tick holds is lit, then the light of each equals light solved again from its blocks.
+/// Its ticks are not the run's: nothing records them. Whether it held.
+fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64, writer: *std.Io.Writer) !bool {
+    const simulation = server.simulation;
+    const streaming = server.terrain.streaming;
+    const lighting = streaming.deps.lighting;
+    const memory = lighting.memory.?;
+    const blocks = simulation.get(vanilla.WorldBlocks);
+    const domains = blocks.deps.domains;
+    const recording = server_module.recording;
+    server_module.recording = null;
+    defer server_module.recording = recording;
+    var handles: [2]sessions.Handle = undefined;
+    var count: usize = 0;
+    for (events.players) |player| if (player.present) {
+        handles[count] = player.handle;
+        count += 1;
+    };
+    var counters: [3]u64 = @splat(0);
+    var unlit: usize = 0;
+    const settled = for (0..settle_max) |tick| {
+        for (handles[0..count]) |handle| server.service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active, .release);
+        try server_module.tickOnce(simulation, server.service, handles[0..count], .one_moving, &counters[0], &counters[1], &counters[2]);
+        try interleave(server, random);
+        unlit = 0;
+        var rows = domains.simulation.iterator(.readable);
+        while (rows.next()) |change| unlit += @intFromBool(!blocks.thereRow(change.row) or !memory.light.isLit(change.row));
+        if (unlit == 0 and !streaming.pending and streaming.lightSettled() and lighting.held == null) break tick + 1;
+    } else {
+        try writer.print("fuzz seed={d} light never settled: streaming pending {}, flood {}, light settled {}, columns unlit {d}\n", .{ seed, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit });
+        return false;
+    };
+    var columns: usize = 0;
+    var rows = domains.simulation.iterator(.readable);
+    while (rows.next()) |change| {
+        const column = change.column;
+        columns += 1;
+        const exact = for (0..terrain_steps_max) |_| {
+            if (try lighting.memoryExact(column.world, column.x, column.z)) |exact| break exact;
+            _ = try server.terrain.step(.generate);
+            _ = try server.terrain.step(.chunks);
+        } else return error.LightNeverSolved;
+        if (exact) continue;
+        try writer.print("fuzz seed={d} light in memory at column {d},{d} is not its blocks'\n", .{ seed, column.x, column.z });
+        return false;
+    }
+    try writer.print("fuzz seed={d} light settled {d} ticks after the last, {d} columns lit as their blocks are\n", .{ seed, settled, columns });
+    return true;
+}
+
 /// Turns drawn apart from the events, so those are the same whichever turns are taken.
 fn turnsOf(seed: u64) std.Random.DefaultPrng {
     return .init(seed ^ 0x7ac3_5eed);
@@ -407,6 +463,7 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
         clock.checked(since);
         if (!agreed) return false;
     }
+    if (options.mode == .replay and !try lightSettles(&server, &events, turns.random(), tape.seed, writer)) return false;
     const image = last orelse return true;
     last = null;
     open = false;
@@ -850,7 +907,7 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
     var ticks = straight.inputs.items.len;
     if (options.mode == .replay) {
         var again: Bytes = .{ .bytes = recorded.items };
-        agreed = try replayTo(allocator, options, explorers, &straight, again.random(), writer);
+        if (!try replayTo(allocator, options, explorers, &straight, again.random(), writer)) agreed = false;
         ticks *= 2;
     }
     try writer.print("fuzz seed={d} mode={t}: {d} ticks ({?d} warm) at {d} a second, {d} crashes at {d} us each, {s} on {d} parts, {d:.1} s, crashes after", .{ seed, options.mode, ticks, straight.warm, clock.ticksPerSecond(ticks), clock.checks, clock.microsecondsPerCheck(), if (agreed) "every one agrees" else "PARTED", straight.count, clock.seconds() });
