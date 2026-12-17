@@ -524,7 +524,8 @@ pub const Keeper = struct {
     }
 
     /// The thread stops as a crash would leave the files: the store commits nothing more, so what
-    /// it holds past its last commit is in the log alone. For crash tests, which open the files again.
+    /// it holds past its last commit is in the log alone. For crash tests, which open the files again,
+    /// and for a store that found a file damaged, which must write nothing over it.
     pub fn abandon(self: *Keeper) void {
         if (!self.halt()) return;
         if (self.settling) |settling| self.store.waitDurable(settling.commit) catch {};

@@ -36,7 +36,20 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             startup: ?Startup = null,
         };
 
+        /// Serves until stopped. A damaged world file stops the server with its error, which exits
+        /// the process non-zero, and a line naming the file for the operator to restore.
         pub fn run(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype) !void {
+            var damage: storage.Damage = .{};
+            serve(memory, init, options, environment, &damage) catch |err| {
+                if (damage.name()) |file| {
+                    const directory = std.fs.path.dirname(options.storage_path) orelse ".";
+                    std.log.err("event=storage_corrupt_stopped file={s}/{s} error={t}: the world file is damaged, the server stopped and wrote nothing over it, restore it from a backup", .{ directory, file, err });
+                }
+                return err;
+            };
+        }
+
+        fn serve(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype, damage: *storage.Damage) !void {
             if (options.generation_workers == 0 or options.generation_workers > 64) return error.InvalidGenerationWorkers;
             const process = try Process.init(memory, init, .{
                 .plugins = options.plugins,
@@ -47,6 +60,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 .storage_path = options.storage_path,
                 .storage_readers = options.storage_readers,
                 .persistence = options.persistence,
+                .damage = damage,
                 .keeper = options.keeper,
                 .simulation = options.simulation,
                 .reload = options.reload,

@@ -23,6 +23,8 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             storage_path: []const u8 = "lightning-rod-data/world",
             storage_readers: usize = 1,
             persistence: ?*storage.Store = null,
+            /// Where the store this process opens names a file it found damaged.
+            damage: ?*storage.Damage = null,
             /// Whether a thread keeps the store's tables and logs every row, which needs one.
             keeper: ?Keeper.Configuration = null,
             simulation: lightning_rod.Configuration = .{},
@@ -46,6 +48,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
         owned_store: ?storage.Store,
         store: *storage.Store,
         keeper: ?*Keeper = null,
+        damage: ?*const storage.Damage,
         network: *Network,
         simulation: *Simulation,
         exporter: ?lightning_rod.metrics.Exporter,
@@ -77,6 +80,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
                 .owned_registry = null,
                 .owned_store = null,
                 .store = undefined,
+                .damage = if (options.persistence == null) options.damage else null,
                 .network = undefined,
                 .simulation = undefined,
                 .exporter = null,
@@ -127,7 +131,7 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             self.reload_after = try registry.timer(.{ .name = "server.reload.after_exec", .description = "Replacement process entry through readiness" });
             self.reload_checkpoint = try registry.timer(.{ .name = "server.reload.checkpoint", .description = "Save complete simulation and wait for durability" });
             self.reload_quiesce = try registry.timer(.{ .name = "server.reload.quiesce", .description = "Pause network and terrain components" });
-            self.owned_store = if (options.persistence == null) try storage.Store.init(memory.allocator("storage"), process_init.io, .{ .path = options.storage_path, .metrics = registry, .readers = options.storage_readers }) else null;
+            self.owned_store = if (options.persistence == null) try storage.Store.init(memory.allocator("storage"), process_init.io, .{ .path = options.storage_path, .metrics = registry, .readers = options.storage_readers, .damage = options.damage }) else null;
             errdefer if (self.owned_store) |*store| store.deinit();
             self.store = options.persistence orelse &self.owned_store.?;
             if (options.keeper) |configuration| self.keeper = try Keeper.open(memory.allocator("keeper"), process_init.io, self.store, configuration);
@@ -157,12 +161,25 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             return self;
         }
 
+        /// Whether the store this process opened found one of its files damaged.
+        pub fn damaged(self: *const Self) bool {
+            const damage = self.damage orelse return false;
+            return damage.name() != null;
+        }
+
         pub fn deinit(self: *Self) void {
             if (self.exporter) |*value| value.deinit(self.export_allocator, self.io, &self.simulation.metrics) catch |err| std.debug.panic("metrics shutdown: {t}", .{err});
-            if (self.simulation.state != .closed) timing.closeSimulation(self.simulation, self.io) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
-            // The keeper is the last to write: the stop's commit went through it, and it settles
-            // what it holds into the store, so a damaged last commit is found by the log it cut.
-            if (self.keeper) |keeper| keeper.stop();
+            if (self.damaged()) {
+                // Nothing more is written over a damaged file: the store keeps its last commit.
+                if (self.simulation.state != .closed) self.simulation.abandon(timing.shutdownDeadline(self.io)) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
+                if (self.keeper) |keeper| keeper.abandon();
+            } else {
+                if (self.simulation.state != .closed) timing.closeSimulation(self.simulation, self.io) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
+                // The keeper is the last to write: the stop's commit went through it, and it
+                // settles what it holds into the store, so a damaged last commit is found by the
+                // log it cut.
+                if (self.keeper) |keeper| keeper.stop();
+            }
             self.simulation.deinit(self.simulation_allocator);
             self.allocator.free(self.descriptors);
             self.network.deinit();
