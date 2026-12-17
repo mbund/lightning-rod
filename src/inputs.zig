@@ -63,7 +63,7 @@ pub const Inputs = struct {
 
     mode: Mode = .idle,
     /// Whether a tick run live keeps its record, as the fuzzer asks to replay it. A server never
-    /// reads one, so its ticks copy nothing for it.
+    /// reads one, so its ticks note, copy and encode nothing for it.
     keep: bool = false,
     /// Whether what arrives is hashed, for a replay to check it took the same.
     verify: bool = false,
@@ -84,7 +84,7 @@ pub const Inputs = struct {
     /// The session events, as the boundary writes and reads them.
     session: []u8 = &.{},
     session_len: usize = 0,
-    /// The last record, encoded.
+    /// The last record, encoded, only where records are kept.
     bytes: []u8 = &.{},
     bytes_len: usize = 0,
     release: ?Release = null,
@@ -112,14 +112,15 @@ pub const Inputs = struct {
         self.session_max += bytes;
     }
 
-    /// Startup only, once every plugin reserved what it records.
+    /// Startup only, once every plugin reserved what it records. Arrivals and session events have
+    /// room whether kept or not, since a replay loads them from a record made elsewhere.
     pub fn allocate(self: *Inputs, allocator: std.mem.Allocator, io: std.Io) !void {
         self.io = io;
         self.arrivals = try allocator.alloc(Arrival, self.arrivals_max);
         self.freeing = try allocator.alloc(u32, self.releases_max);
         self.next = try allocator.alloc(u32, self.releases_max);
         self.session = try allocator.alloc(u8, self.session_max);
-        self.bytes = try allocator.alloc(u8, header_bytes + self.arrivals_max * arrival_bytes + self.releases_max * 4 + self.session_max);
+        if (self.keep) self.bytes = try allocator.alloc(u8, header_bytes + self.arrivals_max * arrival_bytes + self.releases_max * 4 + self.session_max);
     }
 
     /// A tick run live begins: what was released last tick is free from now on.
@@ -180,9 +181,10 @@ pub const Inputs = struct {
         return self.mode == .replay;
     }
 
-    /// What arrived, as a tick run live takes it.
+    /// What arrived, as a tick run live takes it, noted only where the record is kept.
     pub fn note(self: *Inputs, arrival: Arrival) void {
-        if (self.mode != .record) return;
+        if (self.mode != .record or !self.keep) return;
+        assert(self.arrival_count < self.arrivals.len);
         self.arrivals[self.arrival_count] = arrival;
         self.arrival_count += 1;
     }
@@ -241,7 +243,8 @@ pub const Inputs = struct {
             .replay => {
                 for ([_]Kind{ .blocks, .light, .topology }) |kind| if (self.take(kind) != null) return error.ReplayLeftInputs;
             },
-            .record => if (self.keep) self.encode(),
+            // Unkept, nothing was noted or written to encode.
+            .record => if (self.keep) self.encode() else assert(self.arrival_count == 0 and self.session_len == 0),
         }
     }
 
@@ -252,6 +255,7 @@ pub const Inputs = struct {
     }
 
     fn encode(self: *Inputs) void {
+        assert(self.mode == .record and self.keep);
         const out = self.bytes;
         std.mem.writeInt(u64, out[0..8], self.tick, .little);
         std.mem.writeInt(i64, out[8..16], self.wall, .little);
@@ -329,4 +333,31 @@ test "a recorded tick replays to the same arrivals" {
     inputs.arrivals[inputs.arrival_count] = .{ .kind = .light };
     inputs.arrival_count += 1;
     try std.testing.expectError(error.ReplayLeftInputs, inputs.finish());
+}
+
+test "a tick whose record is not kept notes nothing and still frees releases a tick later" {
+    var buffer: [4 * 1024]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const Freed = struct {
+        count: usize = 0,
+        fn free(self: *@This(), slot: u32) void {
+            assert(slot == 5);
+            self.count += 1;
+        }
+    };
+    var freed: Freed = .{};
+    var inputs: Inputs = .{};
+    inputs.reserve(4);
+    inputs.reserveReleases(2, .init(Freed, &freed, Freed.free));
+    try inputs.allocate(fixed.allocator(), std.testing.io);
+    try std.testing.expectEqual(@as(usize, 0), inputs.bytes.len);
+    inputs.begin(1, 1000);
+    inputs.note(.{ .kind = .blocks, .world = 2, .x = -3, .z = 4, .sequence = 9 });
+    try std.testing.expectEqual(@as(usize, 0), inputs.arrival_count);
+    inputs.released(5);
+    try inputs.finish();
+    try std.testing.expectEqual(@as(usize, 0), freed.count);
+    inputs.begin(2, 1050);
+    try std.testing.expectEqual(@as(usize, 1), freed.count);
+    try inputs.finish();
 }
