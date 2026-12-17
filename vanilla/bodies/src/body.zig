@@ -474,7 +474,10 @@ pub const Window = struct {
             const x = self.origin[0] + @as(i32, @intCast(dx));
             const y = self.origin[1] + @as(i32, @intCast(dy));
             const z = self.origin[2] + @as(i32, @intCast(dz));
-            if (self.states[(dy * width + dz) * width + dx] != try level.state(x, y, z)) return false;
+            const state = try level.state(x, y, z);
+            if (self.states[(dy * width + dz) * width + dx] != state) return false;
+            // Its marks rule out only what none of its cells holds.
+            if (level.blocks.marks[state] & ~self.marks != 0) return false;
         };
         for (0..height * width) |row| {
             var bits: u8 = 0;
@@ -506,9 +509,41 @@ pub const Window = struct {
     pub fn edit(self: *Window, world: u32, position: [3]i32, state: u16) void {
         const at = self.slot(world, position[0], position[1], position[2]) orelse return;
         self.states[at] = state;
-        if (self.blocks != null) self.classify(at / width);
+        // Its sections now may hold the new state, as the world marks them for the edit. Unclassed,
+        // as a failed fill leaves it, it rules nothing out.
+        const blocks = self.blocks orelse {
+            self.marks = 0xff;
+            return;
+        };
+        self.marks |= blocks.marks[state];
+        self.classify(at / width);
     }
 };
+
+test "an edit inside a window marks it for what the edit put there" {
+    const air: u16 = 0;
+    const water: u16 = 1;
+    var marks = [_]u8{ 0, mob_blocks.mark_fluid };
+    var shaped = [_]u64{0};
+    const blocks: MobBlocks = .{ .states = &.{}, .block_definitions = undefined, .marks = &marks, .shaped = &shaped, .trapdoors = &.{}, .campfires = &.{} };
+    var states: [16 * 16 * 16]u16 = @splat(air);
+    const volume: Volume = .{ .size = .{ 16, 16, 16 }, .states = &states };
+    var level: Level = .{ .loaded = null, .volume = &volume, .blocks = &blocks, .world = 0, .minimum_y = 0, .height = 16, .air = air };
+    var window: Window = .{};
+    try window.fill(&level, .{ 8, 8, 8 });
+    level.window = &window;
+    const first: [3]i32 = .{ 7, 7, 7 };
+    const last: [3]i32 = .{ 9, 9, 9 };
+    try std.testing.expect(window.covers(0, first, last));
+    try std.testing.expect(try level.without(mob_blocks.mark_fluid, first, last));
+    // The world takes the edit, then the window is told of it.
+    states[(8 * 16 + 8) * 16 + 8] = water;
+    window.edit(0, .{ 8, 8, 8 }, water);
+    try std.testing.expectEqual(water, try level.state(8, 8, 8));
+    try std.testing.expect(!try level.without(mob_blocks.mark_fluid, first, last));
+    level.window = null;
+    try std.testing.expect(try window.matches(&level));
+}
 
 /// The world as a body reads it.
 pub const Level = struct {
