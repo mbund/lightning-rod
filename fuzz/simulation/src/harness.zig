@@ -25,6 +25,7 @@ const explorer = @import("explorer.zig");
 const Explorer = explorer.Explorer;
 const Player = explorer.Player;
 const Terrain = @import("terrain").terrain.Terrain;
+const light_tile = @import("terrain").lighting.tile;
 const World = explorer.World;
 
 pub const Mode = tape_module.Mode;
@@ -362,22 +363,39 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
         try writer.print("fuzz seed={d} light never settled: streaming pending {}, flood {}, light settled {}, columns unlit {d}\n", .{ seed, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit });
         return false;
     };
+    // A tile at a time, the columns of each read from one solve: the first column of a tile met
+    // checks every column of it.
     var columns: usize = 0;
-    var rows = domains.simulation.iterator(.readable);
-    while (rows.next()) |change| {
-        const column = change.column;
-        columns += 1;
-        const exact = for (0..terrain_steps_max) |_| {
-            if (try lighting.memoryExact(column.world, column.x, column.z)) |exact| break exact;
-            _ = try server.terrain.step(.generate);
-            _ = try server.terrain.step(.chunks);
-        } else return error.LightNeverSolved;
-        if (exact) continue;
-        try writer.print("fuzz seed={d} light in memory at column {d},{d} is not its blocks'\n", .{ seed, column.x, column.z });
-        return false;
+    var firsts = domains.simulation.iterator(.readable);
+    while (firsts.next()) |first| {
+        const tile = tileOf(first.column);
+        var earlier = domains.simulation.iterator(.readable);
+        const met = while (earlier.next()) |change| {
+            if (change.row == first.row) break false;
+            if (std.meta.eql(tileOf(change.column), tile)) break true;
+        } else unreachable;
+        if (met) continue;
+        var rows = domains.simulation.iterator(.readable);
+        while (rows.next()) |change| {
+            const column = change.column;
+            if (!std.meta.eql(tileOf(column), tile)) continue;
+            columns += 1;
+            const exact = for (0..terrain_steps_max) |_| {
+                if (try lighting.memoryExact(column.world, column.x, column.z)) |exact| break exact;
+                _ = try server.terrain.step(.generate);
+                _ = try server.terrain.step(.chunks);
+            } else return error.LightNeverSolved;
+            if (exact) continue;
+            try writer.print("fuzz seed={d} light in memory at column {d},{d} is not its blocks'\n", .{ seed, column.x, column.z });
+            return false;
+        }
     }
     try writer.print("fuzz seed={d} light settled {d} ticks after the last, {d} columns lit as their blocks are\n", .{ seed, settled, columns });
     return true;
+}
+
+fn tileOf(column: entities.Column) [3]i32 {
+    return .{ @intCast(column.world), @divFloor(column.x, light_tile), @divFloor(column.z, light_tile) };
 }
 
 /// Turns drawn apart from the events, so those are the same whichever turns are taken.

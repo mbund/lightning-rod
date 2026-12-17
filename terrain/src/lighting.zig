@@ -1148,13 +1148,18 @@ pub const Lighting = struct {
 
     /// A check that light is a function of the blocks: whether the light in memory of a column
     /// equals light solved again from its blocks, null while the blocks it reads are not all ready.
-    /// It solves in the tiles' workspace, so only once terrain holds no tile. Terrain thread.
+    /// It solves in the tiles' workspace, so only once terrain holds no tile, and a column of the
+    /// tile solved last, its blocks the same, is read from that. Terrain thread.
     pub fn memoryExact(self: *Lighting, world: u32, x: i32, z: i32) !?bool {
         assert(self.held == null);
         const dimension = self.deps.worlds.get(world).?.dimension;
         var held: memory_light.Sections = .{};
         if (!self.storedLight(world, x, z, &held)) return false;
-        if (!try self.tiles.prepare(self.deps.chunks, world, x, z, dimension, 0)) return null;
+        const tiles = self.tiles;
+        const solved = if (tiles.region) |region| tiles.pending == null and tiles.input_ready and !tiles.partial and region.world == world and region.x == Workspace.tileOrigin(x) and region.z == Workspace.tileOrigin(z) else false;
+        if (solved and tiles.copiesCurrent()) {
+            tiles.select(x, z);
+        } else if (!try tiles.prepare(self.deps.chunks, world, x, z, dimension, 0)) return null;
         var truth: [2048]u8 = undefined;
         for ([_]lighting.Layer{ .block, .sky }, 0..) |layer, index| for (0..dimension.sectionCount() + 2) |section| {
             self.tiles.engine.packSection(layer, self.tiles.targetSection(section), &truth);
