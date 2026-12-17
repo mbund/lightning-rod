@@ -47,7 +47,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                         if (!host.boundReached(err)) return err;
                         // A bound passed during the tick: it is lost, and the store keeps the last
                         // checkpoint.
-                        std.log.err("event=stopped reason={s} checkpoint_tick={d}", .{ @errorName(err), simulation.saved_tick });
+                        std.log.err("event=stopped reason={s} committed_tick={d}", .{ @errorName(err), simulation.completed_tick });
                         break;
                     };
                 }
