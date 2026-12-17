@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const chunks = @import("chunks");
+const Reserved = @import("lightning_rod").system.Reserved;
 
 const assert = std.debug.assert;
 
@@ -190,7 +191,8 @@ pub const Updates = struct {
 
     pub fn init(allocator: std.mem.Allocator, most: usize) !Updates {
         comptime assert(@sizeOf(Update) <= 32);
-        return .{ .entries = try allocator.alloc(Update, most) };
+        // A stack and a layer, each written before it is read, so the bound costs nothing until used.
+        return .{ .entries = try Reserved(Update).places(allocator, most) };
     }
 
     /// Whether it is the first, so that whoever adds it runs what comes of it.

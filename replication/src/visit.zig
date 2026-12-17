@@ -50,8 +50,8 @@ pub const Visit = struct {
             .fresh = try .init(allocator, slots),
             .owed_order = try .init(allocator, pool),
             .spare = try .init(allocator, pool),
-            .order = (try Reserved(Owed).init(allocator, slots)).first(slots),
-            .sorting = (try Reserved(Owed).init(allocator, slots)).first(slots),
+            .order = try Reserved(Owed).places(allocator, slots),
+            .sorting = try Reserved(Owed).places(allocator, slots),
         };
     }
 

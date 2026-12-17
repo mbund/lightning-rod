@@ -99,7 +99,8 @@ pub const Workspace = struct {
             .client = client,
             .watch = try chunks.Watch.init(allocator, terrain, columns * maximum_sections),
             .engine = try lighting.Engine.init(allocator, .{ .x = side, .y = height, .z = side }, registry),
-            .states = try allocator.alloc(u16, side * maximum_sections * 16 * side),
+            // Copied in for each snapshot before the engine reads it, so it is reserved room.
+            .states = try storage.system.Reserved(u16).places(allocator, side * maximum_sections * 16 * side),
             .preparation = .{
                 .leases = try allocator.alloc(chunks.Lease, capacity),
                 .requests = try allocator.alloc(chunks.Chunks.Preparation, capacity),

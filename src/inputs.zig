@@ -118,15 +118,11 @@ pub const Inputs = struct {
     pub fn allocate(self: *Inputs, allocator: std.mem.Allocator, io: std.Io) !void {
         self.io = io;
         // Each is valid below its count, so its room is reserved and never written whole.
-        self.arrivals = try room(Arrival, allocator, self.arrivals_max);
-        self.freeing = try room(u32, allocator, self.releases_max);
-        self.next = try room(u32, allocator, self.releases_max);
-        self.session = try room(u8, allocator, self.session_max);
-        if (self.keep) self.bytes = try room(u8, allocator, header_bytes + self.arrivals_max * arrival_bytes + self.releases_max * 4 + self.session_max);
-    }
-
-    fn room(comptime T: type, allocator: std.mem.Allocator, count: usize) ![]T {
-        return (try system.Reserved(T).init(allocator, count)).first(count);
+        self.arrivals = try system.Reserved(Arrival).places(allocator, self.arrivals_max);
+        self.freeing = try system.Reserved(u32).places(allocator, self.releases_max);
+        self.next = try system.Reserved(u32).places(allocator, self.releases_max);
+        self.session = try system.Reserved(u8).places(allocator, self.session_max);
+        if (self.keep) self.bytes = try system.Reserved(u8).places(allocator, header_bytes + self.arrivals_max * arrival_bytes + self.releases_max * 4 + self.session_max);
     }
 
     /// A tick run live begins: what was released last tick is free from now on.

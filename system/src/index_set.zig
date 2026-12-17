@@ -28,15 +28,14 @@ pub const IndexSet = struct {
 
     pub fn init(allocator: std.mem.Allocator, room: usize) !IndexSet {
         assert(room > 0 and room < absent);
-        var indices: Reserved(usize) = try .init(allocator, room);
-        errdefer indices.deinit(allocator);
-        return .{ .indices = indices.first(room), .positions = try .init(allocator, room) };
+        const indices = try Reserved(usize).places(allocator, room);
+        errdefer Reserved(usize).release(allocator, indices);
+        return .{ .indices = indices, .positions = try .init(allocator, room) };
     }
 
     pub fn deinit(self: *IndexSet, allocator: std.mem.Allocator) void {
         self.positions.deinit(allocator);
-        var indices: Reserved(usize) = .{ .room = self.indices };
-        indices.deinit(allocator);
+        Reserved(usize).release(allocator, self.indices);
         self.* = undefined;
     }
 

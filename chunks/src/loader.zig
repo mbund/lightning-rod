@@ -9,6 +9,7 @@ const classification = @import("classification.zig");
 const encoding = @import("encoding.zig");
 const sections_module = @import("sections.zig");
 const Packed = sections_module.Packed;
+const Reserved = @import("storage").system.Reserved;
 
 const assert = std.debug.assert;
 
@@ -66,7 +67,9 @@ pub const Loader = struct {
         if (room == 0 or room > std.math.maxInt(u8)) return error.InvalidConfiguration;
         const self = try allocator.create(Loader);
         self.* = .{ .client = try owner.client(.{ .name = "column loads", .sections = sections_max }), .io = owner.io, .slots = try allocator.alloc(Slot, room) };
-        for (self.slots) |*slot| slot.* = .{ .spaces = try allocator.create([sections_max]Packed.Space) };
+        // Each section is packed into its space before it is read, so the spaces are reserved room.
+        const spaces = try Reserved([sections_max]Packed.Space).places(allocator, room);
+        for (self.slots, spaces) |*slot, *space| slot.* = .{ .spaces = space };
         assert(owner.column_loader == null);
         owner.column_loader = self;
         return self;

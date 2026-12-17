@@ -117,7 +117,9 @@ pub const WorldBlocks = struct {
     deps: Dependencies,
     pool: Pages.Pool,
     sections: chunks.Sections,
-    biome_refs: []u32,
+    /// By row and section, known up to the end of the last row whose column was kept: those of a row
+    /// are read only while it is there.
+    biome_refs: system.Reserved(u32),
     biomes: Pages.Array([biome_cells]u16),
     biome_free: Pages.Array(u32),
     rows: []Row,
@@ -197,7 +199,7 @@ pub const WorldBlocks = struct {
             .deps = deps,
             .pool = try .init(allocator, configuration.memory),
             .sections = undefined,
-            .biome_refs = try allocator.alloc(u32, capacity * sections_max),
+            .biome_refs = try .init(allocator, capacity * sections_max),
             .biomes = undefined,
             .biome_free = undefined,
             .rows = try allocator.alloc(Row, capacity),
@@ -225,7 +227,6 @@ pub const WorldBlocks = struct {
         self.changes = try .init(allocator, &self.pool);
         self.events = try .init(allocator, &self.pool);
         self.put_back = try .init(allocator, &self.pool);
-        @memset(self.biome_refs, no_biomes);
         @memset(self.rows, .{});
         deps.domains.waitForBlocks();
         try deps.digests.register(.init(WorldBlocks, self, id, digest));
@@ -298,7 +299,7 @@ pub const WorldBlocks = struct {
     /// or the section was kept without.
     pub fn biome(self: *const WorldBlocks, world: u32, quart: [3]i32) ?u16 {
         const at = self.place(world, quart[0] >> 2, quart[1] >> 2, quart[2] >> 2) orelse return null;
-        const ref = self.biome_refs[@as(usize, at.row) * sections_max + at.section];
+        const ref = self.biome_refs.at(@as(usize, at.row) * sections_max + at.section).*;
         if (ref == no_biomes) return null;
         return self.biomes.at(ref)[@intCast(((quart[1] & 3) * 4 + (quart[2] & 3)) * 4 + (quart[0] & 3))];
     }
@@ -718,7 +719,7 @@ pub const WorldBlocks = struct {
             },
             .there => {
                 self.sections.unload(row);
-                for (self.biome_refs[@as(usize, row) * sections_max ..][0..sections_max]) |*ref| {
+                for (self.biome_refs.valid()[@as(usize, row) * sections_max ..][0..sections_max]) |*ref| {
                     if (ref.* == no_biomes) continue;
                     // There was a page for as many when they came.
                     _ = self.biome_free.append(ref.*) catch unreachable;
@@ -786,6 +787,7 @@ pub const WorldBlocks = struct {
     }
 
     fn keep(self: *WorldBlocks, row: u32, loaded: loader_module.Loaded) !void {
+        self.biome_refs.fillTo((@as(usize, row) + 1) * sections_max, no_biomes) catch unreachable;
         for (loaded.sections, loaded.biomes, 0..) |section, biomes, offset| {
             try self.sections.load(row, offset, section);
             const cells = biomes orelse continue;
@@ -796,7 +798,7 @@ pub const WorldBlocks = struct {
                 break :ref free;
             } else @intCast(try self.biomes.grow());
             self.biomes.at(ref).* = cells;
-            self.biome_refs[@as(usize, row) * sections_max + offset] = ref;
+            self.biome_refs.at(@as(usize, row) * sections_max + offset).* = ref;
         }
         try self.biome_free.reserve(self.biomes.len - self.biome_free.len);
     }

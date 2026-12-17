@@ -28,6 +28,19 @@ pub fn Reserved(comptime T: type) type {
             self.* = undefined;
         }
 
+        /// Room for a queue or a stack, never written here: its owner keeps the count and writes each
+        /// place before it reads it.
+        pub fn places(allocator: std.mem.Allocator, count: usize) error{OutOfMemory}![]T {
+            var room: Self = try .init(allocator, count);
+            return room.first(count);
+        }
+
+        /// Gives back what `places` took, unwritten.
+        pub fn release(allocator: std.mem.Allocator, values: []T) void {
+            var room: Self = .{ .room = values };
+            room.deinit(allocator);
+        }
+
         pub fn capacity(self: *const Self) usize {
             return self.room.len;
         }
@@ -78,6 +91,11 @@ test "reserved room is written only as its high-water mark rises" {
     places[7] = 4;
     try std.testing.expectEqual(@as(u32, 4), places[7]);
     try std.testing.expectEqual(@as(usize, 5), room.high);
+    // A stack's places, taken and given back unwritten.
+    const stack = try Reserved(u64).places(allocator, 1 << 20);
+    defer Reserved(u64).release(allocator, stack);
+    stack[0] = 1;
+    try std.testing.expectEqual(@as(usize, 1 << 20), stack.len);
 }
 
 test "past its room a reserved slice has run out, and the mark stays" {

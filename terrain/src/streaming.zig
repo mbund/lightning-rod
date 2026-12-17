@@ -1157,8 +1157,9 @@ pub const Streaming = struct {
     }
 
     fn allocatePrepared(allocator: std.mem.Allocator) ![]chunks.classification.Prepared {
-        const buffers = try allocator.alloc([section_visibility_world.prepared_codec.maximum]u8, section_visibility_world.World.batch_max);
-        errdefer allocator.free(buffers);
+        // Each is encoded into before it is read.
+        const buffers = try lightning_rod.system.Reserved([section_visibility_world.prepared_codec.maximum]u8).places(allocator, section_visibility_world.World.batch_max);
+        errdefer lightning_rod.system.Reserved([section_visibility_world.prepared_codec.maximum]u8).release(allocator, buffers);
         const prepared = try allocator.alloc(chunks.classification.Prepared, buffers.len);
         for (buffers, prepared) |*bytes, *value| value.* = .{ .bytes = bytes };
         return prepared;

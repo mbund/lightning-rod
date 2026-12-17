@@ -1,5 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const Reserved = @import("system").Reserved;
 pub const testing = @import("testing.zig");
 pub const patch = @import("patch.zig");
 pub const world_light = @import("world_light.zig");
@@ -184,12 +185,16 @@ pub const Engine = struct {
     dimensions: Dimensions,
     registry: Registry,
     materials: []Material,
+    /// Rows and their blocks, written as a load reaches them: valid from `minimum` to `air_start`.
     rows: []Row,
     blocks: []BlockRow,
     stride: u32,
     plane: u32,
+    /// By column of a plane, the horizontal edges of the window it lies on.
+    edges: []u4,
     cursors: []Blocks.Ring.Cursor,
-    links: []Link,
+    /// Empty below their high-water mark, the highest row any load reached: a solve leaves them so.
+    links: Reserved(Link),
     /// Emitting rows, held while skylight propagates first.
     sources: []u32,
     heads: [16]u32 = @splat(none),
@@ -243,38 +248,34 @@ pub const Engine = struct {
         const materials = try allocator.alloc(Material, registry.states.len);
         errdefer allocator.free(materials);
         fillMaterials(registry, materials);
-        const rows = try allocator.alloc(Row, count);
-        errdefer allocator.free(rows);
-        const blocks = try allocator.alloc(BlockRow, count);
-        errdefer allocator.free(blocks);
-        const links = try allocator.alloc(Link, count);
-        errdefer allocator.free(links);
-        const sources = try allocator.alloc(u32, count);
-        errdefer allocator.free(sources);
+        // Rows are many and a solve reaches only those below its last material, so their room is
+        // reserved and written as loads reach it.
+        const rows = try Reserved(Row).places(allocator, count);
+        errdefer Reserved(Row).release(allocator, rows);
+        const blocks = try Reserved(BlockRow).places(allocator, count);
+        errdefer Reserved(BlockRow).release(allocator, blocks);
+        var links: Reserved(Link) = try .init(allocator, count);
+        errdefer links.deinit(allocator);
+        const sources = try Reserved(u32).places(allocator, count);
+        errdefer Reserved(u32).release(allocator, sources);
         const cursors = try allocator.alloc(Blocks.Ring.Cursor, plane);
-        @memset(links, .{});
+        errdefer allocator.free(cursors);
+        const edges = try allocator.alloc(u4, plane);
         const stride = dimensions.x / lanes;
-        for (rows, 0..) |*row, index| {
-            const column = index % plane;
-            const boundary: @Vector(6, bool) = .{
-                column % stride == 0,
-                column % stride + 1 == stride,
-                column < stride,
-                column + stride >= plane,
-                index < plane,
-                index + plane >= count,
-            };
-            row.boundary = @bitCast(boundary);
+        for (edges, 0..) |*edge, column| {
+            const sides: @Vector(4, bool) = .{ column % stride == 0, column % stride + 1 == stride, column < stride, column + stride >= plane };
+            edge.* = @bitCast(sides);
         }
-        return .{ .allocator = allocator, .dimensions = dimensions, .registry = registry, .materials = materials, .rows = rows, .blocks = blocks, .stride = @intCast(stride), .plane = @intCast(plane), .cursors = cursors, .links = links, .sources = sources };
+        return .{ .allocator = allocator, .dimensions = dimensions, .registry = registry, .materials = materials, .rows = rows, .blocks = blocks, .stride = @intCast(stride), .plane = @intCast(plane), .edges = edges, .cursors = cursors, .links = links, .sources = sources };
     }
 
     pub fn deinit(self: *Engine) void {
         self.allocator.free(self.cursors);
-        self.allocator.free(self.links);
-        self.allocator.free(self.sources);
-        self.allocator.free(self.rows);
-        self.allocator.free(self.blocks);
+        self.allocator.free(self.edges);
+        self.links.deinit(self.allocator);
+        Reserved(u32).release(self.allocator, self.sources);
+        Reserved(Row).release(self.allocator, self.rows);
+        Reserved(BlockRow).release(self.allocator, self.blocks);
         self.allocator.free(self.materials);
         self.* = undefined;
     }
@@ -313,6 +314,8 @@ pub const Engine = struct {
         if (input == .ring) for (self.cursors, 0..) |*at, column| {
             at.* = input.ring.cursor(column, self.stride, self.dimensions.z);
         };
+        // Every row a solve may queue is below `air_start`.
+        self.links.fillTo(self.air_start, .{}) catch unreachable;
         var base = self.minimum;
         var level = minimum_y;
         while (base < self.air_start) : ({
@@ -320,13 +323,13 @@ pub const Engine = struct {
             level += 1;
         }) {
             var opaque_plane = true;
-            for (self.rows[base..][0..self.plane], self.cursors, base..) |*row, at, r| {
+            for (self.rows[base..][0..self.plane], self.cursors, self.edges, base..) |*row, at, edges, r| {
                 const states: @Vector(lanes, u16) = switch (input) {
                     .uniform => |state| @splat(state),
                     .dense => |blocks| blocks[r * lanes ..][0..lanes].*,
                     .ring => |blocks| blocks.row(at, level, self.plane),
                 };
-                try self.loadRow(r, states);
+                try self.loadRow(r, edges, states);
                 if (row.emitters != 0) self.emitter_count += @popCount(row.emitters);
                 opaque_plane = opaque_plane and @reduce(.And, row.attenuation == @as(Levels, @splat(15)));
             }
@@ -335,9 +338,12 @@ pub const Engine = struct {
         self.loaded = true;
     }
 
-    fn loadRow(self: *Engine, r: usize, states: @Vector(lanes, u16)) !void {
+    fn loadRow(self: *Engine, r: usize, edges: u4, states: @Vector(lanes, u16)) !void {
         self.work.loaded_rows += 1;
         const row = &self.rows[r];
+        const bottom: u6 = @intFromBool(r < self.plane);
+        const top: u6 = @intFromBool(r + self.plane >= self.rows.len);
+        row.boundary = edges | bottom << 4 | top << 5;
         const block = &self.blocks[r];
         block.state = states;
         if (@reduce(.And, states == @as(@Vector(lanes, u16), @splat(states[0])))) {
@@ -472,6 +478,7 @@ pub const Engine = struct {
     }
 
     inline fn neighbours(self: *const Engine, index: usize) [6]u32 {
+        assert(index >= self.minimum and index < self.air_start);
         const at: u32 = @intCast(index);
         const boundary = self.rows[index].boundary;
         return .{
@@ -493,7 +500,7 @@ pub const Engine = struct {
     fn enqueue(self: *Engine, index: u32, level: u8, mask: u16) void {
         assert(level > 1 and level <= 15 and index < self.rows.len);
         assert(mask != 0);
-        const link = &self.links[index];
+        const link = self.links.at(index);
         const pending = link.mask | mask;
         if (link.level >= level) {
             link.mask = pending;
@@ -501,16 +508,16 @@ pub const Engine = struct {
         }
         if (link.level != 0) self.unlink(index);
         link.* = .{ .level = level, .next = self.heads[level], .mask = pending };
-        if (link.next != none) self.links[link.next].previous = index;
+        if (link.next != none) self.links.at(link.next).previous = index;
         self.heads[level] = index;
         if (level > self.highest) self.highest = level;
     }
 
     fn unlink(self: *Engine, index: u32) void {
-        const link = &self.links[index];
+        const link = self.links.at(index);
         assert(link.level > 1);
-        if (link.previous == none) self.heads[link.level] = link.next else self.links[link.previous].next = link.next;
-        if (link.next != none) self.links[link.next].previous = link.previous;
+        if (link.previous == none) self.heads[link.level] = link.next else self.links.at(link.previous).next = link.next;
+        if (link.next != none) self.links.at(link.next).previous = link.previous;
         link.* = .{};
     }
 
@@ -522,10 +529,10 @@ pub const Engine = struct {
                 self.highest -= 1;
                 continue;
             }
-            const link = &self.links[index];
+            const link = self.links.at(index);
             assert(link.level == level);
             self.heads[level] = link.next;
-            if (link.next != none) self.links[link.next].previous = none;
+            if (link.next != none) self.links.at(link.next).previous = none;
             const mask = link.mask;
             link.* = .{};
             const live = mask & @as(u16, @bitCast(self.rows[index].light[@backingInt(layer)] > @as(Levels, @splat(1))));

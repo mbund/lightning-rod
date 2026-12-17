@@ -115,10 +115,11 @@ pub const Ticks = struct {
             .pending = undefined,
             .begun = deps.inputs.tick,
         };
-        // A column saves or reads at most what the memory holds, all of it its own.
+        // A column saves or reads at most what the memory holds, all of it its own. Each is written
+        // before it is read, below the length read or the count taken, so its room is reserved.
         const most = queue.Queue.most(&self.pool);
-        self.record = try allocator.alloc(u8, header_bytes + most * entry_bytes);
-        self.pending = try allocator.alloc(queue.Pending, most);
+        self.record = try system.Reserved(u8).places(allocator, header_bytes + most * entry_bytes);
+        self.pending = try system.Reserved(queue.Pending).places(allocator, most);
         self.queue = try .init(allocator, &self.pool, deps.domains.simulation.capacity());
         self.queue.resumeAt(deps.inputs.tick);
         self.away = try .init(allocator, &self.pool);

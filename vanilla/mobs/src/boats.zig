@@ -290,10 +290,10 @@ pub const Boats = struct {
             .kinds = kinds,
             .boats = try .init(allocator, &deps.entities.pool, &deps.entities.directory, kinds),
             .places = &deps.entities.places,
-            .scratch = (try Reserved(entities.Id).init(allocator, bound)).first(bound),
+            .scratch = try Reserved(entities.Id).places(allocator, bound),
             .seeds = .init(config.seed),
             .table = records.Table.init(deps.storage, deps.record_workspaces.resources),
-            .retired = (try Reserved(entities.Id).init(allocator, bound)).first(bound),
+            .retired = try Reserved(entities.Id).places(allocator, bound),
             .boarding = try allocator.alloc(u64, deps.players.records.len),
             .mob_boarding = try .init(allocator, bound),
         };

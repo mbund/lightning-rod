@@ -38,8 +38,7 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 // twice, and again on free.
                 const memory: []align(page_bytes) u8 = @alignCast((allocator.rawAlloc(count * page_bytes, .fromByteUnits(page_bytes), @returnAddress()) orelse return error.OutOfMemory)[0 .. count * page_bytes]);
                 errdefer allocator.rawFree(memory, .fromByteUnits(page_bytes), @returnAddress());
-                var freed: Reserved(u32) = try .init(allocator, count);
-                const self: Pool = .{ .memory = memory, .freed = freed.first(count) };
+                const self: Pool = .{ .memory = memory, .freed = try Reserved(u32).places(allocator, count) };
                 // Touched throughout: the memory is the process's from now on, and not the system's to
                 // find later.
                 @memset(self.memory, poison);
@@ -48,8 +47,7 @@ pub fn Pages(comptime bytes_in_page: usize) type {
 
             pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
                 allocator.rawFree(self.memory, .fromByteUnits(page_bytes), @returnAddress());
-                var freed: Reserved(u32) = .{ .room = self.freed };
-                freed.deinit(allocator);
+                Reserved(u32).release(allocator, self.freed);
                 self.* = undefined;
             }
 

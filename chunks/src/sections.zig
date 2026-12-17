@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const system = @import("storage").system;
+const Reserved = system.Reserved;
 
 const assert = std.debug.assert;
 
@@ -182,12 +183,14 @@ pub const Sections = struct {
     /// By state, bits whoever reads wants to know a section may hold. By section, those it may: those
     /// of every state in it since it came in, so a bit stays while its column does.
     marks: []const u8,
-    marked: []u8,
+    /// By section, known up to the end of the last row a section came into: past it none is loaded,
+    /// marked or stamped, so room for every row costs nothing until columns come.
+    marked: Reserved(u8),
     /// By section, the stamp of its last change: what was read of it then reads the same now while it
     /// is the same.
-    stamps: []u64,
+    stamps: Reserved(u64),
     sections_max: usize,
-    refs: []Ref,
+    refs: Reserved(Ref),
     four: Table(Four),
     eight: Table(Eight),
     sixteen: Table(Sixteen),
@@ -199,29 +202,26 @@ pub const Sections = struct {
         if (marks.len == 0 or marks.len > std.math.maxInt(u16) + 1 or rows == 0 or sections_max == 0) return error.InvalidConfiguration;
         const total = try std.math.mul(usize, rows, sections_max);
         if (total > std.math.maxInt(u32)) return error.InvalidConfiguration;
-        const self: Sections = .{
+        return .{
             .marks = marks,
-            .marked = try allocator.alloc(u8, total),
-            .stamps = try allocator.alloc(u64, total),
+            .marked = try .init(allocator, total),
+            .stamps = try .init(allocator, total),
             .sections_max = sections_max,
-            .refs = try allocator.alloc(Ref, total),
+            .refs = try .init(allocator, total),
             .four = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
             .eight = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
             .sixteen = .{ .entries = try .init(allocator, pool), .owners = try .init(allocator, pool) },
         };
-        @memset(self.refs, .unloaded);
-        @memset(self.marked, 0);
-        @memset(self.stamps, 0);
-        return self;
     }
 
     pub fn isLoaded(self: *const Sections, row: u32, section: usize) bool {
-        return self.refs[self.refOf(row, section)] != Ref.unloaded;
+        const at = self.refOf(row, section);
+        return at < self.refs.high and self.refs.at(at).* != Ref.unloaded;
     }
 
     /// A loaded section's blocks.
     pub fn view(self: *const Sections, row: u32, section: usize) View {
-        const ref = self.refs[self.refOf(row, section)];
+        const ref = self.refs.at(self.refOf(row, section)).*;
         assert(ref != Ref.unloaded);
         return .{ .owner = self, .stamp = self.stamp, .blocks = switch (ref.width) {
             .uniform => .{ .uniform = @intCast(ref.at) },
@@ -233,17 +233,24 @@ pub const Sections = struct {
 
     /// The bits a section may hold.
     pub fn marksOf(self: *const Sections, row: u32, section: usize) u8 {
-        return self.marked[self.refOf(row, section)];
+        const at = self.refOf(row, section);
+        return if (at < self.marked.high) self.marked.at(at).* else 0;
     }
 
     pub fn stampOf(self: *const Sections, row: u32, section: usize) u64 {
-        return self.stamps[self.refOf(row, section)];
+        const at = self.refOf(row, section);
+        return if (at < self.stamps.high) self.stamps.at(at).* else 0;
     }
 
     /// Brings a section in. One holding a state there is none of went bad, and is refused whole.
     pub fn load(self: *Sections, row: u32, section: usize, given: Packed) !void {
         const at: u32 = @intCast(self.refOf(row, section));
-        assert(self.refs[at] == Ref.unloaded);
+        // The row's sections are known from now on, unloaded until they come.
+        const row_end = self.refOf(row, 0) + self.sections_max;
+        self.refs.fillTo(row_end, .unloaded) catch unreachable;
+        self.marked.fillTo(row_end, 0) catch unreachable;
+        self.stamps.fillTo(row_end, 0) catch unreachable;
+        assert(self.refs.at(at).* == Ref.unloaded);
         var marked: u8 = 0;
         for (given.states()) |state| {
             if (state >= self.marks.len) return error.Corrupt;
@@ -268,20 +275,22 @@ pub const Sections = struct {
             },
         };
         self.stamp += 1;
-        self.stamps[at] = self.stamp;
-        self.refs[at] = ref;
-        self.marked[at] = marked;
+        self.stamps.at(at).* = self.stamp;
+        self.refs.at(at).* = ref;
+        self.marked.at(at).* = marked;
     }
 
     /// A column's sections go.
     pub fn unload(self: *Sections, row: u32) void {
         self.stamp += 1;
+        // Past the last row a section came into, none is loaded.
+        if (self.refOf(row, 0) >= self.refs.high) return;
         for (0..self.sections_max) |section| {
             const at = self.refOf(row, section);
-            self.drop(self.refs[at]);
-            self.refs[at] = .unloaded;
-            self.marked[at] = 0;
-            self.stamps[at] = 0;
+            self.drop(self.refs.at(at).*);
+            self.refs.at(at).* = .unloaded;
+            self.marked.at(at).* = 0;
+            self.stamps.at(at).* = 0;
         }
     }
 
@@ -294,14 +303,14 @@ pub const Sections = struct {
         if (old == state) return old;
         try self.write(at, index, state);
         self.stamp += 1;
-        self.stamps[at] = self.stamp;
-        self.marked[at] |= self.marks[state];
+        self.stamps.at(at).* = self.stamp;
+        self.marked.at(at).* |= self.marks[state];
         return old;
     }
 
     fn write(self: *Sections, at: usize, index: u12, state: u16) !void {
         while (true) {
-            const ref = self.refs[at];
+            const ref = self.refs.at(at).*;
             assert(ref != Ref.unloaded);
             switch (ref.width) {
                 .uniform => {
@@ -310,7 +319,7 @@ pub const Sections = struct {
                     entry.* = .{ .palette = @splat(0), .words = @splat(0) };
                     entry.palette[0] = @intCast(ref.at);
                     entry.palette[1] = state;
-                    self.refs[at] = .{ .at = @intCast(entry_at), .width = .four };
+                    self.refs.at(at).* = .{ .at = @intCast(entry_at), .width = .four };
                     setFour(entry, index, 1);
                     return;
                 },
@@ -323,7 +332,7 @@ pub const Sections = struct {
                     wide.palette[0..16].* = entry.palette;
                     for (&wide.bytes, 0..) |*byte, cell| byte.* = @as(u4, @truncate(entry.words[cell >> 4] >> @intCast((cell & 15) * 4)));
                     self.drop(ref);
-                    self.refs[at] = .{ .at = @intCast(wide_at), .width = .eight };
+                    self.refs.at(at).* = .{ .at = @intCast(wide_at), .width = .eight };
                 },
                 .eight => {
                     const entry = self.eight.entries.at(ref.at);
@@ -335,7 +344,7 @@ pub const Sections = struct {
                     const wide = self.sixteen.entries.at(wide_at);
                     for (&wide.states, entry.bytes) |*into, byte| into.* = entry.palette[byte];
                     self.drop(ref);
-                    self.refs[at] = .{ .at = @intCast(wide_at), .width = .sixteen };
+                    self.refs.at(at).* = .{ .at = @intCast(wide_at), .width = .sixteen };
                 },
                 .sixteen => {
                     self.sixteen.entries.at(ref.at).states[index] = state;
@@ -383,8 +392,8 @@ pub const Sections = struct {
             table.entries.at(ref.at).* = table.entries.at(last).*;
             const moved = table.owners.at(last).*;
             table.owners.at(ref.at).* = moved;
-            assert(self.refs[moved.ref] == Ref{ .at = @intCast(last), .width = ref.width });
-            self.refs[moved.ref] = ref;
+            assert(self.refs.at(moved.ref).* == Ref{ .at = @intCast(last), .width = ref.width });
+            self.refs.at(moved.ref).* = ref;
         }
         table.entries.pop();
         table.owners.pop();

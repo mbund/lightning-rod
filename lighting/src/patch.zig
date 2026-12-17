@@ -11,6 +11,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const lighting = @import("lighting.zig");
+const Reserved = @import("system").Reserved;
 const Cells = @import("chunks").section_tables.Cells;
 
 /// Light sections a column may have, one beyond each end of its world sections.
@@ -116,19 +117,20 @@ pub const Patcher = struct {
         assert(capacity != 0 and capacity <= cells_max);
         const seen = try allocator.alloc(u64, (cells_max + 63) / 64);
         errdefer allocator.free(seen);
-        const log = try allocator.alloc(u32, 2 * capacity);
-        errdefer allocator.free(log);
-        const removals = try allocator.alloc(u32, capacity);
-        errdefer allocator.free(removals);
-        const increases = try allocator.alloc(u32, 4 * capacity);
+        // Queues, each valid below its count, so their room is reserved and never written whole.
+        const log = try Reserved(u32).places(allocator, 2 * capacity);
+        errdefer Reserved(u32).release(allocator, log);
+        const removals = try Reserved(u32).places(allocator, capacity);
+        errdefer Reserved(u32).release(allocator, removals);
+        const increases = try Reserved(u32).places(allocator, 4 * capacity);
         @memset(seen, 0);
         return .{ .registry = registry, .seen = seen, .log = log, .removals = removals, .increases = increases };
     }
 
     pub fn deinit(self: *Patcher, allocator: std.mem.Allocator) void {
-        allocator.free(self.increases);
-        allocator.free(self.removals);
-        allocator.free(self.log);
+        Reserved(u32).release(allocator, self.increases);
+        Reserved(u32).release(allocator, self.removals);
+        Reserved(u32).release(allocator, self.log);
         allocator.free(self.seen);
         self.* = undefined;
     }

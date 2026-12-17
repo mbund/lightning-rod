@@ -5,6 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .chunks = .{ .path = "../chunks" },
+        .system = .{ .path = "../system" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

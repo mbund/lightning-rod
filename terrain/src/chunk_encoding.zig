@@ -214,8 +214,8 @@ pub const Workspace = struct {
         self.data = .{
             .source = source,
             // A column whose data a packet cannot hold cannot be sent at all.
-            .bytes = try allocator.alloc(u8, sessions.packet_bytes_max),
-            .spans = try allocator.alloc(BlockEntityData.Span, section_views.maximum_sections * 4096),
+            .bytes = try lightning_rod.system.Reserved(u8).places(allocator, sessions.packet_bytes_max),
+            .spans = try lightning_rod.system.Reserved(BlockEntityData.Span).places(allocator, section_views.maximum_sections * 4096),
         };
     }
 

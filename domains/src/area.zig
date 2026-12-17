@@ -6,6 +6,7 @@
 const std = @import("std");
 
 const assert = std.debug.assert;
+const Reserved = @import("lightning_rod").system.Reserved;
 
 pub const Column = @import("entities").Column;
 
@@ -65,15 +66,21 @@ pub fn Area(comptime Level: type) type {
         keys: []u64,
         order: []u32,
         tile_count: usize = 0,
+        /// Tiles below `tiles_used` were taken at some time, those given back since are `vacant`, a
+        /// stack taken before any never used. Room past `tiles_used` is reserved, never written.
         tiles: []Tile,
+        tiles_used: usize = 0,
         vacant: []u32,
-        vacant_count: usize,
+        vacant_count: usize = 0,
         last_key: u64 = std.math.maxInt(u64),
         last_tile: u32 = none,
 
+        /// Rows below `rows_used` were given at some time, those let go of since are `free`, a stack
+        /// given before any never used. Room past `rows_used` is reserved, never written.
         rows: []Row,
+        rows_used: usize = 0,
         free: []u32,
-        free_count: usize,
+        free_count: usize = 0,
 
         sources: []?Source,
         next_sources: []?Source,
@@ -96,14 +103,12 @@ pub fn Area(comptime Level: type) type {
             const across = (2 * (widest + levels - 1) + tile_side - 1) / tile_side + 1;
             const tile_room = config.sources * across * across + config.forced * 4;
             var self: Self = .{
-                .keys = try allocator.alloc(u64, tile_room),
-                .order = try allocator.alloc(u32, tile_room),
-                .tiles = try allocator.alloc(Tile, tile_room),
-                .vacant = try allocator.alloc(u32, tile_room),
-                .vacant_count = tile_room,
+                .keys = try Reserved(u64).places(allocator, tile_room),
+                .order = try Reserved(u32).places(allocator, tile_room),
+                .tiles = try Reserved(Tile).places(allocator, tile_room),
+                .vacant = try Reserved(u32).places(allocator, tile_room),
                 .rows = undefined,
                 .free = undefined,
-                .free_count = undefined,
                 .sources = try allocator.alloc(?Source, config.sources),
                 .next_sources = try allocator.alloc(?Source, config.sources),
                 .told = try allocator.alloc(u32, config.sources),
@@ -116,16 +121,11 @@ pub fn Area(comptime Level: type) type {
                 const side = 2 * (widest + level) + 1;
                 const room = config.sources * side * side + config.forced * forced_side * forced_side;
                 // Nothing is reached twice at once, so no more stop, or start, than there is room for.
-                self.changes[level] = .{ .started = try allocator.alloc(Change, room), .stopped = try allocator.alloc(Change, room) };
+                self.changes[level] = .{ .started = try Reserved(Change).places(allocator, room), .stopped = try Reserved(Change).places(allocator, room) };
                 if (level + 1 < levels) continue;
-                self.rows = try allocator.alloc(Row, room);
-                self.free = try allocator.alloc(u32, room);
-                self.free_count = room;
+                self.rows = try Reserved(Row).places(allocator, room);
+                self.free = try Reserved(u32).places(allocator, room);
             }
-            @memset(self.rows, .{});
-            for (self.free, 0..) |*row, at| row.* = @intCast(self.free.len - 1 - at);
-            for (self.vacant, 0..) |*tile, at| tile.* = @intCast(self.vacant.len - 1 - at);
-            for (self.tiles) |*tile| tile.* = .{ .rows = @splat(none), .used = 0 };
             @memset(self.sources, null);
             @memset(self.next_sources, null);
             @memset(self.is_told, false);
@@ -133,10 +133,16 @@ pub fn Area(comptime Level: type) type {
         }
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-            inline for (.{ "keys", "order", "tiles", "vacant", "rows", "free", "sources", "next_sources", "told", "is_told", "forced" }) |name| allocator.free(@field(self, name));
+            Reserved(u64).release(allocator, self.keys);
+            Reserved(u32).release(allocator, self.order);
+            Reserved(Tile).release(allocator, self.tiles);
+            Reserved(u32).release(allocator, self.vacant);
+            Reserved(Row).release(allocator, self.rows);
+            Reserved(u32).release(allocator, self.free);
+            inline for (.{ "sources", "next_sources", "told", "is_told", "forced" }) |name| allocator.free(@field(self, name));
             for (&self.changes) |change| {
-                allocator.free(change.started);
-                allocator.free(change.stopped);
+                Reserved(Change).release(allocator, change.started);
+                Reserved(Change).release(allocator, change.stopped);
             }
             self.* = undefined;
         }
@@ -147,7 +153,8 @@ pub fn Area(comptime Level: type) type {
         }
 
         pub fn count(self: *const Self) usize {
-            return self.rows.len - self.free_count;
+            assert(self.free_count <= self.rows_used and self.rows_used <= self.rows.len);
+            return self.rows_used - self.free_count;
         }
 
         /// The row of a column reached at any level, none of one that is not.
@@ -163,11 +170,13 @@ pub fn Area(comptime Level: type) type {
         }
 
         pub fn reachedRow(self: *const Self, row: u32, level: Level) bool {
-            return self.rows[row].sources[@backingInt(level)] != 0;
+            assert(row < self.rows.len);
+            // None past the rows ever given reaches anything.
+            return row < self.rows_used and self.rows[row].sources[@backingInt(level)] != 0;
         }
 
         pub fn columnOf(self: *const Self, row: u32) Column {
-            assert(self.rows[row].sources[levels - 1] != 0);
+            assert(row < self.rows_used and self.rows[row].sources[levels - 1] != 0);
             return self.rows[row].column;
         }
 
@@ -286,8 +295,7 @@ pub fn Area(comptime Level: type) type {
             if (tile == none) tile = self.addTile(key);
             const cell = &self.tiles[tile].rows[cellOf(column)];
             if (cell.* == none) {
-                self.free_count -= 1;
-                cell.* = self.free[self.free_count];
+                cell.* = self.giveRow();
                 self.rows[cell.*] = .{ .column = column };
                 self.tiles[tile].used += 1;
             }
@@ -318,11 +326,25 @@ pub fn Area(comptime Level: type) type {
             }
             if (row.sources[levels - 1] != 0) return;
             row.* = .{};
+            assert(cell.* < self.rows_used and self.free_count < self.rows_used);
             self.free[self.free_count] = cell.*;
             self.free_count += 1;
             cell.* = none;
             self.tiles[tile].used -= 1;
             if (self.tiles[tile].used == 0) self.removeTile(key, tile);
+        }
+
+        /// The last row let go of, else the lowest never given. The sources and what is forced are
+        /// bounded, so there is always one.
+        fn giveRow(self: *Self) u32 {
+            assert(self.free_count <= self.rows_used and self.rows_used <= self.rows.len);
+            if (self.free_count > 0) {
+                self.free_count -= 1;
+                return self.free[self.free_count];
+            }
+            assert(self.rows_used < self.rows.len);
+            self.rows_used += 1;
+            return @intCast(self.rows_used - 1);
         }
 
         fn inBounds(column: Column) bool {
@@ -365,10 +387,19 @@ pub fn Area(comptime Level: type) type {
 
         fn addTile(self: *Self, key: u64) u32 {
             const at = self.lowerBound(key);
-            // The sources and what is forced are bounded, so there is always a tile.
-            assert(self.vacant_count > 0);
-            self.vacant_count -= 1;
-            const tile = self.vacant[self.vacant_count];
+            // The sources and what is forced are bounded, so there is always a tile: the last given
+            // back, else the lowest never used, which is empty from now on. One given back is empty.
+            assert(self.vacant_count <= self.tiles_used and self.tiles_used <= self.tiles.len);
+            const tile: u32 = if (self.vacant_count > 0) vacant: {
+                self.vacant_count -= 1;
+                break :vacant self.vacant[self.vacant_count];
+            } else fresh: {
+                assert(self.tiles_used < self.tiles.len);
+                self.tiles[self.tiles_used] = .{ .rows = @splat(none), .used = 0 };
+                self.tiles_used += 1;
+                break :fresh @intCast(self.tiles_used - 1);
+            };
+            assert(self.tiles[tile].used == 0);
             @memmove(self.keys[at + 1 .. self.tile_count + 1], self.keys[at..self.tile_count]);
             @memmove(self.order[at + 1 .. self.tile_count + 1], self.order[at..self.tile_count]);
             self.keys[at] = key;
@@ -383,6 +414,7 @@ pub fn Area(comptime Level: type) type {
             @memmove(self.keys[at .. self.tile_count - 1], self.keys[at + 1 .. self.tile_count]);
             @memmove(self.order[at .. self.tile_count - 1], self.order[at + 1 .. self.tile_count]);
             self.tile_count -= 1;
+            assert(self.vacant_count < self.tiles_used);
             self.vacant[self.vacant_count] = tile;
             self.vacant_count += 1;
             self.last_key = std.math.maxInt(u64);
@@ -396,7 +428,7 @@ pub fn Area(comptime Level: type) type {
             row: usize = 0,
 
             pub fn next(self: *Iterator) ?Change {
-                while (self.row < self.area.rows.len) {
+                while (self.row < self.area.rows_used) {
                     defer self.row += 1;
                     const row = &self.area.rows[self.row];
                     if (row.sources[@backingInt(self.level)] != 0) return .{ .column = row.column, .row = @intCast(self.row) };
@@ -467,7 +499,8 @@ test "what is reached is what some source or forced column covers, and changes t
                 }
             };
             try std.testing.expectEqual(reached[2], area.count());
-            try std.testing.expectEqual(area.tiles.len, area.tile_count + area.vacant_count);
+            try std.testing.expectEqual(area.tiles_used, area.tile_count + area.vacant_count);
+            try std.testing.expectEqual(area.rows_used, area.count() + area.free_count);
         }
     }
 }

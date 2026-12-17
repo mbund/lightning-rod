@@ -247,7 +247,7 @@ pub const MemoryLight = struct {
             .results = try allocator.create(Results),
             .taken = try allocator.create(Results),
             .frames = try .init(allocator),
-            .scratch = try allocator.create([capacity][section_bytes]u8),
+            .scratch = &(try system.Reserved([capacity][section_bytes]u8).places(allocator, 1))[0],
             .frame_stale = try .initEmpty(allocator, rows),
             .leaving = try allocator.alloc(Key, rows),
             .inputs = blocks.deps.inputs,
@@ -255,15 +255,16 @@ pub const MemoryLight = struct {
             .handover = .{
                 .entries = try allocator.alloc(Handed, Handover.slots(domains.simulation.maximum_radius)),
                 .used = try allocator.alloc(bool, Handover.slots(domains.simulation.maximum_radius)),
-                .bytes = try allocator.alloc([capacity][section_bytes]u8, Handover.slots(domains.simulation.maximum_radius)),
+                .bytes = try system.Reserved([capacity][section_bytes]u8).places(allocator, Handover.slots(domains.simulation.maximum_radius)),
             },
         };
         @memset(self.unsent, .{ 0, 0 });
         @memset(self.handover.used, false);
         @memset(self.pending_counts, 0);
         @memset(self.pending_steps, 0);
-        self.results.* = .{ .bytes = try allocator.create([in_flight][capacity][section_bytes]u8) };
-        self.taken.* = .{ .bytes = try allocator.create([in_flight][capacity][section_bytes]u8) };
+        // Light is copied in before it is read, so none of it is written here.
+        self.results.* = .{ .bytes = &(try system.Reserved([in_flight][capacity][section_bytes]u8).places(allocator, 1))[0] };
+        self.taken.* = .{ .bytes = &(try system.Reserved([in_flight][capacity][section_bytes]u8).places(allocator, 1))[0] };
         // A column ticks once its light is here, as vanilla's are lit before they tick: dark light
         // read meanwhile would spawn monsters by day and stop crops.
         // Edits are heard before the store has them, so light handed for a frame is known stale before

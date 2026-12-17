@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const chunks = @import("chunks");
 const lighting = @import("lighting.zig");
+const Reserved = @import("system").Reserved;
 const patch = lighting.patch;
 
 const Pages = chunks.section_tables.Pages;
@@ -46,6 +47,8 @@ pub const WorldLight = struct {
     dense: Pages.Array([section_bytes]u8),
     /// The ref of each dense section, by place.
     owners: Pages.Array(u32),
+    /// By row, layer and light section, written as a row's light comes: those of a row read only while
+    /// it is lit.
     refs: []Ref,
     /// By row, how many world sections the column has, and 0 while it has no light.
     counts: []u8,
@@ -67,12 +70,11 @@ pub const WorldLight = struct {
             .pool = pool,
             .dense = try .init(allocator, pool),
             .owners = try .init(allocator, pool),
-            .refs = try allocator.alloc(Ref, rows * row_refs),
+            .refs = try Reserved(Ref).places(allocator, rows * row_refs),
             .counts = try allocator.alloc(u8, rows),
             .skylight = try .initEmpty(allocator, rows),
             .patcher = try patch.Patcher.init(allocator, registry, patch_cells),
         };
-        @memset(self.refs, .dark);
         @memset(self.counts, 0);
         return self;
     }
@@ -84,6 +86,7 @@ pub const WorldLight = struct {
     /// A column's light comes in. Memory used up changes nothing.
     pub fn load(self: *WorldLight, row: u32, count: u8, skylight: bool, light: *const Sections) !void {
         assert(!self.isLit(row) and count != 0 and @as(usize, count) + 2 <= sections_max);
+        @memset(self.refs[refOf(row, 0, 0)..][0..row_refs], .dark);
         for (0..2) |layer| for (0..@as(usize, count) + 2) |section| {
             const at = refOf(row, layer, section);
             self.refs[at] = switch (light.light[layer][section]) {

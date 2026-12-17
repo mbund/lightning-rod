@@ -228,7 +228,7 @@ pub const Explosions = struct {
             // apart before the explosion is refused.
             .collected = try allocator.alloc(BlockLoot.Pop, cube_cells * 2),
             .seen = try allocator.alloc(Seen, seen_slots),
-            .found = (try Reserved(Reached).init(allocator, deps.entities.directory.capacity())).first(deps.entities.directory.capacity()),
+            .found = try Reserved(Reached).places(allocator, deps.entities.directory.capacity()),
             .exploded = try allocator.alloc(?Exploded, states),
             .keeps_drops = try allocator.alloc(bool, states),
             .knocks = try allocator.alloc(world_effects.Effects.Knock, deps.players.records.len),
