@@ -3641,7 +3641,7 @@ pub const Streaming = struct {
     /// neighbourhood, else the records of their sections. Nothing is classified here. Sections an
     /// edit made unknown are learned from their blocks, as every edit is, and a column the
     /// geometry knows nothing of waits for its tile to be prepared.
-    fn learnTopologies(self: *Streaming, columns: []const chunks.classification.Column, player: usize) !Learned {
+    pub fn learnTopologies(self: *Streaming, columns: []const chunks.classification.Column, player: usize) !Learned {
         assert(columns.len > 0 and columns.len <= chunks.classification.column_batch_max);
         const dimension = self.deps.worlds.get(columns[0].world).?.dimension;
         const minimum = dimension.minimumSection();
