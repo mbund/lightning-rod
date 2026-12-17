@@ -267,8 +267,9 @@ pub const Ticks = struct {
         if (run == self.run) return 0;
         // The server went down with it loaded: from when that run ended.
         var end: [8]u8 = undefined;
-        const found = try self.table().get(&runKey(run), &end);
-        return self.queue.now -| if (found == 8) std.mem.readInt(u64, &end, .little) else self.begun;
+        const found = try self.table().get(&runKey(run), &end) orelse return self.queue.now -| self.begun;
+        if (found != end.len) return error.Corrupt;
+        return self.queue.now -| std.mem.readInt(u64, &end, .little);
     }
 
     /// A column's ticks as they lie in its record.
