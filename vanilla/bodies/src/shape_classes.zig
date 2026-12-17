@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const game_data = @import("game_data");
-const body = @import("body.zig");
 
 const physics = game_data.physics;
 const Boxes = physics.Boxes;
@@ -16,7 +15,17 @@ pub const empty: u16 = 0;
 /// The most boxes one shape holds, which bounds the grid two shapes are compared on.
 const boxes_max = 32;
 
-/// Fills each state's class. Startup only: it compares shapes that share bounds cell by cell.
+/// BlockState.getCollisionShape with no entity (CollisionContext.empty): scaffolding is stable,
+/// since the empty context counts as above every block, and powder snow has no shape.
+pub fn contextFreeBoxes(state: u16, x: i32, z: i32) game_data.physics.Boxes {
+    const registry = game_data.registry;
+    const scaffolding = registry.block_state_to_block[registry.block_scaffolding_default_state];
+    if (registry.block_state_to_block[state] == scaffolding) return game_data.physics.spawnCollision(state, x, -1, z);
+    return game_data.physics.spawnCollision(state, x, 0, z);
+}
+
+/// Fills each state's class. The build runs it (`fixed_states.derive`): it compares shapes that
+/// share bounds cell by cell.
 /// Shapes and classes are numbered in the order their first state comes.
 pub fn classify(allocator: std.mem.Allocator, classes: []u16) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -27,7 +36,7 @@ pub fn classify(allocator: std.mem.Allocator, classes: []u16) !void {
     var shaped: std.ArrayList(Shaped) = .empty;
     for (classes, 0..) |*class, index| {
         const state: u16 = @intCast(index);
-        var boxes = body.contextFreeBoxes(state, 0, 0);
+        var boxes = contextFreeBoxes(state, 0, 0);
         boxes.translation = @splat(0);
         if (boxes.count == 0) {
             class.* = empty;

@@ -1377,14 +1377,7 @@ test "a box stops at a block and steps up a slab" {
     try std.testing.expectEqual(@as(f64, 0.3), collideBox(obstacle, moving.move(.{ 0, 0.5, 0 }), 0, 0.3));
 }
 
-/// BlockState.getCollisionShape with no entity (CollisionContext.empty): scaffolding is stable,
-/// since the empty context counts as above every block, and powder snow has no shape.
-pub fn contextFreeBoxes(state: u16, x: i32, z: i32) game_data.physics.Boxes {
-    const registry = game_data.registry;
-    const scaffolding = registry.block_state_to_block[registry.block_scaffolding_default_state];
-    if (registry.block_state_to_block[state] == scaffolding) return game_data.physics.spawnCollision(state, x, -1, z);
-    return game_data.physics.spawnCollision(state, x, 0, z);
-}
+pub const contextFreeBoxes = shape_classes.contextFreeBoxes;
 
 /// Shapes.collide along Y against the shapes a query yields, as EntityType.getYOffset asks.
 pub fn collideVertical(level: *const Level, query: Box, context: Context, moving: Box, distance: f64) !f64 {

@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
 
 /// Builds the vanilla server for game data other than the default, such as an older canonical
 /// release. Every package that reads game data gets this one, and the vanilla definitions are
-/// generated again with the host build of it.
+/// generated again with the host build of it, as are the bodies' state tables.
 pub fn replaceGameData(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, gameplay: *std.Build.Module, host_gameplay: *std.Build.Module) void {
     inline for (.{ "players", "occlusion", "terrain", "replication", "vanilla_content", "vanilla_world", "vanilla_items", "vanilla_crafting", "vanilla_item_entities", "vanilla_inventory", "vanilla_survival", "vanilla_blocks", "vanilla_bodies", "vanilla_mobs", "vanilla_cow", "vanilla_sheep", "vanilla_skeleton", "vanilla_containers", "vanilla_chests", "vanilla_crafting_tables", "vanilla_campfires", "vanilla_falling_blocks", "vanilla_furnaces", "vanilla_definitions" }) |name|
         b.dependency(name, .{ .target = target, .optimize = optimize }).module(name).addImport("game_data", gameplay);
@@ -57,4 +57,6 @@ pub fn replaceGameData(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     const generator = @import("vanilla_definitions").contentGenerator(definitions.builder, if (shared) gameplay else host_gameplay);
     const prepared = b.addRunArtifact(generator).addOutputFileArg("vanilla_content.zig");
     definitions.module("vanilla_definitions").addAnonymousImport("generated_definitions", .{ .root_source_file = prepared });
+    const bodies = b.dependency("vanilla_bodies", .{ .target = target, .optimize = optimize });
+    bodies.module("vanilla_bodies").addAnonymousImport("body_states", .{ .root_source_file = @import("vanilla_bodies").stateTable(bodies.builder, if (shared) gameplay else host_gameplay) });
 }
