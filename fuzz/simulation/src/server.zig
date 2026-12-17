@@ -108,6 +108,8 @@ pub const Setup = struct {
     /// The store's budgets in place of its own: small, a short run commits its pages and replaces
     /// its WAL many times.
     budgets: ?struct { maximum_wal_pages: u32, checkpoint_bytes: u64 } = null,
+    /// Where the store names a file it found damaged, opening or later.
+    damage: ?*lightning_rod.storage.Damage = null,
 };
 
 /// A server as the bench runs one: its store in a directory, its sessions, its simulation and the
@@ -150,7 +152,7 @@ pub const Server = struct {
         const backing = self.memory.allocator("tick-bench");
         self.backing = backing;
         self.store_metrics = try .init(backing, io, .{ .capacity = 64 });
-        var store_options: lightning_rod.storage.Store.Options = .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics };
+        var store_options: lightning_rod.storage.Store.Options = .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics, .damage = options.damage };
         if (options.budgets) |budgets| {
             store_options.maximum_wal_pages = budgets.maximum_wal_pages;
             store_options.checkpoint_bytes = budgets.checkpoint_bytes;
