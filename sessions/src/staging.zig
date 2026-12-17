@@ -8,6 +8,7 @@
 //! state to wait out, so nothing that sends can fail for room.
 
 const std = @import("std");
+const Reserved = @import("system").Reserved;
 const assert = std.debug.assert;
 
 pub const Staging = struct {
@@ -43,13 +44,14 @@ pub const Staging = struct {
         errdefer allocator.free(lanes);
         var made: usize = 0;
         errdefer for (lanes[0..made]) |each| {
-            allocator.free(each.bytes);
-            allocator.free(each.entries);
+            Reserved(u8).release(allocator, each.bytes);
+            Reserved(Entry).release(allocator, each.entries);
         };
+        // A lane is written before it is read, below what it holds, so its room is reserved.
         for (lanes, config.lanes) |*each, wanted| {
-            const memory = try allocator.alloc(u8, wanted.bytes);
-            errdefer allocator.free(memory);
-            each.* = .{ .role = wanted.role, .bytes = memory, .entries = try allocator.alloc(Entry, config.entries) };
+            const memory = try Reserved(u8).places(allocator, wanted.bytes);
+            errdefer Reserved(u8).release(allocator, memory);
+            each.* = .{ .role = wanted.role, .bytes = memory, .entries = try Reserved(Entry).places(allocator, config.entries) };
             made += 1;
         }
         return .{ .lanes = lanes, .entries_max = config.entries };
@@ -58,8 +60,8 @@ pub const Staging = struct {
     pub fn deinit(self: *Staging, allocator: std.mem.Allocator) void {
         for (self.lanes) |each| {
             assert(each.count == 0);
-            allocator.free(each.bytes);
-            allocator.free(each.entries);
+            Reserved(u8).release(allocator, each.bytes);
+            Reserved(Entry).release(allocator, each.entries);
         }
         allocator.free(self.lanes);
         self.* = undefined;

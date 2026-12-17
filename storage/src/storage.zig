@@ -811,6 +811,7 @@ pub const Store = struct {
     };
     const CheckpointPage = struct { id: u64, offset: u64 };
     const RecoveredPage = struct { id: u64, offset: u64, owner: u32 };
+    const Workspace = system.ReservedAligned(u8, .of(RecoveredPage));
     const Phase = enum { idle, collecting, copying, copy_read, copy_write, database_sync, materializing, replacement_reset, replacement_open, replacement_header, replacement_sync, replacement_copy, replacement_read, replacement_write, replacement_verify, replacement_rename, replacement_close, directory_sync, reclaiming, discard_replacement };
     const Sync = enum { none, wal };
     const CommitMetrics = struct {
@@ -1078,15 +1079,17 @@ pub const Store = struct {
         wal_started.end();
         const buffers_started = buffers_timer.start();
         const dirty_started = dirty_timer.start();
-        const dirty = try allocator.alloc(u64, options.maximum_wal_pages);
-        errdefer allocator.free(dirty);
+        // The dirty pages are a list valid below its count, and the workspace is written before it is
+        // read: both are reserved room sized by the WAL's bound.
+        const dirty = try system.Reserved(u64).places(allocator, options.maximum_wal_pages);
+        errdefer system.Reserved(u64).release(allocator, dirty);
         dirty_started.end();
         const tasks_started = tasks_timer.start();
         const checkpoint_length = @sizeOf(CheckpointPage) * options.maximum_wal_pages;
         const checksum_length = @sizeOf([8]u8) * options.maximum_wal_pages;
         const workspace_length = @max(@sizeOf(RecoveredPage) * options.maximum_wal_pages, checkpoint_length + 2 * checksum_length);
-        const workspace = try allocator.alignedAlloc(u8, .of(RecoveredPage), workspace_length);
-        errdefer allocator.free(workspace);
+        const workspace = try Workspace.places(allocator, workspace_length);
+        errdefer Workspace.release(allocator, workspace);
         const checkpoint_pages = std.mem.bytesAsSlice(CheckpointPage, workspace[0..checkpoint_length]);
         tasks_started.end();
         const resources = options.resources orelse try Resources.init(allocator, io, .{ .readers = options.readers, .io_mode = options.io_mode });
@@ -2572,8 +2575,8 @@ pub const Store = struct {
         closeDatabase(self.io, self.database);
         self.directory.close(self.io);
         self.locations.deinit(self.allocator);
-        self.allocator.free(self.workspace);
-        self.allocator.free(self.dirty);
+        Workspace.release(self.allocator, self.workspace);
+        system.Reserved(u64).release(self.allocator, self.dirty);
         self.allocator.free(self.name);
         self.allocator.free(self.wal_name);
         self.allocator.free(self.temporary_name);

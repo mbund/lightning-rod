@@ -13,6 +13,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const storage = @import("storage");
+const Reserved = storage.system.Reserved;
+const Ring = storage.system.ReservedAligned(u8, .@"8");
 const metrics = @import("metrics");
 const log_module = @import("log.zig");
 const table_module = @import("table.zig");
@@ -280,7 +282,8 @@ pub const Keeper = struct {
             .left_out = left_out,
             .log = log,
             .journal = .{ .context = self, .owned = owned, .commit = journalCommit, .wait = journalWait, .state = journalState },
-            .ring = try allocator.alignedAlloc(u8, .@"8", configuration.ring_bytes),
+            // Entries are written into the ring before they are read, so its room is reserved.
+            .ring = try Ring.places(allocator, configuration.ring_bytes),
             .tick = .init(tick),
             .durable_tick = .init(tick),
             .last_tick = tick,
@@ -298,7 +301,7 @@ pub const Keeper = struct {
         };
         if (configuration.audit) {
             const audit = try allocator.create(AuditState);
-            audit.* = .{ .value = try allocator.alloc(u8, audit_value_max) };
+            audit.* = .{ .value = try Reserved(u8).places(allocator, audit_value_max) };
             self.audit = audit;
         }
         if (recovered.rows != 0) std.log.info("event=log_replayed rows={d} tick={d}", .{ recovered.rows, tick });
@@ -310,10 +313,10 @@ pub const Keeper = struct {
         assert(self.thread == null and self.store.journal == null);
         self.log.deinit(self.allocator);
         if (self.owns_resources) self.resources.deinit();
-        self.allocator.free(self.ring);
+        Ring.release(self.allocator, self.ring);
         const allocator = self.allocator;
         if (self.audit) |audit| {
-            allocator.free(audit.value);
+            Reserved(u8).release(allocator, audit.value);
             allocator.destroy(audit);
         }
         allocator.destroy(self);
