@@ -12,6 +12,8 @@ const entities = @import("entities");
 const Tracking = @import("tracking.zig").Tracking;
 
 const IndexSet = lightning_rod.system.IndexSet;
+const Reserved = lightning_rod.system.Reserved;
+const assert = std.debug.assert;
 
 pub const Visit = struct {
     /// An owed slot and the entity it held when it was put in order: a slot let go and taken
@@ -33,7 +35,8 @@ pub const Visit = struct {
     owed_order: entities.Array(Owed),
     spare: entities.Array(Owed),
     /// The slots taken this tick and their ids, by id, and room to put the fresh in order: each
-    /// with its id, so putting them in order reads nothing else.
+    /// with its id, so putting them in order reads nothing else. Both are reserved room, valid
+    /// below `count` and the fresh count.
     order: []Owed,
     count: usize = 0,
     sorting: []Owed,
@@ -47,8 +50,8 @@ pub const Visit = struct {
             .fresh = try .init(allocator, slots),
             .owed_order = try .init(allocator, pool),
             .spare = try .init(allocator, pool),
-            .order = try allocator.alloc(Owed, slots),
-            .sorting = try allocator.alloc(Owed, slots),
+            .order = (try Reserved(Owed).init(allocator, slots)).first(slots),
+            .sorting = (try Reserved(Owed).init(allocator, slots)).first(slots),
         };
     }
 
@@ -98,6 +101,7 @@ pub const Visit = struct {
             while (changes.next()) |change| self.changed.insert(change.slot);
         }
         for (self.changed.values()) |slot| {
+            assert(slot < directory.high());
             self.taken.insert(slot);
             self.order[self.count] = .{ .id = directory.entry(@intCast(slot)).id, .slot = @intCast(slot) };
             self.count += 1;
