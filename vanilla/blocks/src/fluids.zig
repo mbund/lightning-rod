@@ -576,7 +576,7 @@ pub const Fluids = struct {
         var current = fluid;
         if (!current.still()) {
             const updated = try self.updatedState(world, position, block_state, current.kind);
-            const delay = self.nextTickDelay(world, position, current, updated);
+            const delay = try self.nextTickDelay(world, position, current, updated);
             if (updated.empty()) {
                 current = updated;
                 block_state = 0;
@@ -591,12 +591,12 @@ pub const Fluids = struct {
         try self.tryFlow(world, position, block_state, current);
     }
 
-    fn nextTickDelay(self: *Fluids, world: u32, position: chunks.Position, old: Fluid, new: Fluid) u32 {
+    fn nextTickDelay(self: *Fluids, world: u32, position: chunks.Position, old: Fluid, new: Fluid) !u32 {
         const rate = self.tickRate(world, old.kind);
         if (old.kind != .lava) return rate;
         // LavaFluid.getNextTickDelay: lava that rises waits longer, three times in four.
         if (old.empty() or new.empty() or old.falling or new.falling) return rate;
-        const above = self.fluidAboveMatches(world, position, new.kind) catch false;
+        const above = try self.fluidAboveMatches(world, position, new.kind);
         const new_height: f32 = if (above) 1 else @as(f32, @floatFromInt(new.amount)) / 9;
         const old_height: f32 = if (above) 1 else @as(f32, @floatFromInt(old.amount)) / 9;
         if (new_height > old_height and self.deps.levels.random.nextIntBounded(4) != 0) return rate * 4;
