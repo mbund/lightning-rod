@@ -734,17 +734,29 @@ const Cut = struct {
 
 /// Power cut the straight run's disk at operations drawn at random, and after ticks drawn so.
 const Cuts = struct {
-    allocator: std.mem.Allocator,
+    /// Cuts held until the tick's rows are on the tape: a tick averages two, one that commits the
+    /// store's pages more. Past it the tick's cuts are drawn as ever but not taken, and counted.
+    const images_max = 16;
+    /// The straight disk, the cuts pending and the stop's disk opened again.
+    const disks_max = 1 + images_max + 1;
+
     random: std.Random,
     server: ?*Server = null,
     tick: u64 = 0,
     stopping: bool = false,
-    pending: std.ArrayList(Cut) = .empty,
-    failure: ?anyerror = null,
+    pending: [images_max]Cut = undefined,
+    count: usize = 0,
+    not_taken: u64 = 0,
 
     fn deinit(self: *Cuts) void {
-        for (self.pending.items) |cut| cut.disk.release();
-        self.pending.deinit(self.allocator);
+        while (self.pop()) |cut| cut.disk.release();
+    }
+
+    /// The last cut taken, checked first.
+    fn pop(self: *Cuts) ?Cut {
+        if (self.count == 0) return null;
+        self.count -= 1;
+        return self.pending[self.count];
     }
 
     fn hook(self: *Cuts) SimulatedDisk.Hook {
@@ -769,30 +781,57 @@ const Cuts = struct {
         const keeper = server.keeper;
         const durable = @max(keeper.durable_tick.load(.acquire), server.store.durableTick());
         const committed = @max(keeper.tick.load(.acquire), server.store.lastTick());
-        const image = disk.image(policy);
-        self.pending.append(self.allocator, .{ .disk = image, .operation = at, .tick = self.tick, .durable = durable, .committed = committed, .policy = policy, .stopping = self.stopping }) catch |err| {
-            image.release();
-            self.failure = err;
-        };
+        if (self.count == images_max) {
+            self.not_taken += 1;
+            return;
+        }
+        self.pending[self.count] = .{ .disk = disk.image(policy), .operation = at, .tick = self.tick, .durable = durable, .committed = committed, .policy = policy, .stopping = self.stopping };
+        self.count += 1;
     }
 };
 
 /// What a power cut run checked: its cuts, those at an operation, the operations of the run and
-/// the commits of the store's own pages among them.
-const Checked = struct { cuts: usize = 0, at_operations: usize = 0, stopping: usize = 0, operations: u64 = 0, settles: u64 = 0 };
+/// the commits of the store's own pages among them, and the cuts drawn past `images_max`.
+const Checked = struct { cuts: usize = 0, at_operations: usize = 0, stopping: usize = 0, operations: u64 = 0, settles: u64 = 0, not_taken: u64 = 0 };
+
+/// What every check of a run opens its store and keeper with: the run's own budgets, as a restart
+/// opens with its own configuration, and one set of resources for all of them.
+const Check = struct {
+    store: lightning_rod.storage.Store.Options,
+    keeper: lightning_rod.records.Keeper.Configuration,
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, scene: server_module.Setup) !Check {
+        var store: lightning_rod.storage.Store.Options = .{ .path = world_path, .io_mode = .standard };
+        if (scene.budgets) |budgets| {
+            store.maximum_wal_pages = budgets.maximum_wal_pages;
+            store.checkpoint_bytes = budgets.checkpoint_bytes;
+        }
+        store.resources = try lightning_rod.storage.Resources.init(allocator, io, .{ .readers = store.readers, .io_mode = store.io_mode });
+        errdefer store.resources.?.deinit();
+        var keeper = check_keeper;
+        keeper.resources = try lightning_rod.records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
+        return .{ .store = store, .keeper = keeper };
+    }
+
+    fn deinit(self: *Check) void {
+        self.keeper.resources.?.deinit();
+        self.store.resources.?.deinit();
+    }
+};
 
 /// A seed's straight run, power cut at operations and after ticks as drawn, each disk the cut
 /// left checked as soon as every tick it may hold is on the tape. What was checked, or null if a
 /// cut parted.
 fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random, clock: *Clock, writer: *std.Io.Writer) !?Checked {
     const scene = setup(.power);
-    // The straight disk, the cuts pending at once and the stop's disk opened again.
-    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .bounds = .{ .disks_max = 64 } });
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .bounds = .{ .disks_max = Cuts.disks_max } });
     defer deterministic.deinit();
     const io = deterministic.io();
+    var check: Check = try .init(allocator, io, scene);
+    defer check.deinit();
     // Drawn apart from the events, so those are the same wherever power is cut.
     var planner: std.Random.DefaultPrng = .init(tape.seed ^ 0x9043_c07_5eed);
-    var cuts: Cuts = .{ .allocator = allocator, .random = planner.random() };
+    var cuts: Cuts = .{ .random = planner.random() };
     defer cuts.deinit();
     var checked: Checked = .{};
     var server: Server = undefined;
@@ -830,14 +869,13 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
         try tape.keepRows(server.keeper, tick);
         try interleave(&server, cuts.random);
         if (tick == 1 or tick == total or cuts.random.uintLessThan(u8, 16) == 0) cuts.take(deterministic.disk, null);
-        if (cuts.failure) |err| return err;
         // Every tick a cut so far may hold is on the tape.
         try tape.keepTables(server.keeper, &server.store);
-        while (cuts.pending.pop()) |cut| {
+        while (cuts.pop()) |cut| {
             const since = clock.now();
             checked.cuts += 1;
             if (cut.operation != null) checked.at_operations += 1;
-            const agreed = try powerCut(allocator, tape, cut, writer);
+            const agreed = try powerCut(allocator, &check, tape, cut, writer);
             clock.checked(since);
             if (!agreed) return null;
         }
@@ -853,30 +891,30 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
     cuts.server = null;
     deterministic.disk.hook = null;
     server.release();
-    if (cuts.failure) |err| return err;
-    if (!try keepStopped(allocator, tape, deterministic.disk, writer)) return null;
-    while (cuts.pending.pop()) |cut| {
+    if (!try keepStopped(allocator, &check, tape, deterministic.disk, writer)) return null;
+    while (cuts.pop()) |cut| {
         const since = clock.now();
         checked.cuts += 1;
         checked.stopping += 1;
         if (cut.operation != null) checked.at_operations += 1;
-        const agreed = try powerCut(allocator, tape, cut, writer);
+        const agreed = try powerCut(allocator, &check, tape, cut, writer);
         clock.checked(since);
         if (!agreed) return null;
     }
     checked.operations = deterministic.disk.operations;
+    checked.not_taken = cuts.not_taken;
     return checked;
 }
 
 /// The rows the stop left, on its disk opened again: still the last tick, whatever it anchored at
 /// it. Whether it held the last tick.
-fn keepStopped(allocator: std.mem.Allocator, tape: *Tape, disk: *SimulatedDisk, writer: *std.Io.Writer) !bool {
+fn keepStopped(allocator: std.mem.Allocator, check: *const Check, tape: *Tape, disk: *SimulatedDisk, writer: *std.Io.Writer) !bool {
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .disk = disk.image(.{ .mode = .persist }) });
     defer deterministic.deinit();
     const io = deterministic.io();
-    var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = world_path, .io_mode = .standard });
+    var store = try lightning_rod.storage.Store.init(allocator, io, check.store);
     defer store.deinit();
-    const keeper = try lightning_rod.records.Keeper.open(allocator, io, &store, check_keeper);
+    const keeper = try lightning_rod.records.Keeper.open(allocator, io, &store, check.keeper);
     defer keeper.close();
     if (store.lastTick() != tape.rows.items.len) {
         try writer.print("fuzz seed={d}: a stop after tick {d} left tick {d}\n", .{ tape.seed, tape.rows.items.len, store.lastTick() });
@@ -890,18 +928,18 @@ fn keepStopped(allocator: std.mem.Allocator, tape: *Tape, disk: *SimulatedDisk, 
 /// between the last synced when power was cut and the last made, every table's rows those the
 /// straight run committed at it. Those rows are what a server starts from, as one started after
 /// a crash after that tick does. Takes the disk over. Whether all agreed.
-fn powerCut(allocator: std.mem.Allocator, straight: *Tape, cut: Cut, writer: *std.Io.Writer) !bool {
+fn powerCut(allocator: std.mem.Allocator, check: *const Check, straight: *Tape, cut: Cut, writer: *std.Io.Writer) !bool {
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = straight.seed ^ cut.tick, .disk = cut.disk });
     defer deterministic.deinit();
     const io = deterministic.io();
     const where = "fuzz seed={d}: power cut in tick {d} at operation {?d} ({t}, seed {d})";
     const arguments = .{ straight.seed, cut.tick, cut.operation, cut.policy.mode, cut.policy.seed };
-    var store = lightning_rod.storage.Store.init(allocator, io, .{ .path = world_path, .io_mode = .standard }) catch |err| {
+    var store = lightning_rod.storage.Store.init(allocator, io, check.store) catch |err| {
         try writer.print(where ++ " could not open the store: {t}\n", arguments ++ .{err});
         return false;
     };
     defer store.deinit();
-    const keeper = lightning_rod.records.Keeper.open(allocator, io, &store, check_keeper) catch |err| {
+    const keeper = lightning_rod.records.Keeper.open(allocator, io, &store, check.keeper) catch |err| {
         try writer.print(where ++ " could not recover the log: {t}\n", arguments ++ .{err});
         return false;
     };
@@ -928,7 +966,7 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
         const checked = try fuzzPower(allocator, options, explorers, &straight, source, &clock, writer);
         const ticks = straight.inputs.items.len;
         if (checked) |counts| {
-            try writer.print("fuzz seed={d} mode=power: {d} ticks ({?d} warm) at {d} a second, {d} operations, {d} power cuts ({d} at an operation, {d} as it stopped, {d} of those holding its rows) at {d} us each, {d} settles, every one agrees, {d:.1} s\n", .{ seed, ticks, straight.warm, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, counts.stopping, straight.stops_held, clock.microsecondsPerCheck(), counts.settles, clock.seconds() });
+            try writer.print("fuzz seed={d} mode=power: {d} ticks ({?d} warm) at {d} a second, {d} operations, {d} power cuts ({d} at an operation, {d} as it stopped, {d} of those holding its rows, {d} more drawn and not taken past {d} pending) at {d} us each, {d} settles, every one agrees, {d:.1} s\n", .{ seed, ticks, straight.warm, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, counts.stopping, straight.stops_held, counts.not_taken, Cuts.images_max, clock.microsecondsPerCheck(), counts.settles, clock.seconds() });
         } else try writer.print("fuzz seed={d} mode=power: {d} ticks, PARTED, {d:.1} s\n", .{ seed, ticks, clock.seconds() });
         try writer.flush();
         return checked != null;

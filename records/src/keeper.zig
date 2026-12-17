@@ -34,6 +34,9 @@ pub const Keeper = struct {
         /// are counted, and every table's rows are hashed as they stand at each commit. A read a
         /// row, for benches and the fuzzer.
         audit: bool = false,
+        /// The table resources it reads through, shared with keepers opened before and after it
+        /// (each store open is told apart by its revision). Its own if none.
+        resources: ?*table_module.Resources = null,
     };
 
     /// What one table was handed, counted as it is handed over: the logical bytes, keys and
@@ -140,6 +143,8 @@ pub const Keeper = struct {
     io: std.Io,
     store: *storage.Store,
     resources: *table_module.Resources,
+    /// Whether the resources are its own, made as it opened, or another's it reads through.
+    owns_resources: bool,
     space: storage.Space,
     root: storage.PageId,
     log: Log,
@@ -222,8 +227,8 @@ pub const Keeper = struct {
         const self = try allocator.create(Keeper);
         store.fresh = store.fresh or store.isNew();
         errdefer allocator.destroy(self);
-        const resources = try table_module.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
-        errdefer resources.deinit();
+        const resources = configuration.resources orelse try table_module.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
+        errdefer if (configuration.resources == null) resources.deinit();
         const space = try store.openSpace(space_name);
         const root = try space.getRoot() orelse made: {
             var ids: [1]storage.PageId = undefined;
@@ -259,6 +264,7 @@ pub const Keeper = struct {
             .io = io,
             .store = store,
             .resources = resources,
+            .owns_resources = configuration.resources == null,
             .space = space,
             .root = root,
             .left_out = left_out,
@@ -293,7 +299,7 @@ pub const Keeper = struct {
     pub fn close(self: *Keeper) void {
         assert(self.thread == null and self.store.journal == null);
         self.log.deinit(self.allocator);
-        self.resources.deinit();
+        if (self.owns_resources) self.resources.deinit();
         self.allocator.free(self.ring);
         const allocator = self.allocator;
         if (self.audit) |audit| {
