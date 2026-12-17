@@ -699,6 +699,37 @@ fn flyers(simulation: *Simulation, world: u32, count: usize, forced: bool) !void
     }
 }
 
+/// Every column simulated runs what it is reached for: entities, and scheduled ticks and block
+/// entities one column further.
+fn allRun(domains: *const vanilla.Domains) bool {
+    if (domains.simulation.count() == 0) return false;
+    var entities_rows = domains.simulation.iterator(.entities);
+    while (entities_rows.next()) |change| if (!domains.runs(.entities, change.row)) return false;
+    var blocks_rows = domains.simulation.iterator(.blocks);
+    while (blocks_rows.next()) |change| if (!domains.runs(.blocks, change.row)) return false;
+    return true;
+}
+
+/// Some entity placed takes its turns, the player at least: a scene whose columns never ran would
+/// measure nothing and print numbers all the same. Some may lie past the simulation distance on
+/// purpose, as the far drops do, and the flyers left unforced are a scene placed where nothing runs.
+fn expectRunning(simulation: *Simulation, options: Options, when: []const u8) !void {
+    if (options.unforced) return;
+    const held = simulation.get(vanilla.Entities);
+    const places = &held.places;
+    var placed: usize = 0;
+    var ticking: usize = 0;
+    for (0..held.directory.high()) |slot| {
+        const entry = held.directory.entry(@intCast(slot));
+        if (entry.id == 0 or entry.space_column == entities.directory.none) continue;
+        placed += 1;
+        ticking += @intFromBool(places.ticks(places.space.data(entry.space_column).column));
+    }
+    if (placed == 0 or ticking > 0) return;
+    std.log.err("event=scene_not_ticking when={s} entities={d} ticking={d}", .{ when, placed, ticking });
+    return error.SceneNotTicking;
+}
+
 /// What each tick made durable, the rows handed over against what reached the files, sampled after
 /// each tick from counters that only rise, and each table's rows over the whole run.
 const Durable = struct {
@@ -880,25 +911,27 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     var recipients: u64 = 0;
     server_module.checking_tracking = options.check_tracking;
     for (0..options.warm) |tick| try advance(simulation, service, handles[0..count], payloads[tick % 2], mode, &packets, &recipients, &tick_time);
-    // Nothing ticks in a column before the blocks around it are in memory, which the terrain thread
-    // brings. Without one its work is done here, until all of it is there.
+    // Nothing ticks in a column before the blocks and light around it are in memory, which the
+    // terrain thread brings. Without one its work but the sends is done here, until every column
+    // simulated runs what it is reached for.
     if (!options.stream and count > 0) {
-        const blocks = simulation.get(vanilla.WorldBlocks);
-        const simulated = &blocks.deps.domains.simulation;
-        // Each pass brings rows, two as measured with 128 spread players: one pass a row is enough,
-        // and one more registers them, as boundary warm ticks leave the simulation unticked.
+        const domains = simulation.get(vanilla.Domains);
+        const simulated = &domains.simulation;
+        server.terrain.start();
+        defer server.terrain.stop();
+        // Each pass brings a row its blocks or its light, so two passes a row are enough, one
+        // more registers what came and one more starts what runs, as boundary warm ticks leave
+        // the simulation unticked.
         var passes: usize = 0;
-        while (true) : (passes += 1) {
-            if (passes > simulated.count() + 1) return error.BlocksNeverCame;
-            var rows = simulated.iterator(.readable);
-            const all = while (rows.next()) |change| {
-                if (!blocks.thereRow(change.row)) break false;
-            } else true;
-            if (all and simulated.count() > 0) break;
+        while (!allRun(domains)) : (passes += 1) {
+            if (passes > 2 * simulated.count() + 2) return error.ColumnsNeverRan;
             for (0..8) |_| {
-                _ = try blocks.deps.chunks.generation.processBatch(io);
-                try blocks.deps.chunks.poll();
+                _ = try server.terrain.step(.generate);
+                _ = try server.terrain.step(.chunks);
             }
+            for ([_]Terrain.Step{ .copy, .solve, .publish }) |step| _ = try server.terrain.step(step);
+            const lighting = server.terrain.streaming.deps.lighting;
+            if (lighting.takeMemory()) _ = try lighting.readMemory();
             try advance(simulation, service, handles[0..count], payloads[passes % 2], .idle, &packets, &recipients, &tick_time);
         }
     }
@@ -1101,6 +1134,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
     const run_before = mobs.travels_run;
     const recomputes_before = mobs.edit_recomputes;
     const tracking_before = simulation.get(vanilla.Tracking).stats;
+    try expectRunning(simulation, options, "placed");
     if (options.perf_control) |control| {
         const fifo = try std.Io.Dir.cwd().openFile(io, control, .{ .mode = .write_only });
         defer fifo.close(io);
@@ -1211,6 +1245,7 @@ fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, count: usize,
         process_cpus += @intCast(std.Io.Clock.now(.cpu_process, io).nanoseconds - process_cpu);
         walls[sample] = @intCast(std.Io.Clock.now(.awake, io).nanoseconds - wall);
     }
+    try expectRunning(simulation, options, "measured");
     if (options.perf_control) |control| {
         const fifo = try std.Io.Dir.cwd().openFile(io, control, .{ .mode = .write_only });
         defer fifo.close(io);
