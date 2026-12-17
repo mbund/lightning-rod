@@ -224,68 +224,6 @@ test "checkpoint releases its dirty snapshot across multiple batches and failure
     }
 }
 
-test "a waiter is told of what is kept in and beside its columns, and of room once turned away" {
-    const Source = struct {
-        fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
-            for (batch.requests) |*request| request.result = chunks.uniform(1, request.output);
-        }
-    };
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/waiter", .{directory.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
-    defer store.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .capacity = 64 });
-    defer registry.deinit();
-    const space = try store.openSpace("chunks");
-    const terrain = try chunks.Chunks.init(arena.allocator(), std.testing.io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 16, .cache_groups = 8 }, .{
-        .storage = space,
-        .metrics = &registry,
-        .record_workspaces = try records.Workspaces.init(arena.allocator(), std.testing.io, .{}),
-    });
-    const reader = try terrain.client(.{ .name = "reader", .sections = 2 });
-    var source: Source = .{};
-    terrain.setSource(chunks.Source.init(&source, Source.read));
-    const waiter = try chunks.Waiter.init(arena.allocator(), reader);
-    const waited: [1]chunks.classification.Column = .{.{ .world = 0, .x = 0, .z = 0, .minimum = 0, .count = 1 }};
-    const far: chunks.Section = .{ .world = 0, .x = 3, .y = 0, .z = 0 };
-    const beside: chunks.Section = .{ .world = 0, .x = 1, .y = 0, .z = 1 };
-    var leases: [2]chunks.Lease = undefined;
-
-    // Blocks generated and edited it hears nothing of. Sections written it hears of beside it, and
-    // not far off.
-    waiter.wait(&waited);
-    try reader.acquireMany(&.{far}, leases[0..1]);
-    terrain.releaseMany(leases[0..1]);
-    try terrain.setBlock(0, .{ .x = 3 * 16, .y = 0, .z = 0 }, 2);
-    try terrain.checkpoint(space);
-    try std.testing.expect(!waiter.changed());
-    try reader.acquireMany(&.{beside}, leases[0..1]);
-    terrain.releaseMany(leases[0..1]);
-    try terrain.setBlock(0, .{ .x = 16, .y = 0, .z = 16 }, 2);
-    try std.testing.expect(!waiter.changed());
-    try terrain.checkpoint(space);
-    try std.testing.expect(waiter.changed());
-
-    // Its client's sections generating far off fill its budget: a batch turned away for it hears
-    // of them as they finish.
-    const generating: [2]chunks.Section = .{ .{ .world = 0, .x = 10, .y = 0, .z = 0 }, .{ .world = 0, .x = 11, .y = 0, .z = 0 } };
-    var ready: [1]bool = undefined;
-    try reader.prepareMany(&.{.{ .sections = &generating, .leases = &leases, .priority = .{ .urgency = .occupied } }}, &ready);
-    try std.testing.expect(!ready[0]);
-    waiter.wait(&waited);
-    const another: chunks.Section = .{ .world = 0, .x = 12, .y = 0, .z = 0 };
-    try reader.prepareMany(&.{.{ .sections = &.{another}, .leases = leases[0..1], .priority = .{ .urgency = .occupied } }}, &ready);
-    try std.testing.expect(!ready[0]);
-    try std.testing.expect(!waiter.changed());
-    while (try terrain.generation.processOne(std.testing.io)) {}
-    try terrain.poll();
-    try std.testing.expect(waiter.changed());
-}
-
 test "read windows release optional leases to fit their budget and ignore other clients" {
     const Source = struct {
         fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {

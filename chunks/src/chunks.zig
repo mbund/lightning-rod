@@ -189,61 +189,6 @@ pub const Watch = struct {
     }
 };
 
-/// A reader that found nothing it waits for in what is stored of some columns, and reads them again
-/// only once told: of what is kept of a column beside or among them changing with its blocks the
-/// same (sections written, a light frame kept, generation ended without them), or, once its client
-/// was turned away for its budget, of a section generated for the client finishing, which gives it
-/// room again. Blocks that change it is not told of: a reader learns of them through a `Watch`.
-/// Allocate with the chunk owner.
-pub const Waiter = struct {
-    owner: *Chunks,
-    client: u8,
-    next: ?*Waiter = null,
-    columns: [classification.column_batch_max]Light.Column = undefined,
-    count: usize = 0,
-    /// Its client was turned away for its budget since it began to wait. Under `mutex`.
-    room: bool = false,
-    told: std.atomic.Value(bool) = .init(false),
-
-    pub fn init(allocator: std.mem.Allocator, client: Chunks.Client) !*Waiter {
-        const owner = client.chunks;
-        const self = try allocator.create(Waiter);
-        self.* = .{ .owner = owner, .client = client.index };
-        owner.mutex.lockUncancelable(owner.io);
-        defer owner.mutex.unlock(owner.io);
-        self.next = owner.waiters;
-        owner.waiters = self;
-        return self;
-    }
-
-    /// Waits on these columns from now on: told of what changes after, so it begins before they
-    /// are read.
-    pub fn wait(self: *Waiter, columns: []const classification.Column) void {
-        assert(columns.len <= self.columns.len);
-        self.owner.mutex.lockUncancelable(self.owner.io);
-        defer self.owner.mutex.unlock(self.owner.io);
-        for (columns, self.columns[0..columns.len]) |column, *kept| kept.* = .{ .world = column.world, .x = column.x, .z = column.z };
-        self.count = columns.len;
-        self.room = false;
-        self.told.store(false, .release);
-    }
-
-    /// Whether something it waits on changed since it began to wait.
-    pub fn changed(self: *const Waiter) bool {
-        return self.told.load(.acquire);
-    }
-
-    /// Under `mutex`.
-    fn tell(self: *Waiter, world: World, x: i32, z: i32) void {
-        for (self.columns[0..self.count]) |column| {
-            if (column.world == world and @abs(@as(i64, column.x) - x) <= 1 and @abs(@as(i64, column.z) - z) <= 1) {
-                self.told.store(true, .release);
-                return;
-            }
-        }
-    }
-};
-
 pub const Observer = struct {
     context: *anyopaque,
     vtable: *const VTable,
@@ -409,7 +354,7 @@ pub const Chunks = struct {
         }
 
         /// Counts the batches of its preparations turned away while the cache had no room to take
-        /// them: what they would read comes again with nothing stored changing, and no waiter is told.
+        /// them: what they would read comes again with nothing stored changing.
         pub fn turnedAway(self: Client) u64 {
             const owner = self.chunks;
             owner.mutex.lockUncancelable(owner.io);
@@ -521,7 +466,6 @@ pub const Chunks = struct {
     box_leases: []Cache.Lease,
     checkpointing: bool = false,
     watches: ?*Watch = null,
-    waiters: ?*Waiter = null,
     background_owner: std.atomic.Value(std.Thread.Id) = .init(0),
     work_ready: std.Io.Event = .unset,
     io: std.Io,
@@ -735,11 +679,7 @@ pub const Chunks = struct {
     }
 
     pub fn putLight(self: *Chunks, column: Light.Column, revisions: [9]u64, frame: []const u8) !bool {
-        if (!try self.cache.backend.store.putLight(column, revisions, frame)) return false;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.tellWaiters(column.world, column.x, column.z);
-        return true;
+        return self.cache.backend.store.putLight(column, revisions, frame);
     }
 
     /// What clients are sent of a block entity, a null removing it.
@@ -1149,8 +1089,6 @@ pub const Chunks = struct {
             if (result) |_| {
                 lease.markWritten();
             } else |_| {}
-            const key = lease.key();
-            self.tellWaiters(std.mem.readInt(u32, key[0..4], .big), std.mem.readInt(i32, key[4..8], .big), std.mem.readInt(i32, key[8..12], .big));
             lease.release();
         }
         self.available.broadcast(self.io);
@@ -1545,10 +1483,6 @@ pub const Chunks = struct {
             }
             // Room comes back as its own sections finish generating, and the ready event wakes
             // it then, so the batch is not ready yet.
-            var waiter = self.waiters;
-            while (waiter) |current| : (waiter = current.next) {
-                if (current.client == client_index) current.room = true;
-            }
             return;
         }
         // The batch pins its fresh sections until it returns, including while I/O releases the lock.
@@ -1654,14 +1588,9 @@ pub const Chunks = struct {
                     self.clients[owner].generating -= 1;
                     // The owner may be waiting for its budget to free.
                     self.available.broadcast(self.io);
-                    var waiter = self.waiters;
-                    while (waiter) |current| : (waiter = current.next) if (current.client == owner and current.room) current.told.store(true, .release);
                 }
-                const key = self.cache.keys[completion.token * self.cache.key_bytes ..][0..16];
-                const section: Section = .{ .world = std.mem.readInt(u32, key[0..4], .big), .x = std.mem.readInt(i32, key[4..8], .big), .z = std.mem.readInt(i32, key[8..12], .big), .y = std.mem.readInt(i32, key[12..16], .big) };
                 const bytes = completion.result catch |err| {
                     fill.cancel();
-                    self.tellWaiters(section.world, section.x, section.z);
                     if (err != error.Obsolete and failure == null) failure = err;
                     continue;
                 };
@@ -1673,6 +1602,8 @@ pub const Chunks = struct {
                 };
                 if (encoded.ptr != fill.bytes.ptr) @memcpy(fill.bytes[0..encoded.len], encoded);
                 fill.publish(encoded.len);
+                const key = self.cache.keys[completion.token * self.cache.key_bytes ..][0..16];
+                const section: Section = .{ .world = std.mem.readInt(u32, key[0..4], .big), .x = std.mem.readInt(i32, key[4..8], .big), .z = std.mem.readInt(i32, key[8..12], .big), .y = std.mem.readInt(i32, key[12..16], .big) };
                 var watch = self.watches;
                 while (watch) |current| : (watch = current.next) current.changed(section);
                 changed = true;
@@ -1837,12 +1768,6 @@ pub const Chunks = struct {
         defer self.mutex.unlock(self.io);
         assert(self.borrowed_count == 0);
         assert(self.background_owner.swap(0, .acq_rel) == std.Thread.getCurrentId());
-    }
-
-    /// Tells the waiters of a change to a column's sections or what is kept of it. Under `mutex`.
-    fn tellWaiters(self: *Chunks, world: World, x: i32, z: i32) void {
-        var waiter = self.waiters;
-        while (waiter) |current| : (waiter = current.next) current.tell(world, x, z);
     }
 
     pub fn ready(self: *Chunks) *std.Io.Event {

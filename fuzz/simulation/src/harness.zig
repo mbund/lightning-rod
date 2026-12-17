@@ -332,22 +332,17 @@ fn interleave(server: *Server, random: std.Random) !void {
 /// wakeup would. A flood its next pass reads again is not waiting.
 fn floodWaitsOnWork(terrain: *Terrain) !void {
     const streaming = terrain.streaming;
+    if (!streaming.floodWaits()) return;
+    const stalled = streaming.flood_stalled.?;
     const geometry = &streaming.geometry;
-    const stalled = streaming.flood_stalled orelse return;
-    const index = geometry.active orelse return;
-    if (geometry.started != stalled or geometry.outdated or streaming.flood_waiter.changed()) return;
     const batch = geometry.missing[0..geometry.missing_count];
     assert(batch.len > 0);
-    const named = streaming.flood_waiting orelse streaming.producing;
-    if ((try streaming.learnTopologies(batch, index)).any) {
-        std.log.err("flood stalled with work: tile {?}, batch of {d} from {d},{d}", .{ if (named) |tile| tile.at else null, batch.len, batch[0].x, batch[0].z });
+    if ((try streaming.learnTopologies(batch, geometry.active.?)).any) {
+        std.log.err("flood stalled with work: tile {d},{d}, batch of {d} from {d},{d}", .{ stalled.at.x, stalled.at.z, batch.len, batch[0].x, batch[0].z });
         return error.FloodStalledWithWork;
     }
-    const tile = named orelse {
-        std.log.err("flood stalled on no tile, batch of {d} from {d},{d}", .{ batch.len, batch[0].x, batch[0].z });
-        return error.FloodTileNotPending;
-    };
-    const held = streaming.producing orelse tile;
+    // Held only by light handed for it, which the next gap makes frames of.
+    const held = streaming.producing orelse streaming.flood_waiting orelse return;
     if (terrain.chunks.generation.queued_count == 0 and !streaming.deps.lighting.handedIn(held.world, held.at.x * light_tile, held.at.z * light_tile)) {
         std.log.err("flood tile {d},{d} waits on nothing queued", .{ held.at.x, held.at.z });
         return error.FloodTileUnresolved;

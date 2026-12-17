@@ -880,11 +880,10 @@ pub const Streaming = struct {
     producing: ?Producing = null,
     /// The tile the visibility flood waits on: it is prepared before any player's next.
     flood_waiting: ?Producing = null,
-    /// The flood that last learned nothing from what is stored of the columns it asked for, by the
-    /// count of floods started: it reads them again once their blocks change, which makes it outdated,
-    /// or its waiter is told what is kept of them did.
-    flood_stalled: ?u64 = null,
-    flood_waiter: *chunks.Waiter,
+    /// The flood that last learned nothing from what is stored of the columns it asked for, and the
+    /// tile it named: it reads them again once their blocks change, which makes it outdated, a frame
+    /// is kept anywhere, or the tile leaves the producer.
+    flood_stalled: ?Stall = null,
     next_visibility_player: usize = 0,
     encoding: *chunk_encoding.Workspace,
     delivery: *delivery_cache.Workspace,
@@ -1086,7 +1085,6 @@ pub const Streaming = struct {
             .light_fresh = try allocator.alloc(bool, streams.len),
             .deps = deps,
             .chunk_client = chunk_client,
-            .flood_waiter = try chunks.Waiter.init(allocator, chunk_client),
             .changed_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .background_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .occupied_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
@@ -1418,8 +1416,8 @@ pub const Streaming = struct {
             // Its window still loads: the same tile again.
             .pending => return false,
             // Generation goes on without it. The read that missed it misses again once it is done.
-            // The flood reads again only once something it waits on changed, so its tile is tried
-            // again until its frames are kept.
+            // A stalled flood waits while its tile is held, so its tile is tried again until its
+            // frames are kept.
             .generating => {
                 if (held.flood and self.flood_waiting == null) self.flood_waiting = held;
                 self.producing = null;
@@ -1449,6 +1447,27 @@ pub const Streaming = struct {
 
     /// A tile someone read a column of and found no frame kept for its blocks as they are.
     const Producing = struct { world: u32, at: Position, priority: chunks.GenerationPriority, flood: bool = false };
+
+    /// A read of the flood that learned nothing: the flood by the count of those started, the tile
+    /// it named and the tiles kept before it read.
+    const Stall = struct { started: u64, world: u32, at: Position, kept: u64 };
+
+    /// Whether the stalled flood still waits, skipping its reads. It reads again once its blocks
+    /// change, which outdates it, a frame is kept anywhere, or the producer lets its tile go: every
+    /// way a column of its batch becomes readable.
+    pub fn floodWaits(self: *Streaming) bool {
+        const stalled = self.flood_stalled orelse return false;
+        return self.geometry.active != null and self.geometry.started == stalled.started and !self.geometry.outdated and
+            self.deps.lighting.tiles_kept.load(.acquire) == stalled.kept and self.holdsTile(stalled.world, stalled.at);
+    }
+
+    /// Whether the producer still holds a tile: waiting for the flood, in hand, or its frames to
+    /// come from light handed for it. One it lets go it kept, found current or lost with its world.
+    pub fn holdsTile(self: *Streaming, world: u32, at: Position) bool {
+        if (self.flood_waiting) |waiting| if (waiting.world == world and std.meta.eql(waiting.at, at)) return true;
+        if (self.producing) |held| if (held.world == world and std.meta.eql(held.at, at)) return true;
+        return self.deps.lighting.handedIn(world, at.x * warm_tile, at.z * warm_tile);
+    }
 
     /// The tiles of the columns a pass found no current frame for, made one a pass in the order they
     /// were missed. One that finds no room is missed again at the next read of its column, which
@@ -3623,10 +3642,12 @@ pub const Streaming = struct {
             batch[count] = section;
             count += 1;
         }
+        // The source's sections are read again until known: none waits on a tile.
+        var unready: ?chunks.Section = null;
         var begin: usize = 0;
         while (begin < count) {
             const end = begin + @min(count - begin, capacity);
-            learned = try self.learnPrepared(batch[begin..end], player) or learned;
+            learned = try self.learnPrepared(batch[begin..end], player, &unready) or learned;
             begin = end;
         }
         return learned;
@@ -3634,7 +3655,7 @@ pub const Streaming = struct {
 
     /// What a batch of columns taught the geometry, and the first column it waits on the producer
     /// for: one never prepared, or whose blocks changed since it was and that the geometry knows
-    /// nothing of.
+    /// nothing of, else one known in part whose other sections were not ready.
     const Learned = struct { any: bool, waiting: ?chunks.classification.Column = null };
 
     /// Learns columns from what is stored of them: the classification of the frame kept for their
@@ -3684,6 +3705,7 @@ pub const Streaming = struct {
             break :apply (try self.geometry.learnColumnTopology(unresolved[0..unresolved_count], summaries)) or learned;
         };
         var waiting: ?chunks.classification.Column = null;
+        var unready: ?chunks.Section = null;
         var missing: [section_visibility_world.World.batch_max]chunks.Section = undefined;
         var missing_count: usize = 0;
         for (columns) |column| {
@@ -3699,12 +3721,16 @@ pub const Streaming = struct {
                 missing[missing_count] = .{ .world = column.world, .x = column.x, .z = column.z, .y = minimum + @as(i32, @intCast(@ctz(unavailable))) };
                 missing_count += 1;
                 if (missing_count == capacity) {
-                    learned = try self.learnPrepared(missing[0..missing_count], player) or learned;
+                    learned = try self.learnPrepared(missing[0..missing_count], player, &unready) or learned;
                     missing_count = 0;
                 }
             }
         }
-        if (missing_count != 0) learned = try self.learnPrepared(missing[0..missing_count], player) or learned;
+        if (missing_count != 0) learned = try self.learnPrepared(missing[0..missing_count], player, &unready) or learned;
+        // Sections generating for the player generate its tile's window, which the producer waits on.
+        if (waiting == null) if (unready) |section| {
+            waiting = .{ .world = section.world, .x = section.x, .z = section.z, .minimum = minimum, .count = columns[0].count };
+        };
         return .{ .any = learned, .waiting = waiting };
     }
 
@@ -3717,7 +3743,9 @@ pub const Streaming = struct {
         return self.geometry.learnClassifications(reads, dimension.minimumSection(), dimension.sectionCount(), .source);
     }
 
-    fn learnPrepared(self: *Streaming, positions: []const chunks.Section, player: usize) !bool {
+    /// Learns sections from their blocks, loading or generating them for the player. The first not
+    /// ready yet is kept in `unready` unless it holds one.
+    fn learnPrepared(self: *Streaming, positions: []const chunks.Section, player: usize, unready: *?chunks.Section) !bool {
         assert(positions.len > 0 and positions.len <= self.chunk_client.budget());
         var leases: [section_visibility_world.World.batch_max]chunks.Lease = undefined;
         var requests: [section_visibility_world.World.batch_max]chunks.Chunks.Preparation = undefined;
@@ -3727,7 +3755,10 @@ pub const Streaming = struct {
         defer for (leases[0..positions.len], ready[0..positions.len]) |lease, complete| if (complete) lease.release();
         var learned = false;
         for (positions, leases[0..positions.len], ready[0..positions.len]) |position, lease, complete| {
-            if (!complete) continue;
+            if (!complete) {
+                if (unready.* == null) unready.* = position;
+                continue;
+            }
             const dimension = self.deps.worlds.get(position.world).?.dimension;
             const view = lease.view();
             self.geometry.learnSection(.{ .world = position.world, .x = position.x, .z = position.z, .minimum = dimension.minimumSection() }, dimension.sectionCount(), @intCast(position.y - dimension.minimumSection()), .fromChunk(view));
@@ -3759,13 +3790,12 @@ pub const Streaming = struct {
         }
         const index = owner orelse return false;
         const source = &self.sources[index];
-        if (self.flood_stalled) |stalled| {
-            if (self.geometry.active == index and self.geometry.started == stalled and !self.geometry.outdated and !self.flood_waiter.changed()) {
-                self.pending = true;
-                return false;
-            }
-            self.flood_stalled = null;
+        if (self.floodWaits()) {
+            assert(self.geometry.active == index);
+            self.pending = true;
+            return false;
         }
+        self.flood_stalled = null;
         if (self.geometry.active == null) {
             const view = self.views[index];
             const dimension = self.deps.worlds.get(view.world).?.dimension;
@@ -3803,14 +3833,19 @@ pub const Streaming = struct {
             };
             if (advanced.requests.len != 0) {
                 const taken = @min(advanced.requests.len, chunks.classification.column_batch_max);
-                // Waited on from before they are read, so nothing that changes meanwhile is missed.
-                self.flood_waiter.wait(advanced.requests[0..taken]);
+                // Counted before the read, so a frame kept while it reads is not missed.
+                const kept = self.deps.lighting.tiles_kept.load(.acquire);
                 const turned_away = self.chunk_client.turnedAway();
                 const learned = try self.learnTopologies(advanced.requests[0..taken], index);
                 if (learned.waiting) |column| self.flood_waiting = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied, .player = index }, .flood = true };
                 if (!learned.any) {
-                    // A batch the cache had no room for is ready again with nothing stored changing.
-                    if (self.chunk_client.turnedAway() == turned_away) self.flood_stalled = self.geometry.started;
+                    if (learned.waiting != null) {
+                        const tile = self.flood_waiting.?;
+                        self.flood_stalled = .{ .started = self.geometry.started, .world = tile.world, .at = tile.at, .kept = kept };
+                    } else {
+                        // Named nothing: a batch the cache had no room for, read again next pass.
+                        assert(self.chunk_client.turnedAway() != turned_away);
+                    }
                     self.pending = true;
                     return batch != 0;
                 }

@@ -557,3 +557,117 @@ test "a column larger than a page goes alone with room for it, and its player st
     try std.testing.expectEqual(@as(u64, 0), streaming.deliveries.oversized_columns.value());
     try std.testing.expectEqual(@as(u32, 0), service.disconnects[0].load(.acquire));
 }
+
+test "a stalled flood reads again once the tile it named is kept, or a frame is kept beside it" {
+    const io = std.testing.io;
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
+    defer registry.deinit();
+    var path: [256]u8 = undefined;
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/stalled-flood", .{directory.sub_path}) });
+    defer store.deinit();
+    const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 8, .skylight = true };
+    const world = try dimensions.create(.{ .name = "test:flood", .dimension = dimension });
+    var catalog = try protocols.Default.init(allocator);
+    defer catalog.deinit(allocator);
+    var sink: Sink = .{};
+    const service = try sessions.Service.init(allocator, io, .{ .context = &sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = 1, .page_bytes = 128 * 1024, .protocols = &catalog.values });
+    defer {
+        if (service.tick_active) service.endTick(false);
+        var remaining = service.outputBatch();
+        while (remaining.next()) |_| {}
+        service.deinit();
+    }
+    var player_records: [1]Players.Player = .{.{ .handle = .{ .index = 0, .generation = 1 }, .uuid = 1, .world = world, .stage = .ready, .loaded = true, .position = .{ .x = 8.5, .y = 80, .z = 8.5 }, .protocol = catalog.values[0].number }};
+    service.credit[0].store((@as(u64, 1) << 32) | sessions.Service.active, .release);
+    var players: Players = .{ .deps = undefined, .config = .{ .maximum = 1, .render_distance = 2 }, .spawn_world = world, .records = &player_records, .dig_handlers = &.{} };
+    try players.initIndexes(allocator);
+    try players.rebuildIndexes();
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .cache_sections = load_cache, .cache_groups = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    var source: Scene = .{};
+    terrain.setSource(chunks.Source.init(&source, Scene.read));
+    const encoding = try packets.Packets.init(allocator, .{ .sessions = service });
+    const block_properties = try test_blocks.vanilla(allocator);
+    const lighting = try Lighting.init(allocator, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .blocks = block_properties, .chunks = terrain, .worlds = dimensions });
+    const streaming = try Streaming.init(allocator, io, .{ .chunk_sections = load_budget }, .{ .metrics = &registry, .players = &players, .chunks = terrain, .sessions = service, .packets = encoding, .inputs = try idleInputs(allocator), .worlds = dimensions, .blocks = block_properties, .lighting = lighting });
+    defer service.unsubscribeOutput(streaming.changed);
+    defer terrain.unsubscribeReady(streaming.changed);
+    terrain.attach();
+    defer terrain.stop();
+    const Pass = struct {
+        /// A tick, generation and the store's work, then the producer's steps if asked and a send.
+        fn run(server: *sessions.Service, streams: *Streaming, store_: *chunks.Chunks, producing: bool) !void {
+            server.beginTick();
+            streams.endTick(true);
+            server.endTick(true);
+            while (try store_.generation.processOne(std.testing.io)) {}
+            try store_.poll();
+            if (producing) for (std.enums.values(Streaming.Produce)) |stage| {
+                _ = try streams.produce(stage);
+            };
+            _ = try streams.send(std.testing.io);
+            var taken = server.outputBatch();
+            while (taken.next()) |packet| streams.clientsTook(packet);
+        }
+
+        /// The flood stalled and the columns it read, at most one batch.
+        fn stalled(streams: *Streaming, server: *sessions.Service, store_: *chunks.Chunks, batch: []chunks.classification.Column) !struct { @TypeOf(streams.flood_stalled.?), usize } {
+            for (0..256) |_| {
+                if (streams.flood_stalled) |stall| {
+                    const read = streams.geometry.missing[0..streams.geometry.missing_count];
+                    @memcpy(batch[0..read.len], read);
+                    return .{ stall, read.len };
+                }
+                try run(server, streams, store_, false);
+            }
+            return error.FloodNeverStalled;
+        }
+
+        /// What the flood knows of each column.
+        fn known(streams: *const Streaming, columns: []const chunks.classification.Column, output: []u32) void {
+            for (columns, output[0..columns.len]) |column, *mask| mask.* = streams.geometry.knownTopology(.{ .world = column.world, .x = column.x, .z = column.z, .minimum = column.minimum }, column.count);
+        }
+    };
+    var batch: [chunks.classification.column_batch_max]chunks.classification.Column = undefined;
+    var before: [chunks.classification.column_batch_max]u32 = undefined;
+    var after: [chunks.classification.column_batch_max]u32 = undefined;
+
+    // With no tile made, the flood names one and waits on it, reading nothing meanwhile.
+    const named, const count = try Pass.stalled(streaming, service, terrain, &batch);
+    try std.testing.expect(streaming.holdsTile(named.world, named.at));
+    Pass.known(streaming, batch[0..count], &before);
+    for (0..4) |_| try Pass.run(service, streaming, terrain, false);
+    try std.testing.expectEqual(named, streaming.flood_stalled.?);
+    // Producer steps keep its tile, and the read after learns its columns.
+    for (0..256) |_| {
+        if (!streaming.holdsTile(named.world, named.at)) break;
+        try Pass.run(service, streaming, terrain, true);
+    } else return error.TileNeverKept;
+    try Pass.run(service, streaming, terrain, false);
+    if (streaming.flood_stalled) |stall| try std.testing.expect(stall.kept != named.kept);
+    Pass.known(streaming, batch[0..count], &after);
+    try std.testing.expect(!std.mem.eql(u32, before[0..count], after[0..count]));
+
+    // While the tile it named next waits, a frame kept for another column of its batch is read at once.
+    const waiting, const next_count = try Pass.stalled(streaming, service, terrain, &batch);
+    const beside = for (batch[0..next_count]) |column| {
+        if (@divFloor(column.x, section_views.tile) != waiting.at.x or @divFloor(column.z, section_views.tile) != waiting.at.z) break column;
+    } else return error.NoColumnBeside;
+    Pass.known(streaming, &.{beside}, &before);
+    for (0..256) |_| {
+        const status = try lighting.prepareTile(world, beside.x - @mod(beside.x, section_views.tile), beside.z - @mod(beside.z, section_views.tile), dimension, .{ .urgency = .occupied });
+        if (status == .kept) break;
+        while (try terrain.generation.processOne(io)) {}
+        try terrain.poll();
+    } else return error.TileNeverKept;
+    try std.testing.expect(streaming.holdsTile(waiting.world, waiting.at));
+    try Pass.run(service, streaming, terrain, false);
+    if (streaming.flood_stalled) |stall| try std.testing.expect(stall.kept != waiting.kept);
+    Pass.known(streaming, &.{beside}, &after);
+    try std.testing.expect(before[0] != after[0]);
+}
