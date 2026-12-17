@@ -1,5 +1,5 @@
-//! Memory in pages of one size, taken whole at startup, every byte written once so it is the
-//! process's from the start. Every table draws whole pages from it and gives them back as it
+//! Memory in pages of one size, reserved whole at startup and written with poison when a page is
+//! first taken. Every table draws whole pages from it and gives them back as it
 //! shrinks, so no table has a room of its own and the pool cannot fragment: any free page fits any
 //! table. Nothing asks the system for memory after. A pool belongs to one thread, which takes and
 //! gives: pages another thread is done with come back to it through a list.
@@ -26,7 +26,8 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             /// used. Its room is reserved, not written.
             freed: []u32,
             freed_count: usize = 0,
-            /// Pages below it were taken at some time, those from it on never were.
+            /// Pages below it were taken at some time and poisoned then. Those from it on never were,
+            /// and are never read.
             next_unused: usize = 0,
             /// Page tables handed out, each begun a cache line further than the last.
             tables: usize = 0,
@@ -34,15 +35,11 @@ pub fn Pages(comptime bytes_in_page: usize) type {
             pub fn init(allocator: std.mem.Allocator, size: usize) !Pool {
                 const count = size / page_bytes;
                 if (count == 0 or count >= std.math.maxInt(u32)) return error.InvalidConfiguration;
-                // Raw, as the poison below is the only write: safe builds would write every byte
-                // twice, and again on free.
+                // Raw, as the poison at a page's first take is the only write: safe builds would
+                // write every byte at start, and again on free.
                 const memory: []align(page_bytes) u8 = @alignCast((allocator.rawAlloc(count * page_bytes, .fromByteUnits(page_bytes), @returnAddress()) orelse return error.OutOfMemory)[0 .. count * page_bytes]);
                 errdefer allocator.rawFree(memory, .fromByteUnits(page_bytes), @returnAddress());
-                const self: Pool = .{ .memory = memory, .freed = try Reserved(u32).places(allocator, count) };
-                // Touched throughout: the memory is the process's from now on, and not the system's to
-                // find later.
-                @memset(self.memory, poison);
-                return self;
+                return .{ .memory = memory, .freed = try Reserved(u32).places(allocator, count) };
             }
 
             pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
@@ -67,8 +64,11 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                     return self.freed[self.freed_count];
                 }
                 if (self.next_unused == self.freed.len) return error.MemoryExhausted;
+                const page: u32 = @intCast(self.next_unused);
                 self.next_unused += 1;
-                return @intCast(self.next_unused - 1);
+                // Never taken before: it holds poison from here on until a table writes it.
+                @memset(self.bytes(page), poison);
+                return page;
             }
 
             pub fn give(self: *Pool, page: u32) void {
@@ -77,7 +77,9 @@ pub fn Pages(comptime bytes_in_page: usize) type {
                 self.freed_count += 1;
             }
 
+            /// A page taken at some time: one never taken was never written.
             pub fn bytes(self: *const Pool, page: u32) Page {
+                assert(page < self.next_unused);
                 return @alignCast(self.memory[@as(usize, page) * page_bytes ..][0..page_bytes]);
             }
         };
