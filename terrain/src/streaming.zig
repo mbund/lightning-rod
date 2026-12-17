@@ -880,6 +880,11 @@ pub const Streaming = struct {
     producing: ?Producing = null,
     /// The tile the visibility flood waits on: it is prepared before any player's next.
     flood_waiting: ?Producing = null,
+    /// The flood that last learned nothing from what is stored of the columns it asked for, by the
+    /// count of floods started: it reads them again once their blocks change, which makes it outdated,
+    /// or its waiter is told what is kept of them did.
+    flood_stalled: ?u64 = null,
+    flood_waiter: *chunks.Waiter,
     next_visibility_player: usize = 0,
     encoding: *chunk_encoding.Workspace,
     delivery: *delivery_cache.Workspace,
@@ -1081,6 +1086,7 @@ pub const Streaming = struct {
             .light_fresh = try allocator.alloc(bool, streams.len),
             .deps = deps,
             .chunk_client = chunk_client,
+            .flood_waiter = try chunks.Waiter.init(allocator, chunk_client),
             .changed_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .background_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
             .occupied_players = try lightning_rod.system.IndexSet.init(allocator, streams.len),
@@ -1412,7 +1418,10 @@ pub const Streaming = struct {
             // Its window still loads: the same tile again.
             .pending => return false,
             // Generation goes on without it. The read that missed it misses again once it is done.
+            // The flood reads again only once something it waits on changed, so its tile is tried
+            // again until its frames are kept.
             .generating => {
+                if (held.flood and self.flood_waiting == null) self.flood_waiting = held;
                 self.producing = null;
                 return true;
             },
@@ -1439,7 +1448,7 @@ pub const Streaming = struct {
     }
 
     /// A tile someone read a column of and found no frame kept for its blocks as they are.
-    const Producing = struct { world: u32, at: Position, priority: chunks.GenerationPriority };
+    const Producing = struct { world: u32, at: Position, priority: chunks.GenerationPriority, flood: bool = false };
 
     /// The tiles of the columns a pass found no current frame for, made one a pass in the order they
     /// were missed. One that finds no room is missed again at the next read of its column, which
@@ -3750,6 +3759,13 @@ pub const Streaming = struct {
         }
         const index = owner orelse return false;
         const source = &self.sources[index];
+        if (self.flood_stalled) |stalled| {
+            if (self.geometry.active == index and self.geometry.started == stalled and !self.geometry.outdated and !self.flood_waiter.changed()) {
+                self.pending = true;
+                return false;
+            }
+            self.flood_stalled = null;
+        }
         if (self.geometry.active == null) {
             const view = self.views[index];
             const dimension = self.deps.worlds.get(view.world).?.dimension;
@@ -3787,9 +3803,14 @@ pub const Streaming = struct {
             };
             if (advanced.requests.len != 0) {
                 const taken = @min(advanced.requests.len, chunks.classification.column_batch_max);
+                // Waited on from before they are read, so nothing that changes meanwhile is missed.
+                self.flood_waiter.wait(advanced.requests[0..taken]);
+                const turned_away = self.chunk_client.turnedAway();
                 const learned = try self.learnTopologies(advanced.requests[0..taken], index);
-                if (learned.waiting) |column| self.flood_waiting = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied, .player = index } };
+                if (learned.waiting) |column| self.flood_waiting = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied, .player = index }, .flood = true };
                 if (!learned.any) {
+                    // A batch the cache had no room for is ready again with nothing stored changing.
+                    if (self.chunk_client.turnedAway() == turned_away) self.flood_stalled = self.geometry.started;
                     self.pending = true;
                     return batch != 0;
                 }
