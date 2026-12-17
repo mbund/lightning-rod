@@ -20,13 +20,12 @@ pub const PlacementRegistry = struct {
         try self.registry.add(.{ .items = entries });
     }
     pub fn compile(_: *PlacementRegistry, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
-        const names: ids.Names = if (definitions.items.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
         const items: ids.Names = if (definitions.items.len > 0) try ids.index(scratch, game_data.registry.item_names) else .empty;
         const states = try allocator.alloc(u16, game_data.registry.items.len);
         @memset(states, 0);
         for (definitions.items) |*entry| {
             const kind: usize = @intCast(items.get(entry.item) orelse return error.UnknownItem);
-            if (entry.state) |state| states[kind] = @intCast(names.get(state) orelse return error.UnknownBlockState);
+            if (entry.state) |state| states[kind] = @intCast(game_data.registry.blockStateId(state) orelse return error.UnknownBlockState);
         }
         return .{ .states = states };
     }

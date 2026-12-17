@@ -69,6 +69,8 @@ pub fn main(init: std.process.Init) !void {
     try output.print("\npub const maximum_block_state: u32 = {};\n", .{maximum_block_state});
     try output.print("pub const block_state_bits: u8 = {};\n\n", .{std.math.log2_int_ceil(u64, maximum_block_state + 1)});
 
+    // Where each state's name lies in the output, by state, to sort them once written.
+    var spans = std.array_list.Managed(Span).init(allocator);
     try output.appendSlice("pub const block_state_names = &[_][]const u8{\n");
     for (blocks) |entry| {
         const block = entry.object;
@@ -80,11 +82,14 @@ pub fn main(init: std.process.Init) !void {
         for (try properties(block)) |property| state_count *= (try arrayField(property.object, "values")).len;
         if (state_count != max_state - min_state + 1) return error.InvalidBlockStateProduct;
         if (is_door and state_count != 64) return error.InvalidDoorStates;
+        // The names are written in state order, each state its place in the list.
+        if (min_state != spans.items.len) return error.InvalidBlockStateOrder;
 
         for (0..state_count) |offset| {
             try output.appendSlice("    \"");
             const name_start = output.items.len;
             try writeBlockStateName(&output, block, offset);
+            try spans.append(.{ .start = name_start, .end = output.items.len });
             if (is_door) {
                 const name = output.items[name_start..];
                 if (std.mem.indexOf(u8, name, ([_][]const u8{ "facing=north", "facing=south", "facing=west", "facing=east" })[offset / 16]) == null or
@@ -98,14 +103,26 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    try output.appendSlice("};\n\n");
+    try writeStateOrder(&output, allocator, spans.items);
     try output.appendSlice(
-        "};\n\n" ++
-            "pub fn blockStateName(state: i32) ?[]const u8 {\n" ++
+        "pub fn blockStateName(state: i32) ?[]const u8 {\n" ++
             "    if (state < 0 or state >= block_state_names.len) return null;\n" ++
             "    return block_state_names[@intCast(state)];\n" ++
             "}\n\n" ++
+            "/// A state by its name, found by halving `block_state_order`.\n" ++
             "pub fn blockStateId(name: []const u8) ?i32 {\n" ++
-            "    for (block_state_names, 0..) |candidate, state| if (std.mem.eql(u8, candidate, name)) return @intCast(state);\n" ++
+            "    var low: usize = 0;\n" ++
+            "    var high: usize = block_state_order.len;\n" ++
+            "    while (low < high) {\n" ++
+            "        const middle = low + (high - low) / 2;\n" ++
+            "        const state = block_state_order[middle];\n" ++
+            "        switch (std.mem.order(u8, block_state_names[state], name)) {\n" ++
+            "            .lt => low = middle + 1,\n" ++
+            "            .gt => high = middle,\n" ++
+            "            .eq => return state,\n" ++
+            "        }\n" ++
+            "    }\n" ++
             "    return null;\n" ++
             "}\n\n",
     );
@@ -478,6 +495,36 @@ fn writeRegistryLookup(output: *std.array_list.Managed(u8), comptime names: []co
             "}}\n\n",
         .{ functions, names, names, functions, names },
     );
+}
+
+/// Where a name lies in the output.
+const Span = struct { start: usize, end: usize };
+
+/// The states in the byte order of their names, which a lookup by name halves. Two states of one
+/// name would make it ambiguous, so none may. Checked here and by game_data's tests, not as the
+/// generated file compiles: a comptime check of 29,671 names takes 36 s a release.
+fn writeStateOrder(output: *std.array_list.Managed(u8), allocator: std.mem.Allocator, spans: []const Span) !void {
+    if (spans.len > std.math.maxInt(u16) + 1) return error.TooManyBlockStates;
+    const order = try allocator.alloc(u16, spans.len);
+    for (order, 0..) |*state, index| state.* = @intCast(index);
+    const Names = struct {
+        bytes: []const u8,
+        spans: []const Span,
+        fn name(self: @This(), state: u16) []const u8 {
+            return self.bytes[self.spans[state].start..self.spans[state].end];
+        }
+        fn before(self: @This(), a: u16, b: u16) bool {
+            return std.mem.order(u8, self.name(a), self.name(b)) == .lt;
+        }
+    };
+    const names: Names = .{ .bytes = output.items, .spans = spans };
+    std.sort.pdq(u16, order, names, Names.before);
+    if (order.len > 1) for (order[1..], order[0 .. order.len - 1]) |state, previous| {
+        if (!names.before(previous, state)) return error.DuplicateBlockStateName;
+    };
+    try output.appendSlice("/// Every state, in the byte order of its name.\npub const block_state_order = [_]u16{\n");
+    for (order) |state| try output.print("    {},\n", .{state});
+    try output.appendSlice("};\n\n");
 }
 
 fn writeBlockStateName(output: *std.array_list.Managed(u8), block: std.json.ObjectMap, offset: usize) !void {

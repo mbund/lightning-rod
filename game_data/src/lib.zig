@@ -23,8 +23,18 @@ pub const fuel_data = @import("fuels.zig");
 pub const fuels = fuel_data.Data(registry.items.len, @embedFile("fuel_snapshot"));
 
 fn testState(name: []const u8) u16 {
-    for (registry.block_state_names, 0..) |state, index| if (std.mem.eql(u8, state, name)) return @intCast(index);
-    @panic("no such block state");
+    return @intCast(registry.blockStateId(name) orelse @panic("no such block state"));
+}
+
+test "every state is found by its name, and a name of none is not" {
+    for (registry.block_state_names, 0..) |name, state| try std.testing.expectEqual(@as(?i32, @intCast(state)), registry.blockStateId(name));
+    try std.testing.expectEqual(@as(?i32, null), registry.blockStateId("minecraft:stone[lit=true]"));
+    try std.testing.expectEqual(@as(?i32, null), registry.blockStateId(""));
+    try std.testing.expectEqual(@as(?i32, null), registry.blockStateId("minecraft:zzz"));
+    try std.testing.expectEqual(registry.block_state_names.len, registry.block_state_order.len);
+    for (registry.block_state_order[1..], registry.block_state_order[0 .. registry.block_state_order.len - 1]) |state, previous| {
+        try std.testing.expectEqual(std.math.Order.lt, std.mem.order(u8, registry.block_state_names[previous], registry.block_state_names[state]));
+    }
 }
 
 test "fire odds and lava ignition come from the game per state" {

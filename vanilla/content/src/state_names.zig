@@ -1,23 +1,21 @@
-//! Block states and blocks by name, for tables that find one state from another's name. The
-//! registry's own lookup reads every name in turn, which a lookup per state makes quadratic in the
-//! states.
+//! Block states and blocks by name, for tables that find one state from another's name. States are
+//! found by halving the order of their names the registry was built with, blocks in one sorted here.
 
 const std = @import("std");
 const game_data = @import("game_data");
 const Names = @import("content_ids.zig").Names;
 
-var states: Names = .empty;
 var blocks: Names = .empty;
 var ready = std.atomic.Value(bool).init(false);
 
-/// The lookups are game data, like the registry they come from, so they live for the process. They
-/// are first built while the server starts, before any thread but the main one runs.
+/// A state by its name.
 pub fn id(name: []const u8) ?u16 {
-    build();
-    return if (states.get(name)) |state| @intCast(state) else null;
+    return if (game_data.registry.blockStateId(name)) |state| @intCast(state) else null;
 }
 
-/// A block by its name, without properties.
+/// A block by its name, without properties. The lookup is game data, like the registry it comes
+/// from, so it lives for the process. It is first built while the server starts, before any thread
+/// but the main one runs.
 pub fn block(name: []const u8) ?u16 {
     build();
     return if (blocks.get(name)) |index| @intCast(index) else null;
@@ -55,11 +53,7 @@ fn build() void {
 
 fn fill() !void {
     const registry = game_data.registry;
-    const allocator = std.heap.page_allocator;
-    states = try .init(allocator, registry.block_state_names.len);
-    for (registry.block_state_names, 0..) |name, state| states.put(name, @intCast(state));
-    try states.seal();
-    blocks = try .init(allocator, registry.blocks.len);
+    blocks = try .init(std.heap.page_allocator, registry.blocks.len);
     for (registry.blocks, 0..) |info, index| {
         const name = registry.block_state_names[@intCast(info.default_state)];
         blocks.put(name[0 .. std.mem.indexOfScalar(u8, name, '[') orelse name.len], @intCast(index));

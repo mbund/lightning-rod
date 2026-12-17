@@ -1,4 +1,3 @@
-const ids = @import("content_ids.zig");
 const std = @import("std");
 const game_data = @import("game_data");
 const lightning_rod = @import("lightning_rod");
@@ -90,9 +89,8 @@ pub const Blocks = struct {
             if (snapshot.len != properties.len) return error.InvalidBlockPhysics;
             @memcpy(properties, snapshot);
         }
-        const names: ids.Names = if (definitions.states.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
         for (definitions.states) |entry| {
-            const state: usize = @intCast(names.get(entry.name) orelse return error.UnknownBlockState);
+            const state: usize = @intCast(game_data.registry.blockStateId(entry.name) orelse return error.UnknownBlockState);
             if (entry.physics) |physics| properties[state] = physics;
             if (entry.visually_transparent) |value| transparent[state] = value;
         }

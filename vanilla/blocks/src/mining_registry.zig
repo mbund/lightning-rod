@@ -1,4 +1,3 @@
-const ids = @import("vanilla_content").content_ids;
 const std = @import("std");
 const game_data = @import("game_data");
 const lightning_rod = @import("lightning_rod");
@@ -33,12 +32,11 @@ pub const MiningRegistry = struct {
         try self.registry.refresh();
     }
     pub fn compile(self: *MiningRegistry, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
-        const states: ids.Names = if (definitions.blocks.len > 0) try ids.index(scratch, game_data.registry.block_state_names) else .empty;
         const resolver = try inputs.Resolver.init(scratch, &self.deps.items.tags);
         const properties = try allocator.alloc(Properties, game_data.registry.blocks.len);
         @memset(properties, .{});
         for (definitions.blocks) |*entry| {
-            const state: usize = @intCast(states.get(entry.name) orelse return error.UnknownBlock);
+            const state: usize = @intCast(game_data.registry.blockStateId(entry.name) orelse return error.UnknownBlock);
             const value = &properties[game_data.registry.block_state_to_block[state]];
             if (entry.hardness) |hardness| {
                 if (!std.math.isFinite(hardness)) return error.InvalidBlockHardness;
