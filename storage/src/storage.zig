@@ -673,6 +673,28 @@ pub const Journal = struct {
     state: *const fn (*anyopaque) State,
 };
 
+/// The file a store found damaged, the first of them: what an operator restores from a backup.
+/// Damage to what the world is made of stops the server and nothing is written over it.
+pub const Damage = struct {
+    name_buffer: [std.fs.max_name_bytes]u8 = undefined,
+    name_len: usize = 0,
+
+    pub fn name(self: *const Damage) ?[]const u8 {
+        return if (self.name_len == 0) null else self.name_buffer[0..self.name_len];
+    }
+
+    /// Tells the operator which file, keeps the first named, and gives the error to return.
+    pub fn found(damage: ?*Damage, file: []const u8) error{Corrupt} {
+        assert(file.len > 0 and file.len <= std.fs.max_name_bytes);
+        std.log.warn("event=storage_corrupt file={s}", .{file});
+        if (damage) |self| if (self.name_len == 0) {
+            @memcpy(self.name_buffer[0..file.len], file);
+            self.name_len = file.len;
+        };
+        return error.Corrupt;
+    }
+};
+
 /// A single owner submits page batches. Spaces borrow the store's stable address.
 /// Stores opened by this process.
 var openings: std.atomic.Value(u64) = .init(0);
@@ -754,6 +776,8 @@ pub const Store = struct {
         maximum_pages: u64 = 1 << 32,
         checkpoint_bytes: u64 = 64 * 1024 * 1024,
         maintenance_work: system.work.Limits = default_maintenance_work,
+        /// Where the store names a file it found damaged, opening or later.
+        damage: ?*Damage = null,
     };
     const CachedPage = struct {
         token: u64 = 0,
@@ -893,6 +917,7 @@ pub const Store = struct {
     committed_end: u64 = format.header_size,
     commit_hash: u64 = 0,
     failed: bool = false,
+    damage: ?*Damage = null,
     wal_bytes: metrics.Counter = .{},
     read_bytes: metrics.Counter = .{},
     read_cpu: metrics.Timer = .{},
@@ -1026,7 +1051,7 @@ pub const Store = struct {
             }
         } else {
             var block: format.Block = undefined;
-            if (try database.readPositionalAll(io, &block, 0) != block.len) return error.Corrupt;
+            if (try database.readPositionalAll(io, &block, 0) != block.len) return if (disposable) error.Corrupt else Damage.found(options.damage, name);
             format.validate(&block, 0, 0) catch {
                 valid_database = false;
             };
@@ -1083,7 +1108,7 @@ pub const Store = struct {
         const replacement_checksums = std.mem.bytesAsSlice([8]u8, workspace[checkpoint_length + checksum_length ..][0..checksum_length]);
         index_cpu_started.end();
         index_started.end();
-        self.* = .{ .disposable = disposable, .allocator = allocator, .resources = resources, .owns_resources = options.resources == null, .cache_token = cache_token, .opened = openings.fetchAdd(1, .monotonic), .io = io, .filesystem = filesystem, .io_mode = options.io_mode, .maintenance_io = maintenance_io, .directory = directory, .database = database, .wal = wal, .name = name, .wal_name = wal_name, .temporary_name = temporary_name, .limits = .{ .maximum_wal_pages = options.maximum_wal_pages, .maximum_pages = options.maximum_pages, .checkpoint_bytes = options.checkpoint_bytes }, .maintenance_work = options.maintenance_work, .metadata = metadata, .saved = metadata, .locations = locations, .checksums = checksums, .replacement_checksums = replacement_checksums, .dirty = dirty, .checkpoint_pages = checkpoint_pages, .workspace = workspace, .cache = resources.cache, .buffers = resources.buffers, .maintenance_buffers = resources.maintenance, .sync_wait = sync_wait, .sync_wait_cpu = sync_wait_cpu };
+        self.* = .{ .disposable = disposable, .allocator = allocator, .resources = resources, .owns_resources = options.resources == null, .cache_token = cache_token, .opened = openings.fetchAdd(1, .monotonic), .io = io, .filesystem = filesystem, .io_mode = options.io_mode, .maintenance_io = maintenance_io, .directory = directory, .database = database, .wal = wal, .name = name, .wal_name = wal_name, .temporary_name = temporary_name, .limits = .{ .maximum_wal_pages = options.maximum_wal_pages, .maximum_pages = options.maximum_pages, .checkpoint_bytes = options.checkpoint_bytes }, .maintenance_work = options.maintenance_work, .metadata = metadata, .saved = metadata, .locations = locations, .checksums = checksums, .replacement_checksums = replacement_checksums, .dirty = dirty, .checkpoint_pages = checkpoint_pages, .workspace = workspace, .cache = resources.cache, .buffers = resources.buffers, .maintenance_buffers = resources.maintenance, .sync_wait = sync_wait, .sync_wait_cpu = sync_wait_cpu, .damage = options.damage };
         self.commit_metrics = try CommitMetrics.init(options.metrics);
         const recovery_started = recovery_timer.start();
         while (resources.maintenance_owner.load(.acquire) != 0) resources.maintenance_available.waitUncancelable(io, &resources.mutex);
@@ -1141,10 +1166,10 @@ pub const Store = struct {
         var pending_count: usize = 0;
         var pending_overflow = false;
         var header: [format.header_size]u8 = undefined;
-        if (try self.wal.readPositionalAll(self.io, &header, 0) != header.len or !std.mem.eql(u8, header[0..8], "LRWAL003") or format.get(u64, &header, 56) != format.checksum(header[0..56])) return error.Corrupt;
+        if (try self.wal.readPositionalAll(self.io, &header, 0) != header.len or !std.mem.eql(u8, header[0..8], "LRWAL003") or format.get(u64, &header, 56) != format.checksum(header[0..56])) return self.corrupt(self.wal_name);
         const identity = header[8..24].*;
         const base = format.get(u64, &header, 24);
-        if (valid_database and (!std.mem.eql(u8, &identity, &self.metadata.identity) or base > self.metadata.sequence)) return error.Corrupt;
+        if (valid_database and (!std.mem.eql(u8, &identity, &self.metadata.identity) or base > self.metadata.sequence)) return self.corrupt(self.wal_name);
         var sequence = base;
         var previous: u64 = 0;
         var digest = format.transaction(previous);
@@ -1158,7 +1183,7 @@ pub const Store = struct {
             const count: usize = @intCast(@min(batch_size, (size - offset) / @sizeOf(format.Frame)));
             const bytes = std.mem.sliceAsBytes(frames[0..count]);
             const read_started = read_timer.start();
-            if (try self.wal.readPositionalAll(self.io, bytes, offset) != bytes.len) return error.Corrupt;
+            if (try self.wal.readPositionalAll(self.io, bytes, offset) != bytes.len) return self.corrupt(self.wal_name);
             read_started.end();
             const validate_started = validate_timer.start();
             defer validate_started.end();
@@ -1168,23 +1193,23 @@ pub const Store = struct {
                 const id = format.get(u64, block, 8);
                 // The frame checksum already covers the complete embedded block.
                 if (!std.mem.eql(u8, block[0..4], "LRPG")) break :scan;
-                if (sequence == std.math.maxInt(u64) or format.get(u64, block, 16) != sequence + 1) return error.Corrupt;
+                if (sequence == std.math.maxInt(u64) or format.get(u64, block, 16) != sequence + 1) return self.corrupt(self.wal_name);
                 if (id >= self.limits.maximum_pages) return error.NoSpace;
                 offset += frame.len;
                 if (std.mem.eql(u8, frame[0..8], "LRCOMMIT")) {
                     if (id != 0 or format.get(u32, block, 4) != 0 or format.get(u64, frame, 24) != digest.final()) break :scan;
                     const meta = try format.Metadata.decode(block[32..]);
-                    if (meta.sequence != sequence + 1 or !std.mem.eql(u8, &meta.identity, &identity)) return error.Corrupt;
+                    if (meta.sequence != sequence + 1 or !std.mem.eql(u8, &meta.identity, &identity)) return self.corrupt(self.wal_name);
                     if (meta.pages > self.limits.maximum_pages) return error.NoSpace;
                     if (recovered) |last| {
                         if (meta.tick < last.tick) break :scan;
-                        if (meta.pages < last.pages) return error.Corrupt;
+                        if (meta.pages < last.pages) return self.corrupt(self.wal_name);
                     }
                     if (pending_overflow) return error.NoSpace;
                     const index_started = index_timer.start();
                     defer index_started.end();
                     for (pending[0..pending_count]) |page| {
-                        if (page.id >= meta.pages) return error.Corrupt;
+                        if (page.id >= meta.pages) return self.corrupt(self.wal_name);
                         if (!self.locations.contains(page.id) and self.locations.count() == self.limits.maximum_wal_pages) return error.NoSpace;
                         self.locations.putAssumeCapacity(page.id, .{ .current = page.offset, .committed = page.offset, .owner = page.owner });
                     }
@@ -1209,9 +1234,9 @@ pub const Store = struct {
             }
         }
         if (recovered) |meta| {
-            if (valid_database and meta.sequence < self.metadata.sequence) return error.Corrupt;
+            if (valid_database and meta.sequence < self.metadata.sequence) return self.corrupt(self.wal_name);
             self.metadata = meta;
-        } else if (!valid_database or base != self.metadata.sequence) return error.Corrupt;
+        } else if (!valid_database) return self.corrupt(self.name) else if (base != self.metadata.sequence) return self.corrupt(self.wal_name);
         if (self.metadata.pages > self.limits.maximum_pages) return error.NoSpace;
         self.saved = self.metadata;
         self.published_tick.store(self.saved.tick, .release);
@@ -1416,6 +1441,17 @@ pub const Store = struct {
         if (self.failed) return error.FailedTransaction;
     }
 
+    /// A file of this store failed its check. A cache is replaced by whoever opened it, unnamed.
+    fn corrupt(self: *const Store, file: []const u8) error{Corrupt} {
+        if (self.disposable) return error.Corrupt;
+        return Damage.found(self.damage, file);
+    }
+
+    /// A page read failed its check: in the WAL if the WAL holds it, else in the database.
+    fn corruptPage(self: *Store, id: u64) error{Corrupt} {
+        return self.corrupt(if (self.getLocation(id) != null) self.wal_name else self.name);
+    }
+
     pub fn openSpace(self: *Store, name: []const u8) Error!Space {
         const operation = self.enter(.metadata);
         defer operation.end();
@@ -1494,7 +1530,7 @@ pub const Store = struct {
             try self.waitRead(&.{.{ .file = if (location != null) self.wal else self.database, .offset = if (location) |at| at.current + 32 else id * format.block_size, .bytes = block }});
             self.read_batches.add(1);
             self.read_pages.add(1);
-            try format.validate(block, id, owner);
+            format.validate(block, id, owner) catch return self.corruptPage(id);
             self.read_bytes.add(block.len);
         }
         if (owner) |expected| if (format.get(u32, block, 4) != expected) return error.Corrupt;
@@ -1699,8 +1735,8 @@ pub const Store = struct {
                     if (scattered) {
                         const prefix = block[0 .. 32 + @as(usize, read.offset)];
                         const suffix = block[prefix.len + read.destination.len ..];
-                        try format.validateParts(prefix, read.destination, suffix, @backingInt(read.id), @backingInt(space));
-                    } else try format.validate(block, @backingInt(read.id), @backingInt(space));
+                        format.validateParts(prefix, read.destination, suffix, @backingInt(read.id), @backingInt(space)) catch return self.corruptPage(@backingInt(read.id));
+                    } else format.validate(block, @backingInt(read.id), @backingInt(space)) catch return self.corruptPage(@backingInt(read.id));
                 }
                 if (format.get(u32, block, 4) != @backingInt(space)) return error.Corrupt;
             }
@@ -1798,7 +1834,7 @@ pub const Store = struct {
             if (reading != 0) self.read_batches.add(1);
             self.read_pages.add(reading);
             for (reads[start..][0..count], blocks[0..count], verified[0..count]) |read, block, valid| {
-                if (!valid) try format.validate(block, @backingInt(read.id), @backingInt(space));
+                if (!valid) format.validate(block, @backingInt(read.id), @backingInt(space)) catch return self.corruptPage(@backingInt(read.id));
                 if (format.get(u32, block, 4) != @backingInt(space)) return error.Corrupt;
                 @memcpy(read.destination, block[32 + @as(usize, read.offset) ..][0..read.destination.len]);
             }
@@ -2304,7 +2340,7 @@ pub const Store = struct {
                 assert(self.resources.maintenance_owner.load(.acquire) == self.cache_token);
                 var operations: [batch_size]system.FileBatch.Operation = undefined;
                 for (buffers.pages[0..buffers.count], buffers.blocks[0..buffers.count], operations[0..buffers.count]) |page, *block, *operation| {
-                    try format.validate(block, page.id, null);
+                    format.validate(block, page.id, null) catch return self.corrupt(self.wal_name);
                     operation.* = .{ .write = .{ .file = self.database, .offset = page.id * format.block_size, .bytes = block } };
                 }
                 try self.maintenance_io.submit(operations[0..buffers.count]);
@@ -2407,7 +2443,7 @@ pub const Store = struct {
                 }
                 var operations: [batch_size]system.FileBatch.Operation = undefined;
                 for (buffers.pages[0..buffers.count], buffers.owners[0..buffers.count], buffers.blocks[0..buffers.count], buffers.frames[0..buffers.count], buffers.offsets[0..buffers.count], operations[0..buffers.count]) |page, owner, *block, *frame, *offset, *operation| {
-                    try format.validate(block, page.id, owner);
+                    format.validate(block, page.id, owner) catch return self.corrupt(self.wal_name);
                     if (format.get(u64, block, 16) != self.saved.sequence + 1) return error.Corrupt;
                     const existing = self.getLocation(page.id).?.replacement;
                     offset.* = if (existing != 0) existing else self.replacement_end;
