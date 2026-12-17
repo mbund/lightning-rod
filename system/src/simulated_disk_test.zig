@@ -227,8 +227,13 @@ const DiskModel = struct {
     images: [subjects]SimulatedDisk,
     /// One for each subject, and one more a crash in place is imaged from.
     references: *[subjects + 1]Reference,
-    /// The subject the last step changed: only it is read back.
+    /// The subject the last step changed, and what of it is read back: reads make the blocks a
+    /// crash mixed, so most steps read only the file they changed and some nothing, leaving the
+    /// others to be written, cut and imaged again first.
     touched: usize,
+    reads: enum { none, place, all },
+    place: Place,
+    checks: usize,
     data: [bytes_max]u8,
 
     fn driven(self: *DiskModel) model.Model {
@@ -247,6 +252,8 @@ const DiskModel = struct {
         self.subjects = @splat(.{});
         self.subjects[0] = .{ .disk = environment.disk, .io = environment.io };
         self.touched = 0;
+        self.reads = .all;
+        self.checks = 0;
         try Dir.cwd().createDirPath(environment.io, "d");
         try root.sync(environment.io);
     }
@@ -280,6 +287,8 @@ const DiskModel = struct {
         const io = subject.io;
         const reference = &self.references[at];
         const place: Place = .{ .directory = @intCast(source.below(2)), .name = @intCast(source.below(3)) };
+        self.place = place;
+        self.reads = if (source.chance(10)) .all else .place;
         const path = paths[place.directory][place.name];
         const serial = reference.names[place.directory][place.name];
         note.print("{t} on {d} {s}", .{ operation, at, path });
@@ -329,6 +338,7 @@ const DiskModel = struct {
             .rename => {
                 const to: Place = .{ .directory = @intCast(source.below(2)), .name = @intCast(source.below(3)) };
                 note.print(" to {s}", .{paths[to.directory][to.name]});
+                self.reads = .all;
                 if (serial == null or reference.changes_count == changes_max) return .done;
                 try Dir.cwd().rename(path, Dir.cwd(), paths[to.directory][to.name], io);
                 if (std.meta.eql(place, to)) return .done;
@@ -357,6 +367,7 @@ const DiskModel = struct {
                 into.io = .{ .userdata = into.disk, .vtable = &into.vtable };
                 reference.image(&self.references[target], policy);
                 self.touched = target;
+                self.reads = if (source.chance(25)) .all else .none;
                 return .crashed;
             },
             .crash => {
@@ -366,6 +377,7 @@ const DiskModel = struct {
                 const before = &self.references[subjects];
                 before.* = reference.*;
                 before.image(reference, policy);
+                self.reads = if (source.chance(25)) .all else .none;
                 return .crashed;
             },
         }
@@ -375,10 +387,22 @@ const DiskModel = struct {
 
     fn check(context: *anyopaque) !void {
         const self = of(context);
+        // Every block counted by the tables holding it, now and then: the walk is long.
+        self.checks += 1;
+        if (self.checks % 16 == 0) {
+            var live: [subjects]*const SimulatedDisk = undefined;
+            var count: usize = 0;
+            for (self.subjects) |subject| if (subject.disk) |disk| {
+                live[count] = disk;
+                count += 1;
+            };
+            SimulatedDisk.verify(self.environment.disk.disks, live[0..count]);
+        }
         const subject = self.subjects[self.touched];
         const reference = &self.references[self.touched];
         var bytes: [bytes_max + 1]u8 = undefined;
         for (paths, 0..) |directory, d| for (directory, 0..) |path, n| {
+            if (self.reads == .none or (self.reads == .place and (d != self.place.directory or n != self.place.name))) continue;
             const serial = reference.names[d][n] orelse {
                 try testing.expectError(error.FileNotFound, Dir.cwd().openFile(subject.io, path, .{}));
                 continue;

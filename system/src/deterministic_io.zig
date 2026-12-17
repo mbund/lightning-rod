@@ -46,7 +46,7 @@ pub const DeterministicIo = struct {
         }
         SimulatedDisk.install(&vtable, diskOf);
         assert(options.start.nanoseconds >= 0);
-        const disk = options.disk orelse try SimulatedDisk.init(allocator);
+        const disk = options.disk orelse try SimulatedDisk.init(allocator, .{});
         return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .disk = disk, .start = options.start.nanoseconds };
     }
 
