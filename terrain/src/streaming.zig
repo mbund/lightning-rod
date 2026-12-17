@@ -1404,14 +1404,16 @@ pub const Streaming = struct {
             self.producing = null;
             return true;
         };
+        const x = held.at.x * warm_tile;
+        const z = held.at.z * warm_tile;
+        // A window still generating holds no current frame, so its prefixes are not read.
+        const generating = try self.deps.lighting.windowGenerating(held.world, x, z);
         // Made since it was missed, or its frames come from light the tick handed.
-        if (try self.deps.lighting.tileCurrent(held.world, held.at.x * warm_tile, held.at.z * warm_tile, world.dimension) or
-            self.deps.lighting.handedIn(held.world, held.at.x * warm_tile, held.at.z * warm_tile))
-        {
+        if ((!generating and try self.deps.lighting.tileCurrent(held.world, x, z, world.dimension)) or self.deps.lighting.handedIn(held.world, x, z)) {
             self.producing = null;
             return true;
         }
-        const status = (try self.deps.lighting.copyTile(held.world, held.at.x * warm_tile, held.at.z * warm_tile, world.dimension, held.priority)) orelse return false;
+        const status: lighting.Lighting.TileStatus = if (generating) .generating else (try self.deps.lighting.copyTile(held.world, x, z, world.dimension, held.priority)) orelse return false;
         switch (status) {
             // Its window still loads: the same tile again.
             .pending => return false,

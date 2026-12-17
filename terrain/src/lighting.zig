@@ -771,6 +771,13 @@ pub const Lighting = struct {
         return true;
     }
 
+    /// Whether part of a tile's window is being generated: no frame of the tile can then be current,
+    /// so its prefixes need not be read.
+    pub fn windowGenerating(self: *Lighting, world: u32, x: i32, z: i32) !bool {
+        assert(@mod(x, tile) == 0 and @mod(z, tile) == 0);
+        return self.deps.chunks.generatingIn(world, .{ x - 1, z - 1 }, .{ x + tile, z + tile });
+    }
+
     /// What the window holds between the steps that keep frames, a tick perhaps coming between them.
     pub const Held = union(enum) {
         /// A storage tile's blocks copied, by its first column, then solved.
@@ -804,7 +811,7 @@ pub const Lighting = struct {
         assert(terrain.ownsCurrentThread() and @mod(x, tile) == 0 and @mod(z, tile) == 0 and self.held == null);
         const count = dimension.sectionCount();
         if (count == 0 or count > maximum_sections) return error.UnsupportedLightingHeight;
-        if (try terrain.generatingIn(world, .{ x - 1, z - 1 }, .{ x + tile, z + tile })) return .generating;
+        if (try self.windowGenerating(world, x, z)) return .generating;
         // A frame is kept only from written blocks, so what was generated or edited in the window and
         // not written yet is written before the window is read. What is generated while it is read
         // is written at the next try.
@@ -1225,7 +1232,7 @@ pub const Lighting = struct {
             const origin: chunks.Light.Column = .{ .world = key.world, .x = key.x - @mod(key.x, tile), .z = key.z - @mod(key.z, tile) };
             // Its frame comes from light handed for it.
             if (memory.handedIn(origin.world, origin.x, origin.z, tile)) continue;
-            if (!try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
+            if (try self.windowGenerating(origin.world, origin.x, origin.z) or !try self.tileCurrent(origin.world, origin.x, origin.z, dimension)) return origin;
         }
         return null;
     }
