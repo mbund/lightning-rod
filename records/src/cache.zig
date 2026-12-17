@@ -16,6 +16,10 @@ pub const ScanResult = table.ScanResult;
 const std = @import("std");
 const metrics = @import("metrics");
 const storage = @import("storage");
+const Reserved = storage.system.Reserved;
+/// Values and orders a cache line apart, as entries are.
+const Lines = storage.system.ReservedAligned(u8, .@"64");
+const Slots = storage.system.ReservedAligned(usize, .@"64");
 
 const assert = std.debug.assert;
 const IndexSet = storage.system.IndexSet;
@@ -142,19 +146,21 @@ pub fn CacheWithValues(comptime Backend: type, comptime Values: type) type {
             const entries = try allocator.alignedAlloc(Entry, .@"64", slots);
             errdefer allocator.free(entries);
             @memset(entries, .{});
-            const keys = try allocator.alloc(u8, try std.math.mul(usize, slots, configuration.key_bytes));
-            errdefer allocator.free(keys);
-            const values = try allocator.alignedAlloc(u8, .@"64", try Values.bytes(physical, configuration.value_bytes));
-            errdefer allocator.free(values);
+            // Keys, values and the orders below are written before they are read, so their room is
+            // reserved and costs nothing until entries fill it.
+            const keys = try Reserved(u8).places(allocator, try std.math.mul(usize, slots, configuration.key_bytes));
+            errdefer Reserved(u8).release(allocator, keys);
+            const values = try Lines.places(allocator, try Values.bytes(physical, configuration.value_bytes));
+            errdefer Lines.release(allocator, values);
             var value_storage = try Values.init(allocator, physical, configuration.value_bytes);
             errdefer value_storage.deinit(allocator);
-            const order = try allocator.alignedAlloc(usize, .@"64", slots);
-            errdefer allocator.free(order);
+            const order = try Slots.places(allocator, slots);
+            errdefer Slots.release(allocator, order);
             var lookup: std.StringArrayHashMapUnmanaged(usize) = .empty;
             try lookup.ensureTotalCapacity(allocator, @intCast(slots));
             errdefer lookup.deinit(allocator);
-            const index = try allocator.alignedAlloc(usize, .@"64", slots);
-            errdefer allocator.free(index);
+            const index = try Slots.places(allocator, slots);
+            errdefer Slots.release(allocator, index);
             const scan_entries = try allocator.alloc(ScanEntry, configuration.scan_batch);
             errdefer allocator.free(scan_entries);
             const stride = try std.math.add(usize, configuration.key_bytes, configuration.value_bytes);
@@ -165,7 +171,7 @@ pub fn CacheWithValues(comptime Backend: type, comptime Values: type) type {
             errdefer dirty_entries.deinit(allocator);
             const encoded = try allocator.alloc(u8, if (configuration.codec == null) 0 else @max(64 * 1024, configuration.value_bytes));
             errdefer allocator.free(encoded);
-            const added = try allocator.alloc(usize, slots);
+            const added = try Reserved(usize).places(allocator, slots);
 
             for (scan_entries, 0..) |*entry, i|
                 entry.* = .{
@@ -228,17 +234,17 @@ pub fn CacheWithValues(comptime Backend: type, comptime Values: type) type {
 
         fn freeBuffers(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.entries);
-            allocator.free(self.keys);
-            allocator.free(self.values);
+            Reserved(u8).release(allocator, self.keys);
+            Lines.release(allocator, @alignCast(self.values));
             self.value_storage.deinit(allocator);
-            allocator.free(self.order);
-            allocator.free(self.index);
+            Slots.release(allocator, @alignCast(self.order));
+            Slots.release(allocator, @alignCast(self.index));
             self.lookup.deinit(allocator);
             self.dirty_entries.deinit(allocator);
             allocator.free(self.scan_entries);
             allocator.free(self.scan_bytes);
             allocator.free(self.encoded);
-            allocator.free(self.added);
+            Reserved(usize).release(allocator, self.added);
         }
 
         fn addPin(self: *Self, index: usize) void {

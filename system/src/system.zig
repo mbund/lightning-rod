@@ -5,6 +5,7 @@ pub const BatchIndex = @import("batch_index.zig").BatchIndex;
 pub const IndexSet = @import("index_set.zig").IndexSet;
 /// Room a bound sizes, written only up to a high-water mark as it is used.
 pub const Reserved = @import("reserved.zig").Reserved;
+pub const ReservedAligned = @import("reserved.zig").ReservedAligned;
 pub const bit_sets = @import("bit_sets.zig");
 pub const Pages = @import("pages.zig").Pages;
 pub const Sorted = @import("sorted.zig").Sorted;

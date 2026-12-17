@@ -1,5 +1,6 @@
 const std = @import("std");
 const storage = @import("storage");
+const Reserved = storage.system.Reserved;
 const records = @import("records");
 const metrics = @import("metrics");
 const zstandard = @import("zstandard");
@@ -527,7 +528,7 @@ pub const Store = struct {
         }
         if (self.classification_indices == null) {
             const groups = self.window;
-            self.writer.classification_source = try allocator.alloc(u8, self.window * section_bytes);
+            self.writer.classification_source = try Reserved(u8).places(allocator, self.window * section_bytes);
             self.writer.classification_results = try allocator.alloc(encoding.Classification, self.window);
             self.writer.classification_keys = try allocator.alloc([classification.key_bytes]u8, groups + self.window);
             self.writer.classification_headers = try allocator.alloc([classification.Header.maximum_size]u8, groups);
@@ -544,14 +545,19 @@ pub const Store = struct {
         const stride = @max(classification.Header.size(if (codec) |extra| extra.prefix_bytes else 0), try std.math.add(usize, 1, zstandard.bound(raw_bytes)));
         if (stride > self.classification_bytes) {
             const capacity = try std.math.mul(usize, 192, stride);
-            self.writer.classifications = try allocator.realloc(self.writer.classifications, try std.math.mul(usize, self.window, stride));
+            // Buffers each read or write fills before it reads them: what they held is not kept.
+            Reserved(u8).release(allocator, self.writer.classifications);
+            self.writer.classifications = try Reserved(u8).places(allocator, try std.math.mul(usize, self.window, stride));
             for (self.read_workspaces) |*workspace| {
-                workspace.classifications = try allocator.realloc(workspace.classifications, capacity);
+                Reserved(u8).release(allocator, workspace.classifications);
+                workspace.classifications = try Reserved(u8).places(allocator, capacity);
             }
             self.classification_bytes = stride;
         }
         for (self.read_workspaces) |*workspace| {
-            if (workspace.classification_raw.len < raw_bytes) workspace.classification_raw = try allocator.realloc(workspace.classification_raw, raw_bytes);
+            if (workspace.classification_raw.len >= raw_bytes) continue;
+            Reserved(u8).release(allocator, workspace.classification_raw);
+            workspace.classification_raw = try Reserved(u8).places(allocator, raw_bytes);
         }
         const scratch = try allocator.alloc(u8, raw_bytes);
         errdefer allocator.free(scratch);

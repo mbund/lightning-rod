@@ -8,35 +8,42 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 pub fn Reserved(comptime T: type) type {
+    return ReservedAligned(T, .of(T));
+}
+
+/// Room whose first value lies at `alignment`, as values read a cache line at a time want.
+pub fn ReservedAligned(comptime T: type, comptime alignment: std.mem.Alignment) type {
+    comptime assert(alignment.compare(.gte, .of(T)));
     return struct {
         const Self = @This();
+        const Slice = []align(alignment.toByteUnits()) T;
 
         /// All the room, valid below `high` alone.
-        room: []T,
+        room: Slice,
         high: usize = 0,
 
         pub fn init(allocator: std.mem.Allocator, room: usize) error{OutOfMemory}!Self {
             if (room == 0) return .{ .room = &.{} };
             const bytes = std.math.mul(usize, room, @sizeOf(T)) catch return error.OutOfMemory;
-            const raw = allocator.rawAlloc(bytes, .fromByteUnits(@alignOf(T)), @returnAddress()) orelse return error.OutOfMemory;
-            const values: [*]T = @ptrCast(@alignCast(raw));
+            const raw = allocator.rawAlloc(bytes, alignment, @returnAddress()) orelse return error.OutOfMemory;
+            const values: [*]align(alignment.toByteUnits()) T = @ptrCast(@alignCast(raw));
             return .{ .room = values[0..room] };
         }
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-            if (self.room.len != 0) allocator.rawFree(std.mem.sliceAsBytes(self.room), .fromByteUnits(@alignOf(T)), @returnAddress());
+            if (self.room.len != 0) allocator.rawFree(std.mem.sliceAsBytes(self.room), alignment, @returnAddress());
             self.* = undefined;
         }
 
         /// Room for a queue or a stack, never written here: its owner keeps the count and writes each
         /// place before it reads it.
-        pub fn places(allocator: std.mem.Allocator, count: usize) error{OutOfMemory}![]T {
+        pub fn places(allocator: std.mem.Allocator, count: usize) error{OutOfMemory}!Slice {
             var room: Self = try .init(allocator, count);
             return room.first(count);
         }
 
         /// Gives back what `places` took, unwritten.
-        pub fn release(allocator: std.mem.Allocator, values: []T) void {
+        pub fn release(allocator: std.mem.Allocator, values: Slice) void {
             var room: Self = .{ .room = values };
             room.deinit(allocator);
         }
@@ -66,7 +73,7 @@ pub fn Reserved(comptime T: type) type {
 
         /// The first `count` places, for an owner that keeps its own count and writes each place
         /// before it reads it, as a queue or a stack does.
-        pub fn first(self: *const Self, count: usize) []T {
+        pub fn first(self: *const Self, count: usize) Slice {
             assert(count <= self.room.len);
             return self.room[0..count];
         }
@@ -96,6 +103,10 @@ test "reserved room is written only as its high-water mark rises" {
     defer Reserved(u64).release(allocator, stack);
     stack[0] = 1;
     try std.testing.expectEqual(@as(usize, 1 << 20), stack.len);
+    // Room for values read a cache line at a time begins on one.
+    const lines = try ReservedAligned(u8, .@"64").places(allocator, 100);
+    defer ReservedAligned(u8, .@"64").release(allocator, lines);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(lines.ptr) % 64);
 }
 
 test "past its room a reserved slice has run out, and the mark stays" {
