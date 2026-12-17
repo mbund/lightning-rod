@@ -918,6 +918,8 @@ pub const Store = struct {
     commit_hash: u64 = 0,
     failed: bool = false,
     damage: ?*Damage = null,
+    /// Recovery found an incomplete transaction past `end`, not yet cut.
+    torn_tail: bool = false,
     wal_bytes: metrics.Counter = .{},
     read_bytes: metrics.Counter = .{},
     read_cpu: metrics.Timer = .{},
@@ -1244,10 +1246,11 @@ pub const Store = struct {
         self.end = end;
         self.committed_end = end;
         self.commit_hash = committed_hash;
-        // Establish the recovered prefix before overwriting an incomplete transaction.
+        // An incomplete transaction past the end is cut at the first write, not here: an open that
+        // fails after finds the file as it was.
+        self.torn_tail = size != end;
         const sync_started = sync_timer.start();
         defer sync_started.end();
-        if (size != end) try self.wal.setLength(self.io, end);
         try self.wal.sync(self.io);
         self.durable_sequence = self.saved.sequence;
         self.durable_tick = self.saved.tick;
@@ -1906,6 +1909,12 @@ pub const Store = struct {
                 request_count += 1;
             }
         }
+        if (self.torn_tail) {
+            // Established before frames go where the incomplete transaction was.
+            self.wal.setLength(self.io, self.end) catch return error.IoFailure;
+            self.wal.sync(self.io) catch return error.IoFailure;
+            self.torn_tail = false;
+        }
         try self.waitWrite(overwrites[0..overwrite_count], requests[0..request_count]);
         const completed_hash = if (committing) format.get(u64, frames[0], 16) else 0;
         for (indices[0..count], offsets[0..count], 0..) |index, offset, frame_index| {
@@ -2494,6 +2503,7 @@ pub const Store = struct {
                 self.retired_reads = self.inflight_reads;
                 self.retired_wal = self.wal;
                 self.wal = self.replacement.?;
+                self.torn_tail = false;
                 self.replacement = null;
                 self.wal_epoch += 1;
                 self.end = self.replacement_end;

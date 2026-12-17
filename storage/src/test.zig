@@ -173,12 +173,16 @@ test "WAL recovery rejects damaged frames and invalid embedded block headers" {
         var store = try storage.Store.init(std.testing.allocator, io, options);
         defer store.deinit();
         try std.testing.expectEqual(@as(u64, 1), store.lastTick());
-        try std.testing.expectEqual(committed_end, (try store.wal.stat(io)).size);
+        // Opening writes nothing: the incomplete transaction is cut at the first write.
+        try std.testing.expectEqual(committed_end, store.end);
+        try std.testing.expectEqual(committed_end + 2 * frame_size, (try store.wal.stat(io)).size);
         const space = try store.openSpace("test");
         var page: storage.Page = undefined;
         try space.readPages(&.{.{ .id = (try space.getRoot()).?, .destination = &page }});
         const expected: storage.Page = @splat(1);
         try std.testing.expectEqualSlices(u8, &expected, &page);
+        _ = try store.commit(2);
+        try std.testing.expectEqual(committed_end + frame_size, (try store.wal.stat(io)).size);
     }
 }
 
@@ -261,7 +265,8 @@ test "recovery applies capacity limits only after validating the transaction com
             var store = try storage.Store.init(std.testing.allocator, io, smaller);
             defer store.deinit();
             try std.testing.expectEqual(@as(u64, 1), store.lastTick());
-            try std.testing.expectEqual(committed_end, (try store.wal.stat(io)).size);
+            try std.testing.expectEqual(committed_end, store.end);
+            try std.testing.expectEqual(full_end, (try store.wal.stat(io)).size);
             const space = try store.openSpace("test");
             var page: storage.Page = undefined;
             try space.readPages(&.{.{ .id = (try space.getRoot()).?, .destination = &page }});
@@ -270,7 +275,8 @@ test "recovery applies capacity limits only after validating the transaction com
         }
         var store = try storage.Store.init(std.testing.allocator, io, options);
         defer store.deinit();
-        try std.testing.expectEqual(if (ending == .committed) full_end else committed_end, (try store.wal.stat(io)).size);
+        try std.testing.expectEqual(if (ending == .committed) full_end else committed_end, store.end);
+        try std.testing.expectEqual(full_end, (try store.wal.stat(io)).size);
         try std.testing.expectEqual(@as(u64, if (ending == .committed) 2 else 1), store.lastTick());
         const space = try store.openSpace("test");
         var page: storage.Page = undefined;
