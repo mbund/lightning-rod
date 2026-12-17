@@ -1464,9 +1464,9 @@ pub fn main(init: std.process.Init) !void {
 fn setupOf(options: Options) server_module.Setup {
     var setup: server_module.Setup = .{};
     inline for (@typeInfo(server_module.Setup).@"struct".field_names) |name| {
-        // One thread, small budgets and room for two players are the fuzzer's: the bench runs a
-        // server's.
-        if (comptime std.mem.eql(u8, name, "stepped") or std.mem.eql(u8, name, "budgets") or std.mem.eql(u8, name, "slots")) continue;
+        // One thread, small budgets, room for two players and the damage report are the
+        // fuzzer's: the bench runs a server's.
+        if (comptime std.mem.eql(u8, name, "stepped") or std.mem.eql(u8, name, "budgets") or std.mem.eql(u8, name, "slots") or std.mem.eql(u8, name, "damage")) continue;
         @field(setup, name) = @field(options, name);
     }
     return setup;
