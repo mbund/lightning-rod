@@ -860,7 +860,7 @@ const Records = struct {
             if (disk.failed) break;
         }
         self.close();
-        try disk.crash(policy);
+        disk.crash(policy);
         disk.cut = std.math.maxInt(u64);
         disk.failed = false;
         disk.short_writes = false;

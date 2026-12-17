@@ -19,6 +19,6 @@ pub const Environment = struct {
     /// What a model runs in, a path of its own on the disk.
     pub fn model(self: *Environment, comptime name: []const u8) system.model.Environment {
         @disableInstrumentation();
-        return .{ .io = self.deterministic.io(), .disk = &self.deterministic.disk, .path = name ++ "/world" };
+        return .{ .io = self.deterministic.io(), .disk = self.deterministic.disk, .path = name ++ "/world" };
     }
 };

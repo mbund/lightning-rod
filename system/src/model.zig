@@ -101,6 +101,8 @@ pub const Options = struct {
     seeds: u32,
     /// What some seed must reach. A subject with no power to lose leaves out `crashed`.
     reach: []const Outcome = &.{ .done, .exhausted, .crashed },
+    /// The disks of each seed, for a model that holds images of its own.
+    bounds: SimulatedDisk.Bounds = .{},
 };
 
 const history_max = 64;
@@ -157,10 +159,10 @@ pub fn seeds(model: Model, options: Options) !void {
     var counts: Counts = .initFill(0);
     for (first..last) |seed| {
         errdefer std.debug.print("model {s}: seed {d} failed, LR_SEED={d} runs it alone\n", .{ model.name, seed, seed });
-        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed });
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed, .bounds = options.bounds });
         defer deterministic.deinit();
         var path: [256]u8 = undefined;
-        const environment: Environment = .{ .io = deterministic.io(), .disk = &deterministic.disk, .path = try std.fmt.bufPrint(&path, "model/{s}", .{model.name}) };
+        const environment: Environment = .{ .io = deterministic.io(), .disk = deterministic.disk, .path = try std.fmt.bufPrint(&path, "model/{s}", .{model.name}) };
         var source: Source = .seeded(seed);
         const seen = try run(model, environment, &source, options.steps);
         for (std.enums.values(Outcome)) |outcome| counts.getPtr(outcome).* += seen.get(outcome);

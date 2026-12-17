@@ -66,8 +66,9 @@ pub const SimulatedDisk = struct {
         /// What the files of one disk hold at most, each file the larger of its working and
         /// durable lengths: past it a write fails as on a full disk.
         capacity_bytes: u64 = 32 * 1024 * 1024,
-        /// Disks at once on the same blocks: one and its images.
-        disks_max: u32 = 64,
+        /// Disks at once on the same blocks: by default one, an image of it, and the one a crash
+        /// in place of either is made in.
+        disks_max: u32 = 3,
     };
 
     /// The blocks and the tables of every disk made from one, sized at the start.
@@ -90,9 +91,8 @@ pub const SimulatedDisk = struct {
         tables: []u32,
         /// Each disk's nodes' masks: `Mask` many, zero but for listed blocks.
         masks: []u8,
-        used: []bool,
-        /// Disks below it had their masks zeroed: each the first time it is used.
-        ready: u32 = 0,
+        /// The disks, each with tables of its own: one is free until taken, and again once released.
+        slots: []SimulatedDisk,
 
         /// A disk references at most its working, durable and pending blocks, each table at most
         /// its capacity, so the pool cannot run out.
@@ -104,7 +104,7 @@ pub const SimulatedDisk = struct {
             return @intCast(std.math.divCeil(u64, bounds.capacity_bytes, block_bytes) catch unreachable);
         }
 
-        fn init(allocator: std.mem.Allocator, bounds: Bounds) error{OutOfMemory}!*Disks {
+        pub fn init(allocator: std.mem.Allocator, bounds: Bounds) error{OutOfMemory}!*Disks {
             assert(bounds.disks_max > 0 and bounds.capacity_bytes > 0);
             const capacity_blocks = capacityBlocks(bounds);
             const blocks_max = blocksMax(bounds);
@@ -122,9 +122,9 @@ pub const SimulatedDisk = struct {
             errdefer unreserve(allocator, u32, tables);
             const masks = try reserve(allocator, u8, entries * mask_count);
             errdefer unreserve(allocator, u8, masks);
-            const used = try allocator.alloc(bool, bounds.disks_max);
-            @memset(used, false);
-            self.* = .{ .allocator = allocator, .capacity_blocks = capacity_blocks, .disks_max = bounds.disks_max, .blocks = blocks, .refs = refs, .free = free, .tables = tables, .masks = masks, .used = used };
+            const slots = try allocator.alloc(SimulatedDisk, bounds.disks_max);
+            for (slots, 0..) |*slot, region| slot.* = .{ .disks = self, .region = @intCast(region) };
+            self.* = .{ .allocator = allocator, .capacity_blocks = capacity_blocks, .disks_max = bounds.disks_max, .blocks = blocks, .refs = refs, .free = free, .tables = tables, .masks = masks, .slots = slots };
             return self;
         }
 
@@ -140,8 +140,8 @@ pub const SimulatedDisk = struct {
         }
 
         /// Every disk released, and every block with it.
-        fn deinit(self: *Disks) void {
-            for (self.used) |used| assert(!used);
+        pub fn deinit(self: *Disks) void {
+            for (self.slots) |*slot| assert(!slot.taken);
             assert(self.free_count == self.fresh);
             const allocator = self.allocator;
             unreserve(allocator, [block_bytes]u8, self.blocks);
@@ -149,23 +149,23 @@ pub const SimulatedDisk = struct {
             unreserve(allocator, u32, self.free);
             unreserve(allocator, u32, self.tables);
             unreserve(allocator, u8, self.masks);
-            allocator.free(self.used);
+            allocator.free(self.slots);
             allocator.destroy(self);
         }
 
-        /// A free slot for a disk, its masks zero.
-        fn take(self: *Disks) u32 {
-            for (self.used[0..self.ready], 0..) |*used, slot| if (!used.*) {
-                used.* = true;
-                return @intCast(slot);
-            };
-            // Bounded by the caller, who holds at most this many disks.
-            assert(self.ready < self.disks_max);
-            const slot = self.ready;
-            self.ready += 1;
-            const entries = @as(usize, nodes_max) * self.capacity_blocks * mask_count;
-            @memset(self.masks[slot * entries ..][0..entries], 0);
-            self.used[slot] = true;
+        /// Every table and mask as the invariants say, and every block counted by the tables that
+        /// hold it: for tests, never on an operation.
+        pub const verify = verifyAll;
+
+        /// An empty disk, in a free slot: the caller holds at most `disks_max` at once.
+        pub fn disk(self: *Disks) *SimulatedDisk {
+            const slot = for (self.slots) |*slot| {
+                if (!slot.taken) break slot;
+            } else std.debug.panic("simulated disk: more than {d} disks at once", .{self.disks_max});
+            // Its masks zeroed the first time its tables are used.
+            if (!slot.masks_ready) @memset(slot.maskRegion(), 0);
+            slot.* = .{ .disks = self, .region = slot.region, .taken = true, .masks_ready = true };
+            slot.nodes[root] = .{ .kind = .directory };
             return slot;
         }
 
@@ -316,9 +316,10 @@ pub const SimulatedDisk = struct {
     };
 
     disks: *Disks,
-    slot: u32,
-    /// The disk `init` made owns its disks: its images are made on them and go before it.
-    owns: bool = false,
+    /// Where its tables are: its own while it lives. A crash in place trades them with its image.
+    region: u32,
+    taken: bool = false,
+    masks_ready: bool = false,
     nodes: [nodes_max]Node = @splat(.{}),
     serial_next: u32 = 1,
     names: Names = .{},
@@ -337,40 +338,27 @@ pub const SimulatedDisk = struct {
     write_gate: ?*Gate = null,
     hook: ?Hook = null,
 
-    pub fn init(allocator: std.mem.Allocator, bounds: Bounds) error{OutOfMemory}!SimulatedDisk {
-        var self = empty(try Disks.init(allocator, bounds));
-        self.owns = true;
-        return self;
-    }
-
-    /// An empty disk in a free slot of `disks`.
-    fn empty(disks: *Disks) SimulatedDisk {
-        var self: SimulatedDisk = .{ .disks = disks, .slot = disks.take() };
-        self.nodes[root] = .{ .kind = .directory };
-        return self;
-    }
-
-    pub fn deinit(self: *SimulatedDisk) void {
-        self.release();
-        if (self.owns) self.disks.deinit();
-        self.* = undefined;
-    }
-
-    /// Gives every block back and the slot with them.
-    fn release(self: *SimulatedDisk) void {
+    /// Gives every block back, and the slot with them.
+    pub fn release(self: *SimulatedDisk) void {
+        assert(self.taken);
         for (0..nodes_max) |index| self.freeNode(@intCast(index));
-        self.disks.used[self.slot] = false;
+        self.taken = false;
+    }
+
+    fn maskRegion(self: *const SimulatedDisk) []u8 {
+        const entries = @as(usize, nodes_max) * mask_count * self.disks.capacity_blocks;
+        return self.disks.masks[self.region * entries ..][0..entries];
     }
 
     fn table(self: *const SimulatedDisk, node: u32, which: Table) []u32 {
         const capacity = self.disks.capacity_blocks;
-        const at = ((@as(usize, self.slot) * nodes_max + node) * table_count + @intFromEnum(which)) * capacity;
+        const at = ((@as(usize, self.region) * nodes_max + node) * table_count + @intFromEnum(which)) * capacity;
         return self.disks.tables[at..][0..capacity];
     }
 
     fn mask(self: *const SimulatedDisk, node: u32, which: Mask) []u8 {
         const capacity = self.disks.capacity_blocks;
-        const at = ((@as(usize, self.slot) * nodes_max + node) * mask_count + @intFromEnum(which)) * capacity;
+        const at = ((@as(usize, self.region) * nodes_max + node) * mask_count + @intFromEnum(which)) * capacity;
         return self.disks.masks[at..][0..capacity];
     }
 
@@ -406,10 +394,8 @@ pub const SimulatedDisk = struct {
 
     /// What a restart would find after power was cut now: a disk of its own on the same blocks,
     /// nothing open on it.
-    pub fn image(self: *SimulatedDisk, allocator: std.mem.Allocator, policy: Crash) error{OutOfMemory}!SimulatedDisk {
-        // Nothing is allocated: the parameter goes once callers hold disks as slots.
-        _ = allocator;
-        var result = empty(self.disks);
+    pub fn image(self: *SimulatedDisk, policy: Crash) *SimulatedDisk {
+        const result = self.disks.disk();
         result.serial_next = self.serial_next;
         var prng: std.Random.DefaultPrng = .init(policy.seed);
         const pending: usize = self.changes_count;
@@ -428,19 +414,17 @@ pub const SimulatedDisk = struct {
             const source = &self.nodes[name.node];
             node.kind = source.kind;
             node.serial = source.serial;
-            if (source.kind == .file) self.imageFile(&result, name.node, policy.mode);
+            if (source.kind == .file) self.imageFile(result, name.node, policy.mode);
         }
         return result;
     }
 
     /// Cuts the power: the disk is what a restart would find. Nothing may be open on it.
-    pub fn crash(self: *SimulatedDisk, policy: Crash) error{OutOfMemory}!void {
+    pub fn crash(self: *SimulatedDisk, policy: Crash) void {
         assert(self.openCount() == 0);
-        const survived = try self.image(self.disks.allocator, policy);
-        const owns = self.owns;
-        self.release();
-        self.* = survived;
-        self.owns = owns;
+        const survived = self.image(policy);
+        std.mem.swap(SimulatedDisk, self, survived);
+        survived.release();
     }
 
     /// One file of an image: the durable table to the length the mode keeps, then of each block
@@ -807,17 +791,13 @@ pub const SimulatedDisk = struct {
         }
     }
 
-    /// Every table and mask as the invariants say, and every block counted by the tables that
-    /// hold it: for tests, never on an operation.
-    pub fn verify(disks: *Disks, live: []const *const SimulatedDisk) void {
+    fn verifyAll(disks: *Disks) void {
         var counts: []u32 = disks.allocator.alloc(u32, disks.fresh) catch @panic("out of memory");
         defer disks.allocator.free(counts);
         @memset(counts, 0);
-        var used: usize = 0;
-        for (disks.used) |slot| used += @intFromBool(slot);
-        assert(used == live.len);
-        for (live) |self| {
-            assert(self.disks == disks and disks.used[self.slot]);
+        for (disks.slots) |*self| {
+            if (!self.taken) continue;
+            assert(self.disks == disks);
             assert(self.footprint() <= disks.capacity_blocks);
             for (self.nodes, 0..) |node, at| {
                 const index: u32 = @intCast(at);
@@ -1342,10 +1322,12 @@ fn testIo(disk: *SimulatedDisk, vtable: *std.Io.VTable) std.Io {
 }
 
 test "only synced bytes and names survive a crash that keeps nothing else" {
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .disks_max = 4 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .disks_max = 4 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     try Dir.cwd().createDirPath(io, "world");
     const directory = try Dir.cwd().openDir(io, "world", .{ .iterate = true });
     const synced = try directory.createFile(io, "synced", .{});
@@ -1359,14 +1341,14 @@ test "only synced bytes and names survive a crash that keeps nothing else" {
     unsynced.close(io);
     // The root and world are not synced, so world and both names in it are lost.
     directory.close(io);
-    var lost = try disk.image(testing.allocator, .{ .mode = .discard });
-    defer lost.deinit();
+    const lost = disk.image(.{ .mode = .discard });
+    defer lost.release();
     try testing.expectEqual(@as(u32, 0), lost.names.count);
     try (File{ .handle = std.posix.AT.FDCWD, .flags = .{ .nonblocking = false } }).sync(io);
     const again = try Dir.cwd().openDir(io, "world", .{});
     try (File{ .handle = again.handle, .flags = .{ .nonblocking = false } }).sync(io);
     again.close(io);
-    try disk.crash(.{ .mode = .discard });
+    disk.crash(.{ .mode = .discard });
     var buffer: [16]u8 = undefined;
     const reopened = try Dir.cwd().openFile(io, "world/synced", .{});
     defer reopened.close(io);
@@ -1377,10 +1359,12 @@ test "only synced bytes and names survive a crash that keeps nothing else" {
 }
 
 test "a rename is durable with its directory, and a crash keeps renames in order" {
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .disks_max = 4 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .disks_max = 4 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     for ([_][]const u8{ "a", "b" }) |name| {
         const file = try Dir.cwd().createFile(io, name, .{});
         try file.writePositionalAll(io, name, 0);
@@ -1391,10 +1375,10 @@ test "a rename is durable with its directory, and a crash keeps renames in order
     try Dir.cwd().rename("a", Dir.cwd(), "b", io);
     try Dir.cwd().deleteFile(io, "b");
     for (0..8) |seed| {
-        var survived = try disk.image(testing.allocator, .{ .mode = .torn, .seed = seed });
-        defer survived.deinit();
+        const survived = disk.image(.{ .mode = .torn, .seed = seed });
+        defer survived.release();
         var survived_vtable: std.Io.VTable = undefined;
-        const after = testIo(&survived, &survived_vtable);
+        const after = testIo(survived, &survived_vtable);
         var buffer: [4]u8 = undefined;
         // Either nothing happened, a became b, or b is gone too: never a and a removed b.
         const b = Dir.cwd().openFile(after, "b", .{}) catch |err| {
@@ -1412,15 +1396,17 @@ test "a rename is durable with its directory, and a crash keeps renames in order
         }
     }
     try root_file.sync(io);
-    try disk.crash(.{ .mode = .discard });
+    disk.crash(.{ .mode = .discard });
     try testing.expectEqual(@as(u32, 0), disk.names.count);
 }
 
 test "torn and alternating crashes keep sectors of what was written since the sync" {
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .disks_max = 4 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .disks_max = 4 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     const file = try Dir.cwd().createFile(io, "f", .{ .read = true });
     try (File{ .handle = std.posix.AT.FDCWD, .flags = .{ .nonblocking = false } }).sync(io);
     try file.writePositionalAll(io, &@as([2048]u8, @splat(1)), 0);
@@ -1438,33 +1424,35 @@ test "torn and alternating crashes keep sectors of what was written since the sy
             for (expected, 0..) |value, sector| try testing.expectEqual(value, bytes[sector * 512 + 1]);
         }
     };
-    var alternating = try disk.image(testing.allocator, .{ .mode = .alternating });
-    defer alternating.deinit();
+    const alternating = disk.image(.{ .mode = .alternating });
+    defer alternating.release();
     // The file's node is 1: even sectors with it are odd ones.
-    try expect.sectors(&alternating, &.{ 1, 2, 1, 2 });
-    var torn = try disk.image(testing.allocator, .{ .mode = .torn_inverse });
-    defer torn.deinit();
-    try expect.sectors(&torn, &.{ 2, 1, 2, 1 });
-    var persist = try disk.image(testing.allocator, .{ .mode = .persist });
-    defer persist.deinit();
-    try expect.sectors(&persist, &.{ 2, 2, 2, 2 });
+    try expect.sectors(alternating, &.{ 1, 2, 1, 2 });
+    const torn = disk.image(.{ .mode = .torn_inverse });
+    defer torn.release();
+    try expect.sectors(torn, &.{ 2, 1, 2, 1 });
+    const persist = disk.image(.{ .mode = .persist });
+    defer persist.release();
+    try expect.sectors(persist, &.{ 2, 2, 2, 2 });
 }
 
 test "a torn crash of a truncation keeps the durable bytes of every sector it does not keep" {
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .disks_max = 4 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .disks_max = 4 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     const file = try Dir.cwd().createFile(io, "f", .{});
     try (File{ .handle = std.posix.AT.FDCWD, .flags = .{ .nonblocking = false } }).sync(io);
     try file.writePositionalAll(io, &@as([2048]u8, @splat(1)), 0);
     try file.sync(io);
     try file.setLength(io, 0);
     file.close(io);
-    var torn = try disk.image(testing.allocator, .{ .mode = .torn });
-    defer torn.deinit();
+    const torn = disk.image(.{ .mode = .torn });
+    defer torn.release();
     var torn_vtable: std.Io.VTable = undefined;
-    const after = testIo(&torn, &torn_vtable);
+    const after = testIo(torn, &torn_vtable);
     const opened = try Dir.cwd().openFile(after, "f", .{});
     defer opened.close(after);
     var bytes: [2048]u8 = undefined;
@@ -1479,10 +1467,12 @@ test "a torn crash of a truncation keeps the durable bytes of every sector it do
 }
 
 test "a cut fails its operation and every one after it" {
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .disks_max = 4 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .disks_max = 4 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     const file = try Dir.cwd().createFile(io, "f", .{});
     defer file.close(io);
     disk.cut = disk.operations + 2;
@@ -1493,10 +1483,12 @@ test "a cut fails its operation and every one after it" {
 }
 
 test "directories list their names in order while names are removed" {
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .disks_max = 4 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .disks_max = 4 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     for ([_][]const u8{ "c", "a", "b" }) |name| (try Dir.cwd().createFile(io, name, .{})).close(io);
     var iterator = Dir.cwd().iterate();
     var seen: [3]u8 = undefined;
@@ -1518,10 +1510,12 @@ const root_file: File = .{ .handle = std.posix.AT.FDCWD, .flags = .{ .nonblockin
 
 test "a disk past its capacity refuses writes and lengths, as a full one does" {
     // Sixteen blocks: a file holds the larger of its working and durable tables.
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .capacity_bytes = 16 * SimulatedDisk.block_bytes, .disks_max = 2 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .capacity_bytes = 16 * SimulatedDisk.block_bytes, .disks_max = 2 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     const a = try Dir.cwd().createFile(io, "a", .{});
     defer a.close(io);
     try a.writePositionalAll(io, &@as([15 * SimulatedDisk.block_bytes]u8, @splat(1)), 0);
@@ -1535,20 +1529,22 @@ test "a disk past its capacity refuses writes and lengths, as a full one does" {
     try testing.expectError(error.FileTooBig, b.setLength(io, SimulatedDisk.block_bytes + 1));
     // Shrinking needs no room, and the full disk's image holds what it does.
     try b.setLength(io, 100);
-    var full = try disk.image(testing.allocator, .{ .mode = .torn, .seed = 3 });
-    SimulatedDisk.verify(disk.disks, &.{ &disk, &full });
-    full.deinit();
+    const full = disk.image(.{ .mode = .torn, .seed = 3 });
+    disks.verify();
+    full.release();
     try a.sync(io);
     try b.writePositionalAll(io, &@as([15 * SimulatedDisk.block_bytes]u8, @splat(3)), SimulatedDisk.block_bytes);
     try testing.expectEqual(@as(u64, 16), disk.footprint());
-    SimulatedDisk.verify(disk.disks, &.{&disk});
+    disks.verify();
 }
 
 test "nodes, changes, handles and names past their bounds fail as a kernel short of each does" {
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .capacity_bytes = 16 * SimulatedDisk.block_bytes, .disks_max = 1 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .capacity_bytes = 16 * SimulatedDisk.block_bytes, .disks_max = 1 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     try testing.expectError(error.NameTooLong, Dir.cwd().createFile(io, &@as([SimulatedDisk.name_bytes_max + 1]u8, @splat('n')), .{}));
     // The root is a node: fifteen files fill the rest.
     var name: [2]u8 = undefined;
@@ -1580,14 +1576,16 @@ test "nodes, changes, handles and names past their bounds fail as a kernel short
     for (&files) |*file| file.* = try Dir.cwd().openFile(io, "h", .{});
     try testing.expectError(error.ProcessFdQuotaExceeded, Dir.cwd().openFile(io, "h", .{}));
     for (files) |file| file.close(io);
-    SimulatedDisk.verify(disk.disks, &.{&disk});
+    disks.verify();
 }
 
 test "an image makes the blocks a crash mixed only when something touches them" {
-    var disk = try SimulatedDisk.init(testing.allocator, .{ .capacity_bytes = 16 * SimulatedDisk.block_bytes, .disks_max = 4 });
-    defer disk.deinit();
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .capacity_bytes = 16 * SimulatedDisk.block_bytes, .disks_max = 4 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
     var vtable: std.Io.VTable = undefined;
-    const io = testIo(&disk, &vtable);
+    const io = testIo(disk, &vtable);
     const file = try Dir.cwd().createFile(io, "f", .{});
     try root_file.sync(io);
     try file.writePositionalAll(io, &@as([4 * SimulatedDisk.block_bytes]u8, @splat(1)), 0);
@@ -1596,16 +1594,16 @@ test "an image makes the blocks a crash mixed only when something touches them" 
     file.close(io);
     const node = disk.lookup(SimulatedDisk.root, "f").?;
     // Persist shares the whole blocks written, torn mixes every one of them.
-    var persist = try disk.image(testing.allocator, .{ .mode = .persist });
-    defer persist.deinit();
+    const persist = disk.image(.{ .mode = .persist });
+    defer persist.release();
     try testing.expectEqual(@as(u32, 0), persist.nodes[node].pending_count);
     try testing.expectEqual(disk.table(node, .working)[0], persist.table(node, .durable)[0]);
-    var torn = try disk.image(testing.allocator, .{ .mode = .torn });
-    defer torn.deinit();
+    const torn = disk.image(.{ .mode = .torn });
+    defer torn.release();
     try testing.expectEqual(@as(u32, 4), torn.nodes[node].pending_count);
-    SimulatedDisk.verify(disk.disks, &.{ &disk, &persist, &torn });
+    disks.verify();
     var torn_vtable: std.Io.VTable = undefined;
-    const after = testIo(&torn, &torn_vtable);
+    const after = testIo(torn, &torn_vtable);
     const opened = try Dir.cwd().openFile(after, "f", .{});
     var bytes: [2]u8 = undefined;
     // The file's node is 1: its odd sectors are kept, torn, the first half of each written.
@@ -1614,9 +1612,9 @@ test "an image makes the blocks a crash mixed only when something touches them" 
     opened.close(after);
     const pending = torn.mask(node, .pending);
     try testing.expectEqualSlices(u8, &.{ 0xaa, 0xaa, 0, 0xaa }, pending[0..4]);
-    SimulatedDisk.verify(disk.disks, &.{ &disk, &persist, &torn });
+    disks.verify();
     // An image of the image makes the rest first, and releasing both gives every block back.
-    var again = try torn.image(testing.allocator, .{ .mode = .discard });
+    const again = torn.image(.{ .mode = .discard });
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pending[0..4]);
-    again.deinit();
+    again.release();
 }

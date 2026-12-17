@@ -390,7 +390,7 @@ test "power loss while repacking spatial records recovers an atomic save" {
     for ([_]bool{ false, true }) |short| {
         var events: u64 = 0;
         {
-            var trial: DeterministicIo = try .init(allocator, .{ .disk = try base.disk.image(allocator, .{ .mode = .persist }) });
+            var trial: DeterministicIo = try .init(allocator, .{ .disk = base.disk.image(.{ .mode = .persist }) });
             defer trial.deinit();
             trial.disk.short_writes = short;
             var store = try storage.Store.init(allocator, trial.io(), options);
@@ -404,7 +404,7 @@ test "power loss while repacking spatial records recovers an atomic save" {
         try std.testing.expect(events != 0);
         for (1..events + 1) |cut| for (std.enums.values(SimulatedDisk.Mode)) |mode| {
             errdefer std.debug.print("chunk power loss short={} cut={d}/{d} mode={t}\n", .{ short, cut, events, mode });
-            var trial: DeterministicIo = try .init(allocator, .{ .disk = try base.disk.image(allocator, .{ .mode = .persist }) });
+            var trial: DeterministicIo = try .init(allocator, .{ .disk = base.disk.image(.{ .mode = .persist }) });
             defer trial.deinit();
             var store = try storage.Store.init(allocator, trial.io(), options);
             _ = try store.openCache(".cache", .{});
@@ -416,7 +416,7 @@ test "power loss while repacking spatial records recovers an atomic save" {
                 else => return err,
             };
             store.deinit();
-            try trial.disk.crash(.{ .mode = mode, .seed = cut });
+            trial.disk.crash(.{ .mode = mode, .seed = cut });
             var recovered = try storage.Store.init(allocator, trial.io(), options);
             defer recovered.deinit();
             try std.testing.expect(recovered.lastTick() >= acknowledged and recovered.lastTick() <= 3);

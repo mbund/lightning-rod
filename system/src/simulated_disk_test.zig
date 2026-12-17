@@ -223,8 +223,6 @@ const Subject = struct {
 const DiskModel = struct {
     environment: model.Environment,
     subjects: [subjects]Subject,
-    /// The images' disks, owned here.
-    images: [subjects]SimulatedDisk,
     /// One for each subject, and one more a crash in place is imaged from.
     references: *[subjects + 1]Reference,
     /// The subject the last step changed, and what of it is read back: reads make the blocks a
@@ -260,7 +258,7 @@ const DiskModel = struct {
 
     fn end(context: *anyopaque) void {
         const self = of(context);
-        for (self.subjects[1..]) |subject| if (subject.disk) |disk| disk.deinit();
+        for (self.subjects[1..]) |subject| if (subject.disk) |disk| disk.release();
         testing.allocator.destroy(self.references);
     }
 
@@ -357,11 +355,9 @@ const DiskModel = struct {
                 if (target == at) return .done;
                 const policy: SimulatedDisk.Crash = .{ .mode = source.pick(SimulatedDisk.Mode, std.enums.values(SimulatedDisk.Mode)), .seed = source.below(1 << 32) };
                 note.print(" into {d} {t}", .{ target, policy.mode });
-                const image = try subject.disk.?.image(testing.allocator, policy);
-                if (self.subjects[target].disk) |old| old.deinit();
-                self.images[target] = image;
+                if (self.subjects[target].disk) |old| old.release();
                 const into = &self.subjects[target];
-                into.disk = &self.images[target];
+                into.disk = subject.disk.?.image(policy);
                 into.vtable = std.Options.debug_io.vtable.*;
                 SimulatedDisk.install(&into.vtable, diskOf);
                 into.io = .{ .userdata = into.disk, .vtable = &into.vtable };
@@ -373,7 +369,7 @@ const DiskModel = struct {
             .crash => {
                 const policy: SimulatedDisk.Crash = .{ .mode = source.pick(SimulatedDisk.Mode, std.enums.values(SimulatedDisk.Mode)), .seed = source.below(1 << 32) };
                 note.print(" {t}", .{policy.mode});
-                try subject.disk.?.crash(policy);
+                subject.disk.?.crash(policy);
                 const before = &self.references[subjects];
                 before.* = reference.*;
                 before.image(reference, policy);
@@ -389,15 +385,7 @@ const DiskModel = struct {
         const self = of(context);
         // Every block counted by the tables holding it, now and then: the walk is long.
         self.checks += 1;
-        if (self.checks % 16 == 0) {
-            var live: [subjects]*const SimulatedDisk = undefined;
-            var count: usize = 0;
-            for (self.subjects) |subject| if (subject.disk) |disk| {
-                live[count] = disk;
-                count += 1;
-            };
-            SimulatedDisk.verify(self.environment.disk.disks, live[0..count]);
-        }
+        if (self.checks % 16 == 0) self.environment.disk.disks.verify();
         const subject = self.subjects[self.touched];
         const reference = &self.references[self.touched];
         var bytes: [bytes_max + 1]u8 = undefined;
@@ -418,5 +406,5 @@ const DiskModel = struct {
 
 test "the simulated disk keeps what its reference keeps through writes, lengths, renames and crashes" {
     var state: DiskModel = undefined;
-    try model.seeds(state.driven(), .{ .seeds = 24, .steps = 400, .reach = &.{ .done, .crashed } });
+    try model.seeds(state.driven(), .{ .seeds = 24, .steps = 400, .reach = &.{ .done, .crashed }, .bounds = .{ .disks_max = subjects + 1 } });
 }

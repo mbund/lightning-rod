@@ -822,3 +822,43 @@ test "a damaged disposable cache is emptied in place until damage keeps recurrin
     try std.testing.expect(!try cache.reset());
     try std.testing.expect(!try cache.discard());
 }
+
+test "a full disk refuses the commit that does not fit and the store reopens at the last durable one" {
+    // A quarter of a megabyte: a few ticks of new pages fill it.
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .bounds = .{ .capacity_bytes = 256 * 1024 } });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const options: storage.Store.Options = .{ .io_mode = .standard, .path = "full/world", .maximum_wal_pages = 1024 };
+    var durable: u64 = 0;
+    {
+        var store = try storage.Store.init(std.testing.allocator, io, options);
+        defer store.deinit();
+        const space = try store.openSpace("test");
+        const refused = for (1..1024) |tick| {
+            commitPages(&store, space, tick) catch |err| break err;
+            durable = tick;
+        } else return error.DiskNeverFilled;
+        try std.testing.expectEqual(error.NoSpace, refused);
+    }
+    try std.testing.expect(durable > 1);
+    var store = try storage.Store.init(std.testing.allocator, io, options);
+    defer store.deinit();
+    try std.testing.expectEqual(durable, store.lastTick());
+    const space = try store.openSpace("test");
+    var page: storage.Page = undefined;
+    try space.readPages(&.{.{ .id = (try space.getRoot()).?, .destination = &page }});
+    const expected: storage.Page = @splat(@truncate(durable));
+    try std.testing.expectEqualSlices(u8, &expected, &page);
+}
+
+/// Four new pages, the root the first of them, committed and synced.
+fn commitPages(store: *storage.Store, space: storage.Space, tick: u64) !void {
+    var ids: [4]storage.PageId = undefined;
+    try space.allocatePages(&ids);
+    const page: storage.Page = @splat(@truncate(tick));
+    var writes: [ids.len]storage.Write = undefined;
+    for (&writes, ids) |*write, id| write.* = .{ .id = id, .source = &page };
+    try space.writePages(&writes);
+    try space.setRoot(ids[0]);
+    try store.waitDurable(try store.commit(tick));
+}

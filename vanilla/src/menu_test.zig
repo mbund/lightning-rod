@@ -67,7 +67,7 @@ fn verifyAtomicExperience(mode: SimulatedDisk.Mode) !void {
         defer {
             store.deinit();
             opened = false;
-            if (phase > 0) deterministic.disk.crash(.{ .mode = mode }) catch @panic("out of memory");
+            if (phase > 0) deterministic.disk.crash(.{ .mode = mode });
         }
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();

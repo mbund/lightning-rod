@@ -172,7 +172,7 @@ const Cuts = struct {
     const maximum = 48;
     random: std.Random,
     keeper: ?*Keeper = null,
-    images: [maximum]storage.system.SimulatedDisk = undefined,
+    images: [maximum]*storage.system.SimulatedDisk = undefined,
     durable: [maximum]u64 = undefined,
     committed: [maximum]u64 = undefined,
     count: usize = 0,
@@ -187,7 +187,7 @@ const Cuts = struct {
         if (self.count == maximum or self.random.uintLessThan(u16, 1000) != 0) return;
         const modes = std.enums.values(storage.system.SimulatedDisk.Mode);
         const policy: storage.system.SimulatedDisk.Crash = .{ .mode = modes[self.random.uintLessThan(usize, modes.len)], .seed = self.random.int(u64) };
-        self.images[self.count] = disk.image(testing.allocator, policy) catch @panic("out of memory");
+        self.images[self.count] = disk.image(policy);
         self.durable[self.count] = keeper.durable_tick.load(.acquire);
         self.committed[self.count] = keeper.tick.load(.acquire);
         self.count += 1;
@@ -198,11 +198,12 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
     for (0..3) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         const random = prng.random();
-        var deterministic: storage.system.DeterministicIo = try .init(testing.allocator, .{ .seed = seed });
+        // The run's disk, the cuts' images, and one restarted from an image of each in turn.
+        var deterministic: storage.system.DeterministicIo = try .init(testing.allocator, .{ .seed = seed, .bounds = .{ .disks_max = Cuts.maximum + 2 } });
         defer deterministic.deinit();
         const io = deterministic.io();
         var cuts: Cuts = .{ .random = random };
-        defer for (cuts.images[0..cuts.count]) |*image| image.deinit();
+        defer for (cuts.images[0..cuts.count]) |image| image.release();
         var states: std.ArrayList(Model) = .empty;
         defer states.deinit(testing.allocator);
         var model: Model = .{};
@@ -234,8 +235,8 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
             try expectHolds(&world.tables, &model);
         }
         try testing.expect(cuts.count > 0);
-        for (cuts.images[0..cuts.count], cuts.durable[0..cuts.count], cuts.committed[0..cuts.count]) |*image, durable, committed| {
-            var restarted: storage.system.DeterministicIo = try .init(testing.allocator, .{ .disk = try image.image(testing.allocator, .{ .mode = .persist }) });
+        for (cuts.images[0..cuts.count], cuts.durable[0..cuts.count], cuts.committed[0..cuts.count]) |image, durable, committed| {
+            var restarted: storage.system.DeterministicIo = try .init(testing.allocator, .{ .disk = image.image(.{ .mode = .persist }) });
             defer restarted.deinit();
             var copy: World = undefined;
             try copy.openSized(restarted.io(), std.Io.Dir.cwd(), 256, 64 * 1024, .standard);

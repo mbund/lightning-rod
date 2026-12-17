@@ -119,7 +119,7 @@ test "power loss cannot mix chunk inventory item and metadata versions" {
     for ([_]bool{ false, true }) |short| {
         var events: u64 = 0;
         {
-            var trial: DeterministicIo = try .init(allocator, .{ .disk = try base.disk.image(allocator, .{ .mode = .persist }) });
+            var trial: DeterministicIo = try .init(allocator, .{ .disk = base.disk.image(.{ .mode = .persist }) });
             defer trial.deinit();
             trial.disk.short_writes = short;
             var store = try storage.Store.init(allocator, trial.io(), options);
@@ -131,7 +131,7 @@ test "power loss cannot mix chunk inventory item and metadata versions" {
         }
         for (1..events + 1) |cut| for (std.enums.values(SimulatedDisk.Mode)) |mode| {
             errdefer std.debug.print("mixed power loss short={} cut={d}/{d} mode={t}\n", .{ short, cut, events, mode });
-            var trial: DeterministicIo = try .init(allocator, .{ .disk = try base.disk.image(allocator, .{ .mode = .persist }) });
+            var trial: DeterministicIo = try .init(allocator, .{ .disk = base.disk.image(.{ .mode = .persist }) });
             defer trial.deinit();
             var store = try storage.Store.init(allocator, trial.io(), options);
             trial.disk.short_writes = short;
@@ -142,7 +142,7 @@ test "power loss cannot mix chunk inventory item and metadata versions" {
                 else => return err,
             };
             store.deinit();
-            try trial.disk.crash(.{ .mode = mode, .seed = cut });
+            trial.disk.crash(.{ .mode = mode, .seed = cut });
             var restored = try storage.Store.init(allocator, trial.io(), options);
             defer restored.deinit();
             try std.testing.expect(restored.lastTick() >= acknowledged and restored.lastTick() <= 3);

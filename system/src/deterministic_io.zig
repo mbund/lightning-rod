@@ -14,8 +14,10 @@ pub const DeterministicIo = struct {
         seed: u64 = 0,
         /// What the real clock reads at the start; the others start at zero.
         start: std.Io.Timestamp = .{ .nanoseconds = 0 },
-        /// The disk to begin with, taken over: empty if none.
-        disk: ?SimulatedDisk = null,
+        /// The disk to run on, taken over and released at the end: if none, an empty one on disks
+        /// of its own, sized by `bounds`, which the disks it images go on too.
+        disk: ?*SimulatedDisk = null,
+        bounds: SimulatedDisk.Bounds = .{},
         /// Other threads run beside the caller, as in tests of what one does while another waits:
         /// clocks, sleeps and waits are the real ones, the disk still the simulated one.
         threads: bool = false,
@@ -24,7 +26,10 @@ pub const DeterministicIo = struct {
     threaded: std.Io.Threaded,
     vtable: std.Io.VTable,
     prng: std.Random.DefaultPrng,
-    disk: SimulatedDisk,
+    disk: *SimulatedDisk,
+    /// The disks it made for itself, if it was given none: freed after its disk, once every
+    /// image of it was released.
+    owned: ?*SimulatedDisk.Disks,
     /// Virtual nanoseconds since the start.
     elapsed: i96 = 0,
     start: i96,
@@ -46,13 +51,15 @@ pub const DeterministicIo = struct {
         }
         SimulatedDisk.install(&vtable, diskOf);
         assert(options.start.nanoseconds >= 0);
-        const disk = options.disk orelse try SimulatedDisk.init(allocator, .{});
-        return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .disk = disk, .start = options.start.nanoseconds };
+        const owned = if (options.disk == null) try SimulatedDisk.Disks.init(allocator, options.bounds) else null;
+        const disk = options.disk orelse owned.?.disk();
+        return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .disk = disk, .owned = owned, .start = options.start.nanoseconds };
     }
 
     pub fn deinit(self: *DeterministicIo) void {
         @disableInstrumentation();
-        self.disk.deinit();
+        self.disk.release();
+        if (self.owned) |disks| disks.deinit();
         self.threaded.deinit();
         self.* = undefined;
     }
@@ -76,7 +83,7 @@ pub const DeterministicIo = struct {
     }
 
     fn diskOf(raw: ?*anyopaque) *SimulatedDisk {
-        return &owner(raw).disk;
+        return owner(raw).disk;
     }
 
     fn random(raw: ?*anyopaque, buffer: []u8) void {
@@ -134,10 +141,8 @@ test "files live on the simulated disk and a crash keeps what was synced" {
     try file.sync(io);
     file.close(io);
     try (std.Io.File{ .handle = std.posix.AT.FDCWD, .flags = .{ .nonblocking = false } }).sync(io);
-    var image = try deterministic.disk.image(std.testing.allocator, .{ .mode = .discard });
-    var restarted: DeterministicIo = try .init(std.testing.allocator, .{ .disk = image });
+    var restarted: DeterministicIo = try .init(std.testing.allocator, .{ .disk = deterministic.disk.image(.{ .mode = .discard }) });
     defer restarted.deinit();
-    image = undefined;
     var buffer: [8]u8 = undefined;
     const reopened = try std.Io.Dir.cwd().openFile(restarted.io(), "kept", .{});
     defer reopened.close(restarted.io());
