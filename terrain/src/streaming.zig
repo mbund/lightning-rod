@@ -3842,14 +3842,17 @@ pub const Streaming = struct {
                 const learned = try self.learnTopologies(advanced.requests[0..taken], index);
                 if (learned.waiting) |column| self.flood_waiting = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied, .player = index }, .flood = true };
                 if (!learned.any) {
+                    self.pending = true;
                     if (learned.waiting != null) {
                         const tile = self.flood_waiting.?;
                         self.flood_stalled = .{ .started = self.geometry.started, .world = tile.world, .at = tile.at, .kept = kept };
-                    } else {
-                        // Named nothing: a batch the cache had no room for, read again next pass.
-                        assert(self.chunk_client.turnedAway() != turned_away);
+                        // The producer has its tile to take: the pass that named it is not idle,
+                        // and the next takes it rather than wait for the tick's end.
+                        self.changed.set(self.io);
+                        return true;
                     }
-                    self.pending = true;
+                    // Named nothing: a batch the cache had no room for, read again next pass.
+                    assert(self.chunk_client.turnedAway() != turned_away);
                     return batch != 0;
                 }
             } else assert(advanced.progressed);
