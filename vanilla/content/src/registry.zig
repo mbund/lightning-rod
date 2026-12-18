@@ -16,7 +16,13 @@ pub fn Registry(comptime Owner: type) type {
             name: []const u8,
             registry: []const u8 = "",
         };
-        pub const Contribution = struct { definitions: Definitions, exclusions: []const Exclusion = &.{} };
+        pub const Contribution = struct {
+            definitions: Definitions,
+            exclusions: []const Exclusion = &.{},
+            /// Lives as long as the program, as generated definitions do: every version references it
+            /// and none clones it. A contribution its caller frees after the stage is not static.
+            static: bool = false,
+        };
         const Key = struct { name: []const u8, registry: []const u8 };
         const KeyContext = struct {
             pub fn hash(_: @This(), key: Key) u64 {
@@ -110,8 +116,8 @@ pub fn Registry(comptime Owner: type) type {
             const allocator = version.memory.allocator();
             const previous = if (initialized) self.version.sources else &.{};
             const sources = try allocator.alloc(Contribution, previous.len + @intFromBool(replace == null));
-            for (previous, sources[0..previous.len], 0..) |source, *target, index| target.* = try values.clone(allocator, if (replace == index) contribution else source, 0);
-            if (replace == null) sources[sources.len - 1] = try values.clone(allocator, contribution, 0);
+            for (previous, sources[0..previous.len], 0..) |source, *target, index| target.* = try own(allocator, if (replace == index) contribution else source);
+            if (replace == null) sources[sources.len - 1] = try own(allocator, contribution);
             version.sources = sources;
             var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer scratch.deinit();
@@ -170,6 +176,12 @@ pub fn Registry(comptime Owner: type) type {
             return version;
         }
 
+        /// A contribution as a version keeps it: referenced if static, else cloned into its memory.
+        fn own(allocator: std.mem.Allocator, contribution: Contribution) !Contribution {
+            if (contribution.static) return contribution;
+            return values.clone(allocator, contribution, 0);
+        }
+
         fn install(self: *Self, data: Data) void {
             inline for (@typeInfo(Data).@"struct".field_names) |field| @field(self.owner, field) = @field(data, field);
         }
@@ -214,9 +226,13 @@ pub fn Registry(comptime Owner: type) type {
         }
 
         pub fn stageExcluded(self: *Self, source: ?Source, definitions: Definitions, exclusions: []const Exclusion) !Change {
+            return self.stageContribution(source, .{ .definitions = definitions, .exclusions = exclusions });
+        }
+
+        pub fn stageContribution(self: *Self, source: ?Source, contribution: Contribution) !Change {
             if (source) |handle| assert(handle.registry == self and handle.index < self.version.sources.len);
             const index = if (source) |handle| handle.index else self.version.sources.len;
-            try self.hold(if (source) |_| index else null, .{ .definitions = definitions, .exclusions = exclusions });
+            try self.hold(if (source) |_| index else null, contribution);
             return .{ .registry = self, .round = self.round, .source = .{ .registry = self, .index = index } };
         }
 
@@ -349,8 +365,7 @@ pub fn Registry(comptime Owner: type) type {
         }
         pub fn refresh(self: *Self) !void {
             if (self.staged) return;
-            const first = self.version.sources[0];
-            var change = try self.stageExcluded(.{ .registry = self, .index = 0 }, first.definitions, first.exclusions);
+            var change = try self.stageContribution(.{ .registry = self, .index = 0 }, self.version.sources[0]);
             try change.commit();
         }
         pub fn contributions(self: *const Self) []const Contribution {
@@ -518,4 +533,28 @@ test "followers compile once a commit, after what they follow, and a failure can
     try first.registry.add(.{ .values = &.{5} });
     try std.testing.expectEqual(38, follower.total);
     try std.testing.expectEqual(16 + 38, book.total);
+}
+
+test "a static contribution is referenced by every version, a transient one cloned before its caller frees it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var leader: TestLeader = undefined;
+    try Registry(TestLeader).init(&leader, arena.allocator(), .{});
+    const constant = [_]u32{ 3, 4 };
+    var change = try leader.registry.stageContribution(null, .{ .definitions = .{ .values = &constant }, .static = true });
+    try change.commit();
+    const transient = try std.testing.allocator.dupe(u32, &.{5});
+    const freed = transient.ptr;
+    try leader.registry.add(.{ .values = transient });
+    @memset(transient, 0);
+    std.testing.allocator.free(transient);
+    // Each later version is built again from every source: the static one stays referenced.
+    try leader.registry.add(.{ .values = &.{1} });
+    try leader.registry.refresh();
+    const sources = leader.registry.contributions();
+    try std.testing.expectEqual(4, sources.len);
+    try std.testing.expect(sources[1].static and sources[1].definitions.values.ptr == &constant);
+    try std.testing.expect(!sources[2].static and sources[2].definitions.values.ptr != freed);
+    try std.testing.expectEqualSlices(u32, &.{5}, sources[2].definitions.values);
+    try std.testing.expectEqual(3 + 4 + 5 + 1, leader.sum);
 }

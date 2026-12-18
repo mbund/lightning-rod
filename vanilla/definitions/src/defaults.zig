@@ -22,7 +22,7 @@ pub const Vanilla = struct {
     pub fn init(allocator: std.mem.Allocator, deps: Dependencies) !*Vanilla {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
-        _ = try provider.register(deps, scratch.allocator(), try defaults(scratch.allocator()), null);
+        _ = try provider.register(deps, scratch.allocator(), try defaults(scratch.allocator()), null, true);
         return try allocator.create(Vanilla);
     }
 };

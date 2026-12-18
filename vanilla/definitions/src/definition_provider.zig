@@ -75,11 +75,13 @@ fn selectedEntries(allocator: std.mem.Allocator, declarations: []const Registrie
     }
     return result.items;
 }
-pub fn register(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources) !Sources {
-    return registerExcluded(deps, allocator, definitions, previous, .{});
+/// `static`: the definitions live as long as the program, as generated ones do, so registries
+/// reference the parts that are theirs whole instead of cloning them.
+pub fn register(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources, static: bool) !Sources {
+    return registerExcluded(deps, allocator, definitions, previous, .{}, static);
 }
 
-pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources, exclusions: Exclusions) !Sources {
+pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources, exclusions: Exclusions, static: bool) !Sources {
     var items = try deps.items.registry.stageExcluded(if (previous) |value| value.items else null, .{ .items = definitions.items, .tags = try selectedTags(allocator, definitions.tags, "minecraft:item"), .remainders = definitions.remainders }, exclusions.items);
     errdefer items.cancel();
     var blocks = try deps.blocks.registry.stageExcluded(if (previous) |value| value.blocks else null, .{ .visibility = definitions.visibility, .states = definitions.block_states, .physics = definitions.physics, .lighting = definitions.lighting, .tags = try selectedTags(allocator, definitions.tags, "minecraft:block") }, exclusions.blocks);
@@ -90,15 +92,15 @@ pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, defini
     errdefer enchantments.cancel();
     var client = try deps.client.registry.stageExcluded(if (previous) |value| value.client else null, .{ .entries = try selectedEntries(allocator, definitions.registries, null), .tags = try selectedTags(allocator, definitions.tags, null), .presentations = definitions.client_registries }, exclusions.client);
     errdefer client.cancel();
-    var recipe_entries = try deps.recipes.registry.stageExcluded(if (previous) |value| value.recipes else null, .{ .recipes = definitions.recipes }, exclusions.recipes);
+    var recipe_entries = try deps.recipes.registry.stageContribution(if (previous) |value| value.recipes else null, .{ .definitions = .{ .recipes = definitions.recipes }, .exclusions = exclusions.recipes, .static = static });
     errdefer recipe_entries.cancel();
-    var loot = try deps.loot.registry.stageExcluded(if (previous) |value| value.loot else null, .{ .tables = definitions.loot_tables }, exclusions.loot);
+    var loot = try deps.loot.registry.stageContribution(if (previous) |value| value.loot else null, .{ .definitions = .{ .tables = definitions.loot_tables }, .exclusions = exclusions.loot, .static = static });
     errdefer loot.cancel();
     var mining = try deps.mining.registry.stageExcluded(if (previous) |value| value.mining else null, .{ .blocks = definitions.mining }, exclusions.mining);
     errdefer mining.cancel();
     var placement = try deps.placement.registry.stageExcluded(if (previous) |value| value.placement else null, .{ .items = definitions.placement }, exclusions.placement);
     errdefer placement.cancel();
-    var book = try deps.book.registry.stageExcluded(if (previous) |value| value.book else null, .{ .unlocks = definitions.recipe_unlocks }, exclusions.book);
+    var book = try deps.book.registry.stageContribution(if (previous) |value| value.book else null, .{ .definitions = .{ .unlocks = definitions.recipe_unlocks }, .exclusions = exclusions.book, .static = static });
     errdefer book.cancel();
     try items.commit();
     try blocks.commit();

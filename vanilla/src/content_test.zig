@@ -53,7 +53,7 @@ test "native Zig loot handlers compose and own their parameters" {
             }},
             .functions = &.{.{ .operation = .{ .custom = try loot.Implementation(Multiply).define(scratch, &multiply, .{ .multiplier = 2 }) } }},
         };
-        _ = try provider.register(content, allocator, .{ .loot_tables = &.{.{ .name = "test:reward", .table = table }} }, null);
+        _ = try provider.register(content, allocator, .{ .loot_tables = &.{.{ .name = "test:reward", .table = table }} }, null, false);
     }
     var random: JavaRandom = .init(7);
     var bytes: [8192]u8 = undefined;

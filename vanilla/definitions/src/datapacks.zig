@@ -75,7 +75,7 @@ pub const Datapacks = struct {
         next.loot_types = try allocator.dupe(handlers.LootType, loot.items);
         if (next.resources.index.count() != 0 or next.resources.excluded.len != 0 or self.source != null) {
             const definitions = if (next.resources.index.count() == 0) types.Definitions{} else try decoder.decode(scratch.allocator(), scratch.allocator(), &next.resources, .{ .recipe_types = next.recipe_types, .loot_types = next.loot_types });
-            self.source = try provider.registerExcluded(self.deps, scratch.allocator(), definitions, self.source, try filters.exclusions(self.deps, scratch.allocator(), next.resources.excluded));
+            self.source = try provider.registerExcluded(self.deps, scratch.allocator(), definitions, self.source, try filters.exclusions(self.deps, scratch.allocator(), next.resources.excluded), false);
         }
         committed = true;
         if (self.state) |previous| {
