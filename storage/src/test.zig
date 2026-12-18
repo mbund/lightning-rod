@@ -829,12 +829,13 @@ test "a damaged disposable cache is emptied in place until damage keeps recurrin
     try std.testing.expect(!try cache.discard());
 }
 
-test "a full disk refuses the commit that does not fit and the store reopens at the last durable one" {
+test "a full disk refuses the commit that does not fit, names the file, and the store reopens at the last durable one" {
     // A quarter of a megabyte: a few ticks of new pages fill it.
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .bounds = .{ .capacity_bytes = 256 * 1024 } });
     defer deterministic.deinit();
     const io = deterministic.io();
-    const options: storage.Store.Options = .{ .io_mode = .standard, .path = "full/world", .maximum_wal_pages = 1024 };
+    var damage: storage.Damage = .{};
+    const options: storage.Store.Options = .{ .io_mode = .standard, .path = "full/world", .maximum_wal_pages = 1024, .damage = &damage };
     var durable: u64 = 0;
     {
         var store = try storage.Store.init(std.testing.allocator, io, options);
@@ -844,7 +845,9 @@ test "a full disk refuses the commit that does not fit and the store reopens at 
             commitPages(&store, space, tick) catch |err| break err;
             durable = tick;
         } else return error.DiskNeverFilled;
-        try std.testing.expectEqual(error.NoSpace, refused);
+        try std.testing.expectEqual(error.DiskFull, refused);
+        try std.testing.expect(damage.full);
+        try std.testing.expectEqualStrings("world.wal", damage.name().?);
     }
     try std.testing.expect(durable > 1);
     var store = try storage.Store.init(std.testing.allocator, io, options);

@@ -1778,6 +1778,8 @@ pub const Chunks = struct {
 
     pub fn poll(self: *Chunks) !void {
         assert(self.ownsCurrentThread());
+        // The derived cache found the disk full: nothing more is written, as for damage.
+        if (self.cache.backend.store.derived_full.load(.acquire)) return error.DiskFull;
         self.mutex.lockUncancelable(self.io);
         const collected = self.collectGenerated();
         self.mutex.unlock(self.io);

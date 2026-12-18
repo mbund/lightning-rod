@@ -36,13 +36,18 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             startup: ?Startup = null,
         };
 
-        /// Serves until stopped. A damaged world file stops the server with its error, which exits
-        /// the process non-zero, and a line naming the file for the operator to restore.
+        /// Serves until stopped. A damaged world file, or a disk too full to write one, stops the
+        /// server with its error, which exits the process non-zero, and a line naming the file for
+        /// the operator to restore or free space for.
         pub fn run(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype) !void {
             var damage: storage.Damage = .{};
             serve(memory, init, options, environment, &damage) catch |err| {
                 if (damage.name()) |file| {
                     const directory = std.fs.path.dirname(options.storage_path) orelse ".";
+                    if (damage.full) {
+                        std.log.err("event=disk_full_stopped file={s}/{s} error={t}: the disk had no room for the world file, the server stopped and wrote nothing more, free space and start it again", .{ directory, file, err });
+                        return err;
+                    }
                     std.log.err("event=storage_corrupt_stopped file={s}/{s} error={t}: the world file is damaged, the server stopped and wrote nothing over it, restore it from a backup", .{ directory, file, err });
                 }
                 return err;

@@ -133,6 +133,8 @@ pub const Store = struct {
     block_entities: records.Table,
     derived: *storage.DiskCache,
     derived_mutex: std.Io.Mutex = .init,
+    /// A write of the derived cache found the disk full: the owner's next poll stops with it.
+    derived_full: std.atomic.Value(bool) = .init(false),
     /// The cache generation that holds this store's roots. Changes only while derived_tables
     /// is held exclusively.
     derived_generation: u32 = derived_detached,
@@ -1753,7 +1755,12 @@ pub const Store = struct {
     /// Call inside the use the failure happened in. Every user treats a damaged file as
     /// empty until the next writer empties it.
     fn failDerived(self: *Store, use: storage.DiskCache.Use, err: anyerror) void {
-        // A full device or page limit would only fill up again.
+        // What fails after a full disk fails for it: the cache stays as the disk left it.
+        if (self.derived_full.load(.acquire)) return;
+        // A full disk halts the server, as damage to the world does: the cache named the file, and
+        // the next poll stops with it. Nothing more is written.
+        if (err == error.DiskFull) return self.derived_full.store(true, .release);
+        // Its page limit would only fill up again.
         if (err == error.NoSpace) return self.disableDerived(err);
         if (use.damage()) std.log.warn("event=chunk_cache_damaged reason={t}", .{err});
     }

@@ -21,10 +21,10 @@ pub fn inheritedListener(init: std.process.Init) !?i32 {
 }
 
 /// Whether a tick failed for a bound the server has, past which vanilla would have crashed: then
-/// it stops cleanly rather than fails.
+/// it stops cleanly rather than fails. A full disk is not one: it halts as damage does.
 pub fn boundReached(err: anyerror) bool {
     return switch (err) {
-        error.EntitiesFull, error.MemoryExhausted, error.DiskFull, error.NetworkIdsExhausted, error.NetworkIdsUnavailable => true,
+        error.EntitiesFull, error.MemoryExhausted, error.NetworkIdsExhausted, error.NetworkIdsUnavailable => true,
         else => false,
     };
 }

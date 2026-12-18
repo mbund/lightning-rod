@@ -557,10 +557,29 @@ pub const Keeper = struct {
         if (self.failed.load(.acquire)) return self.failure.?;
     }
 
+    /// What a failed write or sync of the log gives: a full disk names its segment. The store names
+    /// its own files.
+    fn logFailure(self: *Keeper, err: anyerror) anyerror {
+        return switch (err) {
+            error.NoSpaceLeft, error.DiskQuota, error.FileTooBig, error.DiskFull => {
+                var buffer: [std.fs.max_name_bytes]u8 = undefined;
+                return storage.Damage.diskFull(self.store.damage, self.log.fileName(&buffer));
+            },
+            else => err,
+        };
+    }
+
     fn fail(self: *Keeper, err: anyerror) void {
         if (self.failed.load(.acquire)) return;
-        std.log.err("event=keeper_failed reason={t}", .{err});
-        self.failure = err;
+        // Only the log's own writes fail with std's errors: the store's are its own.
+        const reason = switch (err) {
+            error.NoSpaceLeft, error.DiskQuota, error.FileTooBig => self.logFailure(err),
+            else => err,
+        };
+        // A warning, as damage found is: the failure reaches the server through `check`, which stops
+        // it with the error. Tests that fail the disk on purpose expect it.
+        std.log.warn("event=keeper_failed reason={t}", .{reason});
+        self.failure = reason;
         self.failed.store(true, .release);
         self.synced_mutex.lockUncancelable(self.io);
         self.synced_changed.broadcast(self.io);
@@ -982,7 +1001,9 @@ pub const Keeper = struct {
     /// The sync under way, waited for or only looked at, and the next begun if more was logged.
     fn pollSync(self: *Keeper, wait: bool) !void {
         if (!self.sync_active) return;
-        if (wait) try self.syncs.drain() else if (!try self.syncs.poll()) return;
+        if (wait) {
+            self.syncs.drain() catch |err| return self.logFailure(err);
+        } else if (!(self.syncs.poll() catch |err| return self.logFailure(err))) return;
         self.sync_active = false;
         self.synced_mutex.lockUncancelable(self.io);
         self.synced.store(self.syncing, .release);

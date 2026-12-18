@@ -13,7 +13,7 @@ pub const FileBatch = struct {
         /// Submit kernel work without waiting for completion.
         uring,
     };
-    pub const Error = error{ NoSpace, IoFailure, Corrupt, Timeout };
+    pub const Error = error{ DiskFull, IoFailure, Corrupt, Timeout };
     pub const Read = struct { file: std.Io.File, offset: u64, bytes: []u8 };
     pub const Write = struct { file: std.Io.File, offset: u64, bytes: []const u8 };
     const maximum_batch = 32;
@@ -139,7 +139,7 @@ pub const FileBatch = struct {
                 }
                 if (entry.res < 0) {
                     self.failure = switch (entry.err()) {
-                        .NOSPC, .DQUOT, .FBIG => error.NoSpace,
+                        .NOSPC, .DQUOT, .FBIG => error.DiskFull,
                         else => error.IoFailure,
                     };
                 } else switch (operation) {
@@ -223,7 +223,7 @@ pub const FileBatch = struct {
             const operation = self.operations[index];
             assert(disk.opensAs(handleOf(operation), self.nodes[index]));
             const result = switch (operation) {
-                .sync, .sync_data => |file| disk.syncAsOf(file.handle, self.stamps[index]) catch error.IoFailure,
+                .sync, .sync_data => |file| disk.syncAsOf(file.handle, self.stamps[index]) catch |err| failed(err),
                 else => self.execute(operation),
             };
             result catch |err| {
@@ -234,16 +234,24 @@ pub const FileBatch = struct {
         }
     }
 
+    /// What a failed operation through std.Io tells its caller: a full disk, or a failure.
+    fn failed(err: anyerror) Error {
+        return switch (err) {
+            error.NoSpaceLeft, error.DiskQuota, error.FileTooBig => error.DiskFull,
+            else => error.IoFailure,
+        };
+    }
+
     fn execute(self: *FileBatch, operation: Operation) Error!void {
         switch (operation) {
             .read => |read| if ((read.file.readPositionalAll(self.io, read.bytes, read.offset) catch return error.IoFailure) != read.bytes.len) {
                 return error.Corrupt;
             },
-            .write => |write| write.file.writePositionalAll(self.io, write.bytes, write.offset) catch return error.IoFailure,
-            .open => |open| self.opened = open.directory.createFile(self.io, open.path, .{ .read = true, .truncate = true }) catch return error.IoFailure,
-            .rename => |rename| rename.directory.rename(rename.from, rename.directory, rename.to, self.io) catch return error.IoFailure,
+            .write => |write| write.file.writePositionalAll(self.io, write.bytes, write.offset) catch |err| return failed(err),
+            .open => |open| self.opened = open.directory.createFile(self.io, open.path, .{ .read = true, .truncate = true }) catch |err| return failed(err),
+            .rename => |rename| rename.directory.rename(rename.from, rename.directory, rename.to, self.io) catch |err| return failed(err),
             .close => |file| file.close(self.io),
-            .sync, .sync_data => |file| file.sync(self.io) catch return error.IoFailure,
+            .sync, .sync_data => |file| file.sync(self.io) catch |err| return failed(err),
             .exists => |exists| {
                 exists.result.* = true;
                 exists.directory.access(self.io, exists.path, .{}) catch |err| switch (err) {

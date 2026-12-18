@@ -682,10 +682,13 @@ pub const Journal = struct {
 };
 
 /// The file a store found damaged, the first of them: what an operator restores from a backup.
-/// Damage to what the world is made of stops the server and nothing is written over it.
+/// Damage to what the world is made of stops the server and nothing is written over it. So does a
+/// disk too full to write a file on: what an operator frees space for.
 pub const Damage = struct {
     name_buffer: [std.fs.max_name_bytes]u8 = undefined,
     name_len: usize = 0,
+    /// The file named was not damaged: the disk was too full to write it.
+    full: bool = false,
 
     pub fn name(self: *const Damage) ?[]const u8 {
         return if (self.name_len == 0) null else self.name_buffer[0..self.name_len];
@@ -700,6 +703,19 @@ pub const Damage = struct {
             self.name_len = file.len;
         };
         return error.Corrupt;
+    }
+
+    /// Tells the operator which file the disk had no room for, keeps the first named, and gives the
+    /// error to return. Nothing more is written: what was written last is whole, as after a crash.
+    pub fn diskFull(damage: ?*Damage, file: []const u8) error{DiskFull} {
+        assert(file.len > 0 and file.len <= std.fs.max_name_bytes);
+        std.log.warn("event=disk_full file={s}", .{file});
+        if (damage) |self| if (self.name_len == 0) {
+            @memcpy(self.name_buffer[0..file.len], file);
+            self.name_len = file.len;
+            self.full = true;
+        };
+        return error.DiskFull;
     }
 };
 
@@ -972,7 +988,7 @@ pub const Store = struct {
         const child = try self.allocator.create(DiskCache);
         errdefer self.allocator.destroy(child);
         // Two threads read a chunk cache at once: one delivers terrain, the other ticks.
-        const configuration: Options = .{ .path = path, .io_mode = self.io_mode, .readers = 2, .maximum_wal_pages = 256, .maximum_pages = options.maximum_pages };
+        const configuration: Options = .{ .path = path, .io_mode = self.io_mode, .readers = 2, .maximum_wal_pages = 256, .maximum_pages = options.maximum_pages, .damage = self.damage };
         child.* = DiskCache.init(self.allocator, self.io, configuration) catch |err| reset: {
             switch (err) {
                 error.Corrupt, error.UnsupportedFormat, error.NoSpace => {},
@@ -1454,7 +1470,7 @@ pub const Store = struct {
         self.resources.mutex.lockUncancelable(self.resources.io);
         self.writing_pages = &.{};
         if (pages.len != 0) self.page_written.broadcast(self.io);
-        try result;
+        result catch |err| return self.writeFailure(err, self.wal_name);
     }
 
     fn check(self: *Store) Error!void {
@@ -1465,6 +1481,28 @@ pub const Store = struct {
     fn corrupt(self: *const Store, file: []const u8) error{Corrupt} {
         if (self.disposable) return error.Corrupt;
         return Damage.found(self.damage, file);
+    }
+
+    /// What a failed write of one of this store's files gives: a full disk names the file.
+    fn writeFailure(self: *const Store, err: Error, file: []const u8) Error {
+        return if (err == error.DiskFull) Damage.diskFull(self.damage, file) else err;
+    }
+
+    /// What a file operation through std.Io failing tells the store.
+    fn fileFailure(err: anyerror) Error {
+        return switch (err) {
+            error.NoSpaceLeft, error.DiskQuota, error.FileTooBig => error.DiskFull,
+            else => error.IoFailure,
+        };
+    }
+
+    /// The file maintenance's I/O in flight is of, by the step it is at.
+    fn maintenanceFile(self: *const Store) []const u8 {
+        return switch (self.phase) {
+            .replacement_open, .replacement_header, .replacement_sync, .replacement_copy, .replacement_read, .replacement_write, .replacement_verify, .discard_replacement => self.temporary_name,
+            .replacement_rename, .replacement_close, .directory_sync => self.wal_name,
+            else => self.name,
+        };
     }
 
     /// A page read failed its check: in the WAL if the WAL holds it, else in the database.
@@ -1928,8 +1966,8 @@ pub const Store = struct {
         }
         if (self.torn_tail) {
             // Established before frames go where the incomplete transaction was.
-            self.wal.setLength(self.io, self.end) catch return error.IoFailure;
-            self.wal.sync(self.io) catch return error.IoFailure;
+            self.wal.setLength(self.io, self.end) catch |err| return self.writeFailure(fileFailure(err), self.wal_name);
+            self.wal.sync(self.io) catch |err| return self.writeFailure(fileFailure(err), self.wal_name);
             self.torn_tail = false;
         }
         try self.waitWrite(overwrites[0..overwrite_count], requests[0..request_count]);
@@ -2209,7 +2247,7 @@ pub const Store = struct {
         defer operation.end();
         errdefer self.failed = true;
         try self.filesystem.poll();
-        if (self.wal_sync.active) _ = try self.wal_sync.poll();
+        if (self.wal_sync.active) _ = self.wal_sync.poll() catch |err| return self.writeFailure(err, self.wal_name);
         if (self.syncing == .wal and !self.wal_sync.active and !self.rotation_pending) {
             self.durable_sequence = self.syncing_sequence;
             self.durable_tick = self.syncing_tick;
@@ -2250,7 +2288,7 @@ pub const Store = struct {
             const result = self.maintenance_io.wait(deadline);
             self.mutex.lockUncancelable(self.io);
             self.owner.store(thread, .release);
-            try result;
+            result catch |err| return self.writeFailure(err, self.maintenanceFile());
         }
         try self.submitSync(through);
         while (self.rotation_pending or self.durable_sequence < @backingInt(through)) {
@@ -2274,7 +2312,7 @@ pub const Store = struct {
                     const result = self.maintenance_io.wait(deadline);
                     self.mutex.lockUncancelable(self.io);
                     self.owner.store(thread, .release);
-                    try result;
+                    result catch |err| return self.writeFailure(err, self.maintenanceFile());
                 }
             } else {
                 self.owner.store(0, .release);
@@ -2282,7 +2320,7 @@ pub const Store = struct {
                 const result = self.wal_sync.wait(deadline);
                 self.mutex.lockUncancelable(self.io);
                 self.owner.store(thread, .release);
-                try result;
+                result catch |err| return self.writeFailure(err, self.wal_name);
             }
             try self.progress();
         }
@@ -2313,7 +2351,7 @@ pub const Store = struct {
         defer guard.end();
         try self.check();
         errdefer self.failed = true;
-        if (self.maintenance_io.active and !try self.maintenance_io.poll()) return .pending;
+        if (self.maintenance_io.active and !(self.maintenance_io.poll() catch |err| return self.writeFailure(err, self.maintenanceFile()))) return .pending;
         try self.progress();
         if (!self.resources.mutex.tryLock()) return .pending;
         defer self.resources.mutex.unlock(self.resources.io);

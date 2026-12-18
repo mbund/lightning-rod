@@ -44,7 +44,7 @@ pub const PageId = enum(u64) { _ };
 pub const SpaceId = enum(u32) { _ };
 pub const CommitId = enum(u64) { _ };
 
-pub const Error = error{ CachePinned, Timeout, InvalidArgument, BufferTooSmall, Corrupt, UnsupportedFormat, IoFailure, NoSpace, FailedTransaction, OutOfMemory };
+pub const Error = error{ CachePinned, Timeout, InvalidArgument, BufferTooSmall, Corrupt, UnsupportedFormat, IoFailure, NoSpace, DiskFull, FailedTransaction, OutOfMemory };
 
 pub fn get(comptime T: type, bytes: []const u8, offset: usize) T {
     return std.mem.readInt(T, bytes[offset..][0..@sizeOf(T)], .little);

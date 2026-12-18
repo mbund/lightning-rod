@@ -117,7 +117,7 @@ const LinuxIo = struct {
                     break :count @intCast(cqe.res);
                 }
             } else file.writePositional(self.io, &.{bytes[offset..]}, start + offset) catch |err| return switch (err) {
-                error.NoSpaceLeft, error.DiskQuota, error.FileTooBig => error.NoSpace,
+                error.NoSpaceLeft, error.DiskQuota, error.FileTooBig => error.DiskFull,
                 else => error.IoFailure,
             };
             if (count == 0 or count > bytes.len - offset) return error.IoFailure;
@@ -175,7 +175,7 @@ const LinuxIo = struct {
                         var at: usize = @intCast(cqe.user_data);
                         if (cqe.res <= 0 or cqe.res > lengths[at]) {
                             self.failed = true;
-                            if (cqe.res < 0 and self.writeError(cqe.res) == error.NoSpace) failure = error.NoSpace;
+                            if (cqe.res < 0 and self.writeError(cqe.res) == error.DiskFull) failure = error.DiskFull;
                         } else {
                             var completed: usize = @intCast(cqe.res);
                             while (completed != 0) : (at += 1) {
@@ -194,7 +194,7 @@ const LinuxIo = struct {
 
     fn writeError(_: *LinuxIo, result: i32) format.Error {
         return switch (@as(std.os.linux.E, @fromBackingInt(@intCast(-result)))) {
-            .NOSPC, .DQUOT, .FBIG => error.NoSpace,
+            .NOSPC, .DQUOT, .FBIG => error.DiskFull,
             else => error.IoFailure,
         };
     }
@@ -272,7 +272,7 @@ const StandardIo = struct {
     pub fn write(self: *StandardIo, file: std.Io.File, bytes: []const u8, offset: u64) format.Error!void {
         if (self.failed) return error.IoFailure;
         file.writePositionalAll(self.io, bytes, offset) catch |err| return switch (err) {
-            error.NoSpaceLeft, error.DiskQuota, error.FileTooBig => error.NoSpace,
+            error.NoSpaceLeft, error.DiskQuota, error.FileTooBig => error.DiskFull,
             else => error.IoFailure,
         };
     }

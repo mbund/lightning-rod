@@ -69,6 +69,11 @@ pub const Log = struct {
         return std.fmt.bufPrint(buffer, "{s}.log.{d:0>12}", .{ name, number }) catch unreachable;
     }
 
+    /// The name of the segment written now.
+    pub fn fileName(self: *const Log, buffer: []u8) []const u8 {
+        return segmentName(buffer, self.name, self.segment);
+    }
+
     /// A new segment for a new run, after whatever is there. Its header is synced before it
     /// returns, so what is written after can be found.
     pub fn create(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, name: []const u8, identity: [16]u8, run: u64, number: u64, start: Position, buffer_bytes: usize) !Log {
