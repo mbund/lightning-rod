@@ -210,6 +210,10 @@ pub const MemoryLight = struct {
     /// Light handed to the terrain thread for frames, under `mutex`.
     handover: Handover,
     handed_any: bool = false,
+    /// The server stops: no tick comes, and light is handed until all is made into frames, which
+    /// the terrain thread tells of. The event is set under `mutex`.
+    left: bool = false,
+    handed_out: std.Io.Event = .unset,
     /// The columns going this tick with edits still to patch.
     leaving: []Key,
     leaving_count: usize = 0,
@@ -336,6 +340,7 @@ pub const MemoryLight = struct {
 
     /// As a tick ends: light comes in and goes with its columns, and the tick's edits are patched.
     pub fn finishTick(self: *MemoryLight) void {
+        assert(!self.left);
         {
             self.mutex.lockUncancelable(self.owner.deps.chunks.io);
             defer self.mutex.unlock(self.owner.deps.chunks.io);
@@ -921,6 +926,54 @@ pub const MemoryLight = struct {
         return true;
     }
 
+    /// As the server stops, before its stop's commit: the light of every column here whose frame an
+    /// edit left stale is handed for its frame, as a column's is when it leaves, so a start after it
+    /// reads frames of its blocks and solves none. Edits are patched first, whatever they cost, as
+    /// no tick waits. Light an edit it waits on would change is not of its blocks and is not handed:
+    /// its tile is solved when next needed. As many at a time as the handover has room for. Answers
+    /// whether any waits for the terrain thread, and is called again once none does, until it
+    /// answers false. Simulation thread, after the last tick.
+    pub fn leave(self: *MemoryLight) bool {
+        if (!self.left) {
+            self.left = true;
+            const steps = self.patch_steps;
+            self.patch_steps = std.math.maxInt(u64);
+            self.settle();
+            self.patch_steps = steps;
+        }
+        const io = self.owner.deps.chunks.io;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const handover = &self.handover;
+        // Light handed as its column went waits for the columns beside it, which all go now.
+        for (handover.entries, handover.used) |*entry, *used| {
+            if (!used.* or entry.ready) continue;
+            if (entry.dirty and !entry.stale) entry.ready = true else used.* = false;
+        }
+        var rows = self.domains.simulation.iterator(.readable);
+        while (rows.next()) |change| {
+            if (!self.frame_stale.isSet(change.row)) continue;
+            if (std.mem.indexOfScalar(bool, handover.used, false) == null) break;
+            const key: Key = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
+            self.frame_stale.unset(change.row);
+            const shape = self.handable(key, change.row) orelse continue;
+            assert(self.store(key, change.row, shape, .{ .dirty = true, .ready = true }));
+        }
+        const waits = std.mem.indexOfScalar(bool, handover.used, true) != null;
+        if (waits) self.handed_out.reset() else self.handed_out.set(io);
+        return waits;
+    }
+
+    /// Any thread. Whether the light handed as the server stops is all made into frames.
+    pub fn handedOut(self: *MemoryLight) bool {
+        return self.handed_out.isSet();
+    }
+
+    /// Waits until the light handed as the server stops is all made into frames.
+    pub fn awaitHanded(self: *MemoryLight, deadline: std.Io.Clock.Timestamp) !void {
+        try self.handed_out.waitTimeout(self.owner.deps.chunks.io, .{ .deadline = deadline });
+    }
+
     /// Terrain thread. Whether a column's frame is on its way: asked for and not answered yet, or
     /// its light handed and the frame not made yet.
     pub fn awaited(self: *MemoryLight, key: Key) bool {
@@ -1026,6 +1079,11 @@ pub const MemoryLight = struct {
         for (self.handover.entries, self.handover.used) |entry, *used| {
             if (!used.* or entry.stamp != stamp) continue;
             used.* = false;
+            // As the server stops, no tick wakes the terrain thread for the next.
+            if (self.left) {
+                const io = self.owner.deps.chunks.io;
+                if (std.mem.indexOfScalar(bool, self.handover.used, true) == null) self.handed_out.set(io) else self.owner.deps.chunks.ready().set(io);
+            }
             return !entry.stale;
         }
         unreachable;

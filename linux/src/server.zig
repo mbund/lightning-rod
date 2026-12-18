@@ -155,6 +155,11 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 deadline = host.timing.nextTick(deadline, moment);
                 if (!process.interrupted.requested()) try std.Io.Timeout.sleep(.{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline } } }, init.io);
             }
+            // A clean stop: the terrain thread makes the light the tick had in memory into frames,
+            // so a start after it solves none, then the threads stop and the simulation's stop
+            // commit takes what terrain wrote meanwhile, the keeper last, as the process stops it.
+            network.stop();
+            if (!process.damaged()) background.leave(host.timing.shutdownDeadline(init.io)) catch |err| std.log.warn("event=light_handover_incomplete reason={t}", .{err});
         }
     };
 }

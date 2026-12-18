@@ -48,6 +48,17 @@ pub const Terrain = struct {
         self.streaming.releaseTile();
         self.chunks.stop();
     }
+
+    /// The light the tick had in memory made into frames as the server stops, after the last tick
+    /// and before the stop's commit, which takes what terrain writes meanwhile, so a start after it
+    /// reads frames of its blocks. A pass makes a frame of what was handed, or finishes the tile it
+    /// held first, or waits on blocks being generated.
+    pub fn leave(self: *Terrain) !void {
+        const lighting = self.streaming.deps.lighting;
+        while (lighting.leave()) while (!lighting.handedOut()) {
+            for ([_]Step{ .generate, .chunks, .copy, .solve, .publish }) |which| _ = try self.step(which);
+        };
+    }
 };
 
 pub const ThreadedTerrain = struct {
@@ -111,6 +122,17 @@ pub const ThreadedTerrain = struct {
         self.mode.store(.active, .release);
         self.resumed.set(self.io);
         self.initialized.waitUncancelable(self.io);
+    }
+
+    /// The light the tick had in memory made into frames by the thread as the server stops, after
+    /// the last tick and before the stop's commit, so a start after it reads frames of its blocks.
+    pub fn leave(self: *ThreadedTerrain, deadline: std.Io.Clock.Timestamp) !void {
+        const lighting = self.terrain.streaming.deps.lighting;
+        while (lighting.leave()) {
+            self.terrain.chunks.ready().set(self.io);
+            try lighting.awaitHanded(deadline);
+            try self.check();
+        }
     }
 
     pub fn stop(self: *ThreadedTerrain) void {

@@ -1191,6 +1191,22 @@ pub const Lighting = struct {
         return if (self.memory) |memory| memory.isIdle() else true;
     }
 
+    /// Simulation thread, after the last tick and before the stop's commit: the light in
+    /// memory whose frames edits left stale is handed for frames, a round at a time. Whether a
+    /// round waits for the terrain thread, which `handedOut` tells of.
+    pub fn leave(self: *Lighting) bool {
+        return if (self.memory) |memory| memory.leave() else false;
+    }
+
+    /// Any thread. Whether the light handed as the server stops is all made into frames.
+    pub fn handedOut(self: *Lighting) bool {
+        return if (self.memory) |memory| memory.handedOut() else true;
+    }
+
+    pub fn awaitHanded(self: *Lighting, deadline: std.Io.Clock.Timestamp) !void {
+        if (self.memory) |memory| try memory.awaitHanded(deadline);
+    }
+
     /// Terrain thread. Takes the light the tick asked for, for the next step to read. Whether there
     /// was any.
     pub fn takeMemory(self: *Lighting) bool {

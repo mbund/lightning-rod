@@ -164,6 +164,8 @@ pub const Server = struct {
     terrain: Terrain = undefined,
     /// The terrain step a stepped server takes next.
     terrain_next: usize = 0,
+    /// The keeper's commits as the simulation closed: none follows until the keeper stops.
+    closed_commits: ?u64 = null,
     handles: []sessions.Handle,
     buffers: [2][][64]u8,
     payloads: [2][][1][]const u8,
@@ -277,8 +279,22 @@ pub const Server = struct {
         if (starts) |timing| timing.opens.add(opening, timing.now());
     }
 
-    /// Terrain first, which reads through the keeper. Crashed, the keeper leaves the files as a
-    /// crash would, committing nothing more. Stopping, the keeper runs on until `stopKeeper`.
+    /// As it stops, after its last tick: terrain makes the light the tick had in memory into frames,
+    /// so a start after it solves none. What terrain writes meanwhile the stop's commit takes.
+    pub fn leaveLight(self: *Server) void {
+        if (streamed == &self.terrain) self.terrain.leave() catch |err| std.debug.panic("terrain stop failed: {t}", .{err});
+    }
+
+    /// The simulation's stop commit, which goes through the keeper, terrain stopped before it.
+    pub fn closeSimulation(self: *Server) void {
+        std.debug.assert(streamed != &self.terrain);
+        self.simulation.close(deadline(self.io)) catch @panic("fuzz shutdown failed");
+        self.closed_commits = self.keeper.commits.load(.acquire);
+    }
+
+    /// Terrain, which reads through the keeper, then generation. Crashed, the keeper leaves the
+    /// files as a crash would, committing nothing more. Stopping, the keeper runs on until
+    /// `stopKeeper`.
     pub fn stopThreads(self: *Server, crashed: bool) void {
         if (streamed == &self.terrain) {
             streamed = null;
@@ -291,10 +307,14 @@ pub const Server = struct {
         }
     }
 
-    /// The keeper last, after the simulation's stop commit went through it. The store's last commit
-    /// is then the keeper's, and recovery to an earlier one finds the log segment it named was cut.
+    /// The keeper last, after the simulation's stop commit went through it and nothing after it
+    /// did. The store's last commit is then the keeper's, and recovery to an earlier one finds the
+    /// log segment it named was cut.
     pub fn stopKeeper(self: *Server) void {
         std.debug.assert(self.simulation.state == .closed);
+        std.debug.assert(streamed != &self.terrain);
+        if (self.keeper.commits.load(.acquire) != self.closed_commits.?) std.debug.panic("a commit after the simulation closed", .{});
+        if (self.keeper.rows_since_commit.load(.acquire)) std.debug.panic("rows after the simulation closed", .{});
         self.keeper.stop();
         self.keeper.check() catch |err| std.debug.panic("keeper stop failed: {t}", .{err});
         self.maintenance.stop();
@@ -315,8 +335,9 @@ pub const Server = struct {
 
     /// Stops as a server does, checkpointing on the way out.
     pub fn close(self: *Server) void {
+        self.leaveLight();
         self.stopThreads(false);
-        self.simulation.close(deadline(self.io)) catch @panic("benchmark shutdown failed");
+        self.closeSimulation();
         self.stopKeeper();
         self.release();
     }

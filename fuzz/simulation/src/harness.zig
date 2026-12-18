@@ -433,9 +433,9 @@ fn turnsOf(seed: u64) std.Random.DefaultPrng {
 /// the disk then holds. Whether every crash agreed.
 fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random, clock: *Clock, writer: *std.Io.Writer) !bool {
     const scene = setup(options.mode);
-    // The straight disk, the last tick's crash and the stop after it, and the check's second
-    // disk: a crash's first and third starts run on the disks they check.
-    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .bounds = .{ .disks_max = 4 } });
+    // The straight disk, the last tick's crash and the stop after it, and the second disk of each:
+    // a crash's first and third starts run on the disks they check, the second and fourth on copies.
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .bounds = .{ .disks_max = 5 } });
     defer deterministic.deinit();
     // What every crash's check opens its store and keeper with.
     var check: Check = try .init(allocator, deterministic.io(), setup(.crash));
@@ -563,8 +563,8 @@ const after_crash_ticks = 40;
 /// One crash, checked while the straight run waits: the disk it left opened again, which brings
 /// back what its log holds, every table's rows held to those the straight run committed at the
 /// tick, then two fresh starts from what it recovered, one with events of its own recorded and one
-/// replaying it, to each other tick by tick. With the disk a stop after the same tick left, a third
-/// start from it, held to the first too. Takes the disks over. Whether all agreed.
+/// replaying it, to each other tick by tick. With the disk a stop after the same tick left, two
+/// more starts from it, alike. Takes the disks over. Whether all agreed.
 fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []const Explorer, straight: *Tape, crash: tape_module.Crash, image: *SimulatedDisk, stopped_disk: ?*SimulatedDisk, writer: *std.Io.Writer) !bool {
     var stopped = stopped_disk;
     defer if (stopped) |disk| disk.release();
@@ -576,7 +576,6 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
         server_module.streamed = terrain;
         server_module.recording = recording;
     }
-    const scene = setup(.crash);
     const after_seed = straight.seed ^ (crash.tick *% 0x9e37_79b9_7f4a_7c15);
     var first: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = image });
     defer first.deinit();
@@ -585,49 +584,62 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
     defer second.deinit();
     var after: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after.deinit();
-    {
-        var server: Server = undefined;
-        try server.open(allocator, first.io(), scene, 1, .one_moving, world_path, .restart, true);
-        var open = true;
-        defer if (open) server.close();
-        // A run that failed is thrown away as a crash would: closing it would commit what failed.
-        errdefer {
-            open = false;
-            server.crash();
-        }
-        // Before its first tick, the ground is what the store recovered.
-        const ground = try groundOf(&server);
-        if (!try straight.groundAgrees(&ground, crash, writer)) return false;
-        server_module.recording = &after;
-        var generator: std.Random.DefaultPrng = .init(after_seed);
-        var events: Events = .init(explorers, generator.random(), .restart);
-        var counters: [3]u64 = @splat(0);
-        var turns = turnsOf(after_seed);
-        for (0..after_crash_ticks) |index| {
-            fuzzTick(&server, &events, &after, 0, index, &counters) catch |err| {
-                try writer.print("fuzz seed={d} tick={d} after a crash after tick {d} ({t}): {t}\n", .{ straight.seed, index + 1, crash.tick, crash.why, err });
-                return err;
-            };
-            try after.record(server.simulation);
-            try interleave(&server, turns.random());
-        }
-        server_module.recording = null;
-    }
     var label_buffer: [128]u8 = undefined;
-    const label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
+    var label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
+    if (!try recordAfter(allocator, explorers, first.io(), straight, crash, &after, after_seed, label, writer)) return false;
+    label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
     if (!try replayAfter(allocator, explorers, second.io(), straight, crash, &after, after_seed, label, writer)) return false;
     const stop = stopped orelse return true;
     stopped = null;
-    // A stop after the same tick anchors what lies still at it, where the crash replays its still
-    // ticks: a fresh start from either is the same from its first tick.
+    // A stop after the same tick anchors what lies still at it, as the crash replays its still
+    // ticks, and makes frames of the light it had in memory, which the crash lost: light comes to
+    // a start from it at other ticks, so it records its own events and the next start replays them.
     var third: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = stop });
     defer third.deinit();
-    const stop_label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a stop after tick {d}", .{crash.tick});
-    return replayAfter(allocator, explorers, third.io(), straight, crash, &after, after_seed, stop_label, writer);
+    var fourth: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = third.disk.image(.{ .mode = .persist }) });
+    defer fourth.deinit();
+    var after_stop: Tape = .{ .allocator = allocator, .seed = after_seed };
+    defer after_stop.deinit();
+    label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a stop after tick {d}", .{crash.tick});
+    if (!try recordAfter(allocator, explorers, third.io(), straight, crash, &after_stop, after_seed, label, writer)) return false;
+    label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a stop after tick {d}", .{crash.tick});
+    return replayAfter(allocator, explorers, fourth.io(), straight, crash, &after_stop, after_seed, label, writer);
 }
 
-/// A fresh start after a crash, its ground held to the straight run's as it starts, then replaying
-/// the first fresh start's events, held to it tick by tick. Whether all agreed.
+/// A fresh start after a crash or a stop, its ground held to the straight run's as it starts, its
+/// events recorded for a start from the same disk to replay. Whether its ground agreed.
+fn recordAfter(allocator: std.mem.Allocator, explorers: []const Explorer, io: std.Io, straight: *Tape, crash: tape_module.Crash, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+    var server: Server = undefined;
+    try server.open(allocator, io, setup(.crash), 1, .one_moving, world_path, .restart, true);
+    var open = true;
+    defer if (open) server.close();
+    // A run that failed is thrown away as a crash would: closing it would commit what failed.
+    errdefer {
+        open = false;
+        server.crash();
+    }
+    // Before its first tick, the ground is what the store recovered.
+    const ground = try groundOf(&server);
+    if (!try straight.groundAgrees(&ground, crash, writer)) return false;
+    server_module.recording = after;
+    defer server_module.recording = null;
+    var generator: std.Random.DefaultPrng = .init(after_seed);
+    var events: Events = .init(explorers, generator.random(), .restart);
+    var counters: [3]u64 = @splat(0);
+    var turns = turnsOf(after_seed);
+    for (0..after_crash_ticks) |index| {
+        fuzzTick(&server, &events, after, 0, index, &counters) catch |err| {
+            try writer.print("fuzz seed={d} tick={d} in {s}: {t}\n", .{ straight.seed, index + 1, label, err });
+            return err;
+        };
+        try after.record(server.simulation);
+        try interleave(&server, turns.random());
+    }
+    return true;
+}
+
+/// A fresh start from the same disk as one recorded, its ground held to the straight run's as it
+/// starts, then replaying the recorded start's events, held to it tick by tick. Whether all agreed.
 fn replayAfter(allocator: std.mem.Allocator, explorers: []const Explorer, io: std.Io, straight: *Tape, crash: tape_module.Crash, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
     var server: Server = undefined;
     try server.open(allocator, io, setup(.crash), 1, .one_moving, world_path, .restart, true);
@@ -919,13 +931,19 @@ fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const 
         }
     }
     checked.settles = server.keeper.counters.settles.value();
-    // Power cut as it stops too: the stop's commit of the last tick, what lies still anchored at
-    // it, through the log, then the keeper settling what it holds into the store, the last to
-    // write. None once the keeper and the store are let go.
-    cuts.begin(cuts.tick, true);
+    // Terrain first makes the light the tick had in memory into frames, which writes the derived
+    // cache and hands the keeper rows the stop commits: a cut then leaves the last commit, as one
+    // between ticks does, so none is drawn there. Then power cut as it stops: the stop's commit
+    // of the last tick, what lies still anchored at it, through the log, then the keeper settling
+    // what it holds into the store, the last to write. None once the keeper and the store are let
+    // go.
     open = false;
+    deterministic.disk.hook = null;
+    server.leaveLight();
+    deterministic.disk.hook = cuts.hook();
+    cuts.begin(cuts.tick, true);
     server.stopThreads(false);
-    server.simulation.close(server_module.deadline(server.io)) catch @panic("fuzz shutdown failed");
+    server.closeSimulation();
     server.stopKeeper();
     cuts.after(deterministic.disk);
     cuts.server = null;
