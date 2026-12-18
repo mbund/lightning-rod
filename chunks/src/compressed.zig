@@ -2,6 +2,7 @@ const std = @import("std");
 const records = @import("records");
 const zstandard = @import("zstandard");
 const metrics = @import("metrics");
+const Reserved = @import("storage").system.Reserved;
 
 pub const Backend = struct {
     pub const Configuration = struct { maximum: usize, batch_groups: usize, read_bytes: usize, patch_bytes: usize = 0, metrics: ?*metrics.Registry = null };
@@ -31,8 +32,9 @@ pub const Backend = struct {
         const stride = zstandard.bound(maximum);
         // Tail room for a maximum frame lets short frames share a batch without recompression.
         const write_bytes = try std.math.mul(usize, @min(count, 2), stride);
-        const staging = try allocator.alloc(u8, @max(write_bytes, config.patch_bytes));
-        errdefer allocator.free(staging);
+        // Buffers are written before they are read, so they are reserved, not filled.
+        const staging = try Reserved(u8).places(allocator, @max(write_bytes, config.patch_bytes));
+        errdefer Reserved(u8).release(allocator, staging);
         const writes = try allocator.alloc(records.Write, count);
         errdefer allocator.free(writes);
         var compressor = try zstandard.Compressor.init(allocator, maximum);
@@ -42,7 +44,7 @@ pub const Backend = struct {
         var initialized: usize = 0;
         errdefer for (readers[0..initialized]) |*reader| {
             reader.codec.deinit();
-            allocator.free(reader.bytes);
+            Reserved(u8).release(allocator, reader.bytes);
             allocator.free(reader.reads);
             allocator.free(reader.frames);
             allocator.free(reader.complete);
@@ -50,8 +52,8 @@ pub const Backend = struct {
         for (readers) |*reader| {
             var codec = try zstandard.Decompressor.init(allocator);
             errdefer codec.deinit();
-            const bytes = try allocator.alloc(u8, @max(stride, config.read_bytes));
-            errdefer allocator.free(bytes);
+            const bytes = try Reserved(u8).places(allocator, @max(stride, config.read_bytes));
+            errdefer Reserved(u8).release(allocator, bytes);
             const reads = try allocator.alloc(records.Get, count);
             errdefer allocator.free(reads);
             const frames = try allocator.alloc(?[]const u8, count);

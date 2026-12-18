@@ -7,6 +7,7 @@
 //! remembers path types for the search only, as WalkNodeEvaluator does.
 
 const std = @import("std");
+const Reserved = @import("lightning_rod").system.Reserved;
 const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
 const body = @import("vanilla_bodies").body;
@@ -116,10 +117,11 @@ const TypeTable = struct {
     fn init(allocator: std.mem.Allocator, capacity: u32) !TypeTable {
         assert(std.math.isPowerOfTwo(capacity));
         const table: TypeTable = .{
-            .keys = try allocator.alloc(u64, capacity),
-            .values = try allocator.alloc(PathType, capacity),
+            // Keys and values are read only where `used` says, and slots below `count`.
+            .keys = try Reserved(u64).places(allocator, capacity),
+            .values = try Reserved(PathType).places(allocator, capacity),
             .used = try allocator.alloc(bool, capacity),
-            .filled = try allocator.alloc(u32, capacity / 2),
+            .filled = try Reserved(u32).places(allocator, capacity / 2),
         };
         @memset(table.used, false);
         return table;
@@ -183,10 +185,11 @@ pub const Search = struct {
     pub fn init(allocator: std.mem.Allocator, capacity: u32) !Search {
         assert(capacity > 0 and std.math.isPowerOfTwo(capacity));
         const self: Search = .{
-            .nodes = try allocator.alloc(Node, capacity),
+            // Nodes, their slots and the heap are read below their counts alone.
+            .nodes = try Reserved(Node).places(allocator, capacity),
             .slots = try allocator.alloc(u32, capacity * 2),
-            .node_slots = try allocator.alloc(u32, capacity),
-            .heap = try allocator.alloc(u32, capacity),
+            .node_slots = try Reserved(u32).places(allocator, capacity),
+            .heap = try Reserved(u32).places(allocator, capacity),
             .mob_types = try .init(allocator, capacity * 4),
             .static_types = try .init(allocator, capacity * 8),
         };

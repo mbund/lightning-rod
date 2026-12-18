@@ -252,8 +252,9 @@ pub const Store = struct {
         writer.classification_writes = &.{};
         writer.classification_source = &.{};
         writer.classification_results = &.{};
-        writer.light_record = try allocator.alloc(u8, light.maximum_bytes + delivery.Column.header_size);
-        errdefer allocator.free(writer.light_record);
+        // A record is written whole before it is put.
+        writer.light_record = try Reserved(u8).places(allocator, light.maximum_bytes + delivery.Column.header_size);
+        errdefer Reserved(u8).release(allocator, writer.light_record);
         const read_workspaces = try allocator.alloc(ReadWorkspace, table_resources.readers.slots.len);
         errdefer allocator.free(read_workspaces);
         for (read_workspaces) |*workspace| {

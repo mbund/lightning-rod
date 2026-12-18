@@ -226,7 +226,7 @@ pub const Explosions = struct {
             .listed = try allocator.alloc(chunks.Position, cube_cells),
             // Each block drops one stack or two as a rule: twice the blocks is the most kept
             // apart before the explosion is refused.
-            .collected = try allocator.alloc(BlockLoot.Pop, cube_cells * 2),
+            .collected = try Reserved(BlockLoot.Pop).places(allocator, cube_cells * 2),
             .seen = try allocator.alloc(Seen, seen_slots),
             .found = try Reserved(Reached).places(allocator, deps.entities.directory.capacity()),
             .exploded = try allocator.alloc(?Exploded, states),

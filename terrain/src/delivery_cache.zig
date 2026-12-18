@@ -109,8 +109,9 @@ pub const Workspace = struct {
     pub fn init(allocator: std.mem.Allocator) !*Workspace {
         const self = try allocator.create(Workspace);
         self.* = .{
-            .read_bank = try allocator.alloc(u8, chunks.Delivery.Column.bound),
-            .write_bank = try allocator.alloc(u8, chunks.Delivery.Column.bound),
+            // Banks are written before they are read.
+            .read_bank = try @import("lightning_rod").system.Reserved(u8).places(allocator, chunks.Delivery.Column.bound),
+            .write_bank = try @import("lightning_rod").system.Reserved(u8).places(allocator, chunks.Delivery.Column.bound),
         };
         return self;
     }

@@ -170,7 +170,6 @@ pub const RandomTicks = struct {
         recount: u32 = 0,
         /// Of each section in `recount`, the rows of cells the edits may have changed.
         rows: [sections_max]layer.Rows = @splat(.none),
-        live: bool = false,
     };
 
     const SectionSlot = struct {
@@ -190,6 +189,8 @@ pub const RandomTicks = struct {
     random: std.Random.DefaultPrng,
     /// By the column's row in the domains.
     column_states: []ColumnState,
+    /// Rows whose column state is valid: a state is written as its column starts.
+    live: std.DynamicBitSetUnmanaged,
     /// The sections with acting cells, as many as there are, in pages of the blocks' pool, and the
     /// heap of their next hits, as long.
     slots: Pages.Array(SectionSlot),
@@ -220,14 +221,14 @@ pub const RandomTicks = struct {
         if (columns >= none) return error.InvalidConfiguration;
         try deps.registry.seal();
         const self = try allocator.create(RandomTicks);
-        const column_states = try allocator.alloc(ColumnState, columns);
-        @memset(column_states, .{ .world = 0, .x = 0, .z = 0 });
+        const column_states = try lightning_rod.system.Reserved(ColumnState).places(allocator, columns);
         self.* = .{
             .deps = deps,
             .config = config,
             .topology = try deps.chunks.openTopology(allocator, &deps.registry.layer, id, config.requests, config.masks),
             .random = .init(config.seed),
             .column_states = column_states,
+            .live = try .initEmpty(allocator, columns),
             .slots = try .init(allocator, &deps.world_blocks.pool),
             .heap = try .init(allocator, &deps.world_blocks.pool),
             .unasked = try allocator.alloc(u32, columns),
@@ -243,15 +244,16 @@ pub const RandomTicks = struct {
     }
 
     fn followDomains(self: *RandomTicks) void {
-        for (self.deps.domains.stopped(.entities)) |change| if (self.column_states[change.row].live) self.dropColumn(change.row);
+        for (self.deps.domains.stopped(.entities)) |change| if (self.live.isSet(change.row)) self.dropColumn(change.row);
         for (self.deps.domains.started(.entities)) |change| {
             const column = change.column;
             const world = self.deps.worlds.get(column.world) orelse continue;
             const count = world.dimension.sectionCount();
             if (count == 0 or count > sections_max) continue;
             const state = &self.column_states[change.row];
-            assert(!state.live);
-            state.* = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = world.dimension.minimumSection(), .count = @intCast(count), .asking = true, .live = true };
+            assert(!self.live.isSet(change.row));
+            state.* = .{ .world = column.world, .x = column.x, .z = column.z, .minimum = world.dimension.minimumSection(), .count = @intCast(count), .asking = true };
+            self.live.set(change.row);
             self.pushUnasked(change.row);
         }
     }
@@ -346,7 +348,7 @@ pub const RandomTicks = struct {
             const state = &self.column_states[index];
             var pending = state.recount;
             state.recount = 0;
-            if (!state.live or state.asking) {
+            if (!self.live.isSet(index) or state.asking) {
                 state.rows = @splat(.none);
                 continue;
             }
@@ -553,7 +555,7 @@ pub const RandomTicks = struct {
             break;
         };
         state.recount = 0;
-        state.live = false;
+        self.live.unset(index);
     }
 
     fn setCount(self: *RandomTicks, column: u32, offset: u8, count: u16, pick: u64) void {
@@ -636,7 +638,7 @@ pub const RandomTicks = struct {
         const row = self.deps.domains.simulation.find(.{ .world = world, .x = x, .z = z });
         if (row == none) return null;
         const state = &self.column_states[row];
-        return if (state.live and state.world == world and state.x == x and state.z == z) row else null;
+        return if (self.live.isSet(row) and state.world == world and state.x == x and state.z == z) row else null;
     }
 
     fn place(self: *RandomTicks, at: u32, index: u32) void {

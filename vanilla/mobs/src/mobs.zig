@@ -267,8 +267,10 @@ pub const Mobs = struct {
     /// Blocks as they stood after the edit being answered, which levels read while it is set.
     overlay: body.Overlay,
     overlay_view: ?*const body.Overlay = null,
-    /// The blocks around awake mobs, kept across ticks by slot, `Configuration.windows` of them.
-    windows: []KeptWindow,
+    /// The blocks around awake mobs, kept across ticks by slot, `Configuration.windows` of them, and
+    /// the slot each was filled for. A window is written as it is filled, read only for its slot.
+    windows: []body.Window,
+    window_slots: []u32,
     /// The window of the awake mob ticking, which levels read while it is set.
     window_view: ?*body.Window = null,
     /// The mob whose tick runs now, and whether it rests: still in the table as its turn came, until
@@ -333,7 +335,8 @@ pub const Mobs = struct {
             .effect_row = &(try lightning_rod.system.Reserved([mob_effects.max_row_bytes]u8).places(allocator, 1))[0],
             .allocator = allocator,
             .blocks = deps.levels.blocks,
-            .windows = try allocator.alloc(KeptWindow, config.windows),
+            .windows = try lightning_rod.system.Reserved(body.Window).places(allocator, config.windows),
+            .window_slots = try allocator.alloc(u32, config.windows),
             .seeds = .init(config.seed ^ 0x73656564),
             .sound_seeds = .init(config.seed ^ 0x736f756e64),
             .loot_scratch = .init(try allocator.alloc(u8, 16 * 1024)),
@@ -357,7 +360,7 @@ pub const Mobs = struct {
         try deps.generators.keep(id ++ ".seeds", .xoshiro(&self.seeds));
         try deps.generators.keep(id ++ ".sound_seeds", .xoshiro(&self.sound_seeds));
         try deps.generators.keep(id ++ ".attack_random", .xoshiro(&self.attack_random));
-        @memset(self.windows, .{});
+        @memset(self.window_slots, std.math.maxInt(u32));
         for (&self.holders) |*held| held.* = try allocator.alloc(herd_state.Audience.Player, deps.players.records.len);
         try self.readTags();
         try deps.items.deps.definitions.registry.onChange(self, readTags);
@@ -998,23 +1001,21 @@ pub const Mobs = struct {
         return self.knownTicks(tracking, motion.world, chunkOf(motion.position), ticking);
     }
 
-    /// A window kept for the mob in a slot.
-    const KeptWindow = struct { slot: u32 = std.math.maxInt(u32), window: body.Window = .{} };
-
     /// The blocks around an awake mob: its window from an earlier tick while it is still in the
     /// block it was filled around and no section it was filled from has changed, otherwise
     /// filled anew. An edit renews only the windows of the sections it touched.
     fn windowOf(self: *Mobs, index: u32, mob: Mob) !*body.Window {
         const at = mob.blockPosition();
         const kept = &self.windows[index % self.windows.len];
+        const slot = &self.window_slots[index % self.windows.len];
         const around = self.level(mob.motion.world);
-        if (kept.slot == index and kept.window.around(mob.motion.world, at) and kept.window.unchanged(self.deps.levels.deps.world_blocks)) {
-            if (@import("builtin").mode == .debug) assert(try kept.window.matches(&around));
-            return &kept.window;
+        if (slot.* == index and kept.around(mob.motion.world, at) and kept.unchanged(self.deps.levels.deps.world_blocks)) {
+            if (@import("builtin").mode == .debug) assert(try kept.matches(&around));
+            return kept;
         }
-        try kept.window.fill(&around, at);
-        kept.slot = index;
-        return &kept.window;
+        try kept.fill(&around, at);
+        slot.* = index;
+        return kept;
     }
 
     fn tickPlace(self: *Mobs, index: u32, context: *TickContext) !void {

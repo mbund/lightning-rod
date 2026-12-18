@@ -17,8 +17,8 @@ pub const Compressor = struct {
         if (maximum == 0) return error.InvalidArgument;
         const parameters = ZSTD_getCParams(level, maximum, 0);
         const length = try check(ZSTD_estimateCCtxSize_usingCParams(parameters));
-        const memory = try allocator.alignedAlloc(u8, .@"64", length);
-        errdefer allocator.free(memory);
+        const memory = try takeContext(allocator, length);
+        errdefer freeContext(allocator, memory);
         const context = ZSTD_initStaticCCtx(memory.ptr, memory.len) orelse return error.OutOfMemory;
         _ = try check(ZSTD_CCtx_setCParams(context, parameters));
         // Static contexts start with zeroed frame parameters.
@@ -29,7 +29,7 @@ pub const Compressor = struct {
 
     pub fn deinit(self: *Compressor) void {
         std.debug.assert(!self.active.load(.acquire));
-        self.allocator.free(self.memory);
+        freeContext(self.allocator, self.memory);
         self.* = undefined;
     }
 
@@ -85,14 +85,14 @@ pub const Decompressor = struct {
 
     pub fn init(allocator: std.mem.Allocator) Error!Decompressor {
         const length = try check(ZSTD_estimateDCtxSize());
-        const memory = try allocator.alignedAlloc(u8, .@"64", length);
-        errdefer allocator.free(memory);
+        const memory = try takeContext(allocator, length);
+        errdefer freeContext(allocator, memory);
         const context = ZSTD_initStaticDCtx(memory.ptr, memory.len) orelse return error.OutOfMemory;
         return .{ .memory = memory, .context = context, .allocator = allocator };
     }
 
     pub fn deinit(self: *Decompressor) void {
-        self.allocator.free(self.memory);
+        freeContext(self.allocator, self.memory);
         self.* = undefined;
     }
 
@@ -178,3 +178,13 @@ const Parameters = extern struct { window_log: c_uint, chain_log: c_uint, hash_l
 extern fn ZSTD_getCParams(c_int, u64, usize) Parameters;
 extern fn ZSTD_estimateCCtxSize_usingCParams(Parameters) usize;
 extern fn ZSTD_CCtx_setCParams(*CCtx, Parameters) usize;
+
+/// zstd initializes what it reads of its static context, so it is taken unwritten.
+fn takeContext(allocator: std.mem.Allocator, length: usize) error{OutOfMemory}![]align(64) u8 {
+    const raw = allocator.rawAlloc(length, .@"64", @returnAddress()) orelse return error.OutOfMemory;
+    return @alignCast(raw[0..length]);
+}
+
+fn freeContext(allocator: std.mem.Allocator, memory: []align(64) u8) void {
+    allocator.rawFree(memory, .@"64", @returnAddress());
+}

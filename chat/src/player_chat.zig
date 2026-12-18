@@ -159,7 +159,10 @@ pub const PlayerChat = struct {
 
     deps: Dependencies,
     config: Configuration,
+    /// Signatures, valid below `kept_high`: the free list hands out the lowest never used last, so
+    /// one is written as it is first used.
     kept: []Kept,
+    kept_high: u32 = 0,
     free: []u32,
     free_count: usize,
     next_message: u64 = 1,
@@ -185,8 +188,7 @@ pub const PlayerChat = struct {
         if (config.spam_threshold_seconds == 0) return error.InvalidConfiguration;
         if (Message.bound_max > deps.sessions.config.page_bytes) return error.ChatPacketCapacity;
         const self = try allocator.create(PlayerChat);
-        const kept = try allocator.alloc(Kept, config.signatures);
-        @memset(kept, .{});
+        const kept = try lightning_rod.system.Reserved(Kept).places(allocator, config.signatures);
         const free = try allocator.alloc(u32, config.signatures);
         for (free, 0..) |*slot, index| slot.* = @intCast(free.len - 1 - index);
         const correspondents = try allocator.alloc(Correspondent, slots);
@@ -244,7 +246,8 @@ pub const PlayerChat = struct {
         const slot = self.free[self.free_count];
         assert(slot < self.kept.len);
         const entry = &self.kept[slot];
-        assert(entry.references == 0 and entry.message == 0);
+        assert(slot <= self.kept_high);
+        if (slot == self.kept_high) self.kept_high += 1 else assert(entry.references == 0 and entry.message == 0);
         var hash: i32 = 1;
         for (bytes) |byte| hash = hash *% 31 +% @as(i8, @bitCast(byte));
         entry.* = .{ .bytes = bytes.*, .message = self.next_message, .hash = hash, .references = 1 };

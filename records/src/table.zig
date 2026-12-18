@@ -355,7 +355,8 @@ fn WorkspacePool(comptime Workspace: type) type {
 
         fn init(allocator: std.mem.Allocator, capacity: usize) !Self {
             assert(capacity > 0 and capacity <= 64);
-            const slots = try allocator.alloc(Slot, capacity);
+            // A slot's workspace is written as it is used: only whether it is taken is set here.
+            const slots = try storage.system.Reserved(Slot).places(allocator, capacity);
             for (slots) |*slot| slot.table = null;
             return .{ .slots = slots, .available = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - capacity) };
         }
@@ -363,7 +364,7 @@ fn WorkspacePool(comptime Workspace: type) type {
         fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             assert(self.available == @as(u64, std.math.maxInt(u64)) >> @intCast(64 - self.slots.len));
             for (self.slots) |*slot| assert(slot.table == null);
-            allocator.free(self.slots);
+            storage.system.Reserved(Slot).release(allocator, self.slots);
         }
 
         fn acquireLocked(self: *Self, resources: *Resources) Lease {

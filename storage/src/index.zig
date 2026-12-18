@@ -1,5 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const system = @import("system");
 
 pub const Location = struct {
     epoch: u64 = 0,
@@ -34,18 +35,19 @@ pub const Index = struct {
     pub fn init(allocator: std.mem.Allocator, limit: u32) !Index {
         assert(limit > 0);
         const capacity = try std.math.ceilPowerOfTwo(usize, @as(usize, limit) * 2);
-        const entries = try allocator.alloc(Entry, limit);
-        errdefer allocator.free(entries);
-        const slots = try allocator.alloc(u32, capacity);
-        errdefer allocator.free(slots);
+        // Entries are valid below `length` and slots where `occupied` says, so both are reserved.
+        const entries = try system.Reserved(Entry).places(allocator, limit);
+        errdefer system.Reserved(Entry).release(allocator, entries);
+        const slots = try system.Reserved(u32).places(allocator, capacity);
+        errdefer system.Reserved(u32).release(allocator, slots);
         const occupied = try allocator.alloc(u64, (capacity + 63) / 64);
         @memset(occupied, 0);
         return .{ .entries = entries, .slots = slots, .occupied = occupied };
     }
 
     pub fn deinit(self: *Index, allocator: std.mem.Allocator) void {
-        allocator.free(self.entries);
-        allocator.free(self.slots);
+        system.Reserved(Entry).release(allocator, self.entries);
+        system.Reserved(u32).release(allocator, self.slots);
         allocator.free(self.occupied);
         self.* = undefined;
     }

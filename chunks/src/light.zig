@@ -1,4 +1,5 @@
 const std = @import("std");
+const Reserved = @import("storage").system.Reserved;
 const records = @import("records");
 const deflate = @import("deflate");
 const prepared = @import("prepared.zig");
@@ -341,8 +342,9 @@ pub const Workspace = struct {
         errdefer fragment_baker.deinit();
         var fragment_decoder = try deflate.fragments.Decoder.init(allocator, prepared.maximum_fragment);
         errdefer fragment_decoder.deinit();
-        const raw = try allocator.alloc(u8, maximum_read_bytes);
-        errdefer allocator.free(raw);
+        // Written before it is read: a frame begun, or one read into it.
+        const raw = try Reserved(u8).places(allocator, maximum_read_bytes);
+        errdefer Reserved(u8).release(allocator, raw);
         return .{
             .allocator = allocator,
             .fragment_baker = fragment_baker,
@@ -354,7 +356,7 @@ pub const Workspace = struct {
     pub fn deinit(self: *Workspace) void {
         self.fragment_baker.deinit();
         self.fragment_decoder.deinit();
-        self.allocator.free(self.raw);
+        Reserved(u8).release(self.allocator, self.raw);
         self.* = undefined;
     }
 

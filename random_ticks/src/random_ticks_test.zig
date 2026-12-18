@@ -350,8 +350,8 @@ test "counts kept up by the rows edits reach equal counting every section again"
         domains.tick();
         try loaded.tick();
         try random.tick();
-        for (random.column_states) |state| {
-            if (!state.live or state.asking) continue;
+        for (random.column_states, 0..) |state, index| {
+            if (!random.live.isSet(index) or state.asking) continue;
             for (0..state.count) |offset| {
                 const y = state.minimum + @as(i32, @intCast(offset));
                 var around: chunks.layer.Neighbourhood = @splat(null);
