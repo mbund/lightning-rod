@@ -462,51 +462,137 @@ test "interleaved duplicate base group writes preserve the final caller value ac
     }
 }
 
+/// A dense section of seeded noise: every cell patched, and too noisy to compress, so its overlay
+/// outweighs any base of a few uniform sections.
+fn noise(seed: u64, output: *[8193]u8) []const u8 {
+    var random: std.Random.DefaultPrng = .init(seed);
+    output[0] = 1;
+    for (0..4096) |index| std.mem.writeInt(u16, output[1 + index * 2 ..][0..2], random.random().int(u16), .little);
+    return output;
+}
+
 test "prepared consolidation skips pinned bases and rejects edits after its snapshot" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const allocator = arena.allocator();
-    const io = std.testing.io;
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/prepared", .{temporary.sub_path});
-    var disk = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 1024 });
+    var disk = try storage.Store.init(arena.allocator(), io, .{ .path = "prepared/world", .io_mode = .standard, .maximum_wal_pages = 1024 });
     defer disk.deinit();
-    var registry = try metrics.Registry.init(allocator, io, .{ .capacity = 32 });
+    var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 32 });
     defer registry.deinit();
-    var store = try ChunkStore.init(allocator, io, try disk.openSpace("chunks"), 1, &registry, try records.Resources.init(allocator, io, .{ .readers = 1 }), .{ .side = 2 });
+    var store = try ChunkStore.init(arena.allocator(), io, try disk.openSpace("chunks"), 1, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1 }), .{ .side = 2 });
+    var buffer: [8193]u8 = undefined;
+    // Each group's base is one uniform section, then noise outweighs it.
+    for ([_]usize{ 0, 4 }, 1..) |id, tick| {
+        const key = keyFor(id);
+        try store.putBatch(&.{.{ .key = &key, .value = &.{ 0, 1, 0 } }});
+        try store.flush();
+        try disk.waitDurable(try disk.commit(tick));
+    }
     const key = keyFor(0);
-    var initial: [8193]u8 = undefined;
-    initial[0] = 1;
-    for (0..4096) |index| std.mem.writeInt(u16, initial[1 + index * 2 ..][0..2], @intCast(index % 17), .little);
-    try store.putBatch(&.{.{ .key = &key, .value = &initial }});
+    try store.putBatch(&.{.{ .key = &key, .value = noise(1, &buffer) }});
     try store.flush();
-    try disk.waitDurable(try disk.commit(1));
-    const next: [3]u8 = .{ 0, 17, 0 };
-    try store.putBatch(&.{.{ .key = &key, .value = &next }});
-    try store.flush();
-    try disk.waitDurable(try disk.commit(2));
+    try disk.waitDurable(try disk.commit(3));
+    try std.testing.expect(try store.prepareMerge());
     while (try store.prepareMerge()) {}
     const group = try store.groupKey(&key);
     const held = try store.bases.acquire(&group);
     try std.testing.expectEqual(@as(usize, 0), try store.publishPrepared());
     held.release();
     try std.testing.expectEqual(@as(usize, 1), try store.publishPrepared());
-    try disk.waitDurable(try disk.commit(3));
-    const changed: [3]u8 = .{ 0, 33, 0 };
-    try store.putBatch(&.{.{ .key = &key, .value = &changed }});
-    try store.flush();
-    while (try store.prepareMerge()) {}
-    const newer: [3]u8 = .{ 0, 49, 0 };
-    try store.putBatch(&.{.{ .key = &key, .value = &newer }});
-    try std.testing.expectEqual(@as(usize, 0), try store.publishPrepared());
-    try store.flush();
     try disk.waitDurable(try disk.commit(4));
     var output: [8193]u8 = undefined;
     var lengths: [1]?usize = undefined;
     try store.decodeBatch(&.{.{ .key = &key, .destination = &output }}, &lengths);
+    try std.testing.expectEqualSlices(u8, noise(1, &buffer), output[0..lengths[0].?]);
+    // A write after the snapshot: what was prepared is not published.
+    const other = keyFor(4);
+    try store.putBatch(&.{.{ .key = &other, .value = noise(2, &buffer) }});
+    try store.flush();
+    try std.testing.expect(try store.prepareMerge());
+    try store.putBatch(&.{.{ .key = &other, .value = &.{ 0, 49, 0 } }});
+    try std.testing.expectEqual(@as(usize, 0), try store.publishPrepared());
+    try store.flush();
+    try disk.waitDurable(try disk.commit(5));
+    try store.decodeBatch(&.{.{ .key = &other, .destination = &output }}, &lengths);
     const view: chunks.View = if (output[0] == 0) .{ .uniform = std.mem.readInt(u16, output[1..3], .little) } else .{ .dense = output[1..8193] };
     for (0..4096) |index| try std.testing.expectEqual(@as(u16, 49), view.get(@intCast(index)));
+}
+
+test "a group merges exactly when its overlay rows reach its stored base, and reads the same across it" {
+    const allocator = std.testing.allocator;
+    var deterministic: DeterministicIo = try .init(allocator, .{ .seed = 7 });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var disk = try storage.Store.init(arena.allocator(), io, .{ .path = "due/world", .io_mode = .standard, .maximum_wal_pages = 4096 });
+    defer disk.deinit();
+    var registry = try metrics.Registry.init(arena.allocator(), io, .{ .capacity = 32 });
+    defer registry.deinit();
+    var store = try ChunkStore.init(arena.allocator(), io, try disk.openSpace("chunks"), 2, &registry, try records.Resources.init(arena.allocator(), io, .{ .readers = 1 }), .{ .side = 2 });
+    // The eight sections of one group, as the test holds them.
+    const sections = 8;
+    var model: [sections][4096]u16 = undefined;
+    var keys: [sections][16]u8 = undefined;
+    for (&keys, &model, 0..) |*key, *states, part| {
+        // Ids 0 to 3 lie at y -4, 4 to 7 at y -3: the same group of side 2, in world 0 and 1 apart.
+        key.* = keyFor(0);
+        std.mem.writeInt(i32, key[4..8], -2 + @as(i32, @intCast(part / 4)), .big);
+        std.mem.writeInt(i32, key[8..12], -2 + @as(i32, @intCast(part / 2 % 2)), .big);
+        std.mem.writeInt(i32, key[12..16], -4 + @as(i32, @intCast(part % 2)), .big);
+        @memset(states, @intCast(part));
+        try store.putBatch(&.{.{ .key = key, .value = &.{ 0, @intCast(part), 0 } }});
+    }
+    const group = try store.groupKey(&keys[0]);
+    for (keys[1..]) |key| try std.testing.expectEqualSlices(u8, &group, &try store.groupKey(&key));
+    try store.flush();
+    try disk.waitDurable(try disk.commit(1));
+    var random: std.Random.DefaultPrng = .init(11);
+    var merges: usize = 0;
+    var section: [8193]u8 = undefined;
+    for (0..300) |round| {
+        const part = random.random().uintLessThan(usize, sections);
+        for (0..random.random().uintLessThan(usize, 24) + 1) |_| model[part][random.random().uintLessThan(usize, 4096)] = random.random().uintLessThan(u16, 300);
+        section[0] = 1;
+        for (model[part], 0..) |state, index| std.mem.writeInt(u16, section[1 + index * 2 ..][0..2], state, .little);
+        try store.putBatch(&.{.{ .key = &keys[part], .value = &section }});
+        try disk.waitDurable(try disk.commit(round + 2));
+        // What the rows weigh, read from the tables themselves.
+        var key_slices: [sections][]const u8 = undefined;
+        for (&key_slices, &keys) |*slice, *key| slice.* = key;
+        var overlay_lengths: [sections]?usize = undefined;
+        try store.overlays.lengthsBatch(&key_slices, &overlay_lengths);
+        var stored: [1]?usize = undefined;
+        try store.bases.backend.table.lengthsBatch(&.{&group}, &stored);
+        var overlays: usize = 0;
+        for (overlay_lengths) |length| overlays += length orelse 0;
+        const due = overlays != 0 and overlays >= stored[0].?;
+        try expectSections(&store, &keys, &model);
+        try std.testing.expectEqual(due, try store.prepareMerge());
+        if (!due) continue;
+        try std.testing.expectEqual(@as(usize, 1), try store.publishPrepared());
+        merges += 1;
+        try store.overlays.lengthsBatch(&key_slices, &overlay_lengths);
+        for (overlay_lengths) |length| try std.testing.expectEqual(@as(?usize, null), length);
+        try expectSections(&store, &keys, &model);
+    }
+    // Merges come further apart as the base grows with what is built in it.
+    try std.testing.expect(merges > 1 and merges < 300);
+}
+
+fn expectSections(store: *ChunkStore, keys: *const [8][16]u8, model: *const [8][4096]u16) !void {
+    var outputs: [8][8193]u8 = undefined;
+    var requests: [8]records.Get = undefined;
+    var lengths: [8]?usize = undefined;
+    for (&requests, keys, &outputs) |*request, *key, *output| request.* = .{ .key = key, .destination = output };
+    try store.decodeBatch(&requests, &lengths);
+    for (outputs, lengths, model) |output, length, states| {
+        const view: chunks.View = if (length.? == 3) .{ .uniform = std.mem.readInt(u16, output[1..3], .little) } else .{ .dense = output[1..8193] };
+        for (states, 0..) |state, index| try std.testing.expectEqual(state, view.get(@intCast(index)));
+    }
 }
 
 test "biomes survive block overlays eviction consolidation and reopening" {

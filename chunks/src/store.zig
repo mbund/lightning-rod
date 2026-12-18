@@ -98,6 +98,10 @@ pub const Store = struct {
         load: LoadWorkspace,
         eviction: [192]GroupCache.Lease,
         base_writes: [192]records.Write,
+        /// The overlay rows a group written after its load is asked the lengths of.
+        length_section_keys: [maximum_sections][16]u8,
+        length_keys: [maximum_sections][]const u8,
+        lengths: [maximum_sections]?usize,
         publication_keys: [maximum_sections][16]u8,
         removals: [maximum_sections]records.Write,
         revision_keys: [revision_batch_max][13]u8,
@@ -144,10 +148,8 @@ pub const Store = struct {
     classification_bytes: usize = 0,
     window: usize,
     merger: *Merger,
-    discovery_revision: u64 = 0,
     prepared: metrics.Counter,
     merged: metrics.Counter,
-    discovery_scans: metrics.Counter,
     merge_cpu: metrics.Timer,
     classification_reading: metrics.Timer,
     classification_decoding: metrics.Timer,
@@ -266,7 +268,6 @@ pub const Store = struct {
         std.debug.assert(window > 0);
         var store: Store = .{
             .prepared = try registry.counter(.{ .name = "chunks.merge.prepared", .description = "Prepared replacement chunk groups" }),
-            .discovery_scans = try registry.counter(.{ .name = "chunks.merge.scans", .description = "Batches of overlay keys scanned for consolidation" }),
             .merged = try registry.counter(.{ .name = "chunks.merge.published", .description = "Atomically published replacement chunk groups" }),
             .merge_cpu = try registry.timer(.{ .name = "chunks.merge.cpu", .description = "Background chunk consolidation CPU time", .clock = .thread_cpu, .detailed = true }),
             .classification_reading = try registry.timer(.{ .name = "chunks.classifications.read.cpu", .description = "Read baked classification headers and section records", .clock = .thread_cpu, .detailed = true }),
@@ -371,6 +372,16 @@ pub const Store = struct {
         /// The sections that may have an overlay row, a bit each: all of them once the group is
         /// loaded, then as written since. It outlives edits in place.
         overlaid: u64 = std.math.maxInt(u64),
+        /// Bytes of its row in the bases table, of each section's overlay row and their sum, read
+        /// once the group is first written after a load. The base is read again after each write of it.
+        stored: ?usize = null,
+        overlay_lengths: [maximum_sections]u16 = undefined,
+        overlay_sum: usize = 0,
+        overlays_known: bool = false,
+        /// Its overlays reached its stored base: the merger folds them in next. Lost with the load,
+        /// and marked again when it is loaded and written.
+        due: bool = false,
+        key: [16]u8 = undefined,
     };
     fn locate(self: *const Store, bytes: ?[]const u8, locations: []Location) !void {
         std.debug.assert(locations.len == self.section_count);
@@ -397,7 +408,12 @@ pub const Store = struct {
             if (layout.generation == lease.generation and layout.revision == revision) continue;
             const bytes = lease.read();
             try self.locate(bytes, layout.locations[0..self.section_count]);
-            if (layout.generation != lease.generation) layout.overlaid = std.math.maxInt(u64);
+            if (layout.generation != lease.generation) {
+                layout.overlaid = std.math.maxInt(u64);
+                layout.stored = null;
+                layout.overlays_known = false;
+                layout.due = false;
+            }
             layout.generation = lease.generation;
             layout.revision = revision;
             self.layout_builds += 1;
@@ -1189,13 +1205,11 @@ pub const Store = struct {
         for (held) |lease| {
             if (result) |_| {
                 lease.markWritten();
+                // Its stored bytes changed: read again before it is next written.
+                self.layouts[lease.index].stored = null;
             } else |_| {}
             lease.release();
         }
-        if (result) |_| {
-            std.debug.assert(self.discovery_revision != std.math.maxInt(u64));
-            self.discovery_revision += 1;
-        } else |_| {}
         self.available.broadcast(self.io);
         result catch |err| {
             self.bases.failed = true;
@@ -1206,7 +1220,7 @@ pub const Store = struct {
 
     fn loadForEviction(self: *Store, keys: []const []const u8) !void {
         self.beginWrite();
-        defer self.endWrite(false);
+        defer self.endWrite();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const held = &self.writer.eviction;
@@ -1222,22 +1236,18 @@ pub const Store = struct {
         self.writing = true;
     }
 
-    fn endWrite(self: *Store, changed: bool) void {
+    fn endWrite(self: *Store) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         std.debug.assert(self.writing);
         self.writing = false;
-        if (changed) {
-            std.debug.assert(self.discovery_revision != std.math.maxInt(u64));
-            self.discovery_revision += 1;
-        }
         self.available.broadcast(self.io);
     }
 
     pub fn putBatch(self: *Store, writes: []const records.Write) !void {
         if (writes.len == 0) return;
         self.beginWrite();
-        defer self.endWrite(true);
+        defer self.endWrite();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         errdefer self.fail();
@@ -1264,6 +1274,7 @@ pub const Store = struct {
                 self.available.broadcast(self.io);
             }
             try self.reserveBaseWrites(writes[begin..][0..count], batch, held);
+            try self.learnLengths(held);
             const staging = self.bases.backend.beginStaging(.patches);
             defer staging.end();
             std.debug.assert(staging.bytes.len >= count * overlay_bytes);
@@ -1278,6 +1289,8 @@ pub const Store = struct {
                 @memset(replaced, false);
                 const layout = &self.layouts[lease.index];
                 std.debug.assert(layout.generation == lease.generation and layout.revision == lease.revision());
+                // Overlays never reach their base unmarked.
+                std.debug.assert(layout.due or layout.overlay_sum == 0 or layout.overlay_sum < layout.stored.?);
                 @memcpy(locations[0..self.section_count], layout.locations[0..self.section_count]);
                 for (parts[0..self.section_count], locations[0..self.section_count]) |*part, location| {
                     part.* = if (old) |bytes| bytes[location.begin..location.end] else &.{};
@@ -1348,8 +1361,10 @@ pub const Store = struct {
                         if (layout.overlaid & bit == 0) continue;
                         layout.overlaid &= ~bit;
                     } else layout.overlaid |= bit;
+                    setOverlayLength(layout, target.part, if (overlay_writes[overlay_count].value) |row| row.len else 0);
                     overlay_count += 1;
                 }
+                layout.due = isDue(layout);
                 var length: usize = self.header_bytes;
                 var changed = false;
                 var resized = false;
@@ -1399,6 +1414,62 @@ pub const Store = struct {
             try overlay_result;
             begin += count;
         }
+    }
+
+    /// The lengths a group about to be written needs to know when it is due, read once since its
+    /// load: its overlay rows, and its base since its load or its last write. Under `mutex`, which
+    /// it lets go while it reads. The groups stay held and marked mutating meanwhile.
+    fn learnLengths(self: *Store, held: []const GroupCache.Lease) !void {
+        std.debug.assert(self.writing);
+        for (held) |lease| {
+            const layout = &self.layouts[lease.index];
+            if (layout.overlays_known and layout.stored != null) continue;
+            const key = lease.key();
+            if (key.len != layout.key.len) return error.Corrupt;
+            @memcpy(&layout.key, key);
+            const sections = self.writer.length_section_keys[0..self.section_count];
+            const keys = self.writer.length_keys[0..self.section_count];
+            const lengths = self.writer.lengths[0..self.section_count];
+            self.sectionKeys(&layout.key, sections);
+            for (keys, sections) |*slice, *section| slice.* = section;
+            var stored: [1]?usize = undefined;
+            const read_overlays = !layout.overlays_known;
+            self.mutex.unlock(self.io);
+            const result = blk: {
+                self.table_lock.lockSharedUncancelable(self.io);
+                defer self.table_lock.unlockShared(self.io);
+                if (read_overlays) self.overlays.lengthsBatch(keys, lengths) catch |err| break :blk err;
+                break :blk self.bases.backend.table.lengthsBatch(&.{&layout.key}, &stored);
+            };
+            self.mutex.lockUncancelable(self.io);
+            try result;
+            if (read_overlays) {
+                layout.overlay_sum = 0;
+                for (layout.overlay_lengths[0..self.section_count], lengths) |*length, found| {
+                    const bytes = found orelse 0;
+                    if (bytes > overlay_bytes) return error.Corrupt;
+                    length.* = @intCast(bytes);
+                    layout.overlay_sum += bytes;
+                }
+                layout.overlays_known = true;
+            }
+            layout.stored = stored[0] orelse 0;
+            layout.due = isDue(layout);
+        }
+    }
+
+    /// A group is merged once the bytes of its overlay rows reach the stored bytes of its base:
+    /// until then a write costs less than a merge, and after it a merge costs no more than the next
+    /// write would.
+    fn isDue(layout: *const Layout) bool {
+        return layout.overlay_sum != 0 and layout.overlay_sum >= layout.stored.?;
+    }
+
+    fn setOverlayLength(layout: *Layout, part: usize, length: usize) void {
+        std.debug.assert(layout.overlays_known and length <= overlay_bytes);
+        layout.overlay_sum -= layout.overlay_lengths[part];
+        layout.overlay_lengths[part] = @intCast(length);
+        layout.overlay_sum += length;
     }
 
     fn reserveBaseWrites(self: *Store, writes: []const records.Write, batch: *const Batch, held: []const GroupCache.Lease) !void {
@@ -2146,12 +2217,6 @@ pub const Store = struct {
     /// their overlays, and which of them, a bit a request, have an overlay row.
     pub const Snapshot = struct { generations: []u64, overlay_bytes: usize = 0, overlaid: u64 = 0 };
 
-    pub fn discoveryRevision(self: *Store) ?u64 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return if (self.writing) null else self.discovery_revision;
-    }
-
     pub fn groupKey(self: *const Store, key: []const u8) ![16]u8 {
         return (try address(key, self.side)).key;
     }
@@ -2227,7 +2292,7 @@ pub const Store = struct {
             selected.state = .free;
             self.mutex.unlock(self.io);
             self.table_lock.unlock(self.io);
-            self.endWrite(true);
+            self.endWrite();
         }
         errdefer self.fail();
         const base: records.Write = .{ .key = &selected.key, .value = if (selected.length == 0) null else self.merger.frames[index * self.merger.stride ..][0..selected.length] };
@@ -2276,7 +2341,7 @@ pub const Store = struct {
 
     pub fn flush(self: *Store) !void {
         self.beginWrite();
-        defer self.endWrite(false);
+        defer self.endWrite();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.bases.failed) return error.FailedTransaction;

@@ -16,7 +16,6 @@ pub const Merger = struct {
         /// is published, and no other.
         overlaid: u64 = 0,
     };
-    const scan_batch = 64;
     slots: []Slot,
     frames: []u8,
     stride: usize,
@@ -24,16 +23,6 @@ pub const Merger = struct {
     sections: []u8,
     codec: zstandard.Compressor,
     active: std.atomic.Value(bool) = .init(false),
-    after: [16]u8 = undefined,
-    after_len: usize = 0,
-    scan_keys: [scan_batch][16]u8 = undefined,
-    scan_entries: [scan_batch]records.ScanKey = undefined,
-    groups: [scan_batch][16]u8 = undefined,
-    group_count: usize = 0,
-    next_group: usize = 0,
-    scan_more: bool = false,
-    round_revision: u64 = 0,
-    scanned_revision: ?u64 = null,
     keys: [64][16]u8 = undefined,
     requests: [64]records.Get = undefined,
     lengths: [64]?usize = undefined,
@@ -54,7 +43,6 @@ pub const Merger = struct {
         const sections = try allocator.alloc(u8, section_count * (patch.maximum + 1));
         errdefer allocator.free(sections);
         self.* = .{ .slots = slots, .frames = frames, .stride = stride, .raw = raw, .sections = sections, .codec = try zstandard.Compressor.init(allocator, maximum) };
-        for (&self.scan_entries, &self.scan_keys) |*entry, *key| entry.* = .{ .key = key };
         return self;
     }
 
@@ -69,7 +57,8 @@ pub const Merger = struct {
         }
     }
 
-    /// Discover one key batch and prepare at most one group on the background owner.
+    /// Prepares one group its writer marked due: its sections read with their overlays and
+    /// compressed whole as its new base, for `publishPrepared`. Whether it prepared one.
     pub fn prepare(self: *Merger, store: *Store) !bool {
         const already_active = self.active.swap(true, .acq_rel);
         std.debug.assert(!already_active);
@@ -77,73 +66,32 @@ pub const Merger = struct {
             const was_active = self.active.swap(false, .release);
             std.debug.assert(was_active);
         }
-        const revision = store.discoveryRevision() orelse return false;
-        if (self.next_group == self.group_count) {
-            if (!self.scan_more) {
-                if (self.scanned_revision == revision) return false;
-                self.round_revision = revision;
-            }
-            var cursor: records.ScanCursor = .{ .after = &self.after, .after_len = self.after_len };
-            store.table_lock.lockSharedUncancelable(store.io);
-            const scanned = store.overlays.scanKeys(&cursor, &self.scan_entries);
-            store.table_lock.unlockShared(store.io);
-            const result = try scanned;
-            store.discovery_scans.add(1);
-            std.debug.assert(result.count <= scan_batch);
-            self.after_len = if (result.more) cursor.after_len else 0;
-            self.scan_more = result.more;
-            self.group_count = 0;
-            self.next_group = 0;
-            var buckets: [scan_batch * 2]u8 = @splat(scan_batch);
-            for (self.scan_entries[0..result.count]) |entry| {
-                if (entry.key_len != 16) return error.Corrupt;
-                const key = try store.groupKey(entry.key[0..entry.key_len]);
-                var bucket = std.hash.Wyhash.hash(0, &key) & (buckets.len - 1);
-                for (0..buckets.len) |_| {
-                    const index = buckets[bucket];
-                    if (index == scan_batch) {
-                        self.groups[self.group_count] = key;
-                        buckets[bucket] = @intCast(self.group_count);
-                        self.group_count += 1;
-                        break;
-                    }
-                    if (std.mem.eql(u8, &self.groups[index], &key)) break;
-                    bucket = (bucket + 1) & (buckets.len - 1);
-                } else unreachable;
-            }
-        }
-        defer if (self.next_group == self.group_count and !self.scan_more) {
-            self.scanned_revision = self.round_revision;
-        };
-        const slot_index = claim: while (self.next_group < self.group_count) {
-            const key = self.groups[self.next_group];
+        const slot_index = claim: {
             store.mutex.lockUncancelable(store.io);
-            if (store.writing) {
-                store.mutex.unlock(store.io);
-                return false;
-            }
+            defer store.mutex.unlock(store.io);
+            if (store.writing) return false;
             for (self.slots) |*slot| if (slot.state == .ready and slot.invalidated) {
                 slot.state = .free;
             };
-            const duplicate = for (self.slots) |slot| {
-                if (slot.state != .free and std.mem.eql(u8, &slot.key, &key)) break true;
-            } else false;
-            if (duplicate) {
-                self.next_group += 1;
-                store.mutex.unlock(store.io);
-                continue;
-            }
-            const index = for (self.slots, 0..) |slot, index| {
+            const free = for (self.slots, 0..) |slot, index| {
                 if (slot.state == .free) break index;
-            } else {
-                store.mutex.unlock(store.io);
-                return false;
-            };
-            self.slots[index] = .{ .state = .preparing, .key = key };
-            self.next_group += 1;
-            store.mutex.unlock(store.io);
-            break :claim index;
-        } else return self.scan_more;
+            } else return false;
+            const due = for (store.layouts, 0..) |*layout, index| {
+                if (!layout.due) continue;
+                const entry = &store.bases.entries[index];
+                // Its load is gone, and its mark with it.
+                if (!entry.indexed or entry.generation != layout.generation) {
+                    layout.due = false;
+                    continue;
+                }
+                const taken = for (self.slots) |slot| {
+                    if (slot.state != .free and std.mem.eql(u8, &slot.key, &layout.key)) break true;
+                } else false;
+                if (!taken) break layout;
+            } else return false;
+            self.slots[free] = .{ .state = .preparing, .key = due.key };
+            break :claim free;
+        };
         const slot = &self.slots[slot_index];
         var ready = false;
         defer if (!ready) {
@@ -159,10 +107,11 @@ pub const Merger = struct {
         };
         var snapshot: Store.Snapshot = .{ .generations = self.generations[0..store.section_count] };
         try store.readSnapshot(self.requests[0..store.section_count], self.lengths[0..store.section_count], &snapshot);
+        // A write since it was claimed: it is claimed again, as it is still due.
         store.mutex.lockUncancelable(store.io);
         const invalidated = slot.invalidated;
         store.mutex.unlock(store.io);
-        if (invalidated) return self.next_group < self.group_count or self.scan_more;
+        if (invalidated) return true;
         const generation = self.generations[0];
         for (self.generations[0..store.section_count]) |value| if (value != generation) return error.Corrupt;
         if (generation == std.math.maxInt(u64)) return error.NoSpace;
@@ -176,16 +125,11 @@ pub const Merger = struct {
         }
         std.debug.assert(offset <= self.raw.len);
         const frame = self.frames[slot_index * self.stride ..][0..self.stride];
-        store.table_lock.lockSharedUncancelable(store.io);
-        const old_length = store.bases.backend.table.get(&slot.key, frame);
-        store.table_lock.unlockShared(store.io);
-        const previous = (try old_length) orelse if (generation == 0) 0 else return self.next_group < self.group_count or self.scan_more;
         const encoded = if (offset == store.header_bytes) frame[0..0] else try self.codec.encode(self.raw[0..offset], frame);
-        if (encoded.len >= previous + snapshot.overlay_bytes) return self.next_group < self.group_count or self.scan_more;
         store.mutex.lockUncancelable(store.io);
         defer store.mutex.unlock(store.io);
         std.debug.assert(slot.state == .preparing);
-        if (slot.invalidated) return self.next_group < self.group_count or self.scan_more;
+        if (slot.invalidated) return true;
         slot.length = encoded.len;
         slot.overlaid = snapshot.overlaid;
         slot.state = .ready;

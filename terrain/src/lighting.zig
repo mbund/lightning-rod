@@ -2010,7 +2010,6 @@ test "persisted lighting and generated eviction fit the worker stack without run
     thread.join();
     try actor.result;
     try std.testing.expectEqual(@as(u64, columns * maximum_sections), workspace.work.acquired_sections);
-    try std.testing.expect(restored.cache.backend.store.discovery_revision != 0);
     try std.testing.expectEqual(@as(u8, 15), workspace.engine.get(.sky, ((height - 17) * side + side / 2) * side + side / 2));
     try std.testing.expectEqual(@as(usize, 0), restored.borrowed_count);
     try std.testing.expectEqual(failing.fail_index, failing.alloc_index);
