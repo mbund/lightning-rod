@@ -135,28 +135,49 @@ pub const ToolActions = struct {
         return @intCast(registry.blocks[registry.block_state_to_block[any]].default_state);
     }
 
-    /// Every change, from one pass over the state names.
+    /// Every change, from the names of the blocks that have one: a block's name is matched once
+    /// and only the states of those it may change are looked at.
     fn build(self: *ToolActions) !void {
         const path = try defaultState("minecraft:dirt_path");
         const farmland = try defaultState("minecraft:farmland");
         const dirt = try defaultState("minecraft:dirt");
-        for (registry.block_state_names, 0..) |name, index| {
-            const from: u16 = @intCast(index);
-            const block, const properties = split(name);
-            for (strippable) |source| if (std.mem.eql(u8, block, source)) try self.alike(.axe, .strip, from, "stripped_", source, "", properties);
-            for (copper_families) |family| for (family, 0..) |stage, at| {
-                if (at > 0 and std.mem.eql(u8, block, stage)) try self.alike(.axe, .scrape, from, "", family[at - 1], "", properties);
-                if (block.len == "waxed_".len + stage.len and std.mem.startsWith(u8, block, "waxed_") and std.mem.eql(u8, block["waxed_".len..], stage)) try self.alike(.axe, .wax_off, from, "", stage, "", properties);
-            };
-            for (flattenable) |source| if (std.mem.eql(u8, block, source)) self.put(.shovel, from, .{ .kind = .flatten, .target = path });
-            // What registered a shovel puts it out goes out where it is lit.
-            if (self.deps.block_definitions.douseOf(from)) |douse| if (douse.shovel and std.mem.indexOf(u8, properties, "lit=true") != null) try self.replaced(.shovel, .douse, from, name, "lit=true", "lit=false");
-            if (std.mem.eql(u8, block, "grass_block") or std.mem.eql(u8, block, "dirt_path") or std.mem.eql(u8, block, "dirt")) self.put(.hoe, from, .{ .kind = .till, .target = farmland });
-            if (std.mem.eql(u8, block, "coarse_dirt")) self.put(.hoe, from, .{ .kind = .till, .target = dirt });
-            if (std.mem.eql(u8, block, "rooted_dirt")) self.put(.hoe, from, .{ .kind = .till_rooted, .target = dirt });
-            for (growing_heads) |source| if (std.mem.eql(u8, block, source)) try self.grown(from, name);
+        for (registry.blocks, 0..) |info, block_index| {
+            const shovel_douse = if (self.deps.block_definitions.douseOf(@intCast(info.default_state))) |douse| douse.shovel else false;
+            if (!shovel_douse and !changeable(split(registry.block_state_names[@intCast(info.default_state)])[0])) continue;
+            for (@as(usize, @intCast(info.min_state))..@as(usize, @intCast(info.max_state)) + 1) |index| {
+                assert(registry.block_state_to_block[index] == block_index);
+                const name = registry.block_state_names[index];
+                const from: u16 = @intCast(index);
+                const block, const properties = split(name);
+                for (strippable) |source| if (std.mem.eql(u8, block, source)) try self.alike(.axe, .strip, from, "stripped_", source, "", properties);
+                for (copper_families) |family| for (family, 0..) |stage, at| {
+                    if (at > 0 and std.mem.eql(u8, block, stage)) try self.alike(.axe, .scrape, from, "", family[at - 1], "", properties);
+                    if (waxed(block, stage)) try self.alike(.axe, .wax_off, from, "", stage, "", properties);
+                };
+                for (flattenable) |source| if (std.mem.eql(u8, block, source)) self.put(.shovel, from, .{ .kind = .flatten, .target = path });
+                // What registered a shovel puts it out goes out where it is lit.
+                if (self.deps.block_definitions.douseOf(from)) |douse| if (douse.shovel and std.mem.indexOf(u8, properties, "lit=true") != null) try self.replaced(.shovel, .douse, from, name, "lit=true", "lit=false");
+                if (std.mem.eql(u8, block, "grass_block") or std.mem.eql(u8, block, "dirt_path") or std.mem.eql(u8, block, "dirt")) self.put(.hoe, from, .{ .kind = .till, .target = farmland });
+                if (std.mem.eql(u8, block, "coarse_dirt")) self.put(.hoe, from, .{ .kind = .till, .target = dirt });
+                if (std.mem.eql(u8, block, "rooted_dirt")) self.put(.hoe, from, .{ .kind = .till_rooted, .target = dirt });
+                for (growing_heads) |source| if (std.mem.eql(u8, block, source)) try self.grown(from, name);
+            }
         }
         try self.changes.seal();
+    }
+
+    /// Whether a tool changes some state of a block by its name: the names `build` matches.
+    fn changeable(block: []const u8) bool {
+        for (strippable ++ flattenable ++ growing_heads ++ [_][]const u8{ "dirt_path", "coarse_dirt", "rooted_dirt" }) |name| if (std.mem.eql(u8, block, name)) return true;
+        for (copper_families) |family| for (family, 0..) |stage, at| {
+            if (at > 0 and std.mem.eql(u8, block, stage)) return true;
+            if (waxed(block, stage)) return true;
+        };
+        return false;
+    }
+
+    fn waxed(block: []const u8, stage: []const u8) bool {
+        return block.len == "waxed_".len + stage.len and std.mem.startsWith(u8, block, "waxed_") and std.mem.eql(u8, block["waxed_".len..], stage);
     }
 
     /// A change to another block keeping every property, as withPropertiesOf and the axis copy do.
