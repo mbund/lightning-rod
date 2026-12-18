@@ -506,7 +506,7 @@ pub const Keeper = struct {
         // What was written to the store directly so far is durable before the log counts on it.
         self.store.fresh = false;
         try self.settleNow();
-        self.syncs = try .init(self.io, self.store.io_mode, null);
+        self.syncs = try .init(self.io, self.store.io_mode, self.store.resources.simulated);
         self.stepped = stepped;
         self.stopping.store(false, .release);
         self.running.store(true, .release);
