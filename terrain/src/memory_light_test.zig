@@ -8,6 +8,7 @@ const records = @import("records");
 const storage = @import("storage");
 const worlds = @import("worlds");
 const Domains = @import("domains").domains.Domains;
+const none = @import("domains").domains.none;
 const Players = @import("players").players.Players;
 const WorldBlocks = @import("world_blocks").WorldBlocks;
 const lighting_module = @import("lighting.zig");
@@ -502,4 +503,36 @@ test "light read as a write of blocks begins is read again, not left waiting for
     } else return error.TestLightDidNotSettle;
     try testing.expect(writes > 0);
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "a delivery for a column whose light is on its way waits for it, and its frame is of its blocks" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    const allocator = fixture.arena.allocator();
+    var read = try chunks.Light.Workspace.init(allocator);
+    // No tile is prepared: the light of every column in memory is on its way, and stays so.
+    fixture.producing = false;
+    fixture.place(0, 0);
+    const key: memory_light.Key = .{ .world = 0, .x = 1, .z = -1 };
+    var asked: usize = 0;
+    for (0..16) |_| {
+        try fixture.tick();
+        const row = fixture.domains.simulation.find(.{ .world = key.world, .x = key.x, .z = key.z });
+        if (row == none) continue;
+        if (!fixture.domains.simulation.reachedRow(row, .readable)) continue;
+        try testing.expect(!fixture.memory().light.isLit(row));
+        // A delivery that found no frame is told it comes, never to solve the tile.
+        try testing.expectEqual(memory_light.Coming.coming, fixture.memory().askFrame(key));
+        asked += 1;
+    }
+    try testing.expect(asked > 8);
+    // Its light comes, and the frame is made from it, as it is when the delivery reads again.
+    fixture.producing = true;
+    fixture.handed_count = 0;
+    try fixture.settle();
+    var found = false;
+    for (fixture.handed[0..fixture.handed_count]) |column| found = found or (column.x == key.x and column.z == key.z);
+    try testing.expect(found);
+    try testing.expect(try fixture.expectHandedSolved(allocator, &read) > 0);
 }

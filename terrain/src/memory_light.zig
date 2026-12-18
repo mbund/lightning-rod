@@ -4,7 +4,9 @@
 //! it over. A column with no frame waits for its tile to be prepared, which comes before any view's.
 //!
 //! What an edit reaches that has no light yet is not patched: the columns around it are read again
-//! from frames made for their blocks as they are now.
+//! from frames made for their blocks as they are now. A delivery that finds no frame for a column
+//! whose light is on its way waits for that light, and the frame is made from it: its tile is not
+//! solved for the delivery.
 //!
 //! Frames go stale only by edits, and are made again from this light rather than solved: as a
 //! column and those beside it leave, or when a read finds none for a column still here.
@@ -1011,7 +1013,8 @@ pub const MemoryLight = struct {
     }
 
     /// Hands the light of the columns asked for that memory has, as it is now, for frames made at
-    /// once. What was answered a tick ago and not taken goes.
+    /// once. A column whose light is on its way stays asked until it comes. What was answered a tick
+    /// ago and not taken goes.
     fn answerRequests(self: *MemoryLight) bool {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
@@ -1019,9 +1022,10 @@ pub const MemoryLight = struct {
         var answered = false;
         for (self.requests[0..self.request_count]) |request| {
             if (request.answer != .asked) continue;
-            self.requests[kept] = .{ .key = request.key, .answer = self.answerFor(request.key) };
+            const reply = self.answerFor(request.key);
+            self.requests[kept] = .{ .key = request.key, .answer = reply };
             kept += 1;
-            answered = true;
+            answered = answered or reply != .asked;
         }
         self.request_count = kept;
         return answered;
@@ -1039,6 +1043,9 @@ pub const MemoryLight = struct {
         }
         const row = self.rowOf(key) orelse return .declined;
         if (!self.domains.simulation.reachedRow(row, .readable)) return .declined;
+        // Its light is on its way: the frame comes from it once it is here, not from a tile solved
+        // for the delivery, which an edit meanwhile would leave stale again.
+        if (!self.light.isLit(row) or self.relighting.isSet(row)) return .asked;
         const shape = self.handable(key, row) orelse return .declined;
         return if (self.store(key, row, shape, .{ .dirty = true, .ready = true })) .handed else .declined;
     }
