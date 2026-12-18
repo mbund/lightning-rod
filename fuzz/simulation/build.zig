@@ -58,7 +58,7 @@ pub fn build(b: *std.Build) void {
     program(b, b, "registry", b.path("src/no_explorer.zig"));
     suite(b);
     const step = b.step("test", "Run the tests of the server the fuzzer runs");
-    for ([_][]const u8{ "src/stop_test.zig", "src/corruption_test.zig" }) |file| {
+    for ([_][]const u8{ "src/stop_test.zig", "src/corruption_test.zig", "src/swarm_test.zig" }) |file| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(file),
             .target = target,

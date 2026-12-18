@@ -21,6 +21,9 @@ pub const SimulatedDisk = struct {
     /// Names created, renamed or removed and not synced go in the order they were made: none, all,
     /// or the first of them, as many as the crash's seed says.
     pub const Mode = enum { discard, persist, alternating, alternating_inverse, torn, torn_inverse, metadata_first, metadata_first_inverse };
+    /// What a counted operation does: writes, lengths set, syncs of a file or a directory, names
+    /// created, renamed or removed.
+    pub const Kind = enum { writes, lengths, syncs, names, directory_syncs };
     pub const Crash = struct { mode: Mode, seed: u64 = 0 };
 
     /// Holds the reads or writes at an offset of a file, on one thread, until released: for tests
@@ -334,6 +337,8 @@ pub const SimulatedDisk = struct {
     opens: [handles_max]Open = @splat(.{}),
     /// Counted operations so far: writes, lengths set, syncs, and names created, renamed or removed.
     operations: u64 = 0,
+    /// What the last counted operation was: a hook after it may care.
+    last: Kind = .writes,
     /// The operation from which on every one fails, as a kernel that died there.
     cut: u64 = std.math.maxInt(u64),
     failed: bool = false,
@@ -584,8 +589,9 @@ pub const SimulatedDisk = struct {
     }
 
     /// One more counted operation: false once the kernel died.
-    fn countOperation(self: *SimulatedDisk) bool {
+    fn countOperation(self: *SimulatedDisk, kind: Kind) bool {
         if (self.failed) return false;
+        self.last = kind;
         // Blocks keep the operation that wrote them in a table of u32.
         assert(self.operations < std.math.maxInt(u32));
         self.operations += 1;
@@ -693,7 +699,7 @@ pub const SimulatedDisk = struct {
     /// A new node named in a directory: none if the nodes or the changes are all taken.
     fn create(self: *SimulatedDisk, parent: u32, name: []const u8, kind: enum { file, directory }) error{ NoSpaceLeft, NameTooLong, InputOutput }!u32 {
         const text = try Text.of(name);
-        if (!self.countOperation()) return error.InputOutput;
+        if (!self.countOperation(.names)) return error.InputOutput;
         const index = for (self.nodes, 0..) |node, index| {
             if (node.kind == .free) break index;
         } else return error.NoSpaceLeft;
@@ -808,7 +814,7 @@ pub const SimulatedDisk = struct {
         self.lock();
         defer self.unlock();
         assert(self.openOf(handle) == at.node);
-        if (!self.countOperation()) return error.InputOutput;
+        if (!self.countOperation(if (self.nodes[at.node].kind == .directory) .directory_syncs else .syncs)) return error.InputOutput;
         self.syncNode(at);
         self.counted();
     }
@@ -1026,7 +1032,7 @@ pub const SimulatedDisk = struct {
                     if (options.exclusive) return error.PathAlreadyExists;
                     if (self.nodes[existing].kind != .file) return error.IsDir;
                     if (options.truncate and self.nodes[existing].working_len != 0) {
-                        if (!self.countOperation()) return error.Unexpected;
+                        if (!self.countOperation(.lengths)) return error.Unexpected;
                         self.setLength(existing, 0);
                         self.counted();
                     }
@@ -1142,7 +1148,7 @@ pub const SimulatedDisk = struct {
                 const node = self.lookup(from.parent, from.name) orelse return error.FileNotFound;
                 if (self.lookup(to.parent, to.name) == node) return;
                 const change: Change = .{ .kind = .rename, .from = from.parent, .from_text = try Text.of(from.name), .to = to.parent, .to_text = try Text.of(to.name) };
-                if (!self.countOperation()) return error.Unexpected;
+                if (!self.countOperation(.names)) return error.Unexpected;
                 if (self.changes_count == changes_max) return error.NoSpaceLeft;
                 self.names.apply(&change);
                 self.record(change);
@@ -1183,7 +1189,7 @@ pub const SimulatedDisk = struct {
                     if (piece.len != 0 and (at + 1 < data.len or splat != 0)) break piece;
                 } else &.{};
                 if (bytes.len == 0) return 0;
-                if (!self.countOperation()) return error.InputOutput;
+                if (!self.countOperation(.writes)) return error.InputOutput;
                 const length = if (self.short_writes) @min(bytes.len, 1021) else bytes.len;
                 const end = offset + length;
                 if (!self.room(index, end)) return error.NoSpaceLeft;
@@ -1235,7 +1241,7 @@ pub const SimulatedDisk = struct {
                 self.lock();
                 defer self.unlock();
                 const node = self.nodeOf(file.handle);
-                if (!self.countOperation()) return error.InputOutput;
+                if (!self.countOperation(if (self.nodes[node].kind == .directory) .directory_syncs else .syncs)) return error.InputOutput;
                 // A sync that waits covers everything written before it returns.
                 self.syncNode(.{ .node = node, .operation = self.operations, .length = self.nodes[node].working_len });
                 self.counted();
@@ -1247,7 +1253,7 @@ pub const SimulatedDisk = struct {
                 defer self.unlock();
                 const index = self.nodeOf(file.handle);
                 if (self.nodes[index].kind != .file) return error.NonResizable;
-                if (!self.countOperation()) return error.InputOutput;
+                if (!self.countOperation(.lengths)) return error.InputOutput;
                 if (!self.room(index, length)) return error.FileTooBig;
                 self.setLength(index, length);
                 self.counted();
@@ -1356,7 +1362,7 @@ pub const SimulatedDisk = struct {
     /// a kernel short of what it needs.
     fn removeLink(self: *SimulatedDisk, parent: u32, name: []const u8) error{ SystemResources, Unexpected }!void {
         const text = Text.of(name) catch unreachable;
-        if (!self.countOperation()) return error.Unexpected;
+        if (!self.countOperation(.names)) return error.Unexpected;
         if (self.changes_count == changes_max) return error.SystemResources;
         self.record(.{ .kind = .unlink, .from = parent, .from_text = text });
         self.names.remove(parent, name);

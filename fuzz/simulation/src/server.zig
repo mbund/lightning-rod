@@ -143,7 +143,16 @@ pub const Setup = struct {
     /// The simulated disk the server runs on, if any: what it submits completes on it as the
     /// disk's latency draws.
     simulated: ?*lightning_rod.storage.system.SimulatedDisk = null,
+    /// Pages the store caches, and the bytes of the keeper's ring.
+    cache_pages: usize = (lightning_rod.storage.Resources.Configuration{}).cache_pages,
+    ring_bytes: usize = (lightning_rod.records.Keeper.Configuration{}).ring_bytes,
+    /// Which of the keeper and maintenance take turns between a stepped server's ticks.
+    turns: Turns = .both,
 };
+
+/// Which of the threads beside the tick take turns between ticks. One left out still runs whenever
+/// it is waited on.
+pub const Turns = enum { both, keeper, maintenance };
 
 /// A server as the bench runs one: its store in a directory, its sessions, its simulation and the
 /// threads beside it. Opened again on the same directory after a crash, it restarts from the
@@ -155,6 +164,7 @@ pub const Server = struct {
     store: lightning_rod.storage.Store,
     /// The store's resources, on a simulated disk: they carry it to the store's batches.
     resources: ?*lightning_rod.storage.Resources = null,
+    turns: Turns = .both,
     /// What the store counts of what it writes, and the log that keeps rows between commits if there is one.
     store_metrics: lightning_rod.metrics.Registry,
     keeper: *lightning_rod.records.Keeper,
@@ -185,6 +195,7 @@ pub const Server = struct {
         self.memory = lightning_rod.Memory.init(allocator, io);
         errdefer self.memory.deinit();
         self.cached_files = .{ null, null };
+        self.turns = options.turns;
         self.sink = .{};
         self.generation = null;
         const backing = self.memory.allocator("tick-bench");
@@ -195,13 +206,13 @@ pub const Server = struct {
             store_options.maximum_wal_pages = budgets.maximum_wal_pages;
             store_options.checkpoint_bytes = budgets.checkpoint_bytes;
         }
-        self.resources = if (options.simulated) |disk| try lightning_rod.storage.Resources.init(backing, io, .{ .readers = store_options.readers, .io_mode = store_options.io_mode, .simulated = disk }) else null;
+        self.resources = if (options.simulated) |disk| try lightning_rod.storage.Resources.init(backing, io, .{ .readers = store_options.readers, .io_mode = store_options.io_mode, .simulated = disk, .cache_pages = options.cache_pages }) else null;
         errdefer if (self.resources) |resources| resources.deinit();
         store_options.resources = self.resources;
         self.store = try lightning_rod.storage.Store.init(backing, io, store_options);
         errdefer self.store.deinit();
         // Rows go through the log, committed every tick, as a server keeps them.
-        self.keeper = try lightning_rod.records.Keeper.open(backing, io, &self.store, .{ .metrics = &self.store_metrics, .audit = options.audit });
+        self.keeper = try lightning_rod.records.Keeper.open(backing, io, &self.store, .{ .metrics = &self.store_metrics, .audit = options.audit, .ring_bytes = options.ring_bytes });
         self.maintenance = .{ .store = &self.store };
         errdefer self.keeper.close();
         errdefer for (self.cached_files) |file| if (file) |open_file| open_file.close(io);
