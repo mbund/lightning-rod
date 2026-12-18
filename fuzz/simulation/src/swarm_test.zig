@@ -5,6 +5,7 @@ const std = @import("std");
 const fuzz = @import("simulation_fuzz");
 const Swarm = fuzz.swarm.Swarm;
 const storage = @import("lightning_rod").storage;
+const DeterministicIo = storage.system.DeterministicIo;
 
 test "every range of the draw holds what a run had before it drew, and its own bounds" {
     for (0..4096) |seed| {
@@ -36,4 +37,90 @@ test "the least simulation distance is the least whose entities tick the whole g
         if (all) least = distance;
     }
     try std.testing.expectEqual(@as(?i32, fuzz.swarm.least_simulation_distance), least);
+}
+
+/// A seed's runs with its draw changed to reach one bound: every check after it holds, and its
+/// seed line says it was reached.
+fn reachBound(mode: fuzz.harness.Mode, comptime change: fn (*Swarm) void) !void {
+    var prng: std.Random.DefaultPrng = .init(1);
+    var swarm: Swarm = .draw(prng.random(), bound_ticks);
+    swarm.entity_memory = null;
+    swarm.disk_full = null;
+    swarm.kernel_death = null;
+    change(&swarm);
+    const explorers = [_]fuzz.Explorer{fuzz.registry.create()};
+    var bytes: [16 * 1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&bytes);
+    const agreed = try fuzz.harness.runDrawn(std.heap.page_allocator, std.testing.io, .{ .mode = mode, .ticks = bound_ticks }, &explorers, 1, &swarm, &writer);
+    std.debug.print("{s}", .{writer.buffered()});
+    try std.testing.expect(agreed);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), " bound=none") == null);
+}
+
+/// Ticks of events a bound test runs: the bounds are armed early in them.
+const bound_ticks = 12;
+
+test "a disk that fills up stops the server cleanly, and its disk with room again holds the last durable commit" {
+    try reachBound(.crash, struct {
+        fn change(swarm: *Swarm) void {
+            swarm.disk_full = 2;
+        }
+    }.change);
+}
+
+test "a replay fills its disk where the straight run did and reaches the same bound at the same tick" {
+    try reachBound(.replay, struct {
+        fn change(swarm: *Swarm) void {
+            swarm.disk_full = 2;
+        }
+    }.change);
+}
+
+test "entities that use up their memory stop the server cleanly" {
+    try reachBound(.crash, struct {
+        fn change(swarm: *Swarm) void {
+            swarm.entity_memory = fuzz.swarm.entity_memory_min;
+        }
+    }.change);
+}
+
+test "a kernel that dies under the server fails it with an I/O error, and its disk holds what a power cut would" {
+    try reachBound(.power, struct {
+        fn change(swarm: *Swarm) void {
+            swarm.kernel_death = .{ .tick = 2, .share = 1 << 31 };
+        }
+    }.change);
+}
+
+/// Whether a server of the fuzzer's scene opens with `bytes` of entity memory past what players
+/// take.
+fn opensWith(bytes: usize) !bool {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 1 });
+    defer deterministic.deinit();
+    var prng: std.Random.DefaultPrng = .init(1);
+    var swarm: Swarm = .draw(prng.random(), bound_ticks);
+    swarm.entity_memory = bytes;
+    // The most of each distance the draw takes: open sizes nothing smaller by them.
+    swarm.view_distance = fuzz.swarm.view_distance_max;
+    swarm.simulation_distance = fuzz.swarm.simulation_distance_max;
+    var server: fuzz.Server = undefined;
+    server.open(std.heap.page_allocator, deterministic.io(), fuzz.harness.setup(deterministic.disk, &swarm), 1, .one_moving, fuzz.harness.world_path, .fresh, true) catch |err| switch (err) {
+        error.MemoryExhausted, error.EntitiesFull => return false,
+        else => return err,
+    };
+    _ = server.letGo();
+    return true;
+}
+
+test "the entity memory floor is the least a server opens with, so it runs out in a tick" {
+    const page_bytes = fuzz.entities.pool.page_bytes;
+    var low: usize = 0;
+    var high: usize = fuzz.swarm.entity_memory_max / page_bytes;
+    try std.testing.expect(try opensWith(high * page_bytes));
+    // The least page count that opens lies in (low, high].
+    while (high - low > 1) {
+        const middle = low + (high - low) / 2;
+        if (try opensWith(middle * page_bytes)) high = middle else low = middle;
+    }
+    try std.testing.expectEqual(high * page_bytes, fuzz.swarm.entity_memory_min);
 }

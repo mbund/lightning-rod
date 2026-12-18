@@ -90,6 +90,12 @@ pub const Tape = struct {
     stopped: ?[]?u64 = null,
     /// Cuts as it stopped that left the stop's commit.
     stops_held: usize = 0,
+    /// The bound that ended the run, if one did.
+    bound: ?Bound = null,
+
+    /// A bound reached: a clean stop where vanilla would have crashed. Armed at a tick, the disk's
+    /// limit or the kernel's death, or from the start, the entities' memory.
+    pub const Bound = struct { reason: anyerror, armed: u64, reached: u64 };
 
     pub fn deinit(self: *Tape) void {
         if (self.value) |value| self.allocator.free(value);
@@ -148,6 +154,15 @@ pub const Tape = struct {
         const hashes = try self.allocator.alloc(?u64, found.tables.len);
         for (hashes, found.tables) |*hash, audit| hash.* = if (audit.begun) audit.rows_hash else null;
         try self.rows.append(self.allocator, hashes);
+    }
+
+    /// The tick's rows, if the keeper has them, when a run ended in it: a bound or a failed disk
+    /// may have come after its commit.
+    pub fn keepRowsIfCommitted(self: *Tape, keeper: *Keeper, tick: u64) !void {
+        if (self.rows.items.len + 1 != tick) return;
+        var audits: [256]Keeper.Audit = undefined;
+        if (keeper.audited(&audits).tick < tick) return;
+        try self.keepRows(keeper, tick);
     }
 
     /// Where each table the keeper was handed rows for is, for a store opened again: those not kept yet.

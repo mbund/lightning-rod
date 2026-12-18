@@ -24,6 +24,9 @@ pub const view_distance_min = 2;
 pub const view_distance_max = 8;
 /// The entity substrate's default memory, before what players take.
 pub const entity_memory_max = 64 * 1024 * 1024;
+/// What a server takes of it to open, before what players take: with no more, the first tick that
+/// needs a page runs out. Held to the server by a test that opens it.
+pub const entity_memory_min = 17 * page_bytes;
 /// Each bound that ends a run comes in a seed in this many: three of them, each losing half a run
 /// on average, cost at most 3 / 8 / 2 of a campaign's ticks, under a quarter.
 pub const bound_one_in = 8;
@@ -67,7 +70,7 @@ pub const Swarm = struct {
             .checkpoint_bytes = logUniform(random, 4096, @as(u64, wal_pages) * storage.page_size / 2),
             .cache_pages = @intCast(logUniform(random, 1, 64)),
             .ring_bytes = @as(usize, 1024 * 1024) << random.uintAtMost(u3, 5),
-            .entity_memory = if (random.uintLessThan(u8, bound_one_in) == 0) logUniform(random, page_bytes, entity_memory_max) else null,
+            .entity_memory = if (random.uintLessThan(u8, bound_one_in) == 0) logUniform(random, entity_memory_min, entity_memory_max) else null,
             .view_distance = random.intRangeAtMost(i32, view_distance_min, view_distance_max),
             .simulation_distance = random.intRangeAtMost(i32, least_simulation_distance, simulation_distance_max),
             .disk_full = if (random.uintLessThan(u8, bound_one_in) == 0) random.uintLessThan(u64, ticks) else null,
@@ -91,10 +94,13 @@ pub const Swarm = struct {
 
     /// The draw, as the seed line ends with it.
     pub fn print(self: *const Swarm, writer: *std.Io.Writer) !void {
-        try writer.print(" swarm latency={d} turns={t} wal_pages={d} checkpoint={d} cache_pages={d} ring={d}MiB", .{ self.latency, self.turns, self.wal_pages, self.checkpoint_bytes, self.cache_pages, self.ring_bytes / (1024 * 1024) });
+        try writer.print(" swarm latency={d} turns={t}{s} wal_pages={d} checkpoint={d} cache_pages={d} ring={d}MiB", .{ self.latency, self.turns, if (self.short_writes) " short_writes" else "", self.wal_pages, self.checkpoint_bytes, self.cache_pages, self.ring_bytes / (1024 * 1024) });
+        if (self.entity_memory) |memory| try writer.print(" entities={d}", .{memory}) else try writer.writeAll(" entities=default");
         try writer.print(" view={d} simulation={d}", .{ self.view_distance, self.simulation_distance });
         try list(SimulatedDisk.Mode, writer, " modes=", self.modes);
         try list(SimulatedDisk.Kind, writer, " cuts=", self.cuts);
+        if (self.disk_full) |tick| try writer.print(" disk_full@{d}", .{tick}) else try writer.writeAll(" disk_full=none");
+        if (self.kernel_death) |death| try writer.print(" kernel@{d}", .{death.tick}) else try writer.writeAll(" kernel=none");
     }
 
     fn list(comptime E: type, writer: *std.Io.Writer, label: []const u8, set: std.EnumSet(E)) !void {

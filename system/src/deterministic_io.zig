@@ -24,6 +24,8 @@ pub const DeterministicIo = struct {
         /// Polls an operation submitted to a FileBatch on its disk waits at most, drawn from a
         /// stream of the seed's own: at 0 every one completes as it is submitted.
         latency: u8 = 0,
+        /// Each write its disk takes stops short, as a kernel may: callers loop for the rest.
+        short_writes: bool = false,
     };
 
     threaded: std.Io.Threaded,
@@ -58,6 +60,7 @@ pub const DeterministicIo = struct {
         const disk = options.disk orelse owned.?.disk();
         assert(options.latency <= SimulatedDisk.latency_max);
         disk.latency = options.latency;
+        if (options.short_writes) disk.short_writes = true;
         disk.latency_random = .init(options.seed ^ 0x1a7e_c0de);
         return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .disk = disk, .owned = owned, .start = options.start.nanoseconds };
     }

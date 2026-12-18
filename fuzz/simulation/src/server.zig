@@ -148,6 +148,8 @@ pub const Setup = struct {
     ring_bytes: usize = (lightning_rod.records.Keeper.Configuration{}).ring_bytes,
     /// Which of the keeper and maintenance take turns between a stepped server's ticks.
     turns: Turns = .both,
+    /// The entities' memory besides what players take, in place of the default.
+    entity_memory: ?usize = null,
 };
 
 /// Which of the threads beside the tick take turns between ticks. One left out still runs whenever
@@ -181,6 +183,10 @@ pub const Server = struct {
     terrain_next: usize = 0,
     /// The keeper's commits as the simulation closed: none follows until the keeper stops.
     closed_commits: ?u64 = null,
+    /// Where the store names a file it found damaged or the disk had no room for, if the scene
+    /// gave none of its own.
+    halted: lightning_rod.storage.Damage = .{},
+    damage: *lightning_rod.storage.Damage = undefined,
     handles: []sessions.Handle,
     buffers: [2][][64]u8,
     payloads: [2][][1][]const u8,
@@ -198,10 +204,12 @@ pub const Server = struct {
         self.turns = options.turns;
         self.sink = .{};
         self.generation = null;
+        self.halted = .{};
+        self.damage = options.damage orelse &self.halted;
         const backing = self.memory.allocator("tick-bench");
         self.backing = backing;
         self.store_metrics = try .init(backing, io, .{ .capacity = 64 });
-        var store_options: lightning_rod.storage.Store.Options = .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics, .damage = options.damage };
+        var store_options: lightning_rod.storage.Store.Options = .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics, .damage = self.damage };
         if (options.budgets) |budgets| {
             store_options.maximum_wal_pages = budgets.maximum_wal_pages;
             store_options.checkpoint_bytes = budgets.checkpoint_bytes;
@@ -232,7 +240,7 @@ pub const Server = struct {
                 lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
                 // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128.
                 lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = maximum * 441 * 6 * 1024, .blocks_of = game_data.registry.block_state_to_block }),
-                lightning_rod.plugin.configured(vanilla.Entities, vanilla.Entities.Configuration.forPlayers(maximum)),
+                lightning_rod.plugin.configured(vanilla.Entities, entityConfiguration(maximum, options.entity_memory)),
                 lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
                 lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),
                 lightning_rod.plugin.configured(vanilla.ItemTick, .{ .vanilla_sync = options.vanilla_item_sync }),
@@ -339,6 +347,42 @@ pub const Server = struct {
         self.maintenance.stop();
     }
 
+    /// What failed a step: once the disk was full, whatever error reached the caller came of it,
+    /// as the store and the keeper fail every call after their first failure.
+    pub fn failure(self: *const Server, result: anyerror!void) anyerror!void {
+        result catch |err| return if (self.damage.full) error.DiskFull else err;
+    }
+
+    /// Stops after a bound ended its run, as the embedded server does: terrain makes frames of the
+    /// light in memory, the stop's commit goes through the keeper, and the keeper settles it. A
+    /// full disk halts as damage does, writing nothing more: the server is let go as a crash would
+    /// leave it. So is one whose stop failed. Whether it stopped cleanly.
+    pub fn stopAtBound(self: *Server, reason: anyerror) bool {
+        if (reason == error.DiskFull) return self.letGo();
+        const clean = clean: {
+            if (streamed == &self.terrain) self.terrain.leave() catch break :clean false;
+            self.stopThreads(false);
+            self.simulation.close(deadline(self.io)) catch break :clean false;
+            self.keeper.stop();
+            self.keeper.check() catch break :clean false;
+            break :clean true;
+        };
+        if (!clean) return self.letGo();
+        self.maintenance.stop();
+        self.release();
+        return true;
+    }
+
+    /// Lets go of a server whose disk failed under it, as a crash would, whatever failed with it:
+    /// nothing more is written that could be. Not clean.
+    pub fn letGo(self: *Server) bool {
+        self.stopThreads(true);
+        if (self.simulation.state != .closed) self.simulation.abandon(deadline(self.io)) catch {};
+        self.maintenance.stop();
+        self.release();
+        return false;
+    }
+
     pub fn release(self: *Server) void {
         const releasing = if (starts) |timing| timing.now() else 0;
         defer if (starts) |timing| timing.releases.add(releasing, timing.now());
@@ -417,6 +461,10 @@ pub fn advance(simulation: *Simulation, service: *sessions.Service, handles: []c
 /// A tick, its inputs pushed: run live and recorded, or replayed from the record, then what it sent
 /// taken by its clients.
 pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []const sessions.Handle, mode: Mode, packets: *u64, recipients: *u64, tick_time: *u64) !void {
+    // A tick that failed took its input as one that ran did: the connections have it back.
+    errdefer for (handles) |handle| {
+        _ = service.releases[handle.index].swap(0, .acq_rel);
+    };
     // As a server does: a bound nearly reached stops it before the next tick.
     if (simulation.stopReason()) |reason| return reason;
     const tick_started = std.Io.Clock.now(.awake, simulation.io).nanoseconds;
@@ -454,4 +502,11 @@ pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []
         }
     }
     for (handles) |handle| _ = service.releases[handle.index].swap(0, .acq_rel);
+}
+
+/// Entities sized for the players, with their own memory in place of the default if given.
+fn entityConfiguration(players: usize, memory: ?usize) vanilla.Entities.Configuration {
+    var configuration = vanilla.Entities.Configuration.forPlayers(players);
+    if (memory) |bytes| configuration.memory = bytes + configuration.player_memory;
+    return configuration;
 }

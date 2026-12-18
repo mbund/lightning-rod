@@ -344,6 +344,8 @@ pub const SimulatedDisk = struct {
     failed: bool = false,
     /// Each write takes at most 1021 bytes of its first piece, for tests of the callers' loops.
     short_writes: bool = false,
+    /// Blocks its files may hold, below what the disks have room for: a disk that filled up.
+    limit: u64 = std.math.maxInt(u64),
     /// Polls an operation submitted to a FileBatch on it waits at most, each drawn from
     /// `latency_random`. None at all at 0.
     latency: u8 = 0,
@@ -570,12 +572,26 @@ pub const SimulatedDisk = struct {
         return blocks;
     }
 
+    /// The disk is full from now on: its files hold no more blocks than they hold now, until
+    /// `lift`. An image of it has the disks' room again, as a disk space was freed on.
+    pub fn fill(self: *SimulatedDisk) void {
+        self.lock();
+        defer self.unlock();
+        self.limit = self.footprint();
+    }
+
+    pub fn lift(self: *SimulatedDisk) void {
+        self.lock();
+        defer self.unlock();
+        self.limit = std.math.maxInt(u64);
+    }
+
     /// Whether a file may grow to `length`: the disk is not full.
     fn room(self: *const SimulatedDisk, index: u32, length: u64) bool {
         const node = &self.nodes[index];
         const now = @max(blocksOf(node.working_len), blocksOf(node.durable_len));
         const after = @max(blocksOf(length), blocksOf(node.durable_len));
-        return after <= now or self.footprint() - now + after <= self.disks.capacity_blocks;
+        return after <= now or self.footprint() - now + after <= @min(self.disks.capacity_blocks, self.limit);
     }
 
     // The filesystem's operations, as the std.Io vtable calls them.
