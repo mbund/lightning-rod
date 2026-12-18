@@ -542,7 +542,11 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
             break;
         }
         if (options.mode == .replay) continue;
-        try tape.keepRows(server.keeper, tick);
+        // Taking the tick's rows steps the keeper through its commit, which a full disk can fail.
+        if (try boundOf(server.failure(tape.keepRows(server.keeper, tick)))) |reason| {
+            tape.bound = .{ .reason = reason, .armed = armed, .reached = tick };
+            break;
+        }
         const hard = hardReason(server.simulation, &seen);
         const why: ?tape_module.Why = why: {
             if (tick == 1) break :why .first;

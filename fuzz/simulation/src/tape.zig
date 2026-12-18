@@ -147,7 +147,7 @@ pub const Tape = struct {
         var audits: [256]Keeper.Audit = undefined;
         var found = keeper.audited(&audits);
         while (found.tick < tick) {
-            if (!keeper.step(std.math.maxInt(usize))) return error.KeeperStalled;
+            if (!keeper.step(std.math.maxInt(usize))) return keeper.failure orelse error.KeeperStalled;
             found = keeper.audited(&audits);
         }
         assert(found.tick == tick);
