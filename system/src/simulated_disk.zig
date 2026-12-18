@@ -200,7 +200,8 @@ pub const SimulatedDisk = struct {
         }
     };
 
-    const Table = enum { working, durable, kept, dirty_list, pending_list };
+    /// `stamps` holds, of each block written since the last sync, the operation that first wrote it.
+    const Table = enum { working, durable, kept, dirty_list, pending_list, stamps };
     const table_count = std.enums.values(Table).len;
     const Mask = enum { dirty, pending };
     const mask_count = std.enums.values(Mask).len;
@@ -246,6 +247,8 @@ pub const SimulatedDisk = struct {
     /// its directories is synced. A link names `node` at `to`, an unlink removes `from`.
     const Change = struct {
         kind: enum { link, unlink, rename },
+        /// The operation that made it: a directory sync covers those made before it was submitted.
+        stamp: u64 = 0,
         from: u32 = root,
         from_text: Text = .{},
         to: u32 = root,
@@ -577,6 +580,8 @@ pub const SimulatedDisk = struct {
     /// One more counted operation: false once the kernel died.
     fn countOperation(self: *SimulatedDisk) bool {
         if (self.failed) return false;
+        // Blocks keep the operation that wrote them in a table of u32.
+        assert(self.operations < std.math.maxInt(u32));
         self.operations += 1;
         if (self.operations >= self.cut) {
             self.failed = true;
@@ -675,6 +680,7 @@ pub const SimulatedDisk = struct {
     fn record(self: *SimulatedDisk, change: Change) void {
         assert(self.changes_count < changes_max);
         self.changes[self.changes_count] = change;
+        self.changes[self.changes_count].stamp = self.operations;
         self.changes_count += 1;
     }
 
@@ -700,6 +706,7 @@ pub const SimulatedDisk = struct {
         const node = &self.nodes[index];
         const dirty = self.mask(index, .dirty);
         const list = self.table(index, .dirty_list);
+        const stamps = self.table(index, .stamps);
         var sector = begin / sector_bytes;
         const last = std.math.divCeil(u64, end, sector_bytes) catch unreachable;
         while (sector < last) : (sector += 1) {
@@ -707,6 +714,7 @@ pub const SimulatedDisk = struct {
             if (dirty[block] == 0) {
                 list[node.dirty_count] = block;
                 node.dirty_count += 1;
+                stamps[block] = @intCast(self.operations);
             }
             dirty[block] |= @as(u8, 1) << @intCast(sector % sectors_per_block);
         }
@@ -751,34 +759,114 @@ pub const SimulatedDisk = struct {
         node.working_len = length;
     }
 
-    fn syncNode(self: *SimulatedDisk, index: u32) void {
+    /// What a sync submitted now covers: the file or directory a handle names, the operations made
+    /// so far, and a file's length now.
+    pub const Stamp = struct { node: u32, operation: u64, length: u64 };
+
+    /// A sync submitted now, to complete later with `syncAsOf`.
+    pub fn stamp(self: *SimulatedDisk, handle: File.Handle) Stamp {
+        self.lock();
+        defer self.unlock();
+        const node = self.nodeOf(handle);
+        return .{ .node = node, .operation = self.operations, .length = self.nodes[node].working_len };
+    }
+
+    /// Whether a handle still names what it named when an operation on it was submitted: nothing
+    /// in flight outlives the handle it was given.
+    pub fn opensAs(self: *SimulatedDisk, handle: File.Handle, node: u32) bool {
+        self.lock();
+        defer self.unlock();
+        return self.openOf(handle) == node;
+    }
+
+    /// A sync submitted at `at` completes, counted now: what was written before it was submitted
+    /// is durable, and what was written since may be too, a block at a time, as a real one keeps.
+    pub fn syncAsOf(self: *SimulatedDisk, handle: File.Handle, at: Stamp) error{InputOutput}!void {
+        self.lock();
+        defer self.unlock();
+        assert(self.openOf(handle) == at.node);
+        if (!self.countOperation()) return error.InputOutput;
+        self.syncNode(at);
+        self.counted();
+    }
+
+    /// A file's blocks first written at or before the stamp are shared into its durable table,
+    /// with their bytes as they are now, and its durable length becomes its length at the stamp,
+    /// capped by its length now. The rest stays written and not durable. A directory's changes
+    /// made at or before the stamp are durable.
+    fn syncNode(self: *SimulatedDisk, at: Stamp) void {
         const disks = self.disks;
+        const index = at.node;
         const node = &self.nodes[index];
         switch (node.kind) {
             .free => unreachable,
             .file => {
+                const length = @min(at.length, node.working_len);
                 const old_blocks = blocksOf(node.durable_len);
-                const new_blocks = blocksOf(node.working_len);
+                const new_blocks = blocksOf(length);
+                const working_blocks = blocksOf(node.working_len);
                 const working = self.table(index, .working);
                 const durable = self.table(index, .durable);
-                for (durable[@min(new_blocks, old_blocks)..old_blocks]) |block| disks.unref(block);
-                if (new_blocks > old_blocks) @memset(durable[old_blocks..new_blocks], zero);
-                // Each written block shared into the durable table: no bytes move.
-                const dirty = self.mask(index, .dirty);
-                for (self.table(index, .dirty_list)[0..node.dirty_count]) |block| {
-                    dirty[block] = 0;
-                    if (block >= new_blocks or durable[block] == working[block]) continue;
-                    disks.ref(working[block]);
+                for (@min(new_blocks, old_blocks)..old_blocks) |block| {
+                    // A block a crash mixed is made before its durable side goes.
+                    self.compose(index, @intCast(block));
                     disks.unref(durable[block]);
-                    durable[block] = working[block];
                 }
-                node.dirty_count = 0;
-                node.durable_len = node.working_len;
+                if (new_blocks > old_blocks) @memset(durable[old_blocks..new_blocks], zero);
+                // Each block written by then shared into the durable table: no bytes move.
+                const dirty = self.mask(index, .dirty);
+                const list = self.table(index, .dirty_list);
+                const stamps = self.table(index, .stamps);
+                var kept: u32 = 0;
+                for (list[0..node.dirty_count]) |block| {
+                    const covered = stamps[block] <= at.operation;
+                    if (covered and block < new_blocks and durable[block] != working[block]) {
+                        disks.ref(working[block]);
+                        disks.unref(durable[block]);
+                        durable[block] = working[block];
+                    }
+                    // Bytes the file holds past the durable length are still only written.
+                    if (covered and (block < new_blocks or block >= working_blocks)) {
+                        dirty[block] = 0;
+                        continue;
+                    }
+                    list[kept] = block;
+                    kept += 1;
+                }
+                node.dirty_count = kept;
+                node.durable_len = length;
+                // The block the length ends in holds nothing past it, and what the file holds there
+                // is written and not durable.
+                const tail = length % block_bytes;
+                if (tail != 0) {
+                    const last = new_blocks - 1;
+                    self.compose(index, last);
+                    const block = durable[last];
+                    if (block != zero and !std.mem.allEqual(u8, disks.blocks[block][@intCast(tail)..], 0)) {
+                        const cut = disks.takeBlock();
+                        @memcpy(disks.blocks[cut][0..@intCast(tail)], disks.blocks[block][0..@intCast(tail)]);
+                        @memset(disks.blocks[cut][@intCast(tail)..], 0);
+                        disks.unref(block);
+                        durable[last] = cut;
+                    }
+                    if (length < node.working_len) {
+                        const start = @as(u64, last) * block_bytes;
+                        const end = @min(node.working_len, start + block_bytes);
+                        const listed = dirty[last] != 0;
+                        var sector = tail / sector_bytes;
+                        while (sector * sector_bytes < end - start) : (sector += 1) dirty[last] |= @as(u8, 1) << @intCast(sector);
+                        if (!listed) {
+                            list[node.dirty_count] = last;
+                            node.dirty_count += 1;
+                            stamps[last] = @intCast(at.operation);
+                        }
+                    }
+                }
             },
             .directory => {
                 var kept: u32 = 0;
                 for (self.changes[0..self.changes_count]) |*change| {
-                    if (change.touches(index)) {
+                    if (change.touches(index) and change.stamp <= at.operation) {
                         self.durable_names.apply(change);
                         continue;
                     }
@@ -809,7 +897,10 @@ pub const SimulatedDisk = struct {
                 var listed: usize = 0;
                 for (dirty) |bits| listed += @intFromBool(bits != 0);
                 assert(listed == node.dirty_count);
-                for (self.table(index, .dirty_list)[0..node.dirty_count]) |block| assert(dirty[block] != 0);
+                for (self.table(index, .dirty_list)[0..node.dirty_count]) |block| {
+                    assert(dirty[block] != 0);
+                    assert(self.table(index, .stamps)[block] <= self.operations);
+                }
                 listed = 0;
                 for (pending) |bits| listed += @intFromBool(bits != 0);
                 for (self.table(index, .pending_list)[0..node.pending_count]) |block| listed -= @intFromBool(pending[block] != 0);
@@ -1122,7 +1213,8 @@ pub const SimulatedDisk = struct {
                 defer self.unlock();
                 const node = self.nodeOf(file.handle);
                 if (!self.countOperation()) return error.InputOutput;
-                self.syncNode(node);
+                // A sync that waits covers everything written before it returns.
+                self.syncNode(.{ .node = node, .operation = self.operations, .length = self.nodes[node].working_len });
                 self.counted();
             }
 
@@ -1480,6 +1572,66 @@ test "a cut fails its operation and every one after it" {
     try testing.expectError(error.InputOutput, file.sync(io));
     try testing.expectError(error.InputOutput, file.writePositionalAll(io, "two", 0));
     try testing.expect(disk.failed);
+}
+
+test "a late sync keeps what was written before it was submitted, a block written since whole" {
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .disks_max = 2 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
+    var vtable: std.Io.VTable = undefined;
+    const io = testIo(disk, &vtable);
+    const file = try Dir.cwd().createFile(io, "f", .{ .read = true });
+    try root_file.sync(io);
+    try file.writePositionalAll(io, &@as([SimulatedDisk.block_bytes]u8, @splat(1)), 0);
+    const stamp = disk.stamp(file.handle);
+    // After it was submitted: a block of its own past its length, and the first block again.
+    try file.writePositionalAll(io, &@as([SimulatedDisk.block_bytes]u8, @splat(2)), SimulatedDisk.block_bytes);
+    try file.writePositionalAll(io, &@as([100]u8, @splat(3)), 0);
+    try disk.syncAsOf(file.handle, stamp);
+    try testing.expect(disk.opensAs(file.handle, stamp.node));
+    file.close(io);
+    try testing.expect(!disk.opensAs(file.handle, stamp.node));
+    disks.verify();
+    const kept = disk.image(.{ .mode = .discard });
+    defer kept.release();
+    var kept_vtable: std.Io.VTable = undefined;
+    const after = testIo(kept, &kept_vtable);
+    const opened = try Dir.cwd().openFile(after, "f", .{});
+    defer opened.close(after);
+    var bytes: [2 * SimulatedDisk.block_bytes]u8 = undefined;
+    // Its length when the sync was submitted, the block written before and since as it is now.
+    try testing.expectEqual(@as(usize, SimulatedDisk.block_bytes), try opened.readPositionalAll(after, &bytes, 0));
+    try testing.expectEqual(@as(u8, 3), bytes[99]);
+    try testing.expectEqual(@as(u8, 1), bytes[100]);
+}
+
+test "a late sync past which the file was cut and grown keeps nothing past its length" {
+    const disks = try SimulatedDisk.Disks.init(testing.allocator, .{ .disks_max = 3 });
+    defer disks.deinit();
+    const disk = disks.disk();
+    defer disk.release();
+    var vtable: std.Io.VTable = undefined;
+    const io = testIo(disk, &vtable);
+    const file = try Dir.cwd().createFile(io, "f", .{ .read = true });
+    defer file.close(io);
+    try root_file.sync(io);
+    try file.writePositionalAll(io, &@as([SimulatedDisk.block_bytes]u8, @splat(1)), 0);
+    try file.sync(io);
+    try file.setLength(io, 100);
+    const stamp = disk.stamp(file.handle);
+    try file.writePositionalAll(io, &@as([100]u8, @splat(2)), 1000);
+    try disk.syncAsOf(file.handle, stamp);
+    disks.verify();
+    // Durable to 100 bytes, what lies past them written and not durable: a crash keeping it all
+    // has the file as it is.
+    const discarded = disk.image(.{ .mode = .discard });
+    defer discarded.release();
+    try testing.expectEqual(@as(u64, 100), discarded.nodes[stamp.node].working_len);
+    disks.verify();
+    const persisted = disk.image(.{ .mode = .persist });
+    defer persisted.release();
+    try testing.expectEqual(@as(u64, 1100), persisted.nodes[stamp.node].working_len);
 }
 
 test "directories list their names in order while names are removed" {

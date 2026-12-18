@@ -27,7 +27,23 @@ const Node = struct {
     durable: [bytes_max]u8,
     durable_len: usize,
     dirty: std.bit_set.Static(bytes_max / sector_bytes),
+    /// Of each block with sectors written since the last sync, the operation that first wrote it.
+    stamps: [blocks_max]u64,
+
+    /// Whether a sync submitted at `operation` covers a block: written by then.
+    fn covered(self: *const Node, block: usize, operation: u64) bool {
+        return self.written(block) and self.stamps[block] <= operation;
+    }
+
+    fn written(self: *const Node, block: usize) bool {
+        for (block * sectors_per_block..(block + 1) * sectors_per_block) |sector| if (self.dirty.isSet(sector)) return true;
+        return false;
+    }
 };
+
+const block_bytes = SimulatedDisk.block_bytes;
+const sectors_per_block = block_bytes / sector_bytes;
+const blocks_max = bytes_max / block_bytes;
 
 /// Each name's file, by serial: the root's names, then those of the directory d.
 const Names = [2][3]?u32;
@@ -37,6 +53,8 @@ const Change = struct {
     from: Place,
     to: Place,
     serial: u32 = 0,
+    /// The operation that made it.
+    stamp: u64 = 0,
 
     fn touches(self: Change, directory: u1) bool {
         return switch (self.kind) {
@@ -68,6 +86,10 @@ const Reference = struct {
     changes_count: usize,
     /// Root is 0 and d is 1: files begin at 2, as the disk numbers what it creates.
     serial_next: u32,
+    /// The disk's count of operations after the last: what blocks and changes are stamped with.
+    operation: u64,
+    /// A file a sync in flight holds open: nothing frees it meanwhile.
+    held: ?u32,
 
     fn reset(self: *Reference) void {
         self.live = @splat(false);
@@ -75,6 +97,8 @@ const Reference = struct {
         self.durable = @splat(@splat(null));
         self.changes_count = 0;
         self.serial_next = 2;
+        self.operation = 0;
+        self.held = null;
     }
 
     fn node(self: *Reference, serial: u32) *Node {
@@ -88,6 +112,7 @@ const Reference = struct {
 
     fn record(self: *Reference, change: Change) void {
         self.changes[self.changes_count] = change;
+        self.changes[self.changes_count].stamp = self.operation;
         self.changes_count += 1;
     }
 
@@ -103,23 +128,27 @@ const Reference = struct {
         self.serial_next += 1;
     }
 
-    fn setLength(file: *Node, length: usize) void {
+    fn setLength(self: *const Reference, file: *Node, length: usize) void {
         const old = file.working_len;
         if (length == old) return;
-        markDirty(file, @min(old, length), @max(old, length));
+        self.markDirty(file, @min(old, length), @max(old, length));
         if (length > old) @memset(file.working[old..length], 0);
         file.working_len = length;
     }
 
-    fn write(file: *Node, offset: usize, bytes: []const u8) void {
+    fn write(self: *const Reference, file: *Node, offset: usize, bytes: []const u8) void {
         const end = offset + bytes.len;
-        if (end > file.working_len) setLength(file, end);
+        if (end > file.working_len) self.setLength(file, end);
         @memcpy(file.working[offset..end], bytes);
-        markDirty(file, offset, end);
+        self.markDirty(file, offset, end);
     }
 
-    fn markDirty(file: *Node, begin: usize, end: usize) void {
-        if (begin < end) file.dirty.setRangeValue(.{ .start = begin / sector_bytes, .end = (end + sector_bytes - 1) / sector_bytes }, true);
+    fn markDirty(self: *const Reference, file: *Node, begin: usize, end: usize) void {
+        if (begin >= end) return;
+        for (begin / block_bytes..(end - 1) / block_bytes + 1) |block| if (!file.written(block)) {
+            file.stamps[block] = self.operation;
+        };
+        file.dirty.setRangeValue(.{ .start = begin / sector_bytes, .end = (end + sector_bytes - 1) / sector_bytes }, true);
     }
 
     fn sync(file: *Node) void {
@@ -128,10 +157,34 @@ const Reference = struct {
         file.dirty = .empty;
     }
 
-    fn syncDirectory(self: *Reference, directory: u1) void {
+    /// A sync submitted at `operation`, when the file was `at_length` long, completes: each block
+    /// written by then durable as it is now, the durable length the length then, capped by the
+    /// length now, and what the file holds past it written and not durable.
+    fn syncAsOf(file: *Node, operation: u64, at_length: usize) void {
+        const length = @min(at_length, file.working_len);
+        var covered: [blocks_max]bool = undefined;
+        for (&covered, 0..) |*each, block| each.* = file.covered(block, operation);
+        for (file.durable[0..length], 0..) |*byte, at| {
+            byte.* = if (covered[at / block_bytes]) file.working[at] else if (at < file.durable_len) byte.* else 0;
+        }
+        file.durable_len = length;
+        const durable_blocks = std.math.divCeil(usize, length, block_bytes) catch unreachable;
+        const working_blocks = std.math.divCeil(usize, file.working_len, block_bytes) catch unreachable;
+        for (covered, 0..) |each, block| if (each and (block < durable_blocks or block >= working_blocks)) {
+            file.dirty.setRangeValue(.{ .start = block * sectors_per_block, .end = (block + 1) * sectors_per_block }, false);
+        };
+        if (length % block_bytes == 0 or length == file.working_len) return;
+        const last = durable_blocks - 1;
+        if (!file.written(last)) file.stamps[last] = operation;
+        const end = @min(file.working_len, (last + 1) * block_bytes);
+        file.dirty.setRangeValue(.{ .start = length / sector_bytes, .end = (end + sector_bytes - 1) / sector_bytes }, true);
+    }
+
+    /// A directory sync submitted at `operation` completes: the changes to it made by then.
+    fn syncDirectory(self: *Reference, directory: u1, operation: u64) void {
         var kept: usize = 0;
         for (self.changes[0..self.changes_count]) |change| {
-            if (change.touches(directory)) change.apply(&self.durable) else {
+            if (change.touches(directory) and change.stamp <= operation) change.apply(&self.durable) else {
                 self.changes[kept] = change;
                 kept += 1;
             }
@@ -139,10 +192,10 @@ const Reference = struct {
         self.changes_count = kept;
     }
 
-    /// Frees each file nothing names, durably or not, and no pending link will.
+    /// Frees each file nothing names, durably or not, no pending link will, and no sync holds.
     fn collect(self: *Reference) void {
         for (&self.nodes, &self.live) |*file, *live| {
-            if (!live.* or named(self.names, file.serial) or named(self.durable, file.serial)) continue;
+            if (!live.* or named(self.names, file.serial) or named(self.durable, file.serial) or self.held == file.serial) continue;
             for (self.changes[0..self.changes_count]) |change| {
                 if (change.kind == .link and change.serial == file.serial) break;
             } else live.* = false;
@@ -233,6 +286,16 @@ const DiskModel = struct {
     place: Place,
     checks: usize,
     data: [bytes_max]u8,
+    /// A sync submitted and not yet completed, on the subject it was submitted on.
+    late: ?Late,
+
+    const Late = struct {
+        subject: usize,
+        /// Open until the sync completes, for a file or d: the root needs none.
+        handle: ?File,
+        stamp: SimulatedDisk.Stamp,
+        of: union(enum) { file: u32, directory: u1 },
+    };
 
     fn driven(self: *DiskModel) model.Model {
         return .{ .name = "simulated disk", .context = self, .begin = begin, .step = step, .check = check, .end = end };
@@ -252,12 +315,14 @@ const DiskModel = struct {
         self.touched = 0;
         self.reads = .all;
         self.checks = 0;
+        self.late = null;
         try Dir.cwd().createDirPath(environment.io, "d");
         try root.sync(environment.io);
     }
 
     fn end(context: *anyopaque) void {
         const self = of(context);
+        if (self.late) |late| self.drop(late.subject);
         for (self.subjects[1..]) |subject| if (subject.disk) |disk| disk.release();
         testing.allocator.destroy(self.references);
     }
@@ -268,11 +333,21 @@ const DiskModel = struct {
         return @ptrCast(@alignCast(raw.?));
     }
 
-    const Operation = enum { create, write, set_length, sync, sync_directory, rename, delete, image, crash };
+    /// The sync in flight on a subject never happens: power was cut, or its disk let go.
+    fn drop(self: *DiskModel, subject: usize) void {
+        const late = self.late orelse return;
+        if (late.subject != subject) return;
+        if (late.handle) |handle| handle.close(self.subjects[subject].io);
+        self.references[subject].held = null;
+        self.late = null;
+    }
+
+    const Operation = enum { create, write, set_length, sync, sync_directory, rename, delete, image, crash, submit, complete };
 
     fn step(context: *anyopaque, source: *model.Source, note: *model.Note) !model.Outcome {
         const self = of(context);
-        const operation = source.pick(Operation, &.{ .create, .write, .write, .write, .set_length, .sync, .sync, .sync_directory, .rename, .delete, .image, .crash });
+        const operation = source.pick(Operation, &.{ .create, .write, .write, .write, .set_length, .sync, .sync, .sync_directory, .rename, .delete, .image, .crash, .submit, .submit, .complete, .complete });
+        if (operation == .complete) return self.complete(note);
         var live: [subjects]usize = undefined;
         var count: usize = 0;
         for (self.subjects, 0..) |subject, index| if (subject.disk != null) {
@@ -295,8 +370,9 @@ const DiskModel = struct {
                 const truncate = source.chance(30);
                 if (serial == null and (reference.liveCount() == files_max or reference.changes_count == changes_max)) return .done;
                 (try Dir.cwd().createFile(io, path, .{ .truncate = truncate })).close(io);
+                reference.operation = subject.disk.?.operations;
                 if (serial) |existing| {
-                    if (truncate) Reference.setLength(reference.node(existing), 0);
+                    if (truncate) reference.setLength(reference.node(existing), 0);
                 } else reference.create(place);
             },
             .write, .set_length, .sync => {
@@ -311,13 +387,15 @@ const DiskModel = struct {
                         for (self.data[0..length], 0..) |*byte, index| byte.* = @intCast(1 + (value + index) % 255);
                         note.print(" [{d}, {d})", .{ offset, offset + length });
                         try handle.writePositionalAll(io, self.data[0..length], offset);
-                        Reference.write(file, offset, self.data[0..length]);
+                        reference.operation = subject.disk.?.operations;
+                        reference.write(file, offset, self.data[0..length]);
                     },
                     .set_length => {
                         const length: usize = @intCast(source.below(bytes_max + 1));
                         note.print(" {d}", .{length});
                         try handle.setLength(io, length);
-                        Reference.setLength(file, length);
+                        reference.operation = subject.disk.?.operations;
+                        reference.setLength(file, length);
                     },
                     else => {
                         try handle.sync(io);
@@ -331,7 +409,8 @@ const DiskModel = struct {
                     defer directory.close(io);
                     try (File{ .handle = directory.handle, .flags = .{ .nonblocking = false } }).sync(io);
                 }
-                reference.syncDirectory(place.directory);
+                reference.operation = subject.disk.?.operations;
+                reference.syncDirectory(place.directory, reference.operation);
             },
             .rename => {
                 const to: Place = .{ .directory = @intCast(source.below(2)), .name = @intCast(source.below(3)) };
@@ -339,6 +418,7 @@ const DiskModel = struct {
                 self.reads = .all;
                 if (serial == null or reference.changes_count == changes_max) return .done;
                 try Dir.cwd().rename(path, Dir.cwd(), paths[to.directory][to.name], io);
+                reference.operation = subject.disk.?.operations;
                 if (std.meta.eql(place, to)) return .done;
                 const change: Change = .{ .kind = .rename, .from = place, .to = to };
                 change.apply(&reference.names);
@@ -347,14 +427,35 @@ const DiskModel = struct {
             .delete => {
                 if (serial == null or reference.changes_count == changes_max) return .done;
                 try Dir.cwd().deleteFile(io, path);
+                reference.operation = subject.disk.?.operations;
                 reference.names[place.directory][place.name] = null;
                 reference.record(.{ .kind = .unlink, .from = place, .to = place });
+            },
+            .submit => {
+                if (self.late != null) return .done;
+                const directory = source.chance(25);
+                var late: Late = .{ .subject = at, .handle = null, .stamp = undefined, .of = undefined };
+                if (directory) {
+                    late.of = .{ .directory = place.directory };
+                    if (place.directory == 1) {
+                        const opened = try Dir.cwd().openDir(io, "d", .{});
+                        late.handle = .{ .handle = opened.handle, .flags = .{ .nonblocking = false } };
+                    }
+                } else {
+                    late.of = .{ .file = serial orelse return .done };
+                    late.handle = try Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+                    reference.held = serial;
+                }
+                note.print(" {t}", .{late.of});
+                late.stamp = subject.disk.?.stamp((late.handle orelse root).handle);
+                self.late = late;
             },
             .image => {
                 const target = 1 + @as(usize, @intCast(source.below(subjects - 1)));
                 if (target == at) return .done;
                 const policy: SimulatedDisk.Crash = .{ .mode = source.pick(SimulatedDisk.Mode, std.enums.values(SimulatedDisk.Mode)), .seed = source.below(1 << 32) };
                 note.print(" into {d} {t}", .{ target, policy.mode });
+                self.drop(target);
                 if (self.subjects[target].disk) |old| old.release();
                 const into = &self.subjects[target];
                 into.disk = subject.disk.?.image(policy);
@@ -369,6 +470,7 @@ const DiskModel = struct {
             .crash => {
                 const policy: SimulatedDisk.Crash = .{ .mode = source.pick(SimulatedDisk.Mode, std.enums.values(SimulatedDisk.Mode)), .seed = source.below(1 << 32) };
                 note.print(" {t}", .{policy.mode});
+                self.drop(at);
                 subject.disk.?.crash(policy);
                 const before = &self.references[subjects];
                 before.* = reference.*;
@@ -376,7 +478,29 @@ const DiskModel = struct {
                 self.reads = if (source.chance(25)) .all else .none;
                 return .crashed;
             },
+            .complete => unreachable,
         }
+        reference.collect();
+        return .done;
+    }
+
+    /// The sync in flight completes, on the subject it was submitted on: what was written before it
+    /// was submitted is durable.
+    fn complete(self: *DiskModel, note: *model.Note) !model.Outcome {
+        const late = self.late orelse return .done;
+        self.late = null;
+        const subject = &self.subjects[late.subject];
+        const reference = &self.references[late.subject];
+        note.print("complete on {d} {t}", .{ late.subject, late.of });
+        self.touched = late.subject;
+        self.reads = .all;
+        try subject.disk.?.syncAsOf((late.handle orelse root).handle, late.stamp);
+        switch (late.of) {
+            .file => |serial| Reference.syncAsOf(reference.node(serial), late.stamp.operation, @intCast(late.stamp.length)),
+            .directory => |directory| reference.syncDirectory(directory, late.stamp.operation),
+        }
+        if (late.handle) |handle| handle.close(subject.io);
+        reference.held = null;
         reference.collect();
         return .done;
     }
