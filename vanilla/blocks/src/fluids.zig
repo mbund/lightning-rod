@@ -91,6 +91,8 @@ const Direction = enum(u3) {
 
 /// Direction.Type.HORIZONTAL, the order vanilla looks around a cell in.
 const horizontal = [_]Direction{ .north, .east, .south, .west };
+/// The farthest a fluid looks for a drop: WaterFluid's, and LavaFluid's where it is ultrawarm.
+const flow_distance_max = 4;
 /// The order an EnumMap of directions, as getSpread returns, flows in.
 const spread_order = [_]Direction{ .north, .south, .west, .east };
 /// FluidBlock.FLOW_DIRECTIONS, looked along backwards for water touching lava.
@@ -551,7 +553,7 @@ pub const Fluids = struct {
     }
 
     fn maxFlowDistance(self: *Fluids, world: u32, kind: Kind) u32 {
-        return if (kind == .water or self.isUltrawarm(world)) 4 else 2;
+        return if (kind == .water or self.isUltrawarm(world)) flow_distance_max else 2;
     }
 
     fn infinite(self: *const Fluids, kind: Kind) bool {
@@ -697,15 +699,16 @@ pub const Fluids = struct {
 
     /// FlowableFluid.getSpread: the sides that lead soonest to a drop, and what flows there.
     fn getSpread(self: *Fluids, world: u32, position: chunks.Position, state: u16, kind: Kind, spread: *[6]?Fluid) !void {
+        var cells: SpreadCells = .{ .fluids = self, .world = world, .center = position };
         var best: u32 = 1000;
         for (horizontal) |direction| {
             const at = offset(position, direction);
-            const neighbour = try self.get(world, at);
+            const neighbour = try cells.get(at);
             const fluid = tables.fluid[neighbour];
             if (!self.canFlowThrough(kind, state, direction, neighbour)) continue;
             const updated = try self.updatedState(world, at, neighbour, kind);
             if (!canFillWithFluid(neighbour, variant(updated))) continue;
-            const distance = if (try self.spreadCanFlowDownTo(world, at, neighbour, kind)) 0 else try self.minFlowDownDistance(world, at, 1, direction.opposite(), neighbour, kind);
+            const distance = if (try self.spreadCanFlowDownTo(&cells, at, neighbour, kind)) 0 else try self.minFlowDownDistance(&cells, at, 1, direction.opposite(), neighbour, kind);
             if (distance < best) spread.* = @splat(null);
             if (distance <= best) {
                 if (try self.canBeReplacedWith(world, at, fluid, updated.kind, direction)) spread[@backingInt(direction)] = updated;
@@ -714,22 +717,52 @@ pub const Fluids = struct {
         }
     }
 
-    fn spreadCanFlowDownTo(self: *Fluids, world: u32, position: chunks.Position, state: u16, kind: Kind) !bool {
-        return self.canFlowDownTo(kind, state, try self.get(world, offset(position, .down)));
+    /// The cells one getSpread reads, as FlowingFluid.SpreadContext keeps them: each read once
+    /// however many paths reach it. Nothing is written while it searches.
+    const SpreadCells = struct {
+        /// The search steps at most `flow_distance_max` cells from a side, and looks one past.
+        const reach = 1 + flow_distance_max;
+        const side = 2 * reach + 1;
+        const unread = std.math.maxInt(u16);
+        comptime {
+            assert(registry.block_state_names.len < unread);
+        }
+
+        fluids: *Fluids,
+        world: u32,
+        center: chunks.Position,
+        /// By cell: its state at the spreading cell's level, and below it.
+        states: [2][side * side]u16 = .{ @splat(unread), @splat(unread) },
+
+        fn get(cells: *SpreadCells, position: chunks.Position) !u16 {
+            const layer = cells.center.y - position.y;
+            const dx = position.x - cells.center.x;
+            const dz = position.z - cells.center.z;
+            assert(layer == 0 or layer == 1);
+            assert(@abs(dx) <= reach and @abs(dz) <= reach);
+            const index: usize = @intCast((dx + reach) * side + (dz + reach));
+            const state = &cells.states[@intCast(layer)][index];
+            if (state.* == unread) state.* = try cells.fluids.get(cells.world, position);
+            return state.*;
+        }
+    };
+
+    fn spreadCanFlowDownTo(self: *Fluids, cells: *SpreadCells, position: chunks.Position, state: u16, kind: Kind) !bool {
+        return self.canFlowDownTo(kind, state, try cells.get(offset(position, .down)));
     }
 
     /// FlowableFluid.getMinFlowDownDistance: how many cells from here a drop lies, searching no
     /// further than the fluid flows and never back the way it came.
-    fn minFlowDownDistance(self: *Fluids, world: u32, position: chunks.Position, distance: u32, from: Direction, state: u16, kind: Kind) !u32 {
+    fn minFlowDownDistance(self: *Fluids, cells: *SpreadCells, position: chunks.Position, distance: u32, from: Direction, state: u16, kind: Kind) !u32 {
         var best: u32 = 1000;
         for (horizontal) |direction| {
             if (direction == from) continue;
             const at = offset(position, direction);
-            const neighbour = try self.get(world, at);
+            const neighbour = try cells.get(at);
             if (!self.canFlowThrough(kind, state, direction, neighbour) or !canFillWithFluid(neighbour, .{ .kind = kind, .still = false })) continue;
-            if (try self.spreadCanFlowDownTo(world, at, neighbour, kind)) return distance;
-            if (distance >= self.maxFlowDistance(world, kind)) continue;
-            best = @min(best, try self.minFlowDownDistance(world, at, distance + 1, direction.opposite(), neighbour, kind));
+            if (try self.spreadCanFlowDownTo(cells, at, neighbour, kind)) return distance;
+            if (distance >= self.maxFlowDistance(cells.world, kind)) continue;
+            best = @min(best, try self.minFlowDownDistance(cells, at, distance + 1, direction.opposite(), neighbour, kind));
         }
         return best;
     }
