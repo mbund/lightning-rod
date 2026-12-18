@@ -1,6 +1,9 @@
 const std = @import("std");
 
-pub fn Data(comptime items: usize, comptime bytes: []const u8) type {
+/// The snapshot is a type declaring its `bytes`, so this type and its functions are named after it
+/// and not after every byte of the snapshot.
+pub fn Data(comptime items: usize, comptime Snapshot: type) type {
+    const bytes: []const u8 = Snapshot.bytes;
     std.debug.assert(bytes.len >= 16 + items * 4);
     std.debug.assert(std.mem.eql(u8, bytes[0..8], "LRFUEL02"));
     std.debug.assert(std.mem.readInt(u32, bytes[8..12], .big) == items);

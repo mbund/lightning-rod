@@ -337,7 +337,10 @@ const modifier_bytes = 2 + 2 + 2 + 1 + 8;
 /// and Block.fallOn or updateEntityMovementAfterFallOn.
 pub const Meetings = packed struct(u3) { inside: bool, step: bool, fall: bool };
 
-pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, comptime bytes: []const u8) type {
+/// The snapshot is a type declaring its `bytes`, so this type and its functions are named after it
+/// and not after every byte of the snapshot.
+pub fn Data(comptime expected_states: usize, comptime expected_blocks: usize, comptime Snapshot: type) type {
+    const bytes: []const u8 = Snapshot.bytes;
     const shape_count = std.mem.readInt(u32, bytes[12..16], .big);
     const box_count = std.mem.readInt(u32, bytes[16..20], .big);
     const shapes_offset = 20 + expected_states * 26;

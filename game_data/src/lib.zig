@@ -12,15 +12,24 @@ pub const snapshot = @import("snapshot.zig");
 pub const vanilla_pack = @embedFile("vanilla_pack");
 
 pub const lighting_data = @import("lighting.zig");
-pub const lighting = lighting_data.Data(registry.block_state_names.len, @embedFile("lighting_snapshot"));
+const LightingSnapshot = struct {
+    pub const bytes = @embedFile("lighting_snapshot");
+};
+pub const lighting = lighting_data.Data(registry.block_state_names.len, LightingSnapshot);
 pub const physics_data = @import("physics.zig");
-pub const physics = physics_data.Data(registry.block_state_names.len, registry.blocks.len, @embedFile("physics_snapshot"));
+const PhysicsSnapshot = struct {
+    pub const bytes = @embedFile("physics_snapshot");
+};
+pub const physics = physics_data.Data(registry.block_state_names.len, registry.blocks.len, PhysicsSnapshot);
 comptime {
     if (physics.item_count != registry.items.len) @compileError("the physics snapshot lists other items than the registry");
 }
 
 pub const fuel_data = @import("fuels.zig");
-pub const fuels = fuel_data.Data(registry.items.len, @embedFile("fuel_snapshot"));
+const FuelSnapshot = struct {
+    pub const bytes = @embedFile("fuel_snapshot");
+};
+pub const fuels = fuel_data.Data(registry.items.len, FuelSnapshot);
 
 fn testState(name: []const u8) u16 {
     return @intCast(registry.blockStateId(name) orelse @panic("no such block state"));

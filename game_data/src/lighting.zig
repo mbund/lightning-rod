@@ -1,7 +1,10 @@
 const std = @import("std");
 const lighting = @import("lighting");
 
-pub fn Data(comptime expected_states: usize, comptime bytes: []const u8) type {
+/// The snapshot is a type declaring its `bytes`, so this type and its functions are named after it
+/// and not after every byte of the snapshot.
+pub fn Data(comptime expected_states: usize, comptime Snapshot: type) type {
+    const bytes: []const u8 = Snapshot.bytes;
     return struct {
         pub fn init(allocator: std.mem.Allocator) !lighting.Registry {
             var reader = std.Io.Reader.fixed(bytes);
