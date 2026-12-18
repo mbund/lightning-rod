@@ -24,6 +24,13 @@ pub const Reaching = struct {
     function: *const fn (*anyopaque, Column) Reach,
 };
 
+/// Who hears that an entity starts or stops ticking: its column starting or stopping, or it moving
+/// into a column that does the other.
+pub const Turning = struct {
+    context: *anyopaque,
+    function: *const fn (*anyopaque, slot: u32) void,
+};
+
 pub const Places = struct {
     space: Space,
     order: Order,
@@ -31,6 +38,7 @@ pub const Places = struct {
     starting: pool_module.Array(space_module.Entry),
     /// How far columns are reached, every one simulated without.
     reaching: ?Reaching = null,
+    turning: ?Turning = null,
     /// While a column's entities come into memory: they join once all are there, in their order.
     arriving: bool = false,
     /// The kinds whose entities join and leave the tick order as their columns start and stop
@@ -56,6 +64,18 @@ pub const Places = struct {
         return self.reach(column) == .simulated;
     }
 
+    /// Whether the entity in a slot takes its turns, where it is now. One with no place does.
+    pub fn ticksSlot(self: *const Places, slot: u32) bool {
+        const entry = self.space.directory.entry(slot);
+        if (entry.space_column == directory_module.none) return true;
+        return self.ticks(self.space.data(entry.space_column).column);
+    }
+
+    fn turned(self: *const Places, slot: u32) void {
+        const turning = self.turning orelse return;
+        turning.function(turning.context, slot);
+    }
+
     /// A new entity, or one come into memory: placed, and in an ordered column it has a place from
     /// the next tick on.
     pub fn insert(self: *Places, entity: Id, world: u32, position: [3]f64, shape: Shape) !void {
@@ -77,7 +97,9 @@ pub const Places = struct {
         try self.space.move(slot, world, position);
         const to = space_module.columnOf(world, position);
         if (std.meta.eql(was, to)) return;
-        try self.settle(slot, self.reach(to));
+        const reached = self.reach(to);
+        if ((self.reach(was) == .simulated) != (reached == .simulated)) self.turned(slot);
+        try self.settle(slot, reached);
     }
 
     /// Gives an entity the place in the order that the reach of its column asks for.
@@ -145,11 +167,17 @@ pub const Places = struct {
         for (columns) |column| {
             if (self.space.indexOf(column) == null) continue;
             var walk = self.space.entries(column, self.following);
-            while (walk.next()) |entry| if (on) try self.order.resumeSlot(entry.slot) else self.order.pauseSlot(entry.slot);
+            while (walk.next()) |entry| {
+                if (on) try self.order.resumeSlot(entry.slot) else self.order.pauseSlot(entry.slot);
+                self.turned(entry.slot);
+            }
             // Kinds that keep their own turns see to them themselves: a still one of theirs takes
             // its next turn in full, which finds whether its column ticks.
             var own = self.space.entries(column, .{ .bits = self.following.bits.complement() });
-            while (own.next()) |entry| self.order.stirSlot(entry.slot);
+            while (own.next()) |entry| {
+                self.order.stirSlot(entry.slot);
+                self.turned(entry.slot);
+            }
         }
     }
 };

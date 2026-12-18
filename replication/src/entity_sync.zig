@@ -6,6 +6,11 @@
 //! move it. Clients that cannot be predicted are sent it as ServerEntity.sendChanges sends it.
 //! Clients that step it themselves are held to models of what they computed, and sent the
 //! cheapest correction only where one would look apart from it.
+//!
+//! What clients that step an entity have is exact wherever the server ticks it. Where it does not,
+//! as past the simulation distance, nothing of how it moves is sent, as vanilla sends nothing past
+//! the entity ticking range, and its clients step it on alone: what they have is not known, and when
+//! it ticks again every viewer is sent its exact state.
 
 const std = @import("std");
 const entities = @import("entities");
@@ -48,7 +53,8 @@ const assert = std.debug.assert;
 /// How a kind's clients move its entities between what they are sent.
 pub const Client = union(enum) {
     /// Clients step it themselves every tick, as an item or an arrow. It is sent only where a
-    /// class of them would look apart from it, as their models say.
+    /// class of them would look apart from it, as their models say, and only while the server
+    /// ticks it: once it ticks again after a pause, every viewer is sent its exact state.
     simulates: Simulation,
     /// What clients make of it cannot be worked out here: mobs (their AI), players (their input),
     /// orbs (they ease toward what they are sent and chase their client's view of the nearest
@@ -479,6 +485,9 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
             /// clients were stepping it against what they cannot know.
             corrected: u64 = 0,
             uncertain: bool = false,
+            /// Where clients step it: the server stopped ticking it while it moved, and its clients
+            /// stepped it on alone, so what they have is not known until it ticks again.
+            frozen: bool = false,
             data: Data = .{},
             /// What its viewers were last told it carries.
             passengers: Passengers = .{},
@@ -498,7 +507,7 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
         const Pending = struct { slot: u32, event: Event };
 
         pub const Configuration = EntitySyncs.Configuration;
-        pub const Dependencies = struct { players: *const Players, sessions: *sessions.Service, packets: *packets.Packets, pool: *entities.Pool, slots: usize, directory: *const entities.Directory };
+        pub const Dependencies = struct { players: *const Players, sessions: *sessions.Service, packets: *packets.Packets, pool: *entities.Pool, slots: usize, directory: *const entities.Directory, places: *const entities.Places };
 
         deps: Dependencies,
         /// Who has each entity, from when it starts: nothing is sent before.
@@ -601,8 +610,8 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
         pub fn register(allocator: std.mem.Allocator, syncs: *EntitySyncs, spec: Spec) !*Self {
             const self = try allocator.create(Self);
             const owned = syncs.deps.entities;
-            self.* = try .init(allocator, syncs.config, .{ .players = syncs.deps.players, .sessions = syncs.deps.sessions, .packets = syncs.deps.packets, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory }, spec);
-            try syncs.add(.{ .context = self, .order = spec.order, .start = startTurn, .tick = tickTurn });
+            self.* = try .init(allocator, syncs.config, .{ .players = syncs.deps.players, .sessions = syncs.deps.sessions, .packets = syncs.deps.packets, .pool = &owned.pool, .slots = owned.directory.capacity(), .directory = &owned.directory, .places = &owned.places }, spec);
+            try syncs.add(.{ .context = self, .order = spec.order, .start = startTurn, .tick = tickTurn, .turned = turnedTurn });
             return self;
         }
 
@@ -614,6 +623,20 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
         fn tickTurn(context: *anyopaque) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(context));
             return self.tick();
+        }
+
+        fn turnedTurn(context: *anyopaque, slot: u32) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            self.ticksTurned(slot);
+        }
+
+        /// An entity started or stopped ticking: one its clients step is visited, so it stops
+        /// sending or puts its viewers right. One it has no view of has nothing sent yet.
+        fn ticksTurned(self: *Self, slot: u32) void {
+            if (self.spec.client != .simulates or slot >= self.views.len) return;
+            const id = self.views.at(slot).id;
+            if (id == 0 or id != self.deps.directory.entry(slot).id) return;
+            self.visit.mark(slot);
         }
 
         /// Its entities' audiences are tracking's from here on: the trackers asked for so far
@@ -637,9 +660,6 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
             }
             if (self.tracker_count == self.trackers.len) return error.TooManyTrackers;
             const tracker = try self.tracking.register(tracked);
-            // Clients step every entity they have: one shown where the server does not tick it
-            // would move on a client and stand still here.
-            if (self.spec.client == .simulates and !self.tracking.ticksWhereShown(tracker, self.deps.players.config.simulation_distance)) return error.InvalidConfiguration;
             self.trackers[self.tracker_count] = tracker;
             self.tracker_count += 1;
         }
@@ -723,7 +743,8 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
             for (0..self.views.len) |at| {
                 const slot: u32 = @intCast(at);
                 if (self.views.at(slot).id == 0 or !self.tracking.known(slot).contains(moved.player)) continue;
-                if (self.views.at(slot).resting) continue;
+                // One resting or frozen is as its clients have it, or is put right as it ticks.
+                if (self.views.at(slot).resting or self.views.at(slot).frozen) continue;
                 self.behind(slot, self.set(alone), .whole, null);
             }
             std.log.debug("event=client_resync player={d} ticks={d}", .{ moved.player, moved.ticks });
@@ -875,9 +896,10 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
         fn visited(self: *Self, slot: u32, view: *View, resting: bool, joining: bool) !void {
             const visit = &self.visit;
             if (self.tracking.stale(slot).any()) visit.owe(slot) else visit.settle(slot);
-            // One no client has, or is being spawned for, has nothing to send on its interval, and
-            // one at rest nothing new: tracking's change, or its kind stirring it, brings it back.
-            if (resting or !(joining or self.tracking.known(slot).any())) {
+            // One no client has, or is being spawned for, has nothing to send on its interval, one
+            // at rest nothing new, and one frozen nothing at all: tracking's change, its kind
+            // stirring it, or its turns starting bring it back.
+            if (resting or view.frozen or !(joining or self.tracking.known(slot).any())) {
                 self.unschedule(slot);
                 return;
             }
@@ -1068,19 +1090,29 @@ pub fn Sync(comptime Data: type, comptime Kind: type) type {
 
         /// One its clients step: those of its classes that would look apart from it are put
         /// right, and every class is when the server alone changed it, when its clients were
-        /// stepping it against what they cannot know and no longer are, or when its backstop is
-        /// due; then its data, after what it changed. Kinds whose clients step them have no head
-        /// of their own.
+        /// stepping it against what they cannot know and no longer are, when it ticks again after
+        /// it was frozen, or when its backstop is due; then its data, after what it changed. Where
+        /// the server does not tick it, nothing of how it moves goes. Kinds whose clients step
+        /// them have no head of their own.
         fn sendSimulated(self: *Self, slot: u32, subject: Subject, body: *?Body, view: *View, now: Data, changes: DataChanges, known: bit_sets.Set) !void {
             const taken: Models.Owed = if (self.models) |*models| models.takeOwed(slot) else .{};
-            var owed = taken.classes;
-            const settled = view.uncertain and !subject.uncertain;
-            view.uncertain = subject.uncertain;
-            if (subject.uncertain) self.unsure.?.insert(slot) else self.unsure.?.remove(slot);
-            const due = !subject.resting and self.tick_count -% view.corrected >= backstop_ticks;
-            const forced = taken.forced or subject.impulse or subject.hurt_marked or settled or due;
-            if (forced) owed = self.allClasses();
-            if (owed != 0) try self.correct(slot, view.id, known, self.bodyOf(slot, body), owed, forced, view);
+            if (!self.deps.places.ticksSlot(slot)) {
+                // Its clients step one that moves on alone: they are put right once it ticks.
+                view.frozen = view.frozen or !subject.resting;
+                view.uncertain = false;
+                self.unsure.?.remove(slot);
+            } else {
+                const resumed = view.frozen;
+                view.frozen = false;
+                var owed = taken.classes;
+                const settled = view.uncertain and !subject.uncertain;
+                view.uncertain = subject.uncertain;
+                if (subject.uncertain) self.unsure.?.insert(slot) else self.unsure.?.remove(slot);
+                const due = !subject.resting and self.tick_count -% view.corrected >= backstop_ticks;
+                const forced = taken.forced or subject.impulse or subject.hurt_marked or settled or resumed or due;
+                if (forced) owed = self.allClasses();
+                if (owed != 0) try self.correct(slot, view.id, known, self.bodyOf(slot, body), owed, forced, view);
+            }
             if (changes.any()) {
                 try self.queue(slot, known, .{ .metadata = .{ .id = entities.Entities.networkOfSlot(slot), .data = now, .changes = changes } });
                 view.data = now;
@@ -1984,6 +2016,8 @@ pub const EntitySyncs = struct {
         tick: *const fn (context: *anyopaque) anyerror!void,
         /// Told who tracks entities, before the first tick.
         start: ?*const fn (context: *anyopaque, tracking: *Tracking) anyerror!void = null,
+        /// Told an entity started or stopped ticking, as its column did or it moved.
+        turned: ?*const fn (context: *anyopaque, slot: u32) void = null,
     };
     const max_turns = 16;
 
@@ -1997,6 +2031,7 @@ pub const EntitySyncs = struct {
         if (config.events == 0) return error.InvalidEventCapacity;
         const self = try allocator.create(EntitySyncs);
         self.* = .{ .config = config, .deps = deps };
+        deps.entities.places.turning = .{ .context = self, .function = turned };
         return self;
     }
 
@@ -2024,6 +2059,11 @@ pub const EntitySyncs = struct {
 
     fn tick(self: *EntitySyncs) !void {
         for (self.all()) |turn| try turn.tick(turn.context);
+    }
+
+    fn turned(context: *anyopaque, slot: u32) void {
+        const self: *EntitySyncs = @ptrCast(@alignCast(context));
+        for (self.all()) |turn| if (turn.turned) |told| told(turn.context, slot);
     }
 };
 
