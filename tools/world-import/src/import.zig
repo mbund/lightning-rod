@@ -210,7 +210,7 @@ pub const Import = struct {
         while (self.store.end != 64 or self.store.phase != .idle) {
             _ = try self.store.pollMaintenance(.{ .index_entries = lightning_rod.storage.batch_size, .pages = lightning_rod.storage.batch_size });
             if (self.store.maintenance_io.active) try self.store.maintenance_io.drain();
-            if (self.store.filesystem.pending) try self.store.filesystem.wait(null);
+            if (self.store.wal_sync.active) try self.store.wal_sync.drain();
         }
     }
 

@@ -23,9 +23,7 @@ pub const Io = if (builtin.os.tag == .linux) LinuxIo else StandardIo;
 const LinuxIo = struct {
     io: std.Io,
     ring: ?Ring,
-    pending: bool = false,
     writeback_pending: bool = false,
-    sync_complete: bool = false,
     failed: bool = false,
 
     pub fn init(io: std.Io, mode: Mode) format.Error!LinuxIo {
@@ -201,23 +199,9 @@ const LinuxIo = struct {
         };
     }
 
-    pub fn startSync(self: *LinuxIo, file: std.Io.File) format.Error!void {
-        std.debug.assert(!self.pending);
-        if (self.failed) return error.IoFailure;
-        self.sync_complete = false;
-        if (self.ring) |*ring| {
-            const sync = ring.fsync(std.math.maxInt(u64), file.handle, 0) catch unreachable;
-            sync.flags |= std.os.linux.IOSQE_ASYNC;
-            self.pending = true;
-            try self.submit(0);
-        } else {
-            file.sync(self.io) catch return error.IoFailure;
-            self.sync_complete = true;
-        }
-    }
-
+    /// Writeback hints that completed, taken.
     pub fn poll(self: *LinuxIo) format.Error!void {
-        while (self.pending or self.writeback_pending) {
+        while (self.writeback_pending) {
             if (try self.completion(0)) |entry| {
                 const handled = self.background(entry);
                 std.debug.assert(handled);
@@ -226,38 +210,7 @@ const LinuxIo = struct {
         if (self.failed) return error.IoFailure;
     }
 
-    pub fn wait(self: *LinuxIo, deadline: ?std.Io.Clock.Timestamp) format.Error!void {
-        while (self.pending) {
-            if (deadline) |until| {
-                const remaining = until.raw.nanoseconds - std.Io.Clock.now(until.clock, self.io).nanoseconds;
-                if (remaining <= 0) return error.Timeout;
-                var descriptors = [_]std.posix.pollfd{.{ .fd = self.ring.?.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                const timeout: std.posix.timespec = .{ .sec = @intCast(@divTrunc(remaining, std.time.ns_per_s)), .nsec = @intCast(@mod(remaining, std.time.ns_per_s)) };
-                _ = std.posix.ppoll(&descriptors, &timeout, null) catch |err| switch (err) {
-                    error.SignalInterrupt => continue,
-                    else => return error.IoFailure,
-                };
-                try self.poll();
-            } else try self.receive(true);
-        }
-        if (self.failed) return error.IoFailure;
-    }
-
-    fn receive(self: *LinuxIo, blocking: bool) format.Error!void {
-        if (try self.completion(@intFromBool(blocking))) |entry| {
-            const handled = self.background(entry);
-            std.debug.assert(handled);
-        }
-    }
-
     fn background(self: *LinuxIo, entry: std.os.linux.io_uring_cqe) bool {
-        if (entry.user_data == std.math.maxInt(u64)) {
-            std.debug.assert(self.pending);
-            self.pending = false;
-            self.sync_complete = entry.res >= 0;
-            if (entry.res < 0) self.failed = true;
-            return true;
-        }
         if (entry.user_data == std.math.maxInt(u64) - 1) {
             std.debug.assert(self.writeback_pending);
             self.writeback_pending = false;
@@ -302,8 +255,6 @@ const StandardIo = struct {
     pub const Write = IoWrite;
 
     io: std.Io,
-    pending: bool = false,
-    sync_complete: bool = false,
     failed: bool = false,
 
     pub fn init(io: std.Io, mode: Mode) format.Error!StandardIo {
@@ -329,21 +280,8 @@ const StandardIo = struct {
         if (writes.len > maximum_batch) return error.InvalidArgument;
         for (writes) |request| try self.write(request.file, request.bytes, request.offset);
     }
-    pub fn startSync(self: *StandardIo, file: std.Io.File) format.Error!void {
-        if (self.failed) return error.IoFailure;
-        self.sync_complete = false;
-        file.sync(self.io) catch {
-            self.failed = true;
-            return error.IoFailure;
-        };
-        self.sync_complete = true;
-    }
     pub fn poll(self: *StandardIo) format.Error!void {
         if (self.failed) return error.IoFailure;
-    }
-    pub fn wait(self: *StandardIo, _: ?std.Io.Clock.Timestamp) format.Error!void {
-        std.debug.assert(!self.pending);
-        try self.poll();
     }
 };
 

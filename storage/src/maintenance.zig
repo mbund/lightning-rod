@@ -31,8 +31,8 @@ pub const Maintenance = struct {
         }
         try self.store.maintenance_io.ring.?.register_eventfd(self.wake);
         errdefer self.store.maintenance_io.ring.?.unregister_eventfd() catch unreachable;
-        try self.store.filesystem.ring.?.register_eventfd(self.wake);
-        errdefer self.store.filesystem.ring.?.unregister_eventfd() catch unreachable;
+        try self.store.wal_sync.ring.?.register_eventfd(self.wake);
+        errdefer self.store.wal_sync.ring.?.unregister_eventfd() catch unreachable;
         const previous = self.store.resources.background.cmpxchgStrong(null, self, .acq_rel, .acquire);
         if (previous != null) return error.MaintenanceAlreadyStarted;
         errdefer self.store.resources.background.store(null, .release);
@@ -110,7 +110,7 @@ pub const Maintenance = struct {
         self.notify();
         thread.join();
         self.store.maintenance_io.ring.?.unregister_eventfd() catch unreachable;
-        self.store.filesystem.ring.?.unregister_eventfd() catch unreachable;
+        self.store.wal_sync.ring.?.unregister_eventfd() catch unreachable;
         _ = std.os.linux.close(self.wake);
         self.thread = null;
         self.wake = -1;

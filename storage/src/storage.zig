@@ -276,7 +276,14 @@ pub const Scope = struct {
 
 pub const Resources = struct {
     const CacheKey = struct { token: u64, id: u64 };
-    pub const Configuration = struct { cache_pages: usize = 64, readers: usize = 2, io_mode: backend.Mode = .uring };
+    pub const Configuration = struct {
+        cache_pages: usize = 64,
+        readers: usize = 2,
+        io_mode: backend.Mode = .uring,
+        /// The disk under a simulation: the stores' asynchronous I/O completes on it as its latency
+        /// draws. None for a real one.
+        simulated: ?*system.SimulatedDisk = null,
+    };
     const Reader = struct {
         filesystem: backend.Io,
         controlled: backend.Io,
@@ -310,6 +317,8 @@ pub const Resources = struct {
     readers: []Reader,
     readers_available: std.Io.Condition = .init,
     io_mode: backend.Mode,
+    /// The disk under a simulation, if any, which every store's batches complete on.
+    simulated: ?*system.SimulatedDisk,
     frames: []align(64) format.Frame,
     buffers_mutex: std.Io.Mutex = .init,
     buffer_owner: u64 = 0,
@@ -356,7 +365,7 @@ pub const Resources = struct {
             reader.used = false;
             initialized += 1;
         }
-        self.* = .{ .allocator = allocator, .io = io, .buffers = buffers, .maintenance = maintenance, .cache = cache, .cache_index = cache_index, .oldest = 0, .newest = cache.len - 1, .frames = frames, .readers = readers, .io_mode = config.io_mode };
+        self.* = .{ .allocator = allocator, .io = io, .buffers = buffers, .maintenance = maintenance, .cache = cache, .cache_index = cache_index, .oldest = 0, .newest = cache.len - 1, .frames = frames, .readers = readers, .io_mode = config.io_mode, .simulated = config.simulated };
         return self;
     }
 
@@ -440,7 +449,6 @@ pub const Resources = struct {
         while (true) {
             for (self.readers) |*reader| if (!reader.used) {
                 reader.used = true;
-                assert(!reader.filesystem.pending and !reader.controlled.pending);
                 reader.filesystem.failed = false;
                 reader.controlled.failed = false;
                 return reader;
@@ -868,6 +876,8 @@ pub const Store = struct {
     retired_reads: usize = 0,
     reads_released: std.Io.Event = .unset,
     maintenance_io: system.FileBatch,
+    /// The WAL's fsync, on a ring of its own: maintenance is woken by both.
+    wal_sync: system.FileBatch,
     maintenance_at: usize = 0,
     wal_epoch: u64 = 0,
     verify_mutation: u64 = 0,
@@ -1103,8 +1113,11 @@ pub const Store = struct {
         buffers_started.end();
         var filesystem = try backend.Io.init(io, options.io_mode);
         errdefer filesystem.deinit();
-        var maintenance_io = try system.FileBatch.init(io, if (disposable) .standard else options.io_mode, null);
+        const batch_mode: system.FileBatch.Mode = if (disposable) .standard else options.io_mode;
+        var maintenance_io = try system.FileBatch.init(io, batch_mode, resources.simulated);
         errdefer maintenance_io.deinit();
+        var wal_sync = try system.FileBatch.init(io, batch_mode, resources.simulated);
+        errdefer wal_sync.deinit();
         const index_started = index_timer.start();
         const index_cpu_started = index_cpu.start();
         var locations = try wal_index.Index.init(allocator, options.maximum_wal_pages);
@@ -1113,7 +1126,7 @@ pub const Store = struct {
         const replacement_checksums = std.mem.bytesAsSlice([8]u8, workspace[checkpoint_length + checksum_length ..][0..checksum_length]);
         index_cpu_started.end();
         index_started.end();
-        self.* = .{ .disposable = disposable, .allocator = allocator, .resources = resources, .owns_resources = options.resources == null, .cache_token = cache_token, .opened = openings.fetchAdd(1, .monotonic), .io = io, .filesystem = filesystem, .io_mode = options.io_mode, .maintenance_io = maintenance_io, .directory = directory, .database = database, .wal = wal, .name = name, .wal_name = wal_name, .temporary_name = temporary_name, .limits = .{ .maximum_wal_pages = options.maximum_wal_pages, .maximum_pages = options.maximum_pages, .checkpoint_bytes = options.checkpoint_bytes }, .maintenance_work = options.maintenance_work, .metadata = metadata, .saved = metadata, .locations = locations, .checksums = checksums, .replacement_checksums = replacement_checksums, .dirty = dirty, .checkpoint_pages = checkpoint_pages, .workspace = workspace, .cache = resources.cache, .buffers = resources.buffers, .maintenance_buffers = resources.maintenance, .sync_wait = sync_wait, .sync_wait_cpu = sync_wait_cpu, .damage = options.damage };
+        self.* = .{ .disposable = disposable, .allocator = allocator, .resources = resources, .owns_resources = options.resources == null, .cache_token = cache_token, .opened = openings.fetchAdd(1, .monotonic), .io = io, .filesystem = filesystem, .io_mode = options.io_mode, .maintenance_io = maintenance_io, .wal_sync = wal_sync, .directory = directory, .database = database, .wal = wal, .name = name, .wal_name = wal_name, .temporary_name = temporary_name, .limits = .{ .maximum_wal_pages = options.maximum_wal_pages, .maximum_pages = options.maximum_pages, .checkpoint_bytes = options.checkpoint_bytes }, .maintenance_work = options.maintenance_work, .metadata = metadata, .saved = metadata, .locations = locations, .checksums = checksums, .replacement_checksums = replacement_checksums, .dirty = dirty, .checkpoint_pages = checkpoint_pages, .workspace = workspace, .cache = resources.cache, .buffers = resources.buffers, .maintenance_buffers = resources.maintenance, .sync_wait = sync_wait, .sync_wait_cpu = sync_wait_cpu, .damage = options.damage };
         self.commit_metrics = try CommitMetrics.init(options.metrics);
         const recovery_started = recovery_timer.start();
         while (resources.maintenance_owner.load(.acquire) != 0) resources.maintenance_available.waitUncancelable(io, &resources.mutex);
@@ -1335,10 +1348,11 @@ pub const Store = struct {
     }
 
     pub fn bindIo(self: *Store, io: std.Io) void {
-        assert(!self.filesystem.pending and !self.maintenance_io.active and self.inflight_reads == 0);
+        assert(!self.wal_sync.active and !self.maintenance_io.active and self.inflight_reads == 0);
         self.io = io;
         self.filesystem.io = io;
         self.maintenance_io.io = io;
+        self.wal_sync.io = io;
     }
 
     fn fail(self: *Store) void {
@@ -2195,20 +2209,21 @@ pub const Store = struct {
         defer operation.end();
         errdefer self.failed = true;
         try self.filesystem.poll();
-        if (self.syncing == .wal and self.filesystem.sync_complete and !self.rotation_pending) {
+        if (self.wal_sync.active) _ = try self.wal_sync.poll();
+        if (self.syncing == .wal and !self.wal_sync.active and !self.rotation_pending) {
             self.durable_sequence = self.syncing_sequence;
             self.durable_tick = self.syncing_tick;
             self.published_durable.store(self.durable_tick, .release);
             self.syncing = .none;
-            self.filesystem.sync_complete = false;
         }
         if (self.syncing == .none and self.requested_sequence > self.durable_sequence) {
             self.syncing_sequence = self.saved.sequence;
             self.syncing_tick = self.saved.tick;
             self.fsyncs.add(1);
-            try self.filesystem.startSync(self.wal);
+            try self.wal_sync.submit(&.{.{ .sync = self.wal }});
             self.syncing = .wal;
-            if (!self.filesystem.pending) try self.progress();
+            // Completed as it was submitted: seen now, as a poll would.
+            if (self.wal_sync.remaining == 0) try self.progress();
         }
     }
 
@@ -2264,7 +2279,7 @@ pub const Store = struct {
             } else {
                 self.owner.store(0, .release);
                 self.mutex.unlock(self.io);
-                const result = self.filesystem.wait(deadline);
+                const result = self.wal_sync.wait(deadline);
                 self.mutex.lockUncancelable(self.io);
                 self.owner.store(thread, .release);
                 try result;
@@ -2568,6 +2583,7 @@ pub const Store = struct {
         }
         self.filesystem.deinit();
         self.maintenance_io.deinit();
+        self.wal_sync.deinit();
         if (self.phase == .replacement_open) if (self.maintenance_io.opened) |file| file.close(self.io);
         if (self.retired_wal) |file| file.close(self.io);
         if (self.replacement) |file| file.close(self.io);
