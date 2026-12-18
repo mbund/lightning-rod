@@ -1793,8 +1793,8 @@ pub const Projectiles = struct {
     fn wetStates(allocator: std.mem.Allocator) !std.DynamicBitSetUnmanaged {
         var set = try std.DynamicBitSetUnmanaged.initEmpty(allocator, registry.block_state_names.len);
         for (registry.block_state_names, 0..) |name, state| {
-            const wet = std.mem.startsWith(u8, name, "minecraft:water[") or std.mem.indexOf(u8, name, "waterlogged=true") != null or
-                std.mem.startsWith(u8, name, "minecraft:bubble_column") or std.mem.startsWith(u8, name, "minecraft:kelp") or std.mem.indexOf(u8, name, "seagrass") != null;
+            const wet = std.mem.startsWith(u8, name, "minecraft:water[") or std.mem.findPosLinear(u8, name, 0, "waterlogged=true") != null or
+                std.mem.startsWith(u8, name, "minecraft:bubble_column") or std.mem.startsWith(u8, name, "minecraft:kelp") or std.mem.findPosLinear(u8, name, 0, "seagrass") != null;
             if (wet) set.set(state);
         }
         return set;

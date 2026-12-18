@@ -260,16 +260,16 @@ pub const Tnt = struct {
     /// The weak signal of a state, by its name.
     fn signalOf(name: []const u8) Signal {
         if (std.mem.eql(u8, name, "minecraft:redstone_block")) return .all;
-        if (std.mem.startsWith(u8, name, "minecraft:redstone_torch[")) return if (std.mem.indexOf(u8, name, "lit=true") != null) .not_up else .none;
+        if (std.mem.startsWith(u8, name, "minecraft:redstone_torch[")) return if (std.mem.findPosLinear(u8, name, 0, "lit=true") != null) .not_up else .none;
         if (std.mem.startsWith(u8, name, "minecraft:redstone_wall_torch[")) {
-            if (std.mem.indexOf(u8, name, "lit=true") == null) return .none;
-            if (std.mem.indexOf(u8, name, "facing=north") != null) return .not_north;
-            if (std.mem.indexOf(u8, name, "facing=south") != null) return .not_south;
-            if (std.mem.indexOf(u8, name, "facing=west") != null) return .not_west;
+            if (std.mem.findPosLinear(u8, name, 0, "lit=true") == null) return .none;
+            if (std.mem.findPosLinear(u8, name, 0, "facing=north") != null) return .not_north;
+            if (std.mem.findPosLinear(u8, name, 0, "facing=south") != null) return .not_south;
+            if (std.mem.findPosLinear(u8, name, 0, "facing=west") != null) return .not_west;
             return .not_east;
         }
-        const powered = std.mem.indexOf(u8, name, "powered=true") != null;
-        if (powered and (std.mem.startsWith(u8, name, "minecraft:lever[") or std.mem.indexOf(u8, name, "_button[") != null)) return .all;
+        const powered = std.mem.findPosLinear(u8, name, 0, "powered=true") != null;
+        if (powered and (std.mem.startsWith(u8, name, "minecraft:lever[") or std.mem.findPosLinear(u8, name, 0, "_button[") != null)) return .all;
         return .none;
     }
 
