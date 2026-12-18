@@ -140,6 +140,9 @@ pub const Setup = struct {
     budgets: ?struct { maximum_wal_pages: u32, checkpoint_bytes: u64 } = null,
     /// Where the store names a file it found damaged, opening or later.
     damage: ?*lightning_rod.storage.Damage = null,
+    /// The simulated disk the server runs on, if any: what it submits completes on it as the
+    /// disk's latency draws.
+    simulated: ?*lightning_rod.storage.system.SimulatedDisk = null,
 };
 
 /// A server as the bench runs one: its store in a directory, its sessions, its simulation and the
@@ -150,6 +153,8 @@ pub const Server = struct {
     memory: lightning_rod.Memory,
     backing: std.mem.Allocator,
     store: lightning_rod.storage.Store,
+    /// The store's resources, on a simulated disk: they carry it to the store's batches.
+    resources: ?*lightning_rod.storage.Resources = null,
     /// What the store counts of what it writes, and the log that keeps rows between commits if there is one.
     store_metrics: lightning_rod.metrics.Registry,
     keeper: *lightning_rod.records.Keeper,
@@ -190,6 +195,9 @@ pub const Server = struct {
             store_options.maximum_wal_pages = budgets.maximum_wal_pages;
             store_options.checkpoint_bytes = budgets.checkpoint_bytes;
         }
+        self.resources = if (options.simulated) |disk| try lightning_rod.storage.Resources.init(backing, io, .{ .readers = store_options.readers, .io_mode = store_options.io_mode, .simulated = disk }) else null;
+        errdefer if (self.resources) |resources| resources.deinit();
+        store_options.resources = self.resources;
         self.store = try lightning_rod.storage.Store.init(backing, io, store_options);
         errdefer self.store.deinit();
         // Rows go through the log, committed every tick, as a server keeps them.
@@ -330,6 +338,7 @@ pub const Server = struct {
         for (self.cached_files) |file| if (file) |open_file| open_file.close(self.io);
         self.keeper.close();
         self.store.deinit();
+        if (self.resources) |resources| resources.deinit();
         self.memory.deinit();
     }
 

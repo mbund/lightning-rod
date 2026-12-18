@@ -84,9 +84,9 @@ pub fn runBytes(allocator: std.mem.Allocator, io: std.Io, bytes: []const u8, exp
 /// see as far as columns are simulated: the fuzzer checks the simulation, which what clients are
 /// sent does not change. One thread: the keeper, maintenance, terrain and its generation stepped
 /// between ticks, the store on a simulated disk.
-fn setup(mode: Mode) server_module.Setup {
+fn setup(mode: Mode, disk: *SimulatedDisk) server_module.Setup {
     // Room for its two players alone: a server is sized by the players it has room for.
-    var scene: server_module.Setup = .{ .slots = 2, .stream = true, .audit = true, .stepped = true, .view_distance = 7, .simulation_distance = 7 };
+    var scene: server_module.Setup = .{ .slots = 2, .stream = true, .audit = true, .stepped = true, .view_distance = 7, .simulation_distance = 7, .simulated = disk };
     // Its own pages committed and its WAL replaced every few ticks, so cuts land in those too.
     if (mode == .power) scene.budgets = .{ .maximum_wal_pages = lightning_rod.storage.batch_size, .checkpoint_bytes = 8 * 1024 };
     return scene;
@@ -432,13 +432,13 @@ fn turnsOf(seed: u64) std.Random.DefaultPrng {
 /// one, and some of those with something under way. Each crash is checked at its tick, on what
 /// the disk then holds. Whether every crash agreed.
 fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random, clock: *Clock, writer: *std.Io.Writer) !bool {
-    const scene = setup(options.mode);
     // The straight disk, the last tick's crash and the stop after it, and the second disk of each:
     // a crash's first and third starts run on the disks they check, the second and fourth on copies.
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .bounds = .{ .disks_max = 5 } });
     defer deterministic.deinit();
+    const scene = setup(options.mode, deterministic.disk);
     // What every crash's check opens its store and keeper with.
-    var check: Check = try .init(allocator, deterministic.io(), setup(.crash));
+    var check: Check = try .init(allocator, deterministic.io(), setup(.crash, deterministic.disk));
     defer check.deinit();
     var server: Server = undefined;
     try server.open(allocator, deterministic.io(), scene, 1, .one_moving, world_path, .fresh, true);
@@ -525,9 +525,9 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
 /// Replays a straight run in a fresh server, each tick held to the straight run's. Whether all
 /// agreed.
 fn replayTo(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, straight: *Tape, source: std.Random, writer: *std.Io.Writer) !bool {
-    const scene = setup(options.mode);
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = straight.seed });
     defer deterministic.deinit();
+    const scene = setup(options.mode, deterministic.disk);
     var server: Server = undefined;
     try server.open(allocator, deterministic.io(), scene, 1, .one_moving, world_path, .fresh, true);
     var open = true;
@@ -579,16 +579,16 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
     const after_seed = straight.seed ^ (crash.tick *% 0x9e37_79b9_7f4a_7c15);
     var first: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = image });
     defer first.deinit();
-    if (!try recovered(allocator, first.io(), check, straight, crash, writer)) return false;
+    if (!try recovered(allocator, &first, check, straight, crash, writer)) return false;
     var second: DeterministicIo = try .init(allocator, .{ .seed = after_seed, .disk = first.disk.image(.{ .mode = .persist }) });
     defer second.deinit();
     var after: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after.deinit();
     var label_buffer: [128]u8 = undefined;
     var label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
-    if (!try recordAfter(allocator, explorers, first.io(), straight, crash, &after, after_seed, label, writer)) return false;
+    if (!try recordAfter(allocator, explorers, &first, straight, crash, &after, after_seed, label, writer)) return false;
     label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
-    if (!try replayAfter(allocator, explorers, second.io(), straight, crash, &after, after_seed, label, writer)) return false;
+    if (!try replayAfter(allocator, explorers, &second, straight, crash, &after, after_seed, label, writer)) return false;
     const stop = stopped orelse return true;
     stopped = null;
     // A stop after the same tick anchors what lies still at it, as the crash replays its still
@@ -601,16 +601,17 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
     var after_stop: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after_stop.deinit();
     label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a stop after tick {d}", .{crash.tick});
-    if (!try recordAfter(allocator, explorers, third.io(), straight, crash, &after_stop, after_seed, label, writer)) return false;
+    if (!try recordAfter(allocator, explorers, &third, straight, crash, &after_stop, after_seed, label, writer)) return false;
     label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a stop after tick {d}", .{crash.tick});
-    return replayAfter(allocator, explorers, fourth.io(), straight, crash, &after_stop, after_seed, label, writer);
+    return replayAfter(allocator, explorers, &fourth, straight, crash, &after_stop, after_seed, label, writer);
 }
 
 /// A fresh start after a crash or a stop, its ground held to the straight run's as it starts, its
 /// events recorded for a start from the same disk to replay. Whether its ground agreed.
-fn recordAfter(allocator: std.mem.Allocator, explorers: []const Explorer, io: std.Io, straight: *Tape, crash: tape_module.Crash, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+fn recordAfter(allocator: std.mem.Allocator, explorers: []const Explorer, deterministic: *DeterministicIo, straight: *Tape, crash: tape_module.Crash, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+    const io = deterministic.io();
     var server: Server = undefined;
-    try server.open(allocator, io, setup(.crash), 1, .one_moving, world_path, .restart, true);
+    try server.open(allocator, io, setup(.crash, deterministic.disk), 1, .one_moving, world_path, .restart, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -640,9 +641,10 @@ fn recordAfter(allocator: std.mem.Allocator, explorers: []const Explorer, io: st
 
 /// A fresh start from the same disk as one recorded, its ground held to the straight run's as it
 /// starts, then replaying the recorded start's events, held to it tick by tick. Whether all agreed.
-fn replayAfter(allocator: std.mem.Allocator, explorers: []const Explorer, io: std.Io, straight: *Tape, crash: tape_module.Crash, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+fn replayAfter(allocator: std.mem.Allocator, explorers: []const Explorer, deterministic: *DeterministicIo, straight: *Tape, crash: tape_module.Crash, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+    const io = deterministic.io();
     var server: Server = undefined;
-    try server.open(allocator, io, setup(.crash), 1, .one_moving, world_path, .restart, true);
+    try server.open(allocator, io, setup(.crash, deterministic.disk), 1, .one_moving, world_path, .restart, true);
     var open = true;
     defer if (open) server.close();
     // A run that failed is thrown away as a crash would: closing it would commit what failed.
@@ -674,7 +676,9 @@ fn replayAfter(allocator: std.mem.Allocator, explorers: []const Explorer, io: st
 
 /// Opens the store a crash left, which brings back what its log holds, and holds every table's
 /// rows to those the straight run committed at the crash's tick. Whether they agreed.
-fn recovered(allocator: std.mem.Allocator, io: std.Io, check: *const Check, straight: *Tape, crash: tape_module.Crash, writer: *std.Io.Writer) !bool {
+fn recovered(allocator: std.mem.Allocator, deterministic: *DeterministicIo, check: *const Check, straight: *Tape, crash: tape_module.Crash, writer: *std.Io.Writer) !bool {
+    const io = deterministic.io();
+    check.onDisk(deterministic.disk);
     var store = try lightning_rod.storage.Store.init(allocator, io, check.store);
     defer store.deinit();
     const keeper = try lightning_rod.records.Keeper.open(allocator, io, &store, check.keeper);
@@ -856,7 +860,7 @@ const Check = struct {
             store.maximum_wal_pages = budgets.maximum_wal_pages;
             store.checkpoint_bytes = budgets.checkpoint_bytes;
         }
-        store.resources = try lightning_rod.storage.Resources.init(allocator, io, .{ .readers = store.readers, .io_mode = store.io_mode });
+        store.resources = try lightning_rod.storage.Resources.init(allocator, io, .{ .readers = store.readers, .io_mode = store.io_mode, .simulated = scene.simulated });
         errdefer store.resources.?.deinit();
         var keeper = check_keeper;
         keeper.resources = try lightning_rod.records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
@@ -867,15 +871,20 @@ const Check = struct {
         self.keeper.resources.?.deinit();
         self.store.resources.?.deinit();
     }
+
+    /// The disk the next check opens its store on: its batches complete there.
+    fn onDisk(self: *const Check, disk: *SimulatedDisk) void {
+        self.store.resources.?.simulated = disk;
+    }
 };
 
 /// A seed's straight run, power cut at operations and after ticks as drawn, each disk the cut
 /// left checked as soon as every tick it may hold is on the tape. What was checked, or null if a
 /// cut parted.
 fn fuzzPower(allocator: std.mem.Allocator, options: Options, explorers: []const Explorer, tape: *Tape, source: std.Random, clock: *Clock, writer: *std.Io.Writer) !?Checked {
-    const scene = setup(.power);
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .bounds = .{ .disks_max = Cuts.disks_max } });
     defer deterministic.deinit();
+    const scene = setup(.power, deterministic.disk);
     const io = deterministic.io();
     var check: Check = try .init(allocator, io, scene);
     defer check.deinit();
@@ -970,6 +979,7 @@ fn keepStopped(allocator: std.mem.Allocator, check: *const Check, tape: *Tape, d
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = tape.seed, .disk = disk.image(.{ .mode = .persist }) });
     defer deterministic.deinit();
     const io = deterministic.io();
+    check.onDisk(deterministic.disk);
     var store = try lightning_rod.storage.Store.init(allocator, io, check.store);
     defer store.deinit();
     const keeper = try lightning_rod.records.Keeper.open(allocator, io, &store, check.keeper);
@@ -990,6 +1000,7 @@ fn powerCut(allocator: std.mem.Allocator, check: *const Check, straight: *Tape, 
     var deterministic: DeterministicIo = try .init(allocator, .{ .seed = straight.seed ^ cut.tick, .disk = cut.disk });
     defer deterministic.deinit();
     const io = deterministic.io();
+    check.onDisk(deterministic.disk);
     const where = "fuzz seed={d}: power cut in tick {d} at operation {?d} ({t}, seed {d})";
     const arguments = .{ straight.seed, cut.tick, cut.operation, cut.policy.mode, cut.policy.seed };
     var store = lightning_rod.storage.Store.init(allocator, io, check.store) catch |err| {
