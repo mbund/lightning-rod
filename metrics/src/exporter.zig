@@ -174,7 +174,7 @@ pub const Exporter = struct {
         errdefer allocator.free(snapshots);
         const samples = try allocator.alloc(metrics.Sample, capacity);
         errdefer allocator.free(samples);
-        var output = try system.FileBatch.init(io, config.io_mode);
+        var output = try system.FileBatch.init(io, config.io_mode, null);
         errdefer output.deinit();
         const state = try allocator.create(State);
         errdefer allocator.destroy(state);

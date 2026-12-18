@@ -1103,7 +1103,7 @@ pub const Store = struct {
         buffers_started.end();
         var filesystem = try backend.Io.init(io, options.io_mode);
         errdefer filesystem.deinit();
-        var maintenance_io = try system.FileBatch.init(io, if (disposable) .standard else options.io_mode);
+        var maintenance_io = try system.FileBatch.init(io, if (disposable) .standard else options.io_mode, null);
         errdefer maintenance_io.deinit();
         const index_started = index_timer.start();
         const index_cpu_started = index_cpu.start();

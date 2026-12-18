@@ -1,11 +1,14 @@
 const std = @import("std");
 const linux = std.os.linux;
 const assert = std.debug.assert;
+const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
 
 /// One batch owns its buffers until poll reports completion, including on failure.
 pub const FileBatch = struct {
     pub const Mode = enum {
-        /// Execute through the supplied std.Io, including deterministic in-memory models.
+        /// Execute through the supplied std.Io, including deterministic in-memory models. Given a
+        /// simulated disk, each operation completes a drawn number of polls after it is
+        /// submitted, those completing together in a drawn order, as the ring gives them.
         standard,
         /// Submit kernel work without waiting for completion.
         uring,
@@ -27,8 +30,15 @@ pub const FileBatch = struct {
     };
     io: std.Io,
     ring: ?linux.IoUring,
+    simulated: ?*SimulatedDisk,
     operations: [maximum_batch]Operation = undefined,
     positions: [maximum_batch]usize = undefined,
+    /// On the simulated disk, of each operation: polls left until it completes, none once it did,
+    /// the node its handle named when submitted, and what a sync covers.
+    left: [maximum_batch]u8 = undefined,
+    nodes: [maximum_batch]u32 = undefined,
+    stamps: [maximum_batch]SimulatedDisk.Stamp = undefined,
+    completed: std.bit_set.Integer(maximum_batch) = .empty,
     count: usize = 0,
     remaining: usize = 0,
     active: bool = false,
@@ -36,8 +46,9 @@ pub const FileBatch = struct {
     opened: ?std.Io.File = null,
     stat: linux.Statx = undefined,
 
-    pub fn init(io: std.Io, mode: Mode) !FileBatch {
-        return .{ .io = io, .ring = if (mode == .uring) try linux.IoUring.init(64, 0) else null };
+    pub fn init(io: std.Io, mode: Mode, simulated: ?*SimulatedDisk) !FileBatch {
+        assert(simulated == null or mode == .standard);
+        return .{ .io = io, .ring = if (mode == .uring) try linux.IoUring.init(64, 0) else null, .simulated = simulated };
     }
 
     pub fn submit(self: *FileBatch, operations: []const Operation) Error!void {
@@ -52,11 +63,23 @@ pub const FileBatch = struct {
         self.opened = null;
         self.count = operations.len;
         self.remaining = operations.len;
+        self.completed = .empty;
         @memcpy(self.operations[0..self.count], operations);
         @memset(self.positions[0..self.count], 0);
         if (self.ring != null) {
             for (0..self.count) |index| self.queue(index);
             self.flush();
+        } else if (self.simulated) |disk| {
+            for (self.operations[0..self.count], 0..) |operation, index| {
+                self.left[index] = disk.delay();
+                self.nodes[index] = disk.stamp(handleOf(operation)).node;
+                switch (operation) {
+                    .sync, .sync_data => |file| self.stamps[index] = disk.stamp(file.handle),
+                    else => {},
+                }
+            }
+            // Those drawn no wait complete now, as they always do on a disk with no latency.
+            self.completeDue();
         } else {
             for (operations) |operation| self.execute(operation) catch |err| {
                 self.failure = err;
@@ -149,11 +172,66 @@ pub const FileBatch = struct {
                 self.remaining -= 1;
             }
             if (ring.sq_ready() != 0) self.flush();
+        } else if (self.simulated != null and self.remaining != 0) {
+            for (self.left[0..self.count], 0..) |*left, index| if (!self.completed.isSet(index)) {
+                left.* -= 1;
+            };
+            self.completeDue();
         }
         if (self.remaining != 0) return false;
         self.active = false;
         if (self.failure) |err| return err;
         return true;
+    }
+
+    /// The handle an operation is given, file or directory.
+    fn handleOf(operation: Operation) std.Io.File.Handle {
+        return switch (operation) {
+            .read => |read| read.file.handle,
+            .write => |write| write.file.handle,
+            .open => |open| open.directory.handle,
+            .rename => |rename| rename.directory.handle,
+            .close, .sync, .sync_data => |file| file.handle,
+            .exists => |exists| exists.directory.handle,
+        };
+    }
+
+    /// Whether every operation in flight still has the handle it was given naming what it named
+    /// when submitted: a file is never closed with I/O on it in flight.
+    pub fn handlesOpen(self: *const FileBatch) bool {
+        const disk = self.simulated.?;
+        for (self.operations[0..self.count], 0..) |operation, index| {
+            if (self.completed.isSet(index)) continue;
+            const handle = handleOf(operation);
+            if (!disk.opensAs(handle, self.nodes[index])) return false;
+        }
+        return true;
+    }
+
+    /// The operations whose wait ran out complete, those together in a drawn order. On a disk with
+    /// no latency, all as they are submitted, in the order given.
+    fn completeDue(self: *FileBatch) void {
+        const disk = self.simulated.?;
+        var due: [maximum_batch]u8 = undefined;
+        var count: usize = 0;
+        for (self.left[0..self.count], 0..) |left, index| if (left == 0 and !self.completed.isSet(index)) {
+            due[count] = @intCast(index);
+            count += 1;
+        };
+        if (count > 1 and disk.latency > 0) disk.order(due[0..count]);
+        for (due[0..count]) |index| {
+            const operation = self.operations[index];
+            assert(disk.opensAs(handleOf(operation), self.nodes[index]));
+            const result = switch (operation) {
+                .sync, .sync_data => |file| disk.syncAsOf(file.handle, self.stamps[index]) catch error.IoFailure,
+                else => self.execute(operation),
+            };
+            result catch |err| {
+                self.failure = err;
+            };
+            self.completed.set(index);
+            self.remaining -= 1;
+        }
     }
 
     fn execute(self: *FileBatch, operation: Operation) Error!void {
@@ -180,6 +258,12 @@ pub const FileBatch = struct {
     pub fn wait(self: *FileBatch, deadline: ?std.Io.Clock.Timestamp) Error!void {
         while (self.active) {
             if (try self.poll()) break;
+            if (self.ring == null) {
+                // A waiter lets time pass: everything in flight completes, in a drawn order.
+                @memset(self.left[0..self.count], 0);
+                self.completeDue();
+                continue;
+            }
             if (deadline) |until| {
                 const remaining = until.raw.nanoseconds - std.Io.Clock.now(until.clock, self.io).nanoseconds;
                 if (remaining <= 0) return error.Timeout;
@@ -211,7 +295,7 @@ pub const FileBatch = struct {
 
 test "a failed batch retains other destinations until every request completes" {
     const io = std.testing.io;
-    var batch = try FileBatch.init(io, .uring);
+    var batch = try FileBatch.init(io, .uring, null);
     defer batch.deinit();
     const raw = linux.eventfd(0, linux.EFD.CLOEXEC);
     try std.testing.expectEqual(.SUCCESS, linux.errno(raw));
@@ -236,4 +320,62 @@ test "a failed batch retains other destinations until every request completes" {
     try std.testing.expectError(error.IoFailure, batch.drain());
     try std.testing.expect(!batch.active);
     try std.testing.expectEqual(value, std.mem.bytesToValue(u64, &second));
+}
+
+const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
+
+test "on a simulated disk an operation completes within its latency, a read as the file is then" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 7, .latency = SimulatedDisk.latency_max });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const file = try std.Io.Dir.cwd().createFile(io, "f", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "before", 0);
+    var batch = try FileBatch.init(io, .standard, deterministic.disk);
+    defer batch.deinit();
+    var waits: [SimulatedDisk.latency_max + 1]usize = @splat(0);
+    for (0..64) |_| {
+        var bytes: [6]u8 = undefined;
+        try batch.submit(&.{.{ .read = .{ .file = file, .offset = 0, .bytes = &bytes } }});
+        // In flight, it reads what is written meanwhile.
+        const late = batch.remaining != 0;
+        if (late) try file.writePositionalAll(io, "after!", 0);
+        var polls: usize = 1;
+        while (!try batch.poll()) polls += 1;
+        try std.testing.expect(polls <= SimulatedDisk.latency_max);
+        waits[if (late) polls else 0] += 1;
+        try std.testing.expectEqualStrings(if (late) "after!" else "before", &bytes);
+        try file.writePositionalAll(io, "before", 0);
+    }
+    // Every wait is drawn, none at all among them.
+    for (waits) |count| try std.testing.expect(count > 0);
+}
+
+test "an operation in flight on a simulated disk is told when its handle no longer names its file" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 3, .latency = SimulatedDisk.latency_max });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const file = try std.Io.Dir.cwd().createFile(io, "f", .{ .read = true });
+    try file.writePositionalAll(io, "kept", 0);
+    var batch = try FileBatch.init(io, .standard, deterministic.disk);
+    defer batch.deinit();
+    var bytes: [4]u8 = undefined;
+    while (true) {
+        try batch.submit(&.{.{ .read = .{ .file = file, .offset = 0, .bytes = &bytes } }});
+        if (batch.remaining != 0) break;
+        try std.testing.expect(try batch.poll());
+    }
+    try std.testing.expect(batch.handlesOpen());
+    // Closed, and its handle given to another file: completing now would fail its assertion.
+    file.close(io);
+    try std.testing.expect(!batch.handlesOpen());
+    const other = try std.Io.Dir.cwd().createFile(io, "g", .{});
+    try std.testing.expectEqual(file.handle, other.handle);
+    try std.testing.expect(!batch.handlesOpen());
+    other.close(io);
+    const again = try std.Io.Dir.cwd().openFile(io, "f", .{});
+    defer again.close(io);
+    try std.testing.expect(batch.handlesOpen());
+    try batch.drain();
+    try std.testing.expectEqualStrings("kept", &bytes);
 }

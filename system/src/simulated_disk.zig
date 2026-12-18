@@ -41,6 +41,8 @@ pub const SimulatedDisk = struct {
 
     /// The store's frame and page: most writes fill one block, and a copy on write copies one.
     pub const block_bytes = 4096;
+    /// The most polls an operation waits: a ring's completions come back within a few loops.
+    pub const latency_max = 4;
     const sector_bytes = 512;
     const sectors_per_block = block_bytes / sector_bytes;
     const metadata_bytes = 4096;
@@ -337,6 +339,10 @@ pub const SimulatedDisk = struct {
     failed: bool = false,
     /// Each write takes at most 1021 bytes of its first piece, for tests of the callers' loops.
     short_writes: bool = false,
+    /// Polls an operation submitted to a FileBatch on it waits at most, each drawn from
+    /// `latency_random`. None at all at 0.
+    latency: u8 = 0,
+    latency_random: std.Random.DefaultPrng = .init(0),
     read_gate: ?*Gate = null,
     write_gate: ?*Gate = null,
     hook: ?Hook = null,
@@ -757,6 +763,23 @@ pub const SimulatedDisk = struct {
         }
         self.markDirty(index, @min(old, length), @max(old, length));
         node.working_len = length;
+    }
+
+    /// Polls an operation submitted now waits before it completes: none on a disk with no latency,
+    /// drawing nothing.
+    pub fn delay(self: *SimulatedDisk) u8 {
+        self.lock();
+        defer self.unlock();
+        assert(self.latency <= latency_max);
+        if (self.latency == 0) return 0;
+        return self.latency_random.random().uintAtMost(u8, self.latency);
+    }
+
+    /// Operations completing together, in the order the disk gives them.
+    pub fn order(self: *SimulatedDisk, indices: []u8) void {
+        self.lock();
+        defer self.unlock();
+        self.latency_random.random().shuffle(u8, indices);
     }
 
     /// What a sync submitted now covers: the file or directory a handle names, the operations made

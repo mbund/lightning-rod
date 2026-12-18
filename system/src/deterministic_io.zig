@@ -21,6 +21,9 @@ pub const DeterministicIo = struct {
         /// Other threads run beside the caller, as in tests of what one does while another waits:
         /// clocks, sleeps and waits are the real ones, the disk still the simulated one.
         threads: bool = false,
+        /// Polls an operation submitted to a FileBatch on its disk waits at most, drawn from a
+        /// stream of the seed's own: at 0 every one completes as it is submitted.
+        latency: u8 = 0,
     };
 
     threaded: std.Io.Threaded,
@@ -53,6 +56,9 @@ pub const DeterministicIo = struct {
         assert(options.start.nanoseconds >= 0);
         const owned = if (options.disk == null) try SimulatedDisk.Disks.init(allocator, options.bounds) else null;
         const disk = options.disk orelse owned.?.disk();
+        assert(options.latency <= SimulatedDisk.latency_max);
+        disk.latency = options.latency;
+        disk.latency_random = .init(options.seed ^ 0x1a7e_c0de);
         return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .disk = disk, .owned = owned, .start = options.start.nanoseconds };
     }
 
