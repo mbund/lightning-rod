@@ -1790,12 +1790,26 @@ pub const Projectiles = struct {
         return @intCast(registry.entityId(name) orelse return error.UnknownEntity);
     }
 
+    /// The states a projectile is wet in: water, bubble columns, kelp, seagrass, and what is
+    /// waterlogged. A block is told by its name once, and its states are read only where it has a
+    /// waterlogged property.
     fn wetStates(allocator: std.mem.Allocator) !std.DynamicBitSetUnmanaged {
         var set = try std.DynamicBitSetUnmanaged.initEmpty(allocator, registry.block_state_names.len);
-        for (registry.block_state_names, 0..) |name, state| {
-            const wet = std.mem.startsWith(u8, name, "minecraft:water[") or std.mem.findPosLinear(u8, name, 0, "waterlogged=true") != null or
-                std.mem.startsWith(u8, name, "minecraft:bubble_column") or std.mem.startsWith(u8, name, "minecraft:kelp") or std.mem.findPosLinear(u8, name, 0, "seagrass") != null;
-            if (wet) set.set(state);
+        for (registry.blocks) |info| {
+            const first: usize = @intCast(info.min_state);
+            const end = @as(usize, @intCast(info.max_state)) + 1;
+            const default = registry.block_state_names[@intCast(info.default_state)];
+            const block = default[0 .. std.mem.indexOfScalar(u8, default, '[') orelse default.len];
+            if ((std.mem.eql(u8, block, "minecraft:water") and block.len < default.len) or std.mem.startsWith(u8, block, "minecraft:bubble_column") or
+                std.mem.startsWith(u8, block, "minecraft:kelp") or std.mem.findPosLinear(u8, block, 0, "seagrass") != null)
+            {
+                set.setRangeValue(.{ .start = first, .end = end }, true);
+                continue;
+            }
+            if (std.mem.findPosLinear(u8, default, block.len, "waterlogged=") == null) continue;
+            for (first..end) |state| {
+                if (std.mem.findPosLinear(u8, registry.block_state_names[state], block.len, "waterlogged=true") != null) set.set(state);
+            }
         }
         return set;
     }

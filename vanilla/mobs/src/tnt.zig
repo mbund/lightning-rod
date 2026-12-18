@@ -222,7 +222,16 @@ pub const Tnt = struct {
         };
         try deps.digests.register(.init(Tnt, self, id, Tnt.digest));
         try deps.generators.keep(id ++ ".seeds", .xoshiro(&self.seeds));
-        for (self.signals, 0..) |*signal, state| signal.* = signalOf(registry.block_state_names[state]);
+        for (registry.blocks) |info| {
+            const first: usize = @intCast(info.min_state);
+            const signals = self.signals[first .. @as(usize, @intCast(info.max_state)) + 1];
+            const default = registry.block_state_names[@intCast(info.default_state)];
+            if (!signalling(default[0 .. std.mem.indexOfScalar(u8, default, '[') orelse default.len])) {
+                @memset(signals, .none);
+                continue;
+            }
+            for (signals, first..) |*signal, state| signal.* = signalOf(registry.block_state_names[state]);
+        }
         // EntityType.TNT's clientTrackingRange of 10 chunks.
         try deps.entities.declare(.{ .kinds = kinds, .tracking_range = 10 * 16 });
         self.sync = try Sync.register(allocator, deps.syncs, .{
@@ -255,6 +264,14 @@ pub const Tnt = struct {
         try deps.world_blocks.on(.neighbour, tnt_states, .init(Tnt, self, neighbourChanged));
         try deps.actions.on(item_actions.Binding.bind(Tnt, self, use));
         return self;
+    }
+
+    /// Whether a block, by its name without properties, is one `signalOf` gives a signal to in some state.
+    fn signalling(block: []const u8) bool {
+        for ([_][]const u8{ "minecraft:redstone_block", "minecraft:redstone_torch", "minecraft:redstone_wall_torch", "minecraft:lever" }) |name| {
+            if (std.mem.eql(u8, block, name)) return true;
+        }
+        return std.mem.endsWith(u8, block, "_button");
     }
 
     /// The weak signal of a state, by its name.
