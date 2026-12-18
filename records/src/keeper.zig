@@ -814,12 +814,14 @@ pub const Keeper = struct {
     /// was taken. A failure is the keeper's, as on its thread, and calls are answered after it.
     pub fn step(self: *Keeper, limit: usize) bool {
         assert(self.stepped and limit > 0);
+        // The tables are the caller's meanwhile, failed or not: a call answered here reads them
+        // itself rather than call the keeper again.
+        self.thread_id.store(std.Thread.getCurrentId(), .release);
+        defer self.thread_id.store(0, .release);
         if (self.failed.load(.acquire)) {
             self.answerCalls();
             return false;
         }
-        self.thread_id.store(std.Thread.getCurrentId(), .release);
-        defer self.thread_id.store(0, .release);
         return self.work(limit) catch |err| {
             self.fail(err);
             self.answerCalls();
