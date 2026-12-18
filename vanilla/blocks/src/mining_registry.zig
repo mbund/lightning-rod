@@ -21,15 +21,11 @@ pub const MiningRegistry = struct {
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*MiningRegistry {
         const self = try allocator.create(MiningRegistry);
         self.deps = deps;
-        try registry.Registry(MiningRegistry).init(self, allocator, configuration);
-        try deps.items.registry.onChange(self, refresh);
+        try registry.Registry(MiningRegistry).init(self, allocator, configuration, &.{deps.items.registry.leader()});
         return self;
     }
     pub fn addDefinitions(self: *MiningRegistry, entries: []const Definition) !void {
         try self.registry.add(.{ .blocks = entries });
-    }
-    fn refresh(self: *MiningRegistry) !void {
-        try self.registry.refresh();
     }
     pub fn compile(self: *MiningRegistry, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
         const resolver = try inputs.Resolver.init(scratch, &self.deps.items.tags);

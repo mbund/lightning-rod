@@ -19,7 +19,7 @@ pub const Recipes = struct {
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*Recipes {
         const self = try allocator.create(Recipes);
-        try registry.Registry(Recipes).init(self, allocator, configuration);
+        try registry.Registry(Recipes).init(self, allocator, configuration, &.{});
         return self;
     }
 

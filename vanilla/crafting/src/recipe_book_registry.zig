@@ -16,8 +16,8 @@ pub const RecipeBookRegistry = struct {
     /// What a recipe type gives the book: its entries, the alternatives their ingredients index, and
     /// the property sets clients are told.
     pub const Part = struct { book: []const recipes.BookEntry, alternatives: []const u32, property_sets: []const recipes.PropertySet = &.{} };
-    /// A recipe type's plugin, which calls refresh whenever its part changes.
-    pub const Source = struct { context: *const anyopaque, part: *const fn (*const anyopaque) Part };
+    /// A recipe type's plugin, whose registry the book follows: its part is read at each compile.
+    pub const Source = struct { context: *const anyopaque, part: *const fn (*const anyopaque) Part, leader: registry.Leader };
     registry: registry.Registry(RecipeBookRegistry),
     deps: Dependencies,
     sources: std.ArrayList(Source),
@@ -29,8 +29,7 @@ pub const RecipeBookRegistry = struct {
         self.deps = deps;
         self.sources = .empty;
         self.allocator = allocator;
-        try registry.Registry(RecipeBookRegistry).init(self, allocator, configuration);
-        try deps.items.registry.addFollower(self);
+        try registry.Registry(RecipeBookRegistry).init(self, allocator, configuration, &.{deps.items.registry.leader()});
         return self;
     }
     pub fn addDefinitions(self: *RecipeBookRegistry, entries: []const unlocks.Definition) !void {
@@ -38,10 +37,8 @@ pub const RecipeBookRegistry = struct {
     }
     /// Takes a recipe type's part into the book, from now on.
     pub fn addSource(self: *RecipeBookRegistry, source: Source) !void {
+        try self.registry.follow(source.leader);
         try self.sources.append(self.allocator, source);
-        try self.refresh();
-    }
-    pub fn refresh(self: *RecipeBookRegistry) !void {
         try self.registry.refresh();
     }
     pub fn compile(self: *RecipeBookRegistry, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {

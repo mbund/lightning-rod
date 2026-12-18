@@ -30,6 +30,9 @@ const smelting_type: recipes.Type = .{
     .ticks = 200,
 };
 
+/// The key of vanilla's fuels alone, as `vanillaFuels` makes them from the game's data.
+const vanilla_fuels_key: registry.Key = std.hash.Wyhash.hash(0, "minecraft:furnaces/vanilla_fuels");
+
 pub const Furnaces = struct {
     pub const id = "minecraft:furnaces";
     pub const Definitions = struct { fuels: []const recipes.FuelDefinition = &.{}, fuel_conversions: []const recipes.FuelConversionDefinition = &.{} };
@@ -47,13 +50,14 @@ pub const Furnaces = struct {
         defer scratch.deinit();
         // Vanilla's fuels come first, so those given after them change them.
         var configured = configuration;
-        if (configured.prepared == null) configured.definitions = try vanillaFuels(scratch.allocator(), configuration.definitions);
-        try registry.Registry(Furnaces).init(self, allocator, configured);
+        if (configured.prepared == null) {
+            configured.definitions = try vanillaFuels(scratch.allocator(), configuration.definitions);
+            // Vanilla's alone are the game's data, and the build compiles them alike.
+            if (configuration.definitions.fuels.len == 0 and configuration.definitions.fuel_conversions.len == 0) configured.key = vanilla_fuels_key;
+        }
         // Compiled again from what is staged, so a recipe this type refuses refuses the change.
-        try deps.items.registry.addFollower(self);
-        try deps.recipes.registry.addFollower(self);
-        try deps.book.addSource(.{ .context = self, .part = part });
-        try self.registry.addFollower(deps.book);
+        try registry.Registry(Furnaces).init(self, allocator, configured, &.{ deps.items.registry.leader(), deps.recipes.registry.leader() });
+        try deps.book.addSource(.{ .context = self, .part = part, .leader = self.registry.leader() });
         try deps.loot.registerSmelter(.{ .context = self, .smelt = smelt });
         return self;
     }

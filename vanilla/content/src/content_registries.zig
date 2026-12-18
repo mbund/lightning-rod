@@ -14,21 +14,51 @@ pub const Registries = struct {
         name: []const u8,
         synchronized: bool,
         entries: []const Entry,
-        names: std.StringHashMapUnmanaged(u32),
+        /// Of `entries`, sorted by name, which is unique.
+        order: []const u32,
         tags: tags.Tags,
 
         pub fn id(self: *const Registry, name: []const u8) ?u32 {
-            return self.names.get(name);
+            return find(Entry, self.entries, self.order, name);
         }
         pub fn get(self: *const Registry, name: []const u8) ?*const Entry {
             return &self.entries[self.id(name) orelse return null];
         }
     };
     values: []const Registry,
-    names: std.StringHashMapUnmanaged(usize),
+    /// Of `values`, sorted by name, which is unique.
+    order: []const u32,
 
     pub fn get(self: *const Registries, name: []const u8) ?*const Registry {
-        return &self.values[self.names.get(name) orelse return null];
+        return &self.values[find(Registry, self.values, self.order, name) orelse return null];
+    }
+
+    /// Where the one of a name is among `items`, found by `order`, their places sorted by name.
+    fn find(comptime T: type, items: []const T, order: []const u32, name: []const u8) ?u32 {
+        const Sought = struct { name: []const u8, items: []const T };
+        const sought: Sought = .{ .name = name, .items = items };
+        const at = std.sort.lowerBound(u32, order, sought, struct {
+            fn compare(key: Sought, index: u32) std.math.Order {
+                return std.mem.order(u8, key.name, key.items[index].name);
+            }
+        }.compare);
+        if (at == order.len or !std.mem.eql(u8, items[order[at]].name, name)) return null;
+        return order[at];
+    }
+
+    /// The places of `items`, sorted by their names, which must be unique.
+    pub fn sorted(comptime T: type, allocator: std.mem.Allocator, items: []const T) ![]const u32 {
+        const order = try allocator.alloc(u32, items.len);
+        for (order, 0..) |*index, at| index.* = @intCast(at);
+        std.mem.sortUnstable(u32, order, items, struct {
+            fn less(context: []const T, a: u32, b: u32) bool {
+                return std.mem.lessThan(u8, context[a].name, context[b].name);
+            }
+        }.less);
+        if (order.len > 1) for (order[1..], order[0 .. order.len - 1]) |index, previous| {
+            if (std.mem.eql(u8, items[index].name, items[previous].name)) return error.DuplicateRegistryName;
+        };
+        return order;
     }
 
     pub const Presentation = struct {
@@ -86,17 +116,13 @@ pub const Registries = struct {
             const entry_names = try scratch.alloc([]const u8, entries.items.len);
             for (entries.items, entry_names) |entry, *name| name.* = entry.name;
             const resolved = try tags.Tags.prepare(allocator, scratch, tag_definitions, native.name, entry_names);
-            var final_names: std.StringHashMapUnmanaged(u32) = .empty;
-            try final_names.ensureTotalCapacity(allocator, names.count());
-            var name_iterator = names.iterator();
-            while (name_iterator.next()) |entry| final_names.putAssumeCapacityNoClobber(entry.key_ptr.*, entry.value_ptr.*);
-            try registries.append(scratch, .{ .name = native.name, .synchronized = native.synchronized, .entries = try allocator.dupe(Entry, entries.items), .names = final_names, .tags = resolved });
+            const kept = try allocator.dupe(Entry, entries.items);
+            try registries.append(scratch, .{ .name = native.name, .synchronized = native.synchronized, .entries = kept, .order = try sorted(Entry, allocator, kept), .tags = resolved });
         }
-        var names: std.StringHashMapUnmanaged(usize) = .empty;
-        try names.ensureTotalCapacity(allocator, @intCast(registries.items.len));
-        for (registries.items, 0..) |registry, index| names.putAssumeCapacityNoClobber(registry.name, index);
-        for (definitions) |definition| if (!names.contains(definition.registry)) return error.UnknownRegistry;
-        for (tag_definitions) |definition| if (!names.contains(definition.registry)) return error.UnknownTagRegistry;
-        return .{ .values = try allocator.dupe(Registry, registries.items), .names = names };
+        const values = try allocator.dupe(Registry, registries.items);
+        const result: Registries = .{ .values = values, .order = try sorted(Registry, allocator, values) };
+        for (definitions) |definition| if (result.get(definition.registry) == null) return error.UnknownRegistry;
+        for (tag_definitions) |definition| if (result.get(definition.registry) == null) return error.UnknownTagRegistry;
+        return result;
     }
 };

@@ -13,7 +13,7 @@ pub const PlacementRegistry = struct {
     states: []const u16,
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*PlacementRegistry {
         const self = try allocator.create(PlacementRegistry);
-        try registry.Registry(PlacementRegistry).init(self, allocator, configuration);
+        try registry.Registry(PlacementRegistry).init(self, allocator, configuration, &.{});
         return self;
     }
     pub fn addDefinitions(self: *PlacementRegistry, entries: []const Definition) !void {

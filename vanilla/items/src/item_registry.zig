@@ -24,7 +24,7 @@ pub const ItemRegistry = struct {
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*ItemRegistry {
         const self = try allocator.create(ItemRegistry);
-        try registry.Registry(ItemRegistry).init(self, allocator, configuration);
+        try registry.Registry(ItemRegistry).init(self, allocator, configuration, &.{});
         return self;
     }
     pub fn addDefinitions(self: *ItemRegistry, definitions: Definitions) !void {

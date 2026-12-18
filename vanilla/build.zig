@@ -9,6 +9,8 @@ pub fn build(b: *std.Build) void {
         module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     module.addImport("protocol_support", b.dependency("protocol_support", .{ .target = target, .optimize = optimize }).module("encoding"));
     module.addImport("wire_1_21_5", b.dependency("protocols", .{ .target = target, .optimize = optimize }).module("wire_1_21_5"));
+    // The game's own registries, compiled when the server is built so its start compiles none.
+    module.addAnonymousImport("compiled_registries", .{ .root_source_file = compiledRegistries(b, b.dependency("game_data", .{ .target = b.graph.host, .optimize = .debug }).module("game_data"), null) });
 
     // Standalone development selects every supported release, as a server does by default,
     // so encodings that differ between releases are always compiled and tested. Consumers
@@ -57,6 +59,23 @@ pub fn replaceGameData(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     const generator = @import("vanilla_definitions").contentGenerator(definitions.builder, if (shared) gameplay else host_gameplay);
     const prepared = b.addRunArtifact(generator).addOutputFileArg("vanilla_content.zig");
     definitions.module("vanilla_definitions").addAnonymousImport("generated_definitions", .{ .root_source_file = prepared });
+    b.modules.get("lightning_rod_vanilla_1_21_6").?.addAnonymousImport("compiled_registries", .{ .root_source_file = compiledRegistries(b, if (shared) gameplay else host_gameplay, prepared) });
     const bodies = b.dependency("vanilla_bodies", .{ .target = target, .optimize = optimize });
     bodies.module("vanilla_bodies").addAnonymousImport("body_states", .{ .root_source_file = @import("vanilla_bodies").stateTable(bodies.builder, if (shared) gameplay else host_gameplay) });
+}
+
+/// The game's own registries compiled by the host build of their packages with the given game
+/// data, and the definitions generated from it when they are not the default ones.
+fn compiledRegistries(b: *std.Build, gameplay: *std.Build.Module, definitions: ?std.Build.LazyPath) std.Build.LazyPath {
+    const host = b.graph.host;
+    const module = b.createModule(.{ .root_source_file = b.path("src/compile_registries.zig"), .target = host, .optimize = .debug });
+    module.addImport("game_data", gameplay);
+    inline for (.{ "vanilla_blocks", "vanilla_campfires", "vanilla_content", "vanilla_crafting", "vanilla_definitions", "vanilla_furnaces", "vanilla_items" }) |name| {
+        const package = b.dependency(name, .{ .target = host, .optimize = .debug }).module(name);
+        package.addImport("game_data", gameplay);
+        module.addImport(name, package);
+    }
+    if (definitions) |prepared| module.import_table.get("vanilla_definitions").?.addAnonymousImport("generated_definitions", .{ .root_source_file = prepared });
+    const compiler = b.addExecutable(.{ .name = "compile-vanilla-registries", .root_module = module });
+    return b.addRunArtifact(compiler).addOutputFileArg("compiled_registries.zig");
 }

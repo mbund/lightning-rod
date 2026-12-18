@@ -14,7 +14,7 @@ pub const ClientRegistries = struct {
     presentations: []const Registries.Presentation,
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*ClientRegistries {
         const self = try allocator.create(ClientRegistries);
-        try registry.Registry(ClientRegistries).init(self, allocator, configuration);
+        try registry.Registry(ClientRegistries).init(self, allocator, configuration, &.{});
         return self;
     }
     pub fn addDefinitions(self: *ClientRegistries, definitions: Definitions) !void {

@@ -31,7 +31,7 @@ pub const EnchantmentRegistry = struct {
     effects: Effects,
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*EnchantmentRegistry {
         const self = try allocator.create(EnchantmentRegistry);
-        try registry.Registry(EnchantmentRegistry).init(self, allocator, configuration);
+        try registry.Registry(EnchantmentRegistry).init(self, allocator, configuration, &.{});
         return self;
     }
     pub fn addEnchantments(self: *EnchantmentRegistry, declarations: []const Definition) !void {

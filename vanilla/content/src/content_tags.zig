@@ -5,11 +5,16 @@ const assert = std.debug.assert;
 pub const Tags = struct {
     pub const Id = enum(usize) { _ };
     pub const Entry = struct { name: []const u8, values: []const u32 };
+    /// Sorted by name, which is unique: a tag's id is where it is.
     entries: []const Entry,
-    names: std.StringHashMapUnmanaged(Id),
 
     pub fn find(self: *const Tags, name: []const u8) ?Id {
-        return self.names.get(name);
+        const at = std.sort.binarySearch(Entry, self.entries, name, struct {
+            fn compare(sought: []const u8, entry: Entry) std.math.Order {
+                return std.mem.order(u8, sought, entry.name);
+            }
+        }.compare) orelse return null;
+        return @fromBackingInt(@intCast(at));
     }
 
     pub fn members(self: *const Tags, id: Id) []const u32 {
@@ -47,12 +52,12 @@ pub const Tags = struct {
         }.less);
         builder.definitions = definitions;
         builder.entries = try allocator.alloc(Entry, definitions.len);
-        try builder.tags.ensureTotalCapacity(allocator, @intCast(definitions.len));
+        try builder.tags.ensureTotalCapacity(temporary, @intCast(definitions.len));
         for (definitions, 0..) |definition, at| builder.tags.putAssumeCapacityNoClobber(definition.name, @fromBackingInt(@intCast(at)));
         try builder.values.ensureTotalCapacity(temporary, @intCast(value_names.len));
         for (value_names, 0..) |name, at| builder.values.putAssumeCapacityNoClobber(name, @intCast(at));
         for (0..definitions.len) |at| try builder.resolve(at, 0);
-        return .{ .entries = builder.entries, .names = builder.tags };
+        return .{ .entries = builder.entries };
     }
 };
 

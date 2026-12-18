@@ -32,7 +32,7 @@ pub const Blocks = struct {
 
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*Blocks {
         const self = try allocator.create(Blocks);
-        try registry.Registry(Blocks).init(self, allocator, configuration);
+        try registry.Registry(Blocks).init(self, allocator, configuration, &.{});
         self.douses = try allocator.alloc(?Douse, game_data.registry.blocks.len);
         @memset(self.douses, null);
         // The block entity each state carries is the game's. Kinds that send clients data of

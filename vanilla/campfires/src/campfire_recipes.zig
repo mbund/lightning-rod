@@ -38,12 +38,9 @@ pub const CampfireRecipes = struct {
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration, deps: Dependencies) !*CampfireRecipes {
         const self = try allocator.create(CampfireRecipes);
         self.deps = deps;
-        try registry.Registry(CampfireRecipes).init(self, allocator, configuration);
         // Compiled again from what is staged, so a recipe this type refuses refuses the change.
-        try deps.items.registry.addFollower(self);
-        try deps.recipes.registry.addFollower(self);
-        try deps.book.addSource(.{ .context = self, .part = part });
-        try self.registry.addFollower(deps.book);
+        try registry.Registry(CampfireRecipes).init(self, allocator, configuration, &.{ deps.items.registry.leader(), deps.recipes.registry.leader() });
+        try deps.book.addSource(.{ .context = self, .part = part, .leader = self.registry.leader() });
         return self;
     }
 

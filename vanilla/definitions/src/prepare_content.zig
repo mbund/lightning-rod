@@ -4,6 +4,7 @@ const datapacks = @import("datapacks");
 const item_registry = @import("vanilla_items").item_registry;
 const decoder = @import("datapack_decoder.zig");
 const content = @import("content_types.zig");
+pub const writeValue = @import("source_values.zig").writeValue;
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
@@ -13,6 +14,7 @@ pub fn main(init: std.process.Init) !void {
     const definitions = try prepare(allocator);
     const format = (try datapacks.Archive.init(game_data.vanilla_pack)).version;
     var output: std.Io.Writer.Allocating = .init(allocator);
+    try output.writer.writeAll("const std = @import(\"std\");\n");
     try output.writer.print("pub const datapack_format = .{{ .major = {d}, .minor = {d} }};\n", .{ format.major, format.minor });
     try output.writer.writeAll("pub fn definitions(comptime T: type) T { return ");
     try writeValue(&output.writer, definitions);
@@ -35,69 +37,3 @@ pub fn prepare(allocator: std.mem.Allocator) !content.Definitions {
     return definitions;
 }
 
-pub fn writeValue(writer: *std.Io.Writer, value: anytype) anyerror!void {
-    switch (@typeInfo(@TypeOf(value))) {
-        .pointer => |pointer| switch (pointer.size) {
-            .slice => {
-                if (pointer.child == u8) {
-                    try writer.print("\"{f}\"", .{std.zig.fmtString(value)});
-                } else {
-                    try writer.writeAll("&.{");
-                    for (value) |element| {
-                        try writeValue(writer, element);
-                        try writer.writeAll(",\n");
-                    }
-                    try writer.writeByte('}');
-                }
-            },
-            .one => {
-                if (@typeInfo(pointer.child) == .@"opaque" or @typeInfo(pointer.child) == .@"fn") return error.UnexpectedVanillaHandler;
-                try writer.writeByte('&');
-                try writeValue(writer, value.*);
-            },
-            else => return error.InvalidDefinitionPointer,
-        },
-        .@"struct" => |info| {
-            try writer.writeAll(".{");
-            inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
-                const omitted = if (comptime attrs.default_value_ptr != null) blk: {
-                    const value_field = @field(value, name);
-                    const default = attrs.defaultValue(Field).?;
-                    const equal = if (comptime @typeInfo(Field) == .pointer and @typeInfo(Field).pointer.size == .slice)
-                        value_field.len == 0 and default.len == 0
-                    else
-                        std.meta.eql(value_field, default);
-                    break :blk equal;
-                } else false;
-                if (!omitted) {
-                    try writer.print(".@\"{s}\"=", .{name});
-                    try writeValue(writer, @field(value, name));
-                    try writer.writeAll(",\n");
-                }
-            }
-            try writer.writeByte('}');
-        },
-        .@"union" => switch (value) {
-            inline else => |payload, tag| {
-                try writer.print(".{{.@\"{s}\"=", .{@tagName(tag)});
-                try writeValue(writer, payload);
-                try writer.writeByte('}');
-            },
-        },
-        .@"enum" => try writer.print(".@\"{s}\"", .{@tagName(value)}),
-        .optional => if (value) |present| try writeValue(writer, present) else try writer.writeAll("null"),
-        .array => {
-            try writer.writeAll(".{");
-            for (value) |element| {
-                try writeValue(writer, element);
-                try writer.writeAll(",\n");
-            }
-            try writer.writeByte('}');
-        },
-        .int => try writer.print("{d}", .{value}),
-        .float => try writer.print("{e}", .{value}),
-        .bool => try writer.writeAll(if (value) "true" else "false"),
-        .void => try writer.writeAll("{}"),
-        else => return error.UnexpectedDefinitionType,
-    }
-}

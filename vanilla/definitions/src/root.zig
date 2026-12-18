@@ -15,6 +15,7 @@ pub const datapack_unlocks = @import("datapack_unlocks.zig");
 pub const datapacks = @import("datapacks.zig");
 pub const defaults = @import("defaults.zig");
 pub const definition_provider = @import("definition_provider.zig");
+pub const source_values = @import("source_values.zig");
 
 test {
     std.testing.refAllDecls(@This());

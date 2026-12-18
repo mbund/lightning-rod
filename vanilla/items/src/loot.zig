@@ -600,11 +600,27 @@ fn matchesAll(conditions: []const Condition, context: *const Context) anyerror!b
 }
 
 pub const Tables = struct {
-    blocks: []const ?*const Table,
-    named: std.StringHashMapUnmanaged(*const Table) = .empty,
+    /// Sorted by name, and their names alike.
+    tables: []const Table = &.{},
+    names: []const []const u8 = &.{},
+    /// By block, where its table is among `tables`.
+    blocks: []const ?u32,
 
     pub fn get(self: *const Tables, name: []const u8) ?*const Table {
-        return self.named.get(name);
+        return &self.tables[find(self.names, name) orelse return null];
+    }
+
+    fn find(names: []const []const u8, name: []const u8) ?usize {
+        return std.sort.binarySearch([]const u8, names, name, struct {
+            fn compare(sought: []const u8, entry: []const u8) std.math.Order {
+                return std.mem.order(u8, sought, entry);
+            }
+        }.compare);
+    }
+
+    /// The table a block drops by, none if it has none.
+    pub fn ofBlock(self: *const Tables, block: usize) ?*const Table {
+        return &self.tables[self.blocks[block] orelse return null];
     }
 
     pub fn prepare(allocator: std.mem.Allocator, temporary: std.mem.Allocator, item_tags: *const Tags, definitions: []const Definition) !Tables {
@@ -625,21 +641,20 @@ pub const Tables = struct {
                 return std.mem.lessThan(u8, a, b);
             }
         }.less);
-        for (names) |name| _ = try compiler.table(name, 0);
-        const blocks = try allocator.alloc(?*const Table, game_data.registry.blocks.len);
+        const tables = try allocator.alloc(Table, names.len);
+        for (names, tables) |name, *table| table.* = (try compiler.table(name, 0)).*;
+        const blocks = try allocator.alloc(?u32, game_data.registry.blocks.len);
         for (blocks, game_data.registry.blocks) |*table, block| {
             const state_name = game_data.registry.blockStateName(@intCast(block.default_state)).?;
             const name = state_name[0 .. std.mem.indexOfScalar(u8, state_name, '[') orelse state_name.len];
             const colon = std.mem.indexOfScalar(u8, name, ':').?;
             const path = try standingVariant(temporary, name[colon + 1 ..]);
             const location = try std.fmt.allocPrint(temporary, "{s}:blocks/{s}", .{ name[0..colon], path });
-            table.* = compiler.tables.get(location) orelse null;
+            table.* = if (find(names, location)) |at| @intCast(at) else null;
         }
-        var named: std.StringHashMapUnmanaged(*const Table) = .empty;
-        try named.ensureTotalCapacity(allocator, compiler.tables.count());
-        var tables = compiler.tables.iterator();
-        while (tables.next()) |entry| named.putAssumeCapacityNoClobber(try allocator.dupe(u8, entry.key_ptr.*), entry.value_ptr.* orelse return error.LootTableCycle);
-        return .{ .blocks = blocks, .named = named };
+        const kept = try allocator.alloc([]const u8, names.len);
+        for (names, kept) |name, *copy| copy.* = try allocator.dupe(u8, name);
+        return .{ .tables = tables, .names = kept, .blocks = blocks };
     }
 };
 

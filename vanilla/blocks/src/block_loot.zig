@@ -89,7 +89,7 @@ pub const BlockLoot = struct {
 
     pub fn table(self: *const BlockLoot, state: u16) ?*const loot.Table {
         assert(state < game_data.registry.block_state_to_block.len);
-        return self.deps.loot.tables.blocks[game_data.registry.block_state_to_block[state]];
+        return self.deps.loot.tables.ofBlock(game_data.registry.block_state_to_block[state]);
     }
 
     /// Block.getDrops: the stacks its loot table gives, empty ones left out. A table that asks

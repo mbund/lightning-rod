@@ -2,12 +2,62 @@ const std = @import("std");
 const values = @import("content_values.zig");
 const assert = std.debug.assert;
 
+/// What a version of a registry is compiled from: its owner, the key of each of its sources, and
+/// the key of each registry it follows. Versions of one key compile alike, so the build compiles
+/// them and a server references what it compiled (`Configuration.compiled`). A source with no key,
+/// or a leader on a version with none, leaves the version with none: it compiles.
+pub const Key = u64;
+
+/// A registry another follows: the follower's compile reads its data, so its key is part of the
+/// follower's, and the follower is staged and compiled with it.
+pub const Leader = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+    pub const VTable = struct {
+        /// The key of the version its data is now.
+        key: *const fn (*anyopaque) ?Key,
+        rank: *const fn (*anyopaque) u32,
+        add: *const fn (*anyopaque, *Follower) void,
+    };
+};
+
+/// A registry compiled from others' data, staged, committed and cancelled with them.
+pub const Follower = struct {
+    next: ?*Follower = null,
+    context: *anyopaque,
+    vtable: *const VTable,
+    pub const VTable = struct {
+        /// Staged with its leader, its compile left for the leader's commit.
+        mark: *const fn (*anyopaque) void,
+        /// What a stage left uncompiled at a rank compiled, in it and its followers. The highest
+        /// rank among them.
+        compile: *const fn (*anyopaque, u32) anyerror!u32,
+        commit: *const fn (*anyopaque) anyerror!void,
+        cancel: *const fn (*anyopaque) void,
+        /// Ranked past a leader, and its own followers past it.
+        raise: *const fn (*anyopaque, u32) void,
+    };
+};
+
 pub fn Registry(comptime Owner: type) type {
     return struct {
         const Self = @This();
         const Definitions = Owner.Definitions;
         const Data = Owner.Data;
-        pub const Configuration = struct { prepared: ?*const Owner = null, definitions: Definitions = .{} };
+        /// A version the build compiled, by its key.
+        pub const Compiled = struct { key: Key, data: Data };
+        pub const Configuration = struct {
+            prepared: ?*const Owner = null,
+            definitions: Definitions = .{},
+            /// The key of `definitions` when they are not empty: given by an owner whose
+            /// definitions come from the game's data alone, so the build has them alike.
+            key: ?Key = null,
+            /// What the build compiled: a version of one of these keys takes its data and compiles
+            /// nothing.
+            compiled: []const Compiled = &.{},
+            /// The build's own: each version it compiles is appended here and kept for good.
+            recorded: ?*std.ArrayList(Compiled) = null,
+        };
         /// The definitions an exclusion takes from. A registry with none of its own, which compiles
         /// what others hold, has nothing to exclude.
         const ExcludedField = if (@typeInfo(Definitions).@"struct".field_names.len == 0) enum { none } else std.meta.FieldEnum(Definitions);
@@ -22,26 +72,29 @@ pub fn Registry(comptime Owner: type) type {
             /// Lives as long as the program, as generated definitions do: every version references it
             /// and none clones it. A contribution its caller frees after the stage is not static.
             static: bool = false,
+            /// Given by whoever makes the same contribution in the build, from the game's data
+            /// alone. One with nothing in it has a key of its own.
+            key: ?Key = null,
         };
-        const Key = struct { name: []const u8, registry: []const u8 };
-        const KeyContext = struct {
-            pub fn hash(_: @This(), key: Key) u64 {
+        const Excluded = struct { name: []const u8, registry: []const u8 };
+        const ExcludedContext = struct {
+            pub fn hash(_: @This(), key: Excluded) u64 {
                 var value = std.hash.Wyhash.init(0);
                 value.update(key.registry);
                 value.update(&.{0});
                 value.update(key.name);
                 return value.final();
             }
-            pub fn eql(_: @This(), a: Key, b: Key) bool {
+            pub fn eql(_: @This(), a: Excluded, b: Excluded) bool {
                 return std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.registry, b.registry);
             }
         };
         const Version = struct {
             backing: std.mem.Allocator,
             memory: std.heap.ArenaAllocator,
-            definitions: Definitions,
             sources: []const Contribution,
             data: Data,
+            key: ?Key,
             users: std.atomic.Value(usize) = .init(1),
         };
         const Listener = struct {
@@ -50,26 +103,13 @@ pub fn Registry(comptime Owner: type) type {
             vtable: *const VTable,
             const VTable = struct { invoke: *const fn (*anyopaque) anyerror!void };
         };
-        /// A registry compiled from this one's data, staged, committed and cancelled with it.
-        const Follower = struct {
-            next: ?*Follower = null,
-            context: *anyopaque,
-            vtable: *const VTable,
-            const VTable = struct {
-                /// Staged with its leader, its compile left for the leader's commit.
-                mark: *const fn (*anyopaque) void,
-                /// What a stage left uncompiled at a rank compiled, in it and its followers. The
-                /// highest rank among them.
-                compile: *const fn (*anyopaque, u32) anyerror!u32,
-                commit: *const fn (*anyopaque) anyerror!void,
-                cancel: *const fn (*anyopaque) void,
-                /// Ranked past a leader, and its own followers past it.
-                raise: *const fn (*anyopaque, u32) void,
-            };
-        };
         owner: *Owner,
         allocator: std.mem.Allocator,
         version: *Version,
+        compiled: []const Compiled,
+        recorded: ?*std.ArrayList(Compiled),
+        /// What this one's compile reads besides its definitions, in the order it began to follow.
+        leaders: std.ArrayList(Leader) = .empty,
         first: ?*Listener = null,
         last: ?*Listener = null,
         first_check: ?*Listener = null,
@@ -89,26 +129,28 @@ pub fn Registry(comptime Owner: type) type {
         failed: bool = false,
         publishing: bool = false,
 
-        pub fn init(owner: *Owner, allocator: std.mem.Allocator, configuration: Configuration) !void {
+        /// Follows `leaders` before its first compile, which reads them.
+        pub fn init(owner: *Owner, allocator: std.mem.Allocator, configuration: Configuration, leaders: []const Leader) !void {
             const self = &owner.registry;
+            self.* = .{ .owner = owner, .allocator = allocator, .version = undefined, .compiled = configuration.compiled, .recorded = configuration.recorded };
+            for (leaders) |followed| try self.follow(followed);
             if (configuration.prepared) |prepared| {
                 assert(!prepared.registry.failed and !prepared.registry.staged);
                 inline for (@typeInfo(Definitions).@"struct".field_names) |field| if (@field(configuration.definitions, field).len != 0) return error.PreparedRegistryCannotRegister;
                 const previous = prepared.registry.version;
                 const users = previous.users.fetchAdd(1, .monotonic);
                 assert(users > 0 and users < std.math.maxInt(usize));
-                self.* = .{ .owner = owner, .allocator = allocator, .version = previous };
+                self.version = previous;
                 self.install(previous.data);
                 return;
             }
-            self.* = .{ .owner = owner, .allocator = allocator, .version = undefined };
-            self.version = try self.build(null, .{ .definitions = configuration.definitions }, false);
+            self.version = try self.build(null, .{ .definitions = configuration.definitions, .key = configuration.key }, false);
             self.install(self.version.data);
         }
 
         fn build(self: *Self, replace: ?usize, contribution: Contribution, initialized: bool) !*Version {
             const version = try self.allocator.create(Version);
-            version.* = .{ .backing = self.allocator, .memory = .init(self.allocator), .definitions = undefined, .sources = undefined, .data = undefined };
+            version.* = .{ .backing = self.allocator, .memory = .init(self.allocator), .sources = undefined, .data = undefined, .key = null };
             errdefer {
                 version.memory.deinit();
                 self.allocator.destroy(version);
@@ -119,9 +161,51 @@ pub fn Registry(comptime Owner: type) type {
             for (previous, sources[0..previous.len], 0..) |source, *target, index| target.* = try own(allocator, if (replace == index) contribution else source);
             if (replace == null) sources[sources.len - 1] = try own(allocator, contribution);
             version.sources = sources;
+            version.key = self.keyOf(sources);
+            if (version.key) |key| for (self.compiled) |compiled| if (compiled.key == key) {
+                version.data = compiled.data;
+                return version;
+            };
             var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer scratch.deinit();
-            const temporary = scratch.allocator();
+            version.data = try self.owner.compile(allocator, scratch.allocator(), try combine(allocator, scratch.allocator(), sources));
+            if (self.recorded) |recorded| if (version.key) |key| {
+                const known = for (recorded.items) |compiled| {
+                    if (compiled.key == key) break true;
+                } else false;
+                if (!known) {
+                    try recorded.append(self.allocator, .{ .key = key, .data = version.data });
+                    // Recorded data stays where the version keeps it.
+                    _ = version.users.fetchAdd(1, .monotonic);
+                }
+            };
+            return version;
+        }
+
+        /// The key of a version of these sources, read now: none if a source or a leader has none.
+        fn keyOf(self: *const Self, sources: []const Contribution) ?Key {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(Owner.id);
+            for (sources) |source| hashKey(&hasher, keyOfSource(source) orelse return null);
+            for (self.leaders.items) |followed| hashKey(&hasher, followed.vtable.key(followed.context) orelse return null);
+            return hasher.final();
+        }
+
+        fn keyOfSource(source: Contribution) ?Key {
+            if (source.key) |key| return key;
+            if (source.exclusions.len != 0) return null;
+            inline for (@typeInfo(Definitions).@"struct".field_names) |field| if (@field(source.definitions, field).len != 0) return null;
+            return 0;
+        }
+
+        fn hashKey(hasher: *std.hash.Wyhash, key: Key) void {
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(Key, &bytes, key, .little);
+            hasher.update(&bytes);
+        }
+
+        /// Every source's definitions in order, those an exclusion of a later source names left out.
+        fn combine(allocator: std.mem.Allocator, temporary: std.mem.Allocator, sources: []const Contribution) !Definitions {
             var combined: Definitions = .{};
             const info = @typeInfo(Definitions).@"struct";
             inline for (info.field_names, info.field_types) |field, Field| {
@@ -146,7 +230,7 @@ pub fn Registry(comptime Owner: type) type {
                     @field(combined, field) = entries;
                 } else {
                     var entries: std.ArrayList(T) = .empty;
-                    var excluded: std.HashMapUnmanaged(Key, void, KeyContext, 80) = .empty;
+                    var excluded: std.HashMapUnmanaged(Excluded, void, ExcludedContext, 80) = .empty;
                     var index = sources.len;
                     while (index > 0) {
                         index -= 1;
@@ -156,7 +240,7 @@ pub fn Registry(comptime Owner: type) type {
                         while (at > 0) {
                             at -= 1;
                             if (comptime @typeInfo(T) == .@"struct" and @hasField(T, "name")) {
-                                const key: Key = .{ .name = part[at].name, .registry = if (@hasField(T, "registry")) part[at].registry else "" };
+                                const key: Excluded = .{ .name = part[at].name, .registry = if (@hasField(T, "registry")) part[at].registry else "" };
                                 if (excluded.contains(key)) continue;
                             }
                             try entries.append(temporary, part[at]);
@@ -171,9 +255,7 @@ pub fn Registry(comptime Owner: type) type {
                     @field(combined, field) = try allocator.dupe(T, entries.items);
                 }
             }
-            version.definitions = combined;
-            version.data = try self.owner.compile(allocator, scratch.allocator(), combined);
-            return version;
+            return combined;
         }
 
         /// A contribution as a version keeps it: referenced if static, else cloned into its memory.
@@ -264,7 +346,7 @@ pub fn Registry(comptime Owner: type) type {
         /// A version built in this round in place of the one staged, which only the round held.
         fn replaceStaged(self: *Self, next: *Version) void {
             assert(self.staged and next != self.before);
-            if (self.version != self.before) destroy(self.version);
+            if (self.version != self.before) release(self.version);
             self.version = next;
             self.install(next.data);
         }
@@ -336,7 +418,7 @@ pub fn Registry(comptime Owner: type) type {
         fn cancelRound(self: *Self) void {
             if (!self.staged) return;
             assert(!self.publishing);
-            if (self.version != self.before) destroy(self.version);
+            if (self.version != self.before) release(self.version);
             self.version = self.before;
             self.install(self.before.data);
             self.staged = false;
@@ -345,13 +427,6 @@ pub fn Registry(comptime Owner: type) type {
             self.round +%= 1;
             var follower = self.first_follower;
             while (follower) |entry| : (follower = entry.next) entry.vtable.cancel(entry.context);
-        }
-
-        /// A version built for a round, and never shared.
-        fn destroy(version: *Version) void {
-            assert(version.users.load(.monotonic) == 1);
-            version.memory.deinit();
-            version.backing.destroy(version);
         }
 
         /// Initialization only. Definitions are owned and handler owners are borrowed.
@@ -375,40 +450,63 @@ pub fn Registry(comptime Owner: type) type {
         pub fn onChange(self: *Self, owner: anytype, comptime callback: anytype) !void {
             try self.listen(owner, callback, false);
         }
-        /// Makes a registry whose compile reads this one's data follow it: staged whenever this
-        /// one stages, and compiled once at the commit from all that is staged, so a failure
-        /// there fails the commit and cancels the round. It commits and cancels with this one.
-        pub fn addFollower(self: *Self, follower: anytype) !void {
+
+        /// This one, for a registry whose compile reads its data.
+        pub fn leader(self: *Self) Leader {
+            const Adapter = struct {
+                const vtable: Leader.VTable = .{ .key = key, .rank = rankOf, .add = addFollower };
+                fn key(raw: *anyopaque) ?Key {
+                    const registry: *Self = @ptrCast(@alignCast(raw));
+                    return registry.version.key;
+                }
+                fn rankOf(raw: *anyopaque) u32 {
+                    const registry: *Self = @ptrCast(@alignCast(raw));
+                    return registry.rank;
+                }
+                fn addFollower(raw: *anyopaque, follower: *Follower) void {
+                    const registry: *Self = @ptrCast(@alignCast(raw));
+                    assert(!registry.staged and !registry.publishing and !registry.failed);
+                    if (registry.last_follower) |previous| previous.next = follower else registry.first_follower = follower;
+                    registry.last_follower = follower;
+                }
+            };
+            return .{ .context = self, .vtable = &Adapter.vtable };
+        }
+
+        /// Follows a registry its compile reads: staged whenever it stages, and compiled once at
+        /// the commit from all that is staged, so a failure there fails the commit and cancels the
+        /// round. It commits and cancels with it. Its data is read as it is at each compile, so its
+        /// key is part of this one's.
+        pub fn follow(self: *Self, followed: Leader) !void {
             assert(!self.staged and !self.publishing and !self.failed);
             const Adapter = struct {
                 const vtable: Follower.VTable = .{ .mark = markFollower, .compile = compileFollower, .commit = commitFollower, .cancel = cancelFollower, .raise = raiseFollower };
                 fn markFollower(raw: *anyopaque) void {
-                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
-                    typed.registry.mark();
+                    const registry: *Self = @ptrCast(@alignCast(raw));
+                    registry.mark();
                 }
                 fn compileFollower(raw: *anyopaque, rank: u32) !u32 {
-                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
-                    return typed.registry.compileRank(rank);
+                    const registry: *Self = @ptrCast(@alignCast(raw));
+                    return registry.compileRank(rank);
                 }
                 fn commitFollower(raw: *anyopaque) !void {
-                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
-                    try typed.registry.commitHold();
+                    const registry: *Self = @ptrCast(@alignCast(raw));
+                    try registry.commitHold();
                 }
                 fn cancelFollower(raw: *anyopaque) void {
-                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
-                    typed.registry.cancelRound();
+                    const registry: *Self = @ptrCast(@alignCast(raw));
+                    registry.cancelRound();
                 }
                 fn raiseFollower(raw: *anyopaque, rank: u32) void {
-                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
-                    typed.registry.raise(rank);
+                    const registry: *Self = @ptrCast(@alignCast(raw));
+                    registry.raise(rank);
                 }
             };
-            assert(!follower.registry.staged);
-            follower.registry.raise(self.rank + 1);
+            try self.leaders.append(self.allocator, followed);
             const entry = try self.allocator.create(Follower);
-            entry.* = .{ .context = follower, .vtable = &Adapter.vtable };
-            if (self.last_follower) |previous| previous.next = entry else self.first_follower = entry;
-            self.last_follower = entry;
+            entry.* = .{ .context = self, .vtable = &Adapter.vtable };
+            followed.vtable.add(followed.context, entry);
+            self.raise(followed.vtable.rank(followed.context) + 1);
         }
         pub fn checkWith(self: *Self, owner: anytype, comptime callback: anytype) !void {
             try self.listen(owner, callback, true);
@@ -450,12 +548,20 @@ pub fn Registry(comptime Owner: type) type {
 }
 
 const TestLeader = struct {
+    pub const id = "test:leader";
     pub const Definitions = struct { values: []const u32 = &.{} };
     pub const Data = struct { sum: u32 };
     registry: Registry(TestLeader),
     sum: u32,
+    compiles: u32 = 0,
 
-    pub fn compile(_: *TestLeader, _: std.mem.Allocator, _: std.mem.Allocator, definitions: Definitions) !Data {
+    fn init(self: *TestLeader, allocator: std.mem.Allocator, configuration: Registry(TestLeader).Configuration) !void {
+        self.compiles = 0;
+        try Registry(TestLeader).init(self, allocator, configuration, &.{});
+    }
+
+    pub fn compile(self: *TestLeader, _: std.mem.Allocator, _: std.mem.Allocator, definitions: Definitions) !Data {
+        self.compiles += 1;
         var sum: u32 = 0;
         for (definitions.values) |value| sum += value;
         return .{ .sum = sum };
@@ -464,6 +570,7 @@ const TestLeader = struct {
 
 /// Follows two leaders, or one leader and a follower: what it reads, and how often it compiled.
 const TestFollower = struct {
+    pub const id = "test:follower";
     pub const Definitions = struct {};
     pub const Data = struct { total: u32 };
     registry: Registry(TestFollower),
@@ -471,10 +578,10 @@ const TestFollower = struct {
     reads: [2]*const u32,
     compiles: u32 = 0,
 
-    fn init(self: *TestFollower, allocator: std.mem.Allocator, reads: [2]*const u32) !void {
+    fn init(self: *TestFollower, allocator: std.mem.Allocator, reads: [2]*const u32, leaders: []const Leader, configuration: Registry(TestFollower).Configuration) !void {
         self.reads = reads;
         self.compiles = 0;
-        try Registry(TestFollower).init(self, allocator, .{});
+        try Registry(TestFollower).init(self, allocator, configuration, leaders);
     }
 
     pub fn compile(self: *TestFollower, _: std.mem.Allocator, _: std.mem.Allocator, _: Definitions) !Data {
@@ -491,17 +598,13 @@ test "followers compile once a commit, after what they follow, and a failure can
     const allocator = arena.allocator();
     var first: TestLeader = undefined;
     var second: TestLeader = undefined;
-    try Registry(TestLeader).init(&first, allocator, .{ .definitions = .{ .values = &.{1} } });
-    try Registry(TestLeader).init(&second, allocator, .{ .definitions = .{ .values = &.{2} } });
+    try first.init(allocator, .{ .definitions = .{ .values = &.{1} } });
+    try second.init(allocator, .{ .definitions = .{ .values = &.{2} } });
     // Follows both leaders. The book follows the first leader and the follower, so it ranks past both.
     var follower: TestFollower = undefined;
-    try follower.init(allocator, .{ &first.sum, &second.sum });
+    try follower.init(allocator, .{ &first.sum, &second.sum }, &.{ first.registry.leader(), second.registry.leader() }, .{});
     var book: TestFollower = undefined;
-    try book.init(allocator, .{ &first.sum, &follower.total });
-    try first.registry.addFollower(&book);
-    try first.registry.addFollower(&follower);
-    try second.registry.addFollower(&follower);
-    try follower.registry.addFollower(&book);
+    try book.init(allocator, .{ &first.sum, &follower.total }, &.{ first.registry.leader(), follower.registry.leader() }, .{});
     try std.testing.expectEqual(1, follower.registry.rank);
     try std.testing.expectEqual(2, book.registry.rank);
     try std.testing.expectEqual(3, follower.total);
@@ -539,7 +642,7 @@ test "a static contribution is referenced by every version, a transient one clon
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var leader: TestLeader = undefined;
-    try Registry(TestLeader).init(&leader, arena.allocator(), .{});
+    try leader.init(arena.allocator(), .{});
     const constant = [_]u32{ 3, 4 };
     var change = try leader.registry.stageContribution(null, .{ .definitions = .{ .values = &constant }, .static = true });
     try change.commit();
@@ -557,4 +660,43 @@ test "a static contribution is referenced by every version, a transient one clon
     try std.testing.expect(!sources[2].static and sources[2].definitions.values.ptr != freed);
     try std.testing.expectEqualSlices(u32, &.{5}, sources[2].definitions.values);
     try std.testing.expectEqual(3 + 4 + 5 + 1, leader.sum);
+}
+
+test "what the build compiled is taken by the key of what it was compiled from, and nothing else" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const keyed = [_]u32{ 3, 4 };
+    // The build: every version with a key recorded, as the generator runs it.
+    var leader_built: std.ArrayList(Registry(TestLeader).Compiled) = .empty;
+    var follower_built: std.ArrayList(Registry(TestFollower).Compiled) = .empty;
+    {
+        var leader: TestLeader = undefined;
+        try leader.init(allocator, .{ .recorded = &leader_built });
+        var follower: TestFollower = undefined;
+        try follower.init(allocator, .{ &leader.sum, &leader.sum }, &.{leader.registry.leader()}, .{ .recorded = &follower_built });
+        var change = try leader.registry.stageContribution(null, .{ .definitions = .{ .values = &keyed }, .static = true, .key = 7 });
+        try change.commit();
+        try std.testing.expectEqual(14, follower.total);
+    }
+    try std.testing.expectEqual(2, leader_built.items.len);
+    try std.testing.expectEqual(2, follower_built.items.len);
+
+    // A server: the same versions compile nothing, and take what the build compiled.
+    var leader: TestLeader = undefined;
+    try leader.init(allocator, .{ .compiled = leader_built.items });
+    var follower: TestFollower = undefined;
+    try follower.init(allocator, .{ &leader.sum, &leader.sum }, &.{leader.registry.leader()}, .{ .compiled = follower_built.items });
+    var change = try leader.registry.stageContribution(null, .{ .definitions = .{ .values = &keyed }, .static = true, .key = 7 });
+    try change.commit();
+    try std.testing.expectEqual(0, leader.compiles);
+    try std.testing.expectEqual(0, follower.compiles);
+    try std.testing.expectEqual(7, leader.sum);
+    try std.testing.expectEqual(14, follower.total);
+
+    // A source without a key compiles, and so does every follower of it.
+    try leader.registry.add(.{ .values = &.{1} });
+    try std.testing.expectEqual(1, leader.compiles);
+    try std.testing.expectEqual(1, follower.compiles);
+    try std.testing.expectEqual(16, follower.total);
 }

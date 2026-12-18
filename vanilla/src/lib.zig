@@ -188,24 +188,27 @@ pub const item = @import("vanilla_item_entities").item;
 pub const Flat = @import("vanilla_world").flat.Flat;
 pub const RegistryIdentity = @import("vanilla_content").registry_identity.RegistryIdentity;
 
+/// What the game's own registries compile to, from the build: a start takes it instead of compiling.
+const compiled = @import("compiled_registries");
+
 const defaults = lightning_rod.plugin.compose(.{
-    lightning_rod.plugin.configured(Items.Registry, .{}),
-    lightning_rod.plugin.configured(Blocks, .{}),
+    lightning_rod.plugin.configured(Items.Registry, compiled.items(Items.Registry.Configuration)),
+    lightning_rod.plugin.configured(Blocks, compiled.blocks(Blocks.Configuration)),
     // What signs send clients, at most, before terrain sizes what it reads.
     lightning_rod.plugin.configured(SignEntities, .{}),
-    lightning_rod.plugin.configured(Dimensions, .{}),
-    lightning_rod.plugin.configured(Enchantments.Registry, .{}),
-    lightning_rod.plugin.configured(ClientRegistries, .{}),
-    lightning_rod.plugin.configured(Recipes, .{}),
-    lightning_rod.plugin.configured(RecipeBook.Registry, .{}),
+    lightning_rod.plugin.configured(Dimensions, compiled.dimensions(Dimensions.Configuration)),
+    lightning_rod.plugin.configured(Enchantments.Registry, compiled.enchantments(Enchantments.Registry.Configuration)),
+    lightning_rod.plugin.configured(ClientRegistries, compiled.client(ClientRegistries.Configuration)),
+    lightning_rod.plugin.configured(Recipes, compiled.recipes(Recipes.Configuration)),
+    lightning_rod.plugin.configured(RecipeBook.Registry, compiled.book(RecipeBook.Registry.Configuration)),
     // Loot tables, which recipe types may smelt for.
-    lightning_rod.plugin.configured(Loot, .{}),
+    lightning_rod.plugin.configured(Loot, compiled.loot(Loot.Configuration)),
     // Recipe types, each compiling its own and giving the book its part.
-    lightning_rod.plugin.configured(Crafting, .{}),
-    lightning_rod.plugin.configured(Furnaces, .{}),
-    lightning_rod.plugin.configured(CampfireRecipes, .{}),
-    lightning_rod.plugin.configured(Mining.Registry, .{}),
-    lightning_rod.plugin.configured(Placement.Registry, .{}),
+    lightning_rod.plugin.configured(Crafting, compiled.crafting(Crafting.Configuration)),
+    lightning_rod.plugin.configured(Furnaces, compiled.furnaces(Furnaces.Configuration)),
+    lightning_rod.plugin.configured(CampfireRecipes, compiled.campfires(CampfireRecipes.Configuration)),
+    lightning_rod.plugin.configured(Mining.Registry, compiled.mining(Mining.Registry.Configuration)),
+    lightning_rod.plugin.configured(Placement.Registry, compiled.placement(Placement.Registry.Configuration)),
     lightning_rod.plugin.configured(Vanilla, .{}),
     lightning_rod.plugin.configured(RecordWorkspaces, .{}),
     lightning_rod.plugin.configured(sessions.World, .{}),

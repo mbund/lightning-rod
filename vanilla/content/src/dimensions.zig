@@ -26,7 +26,7 @@ pub const Dimensions = struct {
     client: Registries,
     pub fn init(allocator: std.mem.Allocator, configuration: Configuration) !*Dimensions {
         const self = try allocator.create(Dimensions);
-        try registry.Registry(Dimensions).init(self, allocator, configuration);
+        try registry.Registry(Dimensions).init(self, allocator, configuration, &.{});
         return self;
     }
     pub fn addDefinitions(self: *Dimensions, definitions: Definitions) !void {

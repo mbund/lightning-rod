@@ -18,8 +18,7 @@ pub const Loot = struct {
         const self = try allocator.create(Loot);
         self.deps = deps;
         self.smelter = null;
-        try registry.Registry(Loot).init(self, allocator, configuration);
-        try deps.items.registry.onChange(self, refresh);
+        try registry.Registry(Loot).init(self, allocator, configuration, &.{deps.items.registry.leader()});
         return self;
     }
     /// Startup only: what furnace_smelt asks what an item smelts into.
@@ -30,9 +29,6 @@ pub const Loot = struct {
 
     pub fn addTables(self: *Loot, definitions: []const loot.Definition) !void {
         try self.registry.add(.{ .tables = definitions });
-    }
-    fn refresh(self: *Loot) !void {
-        try self.registry.refresh();
     }
     pub fn compile(self: *Loot, allocator: std.mem.Allocator, scratch: std.mem.Allocator, definitions: Definitions) !Data {
         return .{ .tables = try loot.Tables.prepare(allocator, scratch, &self.deps.items.tags, definitions.tables) };

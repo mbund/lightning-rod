@@ -75,32 +75,37 @@ fn selectedEntries(allocator: std.mem.Allocator, declarations: []const Registrie
     }
     return result.items;
 }
-/// `static`: the definitions live as long as the program, as generated ones do, so registries
-/// reference the parts that are theirs whole instead of cloning them.
-pub fn register(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources, static: bool) !Sources {
-    return registerExcluded(deps, allocator, definitions, previous, .{}, static);
+/// The key the game's own definitions are staged with, in the build as in a server: what the build
+/// compiled from them is taken, not compiled again.
+pub const vanilla_key: registry.Key = std.hash.Wyhash.hash(0, "minecraft:vanilla_definitions");
+
+/// `vanilla`: the game's own definitions, which the build stages alike. Registries take what the
+/// build compiled from them, and reference the parts generated whole instead of cloning them.
+pub fn register(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources, vanilla: bool) !Sources {
+    return registerExcluded(deps, allocator, definitions, previous, .{}, vanilla);
 }
 
-pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources, exclusions: Exclusions, static: bool) !Sources {
-    var items = try deps.items.registry.stageExcluded(if (previous) |value| value.items else null, .{ .items = definitions.items, .tags = try selectedTags(allocator, definitions.tags, "minecraft:item"), .remainders = definitions.remainders }, exclusions.items);
+pub fn registerExcluded(deps: Dependencies, allocator: std.mem.Allocator, definitions: types.Definitions, previous: ?Sources, exclusions: Exclusions, vanilla: bool) !Sources {
+    const key: ?registry.Key = if (vanilla) vanilla_key else null;
+    var items = try deps.items.registry.stageContribution(if (previous) |value| value.items else null, .{ .definitions = .{ .items = definitions.items, .tags = try selectedTags(allocator, definitions.tags, "minecraft:item"), .remainders = definitions.remainders }, .exclusions = exclusions.items, .key = key });
     errdefer items.cancel();
-    var blocks = try deps.blocks.registry.stageExcluded(if (previous) |value| value.blocks else null, .{ .visibility = definitions.visibility, .states = definitions.block_states, .physics = definitions.physics, .lighting = definitions.lighting, .tags = try selectedTags(allocator, definitions.tags, "minecraft:block") }, exclusions.blocks);
+    var blocks = try deps.blocks.registry.stageContribution(if (previous) |value| value.blocks else null, .{ .definitions = .{ .visibility = definitions.visibility, .states = definitions.block_states, .physics = definitions.physics, .lighting = definitions.lighting, .tags = try selectedTags(allocator, definitions.tags, "minecraft:block") }, .exclusions = exclusions.blocks, .key = key });
     errdefer blocks.cancel();
-    var dimensions = try deps.dimensions.registry.stageExcluded(if (previous) |value| value.dimensions else null, .{ .dimensions = definitions.dimension_types, .tags = try selectedTags(allocator, definitions.tags, "minecraft:dimension_type") }, exclusions.dimensions);
+    var dimensions = try deps.dimensions.registry.stageContribution(if (previous) |value| value.dimensions else null, .{ .definitions = .{ .dimensions = definitions.dimension_types, .tags = try selectedTags(allocator, definitions.tags, "minecraft:dimension_type") }, .exclusions = exclusions.dimensions, .key = key });
     errdefer dimensions.cancel();
-    var enchantments = try deps.enchantments.registry.stageExcluded(if (previous) |value| value.enchantments else null, .{ .entries = try selectedEntries(allocator, definitions.registries, "minecraft:enchantment"), .tags = try selectedTags(allocator, definitions.tags, "minecraft:enchantment"), .effects = definitions.enchantments }, exclusions.enchantments);
+    var enchantments = try deps.enchantments.registry.stageContribution(if (previous) |value| value.enchantments else null, .{ .definitions = .{ .entries = try selectedEntries(allocator, definitions.registries, "minecraft:enchantment"), .tags = try selectedTags(allocator, definitions.tags, "minecraft:enchantment"), .effects = definitions.enchantments }, .exclusions = exclusions.enchantments, .key = key });
     errdefer enchantments.cancel();
-    var client = try deps.client.registry.stageExcluded(if (previous) |value| value.client else null, .{ .entries = try selectedEntries(allocator, definitions.registries, null), .tags = try selectedTags(allocator, definitions.tags, null), .presentations = definitions.client_registries }, exclusions.client);
+    var client = try deps.client.registry.stageContribution(if (previous) |value| value.client else null, .{ .definitions = .{ .entries = try selectedEntries(allocator, definitions.registries, null), .tags = try selectedTags(allocator, definitions.tags, null), .presentations = definitions.client_registries }, .exclusions = exclusions.client, .key = key });
     errdefer client.cancel();
-    var recipe_entries = try deps.recipes.registry.stageContribution(if (previous) |value| value.recipes else null, .{ .definitions = .{ .recipes = definitions.recipes }, .exclusions = exclusions.recipes, .static = static });
+    var recipe_entries = try deps.recipes.registry.stageContribution(if (previous) |value| value.recipes else null, .{ .definitions = .{ .recipes = definitions.recipes }, .exclusions = exclusions.recipes, .static = vanilla, .key = key });
     errdefer recipe_entries.cancel();
-    var loot = try deps.loot.registry.stageContribution(if (previous) |value| value.loot else null, .{ .definitions = .{ .tables = definitions.loot_tables }, .exclusions = exclusions.loot, .static = static });
+    var loot = try deps.loot.registry.stageContribution(if (previous) |value| value.loot else null, .{ .definitions = .{ .tables = definitions.loot_tables }, .exclusions = exclusions.loot, .static = vanilla, .key = key });
     errdefer loot.cancel();
-    var mining = try deps.mining.registry.stageExcluded(if (previous) |value| value.mining else null, .{ .blocks = definitions.mining }, exclusions.mining);
+    var mining = try deps.mining.registry.stageContribution(if (previous) |value| value.mining else null, .{ .definitions = .{ .blocks = definitions.mining }, .exclusions = exclusions.mining, .key = key });
     errdefer mining.cancel();
-    var placement = try deps.placement.registry.stageExcluded(if (previous) |value| value.placement else null, .{ .items = definitions.placement }, exclusions.placement);
+    var placement = try deps.placement.registry.stageContribution(if (previous) |value| value.placement else null, .{ .definitions = .{ .items = definitions.placement }, .exclusions = exclusions.placement, .key = key });
     errdefer placement.cancel();
-    var book = try deps.book.registry.stageContribution(if (previous) |value| value.book else null, .{ .definitions = .{ .unlocks = definitions.recipe_unlocks }, .exclusions = exclusions.book, .static = static });
+    var book = try deps.book.registry.stageContribution(if (previous) |value| value.book else null, .{ .definitions = .{ .unlocks = definitions.recipe_unlocks }, .exclusions = exclusions.book, .static = vanilla, .key = key });
     errdefer book.cancel();
     try items.commit();
     try blocks.commit();
@@ -142,10 +147,7 @@ pub fn configureProtocols(deps: Dependencies, comptime Catalog: type, allocator:
     const temporary = scratch.allocator();
     var entries: std.ArrayList(Registries.Registry) = .empty;
     inline for (.{ deps.items.client, deps.blocks.client, deps.dimensions.client, deps.enchantments.client, deps.client.client }) |client| try entries.appendSlice(temporary, client.values);
-    var names: std.StringHashMapUnmanaged(usize) = .empty;
-    try names.ensureTotalCapacity(temporary, @intCast(entries.items.len));
-    for (entries.items, 0..) |entry, index| names.putAssumeCapacityNoClobber(entry.name, index);
-    const view: Registries = .{ .values = entries.items, .names = names };
+    const view: Registries = .{ .values = entries.items, .order = try Registries.sorted(Registries.Registry, temporary, entries.items) };
     try view.validatePresentations(deps.client.presentations);
     try protocols.configure(&view, deps.client.presentations, Catalog, allocator, catalog);
 }
