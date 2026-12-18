@@ -50,9 +50,15 @@ pub fn Registry(comptime Owner: type) type {
             context: *anyopaque,
             vtable: *const VTable,
             const VTable = struct {
-                stage: *const fn (*anyopaque) anyerror!void,
+                /// Staged with its leader, its compile left for the leader's commit.
+                mark: *const fn (*anyopaque) void,
+                /// What a stage left uncompiled at a rank compiled, in it and its followers. The
+                /// highest rank among them.
+                compile: *const fn (*anyopaque, u32) anyerror!u32,
                 commit: *const fn (*anyopaque) anyerror!void,
                 cancel: *const fn (*anyopaque) void,
+                /// Ranked past a leader, and its own followers past it.
+                raise: *const fn (*anyopaque, u32) void,
             };
         };
         owner: *Owner,
@@ -68,7 +74,12 @@ pub fn Registry(comptime Owner: type) type {
         before: *Version = undefined,
         holds: u32 = 0,
         round: u32 = 0,
+        /// Above every registry this one follows: a commit compiles followers rank by rank, so
+        /// each compiles once, after all it reads.
+        rank: u32 = 0,
         staged: bool = false,
+        /// Staged by a leader and not compiled since.
+        dirty: bool = false,
         failed: bool = false,
         publishing: bool = false,
 
@@ -185,8 +196,14 @@ pub fn Registry(comptime Owner: type) type {
                 if (self.registry.staged and self.registry.round == self.round) self.registry.cancelRound();
             }
 
+            /// Compiles the followers its round's stages left, each once from all that is staged,
+            /// then commits. A follower's failure cancels the round, as a stage's does.
             pub fn commit(self: *Change) !void {
                 assert(!self.finished and self.registry.staged and self.registry.round == self.round);
+                self.registry.compileFollowers() catch |err| {
+                    self.registry.cancelRound();
+                    return err;
+                };
                 self.finished = true;
                 try self.registry.commitHold();
             }
@@ -204,8 +221,9 @@ pub fn Registry(comptime Owner: type) type {
         }
 
         /// Stages a version and holds it until a commit for each stage. A registry staged again
-        /// before its round is committed, by a source or as a follower, compiles once more from
-        /// what is staged, and the round publishes at its last commit. A failure cancels the round.
+        /// before its round is committed, by a source, compiles once more from what is staged,
+        /// and the round publishes at its last commit. Its followers are staged uncompiled: they
+        /// compile at the commit. A failure cancels the round.
         fn hold(self: *Self, replace: ?usize, contribution: Contribution) !void {
             assert(!self.publishing and !self.failed);
             const first = !self.staged;
@@ -213,28 +231,78 @@ pub fn Registry(comptime Owner: type) type {
                 if (!first) self.cancelRound();
                 return err;
             };
-            const current = self.version;
-            if (first) {
-                self.before = current;
-                self.round +%= 1;
-                self.staged = true;
-            } else destroy(current);
-            self.version = next;
-            self.install(next.data);
+            self.begin();
+            self.replaceStaged(next);
             self.holds += 1;
-            var follower = self.first_follower;
-            while (follower) |entry| : (follower = entry.next) entry.vtable.stage(entry.context) catch |err| {
-                self.cancelRound();
-                return err;
-            };
+            self.markFollowers();
         }
 
-        fn restage(self: *Self) !void {
-            try self.hold(0, self.version.sources[0]);
+        /// The round begins, its version until now kept to go back to.
+        fn begin(self: *Self) void {
+            if (self.staged) return;
+            self.before = self.version;
+            self.round +%= 1;
+            self.staged = true;
+        }
+
+        /// A version built in this round in place of the one staged, which only the round held.
+        fn replaceStaged(self: *Self, next: *Version) void {
+            assert(self.staged and next != self.before);
+            if (self.version != self.before) destroy(self.version);
+            self.version = next;
+            self.install(next.data);
+        }
+
+        /// Staged as a follower: held until its leader commits, compiled before that.
+        fn mark(self: *Self) void {
+            assert(!self.publishing and !self.failed);
+            self.begin();
+            self.dirty = true;
+            self.holds += 1;
+            self.markFollowers();
+        }
+
+        fn markFollowers(self: *Self) void {
+            var follower = self.first_follower;
+            while (follower) |entry| : (follower = entry.next) entry.vtable.mark(entry.context);
+        }
+
+        /// Every follower a stage left uncompiled compiled, rank by rank, so each reads leaders
+        /// already compiled and compiles once however many leaders staged it.
+        fn compileFollowers(self: *Self) !void {
+            var rank = self.rank + 1;
+            while (true) : (rank += 1) {
+                var highest = self.rank;
+                var follower = self.first_follower;
+                while (follower) |entry| : (follower = entry.next) highest = @max(highest, try entry.vtable.compile(entry.context, rank));
+                if (highest <= rank) return;
+            }
+        }
+
+        /// This one compiled if a stage left it and its rank is `rank`, and its followers looked
+        /// at. The highest rank among them.
+        fn compileRank(self: *Self, rank: u32) !u32 {
+            if (self.rank == rank and self.dirty) {
+                assert(self.staged);
+                const next = try self.build(0, self.version.sources[0], true);
+                self.replaceStaged(next);
+                self.dirty = false;
+            }
+            var highest = self.rank;
+            var follower = self.first_follower;
+            while (follower) |entry| : (follower = entry.next) highest = @max(highest, try entry.vtable.compile(entry.context, rank));
+            return highest;
+        }
+
+        fn raise(self: *Self, rank: u32) void {
+            if (self.rank >= rank) return;
+            self.rank = rank;
+            var follower = self.first_follower;
+            while (follower) |entry| : (follower = entry.next) entry.vtable.raise(entry.context, rank + 1);
         }
 
         fn commitHold(self: *Self) !void {
-            assert(self.staged and self.holds > 0 and !self.failed and !self.publishing);
+            assert(self.staged and self.holds > 0 and !self.failed and !self.publishing and !self.dirty);
             errdefer self.failed = true;
             self.holds -= 1;
             if (self.holds == 0) {
@@ -252,10 +320,11 @@ pub fn Registry(comptime Owner: type) type {
         fn cancelRound(self: *Self) void {
             if (!self.staged) return;
             assert(!self.publishing);
-            destroy(self.version);
+            if (self.version != self.before) destroy(self.version);
             self.version = self.before;
             self.install(self.before.data);
             self.staged = false;
+            self.dirty = false;
             self.holds = 0;
             self.round +%= 1;
             var follower = self.first_follower;
@@ -291,16 +360,20 @@ pub fn Registry(comptime Owner: type) type {
         pub fn onChange(self: *Self, owner: anytype, comptime callback: anytype) !void {
             try self.listen(owner, callback, false);
         }
-        /// Makes a registry whose compile reads this one's data follow it: it compiles again
-        /// whenever this one stages, so it sees what is staged, and a failure there fails the stage.
-        /// It commits and cancels with this one.
+        /// Makes a registry whose compile reads this one's data follow it: staged whenever this
+        /// one stages, and compiled once at the commit from all that is staged, so a failure
+        /// there fails the commit and cancels the round. It commits and cancels with this one.
         pub fn addFollower(self: *Self, follower: anytype) !void {
             assert(!self.staged and !self.publishing and !self.failed);
             const Adapter = struct {
-                const vtable: Follower.VTable = .{ .stage = stageFollower, .commit = commitFollower, .cancel = cancelFollower };
-                fn stageFollower(raw: *anyopaque) !void {
+                const vtable: Follower.VTable = .{ .mark = markFollower, .compile = compileFollower, .commit = commitFollower, .cancel = cancelFollower, .raise = raiseFollower };
+                fn markFollower(raw: *anyopaque) void {
                     const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
-                    try typed.registry.restage();
+                    typed.registry.mark();
+                }
+                fn compileFollower(raw: *anyopaque, rank: u32) !u32 {
+                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
+                    return typed.registry.compileRank(rank);
                 }
                 fn commitFollower(raw: *anyopaque) !void {
                     const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
@@ -310,7 +383,13 @@ pub fn Registry(comptime Owner: type) type {
                     const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
                     typed.registry.cancelRound();
                 }
+                fn raiseFollower(raw: *anyopaque, rank: u32) void {
+                    const typed: @TypeOf(follower) = @ptrCast(@alignCast(raw));
+                    typed.registry.raise(rank);
+                }
             };
+            assert(!follower.registry.staged);
+            follower.registry.raise(self.rank + 1);
             const entry = try self.allocator.create(Follower);
             entry.* = .{ .context = follower, .vtable = &Adapter.vtable };
             if (self.last_follower) |previous| previous.next = entry else self.first_follower = entry;
@@ -353,4 +432,90 @@ pub fn Registry(comptime Owner: type) type {
             }
         }
     };
+}
+
+const TestLeader = struct {
+    pub const Definitions = struct { values: []const u32 = &.{} };
+    pub const Data = struct { sum: u32 };
+    registry: Registry(TestLeader),
+    sum: u32,
+
+    pub fn compile(_: *TestLeader, _: std.mem.Allocator, _: std.mem.Allocator, definitions: Definitions) !Data {
+        var sum: u32 = 0;
+        for (definitions.values) |value| sum += value;
+        return .{ .sum = sum };
+    }
+};
+
+/// Follows two leaders, or one leader and a follower: what it reads, and how often it compiled.
+const TestFollower = struct {
+    pub const Definitions = struct {};
+    pub const Data = struct { total: u32 };
+    registry: Registry(TestFollower),
+    total: u32,
+    reads: [2]*const u32,
+    compiles: u32 = 0,
+
+    fn init(self: *TestFollower, allocator: std.mem.Allocator, reads: [2]*const u32) !void {
+        self.reads = reads;
+        self.compiles = 0;
+        try Registry(TestFollower).init(self, allocator, .{});
+    }
+
+    pub fn compile(self: *TestFollower, _: std.mem.Allocator, _: std.mem.Allocator, _: Definitions) !Data {
+        self.compiles += 1;
+        const total = self.reads[0].* + self.reads[1].*;
+        if (total > 100) return error.TestTotalTooLarge;
+        return .{ .total = total };
+    }
+};
+
+test "followers compile once a commit, after what they follow, and a failure cancels the round" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var first: TestLeader = undefined;
+    var second: TestLeader = undefined;
+    try Registry(TestLeader).init(&first, allocator, .{ .definitions = .{ .values = &.{1} } });
+    try Registry(TestLeader).init(&second, allocator, .{ .definitions = .{ .values = &.{2} } });
+    // Follows both leaders. The book follows the first leader and the follower, so it ranks past both.
+    var follower: TestFollower = undefined;
+    try follower.init(allocator, .{ &first.sum, &second.sum });
+    var book: TestFollower = undefined;
+    try book.init(allocator, .{ &first.sum, &follower.total });
+    try first.registry.addFollower(&book);
+    try first.registry.addFollower(&follower);
+    try second.registry.addFollower(&follower);
+    try follower.registry.addFollower(&book);
+    try std.testing.expectEqual(1, follower.registry.rank);
+    try std.testing.expectEqual(2, book.registry.rank);
+    try std.testing.expectEqual(3, follower.total);
+
+    // Both leaders staged, then committed: each follower compiles once, the book after the follower.
+    var one = try first.registry.stage(null, .{ .values = &.{10} });
+    var two = try second.registry.stage(null, .{ .values = &.{20} });
+    try std.testing.expectEqual(1, follower.compiles);
+    try std.testing.expectEqual(1, book.compiles);
+    try one.commit();
+    try two.commit();
+    try std.testing.expectEqual(2, follower.compiles);
+    try std.testing.expectEqual(2, book.compiles);
+    try std.testing.expectEqual(33, follower.total);
+    try std.testing.expectEqual(11 + 33, book.total);
+    try std.testing.expect(!follower.registry.staged and !book.registry.staged);
+
+    // A follower refusing what is staged refuses the commit: every registry is as it was.
+    var refused = try first.registry.stage(null, .{ .values = &.{90} });
+    try std.testing.expectError(error.TestTotalTooLarge, refused.commit());
+    refused.cancel();
+    try std.testing.expectEqual(11, first.sum);
+    try std.testing.expectEqual(33, follower.total);
+    try std.testing.expectEqual(44, book.total);
+    try std.testing.expect(!first.registry.staged and !follower.registry.staged and !book.registry.staged);
+    try std.testing.expect(!follower.registry.dirty and !book.registry.dirty);
+
+    // The next round goes through.
+    try first.registry.add(.{ .values = &.{5} });
+    try std.testing.expectEqual(38, follower.total);
+    try std.testing.expectEqual(16 + 38, book.total);
 }
