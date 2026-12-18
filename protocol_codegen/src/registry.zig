@@ -135,11 +135,11 @@ pub fn main(init: std.process.Init) !void {
     }
     try output.appendSlice("};\n\n");
 
-    try writeNamedRegistry(&output, "item", try release.names("minecraft:item"));
+    try writeNamedRegistry(&output, allocator, "item", try release.names("minecraft:item"));
     try output.append('\n');
-    try writeNamedRegistry(&output, "enchantment", try release.names("minecraft:enchantment"));
-    try writeMappedRegistry(&output, "data_component", "dataComponent", try release.names("minecraft:data_component_type"));
-    try writeMappedRegistry(&output, "particle", "particle", try release.names("minecraft:particle_type"));
+    try writeNamedRegistry(&output, allocator, "enchantment", try release.names("minecraft:enchantment"));
+    try writeMappedRegistry(&output, allocator, "data_component", "dataComponent", try release.names("minecraft:data_component_type"));
+    try writeMappedRegistry(&output, allocator, "particle", "particle", try release.names("minecraft:particle_type"));
 
     try writeSoundIds(&output, allocator, try release.names("minecraft:sound_event"));
 
@@ -170,15 +170,13 @@ pub fn main(init: std.process.Init) !void {
     if (reader.seek != snapshot.len) return error.InvalidSnapshot;
     try output.appendSlice("};\n");
 
+    const biomes = try release.names("minecraft:worldgen/biome");
+    if (biomes.len > std.math.maxInt(u8) + 1) return error.TooManyBiomes;
     try output.appendSlice("\npub const biome_names = &[_][]const u8{\n");
-    for (try release.names("minecraft:worldgen/biome")) |name| try output.print("    \"minecraft:{s}\",\n", .{name});
-    try output.appendSlice(
-        "};\n\n" ++
-            "pub fn biomeId(name: []const u8) ?u8 {\n" ++
-            "    for (biome_names, 0..) |candidate, biome_id| if (std.mem.eql(u8, candidate, name)) return @intCast(biome_id);\n" ++
-            "    return null;\n" ++
-            "}\n\n",
-    );
+    for (biomes) |name| try output.print("    \"minecraft:{s}\",\n", .{name});
+    try output.appendSlice("};\n\n");
+    try writeNameOrder(&output, allocator, "biome", biomes);
+    try writeNameSearch(&output, "biome", "biome", "u8");
 
     try output.appendSlice("\npub const items = &[_]ItemInfo{\n");
     var blocks_by_name = std.StringHashMap(std.json.ObjectMap).init(allocator);
@@ -405,7 +403,7 @@ fn writeCanonicalTranslations(output: *std.array_list.Managed(u8), allocator: st
     try output.appendSlice("};\n");
 
     const item_identity = try writeIdTranslations(output, allocator, "item", try target.names("minecraft:item"), try canonical.names("minecraft:item"), 0);
-    try writeNamedRegistry(output, "entity", try target.names("minecraft:entity_type"));
+    try writeNamedRegistry(output, allocator, "entity", try target.names("minecraft:entity_type"));
     const entity_identity = try writeIdTranslations(output, allocator, "entity", try target.names("minecraft:entity_type"), try canonical.names("minecraft:entity_type"), 0);
     identity = identity and item_identity and entity_identity;
     try output.print("\npub const canonical_registries_identity = {};\n", .{identity});
@@ -469,31 +467,74 @@ fn writeSoundIds(output: *std.array_list.Managed(u8), allocator: std.mem.Allocat
     );
 }
 
-fn writeNamedRegistry(output: *std.array_list.Managed(u8), comptime prefix: []const u8, names: []const []const u8) !void {
+fn writeNamedRegistry(output: *std.array_list.Managed(u8), allocator: std.mem.Allocator, comptime prefix: []const u8, names: []const []const u8) !void {
     try output.print("pub const {s}_names = &[_][]const u8{{\n", .{prefix});
     for (names) |name| try output.print("    \"minecraft:{s}\",\n", .{name});
-    try writeRegistryLookup(output, prefix, prefix);
+    try writeRegistryLookup(output, allocator, prefix, prefix, names);
     try output.print("pub const {s}_ids = struct {{\n", .{prefix});
     for (names, 0..) |name, id| try output.print("    pub const @\"{s}\": i32 = {};\n", .{ name, id });
     try output.appendSlice("};\n\n");
 }
 
-fn writeMappedRegistry(output: *std.array_list.Managed(u8), comptime prefix: []const u8, comptime function_prefix: []const u8, names: []const []const u8) !void {
+fn writeMappedRegistry(output: *std.array_list.Managed(u8), allocator: std.mem.Allocator, comptime prefix: []const u8, comptime function_prefix: []const u8, names: []const []const u8) !void {
     try output.print("pub const {s}_names = &[_][]const u8{{\n", .{prefix});
     for (names) |name| try output.print("    \"minecraft:{s}\",\n", .{name});
-    try writeRegistryLookup(output, prefix, function_prefix);
+    try writeRegistryLookup(output, allocator, prefix, function_prefix, names);
 }
 
-fn writeRegistryLookup(output: *std.array_list.Managed(u8), comptime names: []const u8, comptime functions: []const u8) !void {
+fn writeRegistryLookup(output: *std.array_list.Managed(u8), allocator: std.mem.Allocator, comptime names: []const u8, comptime functions: []const u8, entries: []const []const u8) !void {
     try output.print(
         "}};\n\npub fn {s}Name(id: i32) ?[]const u8 {{\n" ++
             "    if (id < 0 or id >= {s}_names.len) return null;\n" ++
             "    return {s}_names[@intCast(id)];\n" ++
-            "}}\n\npub fn {s}Id(name: []const u8) ?i32 {{\n" ++
-            "    for ({s}_names, 0..) |candidate, id| if (std.mem.eql(u8, candidate, name)) return @intCast(id);\n" ++
+            "}}\n\n",
+        .{ functions, names, names },
+    );
+    try writeNameOrder(output, allocator, names, entries);
+    try writeNameSearch(output, names, functions, "i32");
+}
+
+/// The entries of a registry in the byte order of their names, which a lookup by name halves. All
+/// share the `minecraft:` the names are written with, so the bare names sort the same. Two entries of
+/// one name would make the lookup ambiguous, so none may.
+fn writeNameOrder(output: *std.array_list.Managed(u8), allocator: std.mem.Allocator, comptime names: []const u8, entries: []const []const u8) !void {
+    if (entries.len > std.math.maxInt(u16) + 1) return error.TooManyRegistryEntries;
+    const order = try allocator.alloc(u16, entries.len);
+    defer allocator.free(order);
+    for (order, 0..) |*entry, index| entry.* = @intCast(index);
+    const Names = struct {
+        fn before(all: []const []const u8, a: u16, b: u16) bool {
+            return std.mem.order(u8, all[a], all[b]) == .lt;
+        }
+    };
+    std.sort.pdq(u16, order, entries, Names.before);
+    if (order.len > 1) for (order[1..], order[0 .. order.len - 1]) |entry, previous| {
+        if (!Names.before(entries, previous, entry)) return error.DuplicateRegistryName;
+    };
+    try output.print("/// Every entry of {s}_names, in the byte order of its name.\npub const {s}_order = [_]u16{{\n", .{ names, names });
+    for (order) |entry| try output.print("    {},\n", .{entry});
+    try output.appendSlice("};\n\n");
+}
+
+/// An entry by its name, found by halving the order `writeNameOrder` wrote.
+fn writeNameSearch(output: *std.array_list.Managed(u8), comptime names: []const u8, comptime functions: []const u8, comptime result: []const u8) !void {
+    try output.print(
+        "/// An entry by its name, found by halving `{s}_order`.\n" ++
+            "pub fn {s}Id(name: []const u8) ?{s} {{\n" ++
+            "    var low: usize = 0;\n" ++
+            "    var high: usize = {s}_order.len;\n" ++
+            "    while (low < high) {{\n" ++
+            "        const middle = low + (high - low) / 2;\n" ++
+            "        const id = {s}_order[middle];\n" ++
+            "        switch (std.mem.order(u8, {s}_names[id], name)) {{\n" ++
+            "            .lt => low = middle + 1,\n" ++
+            "            .gt => high = middle,\n" ++
+            "            .eq => return @intCast(id),\n" ++
+            "        }}\n" ++
+            "    }}\n" ++
             "    return null;\n" ++
             "}}\n\n",
-        .{ functions, names, names, functions, names },
+        .{ names, functions, result, names, names, names },
     );
 }
 

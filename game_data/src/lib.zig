@@ -31,6 +31,28 @@ const FuelSnapshot = struct {
 };
 pub const fuels = fuel_data.Data(registry.items.len, FuelSnapshot);
 
+/// Every entry of a registry is found by its name, a name of none is not, and the order halved is
+/// the byte order of the names.
+fn expectLookup(comptime Result: type, names: []const []const u8, order: []const u16, lookup: *const fn ([]const u8) ?Result) !void {
+    for (names, 0..) |name, id| try std.testing.expectEqual(@as(?Result, @intCast(id)), lookup(name));
+    try std.testing.expectEqual(@as(?Result, null), lookup(""));
+    try std.testing.expectEqual(@as(?Result, null), lookup("minecraft:zzz"));
+    try std.testing.expectEqual(@as(?Result, null), lookup("minecraft:"));
+    try std.testing.expectEqual(names.len, order.len);
+    for (order[1..], order[0 .. order.len - 1]) |id, previous| {
+        try std.testing.expectEqual(std.math.Order.lt, std.mem.order(u8, names[previous], names[id]));
+    }
+}
+
+test "every registry entry is found by its name, and a name of none is not" {
+    try expectLookup(i32, registry.item_names, &registry.item_order, registry.itemId);
+    try expectLookup(i32, registry.enchantment_names, &registry.enchantment_order, registry.enchantmentId);
+    try expectLookup(i32, registry.data_component_names, &registry.data_component_order, registry.dataComponentId);
+    try expectLookup(i32, registry.particle_names, &registry.particle_order, registry.particleId);
+    try expectLookup(i32, registry.entity_names, &registry.entity_order, registry.entityId);
+    try expectLookup(u8, registry.biome_names, &registry.biome_order, registry.biomeId);
+}
+
 fn testState(name: []const u8) u16 {
     return @intCast(registry.blockStateId(name) orelse @panic("no such block state"));
 }
