@@ -13,6 +13,7 @@ test "every range of the draw holds what a run had before it drew, and its own b
         const swarm: Swarm = .draw(prng.random(), 200);
         try std.testing.expect(swarm.checkpoint_bytes >= 4096 and swarm.checkpoint_bytes <= @as(u64, swarm.wal_pages) * storage.page_size / 2);
         try std.testing.expect(std.math.isPowerOfTwo(swarm.ring_bytes));
+        try std.testing.expect(swarm.away == 0 or swarm.away == fuzz.swarm.away_ticks);
     }
 }
 

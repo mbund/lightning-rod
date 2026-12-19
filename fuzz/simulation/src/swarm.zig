@@ -11,6 +11,7 @@ const lightning_rod = @import("lightning_rod");
 const storage = lightning_rod.storage;
 const DiskFaults = storage.system.DiskFaults;
 const page_bytes = @import("entities").pool.page_bytes;
+const vanilla = @import("vanilla");
 
 pub const Turns = @import("server.zig").Turns;
 
@@ -27,6 +28,18 @@ pub const entity_memory_max = 64 * 1024 * 1024;
 /// What a server takes of it to open, before what players take: with no more, the first tick that
 /// needs a page runs out. Held to the server by a test that opens it.
 pub const entity_memory_min = 17 * page_bytes;
+/// The most still ticks any kind's rows stand for: items' and orbs' lifetimes, past arrows'
+/// despawn.
+pub const still_ticks_max = @max(vanilla.ItemEntities.Kept.still, vanilla.Experience.Kept.still, vanilla.Projectiles.Kept.still);
+/// How long the host stays away from the starts after a run ends, where a seed draws it: past
+/// every kind's still bound, so what lay still in memory as the run ended comes back with its
+/// columns out of memory for longer than its rows may stand for. Longer reaches nothing more.
+pub const away_ticks = still_ticks_max + 1;
+/// Seeds that draw the absence: half, Swarm's rule for a feature, as it fits the budget. Its idle
+/// ticks cost about 55 us each, 1.3 s for the four starts of a seed that draws it, against about
+/// 7 s for a crash seed of 200 ticks and 15 s or more at the campaign's 2,000: at one seed in two,
+/// under a tenth, inside the quarter the bounds are held to.
+pub const away_one_in = 2;
 
 pub const Swarm = struct {
     /// Its disk's faults, its bounds armed at ticks of events.
@@ -40,6 +53,9 @@ pub const Swarm = struct {
     entity_memory: ?usize,
     view_distance: i32,
     simulation_distance: i32,
+    /// Ticks the host stays away from the starts after the run ends, by a crash and by a stop,
+    /// before it comes back: none, or `away_ticks`.
+    away: u64,
 
     /// The draw, from a seed's own stream or the first bytes of a coverage guided input. Ticks
     /// armed are among the `ticks` of events.
@@ -56,6 +72,8 @@ pub const Swarm = struct {
             .entity_memory = if (random.uintLessThan(u8, DiskFaults.bound_one_in) == 0) logUniform(random, entity_memory_min, entity_memory_max) else null,
             .view_distance = random.intRangeAtMost(i32, view_distance_min, view_distance_max),
             .simulation_distance = random.intRangeAtMost(i32, least_simulation_distance, simulation_distance_max),
+            // Drawn last, so every draw before it is what it was.
+            .away = if (random.uintLessThan(u8, away_one_in) == 0) away_ticks else 0,
         };
     }
 
@@ -63,7 +81,7 @@ pub const Swarm = struct {
     pub fn print(self: *const Swarm, writer: *std.Io.Writer) !void {
         try writer.print(" swarm turns={t} wal_pages={d} checkpoint={d} cache_pages={d} ring={d}MiB", .{ self.turns, self.wal_pages, self.checkpoint_bytes, self.cache_pages, self.ring_bytes / (1024 * 1024) });
         if (self.entity_memory) |memory| try writer.print(" entities={d}", .{memory}) else try writer.writeAll(" entities=default");
-        try writer.print(" view={d} simulation={d}", .{ self.view_distance, self.simulation_distance });
+        try writer.print(" view={d} simulation={d} away={d}", .{ self.view_distance, self.simulation_distance, self.away });
         try self.disk.print(writer);
     }
 };

@@ -193,6 +193,8 @@ pub fn Rows(comptime layout: Layout) type {
         const anchor_bytes = if (layout.still == 0) 0 else 8;
         pub const motion_row = Motion.bytes + layout.tail + anchor_bytes;
         pub const rest_row = layout.rest;
+        /// The most still ticks a row stands for, none for a kind without still rows.
+        pub const still = layout.still;
         const value_bytes = @max(motion_row, rest_row);
 
         /// An entity's two rows, as written and as read back.

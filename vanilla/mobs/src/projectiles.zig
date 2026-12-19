@@ -250,7 +250,7 @@ pub const Projectiles = struct {
     /// Its rows: its motion, then its life and time in the ground, and the rest of its record,
     /// those fields zeroed there and its times as ages. Stuck still, its rows stand for its ticks
     /// there, so its counts going on write nothing.
-    const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = 8, .rest = @sizeOf(Projectile), .still = despawn_ticks });
+    pub const Kept = entities.durable.Rows(.{ .prefix = record_prefix, .tail = 8, .rest = @sizeOf(Projectile), .still = despawn_ticks });
     const counts_at = @offsetOf(Projectile, "life");
 
     /// Its rows as they would be written at `now`, the tick its clock reads, standing for the

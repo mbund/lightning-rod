@@ -659,7 +659,7 @@ fn stoppedAtBound(allocator: std.mem.Allocator, check: *const Check, server: *Se
     return powerCut(allocator, check, tape, .{ .disk = disk.image(.{ .mode = .persist }), .operation = null, .tick = tape.bound.?.reached, .durable = durable, .committed = tape.rows.items.len, .policy = .{ .mode = .persist }, .stopping = false }, writer);
 }
 
-/// Ticks each fresh start after a crash runs on.
+/// Ticks each fresh start after a crash runs on, once its host is back.
 const after_crash_ticks = 40;
 
 /// One crash, checked while the straight run waits: the disk it left opened again, which brings
@@ -670,6 +670,9 @@ const after_crash_ticks = 40;
 fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []const Explorer, straight: *Tape, crash: tape_module.Crash, image: *SimulatedDisk, stopped_disk: ?*SimulatedDisk, writer: *std.Io.Writer) !bool {
     var stopped = stopped_disk;
     defer if (stopped) |disk| disk.release();
+    // After the run ends, by the crash after its last tick and by the stop, the host stays away as
+    // long as the seed drew, then comes back to what lay still in memory as it ended.
+    const away: usize = if (crash.why == .last) check.swarm.away else 0;
     // The straight run's, put back once its server is the one ticking again.
     const terrain = server_module.streamed;
     const recording = server_module.recording;
@@ -688,9 +691,9 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
     defer after.deinit();
     var label_buffer: [128]u8 = undefined;
     var label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
-    if (!try recordAfter(allocator, check, explorers, &first, straight, crash, &after, after_seed, label, writer)) return false;
+    if (!try recordAfter(allocator, check, explorers, &first, straight, crash, away, &after, after_seed, label, writer)) return false;
     label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
-    if (!try replayAfter(allocator, check, explorers, &second, straight, crash, &after, after_seed, label, writer)) return false;
+    if (!try replayAfter(allocator, check, explorers, &second, straight, crash, away, &after, after_seed, label, writer)) return false;
     const stop = stopped orelse return true;
     stopped = null;
     // A stop after the same tick anchors what lies still at it, as the crash replays its still
@@ -703,14 +706,15 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
     var after_stop: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after_stop.deinit();
     label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a stop after tick {d}", .{crash.tick});
-    if (!try recordAfter(allocator, check, explorers, &third, straight, crash, &after_stop, after_seed, label, writer)) return false;
+    if (!try recordAfter(allocator, check, explorers, &third, straight, crash, away, &after_stop, after_seed, label, writer)) return false;
     label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a stop after tick {d}", .{crash.tick});
-    return replayAfter(allocator, check, explorers, &fourth, straight, crash, &after_stop, after_seed, label, writer);
+    return replayAfter(allocator, check, explorers, &fourth, straight, crash, away, &after_stop, after_seed, label, writer);
 }
 
-/// A fresh start after a crash or a stop, its ground held to the straight run's as it starts, its
-/// events recorded for a start from the same disk to replay. Whether its ground agreed.
-fn recordAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []const Explorer, deterministic: *DeterministicIo, straight: *Tape, crash: tape_module.Crash, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+/// A fresh start after a crash or a stop, its ground held to the straight run's as it starts, no
+/// player there for its first `away` ticks, its events recorded for a start from the same disk to
+/// replay. Whether its ground agreed.
+fn recordAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []const Explorer, deterministic: *DeterministicIo, straight: *Tape, crash: tape_module.Crash, away: usize, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
     const io = deterministic.io();
     var server: Server = undefined;
     try server.open(allocator, io, setup(deterministic.disk, check.swarm), 1, .one_moving, world_path, .restart, true);
@@ -730,8 +734,8 @@ fn recordAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
     var events: Events = .init(explorers, generator.random(), .restart);
     var counters: [3]u64 = @splat(0);
     var turns = turnsOf(after_seed);
-    for (0..after_crash_ticks) |index| {
-        var reached = boundOf(server.failure(fuzzTick(&server, &events, after, 0, index, &counters))) catch |err| {
+    for (0..away + after_crash_ticks) |index| {
+        var reached = boundOf(server.failure(fuzzTick(&server, &events, after, away, index, &counters))) catch |err| {
             try writer.print("fuzz seed={d} tick={d} in {s}: {t}\n", .{ straight.seed, index + 1, label, err });
             return err;
         };
@@ -751,7 +755,7 @@ fn recordAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
 
 /// A fresh start from the same disk as one recorded, its ground held to the straight run's as it
 /// starts, then replaying the recorded start's events, held to it tick by tick. Whether all agreed.
-fn replayAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []const Explorer, deterministic: *DeterministicIo, straight: *Tape, crash: tape_module.Crash, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
+fn replayAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []const Explorer, deterministic: *DeterministicIo, straight: *Tape, crash: tape_module.Crash, away: usize, after: *Tape, after_seed: u64, label: []const u8, writer: *std.Io.Writer) !bool {
     const io = deterministic.io();
     var server: Server = undefined;
     try server.open(allocator, io, setup(deterministic.disk, check.swarm), 1, .one_moving, world_path, .restart, true);
@@ -773,8 +777,8 @@ fn replayAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
     var turns = turnsOf(after_seed);
     var ignored: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer ignored.deinit();
-    for (0..after_crash_ticks) |index| {
-        var reached = boundOf(server.failure(fuzzTick(&server, &events, &ignored, 0, index, &counters))) catch |err| {
+    for (0..away + after_crash_ticks) |index| {
+        var reached = boundOf(server.failure(fuzzTick(&server, &events, &ignored, away, index, &counters))) catch |err| {
             try writer.print("fuzz seed={d} tick={d} in {s}: {t}\n", .{ straight.seed, index + 1, label, err });
             return err;
         };
@@ -787,7 +791,7 @@ fn replayAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
         _ = server.stopAtBound(reason);
         return sameBound(straight.seed, after.bound, reason, index + 1, label, writer);
     }
-    return sameBound(straight.seed, after.bound, null, after_crash_ticks, label, writer);
+    return sameBound(straight.seed, after.bound, null, away + after_crash_ticks, label, writer);
 }
 
 /// Whether a run that follows another reached the bound it reached, at the same tick, or none if
