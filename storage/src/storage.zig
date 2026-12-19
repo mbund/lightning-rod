@@ -683,12 +683,16 @@ pub const Journal = struct {
 
 /// The file a store found damaged, the first of them: what an operator restores from a backup.
 /// Damage to what the world is made of stops the server and nothing is written over it. So does a
-/// disk too full to write a file on: what an operator frees space for.
+/// disk too full to write a file on: what an operator frees space for. So does a row of a file
+/// whose contents fail a check, which may be damage or a bug: what an operator keeps as it is.
 pub const Damage = struct {
     name_buffer: [std.fs.max_name_bytes]u8 = undefined,
     name_len: usize = 0,
     /// The file named was not damaged: the disk was too full to write it.
     full: bool = false,
+    /// No checksum of the file named failed: a row read from it failed a check of its contents,
+    /// which a bug can do as well as damage.
+    row: bool = false,
 
     pub fn name(self: *const Damage) ?[]const u8 {
         return if (self.name_len == 0) null else self.name_buffer[0..self.name_len];
@@ -716,6 +720,19 @@ pub const Damage = struct {
             self.full = true;
         };
         return error.DiskFull;
+    }
+
+    /// Tells the operator which file holds a row whose contents failed a check, keeps the first
+    /// named, and gives the error to return. Nothing more is written, as for damage.
+    pub fn rowFailed(damage: ?*Damage, file: []const u8) error{Corrupt} {
+        assert(file.len > 0 and file.len <= std.fs.max_name_bytes);
+        std.log.warn("event=row_check_failed file={s}", .{file});
+        if (damage) |self| if (self.name_len == 0) {
+            @memcpy(self.name_buffer[0..file.len], file);
+            self.name_len = file.len;
+            self.row = true;
+        };
+        return error.Corrupt;
     }
 };
 

@@ -36,17 +36,25 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             startup: ?Startup = null,
         };
 
-        /// Serves until stopped. A damaged world file, or a disk too full to write one, stops the
-        /// server with its error, which exits the process non-zero, and a line naming the file for
-        /// the operator to restore or free space for.
+        /// Serves until stopped. A damaged world file, a disk too full to write one, or a row of it
+        /// failing a check stops the server with its error, which exits the process non-zero, and a
+        /// line naming the file for the operator to restore, free space for, or keep as it is.
         pub fn run(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype) !void {
             var damage: storage.Damage = .{};
-            serve(memory, init, options, environment, &damage) catch |err| {
-                nameDamage(&damage, options, err);
+            // The tick under way when serving failed, none while the world opened.
+            var tick: ?u64 = null;
+            serve(memory, init, options, environment, &damage, &tick) catch |err| {
+                nameRow(&damage, options, err);
                 if (damage.name()) |file| {
                     const directory = std.fs.path.dirname(options.storage_path) orelse ".";
                     if (damage.full) {
                         std.log.err("event=disk_full_stopped file={s}/{s} error={t}: the disk had no room for the world file, the server stopped and wrote nothing more, free space and start it again", .{ directory, file, err });
+                        return err;
+                    }
+                    if (damage.row) {
+                        var tick_buffer: [24]u8 = undefined;
+                        const when = if (tick) |at| std.fmt.bufPrint(&tick_buffer, "{d}", .{at}) catch unreachable else "open";
+                        std.log.err("event=row_check_failed_stopped file={s}/{s} tick={s} error={t}: a row read from the world file failed a check of its contents, which damage to the file or a bug in the server can cause, the server stopped and wrote nothing more, do not delete or replace the file, keep it and this log as they are so the cause can be found", .{ directory, file, when, err });
                         return err;
                     }
                     std.log.err("event=storage_corrupt_stopped file={s}/{s} error={t}: the world file is damaged, the server stopped and wrote nothing over it, restore it from a backup", .{ directory, file, err });
@@ -55,14 +63,15 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             };
         }
 
-        /// Damage a reader found in a row names no file of its own: rows are the world store's, so
-        /// the world file is named, and nothing more is written over it.
-        fn nameDamage(damage: *storage.Damage, options: Options, err: anyerror) void {
+        /// A row a reader found failing a check names no file of its own, where a checksum that
+        /// failed would have: rows are the world store's, so the world file is named, and nothing
+        /// more is written over it.
+        fn nameRow(damage: *storage.Damage, options: Options, err: anyerror) void {
             if (err != error.Corrupt or damage.name() != null) return;
-            std.debug.assert(storage.Damage.found(damage, std.fs.path.basename(options.storage_path)) == error.Corrupt);
+            std.debug.assert(storage.Damage.rowFailed(damage, std.fs.path.basename(options.storage_path)) == error.Corrupt);
         }
 
-        fn serve(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype, damage: *storage.Damage) !void {
+        fn serve(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype, damage: *storage.Damage, tick: *?u64) !void {
             if (options.generation_workers == 0 or options.generation_workers > 64) return error.InvalidGenerationWorkers;
             const process = try Process.init(memory, init, .{
                 .plugins = options.plugins,
@@ -82,7 +91,8 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             defer process.deinit();
             serveProcess(memory, init, options, process) catch |err| {
                 // Named before the process stops, so that it writes nothing more.
-                nameDamage(damage, options, err);
+                tick.* = process.simulation.completed_tick + 1;
+                nameRow(damage, options, err);
                 return err;
             };
         }
