@@ -1,5 +1,6 @@
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
+const DeterministicIo = lightning_rod.storage.system.DeterministicIo;
 const protocols = @import("protocols");
 const sessions = @import("sessions");
 const catalog = @import("catalog.zig");
@@ -76,9 +77,10 @@ test "all background workers receive their pause before waiting for any acknowle
 }
 
 test "bounded worker batches reuse scratch and retire worlds before admitting destinations" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var memory = lightning_rod.Memory.init(std.testing.allocator, std.testing.io);
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var memory = lightning_rod.Memory.init(std.testing.allocator, io);
     defer memory.deinit();
     const allocator = memory.allocator("test");
     const content = try vanilla.prepareDefinitions(memory.allocator("definitions"));
@@ -91,7 +93,7 @@ test "bounded worker batches reuse scratch and retire worlds before admitting de
         endpoint.deinit();
     };
     for (&endpoints, 0..) |*endpoint, index| {
-        endpoint.* = try sessions.Service.init(allocator, std.testing.io, undefined, .{
+        endpoint.* = try sessions.Service.init(allocator, io, undefined, .{
             .connections = if (index == 0) catalog.maximum_players else catalog.island_connections,
             .page_bytes = 128 * 1024,
             .protocols = &selected.values,
@@ -99,19 +101,18 @@ test "bounded worker batches reuse scratch and retire worlds before admitting de
         initialized += 1;
     }
     var routing: sessions.Routing = .{ .endpoints = &endpoints };
-    var directory: catalog.Catalog = .{ .io = std.testing.io };
-    var chat: Channel = .{ .io = std.testing.io };
+    var directory: catalog.Catalog = .{ .io = io };
+    var chat: Channel = .{ .io = io };
     try directory.load(1, .{ .members = .{ catalog.Member.named(1, "alice"), .{ .uuid = 0 }, .{ .uuid = 0 }, .{ .uuid = 0 } }, .count = 1 });
     const workers = try allocator.alloc(islands.Pool.Worker, 1);
     defer allocator.free(workers);
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer allocator.free(path);
-    var store = try lightning_rod.storage.Store.init(allocator, std.testing.io, .{ .path = path });
+    const path = "world";
+    var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
-    var world_storage = try Worlds.init(&store, std.testing.io);
-    const resources = try records.Resources.init(allocator, std.testing.io, .{ .readers = 2, .writers = 2 });
+    var world_storage = try Worlds.init(&store, io);
+    const resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 2 });
     defer resources.deinit();
-    workers[0] = .{ .io = std.testing.io, .record_resources = resources, .delivery = try chunk_delivery.Workspace.init(allocator), .index = 0 };
+    workers[0] = .{ .io = io, .record_resources = resources, .delivery = try chunk_delivery.Workspace.init(allocator), .index = 0 };
     var slots = try Slots.init(allocator, 2);
     defer slots.deinit();
     var pool: islands.Pool = .{ .workers = workers, .slots = &slots, .limit = 2 };
@@ -159,10 +160,10 @@ test "bounded worker batches reuse scratch and retire worlds before admitting de
         source: chunks.Source,
         entered: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
-        fn generate(self: *@This(), io: std.Io, batch: chunks.Source.Batch) void {
-            self.entered.set(io);
-            self.release.waitUncancelable(io);
-            self.source.readMany(io, batch);
+        fn generate(self: *@This(), source_io: std.Io, batch: chunks.Source.Batch) void {
+            self.entered.set(source_io);
+            self.release.waitUncancelable(source_io);
+            self.source.readMany(source_io, batch);
         }
     };
     const Tick = struct {
@@ -186,16 +187,16 @@ test "bounded worker batches reuse scratch and retire worlds before admitting de
     if (ready[0]) terrain.releaseMany(&prepared);
     try std.testing.expect(!ready[0]);
     try pool.apply(&worlds, .resume_io);
-    defer gate.release.set(std.testing.io);
-    try gate.entered.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    defer gate.release.set(io);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     var tick: Tick = .{ .pool = &pool, .worlds = &worlds };
     const advancing = try std.Thread.spawn(.{}, Tick.run, .{&tick});
     defer advancing.join();
-    defer gate.release.set(std.testing.io);
-    try tick.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    defer gate.release.set(io);
+    try tick.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try tick.result;
     try std.testing.expect(!gate.release.isSet());
-    gate.release.set(std.testing.io);
+    gate.release.set(io);
     try pool.apply(&worlds, .pause);
     terrain.generation.source = gate.source;
     try pool.apply(&worlds, .resume_io);

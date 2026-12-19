@@ -1,5 +1,6 @@
 const std = @import("std");
 const lightning_rod = @import("lightning_rod");
+const DeterministicIo = lightning_rod.storage.system.DeterministicIo;
 const catalog = @import("catalog.zig");
 const records = lightning_rod.records;
 fn join(directory: *catalog.Catalog, uuid: u128, name: []const u8, index: usize) !catalog.Member {
@@ -29,13 +30,13 @@ test "island and membership limits do not partially mutate state" {
 }
 
 test "membership is atomically saved with its world and restored after reopen" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_bytes: [256]u8 = undefined;
-    const resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1, .writers = 1 });
     defer resources.deinit();
-    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    var directory: catalog.Catalog = .{ .io = std.testing.io };
+    const path = "world";
+    var directory: catalog.Catalog = .{ .io = io };
     const alice = try join(&directory, 1, "alice", 0);
     const bob = try join(&directory, 2, "bob", 0);
     const index = try directory.create(alice);
@@ -43,7 +44,7 @@ test "membership is atomically saved with its world and restored after reopen" {
     try directory.accept(bob, alice.uuid);
     const state = directory.snapshot(index);
     {
-        var store = try lightning_rod.storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+        var store = try lightning_rod.storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
         defer store.deinit();
         try state.write(try store.openSpace(catalog.island_namespace), resources);
         try store.waitDurable(try store.commit(7));
@@ -51,11 +52,11 @@ test "membership is atomically saved with its world and restored after reopen" {
         uncommitted.count = 1;
         try uncommitted.write(try store.openSpace(catalog.island_namespace), resources);
     }
-    var store = try lightning_rod.storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var store = try lightning_rod.storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const restored = try catalog.State.read(try store.openSpace(catalog.island_namespace), resources);
     try std.testing.expectEqualDeep(state, restored);
-    var restarted: catalog.Catalog = .{ .io = std.testing.io };
+    var restarted: catalog.Catalog = .{ .io = io };
     try restarted.load(index, restored);
     try std.testing.expectEqual(index, restarted.destination(bob.uuid));
     try std.testing.expectError(error.DuplicateIslandMembership, restarted.load(index + 1, restored));
