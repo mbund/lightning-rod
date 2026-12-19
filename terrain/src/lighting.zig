@@ -511,6 +511,8 @@ pub const Lighting = struct {
     held: ?Held = null,
     /// Tiles kept so far: a column that had no frame may have one once it changes. Read by the tick.
     tiles_kept: std.atomic.Value(u64) = .init(0),
+    /// Tiles solved so far. Terrain thread, read once it is stopped.
+    tiles_solved: u64 = 0,
     /// The tick's: light in memory, for edits and gameplay.
     memory: ?*MemoryLight = null,
     config: Configuration,
@@ -832,6 +834,7 @@ pub const Lighting = struct {
         if (held.solved) return false;
         try self.tiles.solve(std.math.maxInt(u32));
         held.solved = true;
+        self.tiles_solved += 1;
         return true;
     }
 

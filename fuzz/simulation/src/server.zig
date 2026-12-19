@@ -46,6 +46,11 @@ pub const Starts = struct {
     io: std.Io,
     opens: Timed = .{},
     releases: Timed = .{},
+    /// Tiles terrain solved in the starts after a crash or a stop, and the most in one. Counts, the
+    /// same in every run of a seed.
+    tile_solves: u64 = 0,
+    tile_solves_most: u64 = 0,
+    restarts: u64 = 0,
 
     pub const Timed = struct {
         count: u64 = 0,
@@ -190,6 +195,8 @@ pub const Server = struct {
     handles: []sessions.Handle,
     buffers: [2][][64]u8,
     payloads: [2][][1][]const u8,
+    /// Whether it was started from what a crash or a stop left.
+    start: Start = .fresh,
 
     pub const Start = enum { fresh, restart };
 
@@ -197,6 +204,7 @@ pub const Server = struct {
     /// checkpoint has them.
     pub fn open(self: *Server, allocator: std.mem.Allocator, io: std.Io, options: Setup, count: usize, mode: Mode, path: []const u8, start: Start, fuzzed: bool) !void {
         const opening = if (starts) |timing| timing.now() else 0;
+        self.start = start;
         self.io = io;
         self.memory = lightning_rod.Memory.init(allocator, io);
         errdefer self.memory.deinit();
@@ -386,6 +394,12 @@ pub const Server = struct {
     pub fn release(self: *Server) void {
         const releasing = if (starts) |timing| timing.now() else 0;
         defer if (starts) |timing| timing.releases.add(releasing, timing.now());
+        if (starts) |timing| if (self.start == .restart) {
+            const solved = self.terrain.streaming.deps.lighting.tiles_solved;
+            timing.tile_solves += solved;
+            timing.tile_solves_most = @max(timing.tile_solves_most, solved);
+            timing.restarts += 1;
+        };
         self.simulation.deinit(self.backing);
         if (self.generation) |worker| worker.deinit();
         self.service.deinit();
