@@ -435,10 +435,14 @@ pub const SimulatedDisk = struct {
         return result;
     }
 
-    /// Cuts the power: the disk is what a restart would find. Nothing may be open on it.
+    /// Cuts the power: the disk is what a restart would find, and stays the disk it was, as late
+    /// and as short in its writes. Nothing may be open on it.
     pub fn crash(self: *SimulatedDisk, policy: Crash) void {
         assert(self.openCount() == 0);
         const survived = self.image(policy);
+        survived.short_writes = self.short_writes;
+        survived.latency = self.latency;
+        survived.latency_random = self.latency_random;
         std.mem.swap(SimulatedDisk, self, survived);
         survived.release();
     }

@@ -333,7 +333,7 @@ test "a failed batch retains other destinations until every request completes" {
 const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
 
 test "on a simulated disk an operation completes within its latency, a read as the file is then" {
-    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 7, .latency = SimulatedDisk.latency_max });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 7, .faults = .{ .latency = SimulatedDisk.latency_max } });
     defer deterministic.deinit();
     const io = deterministic.io();
     const file = try std.Io.Dir.cwd().createFile(io, "f", .{ .read = true });
@@ -360,7 +360,7 @@ test "on a simulated disk an operation completes within its latency, a read as t
 }
 
 test "an operation in flight on a simulated disk is told when its handle no longer names its file" {
-    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 3, .latency = SimulatedDisk.latency_max });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = 3, .faults = .{ .latency = SimulatedDisk.latency_max } });
     defer deterministic.deinit();
     const io = deterministic.io();
     const file = try std.Io.Dir.cwd().createFile(io, "f", .{ .read = true });

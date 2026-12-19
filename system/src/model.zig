@@ -1,12 +1,15 @@
 //! Seeded models: random operations driven against a subject and a plain reference, compared
 //! after every one. The same body runs from fixed seeds in `zig build test` and from fuzzer bytes
 //! in fuzz/. Time and randomness come from a DeterministicIo seeded like the operations, so a seed
-//! replays exactly. A failure prints its seed and the last operations. The seeds of a test must
-//! run out of memory and lose power at least once each, so those paths are proven reached.
+//! replays exactly, and so does its disk's faults, drawn from a stream of the seed's own as every
+//! fuzzer draws them. A failure prints its seed, the faults and the last operations. The seeds of a
+//! test must run out of memory and lose power at least once each, so those paths are proven
+//! reached. `zig build test` runs the same seeds every time: new ones only through LR_SEED.
 const std = @import("std");
 const assert = std.debug.assert;
 const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
 const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
+const DiskFaults = @import("disk_faults.zig").DiskFaults;
 
 /// What operations are drawn from: a seeded generator, or fuzzer bytes until they run out.
 pub const Source = struct {
@@ -47,6 +50,15 @@ pub const Source = struct {
         return items[@intCast(self.below(items.len))];
     }
 
+    /// The source as a std.Random, for what others draw from it.
+    pub fn random(self: *Source) std.Random {
+        return .init(self, fill);
+    }
+
+    fn fill(self: *Source, bytes: []u8) void {
+        for (bytes) |*byte| byte.* = @intCast(self.below(256));
+    }
+
     pub fn ended(self: *const Source) bool {
         const bytes = self.bytes orelse return false;
         return self.at == bytes.len;
@@ -78,8 +90,9 @@ pub const Note = struct {
     }
 };
 
-/// Where a run works: its Io, whose disk is simulated, and a path nothing else uses.
-pub const Environment = struct { io: std.Io, disk: *SimulatedDisk, path: []const u8 };
+/// Where a run works: its Io, whose disk is simulated with the faults drawn for it, and a path
+/// nothing else uses. A power cut keeps what one of the faults' modes keeps.
+pub const Environment = struct { io: std.Io, disk: *SimulatedDisk, faults: DiskFaults, path: []const u8 };
 
 /// A subject and its reference, driven by the same operations.
 pub const Model = struct {
@@ -150,6 +163,20 @@ pub fn run(model: Model, environment: Environment, source: *Source, steps: u32) 
     return counts;
 }
 
+/// The faults of a seed's disk, from a stream of its own. A model arms no bound of them: its
+/// crash step cuts power at an operation it draws itself.
+pub fn faultsOf(seed: u64, steps: u64) DiskFaults {
+    var drawing: std.Random.DefaultPrng = .init(seed ^ 0xd15c_fa17);
+    return .draw(drawing.random(), @max(steps, 1));
+}
+
+fn report(name: []const u8, seed: u64, faults: *const DiskFaults) void {
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    faults.print(&writer) catch {};
+    std.debug.print("model {s}: seed {d} failed, LR_SEED={d} runs it alone, its{s}\n", .{ name, seed, seed, writer.buffered() });
+}
+
 /// The unit test: seeds 0 to `options.seeds`, or the one in LR_SEED. Fails unless every outcome of
 /// `options.reach` happened at least once.
 pub fn seeds(model: Model, options: Options) !void {
@@ -158,11 +185,12 @@ pub fn seeds(model: Model, options: Options) !void {
     const last = if (chosen) |seed| seed + 1 else options.seeds;
     var counts: Counts = .initFill(0);
     for (first..last) |seed| {
-        errdefer std.debug.print("model {s}: seed {d} failed, LR_SEED={d} runs it alone\n", .{ model.name, seed, seed });
-        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed, .bounds = options.bounds });
+        const faults = faultsOf(seed, options.steps);
+        errdefer report(model.name, seed, &faults);
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed, .bounds = options.bounds, .faults = faults });
         defer deterministic.deinit();
         var path: [256]u8 = undefined;
-        const environment: Environment = .{ .io = deterministic.io(), .disk = deterministic.disk, .path = try std.fmt.bufPrint(&path, "model/{s}", .{model.name}) };
+        const environment: Environment = .{ .io = deterministic.io(), .disk = deterministic.disk, .faults = faults, .path = try std.fmt.bufPrint(&path, "model/{s}", .{model.name}) };
         var source: Source = .seeded(seed);
         const seen = try run(model, environment, &source, options.steps);
         for (std.enums.values(Outcome)) |outcome| counts.getPtr(outcome).* += seen.get(outcome);
@@ -173,7 +201,6 @@ pub fn seeds(model: Model, options: Options) !void {
         return error.OutcomeNeverReached;
     };
 }
-
 
 /// The fuzz target: fuzzer bytes are the operations.
 pub fn fuzz(model: Model, environment: Environment, bytes: []const u8) !void {

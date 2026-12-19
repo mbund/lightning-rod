@@ -2,7 +2,8 @@
 //! store beneath, against sorted rows as of each commit. Table keys are read and written through
 //! the table, cached keys only through the cache, as the server does. Capacities are drawn small:
 //! writes run out of WAL room, the cache runs out of unpinned slots and value bytes, and power is
-//! lost at any write or sync of a window of work.
+//! lost at any write or sync of a window of work, on a disk whose faults are drawn as every fuzzer
+//! draws them.
 const std = @import("std");
 const records = @import("records");
 const storage = @import("storage");
@@ -94,6 +95,8 @@ const Records = struct {
     pooled: bool,
     stream: bool,
     memory: storage.system.Memory = undefined,
+    /// The store's, on the run's disk, so its syncs complete as late as the disk draws.
+    storage_resources: *storage.Resources,
     store: storage.Store = undefined,
     resources: *records.Resources = undefined,
     table: records.Table = undefined,
@@ -129,11 +132,15 @@ const Records = struct {
         const self = of(context);
         var prng: std.Random.DefaultPrng = .init(0x7265636f726473);
         prng.random().bytes(&noise);
+        const storage_resources = try storage.Resources.init(std.testing.allocator, environment.io, .{ .io_mode = .standard, .simulated = environment.disk });
+        errdefer storage_resources.deinit();
         self.* = .{
             .environment = environment,
+            .storage_resources = storage_resources,
             .options = .{
                 .path = environment.path,
                 .io_mode = .standard,
+                .resources = storage_resources,
                 .maximum_wal_pages = source.pick(u32, &.{ 64, 128, 256, 512 }),
                 .checkpoint_bytes = source.pick(u64, &.{ 64, 256 * 1024 }),
             },
@@ -162,6 +169,7 @@ const Records = struct {
         const self = of(context);
         if (self.open) self.close();
         std.testing.allocator.free(self.buffers);
+        self.storage_resources.deinit();
     }
 
     /// Opens the store, finds which commit it holds, and starts an empty cache. Nothing is
@@ -840,15 +848,12 @@ const Records = struct {
         // Opened afresh, so no I/O is under way as power is lost.
         try self.reopen(self.environment.io);
         const cut = 1 + source.below(300);
-        const short = source.chance(50);
-        const policy: SimulatedDisk.Crash = .{ .mode = source.pick(SimulatedDisk.Mode, std.enums.values(SimulatedDisk.Mode)), .seed = source.below(1 << 32) };
-        note.print(" cut={d} short={} mode={t} seed={d}:", .{ cut, short, policy.mode, policy.seed });
+        const policy: SimulatedDisk.Crash = .{ .mode = self.environment.faults.mode(source.random()), .seed = source.below(1 << 32) };
+        note.print(" cut={d} mode={t} seed={d}:", .{ cut, policy.mode, policy.seed });
         disk.cut = disk.operations + cut;
-        disk.short_writes = short;
         defer {
             disk.cut = std.math.maxInt(u64);
             disk.failed = false;
-            disk.short_writes = false;
         }
         for (0..1 + source.below(12)) |_| {
             const operation = draw(source, true);
@@ -863,7 +868,6 @@ const Records = struct {
         disk.crash(policy);
         disk.cut = std.math.maxInt(u64);
         disk.failed = false;
-        disk.short_writes = false;
         try self.reopen(self.environment.io);
         return .crashed;
     }

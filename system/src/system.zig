@@ -19,6 +19,8 @@ pub const BuddyAllocator = @import("buddy_allocator.zig").BuddyAllocator;
 pub const DeterministicIo = @import("deterministic_io.zig").DeterministicIo;
 /// The in-memory disk of a DeterministicIo, whose power a test can cut.
 pub const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
+/// What a fuzzer draws of its disk's faults, none for a plain test.
+pub const DiskFaults = @import("disk_faults.zig").DiskFaults;
 /// Seeded models of a subject against a reference, run from seeds or fuzzer bytes.
 pub const model = @import("model.zig");
 
@@ -34,6 +36,7 @@ test {
     _ = @import("deterministic_io.zig");
     _ = @import("simulated_disk.zig");
     _ = @import("simulated_disk_test.zig");
+    _ = @import("disk_faults.zig");
     _ = @import("model.zig");
     _ = @import("index_set.zig");
     _ = @import("reserved.zig");

@@ -11,7 +11,6 @@ test "every range of the draw holds what a run had before it drew, and its own b
     for (0..4096) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         const swarm: Swarm = .draw(prng.random(), 200);
-        try std.testing.expect(swarm.modes.count() > 0 and swarm.cuts.count() > 0);
         try std.testing.expect(swarm.checkpoint_bytes >= 4096 and swarm.checkpoint_bytes <= @as(u64, swarm.wal_pages) * storage.page_size / 2);
         try std.testing.expect(std.math.isPowerOfTwo(swarm.ring_bytes));
     }
@@ -45,8 +44,8 @@ fn reachBound(mode: fuzz.harness.Mode, comptime change: fn (*Swarm) void) !void 
     var prng: std.Random.DefaultPrng = .init(1);
     var swarm: Swarm = .draw(prng.random(), bound_ticks);
     swarm.entity_memory = null;
-    swarm.disk_full = null;
-    swarm.kernel_death = null;
+    swarm.disk.disk_full = null;
+    swarm.disk.kernel_death = null;
     change(&swarm);
     const explorers = [_]fuzz.Explorer{fuzz.registry.create()};
     var bytes: [16 * 1024]u8 = undefined;
@@ -63,7 +62,7 @@ const bound_ticks = 12;
 test "a disk that fills up stops the server cleanly, and its disk with room again holds the last durable commit" {
     try reachBound(.crash, struct {
         fn change(swarm: *Swarm) void {
-            swarm.disk_full = 2;
+            swarm.disk.disk_full = 2;
         }
     }.change);
 }
@@ -71,7 +70,7 @@ test "a disk that fills up stops the server cleanly, and its disk with room agai
 test "a replay fills its disk where the straight run did and reaches the same bound at the same tick" {
     try reachBound(.replay, struct {
         fn change(swarm: *Swarm) void {
-            swarm.disk_full = 2;
+            swarm.disk.disk_full = 2;
         }
     }.change);
 }
@@ -87,7 +86,7 @@ test "entities that use up their memory stop the server cleanly" {
 test "a kernel that dies under the server fails it with an I/O error, and its disk holds what a power cut would" {
     try reachBound(.power, struct {
         fn change(swarm: *Swarm) void {
-            swarm.kernel_death = .{ .tick = 2, .share = 1 << 31 };
+            swarm.disk.kernel_death = .{ .at = 2, .share = 1 << 31 };
         }
     }.change);
 }

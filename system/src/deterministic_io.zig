@@ -8,6 +8,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const SimulatedDisk = @import("simulated_disk.zig").SimulatedDisk;
+const DiskFaults = @import("disk_faults.zig").DiskFaults;
 
 pub const DeterministicIo = struct {
     pub const Options = struct {
@@ -21,11 +22,9 @@ pub const DeterministicIo = struct {
         /// Other threads run beside the caller, as in tests of what one does while another waits:
         /// clocks, sleeps and waits are the real ones, the disk still the simulated one.
         threads: bool = false,
-        /// Polls an operation submitted to a FileBatch on its disk waits at most, drawn from a
-        /// stream of the seed's own: at 0 every one completes as it is submitted.
-        latency: u8 = 0,
-        /// Each write its disk takes stops short, as a kernel may: callers loop for the rest.
-        short_writes: bool = false,
+        /// What its disk does wrong, as a fuzzer drew it: latency, each wait drawn from a stream of
+        /// the seed's own, and short writes. None by default, so a test never fails at random.
+        faults: DiskFaults = .{},
     };
 
     threaded: std.Io.Threaded,
@@ -58,9 +57,9 @@ pub const DeterministicIo = struct {
         assert(options.start.nanoseconds >= 0);
         const owned = if (options.disk == null) try SimulatedDisk.Disks.init(allocator, options.bounds) else null;
         const disk = options.disk orelse owned.?.disk();
-        assert(options.latency <= SimulatedDisk.latency_max);
-        disk.latency = options.latency;
-        if (options.short_writes) disk.short_writes = true;
+        assert(options.faults.latency <= SimulatedDisk.latency_max);
+        disk.latency = options.faults.latency;
+        if (options.faults.short_writes) disk.short_writes = true;
         disk.latency_random = .init(options.seed ^ 0x1a7e_c0de);
         return .{ .threaded = threaded, .vtable = vtable, .prng = .init(options.seed), .disk = disk, .owned = owned, .start = options.start.nanoseconds };
     }

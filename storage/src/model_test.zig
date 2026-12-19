@@ -1,6 +1,8 @@
 //! The storage model: pages, roots, leases, commits and the WAL's maintenance against what each
 //! space holds as of each commit. Capacities are drawn small, so writes run out of WAL and page
-//! room and leases out of cache, and power is lost at any write or sync of a window of work.
+//! room and leases out of cache, and power is lost at any write or sync of a window of work. The
+//! disk's faults are drawn as every fuzzer draws them, so a sync completes polls after it is
+//! asked for.
 const std = @import("std");
 const storage = @import("storage");
 const SimulatedDisk = storage.system.SimulatedDisk;
@@ -80,6 +82,7 @@ const Storage = struct {
         const resources = try storage.Resources.init(std.testing.allocator, environment.io, .{
             .cache_pages = source.pick(usize, &.{ 1, 2, 3, 8 }),
             .io_mode = .standard,
+            .simulated = environment.disk,
         });
         errdefer resources.deinit();
         self.* = .{
@@ -468,15 +471,12 @@ const Storage = struct {
         // Opened afresh, so no I/O is under way as power is lost.
         try self.reopen(self.options, self.environment.io);
         const cut = 1 + source.below(400);
-        const short = source.chance(50);
-        const policy: SimulatedDisk.Crash = .{ .mode = source.pick(SimulatedDisk.Mode, std.enums.values(SimulatedDisk.Mode)), .seed = source.below(1 << 32) };
-        note.print(" cut={d} short={} mode={t} seed={d}:", .{ cut, short, policy.mode, policy.seed });
+        const policy: SimulatedDisk.Crash = .{ .mode = self.environment.faults.mode(source.random()), .seed = source.below(1 << 32) };
+        note.print(" cut={d} mode={t} seed={d}:", .{ cut, policy.mode, policy.seed });
         disk.cut = disk.operations + cut;
-        disk.short_writes = short;
         defer {
             disk.cut = std.math.maxInt(u64);
             disk.failed = false;
-            disk.short_writes = false;
         }
         for (0..1 + source.below(12)) |at| {
             // Often a whole replacement first, so power is lost during or after one.
@@ -492,7 +492,6 @@ const Storage = struct {
         disk.crash(policy);
         disk.cut = std.math.maxInt(u64);
         disk.failed = false;
-        disk.short_writes = false;
         try self.reopen(self.options, self.environment.io);
         return .crashed;
     }
