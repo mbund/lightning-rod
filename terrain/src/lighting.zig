@@ -234,12 +234,13 @@ pub const Workspace = struct {
         return true;
     }
 
-    /// Whether no block the target's frame is made from changed since it was copied: the window's
-    /// for a solve, the target's and those around it for a frame made from light kept elsewhere.
+    /// Whether no block the target's frame is made from changed since it was copied: the target's
+    /// and those around it, as light reaches no further, whether the window was solved or the
+    /// light was kept elsewhere.
     fn copiesCurrent(self: *const Workspace) bool {
         assert(self.input_ready);
         const count = (self.pending orelse self.region.?).count;
-        const read: Read = .{ .extent = if (self.partial) .around else .window, .x = @intCast(self.target % window_columns), .z = @intCast(self.target / window_columns) };
+        const read: Read = .{ .extent = .around, .x = @intCast(self.target % window_columns), .z = @intCast(self.target / window_columns) };
         for (0..columns) |column| for (0..count) |section| {
             if (!read.includes(column)) continue;
             const at = column * maximum_sections + section;
@@ -513,6 +514,9 @@ pub const Lighting = struct {
     tiles_kept: std.atomic.Value(u64) = .init(0),
     /// Tiles solved so far. Terrain thread, read once it is stopped.
     tiles_solved: u64 = 0,
+    /// Solves for nothing: none of the tile's frames kept, or its frames were all still current, as
+    /// no block of its window changed since they were kept. Terrain thread, read once it is stopped.
+    tiles_wasted: u64 = 0,
     /// The tick's: light in memory, for edits and gameplay.
     memory: ?*MemoryLight = null,
     config: Configuration,
@@ -755,13 +759,17 @@ pub const Lighting = struct {
     /// Whether every column of a tile has a frame kept for what its neighbourhood holds now: one
     /// batch of prefixes, read under the revisions it has now.
     pub fn tileCurrent(self: *Lighting, world: u32, x: i32, z: i32, dimension: worlds.Worlds.Dimension) !bool {
+        return self.framesCurrent(world, x, z, dimension.minimumSection(), dimension.sectionCount());
+    }
+
+    fn framesCurrent(self: *Lighting, world: u32, x: i32, z: i32, minimum: i32, count: usize) !bool {
         assert(@mod(x, tile) == 0 and @mod(z, tile) == 0);
         var requests: [tile * tile]chunks.Light.PrefixRequest = undefined;
         var snapshots: [tile * tile]chunks.Light.PrefixSnapshot = undefined;
         for (&requests, &self.tile_prefixes, 0..) |*request, *buffer, index| request.* = .{
             .column = .{ .world = world, .x = x + @as(i32, @intCast(index % tile)), .z = z + @as(i32, @intCast(index / tile)) },
-            .minimum = dimension.minimumSection(),
-            .count = dimension.sectionCount(),
+            .minimum = minimum,
+            .count = count,
             .destination = buffer,
         };
         try self.deps.chunks.lightPrefixes(&requests, &snapshots);
@@ -769,7 +777,7 @@ pub const Lighting = struct {
             if (!snapshot.clean) return false;
             const length = snapshot.length orelse return false;
             const prefix = try chunks.Light.Prefix.read(buffer[0..length]);
-            if (prefix.minimum != dimension.minimumSection() or prefix.count != dimension.sectionCount() or !std.mem.eql(u8, &prefix.rules, &self.rules)) return false;
+            if (prefix.minimum != minimum or prefix.count != count or !std.mem.eql(u8, &prefix.rules, &self.rules)) return false;
         }
         return true;
     }
@@ -877,15 +885,27 @@ pub const Lighting = struct {
             .tile => |copied| {
                 if (!copied.solved) return null;
                 self.held = null;
+                const region = workspace.region.?;
+                // Its frames all kept for its blocks as they are: no block of its window changed since,
+                // so it was solved for nothing.
+                if (try self.framesCurrent(copied.world, copied.x, copied.z, region.minimum, region.count)) self.tiles_wasted += 1;
+                // A frame is made of the blocks of its column and those around it alone, as light reaches
+                // no further: one whose blocks changed since the copy is dropped, the rest are kept.
+                var kept: usize = 0;
                 for (0..tile * tile) |index| {
                     const column: chunks.Light.Column = .{ .world = copied.world, .x = copied.x + @as(i32, @intCast(index % tile)), .z = copied.z + @as(i32, @intCast(index / tile)) };
                     workspace.select(column.x, column.z);
                     const inputs = try self.frameInputs(workspace);
-                    if (!inputs.clean) return .{ .tile = .dirty };
+                    if (!inputs.clean) continue;
                     assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, null));
                     const frame = try self.tile_workspace.finish();
-                    if (!try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame)) return .{ .tile = .dirty };
+                    if (!try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame)) continue;
                     self.kept_frames.add(1);
+                    kept += 1;
+                }
+                if (kept == 0) {
+                    self.tiles_wasted += 1;
+                    return .{ .tile = .dirty };
                 }
                 _ = self.tiles_kept.fetchAdd(1, .release);
                 return .{ .tile = .kept };
@@ -1168,9 +1188,10 @@ pub const Lighting = struct {
         if (!self.storedLight(world, x, z, &held)) return false;
         const tiles = self.tiles;
         const solved = if (tiles.region) |region| tiles.pending == null and tiles.input_ready and !tiles.partial and region.world == world and region.x == Workspace.tileOrigin(x) and region.z == Workspace.tileOrigin(z) else false;
-        if (solved and tiles.copiesCurrent()) {
-            tiles.select(x, z);
-        } else if (!try tiles.prepare(self.deps.chunks, world, x, z, dimension, 0)) return null;
+        if (solved) tiles.select(x, z);
+        if (!solved or !tiles.copiesCurrent()) {
+            if (!try tiles.prepare(self.deps.chunks, world, x, z, dimension, 0)) return null;
+        }
         var truth: [2048]u8 = undefined;
         for ([_]lighting.Layer{ .block, .sky }, 0..) |layer, index| for (0..dimension.sectionCount() + 2) |section| {
             self.tiles.engine.packSection(layer, self.tiles.targetSection(section), &truth);
@@ -1927,13 +1948,34 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
     } else return error.LightingDidNotSettle;
     // The terrain thread's steps, the tick between them: the tile's window copied, then the tick
     // edits a block of it and its checkpoint writes it, so the store is clean again, its revisions
-    // those of a block the copy never saw. The tile is solved, and none of its frames kept.
+    // those of a block the copy never saw. The tile is solved: the frames of the four columns with
+    // the edit in their blocks or those around them are dropped, the other twelve kept.
     try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
     try terrain.setBlock(0, .{ .x = 3, .y = 8, .z = 3 }, glowstone);
     try terrain.checkpoint(space);
     try std.testing.expect(try service.solveTile());
-    try std.testing.expectEqual(Lighting.TileStatus.dirty, (try service.publishHeld()).?.tile);
+    try std.testing.expectEqual(Lighting.TileStatus.kept, (try service.publishHeld()).?.tile);
     try std.testing.expectEqual(null, try service.publishHeld());
+    for (0..tile) |x| for (0..tile) |z| {
+        try std.testing.expectEqual(x > 1 or z > 1, try frameKept(terrain, @intCast(x), @intCast(z)));
+    };
+    try std.testing.expectEqual(@as(u64, 0), service.tiles_wasted);
+    // An edit in each corner column reaches the blocks around every column: nothing is kept, and the
+    // solve was for nothing.
+    try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
+    for ([_][2]i32{ .{ 2, 2 }, .{ 51, 3 }, .{ 3, 51 }, .{ 51, 51 } }) |at| try terrain.setBlock(0, .{ .x = at[0], .y = 8, .z = at[1] }, glowstone);
+    try terrain.checkpoint(space);
+    try std.testing.expect(try service.solveTile());
+    try std.testing.expectEqual(Lighting.TileStatus.dirty, (try service.publishHeld()).?.tile);
+    try std.testing.expectEqual(@as(u64, 1), service.tiles_wasted);
+    // Solved after those edits, it is work. Solved again with no edit since, it is waste.
+    for ([_]u64{ 1, 2 }) |wasted| {
+        try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
+        try std.testing.expect(try service.solveTile());
+        try std.testing.expectEqual(Lighting.TileStatus.kept, (try service.publishHeld()).?.tile);
+        try std.testing.expect(try service.tileCurrent(0, 0, 0, dimension));
+        try std.testing.expectEqual(wasted, service.tiles_wasted);
+    }
     const workspace = service.tiles;
     // A frame made from light handed from memory reads the blocks around its column alone.
     try std.testing.expect(try workspace.prepareInputsMode(terrain, 0, 0, 0, dimension, .{}, .around));
@@ -2038,4 +2080,15 @@ test "persisted lighting and generated eviction fit the worker stack without run
 /// second workspace solves from scratch to say what the light should be.
 fn isAir(state: u16) bool {
     return state == game_data.registry.block_air_default_state or state == game_data.registry.block_cave_air_default_state or state == game_data.registry.block_void_air_default_state;
+}
+
+/// Whether a frame is kept for a column of a one-section world as its blocks are now.
+fn frameKept(terrain: *chunks.Chunks, x: i32, z: i32) !bool {
+    var bytes: [1 << 16]u8 = undefined;
+    var frames: [1]?[]const u8 = undefined;
+    var complete: [1]bool = undefined;
+    var clean: [1]bool = undefined;
+    var batch: chunks.Light.FrameBatch = .{ .bytes = &bytes, .frames = &frames, .complete = &complete, .clean = &clean };
+    try terrain.lightFrames(&.{.{ .column = .{ .world = 0, .x = x, .z = z }, .minimum = 0, .count = 1 }}, &batch);
+    return complete[0] and frames[0] != null;
 }
