@@ -510,11 +510,13 @@ pub const ItemEntities = struct {
         for (listed.ids) |entity| {
             const at = self.items.slotOf(entity).?;
             const metadata = self.items.group(at, "item").*.metadata;
-            const body = try self.deps.entities.getById(entity) orelse continue;
-            var encoded: [Metadata.encoded_size]u8 = undefined;
-            metadata.encode(&encoded);
-            encoded[0] = 2;
-            hasher.update(std.mem.asBytes(&entity));
+            // The kind's slot is the entities' own, so the body is found without the id again.
+            const body = (self.deps.entities.body(at) orelse continue).*;
+            // The id and the encoding hashed in one update, the same bytes as one update each.
+            var encoded: [@sizeOf(entities.Id) + Metadata.encoded_size]u8 = undefined;
+            encoded[0..@sizeOf(entities.Id)].* = std.mem.toBytes(entity);
+            metadata.encode(encoded[@sizeOf(entities.Id)..]);
+            encoded[@sizeOf(entities.Id)] = 2;
             hasher.update(&encoded);
             entities.hashBody(&hasher, kind, body);
         }
