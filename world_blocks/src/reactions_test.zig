@@ -1,6 +1,7 @@
 const std = @import("std");
 const chunks = @import("chunks");
 const base = @import("world_blocks_test.zig");
+const DeterministicIo = @import("storage").system.DeterministicIo;
 const reactions = @import("reactions.zig");
 const WorldBlocks = @import("world_blocks.zig").WorldBlocks;
 const Edit = @import("world_blocks.zig").Edit;
@@ -227,11 +228,11 @@ const Told = struct {
 };
 
 test "blocks are told what Level and CollectingNeighborUpdater tell them, in their order" {
-    var directory = testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var fixture: base.Fixture = undefined;
-    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/reactions", .{directory.sub_path}), 8 * 1024 * 1024);
+    try fixture.init(io, "reactions", 8 * 1024 * 1024);
     defer fixture.deinit();
     const allocator = fixture.arena.allocator();
     var blocks: Told = .{ .allocator = allocator, .blocks = fixture.blocks };
@@ -303,11 +304,11 @@ const Endless = struct {
 };
 
 test "a handler that sets without end fails instead of using up the stack" {
-    var directory = testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var fixture: base.Fixture = undefined;
-    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/endless", .{directory.sub_path}), 8 * 1024 * 1024);
+    try fixture.init(io, "endless", 8 * 1024 * 1024);
     defer fixture.deinit();
     var endless: Endless = .{ .blocks = fixture.blocks };
     try fixture.blocks.on(.placed, &.{ 4, 6 }, .init(Endless, &endless, Endless.placed));
@@ -383,11 +384,11 @@ const EventLevel = struct {
 };
 
 test "block events run as ServerLevel.runBlockEvents runs them" {
-    var directory = testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var fixture: base.Fixture = undefined;
-    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/events", .{directory.sub_path}), 8 * 1024 * 1024);
+    try fixture.init(io, "events", 8 * 1024 * 1024);
     defer fixture.deinit();
     var level: EventLevel = .{ .allocator = fixture.arena.allocator(), .blocks = fixture.blocks };
     for (1..3) |block| try fixture.blocks.onEvent(@intCast(block), .init(EventLevel, &level, EventLevel.handle));

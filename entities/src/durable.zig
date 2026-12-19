@@ -418,11 +418,9 @@ const TestStore = struct {
     store: storage.Store,
     table: records.Table,
 
-    fn init(self: *TestStore, sub_path: []const u8) !void {
-        const io = std.testing.io;
+    fn init(self: *TestStore, io: std.Io) !void {
         self.arena = .init(std.testing.allocator);
-        const path = try std.fmt.allocPrint(self.arena.allocator(), ".zig-cache/tmp/{s}/rows", .{sub_path});
-        self.store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+        self.store = try storage.Store.init(std.testing.allocator, io, .{ .path = "rows", .io_mode = .standard });
         const workspaces = try records.Workspaces.init(self.arena.allocator(), io, .{});
         self.table = records.Table.init(try self.store.openSpace("rows"), workspaces.resources);
     }
@@ -433,11 +431,14 @@ const TestStore = struct {
     }
 };
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "a row is handed over only when it says something new, both when the column changes" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var test_store: TestStore = undefined;
-    try test_store.init(&temporary.sub_path);
+    try test_store.init(io);
     defer test_store.deinit();
     var writer: Test.Writer = .init(test_store.table);
     var stored: Stored = .{};
@@ -469,10 +470,11 @@ test "a row is handed over only when it says something new, both when the column
 }
 
 test "columns read a run at a time give each column's entities, their rows joined" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var test_store: TestStore = undefined;
-    try test_store.init(&temporary.sub_path);
+    try test_store.init(io);
     defer test_store.deinit();
     var random = std.Random.DefaultPrng.init(91);
     // More columns than a run, some empty, some with more rows than one scan takes, and rows of
@@ -522,10 +524,11 @@ test "columns read a run at a time give each column's entities, their rows joine
 }
 
 test "a square read a row at a time gives the columns holding entities, in order, and none beside it" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var test_store: TestStore = undefined;
-    try test_store.init(&temporary.sub_path);
+    try test_store.init(io);
     defer test_store.deinit();
     var random = std.Random.DefaultPrng.init(17);
     // A square of 20 by 20 in key order, more columns than a batch, as an area hands them over.

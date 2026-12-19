@@ -42,15 +42,16 @@ const Counter = struct {
     }
 };
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "hits land on tickable cells at vanilla's rate, follow edits and read counts from the store" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
-    var store = try storage.Store.init(allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/random-ticks", .{directory.sub_path}) });
+    var store = try storage.Store.init(allocator, io, .{ .path = "random-ticks", .io_mode = .standard });
     defer store.deinit();
     var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
     defer registry.deinit();
@@ -162,13 +163,12 @@ const Marked = struct {
 
 test "rules that read around a cell wake only the cells an edit gives work, and save what they found" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
-    var store = try storage.Store.init(allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/random-ticks-layers", .{directory.sub_path}) });
+    var store = try storage.Store.init(allocator, io, .{ .path = "random-ticks-layers", .io_mode = .standard });
     defer store.deinit();
     var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
     defer registry.deinit();
@@ -278,13 +278,12 @@ const Quiet = struct {
 
 test "counts kept up by the rows edits reach equal counting every section again" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
-    var store = try storage.Store.init(allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/random-ticks-rows", .{directory.sub_path}) });
+    var store = try storage.Store.init(allocator, io, .{ .path = "random-ticks-rows", .io_mode = .standard });
     defer store.deinit();
     var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
     defer registry.deinit();

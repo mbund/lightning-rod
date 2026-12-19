@@ -1346,6 +1346,8 @@ fn normalizeRotation(rotation: minecraft.Rotation) error{InvalidRotation}!minecr
     };
 }
 
+const DeterministicIo = lightning_rod.storage.system.DeterministicIo;
+
 test "disconnect stages player state until the next complete checkpoint" {
     const record_workspaces = try persistent_records.Workspaces.init(std.testing.allocator, std.testing.io, .{});
     defer {
@@ -1357,13 +1359,12 @@ test "disconnect stages player state until the next complete checkpoint" {
             return .{ .x = @floatFromInt(player.uuid), .y = 65, .z = -32 };
         }
     };
-    const io = std.testing.io;
     for ([_]bool{ false, true }) |previous_save| {
-        var directory = std.testing.tmpDir(.{});
-        defer directory.cleanup();
-        var path_bytes: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/disconnect", .{directory.sub_path});
-        const options: lightning_rod.storage.Store.Options = .{ .path = path };
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const path = "disconnect";
+        const options: lightning_rod.storage.Store.Options = .{ .path = path, .io_mode = .standard };
         var store = try lightning_rod.storage.Store.init(std.testing.allocator, io, options);
         var open = true;
         defer if (open) store.deinit();
@@ -1433,12 +1434,11 @@ test "rotation validation precedes movement and normalizes movement teleports an
     const table_resources = try persistent_records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
     defer table_resources.deinit();
     var record_workspaces: persistent_records.Workspaces = .{ .resources = table_resources };
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_bytes: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/rotation", .{directory.sub_path});
-    var store = try lightning_rod.storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "rotation";
+    var store = try lightning_rod.storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1521,11 +1521,11 @@ test "a move too far from where the tick began is put back, as vanilla's moved t
     const table_resources = try persistent_records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
     defer table_resources.deinit();
     var record_workspaces: persistent_records.Workspaces = .{ .resources = table_resources };
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_bytes: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/quick", .{directory.sub_path});
-    var store = try lightning_rod.storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "quick";
+    var store = try lightning_rod.storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1580,10 +1580,10 @@ test "lifecycle batches preserve saved state and leave rejoin ordering" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/lifecycle-batch", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "lifecycle-batch";
     var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const resources = try persistent_records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });

@@ -63,15 +63,17 @@ fn mark(world: *World, x: i32, priority: ticks.Priority) ticks.Event {
     return .{ .world = 0, .position = .{ .x = x, .y = 70, .z = 3 }, .kind = world.kind, .priority = priority };
 }
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "saved ticks keep their kind by name when kinds register in another order or go away" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
-    const options: storage.Store.Options = .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/ticks-kinds", .{directory.sub_path}) };
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const options: storage.Store.Options = .{ .path = "ticks-kinds", .io_mode = .standard };
     for (0..3) |run| {
-        var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
+        var store = try storage.Store.init(std.testing.allocator, io, options);
         defer store.deinit();
         var world: World = undefined;
         // The first run registers a kind the others do not, so the marking kind moves, and the
@@ -135,10 +137,10 @@ const Ran = struct {
 };
 
 test "delays run on while a column is in view and stand still while it is not, across restarts" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
-    const options: storage.Store.Options = .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/ticks-model", .{directory.sub_path}) };
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const options: storage.Store.Options = .{ .path = "ticks-model", .io_mode = .standard };
     var prng: std.Random.DefaultPrng = .init(11);
     const random = prng.random();
     var model: std.ArrayList(Expected) = .empty;
@@ -151,7 +153,7 @@ test "delays run on while a column is in view and stand still while it is not, a
     for (0..40) |run| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
+        var store = try storage.Store.init(std.testing.allocator, io, options);
         defer store.deinit();
         var world: World = undefined;
         try world.init(arena.allocator(), &store);
@@ -218,12 +220,12 @@ test "delays run on while a column is in view and stand still while it is not, a
 test "imported ticks run their delays from when their column first loads, in the order listed" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
-    const options: storage.Store.Options = .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/ticks-import", .{directory.sub_path}) };
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const options: storage.Store.Options = .{ .path = "ticks-import", .io_mode = .standard };
     {
-        var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
+        var store = try storage.Store.init(std.testing.allocator, io, options);
         defer store.deinit();
         const workspaces = try records.Workspaces.init(arena.allocator(), store.io, .{});
         var import = try Ticks.Import.init(arena.allocator(), records.Table.init(try store.openSpace(Ticks.id), workspaces.resources));
@@ -238,7 +240,7 @@ test "imported ticks run their delays from when their column first loads, in the
         try import.finish();
         try store.waitDurable(try store.commit(0));
     }
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, options);
+    var store = try storage.Store.init(std.testing.allocator, io, options);
     defer store.deinit();
     var world: World = undefined;
     try world.init(arena.allocator(), &store);

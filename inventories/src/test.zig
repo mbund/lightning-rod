@@ -5,13 +5,14 @@ const inventories = @import("inventories");
 const storage = @import("storage");
 const metrics = @import("metrics");
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "inventory slot blocks and large shared definitions survive reopen and reclamation" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path, .maximum_wal_pages = 1024 };
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "world";
+    const options: storage.Store.Options = .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 1024 };
     var definition: [65536]u8 = undefined;
     for (&definition, 0..) |*byte, index| byte.* = @truncate(index *% 73);
     var item: inventories.ItemId = undefined;
@@ -74,12 +75,11 @@ test "inventory slot blocks and large shared definitions survive reopen and recl
 }
 
 test "reference batches coalesce duplicates and slot swaps cancel reference changes" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/references", .{temporary.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "references";
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -131,22 +131,22 @@ test "reference batches coalesce duplicates and slot swaps cancel reference chan
 }
 
 test "slot backend scratch preserves duplicate ordering and survives reuse" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/slot-scratch", .{temporary.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "slot-scratch";
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
     defer registry.deinit();
     var digests: lightning_rod.Digests = .{};
-    const inventory = try inventories.Inventories.init(arena.allocator(), std.testing.io, .{ .cache_slots = 4, .cache_items = 1 }, .{
+    const inventory = try inventories.Inventories.init(arena.allocator(), io, .{ .cache_slots = 4, .cache_items = 1 }, .{
         .metrics = &registry,
         .digests = &digests,
         .storage = try store.openSpace(inventories.Inventories.id),
-        .record_workspaces = try records.Workspaces.init(arena.allocator(), std.testing.io, .{}),
+        .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}),
     });
     const backend = &inventory.cache.backend;
     var keys: [4][18]u8 = undefined;

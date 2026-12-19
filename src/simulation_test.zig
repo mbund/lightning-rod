@@ -3,21 +3,21 @@ const lightning_rod = @import("lightning_rod");
 const storage = @import("storage");
 
 const Database = struct {
-    directory: std.testing.TmpDir,
-    path: []u8,
+    deterministic: *storage.system.DeterministicIo,
+    path: []const u8 = "world",
     store: storage.Store,
 
     fn init() !Database {
-        var directory = std.testing.tmpDir(.{});
-        errdefer directory.cleanup();
-        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{directory.sub_path});
-        errdefer std.testing.allocator.free(path);
-        return .{ .directory = directory, .path = path, .store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path, .maximum_wal_pages = 1024 }) };
+        const deterministic = try std.testing.allocator.create(storage.system.DeterministicIo);
+        errdefer std.testing.allocator.destroy(deterministic);
+        deterministic.* = try .init(std.testing.allocator, .{ .threads = true });
+        errdefer deterministic.deinit();
+        return .{ .deterministic = deterministic, .store = try storage.Store.init(std.testing.allocator, deterministic.io(), .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = 1024 }) };
     }
     fn deinit(self: *Database) void {
         self.store.deinit();
-        std.testing.allocator.free(self.path);
-        self.directory.cleanup();
+        self.deterministic.deinit();
+        std.testing.allocator.destroy(self.deterministic);
     }
 };
 fn deadline() std.Io.Clock.Timestamp {
@@ -38,7 +38,7 @@ test "scoped simulations stage each tick for one coordinated commit" {
         simulation.deinit(std.testing.allocator);
     };
     for (&simulations, &scopes) |*simulation, *scope| {
-        simulation.* = try Simulation.init(std.testing.allocator, std.testing.io, &database.store, .{
+        simulation.* = try Simulation.init(std.testing.allocator, database.store.io, &database.store, .{
             .scope = scope,
         });
         initialized += 1;
@@ -90,7 +90,7 @@ test "shutdown does not save state from a failed tick" {
     var database = try Database.init();
     defer database.deinit();
     const plugins = .{lightning_rod.plugin.configured(Probe, .{})};
-    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, std.testing.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false } });
+    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, database.store.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false } });
     defer simulation.deinit(std.testing.allocator);
     try simulation.initialize(plugins, .{});
     const probe = simulation.get(Probe);
@@ -146,14 +146,14 @@ test "a failed plugin save cannot publish an earlier plugin's staged pages" {
     var database = try Database.init();
     defer database.deinit();
     const plugins = .{ lightning_rod.plugin.configured(FirstSave, .{}), lightning_rod.plugin.configured(SecondSave, .{}) };
-    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, std.testing.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false } });
+    const simulation = try lightning_rod.Simulation(@TypeOf(plugins)).init(std.testing.allocator, database.store.io, &database.store, .{ .memory_bytes = 16 * 1024, .temporary_bytes = 1024, .metrics = .{ .enabled = false } });
     try simulation.initialize(plugins, .{});
     try simulation.tick(.{ .milliseconds = 0 });
     try std.testing.expectError(error.InjectedCheckpointFailure, simulation.tick(.{ .milliseconds = 0 }));
     try simulation.close(deadline());
     simulation.deinit(std.testing.allocator);
     database.store.deinit();
-    database.store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = database.path, .maximum_wal_pages = 1024 });
+    database.store = try storage.Store.init(std.testing.allocator, database.deterministic.io(), .{ .path = database.path, .io_mode = .standard, .maximum_wal_pages = 1024 });
     try std.testing.expectEqual(@as(u64, 1), database.store.lastTick());
     const space = try database.store.openSpace(FirstSave.id);
     var page: storage.Page = undefined;

@@ -71,15 +71,15 @@ pub const Fixture = struct {
     digests: lightning_rod.Digests = .{},
     inputs: lightning_rod.Inputs = .{},
 
-    pub fn init(self: *Fixture, path: []const u8, memory: usize) !void {
+    pub fn init(self: *Fixture, io: std.Io, path: []const u8, memory: usize) !void {
         self.* = .{ .arena = .init(testing.allocator), .store = undefined, .registry = undefined, .terrain = undefined, .reader = undefined, .players = undefined, .domains = undefined, .blocks = undefined };
         const allocator = self.arena.allocator();
-        self.store = try storage.Store.init(testing.allocator, testing.io, .{ .path = path });
-        self.registry = try metrics.Registry.init(allocator, testing.io, .{ .enabled = false });
-        self.terrain = try chunks.Chunks.init(allocator, testing.io, .{ .edit_sections = 2, .simulation_sections = 2, .cache_sections = 80 }, .{
+        self.store = try storage.Store.init(testing.allocator, io, .{ .path = path, .io_mode = .standard });
+        self.registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
+        self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 2, .simulation_sections = 2, .cache_sections = 80 }, .{
             .metrics = &self.registry,
             .storage = try self.store.openSpace(chunks.Chunks.id),
-            .record_workspaces = try records.Workspaces.init(allocator, testing.io, .{}),
+            .record_workspaces = try records.Workspaces.init(allocator, io, .{}),
         });
         self.terrain.setSource(chunks.Source.init(&self.source, Source.read));
         self.reader = try self.terrain.simulation(1);
@@ -105,7 +105,7 @@ pub const Fixture = struct {
 
     /// The terrain thread's work, done here.
     pub fn terrainTurn(self: *Fixture) !void {
-        _ = try self.terrain.generation.processBatch(testing.io);
+        _ = try self.terrain.generation.processBatch(self.store.io);
         try self.terrain.poll();
     }
 };
@@ -147,13 +147,15 @@ const Listener = struct {
     }
 };
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "blocks in memory are the chunks' as players move and blocks change, and the list tells of every change" {
     for (0..4) |seed| {
-        var directory = testing.tmpDir(.{});
-        defer directory.cleanup();
-        var path: [256]u8 = undefined;
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
         var fixture: Fixture = undefined;
-        try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/blocks", .{directory.sub_path}), 8 * 1024 * 1024);
+        try fixture.init(io, "blocks", 8 * 1024 * 1024);
         defer fixture.deinit();
         const allocator = fixture.arena.allocator();
         var prng: std.Random.DefaultPrng = .init(seed);
@@ -286,13 +288,13 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
 }
 
 test "with no memory left columns wait, and come once others go" {
-    var directory = testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var fixture: Fixture = undefined;
     // Less than both players' columns take, as each is asked for with room for the widest, and
     // three pages more for what the tick changes and the block events wait in.
-    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/full", .{directory.sub_path}), 37 * 64 * 1024);
+    try fixture.init(io, "full", 37 * 64 * 1024);
     defer fixture.deinit();
     fixture.domains.simulation.move(0, .{ .world = 0, .x = 0, .z = 0, .radius = 1 });
     fixture.domains.simulation.move(1, .{ .world = 1, .x = 0, .z = 0, .radius = 1 });
@@ -323,11 +325,11 @@ test "with no memory left columns wait, and come once others go" {
 }
 
 test "block entity data goes to the store in order, is a change where blocks are in memory, and goes with its block" {
-    var directory = testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = undefined;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var fixture: Fixture = undefined;
-    try fixture.init(try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/data", .{directory.sub_path}), 8 * 1024 * 1024);
+    try fixture.init(io, "data", 8 * 1024 * 1024);
     defer fixture.deinit();
     // Block 5 carries a block entity with data, block 6 one without.
     const dark: [states]lighting.Properties = @splat(.{ .opacity = 15, .emission = 0, .faces = @splat(0) });
