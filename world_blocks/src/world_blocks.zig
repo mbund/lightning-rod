@@ -72,6 +72,34 @@ pub const Follower = struct {
 /// A section in memory.
 pub const Place = struct { row: u32, section: u8 };
 
+/// A section of the blocks in memory a reader read, found once for every read in it after: kept
+/// while no section anywhere comes, goes or is set, which the blocks' stamp counts.
+pub const Nearest = struct {
+    loaded: ?*const WorldBlocks = null,
+    world: u32 = 0,
+    /// The section's coordinates.
+    at: [3]i32 = .{ 0, 0, 0 },
+    view: View = undefined,
+
+    /// A block of the section kept, if it lies there and nothing changed since: none otherwise.
+    pub inline fn held(self: *const Nearest, loaded: *const WorldBlocks, world: u32, position: chunks.Position) ?u16 {
+        if (self.loaded != loaded or self.world != world) return null;
+        if (self.at[0] != position.x >> 4 or self.at[1] != position.y >> 4 or self.at[2] != position.z >> 4) return null;
+        if (self.view.stamp != loaded.sections.stamp) return null;
+        return self.view.get(chunks.localIndex(position));
+    }
+
+    /// A block, its section kept for the reads after: none where nothing is in memory, which is
+    /// never kept.
+    pub fn get(self: *Nearest, loaded: *const WorldBlocks, world: u32, position: chunks.Position) ?u16 {
+        if (self.held(loaded, world, position)) |state| return state;
+        const at: [3]i32 = .{ position.x >> 4, position.y >> 4, position.z >> 4 };
+        const place = loaded.place(world, at[0], at[1], at[2]) orelse return null;
+        self.* = .{ .loaded = loaded, .world = world, .at = at, .view = loaded.view(place) };
+        return self.view.get(chunks.localIndex(position));
+    }
+};
+
 pub const WorldBlocks = struct {
     pub const id = "lightning_rod:world_blocks";
 
@@ -126,6 +154,8 @@ pub const WorldBlocks = struct {
     loader: *Loader,
     /// Reads what is not in memory.
     client: chunks.Chunks.Client,
+    /// The section `read` found last, for the reads near it after.
+    nearest: Nearest = .{},
     asked: []Asked,
     asked_count: usize = 0,
     /// Rows to ask for, oldest first, those that went since among them.
@@ -291,7 +321,7 @@ pub const WorldBlocks = struct {
     /// generate them first.
     pub fn read(self: *WorldBlocks, comptime count: usize, world: u32, positions: [count]chunks.Position) ![count]u16 {
         var states: [count]u16 = undefined;
-        for (positions, &states) |position, *state| state.* = self.get(world, position) orelse try self.client.getBlock(world, position);
+        for (positions, &states) |position, *state| state.* = self.nearest.get(self, world, position) orelse try self.client.getBlock(world, position);
         return states;
     }
 

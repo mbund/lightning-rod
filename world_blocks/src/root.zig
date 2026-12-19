@@ -3,6 +3,7 @@ pub const WorldBlocks = world_blocks.WorldBlocks;
 pub const Change = world_blocks.Change;
 pub const Changes = world_blocks.Changes;
 pub const Cursor = world_blocks.Cursor;
+pub const Nearest = world_blocks.Nearest;
 pub const Edit = world_blocks.Edit;
 pub const Batch = world_blocks.Batch;
 pub const BlockWrites = world_blocks.BlockWrites;
