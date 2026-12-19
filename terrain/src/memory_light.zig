@@ -8,13 +8,9 @@
 //! while an edit near it waits to be patched: read before the edit it is not of the blocks now,
 //! and read after it, a patch over light from before it would not be exact (a patch walks out from
 //! its edit and stops at light already right, so light the edit reaches only through the column
-//! that came is never visited). A delivery that finds no frame for a column whose light is on its
-//! way waits for that light, and the frame is made from it: its tile is not solved for the delivery.
-//!
-//! A column whose frame is kept but behind its blocks, and whose tile can be solved now, is lit in
-//! the tick that learns it: once its edits are patched the tick waits while its tile is solved, so
-//! the tile is solved once, after the tick's edits, and nothing edits it before its columns load.
-//! A replayed tick loads what the record names on the same side of its patches as the tick did.
+//! that came is never visited). A delivery that finds no frame for a column
+//! whose light is on its way waits for that light, and the frame is made from it: its tile is not
+//! solved for the delivery.
 //!
 //! Frames go stale only by edits, and are made again from this light rather than solved: as a
 //! column and those beside it leave, or when a read finds none for a column still here.
@@ -89,7 +85,7 @@ const Op = struct { key: Key, shape: Shape, stamp: u64 };
 const Result = struct {
     stamp: u64,
     shape: Shape,
-    kind: Found,
+    kind: enum { lit, missing },
     /// Tiles kept when the frame was read for. Tiles are kept on the thread that reads frames, so one
     /// kept after a frame was found missing counts past it.
     kept: u64,
@@ -97,10 +93,6 @@ const Result = struct {
     /// The level of a uniform section, or the index in the result's bytes of a dense one.
     slots: [2][sections_max]u8 = undefined,
 };
-
-/// What a read found for a column: its frame, none, or one kept for it under these rules but behind
-/// the blocks around it, whose tile can be solved now as none of its window is generating.
-const Found = enum { lit, missing, stale };
 
 const Results = struct {
     entries: [in_flight]Result = undefined,
@@ -154,15 +146,13 @@ const Handover = struct {
 const PendingEntry = system.Sorted(Pages, u64, void).Entry;
 /// A column whose light is on its way. One no frame lit yet waits for a tile kept after the tiles
 /// kept when its frame was found missing, and is read again once one is.
-/// A column asked for. Urgent: its tile was found stale while it was unlit, and the tick waits for it.
-const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, waiting: bool = false, kept: u64 = 0, urgent: bool = false };
+const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, waiting: bool = false, kept: u64 = 0 };
 
-/// Light a replayed tick loads, as its record names it: 0 from the terrain thread, 3 from it after
-/// the tick's patches, 1 taken back, 2 a world without light kept.
+/// Light a replayed tick loads, as its record names it: 0 from the terrain thread, 1 taken back, 2
+/// a world without light kept.
 const Named = struct { key: Key, sequence: u64, version: u64, row: u32 = none, loaded: bool = false };
 
-/// Urgent: ticks that waited for columns whose tiles were stale. Given up: those that gave some up.
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0, urgent: u64 = 0, given_up: u64 = 0 };
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0 };
 
 pub const MemoryLight = struct {
     owner: *Lighting,
@@ -193,8 +183,6 @@ pub const MemoryLight = struct {
     /// Rows whose light is solved again, kept meanwhile as it was: light lags an edit, as vanilla's
     /// does, and never reads dark.
     relighting: std.DynamicBitSetUnmanaged,
-    /// The tick's patches are done: light loaded now is recorded as loaded after them.
-    after_settle: bool = false,
     stamps: u64 = 0,
     sink: ?Lighting.Sink = null,
     /// Light sections patches changed that the sink has not taken yet, by row and layer, and the
@@ -413,33 +401,26 @@ pub const MemoryLight = struct {
             } else if (!self.takeBack(key, change.row)) self.want(change.row);
         };
         self.takeResults();
-        if (replaying) self.loadNamed();
+        // A replayed tick loads the light its record names before it patches, as the tick it
+        // replays did, waiting for what the terrain thread has not brought yet.
+        if (replaying) {
+            const since = self.inputs.waitStart();
+            while (self.unloaded()) {
+                self.ask();
+                _ = self.answerRequests();
+                self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
+                self.inputs.wait(since) catch |err| std.debug.panic("a replayed tick's light never came: {t}", .{err});
+                self.takeResults();
+            }
+            for (self.named[0..self.named_count]) |named| self.domains.lightCame(named.row);
+        }
         self.settle();
-        // Its edits patched, a live tick lights what it found stale. A replayed one loads what that
-        // tick loaded then.
-        self.after_settle = true;
-        if (replaying) self.loadNamed() else self.lightUrgent();
-        self.after_settle = false;
         self.offer();
         self.ask();
         // Asked for after this tick's edits are patched, so the light handed is of its blocks.
         const answered = self.answerRequests();
         // What was handed is made into frames on the terrain thread, and what was not into tiles.
         if (self.readyHanded() or answered) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
-    }
-
-    /// A replayed tick loads the light its record names on this side of its patches, as the tick it
-    /// replays did, waiting for what the terrain thread has not brought yet.
-    fn loadNamed(self: *MemoryLight) void {
-        const since = self.inputs.waitStart();
-        while (self.unloaded()) {
-            self.ask();
-            if (!self.after_settle) _ = self.answerRequests();
-            self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
-            self.inputs.wait(since) catch |err| std.debug.panic("a replayed tick's light never came: {t}", .{err});
-            self.takeResults();
-        }
-        for (self.named[0..self.named_count]) |named| if (self.nowFor(named)) self.domains.lightCame(named.row);
     }
 
     /// A column back before its frame was made takes the light it went with, if nothing near it
@@ -485,23 +466,16 @@ pub const MemoryLight = struct {
         named.loaded = true;
     }
 
-    /// Where a replayed tick's record names a column whose light is not loaded yet, loaded before
-    /// the tick's patches or after them as the tick is now.
+    /// Where a replayed tick's record names a column whose light is not loaded yet.
     fn namedAt(self: *const MemoryLight, key: Key) ?usize {
         for (self.named[0..self.named_count], 0..) |named, at| {
-            if (!named.loaded and self.nowFor(named) and std.meta.eql(named.key, key)) return at;
+            if (!named.loaded and std.meta.eql(named.key, key)) return at;
         }
         return null;
     }
 
-    /// Whether a named load comes on this side of the tick's patches: those after them are
-    /// recorded as 3.
-    fn nowFor(self: *const MemoryLight, named: Named) bool {
-        return (named.sequence == 3) == self.after_settle;
-    }
-
     fn unloaded(self: *const MemoryLight) bool {
-        for (self.named[0..self.named_count]) |named| if (!named.loaded and self.nowFor(named)) return true;
+        for (self.named[0..self.named_count]) |named| if (!named.loaded) return true;
         return false;
     }
 
@@ -568,48 +542,6 @@ pub const MemoryLight = struct {
     fn room(self: *const MemoryLight) bool {
         const pool = &self.blocks.pool;
         return pool.freeCount() > @min(pool.pageCount() / 4, @max(8, pool.pageCount() / 32)) + 2 * in_flight;
-    }
-
-    /// The columns asked for in a stale column's tile and unlit wait for it in this tick: its tile
-    /// is solved after the tick's edits, once, and they load before the next tick's.
-    fn markUrgent(self: *MemoryLight, key: Key) void {
-        const tile = lighting_module.tile;
-        for (self.asked[0..self.asked_count]) |*asked| {
-            if (asked.stale or asked.key.world != key.world or self.light.isLit(asked.row)) continue;
-            if (@divFloor(asked.key.x, tile) != @divFloor(key.x, tile) or @divFloor(asked.key.z, tile) != @divFloor(key.z, tile)) continue;
-            asked.urgent = true;
-        }
-    }
-
-    /// Whether a column the tick waits for may still load in it: wanted, unlit, and no edit near it
-    /// waits to be patched.
-    fn urgentWaiting(self: *const MemoryLight) bool {
-        for (self.asked[0..self.asked_count]) |asked| {
-            if (asked.urgent and !asked.stale and !self.light.isLit(asked.row) and !self.editNear(asked.key)) return true;
-        }
-        return false;
-    }
-
-    /// A live tick, its edits patched, waits for the columns whose tiles it found stale, as their
-    /// tiles are solved and kept. It gives up, and they come as they would have, if there is no room
-    /// to load them, or the terrain thread makes no progress (stepped) or takes longer than a replay
-    /// may wait (threaded). Nothing is edited meanwhile, so each tile is solved once.
-    fn lightUrgent(self: *MemoryLight) void {
-        assert(self.after_settle and !self.inputs.replaying());
-        if (!self.urgentWaiting()) return;
-        const since = self.inputs.waitStart();
-        const changes = self.blocks.changes.now();
-        self.counters.urgent += 1;
-        while (self.urgentWaiting() and self.room()) {
-            self.ask();
-            self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
-            const more = self.inputs.waitLive(since) catch false;
-            self.takeResults();
-            if (!more) break;
-        }
-        if (self.urgentWaiting()) self.counters.given_up += 1;
-        assert(self.blocks.changes.now().at == changes.at);
-        for (self.asked[0..self.asked_count]) |*asked| asked.urgent = false;
     }
 
     /// Asks for the light of columns that have none, as many as may be on their way.
@@ -690,11 +622,8 @@ pub const MemoryLight = struct {
                 if (asked.stamp == entry.stamp) break at;
             } else continue;
             const asked = &self.asked[at];
-            // Its frame is kept and behind its blocks: the tick lights every column of its tile it
-            // has asked for before it ends.
-            if (entry.kind == .stale and !asked.stale and !self.inputs.replaying() and !self.light.isLit(asked.row)) self.markUrgent(asked.key);
             // No frame lights it yet: it waits for its tile.
-            if (entry.kind != .lit and !asked.stale) {
+            if (entry.kind == .missing and !asked.stale) {
                 asked.waiting = true;
                 asked.kept = entry.kept;
                 continue;
@@ -726,7 +655,7 @@ pub const MemoryLight = struct {
             self.relighting.unset(asked.row);
         }
         self.light.load(asked.row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
-        self.came(asked.key, asked.row, if (self.after_settle) 3 else 0, if (self.inputs.verify) version(entry.shape, &sections) else 0);
+        self.came(asked.key, asked.row, 0, if (self.inputs.verify) version(entry.shape, &sections) else 0);
         return true;
     }
 
@@ -1225,8 +1154,8 @@ pub const MemoryLight = struct {
         for (self.working[0..count]) |op| {
             var sections: Sections = .{};
             const found = try self.readFrame(op, &written, &sections);
-            if (found == .lit) self.counters.frames += 1;
-            self.answer(op.stamp, op.shape, self.working_kept, found, &sections);
+            if (found) self.counters.frames += 1;
+            self.answer(op.stamp, op.shape, self.working_kept, if (found) &sections else null);
         }
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -1245,40 +1174,23 @@ pub const MemoryLight = struct {
     /// The light a frame holds, if it is of the blocks as they are: all around it is saved. Read
     /// again while a write since `written` may have saved an edit into the frame's blocks, as a
     /// miss would wait for a tile kept, and none is if the frame is of its blocks.
-    fn readFrame(self: *MemoryLight, op: Op, written: *u64, output: *Sections) !Found {
+    fn readFrame(self: *MemoryLight, op: Op, written: *u64, output: *Sections) !bool {
         const terrain = self.owner.deps.chunks;
         const column: chunks.Light.Column = .{ .world = op.key.world, .x = op.key.x, .z = op.key.z };
         var frames: [1]?[]const u8 = undefined;
         var complete: [1]bool = undefined;
         var clean: [1]bool = undefined;
-        var behind: [1]?[]const u8 = undefined;
-        var dirty = false;
         while (true) {
-            dirty = !terrain.lightClean(column, op.shape.minimum, op.shape.count);
-            var read_batch: chunks.Light.FrameBatch = .{ .bytes = self.frames.raw, .frames = &frames, .complete = &complete, .clean = &clean, .behind = &behind };
+            if (!terrain.lightClean(column, op.shape.minimum, op.shape.count)) return false;
+            var read_batch: chunks.Light.FrameBatch = .{ .bytes = self.frames.raw, .frames = &frames, .complete = &complete, .clean = &clean };
             try terrain.lightFrames(&.{.{ .column = column, .minimum = op.shape.minimum, .count = op.shape.count }}, &read_batch);
             const now = terrain.writeMark();
             if (now == written.*) break;
             written.* = now;
         }
-        if (!complete[0]) return .missing;
-        // Blocks near it wait to be written: whatever frame is kept is behind them, and solving its
-        // tile writes them first.
-        if (dirty or !clean[0] or !terrain.lightClean(column, op.shape.minimum, op.shape.count)) {
-            return if (try self.solvable(op, frames[0] orelse behind[0])) .stale else .missing;
-        }
-        const frame = frames[0] orelse return if (try self.solvable(op, behind[0])) .stale else .missing;
-        return if (self.frameLight(frame, op.shape, output)) .lit else .missing;
-    }
-
-    /// Whether a frame kept behind the blocks around it is of these rules and shape, and its tile
-    /// can be solved now: none of its window is being generated. A frame never made, of other rules
-    /// or of a window still generating is solved as it comes, and no tick waits for it.
-    fn solvable(self: *MemoryLight, op: Op, behind: ?[]const u8) !bool {
-        const prefix = chunks.Light.Prefix.read(behind orelse return false) catch return false;
-        if (prefix.minimum != op.shape.minimum or prefix.count != op.shape.count) return false;
-        if (!std.mem.eql(u8, &prefix.rules, &self.owner.rules)) return false;
-        return !try self.owner.windowGenerating(op.key.world, op.key.x - @mod(op.key.x, lighting_module.tile), op.key.z - @mod(op.key.z, lighting_module.tile));
+        if (!complete[0] or !clean[0]) return false;
+        if (!terrain.lightClean(column, op.shape.minimum, op.shape.count)) return false;
+        return self.frameLight(frames[0] orelse return false, op.shape, output);
     }
 
     fn frameLight(self: *MemoryLight, frame: []const u8, shape: Shape, output: *Sections) bool {
@@ -1299,19 +1211,18 @@ pub const MemoryLight = struct {
         return true;
     }
 
-    fn answer(self: *MemoryLight, stamp: u64, shape: Shape, kept: u64, found: Found, sections: *const Sections) void {
+    fn answer(self: *MemoryLight, stamp: u64, shape: Shape, kept: u64, found: ?*const Sections) void {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
         const results = self.results;
         // Every stamp is of a column on its way, which has one answer waiting at the most.
         assert(results.count < in_flight);
         const entry = &results.entries[results.count];
-        entry.* = .{ .stamp = stamp, .shape = shape, .kind = found, .kept = kept };
-        if (found != .lit) {
+        entry.* = .{ .stamp = stamp, .shape = shape, .kind = if (found == null) .missing else .lit, .kept = kept };
+        const light = found orelse {
             results.count += 1;
             return;
-        }
-        const light = sections;
+        };
         var used: u8 = 0;
         for (0..2) |layer| for (0..shape.sections()) |section| switch (light.light[layer][section]) {
             .uniform => |value| entry.slots[layer][section] = value,

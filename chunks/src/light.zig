@@ -74,9 +74,6 @@ pub const FrameBatch = struct {
     complete: []bool,
     clean: []bool,
     used: usize = 0,
-    /// Where given, the frame kept for each column whose revisions are behind those around it now:
-    /// kept for blocks since edited. Null where there is none, or it is current.
-    behind: []?[]const u8 = &.{},
 };
 
 pub const Header = struct {
