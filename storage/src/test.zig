@@ -2,7 +2,6 @@ const std = @import("std");
 const storage = @import("storage");
 const DeterministicIo = storage.system.DeterministicIo;
 const SimulatedDisk = storage.system.SimulatedDisk;
-const testing = @import("testing.zig");
 
 test "stores retain exclusive shared buffers across native threads" {
     const Writer = struct {
@@ -32,20 +31,17 @@ test "stores retain exclusive shared buffers across native threads" {
             }
         }
     };
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const io = std.testing.io;
-    var memory = storage.system.Memory.init(std.testing.allocator, std.testing.io);
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var memory = storage.system.Memory.init(std.testing.allocator, io);
     defer memory.deinit();
     const allocator = memory.allocator("storage");
-    const resources = try storage.Resources.init(allocator, io, .{ .cache_pages = 2 });
+    const resources = try storage.Resources.init(allocator, io, .{ .cache_pages = 2, .io_mode = .standard });
     defer resources.deinit();
-    var paths: [2][256]u8 = undefined;
-    const first_path = try std.fmt.bufPrint(&paths[0], ".zig-cache/tmp/{s}/first", .{temporary.sub_path});
-    const second_path = try std.fmt.bufPrint(&paths[1], ".zig-cache/tmp/{s}/second", .{temporary.sub_path});
-    var first = try storage.Store.init(allocator, io, .{ .path = first_path, .resources = resources, .maximum_wal_pages = 64, .checkpoint_bytes = 64 });
+    var first = try storage.Store.init(allocator, io, .{ .path = "first", .io_mode = .standard, .resources = resources, .maximum_wal_pages = 64, .checkpoint_bytes = 64 });
     defer first.deinit();
-    var second = try storage.Store.init(allocator, io, .{ .path = second_path, .resources = resources, .maximum_wal_pages = 64, .checkpoint_bytes = 64 });
+    var second = try storage.Store.init(allocator, io, .{ .path = "second", .io_mode = .standard, .resources = resources, .maximum_wal_pages = 64, .checkpoint_bytes = 64 });
     defer second.deinit();
     memory.seal();
     var failures: [2]?anyerror = @splat(null);
@@ -63,11 +59,10 @@ test "stores retain exclusive shared buffers across native threads" {
 }
 
 test "recreating a database changes its identity and rejects its stale WAL" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/identity", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "identity";
     const options: storage.Store.Options = .{ .io_mode = .standard, .path = path, .maximum_wal_pages = 32 };
     var original: [16]u8 = undefined;
     {
@@ -76,10 +71,10 @@ test "recreating a database changes its identity and rejects its stale WAL" {
         original = store.metadata.identity;
         try store.waitDurable(try store.commit(1));
     }
-    try temporary.dir.deleteFile(io, "identity");
+    try std.Io.Dir.cwd().deleteFile(io, "identity");
     try std.testing.expectError(error.Corrupt, storage.Store.init(std.testing.allocator, io, options));
-    try temporary.dir.deleteFile(io, "identity");
-    try temporary.dir.deleteFile(io, "identity.wal");
+    try std.Io.Dir.cwd().deleteFile(io, "identity");
+    try std.Io.Dir.cwd().deleteFile(io, "identity.wal");
     var replacement: [16]u8 = undefined;
     {
         var store = try storage.Store.init(std.testing.allocator, io, options);
@@ -93,12 +88,10 @@ test "recreating a database changes its identity and rejects its stale WAL" {
 }
 
 test "ranged reads validate the entire page before copying into caller buffers" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/ranges", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "ranges", .io_mode = .standard });
     defer store.deinit();
     const space = try store.openSpace("ranges");
     var ids: [1]storage.PageId = undefined;
@@ -123,13 +116,12 @@ test "ranged reads validate the entire page before copying into caller buffers" 
 }
 
 test "WAL recovery rejects damaged frames and invalid embedded block headers" {
-    const io = std.testing.io;
     const frame_size = storage.page_size + 64;
     for ([_]enum { payload, header }{ .payload, .header }) |damage| {
-        var temporary = try testing.directory(.{});
-        defer temporary.cleanup();
-        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-        defer std.testing.allocator.free(path);
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const path = "world";
         const options: storage.Store.Options = .{ .io_mode = .standard, .path = path, .maximum_wal_pages = 1024 };
         var committed_end: u64 = undefined;
         var previous_hash: u64 = undefined;
@@ -187,11 +179,10 @@ test "WAL recovery rejects damaged frames and invalid embedded block headers" {
 }
 
 test "transaction checksum rejects a complete stale frame from an earlier write" {
-    const io = std.testing.io;
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "world";
     const options: storage.Store.Options = .{ .io_mode = .standard, .path = path, .maximum_wal_pages = 128 };
     {
         var store = try storage.Store.init(std.testing.allocator, io, options);
@@ -225,12 +216,11 @@ test "transaction checksum rejects a complete stale frame from an earlier write"
 }
 
 test "recovery applies capacity limits only after validating the transaction commit" {
-    const io = std.testing.io;
     for ([_]enum { unfinished, torn_commit, committed }{ .unfinished, .torn_commit, .committed }) |ending| {
-        var temporary = try testing.directory(.{});
-        defer temporary.cleanup();
-        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/world", .{temporary.sub_path});
-        defer std.testing.allocator.free(path);
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const path = "world";
         const options: storage.Store.Options = .{ .io_mode = .standard, .path = path, .maximum_wal_pages = 128 };
         var committed_end: u64 = undefined;
         var full_end: u64 = undefined;
@@ -318,11 +308,10 @@ test "uring batches retain buffers while durability and writeback complete" {
 
 test "bounded maintenance preserves foreground rewrites and a durable save" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/cooperative", .{temporary.sub_path});
-    defer allocator.free(path);
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "cooperative";
     const options: storage.Store.Options = .{ .io_mode = .standard, .path = path, .maximum_wal_pages = 512, .checkpoint_bytes = 64 };
     var ids: [32]storage.PageId = undefined;
     var model: [32]u8 = @splat(1);
@@ -368,14 +357,12 @@ test "bounded maintenance preserves foreground rewrites and a durable save" {
 
 test "page leases remain valid while other threads borrow and release the same page" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/shared-leases", .{temporary.sub_path});
-    const resources = try storage.Resources.init(allocator, io, .{ .cache_pages = 1 });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const resources = try storage.Resources.init(allocator, io, .{ .cache_pages = 1, .io_mode = .standard });
     defer resources.deinit();
-    var store = try storage.Store.init(allocator, io, .{ .path = path, .resources = resources });
+    var store = try storage.Store.init(allocator, io, .{ .path = "shared-leases", .io_mode = .standard, .resources = resources });
     defer store.deinit();
     const space = try store.openSpace("pages");
     var ids: [1]storage.PageId = undefined;
@@ -416,12 +403,10 @@ test "page leases remain valid while other threads borrow and release the same p
 }
 
 test "maintenance preserves its committed snapshot while newer commits arrive" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/budget", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .maximum_wal_pages = 64, .checkpoint_bytes = 64 });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "budget", .io_mode = .standard, .maximum_wal_pages = 64, .checkpoint_bytes = 64 });
     defer store.deinit();
     const space = try store.openSpace("test");
     var ids: [16]storage.PageId = undefined;
@@ -701,11 +686,10 @@ test "concurrent cache publication preserves both leases and indexes the current
 }
 
 test "corrupt disposable cache roots are discarded without changing the world" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/corrupt-cache", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "corrupt-cache";
     const options: storage.Store.Options = .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 64 };
     {
         var owner = try storage.Store.init(std.testing.allocator, io, options);
@@ -730,11 +714,10 @@ test "corrupt disposable cache roots are discarded without changing the world" {
 }
 
 test "a damaged disposable cache is emptied in place until damage keeps recurring" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/reset-cache", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "reset-cache";
     const options: storage.Store.Options = .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 64 };
     const old: storage.Page = @splat(0x11);
     const new: storage.Page = @splat(0x22);
@@ -824,7 +807,7 @@ test "a damaged disposable cache is emptied in place until damage keeps recurrin
     try std.testing.expectError(error.RepeatedDamage, cache.reset());
     try std.testing.expectEqual(storage.DiskCache.State.discarded, cache.state.load(.acquire));
     try std.testing.expectError(error.FailedTransaction, other.getRoot());
-    try std.testing.expectError(error.FileNotFound, temporary.dir.access(io, "reset-cache.cache", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "reset-cache.cache", .{}));
     try std.testing.expect(!try cache.reset());
     try std.testing.expect(!try cache.discard());
 }

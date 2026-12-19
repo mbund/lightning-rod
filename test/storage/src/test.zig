@@ -6,7 +6,6 @@ const inventories = @import("inventories");
 const metrics = @import("metrics");
 const DeterministicIo = storage.system.DeterministicIo;
 const SimulatedDisk = storage.system.SimulatedDisk;
-const testing = @import("storage_testing");
 const lightning_rod = @import("lightning_rod");
 const Plugins = struct {
     world: *chunks.Chunks,
