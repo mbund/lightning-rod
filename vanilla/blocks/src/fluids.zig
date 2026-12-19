@@ -728,7 +728,7 @@ pub const Fluids = struct {
         comptime {
             assert(registry.block_state_names.len < unread);
         }
-        const Hole = enum(u8) { unknown, no, yes };
+        const Known = enum(u8) { unknown, no, yes };
 
         fluids: *Fluids,
         world: u32,
@@ -738,9 +738,12 @@ pub const Fluids = struct {
         /// By cell: its state at the spreading cell's level, and below it.
         states: [2][side * side]u16 = .{ @splat(unread), @splat(unread) },
         /// By cell at the spreading cell's level: whether the fluid falls from it.
-        holes: [side * side]Hole = @splat(.unknown),
+        holes: [side * side]Known = @splat(.unknown),
+        /// By cell at the spreading cell's level: whether flowing fluid may enter it, as
+        /// canFlowThrough and canFillWithFluid ask of the cell alone, whatever face it comes by.
+        opens: [side * side]Known = @splat(.unknown),
 
-        fn index(cells: *const SpreadCells, position: chunks.Position) usize {
+        inline fn index(cells: *const SpreadCells, position: chunks.Position) usize {
             const dx = position.x - cells.center.x;
             const dz = position.z - cells.center.z;
             assert(@abs(dx) <= reach and @abs(dz) <= reach);
@@ -769,6 +772,22 @@ pub const Fluids = struct {
             hole.* = if (falls) .yes else .no;
             return falls;
         }
+
+        /// Whether flowing fluid may enter a cell at the spreading cell's level, by what it holds:
+        /// no still fluid of its kind, and a block fluid fills.
+        fn open(cells: *SpreadCells, position: chunks.Position) !bool {
+            assert(position.y == cells.center.y);
+            const known = &cells.opens[cells.index(position)];
+            switch (known.*) {
+                .yes => return true,
+                .no => return false,
+                .unknown => {},
+            }
+            const state = try cells.get(position);
+            const enters = !isMatchingAndStill(tables.fluid[state], cells.kind) and canFill(state, cells.fluids.signs) and canFillWithFluid(state, .{ .kind = cells.kind, .still = false });
+            known.* = if (enters) .yes else .no;
+            return enters;
+        }
     };
 
     /// FlowableFluid.getMinFlowDownDistance: how many cells from here a drop lies, searching no
@@ -780,7 +799,8 @@ pub const Fluids = struct {
             if (direction == from) continue;
             const at = offset(position, direction);
             const neighbour = try cells.get(at);
-            if (!self.canFlowThrough(kind, state, direction, neighbour) or !canFillWithFluid(neighbour, .{ .kind = kind, .still = false })) continue;
+            // canFlowThrough and canFillWithFluid: what the cell holds, then the face between.
+            if (!try cells.open(at) or !receivesFlow(direction, state, neighbour)) continue;
             if (try cells.isHole(at)) return distance;
             if (distance >= self.maxFlowDistance(cells.world, kind)) continue;
             best = @min(best, try self.minFlowDownDistance(cells, at, distance + 1, direction.opposite(), neighbour, kind));
