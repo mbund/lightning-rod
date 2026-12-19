@@ -1935,18 +1935,21 @@ pub const Store = struct {
                 break :common common_frame;
             } else null;
         }
+        if (output.behind.len != 0) @memset(output.behind, null);
         var begin: usize = 0;
         while (begin < input.len) {
             const end = @min(input.len, begin + light.dependency_batch_max);
             var dependencies: [light.dependency_batch_max]light.Dependencies = undefined;
             try self.lightDependencies(input[begin..end], dependencies[0 .. end - begin]);
-            for (output.frames[begin..end], dependencies[0 .. end - begin]) |*frame, dependency| {
+            for (output.frames[begin..end], dependencies[0 .. end - begin], begin..) |*frame, dependency, index| {
                 const bytes = frame.* orelse continue;
                 const expected = light.Prefix.revisions(bytes) catch {
                     frame.* = null;
                     continue;
                 };
-                if (!std.mem.eql(u64, &expected, &dependency.revisions)) frame.* = null;
+                if (std.mem.eql(u64, &expected, &dependency.revisions)) continue;
+                if (output.behind.len != 0) output.behind[index] = bytes;
+                frame.* = null;
             }
             begin = end;
         }

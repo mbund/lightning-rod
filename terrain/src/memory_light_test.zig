@@ -57,6 +57,9 @@ const Fixture = struct {
     /// Columns whose frames were made from the light handed as they went, since last emptied.
     handed: [256]chunks.Light.Column = undefined,
     handed_count: usize = 0,
+    /// Tiles prepared for the tick as it waited for light, since last emptied.
+    prepared: [64]chunks.Light.Column = undefined,
+    prepared_count: usize = 0,
     /// Whether the terrain thread makes frames from handed light as it comes.
     baking: bool = true,
 
@@ -84,6 +87,9 @@ const Fixture = struct {
         self.service = try Lighting.init(allocator, .{ .chunk_sections = 48, .patch_cells = 1 << 18, .patch_steps = patch_steps }, .{ .metrics = &self.registry, .blocks = properties, .chunks = self.terrain, .worlds = catalog, .world_blocks = self.blocks });
         self.service.setSink(.{ .context = self, .patched = onPatched, .unlit = onUnlit });
         self.reference = try Workspace.init(allocator, try self.terrain.client(.{ .name = "reference", .sections = 48 }), properties.light);
+        // The tick's waits take the terrain thread's turns, as a stepped server's do.
+        self.inputs.io = io;
+        self.inputs.stepper = .init(Fixture, self, step);
     }
 
     fn deinit(self: *Fixture) void {
@@ -130,7 +136,21 @@ const Fixture = struct {
         _ = self.service.takeMemory();
         _ = try self.service.readMemory();
         if (self.baking) try self.bakeHanded();
-        if (self.producing) try self.prepareWaiting();
+        if (self.producing) _ = try self.prepareWaiting();
+    }
+
+    /// A round of what the terrain thread does, as the tick waits for it. Whether any of it made
+    /// progress.
+    fn step(self: *Fixture) anyerror!bool {
+        var progressed = false;
+        for (0..8) |_| {
+            progressed = try self.terrain.generation.processBatch(self.database.io) != 0 or progressed;
+            try self.terrain.poll();
+        }
+        progressed = self.service.takeMemory() or progressed;
+        progressed = try self.service.readMemory() or progressed;
+        if (self.producing) progressed = try self.prepareWaiting() or progressed;
+        return progressed;
     }
 
     /// Makes frames from the light handed as columns went, as the producer does before any tile.
@@ -175,10 +195,14 @@ const Fixture = struct {
     }
 
     /// Prepares the tiles the tick waits on for light, as the producer does first. They are read
-    /// again at the next tick.
-    fn prepareWaiting(self: *Fixture) !void {
-        for (0..64) |_| {
-            const waiting = (try self.service.waitingTile()) orelse return;
+    /// again at the next tick. Whether there were any.
+    fn prepareWaiting(self: *Fixture) !bool {
+        for (0..64) |prepared| {
+            const waiting = (try self.service.waitingTile()) orelse return prepared > 0;
+            if (self.prepared_count < self.prepared.len) {
+                self.prepared[self.prepared_count] = waiting;
+                self.prepared_count += 1;
+            }
             _ = try self.bake(waiting.x, waiting.z);
         }
         return error.TestTilesDidNotSettle;
@@ -615,5 +639,85 @@ test "light read before an edit near its column is not loaded in the edit's tick
     try fixture.tick();
     try testing.expect(!fixture.memory().light.isLit(beside));
     try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+/// A light-changing edit in column 3, 0 whose light stops short of column 4: lit or not.
+fn lampBeside(fixture: *Fixture, lit: bool) !void {
+    try fixture.blocks.set(0, &.{.{ .position = .{ .x = 48, .y = 30, .z = 8 }, .state = if (lit) state("minecraft:glowstone") else 0 }}, .{});
+}
+
+test "a column whose frame is behind its blocks is lit in the tick that learns it, its tile solved once" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    // Column 4's frames kept while it is out of memory, then left behind by an edit beside them.
+    for ([_]i32{ -4, 0, 4 }) |z| try testing.expect(try fixture.bake(4, z));
+    try lampBeside(&fixture, true);
+    try fixture.tick();
+    const solved = fixture.service.tiles_solved;
+    fixture.prepared_count = 0;
+    // Column 4 comes, with an edit beside it every tick. The tick it comes in asks for its light,
+    // and the next takes the answer.
+    fixture.place(1, 0);
+    try lampBeside(&fixture, false);
+    try fixture.tick();
+    const beside = fixture.domains.simulation.find(.{ .world = 0, .x = 4, .z = 0 });
+    try testing.expect(beside != none and !fixture.memory().light.isLit(beside));
+    try lampBeside(&fixture, true);
+    try fixture.tick();
+    const in_time = fixture.memory().light.isLit(beside);
+    for (0..4) |index| {
+        try lampBeside(&fixture, index % 2 == 0);
+        try fixture.tick();
+    }
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    // Its tile and the one north of it, whose column 4, -1 is beside the edit too, once each.
+    try testing.expectEqual(@as(usize, 2), fixture.prepared_count);
+    try testing.expect(fixture.prepared[0].z != fixture.prepared[1].z);
+    try testing.expectEqual(solved + 2, fixture.service.tiles_solved);
+    try testing.expect(fixture.memory().counters.urgent > 0);
+    try testing.expect(in_time);
+}
+
+test "a column whose frame was never made does not hold a tick" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    // Column 4 was never in memory and its tile never solved: it has no frame.
+    try lampBeside(&fixture, true);
+    try fixture.tick();
+    fixture.place(1, 0);
+    try fixture.settle();
+    try testing.expectEqual(@as(u64, 0), fixture.memory().counters.urgent);
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "a tick gives up a column its terrain makes no progress on, and the column comes later" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    for ([_]i32{ -4, 0, 4 }) |z| try testing.expect(try fixture.bake(4, z));
+    try lampBeside(&fixture, true);
+    try fixture.tick();
+    // Tiles are not prepared: nothing the tick waits for comes.
+    fixture.producing = false;
+    fixture.place(1, 0);
+    try fixture.tick();
+    try fixture.tick();
+    const beside = fixture.domains.simulation.find(.{ .world = 0, .x = 4, .z = 0 });
+    try testing.expect(!fixture.memory().light.isLit(beside));
+    try testing.expect(fixture.memory().counters.urgent > 0);
+    try testing.expectEqual(fixture.memory().counters.urgent, fixture.memory().counters.given_up);
+    fixture.producing = true;
+    try fixture.settle();
+    try testing.expect(fixture.memory().light.isLit(beside));
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }

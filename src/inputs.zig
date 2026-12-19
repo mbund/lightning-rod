@@ -256,6 +256,17 @@ pub const Inputs = struct {
         std.Io.sleep(self.io, .fromNanoseconds(20 * std.time.ns_per_us), .awake) catch {};
     }
 
+    /// A live tick waits for what it asked of the threads beside it. Answers whether it may wait on:
+    /// a stepped server's round made progress, or a threaded one has waited less than a replay
+    /// may. A stepped server whose round did nothing never gets more by waiting.
+    pub fn waitLive(self: *Inputs, since: i96) !bool {
+        if (self.stepper) |stepper| return stepper.run(stepper.context);
+        const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
+        if (now - since > stall_ns) return false;
+        std.Io.sleep(self.io, .fromNanoseconds(20 * std.time.ns_per_us), .awake) catch {};
+        return true;
+    }
+
     pub fn waitStart(self: *const Inputs) i96 {
         return std.Io.Clock.now(.awake, self.io).nanoseconds;
     }
