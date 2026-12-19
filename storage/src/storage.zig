@@ -2387,8 +2387,15 @@ pub const Store = struct {
                 }
                 self.maintenance_at = iterator.at;
                 if (iterator.at == self.checkpoint_limit) {
-                    self.phase = if (self.checkpoint_count == 0) .idle else .copying;
-                    if (self.phase == .idle) return .idle;
+                    if (self.checkpoint_count != 0) {
+                        self.phase = .copying;
+                    } else {
+                        // None of the snapshot is in the WAL alone: it is checkpointed as it is,
+                        // and the WAL is replaced as after a copy.
+                        self.checkpointed_sequence = self.checkpoint_metadata.sequence;
+                        self.maintenance_at = 0;
+                        self.phase = if (self.saved.sequence == self.checkpoint_metadata.sequence) .replacement_reset else .idle;
+                    }
                 }
             },
             .copying => {

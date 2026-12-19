@@ -898,3 +898,32 @@ test "a store opened just after its WAL was replaced makes the new WAL's name du
     defer store.deinit();
     try std.testing.expectEqual(@as(u64, 2), store.lastTick());
 }
+
+test "a checkpoint with nothing to copy is recorded, and maintenance rests once it said so" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const options: storage.Store.Options = .{ .io_mode = .standard, .path = "rested", .checkpoint_bytes = storage.page_size };
+    const budget: storage.MaintenanceBudget = .{ .index_entries = 64, .pages = storage.batch_size };
+    {
+        var store = try storage.Store.init(std.testing.allocator, io, options);
+        defer store.deinit();
+        try commitPages(&store, try store.openSpace("test"), 1);
+        for (0..4096) |_| {
+            if (try store.pollMaintenance(budget) == .idle) break;
+        } else return error.NeverRested;
+    }
+    // Opened again, every commit is in the database and the WAL holds only what is not committed.
+    var store = try storage.Store.init(std.testing.allocator, io, options);
+    defer store.deinit();
+    const space = try store.openSpace("test");
+    var ids: [1]storage.PageId = undefined;
+    try space.allocatePages(&ids);
+    const page: storage.Page = @splat(2);
+    try space.writePages(&.{.{ .id = ids[0], .source = &page }});
+    for (0..4096) |_| {
+        if (try store.pollMaintenance(budget) == .idle) break;
+    } else return error.NeverRested;
+    try std.testing.expectEqual(store.saved.sequence, store.checkpointed_sequence);
+    try std.testing.expectEqual(storage.MaintenanceResult.idle, try store.pollMaintenance(budget));
+}
