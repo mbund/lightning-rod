@@ -1,8 +1,9 @@
 //! The storage model: pages, roots, leases, commits and the WAL's maintenance against what each
 //! space holds as of each commit. Capacities are drawn small, so writes run out of WAL and page
 //! room and leases out of cache, and power is lost at any write or sync of a window of work. The
-//! disk's faults are drawn as every fuzzer draws them, so a sync completes polls after it is
-//! asked for.
+//! disk's faults are drawn as every fuzzer draws them: a sync completes polls after it is asked
+//! for, while commits go on, so a commit is durable when the store says so and must survive any
+//! power lost after.
 const std = @import("std");
 const storage = @import("storage");
 const SimulatedDisk = storage.system.SimulatedDisk;
@@ -46,7 +47,8 @@ const Slot = struct { id: storage.PageId, content: Content };
 const Space = struct { slots: [slots_max]?Slot = @splat(null), root: ?usize = null };
 /// The last space lives in a scope, whose page holds its root and a tick of its own.
 const State = struct { spaces: [spaces_max]Space = @splat(.{}), scope_tick: ?u64 = null };
-const Commit = struct { tick: u64, state: State };
+/// `id` is the store's, of a commit not yet known durable, none for one it never answered.
+const Commit = struct { tick: u64, state: State, id: storage.CommitId = @enumFromInt(std.math.maxInt(u64)) };
 const Lease = struct { lease: storage.PageLease, content: Content };
 
 const Storage = struct {
@@ -235,6 +237,7 @@ const Storage = struct {
                     },
                     else => return err,
                 };
+                self.observe();
                 return .done;
             },
         }
@@ -342,21 +345,17 @@ const Storage = struct {
                 self.leases_count -= 1;
             },
             .commit => {
-                if (self.commits_count == commits_max) {
-                    try self.store.waitDurable(self.store.lastCommit());
-                    self.durable = self.commits[self.commits_count - 1];
-                    self.commits_count = 0;
-                }
-                const next = self.lastTick() + 1;
-                // Recorded before asking: a commit that fails partway may still be on disk.
-                self.commits[self.commits_count] = .{ .tick = next, .state = self.current };
-                self.commits_count += 1;
-                const commit = try self.store.commit(next);
-                note.print(" tick={d}", .{next});
+                const commit = try self.commitNext(note);
                 if (source.chance(40)) {
+                    note.print(" waited", .{});
                     try self.store.waitDurable(commit);
                     self.durable = self.commits[self.commits_count - 1];
                     self.commits_count = 0;
+                } else if (source.chance(50)) {
+                    // Asked for and not waited on, as a server does: commits go on while its sync
+                    // is in flight.
+                    note.print(" asked", .{});
+                    try self.store.submitSync(commit);
                 }
             },
             .durable => {
@@ -387,6 +386,45 @@ const Storage = struct {
             .settle => try self.settle(),
             .borrow, .reopen, .outside, .crash => unreachable,
         }
+    }
+
+    /// The next commit, recorded before it is asked for: one that fails partway may still be on
+    /// disk.
+    fn commitNext(self: *Storage, note: *model.Note) !storage.CommitId {
+        if (self.commits_count == commits_max) {
+            try self.store.waitDurable(self.store.lastCommit());
+            self.durable = self.commits[self.commits_count - 1];
+            self.commits_count = 0;
+        }
+        const next = self.lastTick() + 1;
+        self.commits[self.commits_count] = .{ .tick = next, .state = self.current };
+        self.commits_count += 1;
+        const commit = try self.store.commit(next);
+        self.commits[self.commits_count - 1].id = commit;
+        note.print(" tick={d}", .{next});
+        return commit;
+    }
+
+    /// A commit asked durable, another made while its sync is in flight, and the store's word
+    /// taken once the sync completed: what it says is durable then, power lost before the next
+    /// sync must keep.
+    fn inFlight(self: *Storage, note: *model.Note) !void {
+        try self.store.submitSync(try self.commitNext(note));
+        _ = try self.commitNext(note);
+        for (0..SimulatedDisk.latency_max) |_| try self.store.progress();
+        self.observe();
+    }
+
+    /// The store's own word: no power cut may lose a commit it says is durable, or one before it.
+    fn observe(self: *Storage) void {
+        var last: ?usize = null;
+        for (self.commits[0..self.commits_count], 0..) |commit, at| {
+            if (self.store.isDurable(commit.id)) last = at;
+        }
+        const at = last orelse return;
+        self.durable = self.commits[at];
+        std.mem.copyForwards(Commit, self.commits[0 .. self.commits_count - at - 1], self.commits[at + 1 .. self.commits_count]);
+        self.commits_count -= at + 1;
     }
 
     /// Once every commit is durable, maintenance runs to its end in bounded polls: the copy to
@@ -468,25 +506,36 @@ const Storage = struct {
     /// The disk keeps what was synced and, as the drawn mode says, some of what was not.
     fn crash(self: *Storage, source: *model.Source, note: *model.Note) !model.Outcome {
         const disk = self.environment.disk;
-        // Opened afresh, so no I/O is under way as power is lost.
-        try self.reopen(self.options, self.environment.io);
+        // Often opened afresh, so nothing is under way as power is lost, otherwise with what is: a
+        // sync in flight, which a commit made since it was asked for may not wait on.
+        const fresh = source.chance(50);
+        if (fresh) try self.reopen(self.options, self.environment.io);
         const cut = 1 + source.below(400);
         const policy: SimulatedDisk.Crash = .{ .mode = self.environment.faults.mode(source.random()), .seed = source.below(1 << 32) };
-        note.print(" cut={d} mode={t} seed={d}:", .{ cut, policy.mode, policy.seed });
+        note.print(" fresh={} cut={d} mode={t} seed={d}:", .{ fresh, cut, policy.mode, policy.seed });
         disk.cut = disk.operations + cut;
         defer {
             disk.cut = std.math.maxInt(u64);
             disk.failed = false;
         }
-        for (0..1 + source.below(12)) |at| {
+        const whole = for (0..1 + source.below(12)) |at| {
             // Often a whole replacement first, so power is lost during or after one.
             const operation = if (at == 0 and source.chance(30)) .settle else draw(source, true);
             note.print(" {t}", .{operation});
             self.apply(operation, source, note) catch |err| switch (err) {
-                error.IoFailure, error.FailedTransaction, error.NoSpace => break,
+                error.IoFailure, error.FailedTransaction, error.NoSpace => break false,
                 else => return err,
             };
-            if (disk.failed) break;
+            self.observe();
+            if (disk.failed) break false;
+        } else true;
+        // Often power is lost just after the store's word on a sync that was in flight.
+        if (whole and source.chance(30)) {
+            note.print(" in_flight", .{});
+            self.inFlight(note) catch |err| switch (err) {
+                error.IoFailure, error.FailedTransaction, error.NoSpace => {},
+                else => return err,
+            };
         }
         self.close();
         disk.crash(policy);
