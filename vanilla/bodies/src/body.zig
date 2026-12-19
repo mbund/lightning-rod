@@ -8,6 +8,7 @@ const std = @import("std");
 const game_data = @import("game_data");
 const chunks = @import("chunks");
 const WorldBlocks = @import("world_blocks").WorldBlocks;
+pub const Nearest = @import("world_blocks").Nearest;
 const mth = @import("mth.zig");
 const mob_blocks = @import("mob_blocks.zig");
 const shape_classes = @import("shape_classes.zig");
@@ -567,15 +568,29 @@ pub const Level = struct {
     entities: ?EntitySource = null,
     /// BiomeManager.biomeZoomSeed: the hashed seed clients are sent, which blends biome borders.
     biome_zoom_seed: i64 = 0,
+    /// The section of the blocks in memory the last read found, for reads near each other, as a
+    /// body's are: none, and every read finds its section.
+    nearest: ?*Nearest = null,
 
-    /// Outside the world's height a level reads void air, which collides with nothing.
-    pub fn state(self: *const Level, x: i32, y: i32, z: i32) !u16 {
+    /// Outside the world's height a level reads void air, which collides with nothing. A read of
+    /// the section the last one found, with nothing read from elsewhere first, is made in place.
+    pub inline fn state(self: *const Level, x: i32, y: i32, z: i32) !u16 {
+        if (self.nearest) |nearest| if (self.overlay == null and self.window == null and self.grid == null and self.volume == null) {
+            if (y < self.minimum_y or y >= self.minimum_y + self.height) return self.air;
+            if (nearest.held(self.loaded.?, self.world, .{ .x = x, .y = y, .z = z })) |found| return found;
+        };
+        return self.stateFound(x, y, z);
+    }
+
+    fn stateFound(self: *const Level, x: i32, y: i32, z: i32) !u16 {
         if (y < self.minimum_y or y >= self.minimum_y + self.height) return self.air;
         if (self.overlay) |overlay| if (overlay.get(self.world, x, y, z)) |earlier| return earlier;
         if (self.window) |window| if (window.get(self.world, x, y, z)) |near| return near;
         if (self.grid) |grid| if (grid.get(self.world, x, y, z, self.air)) |near| return near;
         if (self.volume) |volume| return volume.get(x, y, z, self.air);
-        return self.loaded.?.get(self.world, .{ .x = x, .y = y, .z = z }) orelse self.air;
+        const loaded = self.loaded.?;
+        if (self.nearest) |nearest| return nearest.get(loaded, self.world, .{ .x = x, .y = y, .z = z }) orelse self.air;
+        return loaded.get(self.world, .{ .x = x, .y = y, .z = z }) orelse self.air;
     }
 
     /// The grid, where it holds the cells from first to last as this level reads them: none
@@ -856,11 +871,11 @@ pub const Shapes = struct {
             self.step();
             const edges = self.edgesOf(x, y, z) orelse continue;
             // Air, the most common cell, has no shape, and neither has a state whose shape is empty
-            // for any entity, which all but scaffolding and powder snow show with no entity.
+            // for any entity, which all but scaffolding and powder snow show with no entity: a bit
+            // of MobBlocks' each, read before the state's entry.
             const state = try self.level.state(x, y, z);
-            if (state == self.level.air) continue;
+            if (!self.level.blocks.mayCollide(state)) continue;
             const entry = self.level.blocks.get(state);
-            if (entry.collision == shape_classes.empty and entry.kind != .scaffolding and entry.kind != .powder_snow) continue;
             if (edges == 1 and !entry.flags.large_shape) continue;
             if (edges == 2 and entry.kind != .moving_piston) continue;
             // A full block, as most floors are, needs no decoding.

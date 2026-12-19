@@ -43,6 +43,8 @@ pub const Levels = struct {
     blocks: *mob_blocks.MobBlocks,
     /// Room to gather colliders in, which every move fills and leaves.
     colliders: *body.Colliders,
+    /// The section the levels it gives read last, which reads near it find again.
+    nearest: body.Nearest = .{},
     air: u16,
     /// Level.random, which the weather shares.
     random: *JavaRandom,
@@ -229,6 +231,7 @@ pub const Levels = struct {
             .colliders = self.colliders,
             .entities = if (self.deps.collisions) |collisions| collisions.source() else null,
             .biome_zoom_seed = Players.hashed_seed,
+            .nearest = &self.nearest,
         };
     }
 };
