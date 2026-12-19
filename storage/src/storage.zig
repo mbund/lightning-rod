@@ -1194,7 +1194,7 @@ pub const Store = struct {
         const read_timer = try initializationTimer(registry, "recovery.read", "Read sequential WAL frame batches");
         const validate_timer = try initializationTimer(registry, "recovery.validate", "Validate frames and commits including index publication");
         const index_timer = try initializationTimer(registry, "recovery.index", "Publish validated transaction descriptors into the page index");
-        const sync_timer = try initializationTimer(registry, "recovery.sync", "Establish the recovered WAL prefix durably");
+        const sync_timer = try initializationTimer(registry, "recovery.sync", "Establish the recovered WAL prefix and its name durably");
         // Recovery finishes before maintenance pages and transaction checksums become live.
         const pending = std.mem.bytesAsSlice(RecoveredPage, self.workspace[0 .. @sizeOf(RecoveredPage) * self.limits.maximum_wal_pages]);
         var pending_count: usize = 0;
@@ -1284,6 +1284,9 @@ pub const Store = struct {
         const sync_started = sync_timer.start();
         defer sync_started.end();
         try self.wal.sync(self.io);
+        // The WAL may be one a replacement renamed just before the last opening stopped, its
+        // directory not synced: its commits are durable only once its name is.
+        try syncDirectory(self.io, self.directory);
         self.durable_sequence = self.saved.sequence;
         self.durable_tick = self.saved.tick;
     }

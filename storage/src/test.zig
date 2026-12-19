@@ -871,3 +871,30 @@ fn commitPages(store: *storage.Store, space: storage.Space, tick: u64) !void {
     try space.setRoot(ids[0]);
     try store.waitDurable(try store.commit(tick));
 }
+
+test "a store opened just after its WAL was replaced makes the new WAL's name durable before any commit in it" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    // A threshold of a page, so the WAL is replaced once its commit is copied.
+    const options: storage.Store.Options = .{ .io_mode = .standard, .path = "renamed/world", .checkpoint_bytes = storage.page_size };
+    {
+        var store = try storage.Store.init(std.testing.allocator, io, options);
+        defer store.deinit();
+        try commitPages(&store, try store.openSpace("test"), 1);
+        // The opening ends as the replacement is renamed, its directory not yet synced.
+        for (0..4096) |_| {
+            if (store.rotation_pending) break;
+            _ = try store.pollMaintenance(.{ .index_entries = 64, .pages = storage.batch_size });
+        } else return error.NeverRenamed;
+    }
+    {
+        var store = try storage.Store.init(std.testing.allocator, io, options);
+        defer store.deinit();
+        try commitPages(&store, try store.openSpace("test"), 2);
+    }
+    deterministic.disk.crash(.{ .mode = .discard });
+    var store = try storage.Store.init(std.testing.allocator, io, options);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(u64, 2), store.lastTick());
+}
