@@ -30,7 +30,7 @@ const Fixture = struct {
         }
     };
 
-    directory: std.testing.TmpDir,
+    deterministic: storage.system.DeterministicIo,
     arena: std.heap.ArenaAllocator,
     registry: metrics.Registry,
     database: storage.Store,
@@ -46,7 +46,6 @@ const Fixture = struct {
     reference: *Workspace,
     ground: Ground,
     commits: u64 = 0,
-    path: [256]u8 = undefined,
     /// Columns whose changed light the sink took, and what of it, by layer.
     patched: usize = 0,
     taken: [2]u32 = .{ 0, 0 },
@@ -62,11 +61,11 @@ const Fixture = struct {
     baking: bool = true,
 
     fn init(self: *Fixture, patch_steps: u64) !void {
-        const io = testing.io;
-        self.* = .{ .directory = testing.tmpDir(.{}), .arena = .init(testing.allocator), .registry = undefined, .database = undefined, .terrain = undefined, .dimension = undefined, .players = undefined, .domains = undefined, .blocks = undefined, .service = undefined, .reference = undefined, .ground = undefined };
+        self.* = .{ .deterministic = try .init(testing.allocator, .{}), .arena = .init(testing.allocator), .registry = undefined, .database = undefined, .terrain = undefined, .dimension = undefined, .players = undefined, .domains = undefined, .blocks = undefined, .service = undefined, .reference = undefined, .ground = undefined };
         const allocator = self.arena.allocator();
+        const io = self.deterministic.io();
         self.registry = try metrics.Registry.init(testing.allocator, io, .{ .enabled = false });
-        self.database = try storage.Store.init(testing.allocator, io, .{ .path = try std.fmt.bufPrint(&self.path, ".zig-cache/tmp/{s}/memory-light", .{self.directory.sub_path}) });
+        self.database = try storage.Store.init(testing.allocator, io, .{ .path = "memory-light", .io_mode = .standard });
         self.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 1, .cache_sections = 160 }, .{
             .metrics = &self.registry,
             .storage = try self.database.openSpace("chunks"),
@@ -91,7 +90,7 @@ const Fixture = struct {
         self.database.deinit();
         self.registry.deinit();
         self.arena.deinit();
-        self.directory.cleanup();
+        self.deterministic.deinit();
     }
 
     fn onPatched(raw: *anyopaque, _: u32, _: i32, _: i32, sections: [2]u32) bool {
@@ -125,7 +124,7 @@ const Fixture = struct {
         try self.blocks.tick();
         self.service.finishTick();
         for (0..8) |_| {
-            _ = try self.terrain.generation.processBatch(testing.io);
+            _ = try self.terrain.generation.processBatch(self.database.io);
             try self.terrain.poll();
         }
         _ = self.service.takeMemory();
@@ -139,7 +138,7 @@ const Fixture = struct {
         for (0..1024) |_| switch (try self.service.copyHanded()) {
             .none => return,
             .waiting => {
-                while (try self.terrain.generation.processOne(testing.io)) {}
+                while (try self.terrain.generation.processOne(self.database.io)) {}
                 try self.terrain.poll();
             },
             .dropped => {},
@@ -209,7 +208,7 @@ const Fixture = struct {
     fn solve(self: *Fixture, workspace: *Workspace, x: i32, z: i32) !void {
         for (0..256) |_| {
             if (try workspace.prepare(self.terrain, 0, x, z, self.dimension, 0)) return;
-            while (try self.terrain.generation.processOne(testing.io)) {}
+            while (try self.terrain.generation.processOne(self.database.io)) {}
             try self.terrain.poll();
         }
         return error.TestSolveDidNotFinish;
@@ -224,7 +223,7 @@ const Fixture = struct {
                 .dirty => return false,
                 .pending, .generating => {},
             }
-            while (try self.terrain.generation.processOne(testing.io)) {}
+            while (try self.terrain.generation.processOne(self.database.io)) {}
             try self.terrain.poll();
         }
         return error.TestSolveDidNotFinish;
@@ -490,7 +489,7 @@ test "light read as a write of blocks begins is read again, not left waiting for
         try fixture.blocks.tick();
         fixture.service.finishTick();
         for (0..8) |_| {
-            _ = try fixture.terrain.generation.processBatch(testing.io);
+            _ = try fixture.terrain.generation.processBatch(fixture.database.io);
             try fixture.terrain.poll();
         }
         if (fixture.service.takeMemory()) {

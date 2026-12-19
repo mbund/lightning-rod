@@ -1653,6 +1653,8 @@ fn varint(writer: *std.Io.Writer, value: i32) !void {
     try writer.writeByte(@intCast(remaining));
 }
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "retained lighting matches a client model through rejected updates reveals and unloads" {
     var view: chunks.Light.View = .{ .header = .{ .rules = @splat(1), .minimum = 0, .count = 1, .skylight = true, .coverage = 1, .revisions = @splat(0), .biomes = @splat(0) } };
     var receipt_storage: [1]Receipt = @splat(.{});
@@ -1807,17 +1809,16 @@ test "a client that reads unsent sky above as lit sees true light through full s
 }
 
 test "terrain lighting crosses chunk boundaries and reconstructs after persistence" {
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/lighting", .{directory.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "lighting";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
     defer registry.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
     const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("chunks"), .record_workspaces = resources });
@@ -1890,17 +1891,16 @@ fn settle(workspace: *Workspace, terrain: *chunks.Chunks, dimension: worlds.Worl
 }
 
 test "a frame is kept only from blocks no edit changed since they were copied" {
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/copied", .{directory.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "copied";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
     defer registry.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const space = try store.openSpace("chunks");
     const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 64 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
@@ -1945,11 +1945,10 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
 
 test "persisted lighting and generated eviction fit the worker stack without runtime allocation" {
     if (builtin.single_threaded) return error.SkipZigTest;
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/cold-stack", .{directory.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "cold-stack";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});

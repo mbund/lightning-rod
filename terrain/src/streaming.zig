@@ -4107,6 +4107,8 @@ fn columnRange(side: usize, words: usize, word: usize) struct { begin: usize, co
     return .{ .begin = word / words * side * side + offset, .count = @min(64, side * side - offset) };
 }
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "visibility metadata batches respect background capacity and release leases before the next batch" {
     const Generator = struct {
         generated: usize = 0,
@@ -4117,15 +4119,15 @@ test "visibility metadata batches respect background capacity and release leases
             }
         }
     };
-    const io = std.testing.io;
     for ([_]usize{ 24, 168 }) |capacity| {
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
-        const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/visibility", .{temporary.sub_path});
-        var store = try storage.Store.init(allocator, io, .{ .path = path });
+        const path = "visibility";
+        var store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
         defer store.deinit();
         var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
         defer registry.deinit();

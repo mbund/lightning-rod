@@ -1245,6 +1245,8 @@ fn testBlocks(allocator: std.mem.Allocator) !*BlockProperties {
     return blocks;
 }
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "concealed sections borrow the nearest disclosed biome without exposing hidden biomes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1304,18 +1306,15 @@ test "all vanilla air variants have empty section counts and heightmaps" {
 }
 
 test "section summaries invalidate on edits and slot reuse and recover after errors" {
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var metric_registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 48 });
     defer metric_registry.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/encoding", .{directory.sub_path});
+    const path = "encoding";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const transaction = store.transaction();
     defer transaction.fail();
@@ -1678,15 +1677,15 @@ const SectionRuns = struct {
 };
 
 test "deliveries carry the block entity data stored as the column was prepared, exactly as large as it" {
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/data", .{directory.sub_path});
+    const path = "data";
     var registry_metrics = try metrics.Registry.init(allocator, io, .{ .enabled = false });
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 2 }, .{ .metrics = &registry_metrics, .storage = try store.openSpace(chunks.Chunks.id), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     var selected = try protocol_set.Default.init(allocator);

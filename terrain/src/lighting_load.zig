@@ -123,21 +123,22 @@ const Sink = struct {
     }
 };
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "cold lighting streams do not block a ready player behind a paused generator" {
     // The solver holds two windows of these one-section worlds, so one waiting on the paused
     // generator leaves room for the other.
     const light_budget = 2 * section_views.window_columns * section_views.window_columns;
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var bounded = std.testing.FailingAllocator.init(arena.allocator(), .{});
     const allocator = bounded.allocator();
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{});
     defer registry.deinit();
-    var path: [256]u8 = undefined;
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/independent-streams", .{directory.sub_path}) });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "independent-streams", .io_mode = .standard });
     defer store.deinit();
     const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 2 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     for ([_][]const u8{ "test:cold", "test:ready" }) |name| _ = try dimensions.create(.{ .name = name, .dimension = .{ .name = name, .minimum_section = 0, .section_count = 1, .skylight = false } });
@@ -242,20 +243,19 @@ const ClientLight = struct {
 };
 
 test "edited light reaches holders at the edge of their view exactly, and only where it changed" {
-    const io = std.testing.io;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
     const count = 2;
     const radius = 2;
     const window = 2 * radius + 1;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/edited-light", .{directory.sub_path});
+    const path = "edited-light";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const resources = try records.Workspaces.init(allocator, io, .{});
     const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = resources });
@@ -494,16 +494,15 @@ fn solveColumn(workspace: *@import("lighting.zig").Workspace, terrain: *chunks.C
 }
 
 test "a column larger than a page goes alone with room for it, and its player stays" {
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
-    var path: [256]u8 = undefined;
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/large-column", .{directory.sub_path}) });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "large-column", .io_mode = .standard });
     defer store.deinit();
     const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     const world = try dimensions.create(.{ .name = "test:large", .dimension = .{ .name = "test:dimension", .minimum_section = -4, .section_count = 24, .skylight = true } });
@@ -559,16 +558,15 @@ test "a column larger than a page goes alone with room for it, and its player st
 }
 
 test "a stalled flood reads again once the tile it named is kept, or a frame is kept beside it" {
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 256 });
     defer registry.deinit();
-    var path: [256]u8 = undefined;
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/stalled-flood", .{directory.sub_path}) });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "stalled-flood", .io_mode = .standard });
     defer store.deinit();
     const dimensions = try worlds.Worlds.init(allocator, .{ .maximum = 1 }, .{ .storage = try store.openSpace("worlds"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 8, .skylight = true };

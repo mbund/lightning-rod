@@ -97,17 +97,17 @@ pub const Reader = struct {
 };
 
 test "a batch reads what each block entity stored, in order, across reads the buffer splits" {
-    const io = std.testing.io;
     const metrics = @import("metrics");
     const storage = @import("storage");
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
+    var deterministic: storage.system.DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/data", .{directory.sub_path});
+    const path = "data";
     var registry_metrics = try metrics.Registry.init(allocator, io, .{ .enabled = false });
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const source = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 2 }, .{ .metrics = &registry_metrics, .storage = try store.openSpace(chunks.Chunks.id), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     // State 1 is a chest that sends data of at most 8 bytes, state 2 a furnace that sends none.

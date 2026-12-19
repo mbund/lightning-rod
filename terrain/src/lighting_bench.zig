@@ -17,23 +17,24 @@ const Source = struct {
     }
 };
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "lighting pipeline makes progress under sustained edits" {
-    const io = std.testing.io;
     var buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writer(io, &buffer);
+    var output = std.Io.File.stdout().writer(std.testing.io, &buffer);
     try output.interface.writeAll("Lighting pipeline, deterministic operation counts\nworkload       passes  complete  acquired  reads\n");
     for (std.enums.values(Mode)) |mode| {
-        var directory = std.testing.tmpDir(.{});
-        defer directory.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/lighting", .{directory.sub_path});
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const path = "lighting";
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         var bounded = std.testing.FailingAllocator.init(arena.allocator(), .{});
         const allocator = bounded.allocator();
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 64 });
         defer registry.deinit();
-        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
         defer store.deinit();
         const resources = try records.Workspaces.init(allocator, io, .{});
         const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 4 }, .{ .metrics = &registry, .storage = try store.openSpace("terrain"), .record_workspaces = resources });
