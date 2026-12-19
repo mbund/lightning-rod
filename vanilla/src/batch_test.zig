@@ -8,19 +8,18 @@ const inventories = @import("inventories");
 const game_data = @import("game_data");
 const item_data = @import("vanilla_items").item_data;
 const Items = @import("vanilla_items").items.Items;
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "prepared definitions survive cache reuse and revalidate changed bytes" {
-    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var metric_registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 128 });
     defer metric_registry.deinit();
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/items", .{directory.sub_path});
+    const path = "items";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const transaction = store.transaction();
     defer transaction.fail();

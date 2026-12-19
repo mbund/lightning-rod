@@ -521,14 +521,16 @@ pub const PlayerStates = struct {
     }
 };
 
+const DeterministicIo = lightning_rod.storage.system.DeterministicIo;
+
 test "vanilla player state survives leaving, checkpoints and restarts, and corrupt records are refused" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/player-states", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "player-states";
     var store = try lightning_rod.storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const resources = try persistent_records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });

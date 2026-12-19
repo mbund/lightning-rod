@@ -15,7 +15,7 @@ test "transient entity IDs survive a checkpoint without storing transient entity
     // A server starting again: inputs of its own.
     var deps = bodies.deps;
     deps.inputs = try @import("test_levels.zig").inputs(arena.allocator());
-    const restored = try entities.Entities.init(arena.allocator(), std.testing.io, .{}, deps);
+    const restored = try entities.Entities.init(arena.allocator(), context.store.io, .{}, deps);
     try std.testing.expectEqual(first + 8, try restored.reserveIds(2));
     try std.testing.expectEqual(@as(usize, 0), restored.directory.count());
     const before = restored.next_id;

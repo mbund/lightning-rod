@@ -21,17 +21,18 @@ const Snapshot = struct {
     metadata: [3]ItemEntities.Metadata = undefined,
 };
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "pickup batches preserve player priority item order and partial collection" {
     const Scenario = enum { survival, creative, owned, spectator, dead };
     for ([_]usize{ 47, 128 }) |capacity| for ([_]usize{ 2, 2049 }) |player_capacity| for (std.enums.values(Scenario)) |scenario| {
         var expected: Snapshot = undefined;
         for ([_]bool{ false, true }) |batched| {
-            const io = std.testing.io;
-            var temporary = std.testing.tmpDir(.{});
-            defer temporary.cleanup();
-            var path_buffer: [256]u8 = undefined;
-            const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/pickup", .{temporary.sub_path});
-            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+            var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+            defer deterministic.deinit();
+            const io = deterministic.io();
+            const path = "pickup";
+            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
             defer store.deinit();
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();

@@ -44,18 +44,20 @@ const ComputedName = struct {
     }
 };
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test {
     _ = placement;
 }
 
 test "recipe book packets encode loaded recipes for every selected protocol" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/book", .{directory.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "book";
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
     defer registry.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -114,19 +116,19 @@ test "recipe book packets encode loaded recipes for every selected protocol" {
 }
 
 test "late dimension overrides update fresh worlds and validate persisted geometry after initialization" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/late-dimension", .{directory.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "late-dimension";
     for (0..2) |pass| {
-        var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
         defer store.deinit();
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
         const content = (try vanilla_content.prepare(allocator)).dimensions;
         const space = try store.openSpace("worlds");
-        const catalog = try worlds.Worlds.init(allocator, .{ .maximum = 3 }, .{ .storage = space, .record_workspaces = try records.Workspaces.init(allocator, std.testing.io, .{}) });
+        const catalog = try worlds.Worlds.init(allocator, .{ .maximum = 3 }, .{ .storage = space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
         const defaults = try VanillaWorlds.init(allocator, .{ .registry_identity = undefined, .worlds = catalog, .dimensions = content });
         if (pass == 1) try std.testing.expectError(error.DimensionIdentityChanged, content.registry.validate());
         try content.addDefinitions(.{ .dimensions = &.{.{ .name = "minecraft:overworld", .definition = .{ .min_y = 0, .height = 256, .logical_height = 256 } }} });
@@ -142,13 +144,13 @@ test "late dimension overrides update fresh worlds and validate persisted geomet
 }
 
 test "native item defaults reach every client while explicit components take precedence" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/item-defaults", .{directory.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "item-defaults";
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
     defer registry.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -243,7 +245,7 @@ test "native item defaults reach every client while explicit components take pre
 }
 
 fn chunksOf(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, fixture: InventoryFixture) !*chunks.Chunks {
-    return chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 64, .cache_groups = 1 }, .{
+    return chunks.Chunks.init(allocator, store.io, .{ .edit_sections = 1, .simulation_sections = 16, .cache_sections = 64, .cache_groups = 1 }, .{
         .metrics = registry,
         .storage = try store.openSpace("recipe_chunks"),
         .record_workspaces = fixture.players.deps.record_workspaces,

@@ -19,14 +19,16 @@ fn countItems(stacks: []const ?inventories.Stack, items: [2]inventories.Item) ![
     return totals;
 }
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "adversarial clicks conserve items across every survival menu layout" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/clicks", .{directory.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "clicks";
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
     defer registry.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -86,13 +88,13 @@ test "adversarial clicks conserve items across every survival menu layout" {
 }
 
 test "crafting output clicks conserve ingredients including overflow drops" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/crafting", .{directory.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "crafting";
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
     defer registry.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -130,13 +132,13 @@ test "crafting output clicks conserve ingredients including overflow drops" {
 }
 
 test "shift-click from the inventory into a crafting table fills its grid first, as CraftingMenu" {
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/quick", .{directory.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "quick";
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
-    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
     defer registry.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -9,19 +9,20 @@ const packets = @import("minecraft_packets");
 const inventories = @import("inventories");
 const sessions = @import("sessions");
 const PlayerInventory = @import("vanilla_inventory").player_inventory.PlayerInventory;
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "survival cursor placements drops and close preserve ownership across restart" {
-    const io = std.testing.io;
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
     const Cut = enum { picked, placed, dropped, closed };
     for (std.enums.values(Cut)) |cut| {
-        var directory = std.testing.tmpDir(.{});
-        defer directory.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/cursor", .{directory.sub_path});
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const path = "cursor";
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
         defer registry.deinit();
         {
-            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
             defer store.deinit();
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
@@ -68,7 +69,7 @@ test "survival cursor placements drops and close preserve ownership across resta
             try store.waitDurable(store.lastCommit());
         }
         {
-            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
             defer store.deinit();
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();

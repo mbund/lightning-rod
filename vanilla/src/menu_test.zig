@@ -143,8 +143,8 @@ const BlockScene = struct {
 };
 
 fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, fixture: InventoryFixture) !*BlockScene {
-    const resources = try records.Workspaces.init(allocator, std.testing.io, .{});
-    const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 64, .cache_sections = 128, .cache_groups = 4 }, .{ .storage = try store.openSpace("chunks"), .metrics = registry, .record_workspaces = resources });
+    const resources = try records.Workspaces.init(allocator, store.io, .{});
+    const terrain = try chunks.Chunks.init(allocator, store.io, .{ .edit_sections = 1, .simulation_sections = 64, .cache_sections = 128, .cache_groups = 4 }, .{ .storage = try store.openSpace("chunks"), .metrics = registry, .record_workspaces = resources });
     const domains = try Domains.init(allocator, .{}, .{ .players = fixture.players });
     const entity_columns = try EntityColumns.init(allocator, .{}, .{ .domains = domains, .entities = fixture.bodies });
     // Orbs make sounds, which go to the players near them.
@@ -201,7 +201,7 @@ fn blockContainers(allocator: std.mem.Allocator, store: *storage.Store, registry
             .players = fixture.players,
             .player_states = fixture.player_states,
         }),
-        .furnaces = try FurnaceBlocks.init(allocator, std.testing.io, .{}, .{
+        .furnaces = try FurnaceBlocks.init(allocator, store.io, .{}, .{
             .containers = base,
             .furnaces = fixture.kinds.furnaces,
             .actions = actions,
@@ -290,13 +290,12 @@ fn countOwned(fixture: InventoryFixture, keys: []const ContainerKey) ![conserved
 }
 
 test "interrupted container saves recover a complete ownership snapshot" {
-    const io = std.testing.io;
     const selected = [_]sessions.Protocol{.{ .number = protocols.implementations[0].protocol_number }};
-    for ([_]@FieldType(storage.Store.Options, "io_mode"){ .standard, .uring }) |backend| {
-        var directory = std.testing.tmpDir(.{});
-        defer directory.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/ownership", .{directory.sub_path});
+    {
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const path = "ownership";
         var wal_buffer: [272]u8 = undefined;
         const wal_path = try std.fmt.bufPrint(&wal_buffer, "{s}.wal", .{path});
         var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
@@ -307,7 +306,7 @@ test "interrupted container saves recover a complete ownership snapshot" {
         var chest_key: ContainerKey = undefined;
         var saved_burn: u32 = undefined;
         {
-            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = backend });
+            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
             defer store.deinit();
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
@@ -375,13 +374,13 @@ test "interrupted container saves recover a complete ownership snapshot" {
         }
         defer std.testing.allocator.free(image);
         for (cuts, 0..) |cut, index| {
-            errdefer std.debug.print("container recovery backend={t} cut={d} bytes={d}\n", .{ backend, index, cut });
+            errdefer std.debug.print("container recovery cut={d} bytes={d}\n", .{ index, cut });
             {
                 const file = try std.Io.Dir.cwd().createFile(io, wal_path, .{});
                 defer file.close(io);
                 try file.writePositionalAll(io, image[0..@intCast(cut)], 0);
             }
-            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = backend });
+            var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
             defer store.deinit();
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();

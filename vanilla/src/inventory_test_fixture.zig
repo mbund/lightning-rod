@@ -64,7 +64,7 @@ pub const InventoryFixture = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, store: *storage.Store, registry: *metrics.Registry, selected: []const sessions.Protocol) !InventoryFixture {
-        const io = std.testing.io;
+        const io = store.io;
         const workspaces = try records.Workspaces.init(allocator, io, .{});
         const service = try sessions.Service.init(allocator, io, undefined, .{ .connections = 2, .page_bytes = 65536, .protocols = selected });
         const encoding = try packets.Packets.init(allocator, .{ .sessions = service });

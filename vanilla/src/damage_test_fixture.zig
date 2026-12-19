@@ -12,27 +12,28 @@ const chunks = @import("chunks");
 const test_levels = @import("test_levels.zig");
 
 pub const Test = struct {
-    directory: std.testing.TmpDir,
+    deterministic: *storage.system.DeterministicIo,
     store: *storage.Store,
     metrics: *metrics.Registry,
     fixture: InventoryFixture,
 
     pub fn init(allocator: std.mem.Allocator) !Test {
-        var directory = std.testing.tmpDir(.{});
-        errdefer directory.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/enchantments", .{directory.sub_path});
+        const deterministic = try std.testing.allocator.create(storage.system.DeterministicIo);
+        errdefer std.testing.allocator.destroy(deterministic);
+        deterministic.* = try .init(std.testing.allocator, .{});
+        errdefer deterministic.deinit();
+        const io = deterministic.io();
         const store = try std.testing.allocator.create(storage.Store);
         errdefer std.testing.allocator.destroy(store);
-        store.* = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+        store.* = try storage.Store.init(std.testing.allocator, io, .{ .path = "enchantments", .io_mode = .standard });
         errdefer store.deinit();
         const registry = try std.testing.allocator.create(metrics.Registry);
         errdefer std.testing.allocator.destroy(registry);
-        registry.* = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .enabled = false });
+        registry.* = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
         errdefer registry.deinit();
         const selected = try allocator.dupe(sessions.Protocol, &.{.{ .number = protocols.implementations[0].protocol_number }});
         const fixture = try InventoryFixture.init(allocator, store, registry, selected);
-        return .{ .directory = directory, .store = store, .metrics = registry, .fixture = fixture };
+        return .{ .deterministic = deterministic, .store = store, .metrics = registry, .fixture = fixture };
     }
 
     pub fn deinit(self: *Test) void {
@@ -41,6 +42,7 @@ pub const Test = struct {
         std.testing.allocator.destroy(self.metrics);
         self.store.deinit();
         std.testing.allocator.destroy(self.store);
-        self.directory.cleanup();
+        self.deterministic.deinit();
+        std.testing.allocator.destroy(self.deterministic);
     }
 };

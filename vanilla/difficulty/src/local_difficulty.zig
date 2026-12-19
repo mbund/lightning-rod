@@ -601,6 +601,8 @@ comptime {
 /// day time, printed by DifficultyOracle.java from the 1.21.8 jar.
 const golden_difficulties = @embedFile("testdata/difficulties.txt");
 
+const DeterministicIo = storage.system.DeterministicIo;
+
 test "local difficulty matches vanilla's DifficultyInstance" {
     var lines = std.mem.tokenizeScalar(u8, golden_difficulties, '\n');
     var count: usize = 0;
@@ -687,14 +689,14 @@ test "players are counted near the columns a brute force finds" {
 
 test "inhabited time is what columns gained, whenever the server stops and begins again" {
     const allocator = std.testing.allocator;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
-    var path: [256]u8 = @splat(0);
-    var store = try storage.Store.init(allocator, std.testing.io, .{ .path = try std.fmt.bufPrint(&path, ".zig-cache/tmp/{s}/inhabited", .{directory.sub_path}) });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var store = try storage.Store.init(allocator, io, .{ .path = "inhabited", .io_mode = .standard });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const workspaces = try records.Workspaces.init(arena.allocator(), std.testing.io, .{});
+    const workspaces = try records.Workspaces.init(arena.allocator(), io, .{});
     var time: Time = .{ .day_time = 0, .daylight_cycle = true };
     var deps: LocalDifficulty.Dependencies = undefined;
     deps.storage = try store.openSpace(LocalDifficulty.id);
