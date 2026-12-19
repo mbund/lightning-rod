@@ -310,8 +310,23 @@ pub const Server = struct {
             streamed = &self.terrain;
             stepping = options.stepped;
             self.terrain_next = 0;
+            // Its threads run only when stepped: a wait takes their turns.
+            if (options.stepped) simulation.inputs.stepper = .init(Server, self, stepRound);
         }
         if (starts) |timing| timing.opens.add(opening, timing.now());
+    }
+
+    /// A round of the turns of a stepped server's threads beside the tick, as its waits take them:
+    /// terrain's steps from where the last left off, then a keeper turn. Whether any made progress.
+    fn stepRound(self: *Server) anyerror!bool {
+        if (streamed != &self.terrain) return false;
+        const steps = comptime std.enums.values(Terrain.Step);
+        var progressed = false;
+        for (0..steps.len) |_| {
+            progressed = try self.terrain.step(steps[self.terrain_next]) or progressed;
+            self.terrain_next = (self.terrain_next + 1) % steps.len;
+        }
+        return self.keeper.step(1) or progressed;
     }
 
     /// As it stops, after its last tick: terrain makes the light the tick had in memory into frames,

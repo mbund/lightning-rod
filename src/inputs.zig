@@ -56,6 +56,23 @@ pub const Inputs = struct {
         }
     };
 
+    /// The turns of the threads beside the tick where they run only when stepped, as the fuzzer
+    /// runs a server: a wait takes a round of them in place of sleeping, as their threads would
+    /// work meanwhile. Answers whether any made progress.
+    pub const Stepper = struct {
+        context: *anyopaque,
+        run: *const fn (*anyopaque) anyerror!bool,
+
+        pub fn init(comptime Context: type, context: *Context, comptime run: fn (*Context) anyerror!bool) Stepper {
+            const Adapter = struct {
+                fn call(raw: *anyopaque) anyerror!bool {
+                    return run(@ptrCast(@alignCast(raw)));
+                }
+            };
+            return .{ .context = context, .run = Adapter.call };
+        }
+    };
+
     const header_bytes = 8 + 8 + 4 + 4 + 4;
     const arrival_bytes = 1 + 4 + 4 + 4 + 8 + 8;
     /// How long a replayed tick waits for what its record names before it gives up: far longer than
@@ -89,6 +106,8 @@ pub const Inputs = struct {
     bytes: []u8 = &.{},
     bytes_len: usize = 0,
     release: ?Release = null,
+    /// A stepped server's: what its waits take.
+    stepper: ?Stepper = null,
     /// What a tick may hold at most, as plugins declare it while the server starts.
     arrivals_max: usize = 0,
     releases_max: usize = 0,
@@ -228,7 +247,10 @@ pub const Inputs = struct {
 
     /// A replay waits for something its record names, and a restart for what it brings back: it
     /// lets the threads bringing it work, and stops once it has waited past any wait a live tick has.
+    /// A stepped server takes a round of its threads' turns first, and sleeps only if none made
+    /// progress, as what it waits for may come with time.
     pub fn wait(self: *Inputs, since: i96) !void {
+        if (self.stepper) |stepper| if (try stepper.run(stepper.context)) return;
         const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
         if (now - since > stall_ns) return error.ReplayStalled;
         std.Io.sleep(self.io, .fromNanoseconds(20 * std.time.ns_per_us), .awake) catch {};
