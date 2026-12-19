@@ -706,10 +706,29 @@ pub fn decode(identity: *const [identity_bytes]u8, motion: *const [durable.Motio
 /// A body into a digest as the bench has always hashed one: its identity, kind, place, motion and
 /// look, and a byte of flags no body has.
 pub fn hashBody(hasher: *std.hash.Wyhash, kind: u32, state: Body) void {
-    hasher.update(std.mem.asBytes(&state.uuid));
-    hasher.update(std.mem.asBytes(&kind));
-    inline for (.{ "world", "position", "velocity", "yaw", "pitch" }) |name| hasher.update(std.mem.asBytes(&@field(state, name)));
-    hasher.update(&[_]u8{0});
+    // Laid out first and hashed in one update, the same bytes as one update a field.
+    var bytes: [16 + 4 + 4 + 24 + 24 + 4 + 4 + 1]u8 = undefined;
+    var at: usize = 0;
+    inline for (.{ std.mem.asBytes(&state.uuid), std.mem.asBytes(&kind), std.mem.asBytes(&state.world), std.mem.asBytes(&state.position), std.mem.asBytes(&state.velocity), std.mem.asBytes(&state.yaw), std.mem.asBytes(&state.pitch), &[_]u8{0} }) |field| {
+        bytes[at..][0..field.len].* = field.*;
+        at += field.len;
+    }
+    assert(at == bytes.len);
+    hasher.update(&bytes);
+}
+
+test "a body hashes as its fields hashed one by one" {
+    const state: Body = .{ .uuid = 0x1234_5678_9abc, .world = 2, .position = .{ 1.5, -64, 3.25 }, .velocity = .{ 0.1, -0.08, 0 }, .yaw = 45, .pitch = -10 };
+    var fields = std.hash.Wyhash.init(9);
+    fields.update("before");
+    fields.update(std.mem.asBytes(&state.uuid));
+    fields.update(std.mem.asBytes(&@as(u32, 5)));
+    inline for (.{ "world", "position", "velocity", "yaw", "pitch" }) |name| fields.update(std.mem.asBytes(&@field(state, name)));
+    fields.update(&[_]u8{0});
+    var whole = std.hash.Wyhash.init(9);
+    whole.update("before");
+    hashBody(&whole, 5, state);
+    try std.testing.expectEqual(fields.final(), whole.final());
 }
 
 test "a body round trips through its encoding" {
