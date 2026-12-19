@@ -458,18 +458,27 @@ test "resource names and size limits reject invalid content before preparation" 
     try std.testing.expectError(error.ResourceSizeLimit, builder.add("test:two", "5"));
 }
 
+const DeterministicIo = @import("system").DeterministicIo;
+
+/// The simulated disk writes only at a place it is told: std.Io.Dir.writeFile writes a stream.
+fn writeFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    try file.writePositionalAll(io, bytes, 0);
+}
+
 test "directory and zip packs load identical resources with bounded decompression" {
-    const io = std.testing.io;
-    var directory = std.testing.tmpDir(.{});
-    defer directory.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     const metadata = "{\"pack\":{\"pack_format\":81,\"description\":\"test\"},\"overlays\":{\"entries\":[{\"formats\":81,\"directory\":\"v81\"}]}}";
     const recipe = "{\"test\":true}";
     const root_recipe = "{\"test\":false}";
-    try directory.dir.createDirPath(io, "data/test/recipe");
-    try directory.dir.writeFile(io, .{ .sub_path = "pack.mcmeta", .data = metadata });
-    try directory.dir.writeFile(io, .{ .sub_path = "data/test/recipe/test.json", .data = root_recipe });
-    try directory.dir.createDirPath(io, "v81/data/test/recipe");
-    try directory.dir.writeFile(io, .{ .sub_path = "v81/data/test/recipe/test.json", .data = recipe });
+    try std.Io.Dir.cwd().createDirPath(io, "data/test/recipe");
+    try writeFile(io, "pack.mcmeta", metadata);
+    try writeFile(io, "data/test/recipe/test.json", root_recipe);
+    try std.Io.Dir.cwd().createDirPath(io, "v81/data/test/recipe");
+    try writeFile(io, "v81/data/test/recipe/test.json", recipe);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var archive: std.Io.Writer.Allocating = .init(arena.allocator());
@@ -514,9 +523,9 @@ test "directory and zip packs load identical resources with bounded decompressio
     end.central_directory_offset = @intCast(central_start);
     end.central_directory_size = @intCast(archive.written().len - central_start);
     try archive.writer.writeStruct(end, .little);
-    try directory.dir.writeFile(io, .{ .sub_path = "test.zip", .data = archive.written() });
-    const path = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}", .{directory.sub_path});
-    const zip_path = try std.fmt.allocPrint(arena.allocator(), "{s}/test.zip", .{path});
+    try writeFile(io, "test.zip", archive.written());
+    const path = ".";
+    const zip_path = "test.zip";
     var folders = Builder.init(arena.allocator(), arena.allocator(), .{});
     try folders.directory(io, path);
     var zipped = Builder.init(arena.allocator(), arena.allocator(), .{});

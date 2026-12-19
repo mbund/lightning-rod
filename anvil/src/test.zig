@@ -1,6 +1,7 @@
 const std = @import("std");
 const anvil = @import("anvil.zig");
 const nbt = @import("nbt");
+const DeterministicIo = @import("system").DeterministicIo;
 
 fn named(writer: *std.Io.Writer, kind: u8, name: []const u8) !void {
     try writer.writeByte(kind);
@@ -60,18 +61,17 @@ test "Anvil import preserves global states across Java padded palette words" {
 }
 
 test "chunk payload bounds reject truncation and permit unpadded sectors" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const file = try temporary.dir.createFile(io, "r.0.0.mca", .{});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const file = try std.Io.Dir.cwd().createFile(io, "r.0.0.mca", .{});
     defer file.close(io);
     var header: [8192]u8 = @splat(0);
     std.mem.writeInt(u32, header[0..4], 2 * 256 + 1, .big);
     try file.writePositionalAll(io, &header, 0);
     const chunk: [5]u8 = .{ 0, 0, 0, 3, 3 };
     try file.writePositionalAll(io, &chunk, 8192);
-    var path: [4096]u8 = undefined;
-    var reader = try anvil.Reader.initRegion(std.testing.allocator, io, path[0..try temporary.dir.realPath(io, &path)], null);
+    var reader = try anvil.Reader.initRegion(std.testing.allocator, io, ".", null);
     defer reader.deinit();
     try std.testing.expectError(error.TruncatedRegion, reader.read(0, 0));
     const complete = [_]u8{ 0, 0, 0, 5, 3, 10, 0, 0, 0 };

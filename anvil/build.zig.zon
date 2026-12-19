@@ -3,6 +3,6 @@
     .fingerprint = 0x19cec0afb6d1b732,
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{ .nbt = .{ .path = "../nbt" } },
+    .dependencies = .{ .nbt = .{ .path = "../nbt" }, .system = .{ .path = "../system" } },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }
