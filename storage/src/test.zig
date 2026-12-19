@@ -713,6 +713,37 @@ test "corrupt disposable cache roots are discarded without changing the world" {
     try std.testing.expectEqual(@as(u64, 5), owner.lastTick());
 }
 
+test "a cache page found damaged after the cache opened is corrupt and names no file, the world is not damaged" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var damage: storage.Damage = .{};
+    const options: storage.Store.Options = .{ .path = "damaged-cache-page", .io_mode = .standard, .maximum_wal_pages = 64, .damage = &damage };
+    const page: storage.Page = @splat(7);
+    var ids: [2]storage.PageId = undefined;
+    {
+        var owner = try storage.Store.init(std.testing.allocator, io, options);
+        defer owner.deinit();
+        const cache = try owner.openCache(".cache", .{});
+        const space = try cache.openSpace("records");
+        try space.allocatePages(&ids);
+        try space.writePages(&.{ .{ .id = ids[0], .source = &page }, .{ .id = ids[1], .source = &page } });
+        try space.setRoot(ids[0]);
+        try cache.publish();
+        // Inside the page that is not the root: the cache opens, and the read finds it.
+        try cache.store.database.writePositionalAll(io, &.{0xff}, @backingInt(ids[1]) * 4096 + 100);
+    }
+    var owner = try storage.Store.init(std.testing.allocator, io, options);
+    defer owner.deinit();
+    const cache = try owner.openCache(".cache", .{});
+    const space = try cache.openSpace("records");
+    var read: storage.Page = undefined;
+    try space.readPages(&.{.{ .id = ids[0], .destination = &read }});
+    try std.testing.expectEqualSlices(u8, &page, &read);
+    try std.testing.expectError(error.Corrupt, space.readPages(&.{.{ .id = ids[1], .destination = &read }}));
+    try std.testing.expectEqual(@as(?[]const u8, null), damage.name());
+}
+
 test "a damaged disposable cache is emptied in place until damage keeps recurring" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();
