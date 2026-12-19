@@ -191,30 +191,33 @@ fn freeInstance(instance: anytype) void {
 }
 
 test "random allocations never overlap and always merge back" {
-    const instance = try testInstance(1 << 16);
-    defer freeInstance(instance);
-    const allocator = instance.buddy.allocator();
-    var prng = std.Random.DefaultPrng.init(testing.random_seed);
-    const random = prng.random();
-    const Live = struct { bytes: []u8, mark: u8 };
-    var live: [64]?Live = @splat(null);
-    for (0..20_000) |step| {
-        const slot = &live[random.uintLessThan(usize, live.len)];
-        if (slot.*) |held| {
+    // Fixed seeds, so the test fails the same way every run or never.
+    for ([_]u64{ 1, 2, 3, 4 }) |seed| {
+        const instance = try testInstance(1 << 16);
+        defer freeInstance(instance);
+        const allocator = instance.buddy.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        const Live = struct { bytes: []u8, mark: u8 };
+        var live: [64]?Live = @splat(null);
+        for (0..20_000) |step| {
+            const slot = &live[random.uintLessThan(usize, live.len)];
+            if (slot.*) |held| {
+                for (held.bytes) |byte| try testing.expectEqual(held.mark, byte);
+                allocator.free(held.bytes);
+                slot.* = null;
+            } else {
+                const len = random.intRangeAtMost(usize, 1, 3000);
+                const bytes = allocator.alloc(u8, len) catch continue;
+                const mark: u8 = @truncate(step);
+                @memset(bytes, mark);
+                slot.* = .{ .bytes = bytes, .mark = mark };
+            }
+        }
+        for (&live) |*slot| if (slot.*) |held| {
             for (held.bytes) |byte| try testing.expectEqual(held.mark, byte);
             allocator.free(held.bytes);
-            slot.* = null;
-        } else {
-            const len = random.intRangeAtMost(usize, 1, 3000);
-            const bytes = allocator.alloc(u8, len) catch continue;
-            const mark: u8 = @truncate(step);
-            @memset(bytes, mark);
-            slot.* = .{ .bytes = bytes, .mark = mark };
-        }
+        };
+        try testing.expect(instance.buddy.whole());
     }
-    for (&live) |*slot| if (slot.*) |held| {
-        for (held.bytes) |byte| try testing.expectEqual(held.mark, byte);
-        allocator.free(held.bytes);
-    };
-    try testing.expect(instance.buddy.whole());
 }
