@@ -535,3 +535,85 @@ test "a delivery for a column whose light is on its way waits for it, and its fr
     try testing.expect(found);
     try testing.expect(try fixture.expectHandedSolved(allocator, &read) > 0);
 }
+
+test "light that comes beside an edit whose patch was put off waits for the patch" {
+    var fixture: Fixture = undefined;
+    // One patch a tick: an edit behind others waits its turn.
+    try fixture.init(1);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    // Walls of stone, but for a corridor at y = 20: from a lamp in column 3, 0 east into column
+    // 4, 0, south along it, and west back into 3, 0, where walls part it from the lamp. Column 4
+    // is out of memory yet.
+    const stone = state("minecraft:stone");
+    var placements: [12 * 9 * 3]@import("world_blocks").Edit = undefined;
+    var count: usize = 0;
+    for (19..22) |y| for (2..11) |z| for (56..68) |x| {
+        placements[count] = .{ .position = .{ .x = @intCast(x), .y = @intCast(y), .z = @intCast(z) }, .state = stone };
+        count += 1;
+    };
+    try fixture.blocks.set(0, placements[0..count], .{});
+    try fixture.settle();
+    count = 0;
+    for ([_][2]i32{ .{ 62, 4 }, .{ 63, 4 }, .{ 64, 4 }, .{ 64, 5 }, .{ 64, 6 }, .{ 64, 7 }, .{ 64, 8 }, .{ 63, 8 }, .{ 62, 8 }, .{ 61, 8 }, .{ 60, 8 }, .{ 59, 8 }, .{ 58, 8 } }) |cell| {
+        placements[count] = .{ .position = .{ .x = cell[0], .y = 20, .z = cell[1] }, .state = 0 };
+        count += 1;
+    }
+    placements[count] = .{ .position = .{ .x = 61, .y = 20, .z = 4 }, .state = state("minecraft:glowstone") };
+    count += 1;
+    try fixture.blocks.set(0, placements[0..count], .{});
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    // Column 4, 0 comes into memory, its tile not prepared: its light waits for it.
+    fixture.producing = false;
+    fixture.place(1, 0);
+    for (0..8) |_| try fixture.tick();
+    const beside = fixture.domains.simulation.find(.{ .world = 0, .x = 4, .z = 0 });
+    const lamp = fixture.domains.simulation.find(.{ .world = 0, .x = 3, .z = 0 });
+    try testing.expect(beside != none and lamp != none);
+    try testing.expect(!fixture.memory().light.isLit(beside) and fixture.memory().light.isLit(lamp));
+    // Edits in five columns far off, then the lamp put out: its patch waits five ticks, while the
+    // tile of column 4, 0 is prepared, after the edit, and its light comes.
+    count = 0;
+    for ([_][2]i32{ .{ -24, 40 }, .{ -8, 40 }, .{ 8, 40 }, .{ -24, -40 }, .{ -8, -40 } }) |at| {
+        placements[count] = .{ .position = .{ .x = at[0], .y = 30, .z = at[1] }, .state = state("minecraft:glowstone") };
+        count += 1;
+    }
+    placements[count] = .{ .position = .{ .x = 61, .y = 20, .z = 4 }, .state = stone };
+    count += 1;
+    try fixture.blocks.set(0, placements[0..count], .{});
+    fixture.producing = true;
+    var lit_before_patched = false;
+    var put_off: usize = 0;
+    for (0..6) |_| {
+        try fixture.tick();
+        const lamp_pending = fixture.memory().pending_counts[lamp] != 0;
+        put_off += @intFromBool(lamp_pending);
+        if (lamp_pending and fixture.memory().light.isLit(beside)) lit_before_patched = true;
+    }
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    // The case is met: the lamp's patch was put off past the ticks its neighbour's light came in.
+    try testing.expect(put_off >= 3 and !lit_before_patched);
+}
+
+test "light read before an edit near its column is not loaded in the edit's tick" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    fixture.place(0, 0);
+    try fixture.settle();
+    // The tiles column 4 reads are prepared before it comes, so its light is read at once.
+    for ([_]i32{ -4, 0, 4 }) |z| try testing.expect(try fixture.bake(4, z));
+    fixture.place(1, 0);
+    try fixture.tick();
+    const beside = fixture.domains.simulation.find(.{ .world = 0, .x = 4, .z = 0 });
+    try testing.expect(beside != none and !fixture.memory().light.isLit(beside));
+    // Its light is read, of the blocks before this edit beside it.
+    try fixture.blocks.set(0, &.{.{ .position = .{ .x = 63, .y = 30, .z = 8 }, .state = state("minecraft:glowstone") }}, .{});
+    try fixture.tick();
+    try testing.expect(!fixture.memory().light.isLit(beside));
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}

@@ -4,7 +4,11 @@
 //! it over. A column with no frame waits for its tile to be prepared, which comes before any view's.
 //!
 //! What an edit reaches that has no light yet is not patched: the columns around it are read again
-//! from frames made for their blocks as they are now. A delivery that finds no frame for a column
+//! from frames made for their blocks as they are now. Light that comes for a column is not loaded
+//! while an edit near it waits to be patched: read before the edit it is not of the blocks now,
+//! and read after it, a patch over light from before it would not be exact (a patch walks out from
+//! its edit and stops at light already right, so light the edit reaches only through the column
+//! that came is never visited). A delivery that finds no frame for a column
 //! whose light is on its way waits for that light, and the frame is made from it: its tile is not
 //! solved for the delivery.
 //!
@@ -637,6 +641,9 @@ pub const MemoryLight = struct {
         if (self.rowOf(asked.key) != asked.row or (self.light.isLit(asked.row) and !self.relighting.isSet(asked.row))) return true;
         // A replayed tick loads only light its record names. The rest is asked for again.
         if (self.inputs.replaying() and self.namedAt(asked.key) == null) return false;
+        // An edit near it not patched yet: light read before it is not of the blocks now, and light
+        // read after it, patched over light from before it, is not exact. It is asked for again.
+        if (self.editNear(asked.key)) return false;
         var sections: Sections = .{};
         for (0..2) |layer| for (0..entry.shape.sections()) |section| {
             const slot = entry.slots[layer][section];
@@ -650,6 +657,15 @@ pub const MemoryLight = struct {
         self.light.load(asked.row, entry.shape.count, entry.shape.skylight, &sections) catch return false;
         self.came(asked.key, asked.row, 0, if (self.inputs.verify) version(entry.shape, &sections) else 0);
         return true;
+    }
+
+    /// Whether a column of the nine around one has a light-changing edit not patched yet.
+    fn editNear(self: *const MemoryLight, key: Key) bool {
+        for (0..9) |index| {
+            const row = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
+            if (self.pending_counts[row] != 0) return true;
+        }
+        return false;
     }
 
     /// Patches the edits since the last time, a column's together, the oldest first, as far as a tick's
