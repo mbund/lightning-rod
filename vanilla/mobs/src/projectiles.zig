@@ -1215,6 +1215,28 @@ pub const Projectiles = struct {
         for (velocity) |*axis| axis.* *= by;
     }
 
+    /// ProjectileDeflection.REVERSE: back the way it came at half the speed, turned about, and
+    /// its clients told.
+    fn reverse(projectile: *Projectile, random: std.Random) void {
+        scale(&projectile.velocity, -0.5);
+        projectile.yaw += 170 + random.float(f32) * 20;
+        projectile.impulse = true;
+    }
+
+    /// What is left of an arrow a hit did not hurt.
+    const Bounce = enum { flies, stops, drops };
+
+    /// AbstractArrow.onHitEntity where the hurt did not take, as on a player in creative: it is
+    /// turned back and slowed to a fifth. One all but stopped goes, and drops its stack where it
+    /// may be picked up.
+    fn bounce(projectile: *Projectile, random: std.Random) Bounce {
+        reverse(projectile, random);
+        scale(&projectile.velocity, 0.2);
+        const v = projectile.velocity;
+        if (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] >= 1.0e-7) return .flies;
+        return if (projectile.pickup == .allowed) .drops else .stops;
+    }
+
     /// The rotation a tick eases a fifth of the way toward the motion it began with, in float,
     /// with MathHelper.atan2; a returning trident faces back along it.
     fn turn(projectile: *Projectile, motion: [3]f64, back: bool) void {
@@ -1443,11 +1465,10 @@ pub const Projectiles = struct {
             // AbstractArrow.lastState is what it hit: a block its hit changed drops it next tick.
             if (changed) projectile.loose = true;
         }
-        // ProjectileDeflection.SIMPLE: back it comes at half the speed, turned about.
+        // Projectile.hitTargetOrDeflectSelf: the border turns it back, then slows it to a fifth.
         if (against_border) {
-            for (&projectile.velocity) |*axis| axis.* *= -0.5;
-            projectile.yaw += 170.0 + self.random.random().float(f32) * 20.0;
-            projectile.impulse = true;
+            reverse(projectile, self.random.random());
+            scale(&projectile.velocity, 0.2);
         }
     }
 
@@ -1536,12 +1557,13 @@ pub const Projectiles = struct {
 
     /// Entity.dropStack: the projectile's stack as an item at its feet, `lift` up, moving as a new
     /// item does, from the level's random.
-    fn dropStack(self: *Projectiles, projectile: *const Projectile, lift: f64) !void {
+    fn dropStack(self: *Projectiles, projectile: *const Projectile, lift: f32) !void {
         const stack = (try self.deps.inventories.get(.{ .owner = projectile.uuid, .index = 0 })).stack orelse return error.Corrupt;
         const random = self.deps.mobs.levelRandom();
         const dx = random.nextDouble() * 0.2 - 0.1;
         const dz = random.nextDouble() * 0.2 - 0.1;
-        const at: [3]f64 = .{ projectile.position[0], projectile.position[1] + lift, projectile.position[2] };
+        // Entity.spawnAtLocation widens its float offset.
+        const at: [3]f64 = .{ projectile.position[0], projectile.position[1] + @as(f64, lift), projectile.position[2] };
         _ = try self.deps.mobs.deps.dropped.create(projectile.world, at, .{ dx, 0.2, dz }, stack);
     }
 
@@ -1953,13 +1975,11 @@ pub const Projectiles = struct {
         return state.gamemode != .spectator and state.health > 0;
     }
 
-    /// The rest of canHitEntity for a player who is playing: not its owner before it left, one
-    /// the owner may harm, and not one it pierced already.
+    /// The rest of canHitEntity for a player who is playing: not its owner before it left, and
+    /// not one it pierced already. The pvp rule is the hurt's, so a player it may not harm turns
+    /// it back.
     fn mayHit(self: *const Projectiles, projectile: *const Projectile, other: usize) bool {
-        // A mob's shot hits any player: Player.canHarmPlayer is between players.
-        if (projectile.owner_mob != 0) return !self.pierced(projectile, @as(u64, @intCast(other + 1)) << 48);
-        if (other == projectile.owner and !projectile.left_owner) return false;
-        if (other != projectile.owner and !self.deps.damage.configuration.pvp) return false;
+        if (projectile.owner_mob == 0 and other == projectile.owner and !projectile.left_owner) return false;
         return !self.pierced(projectile, @as(u64, @intCast(other + 1)) << 48);
     }
 
@@ -1987,16 +2007,19 @@ pub const Projectiles = struct {
         const landed = try self.hurt(projectile, target, amount);
         if (projectile.kind == .trident) {
             projectile.dealt_damage = true;
-            self.reverse(projectile);
+            reverse(projectile, self.random.random());
             for (&projectile.velocity, [3]f64{ 0.02, 0.2, 0.02 }) |*axis, factor| axis.* *= factor;
             self.sound(projectile, "minecraft:item.trident.hit", 1, 1);
             return false;
         }
         if (!landed) {
-            self.reverse(projectile);
-            for (&projectile.velocity) |*axis| axis.* *= 0.2;
-            const v = projectile.velocity;
-            if (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 1.0e-7) projectile.removed = true;
+            switch (bounce(projectile, self.random.random())) {
+                // A piercing one goes on along the rest of its path, as stepMoveAndHit loops on.
+                .flies => return projectile.pierce > 0,
+                .drops => try self.dropStack(projectile, 0.1),
+                .stops => {},
+            }
+            projectile.removed = true;
             return false;
         }
         try self.knockback(projectile, target);
@@ -2039,21 +2062,32 @@ pub const Projectiles = struct {
         switch (target) {
             .mob => |index| {
                 const mob = try self.deps.mobs.inSlot(index);
+                const fire = mob.entity.fire_ticks;
                 if (projectile.fire_ticks > 0) self.deps.mobs.ignite(mob, 5);
                 // The push follows the projectile's motion, as calculateHorizontalHurtKnockbackDirection.
                 const source: [3]f64 = .{ mob.motion.position[0] - v[0], mob.motion.position[1], mob.motion.position[2] - v[2] };
-                if (projectile.owner_mob != 0) return self.deps.mobs.hurt(mob, .{ .type = damage_type, .mob_attacker = if (shooter) |by| by.entity.id else null, .source = source }, amount);
-                return self.deps.mobs.hurt(mob, .{ .type = damage_type, .attacker = @intCast(owner), .source = source }, amount);
+                const took = if (projectile.owner_mob != 0)
+                    try self.deps.mobs.hurt(mob, .{ .type = damage_type, .mob_attacker = if (shooter) |by| by.entity.id else null, .source = source }, amount)
+                else
+                    try self.deps.mobs.hurt(mob, .{ .type = damage_type, .attacker = @intCast(owner), .source = source }, amount);
+                // AbstractArrow.onHitEntity: a hit that did not take leaves the fire as it was.
+                if (!took and mob.entity.fire_ticks != fire) {
+                    mob.entity.fire_ticks = fire;
+                    mob.entity.revision += 1;
+                }
+                return took;
             },
             .player => |other| {
+                const fire = self.deps.damage.fireTicks(other).*;
                 if (projectile.fire_ticks > 0) try self.deps.damage.ignite(other, 5);
                 const direct = self.networkId(projectile) + 1;
-                if (projectile.owner_mob != 0) {
+                const took = if (projectile.owner_mob != 0) by_mob: {
                     const cause = if (shooter) |by| (self.deps.entities.networkOf(by.entity.id) orelse return error.Corrupt) + 1 else direct;
-                    return self.deps.damage.hurt(other, .{ .type = damage_type, .cause_id = cause, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0, .by_mob = shooter != null, .cause_type = if (shooter) |by| self.deps.mobs.traits(by.entity.species).entity_type else null }, amount);
-                }
-                const cause = entity_effects.playerId(owner) + 1;
-                return self.deps.damage.hurt(other, .{ .type = damage_type, .attacker = owner, .cause_id = cause, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0 }, amount);
+                    break :by_mob try self.deps.damage.hurt(other, .{ .type = damage_type, .cause_id = cause, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0, .by_mob = shooter != null, .cause_type = if (shooter) |by| self.deps.mobs.traits(by.entity.species).entity_type else null }, amount);
+                } else try self.deps.damage.hurt(other, .{ .type = damage_type, .attacker = owner, .cause_id = entity_effects.playerId(owner) + 1, .direct_id = direct, .knockback = .{ v[0], v[2] }, .piercing = projectile.pierce > 0 }, amount);
+                // As for a mob, through Player.setRemainingFireTicks.
+                if (!took) self.deps.damage.setFire(other, fire);
+                return took;
             },
             // Its own hurtServer, as a boat's whose shooter in creative breaks it without a drop.
             .other => |index| {
@@ -2095,12 +2129,6 @@ pub const Projectiles = struct {
             // Returned before the strength was asked.
             .other => unreachable,
         }
-    }
-
-    /// ProjectileDeflection.REVERSE: back the way it came, turned about.
-    fn reverse(self: *Projectiles, projectile: *Projectile) void {
-        for (&projectile.velocity) |*axis| axis.* *= -0.5;
-        projectile.yaw += 170 + self.random.random().float(f32) * 20;
     }
 
     /// checkLeftOwner: the owner's box, grown by one, no longer meets the swept box.
@@ -2233,3 +2261,44 @@ fn along(from: [3]f64, to: [3]f64, fraction: f64) [3]f64 {
 
 /// Projectiles' rows: their records, in the tick order's sequence.
 const Rows = entities.KindTable(struct { record: Projectiles.Record });
+
+test "an arrow a player in creative turns back comes back slowed and told, and one all but stopped drops what may be picked up" {
+    var prng: std.Random.Xoshiro256 = .init(7);
+    const random = prng.random();
+    const shot: Projectile = .{
+        .uuid = 1,
+        .position = .{ 0.5, 65, 0.5 },
+        .velocity = .{ 0.5, -0.25, 2.75 },
+        .born_at = 0,
+        .id = 1,
+        .world = 0,
+        .owner = 0,
+        .owner_generation = 0,
+        .yaw = 10,
+        .fire_ticks = 0,
+        .kind = .arrow,
+        .pickup = .allowed,
+        .hit_sound = .arrow,
+        .pierce = 0,
+        .loyalty = 0,
+        .critical = false,
+        .foil = false,
+        .has_weapon = false,
+        .impulse = false,
+    };
+    // AbstractArrow.onHitEntity: REVERSE halves and turns the motion about, then a fifth is kept.
+    var fast = shot;
+    try std.testing.expectEqual(Projectiles.Bounce.flies, Projectiles.bounce(&fast, random));
+    for (fast.velocity, shot.velocity) |now, was| try std.testing.expectEqual(was * -0.5 * 0.2, now);
+    try std.testing.expect(fast.yaw >= shot.yaw + 170 and fast.yaw <= shot.yaw + 190);
+    // ProjectileDeflection.REVERSE sets hasImpulse, so clients see it bounce.
+    try std.testing.expect(fast.impulse);
+    // Under 1e-7 squared it goes, its stack dropped only where it may be picked up.
+    for ([_]Pickup{ .allowed, .creative_only, .disallowed }, [_]Projectiles.Bounce{ .drops, .stops, .stops }) |pickup, left| {
+        var slow = shot;
+        slow.velocity = .{ 0.001, 0, -0.001 };
+        slow.pickup = pickup;
+        try std.testing.expectEqual(left, Projectiles.bounce(&slow, random));
+        try std.testing.expect(slow.impulse);
+    }
+}

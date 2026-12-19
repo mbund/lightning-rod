@@ -348,8 +348,8 @@ pub const PlayerDamage = struct {
         if (state.health <= 0) return false;
         // Abilities.invulnerable, in creative and spectator.
         if ((state.gamemode == .creative or state.gamemode == .spectator) and !flags.bypasses_invulnerability) return false;
-        if (source.attacker) |attacker| if (attacker != slot and !self.configuration.pvp) return false;
-        return true;
+        // ServerPlayer.canHarmPlayer: with pvp off no player harms one, itself included.
+        return source.attacker == null or self.configuration.pvp;
     }
 
     /// Player.actuallyHurt: armor, then protection, then what is left off the health.
