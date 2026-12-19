@@ -932,25 +932,65 @@ pub const Keeper = struct {
 
     /// Each row held to what its table stores, or to the row before it of the same key, before
     /// they go in: those equal are counted, and the table's hash moves from each old row to its new.
+    /// What the table stores is read a batch of keys at a time, which share the pages they pass.
     fn auditRows(audit: *AuditState, number: usize, table: Table, writes: []const table_module.Write) !void {
         const counts = &audit.tables[number];
         if (!counts.begun) {
             counts.rows_hash = try tableHash(table, audit.value);
             counts.begun = true;
         }
-        for (writes, 0..) |write, at| {
-            const earlier: ?table_module.Write = for (0..at) |back| {
-                if (std.mem.eql(u8, writes[at - 1 - back].key, write.key)) break writes[at - 1 - back];
-            } else null;
-            const old: ?[]const u8 = if (earlier) |row| row.value else if (try table.get(write.key, audit.value)) |length| audit.value[0..length] else null;
-            const same = if (old) |was| if (write.value) |now| std.mem.eql(u8, was, now) else false else write.value == null;
-            if (same) {
-                counts.unchanged += 1;
-                counts.unchanged_bytes += write.key.len + if (write.value) |value| value.len else 0;
+        const batch_max = Table.write_batch_size;
+        var begin: usize = 0;
+        while (begin < writes.len) {
+            const end = @min(writes.len, begin + batch_max);
+            // By write in this batch: the row before it of the same key, if any.
+            var earlier: [batch_max]?usize = undefined;
+            var keys: [batch_max][]const u8 = undefined;
+            var reading: [batch_max]usize = undefined;
+            var read_count: usize = 0;
+            for (writes[begin..end], earlier[0 .. end - begin], begin..) |write, *found, at| {
+                found.* = for (0..at) |back| {
+                    if (std.mem.eql(u8, writes[at - 1 - back].key, write.key)) break at - 1 - back;
+                } else null;
+                if (found.* != null) continue;
+                keys[read_count] = write.key;
+                reading[read_count] = at - begin;
+                read_count += 1;
             }
-            if (old) |was| counts.rows_hash -%= rowHash(write.key, was);
-            if (write.value) |now| counts.rows_hash +%= rowHash(write.key, now);
+            var values: [batch_max]?[]const u8 = undefined;
+            var complete: [batch_max]bool = undefined;
+            var output: table_module.PackedRead = .{ .bytes = audit.value, .values = values[0..read_count], .complete = complete[0..read_count] };
+            try table.getPacked(keys[0..read_count], &output);
+            // By write in this batch: what it replaces, once known.
+            var old: [batch_max]?[]const u8 = undefined;
+            for (earlier[0 .. end - begin], old[0 .. end - begin]) |found, *was| was.* = if (found) |at| writes[at].value else null;
+            for (reading[0..read_count], values[0..read_count]) |at, value| old[at] = value;
+            for (reading[0..read_count], complete[0..read_count]) |at, whole| {
+                if (whole) auditRow(counts, writes[begin + at], old[at]);
+            }
+            for (earlier[0 .. end - begin], 0..) |found, at| {
+                if (found != null) auditRow(counts, writes[begin + at], old[at]);
+            }
+            // Values too large for what the batch left of the buffer, each read on its own once the
+            // batch's are done with.
+            for (reading[0..read_count], complete[0..read_count]) |at, whole| {
+                if (whole) continue;
+                const length = (try table.get(writes[begin + at].key, audit.value)).?;
+                auditRow(counts, writes[begin + at], audit.value[0..length]);
+            }
+            begin = end;
         }
+    }
+
+    /// One row held to the row it replaces, none for a key not stored.
+    fn auditRow(counts: *Audit, write: table_module.Write, old: ?[]const u8) void {
+        const same = if (old) |was| if (write.value) |now| std.mem.eql(u8, was, now) else false else write.value == null;
+        if (same) {
+            counts.unchanged += 1;
+            counts.unchanged_bytes += write.key.len + if (write.value) |value| value.len else 0;
+        }
+        if (old) |was| counts.rows_hash -%= rowHash(write.key, was);
+        if (write.value) |now| counts.rows_hash +%= rowHash(write.key, now);
     }
 
     /// Rows go into pages the store's WAL holds until a checkpoint lets go of them, which it does

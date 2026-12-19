@@ -439,10 +439,12 @@ test "auditing counts the rows handed over unchanged and hashes each table as a 
     var unchanged: u64 = 0;
     var values: [16]?u8 = @splat(null);
     for (1..40) |tick| {
-        var key_bytes: [8][1]u8 = undefined;
-        var bytes: [8][1]u8 = undefined;
-        var writes: [8]records.Write = undefined;
-        for (&writes, &key_bytes, &bytes) |*row, *key, *value| {
+        // One tick hands over more rows than the audit reads at once.
+        const count: usize = if (tick == 3) 400 else 8;
+        var key_bytes: [400][1]u8 = undefined;
+        var bytes: [400][1]u8 = undefined;
+        var writes: [400]records.Write = undefined;
+        for (writes[0..count], key_bytes[0..count], bytes[0..count]) |*row, *key, *value| {
             const number = random.uintLessThan(u8, values.len);
             key.* = .{number};
             const next: ?u8 = if (random.uintLessThan(u8, 4) == 0) null else random.uintLessThan(u8, 3);
@@ -451,7 +453,7 @@ test "auditing counts the rows handed over unchanged and hashes each table as a 
             value.* = .{next orelse 0};
             row.* = .{ .key = key, .value = if (next == null) null else value };
         }
-        try table.putBatch(&writes);
+        try table.putBatch(writes[0..count]);
         try store.waitDurable(try store.commit(tick));
         var audits: [4]Keeper.Audit = undefined;
         const seen = keeper.audited(&audits);
@@ -465,7 +467,7 @@ test "auditing counts the rows handed over unchanged and hashes each table as a 
     }
     var handed: [4]Keeper.Handed = undefined;
     const tables = keeper.handedTables(&handed);
-    try testing.expectEqual(@as(u64, 39 * 8), tables[0].rows);
+    try testing.expectEqual(@as(u64, 38 * 8 + 400), tables[0].rows);
     keeper.stop();
     try keeper.check();
     var value: [16]u8 = undefined;
