@@ -61,11 +61,10 @@ fn expectLightFrame(store: *ChunkStore, column: light.Column, expected: ?[]const
 }
 
 test "a damaged cache is emptied in place and serves again until damage keeps recurring" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/damaged", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "damaged";
     const properties = [_]u8{ 0, 1, 2, 1 };
     const key = chunks.encodeKey(.{ .world = 0, .x = 0, .y = 0, .z = 0 });
     const value = [_]u8{ 0, 1, 0 };
@@ -75,7 +74,7 @@ test "a damaged cache is emptied in place and serves again until damage keeps re
         if (phase != 0) {
             // Every page past the cache root is torn, as an interrupted write in an earlier
             // process leaves them. Opening the file validates only the roots.
-            const file = try temporary.dir.openFile(io, "damaged.cache", .{ .mode = .read_write });
+            const file = try std.Io.Dir.cwd().openFile(io, "damaged.cache", .{ .mode = .read_write });
             defer file.close(io);
             const pages = (try file.stat(io)).size / 4096;
             try std.testing.expect(pages > 2);
@@ -151,7 +150,7 @@ test "a damaged cache is emptied in place and serves again until damage keeps re
         try std.testing.expect(!try store.putLight(column, @splat(0), encoded));
         try std.testing.expectEqual(.discarded, cache.state.load(.acquire));
         try std.testing.expectEqual(@as(u64, 1), store.derived_disables.value());
-        try std.testing.expectError(error.FileNotFound, temporary.dir.access(io, "damaged.cache", .{}));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "damaged.cache", .{}));
         try expectLightFrame(&store, column, null);
         try store.classify(&reads, index.properties, 1);
         try std.testing.expectEqualDeep(try encoding.classify(&value, &properties, 1), result.known);
@@ -162,11 +161,10 @@ test "a damaged cache is emptied in place and serves again until damage keeps re
 }
 
 test "stores sharing a cache file follow a reset made by one of them" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/shared", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "shared";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -203,15 +201,14 @@ test "stores sharing a cache file follow a reset made by one of them" {
 }
 
 test "lighting dependencies recover with terrain and distinguish neighboring from distant writes" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/light-recovery", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "light-recovery";
     const column: light.Column = .{ .world = 0, .x = 0, .z = 0 };
     var expected: [9]u64 = undefined;
     for (0..4) |phase| {
-        var database = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+        var database = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
         defer database.deinit();
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
@@ -426,18 +423,19 @@ test "power loss while repacking spatial records recovers an atomic save" {
 }
 
 test "interleaved duplicate base group writes preserve the final caller value across cache windows" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     for ([_]usize{ 1, 2 }) |capacity| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
-        const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/ordered-{d}", .{ temporary.sub_path, capacity });
-        var disk = try storage.Store.init(allocator, std.testing.io, .{ .path = path, .io_mode = .standard });
+        const path = try std.fmt.allocPrint(allocator, "ordered-{d}", .{capacity});
+        var disk = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
         defer disk.deinit();
-        var registry = try metrics.Registry.init(allocator, std.testing.io, .{ .enabled = false });
+        var registry = try metrics.Registry.init(allocator, io, .{ .enabled = false });
         defer registry.deinit();
-        var store = try ChunkStore.init(allocator, std.testing.io, try disk.openSpace("chunks"), capacity, &registry, try records.Resources.init(allocator, std.testing.io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
+        var store = try ChunkStore.init(allocator, io, try disk.openSpace("chunks"), capacity, &registry, try records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 }), .{ .side = 2 });
         const a = keyFor(0);
         const b = keyFor(4);
         try store.putBatch(&.{
@@ -596,13 +594,13 @@ fn expectSections(store: *ChunkStore, keys: *const [8][16]u8, model: *const [8][
 }
 
 test "biomes survive block overlays eviction consolidation and reopening" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const io = std.testing.io;
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/biomes", .{temporary.sub_path});
+    const path = "biomes";
     const options: storage.Store.Options = .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 1024 };
     const key = keyFor(0);
     var section: [encoding.maximum_decoded_bytes]u8 = undefined;
@@ -648,13 +646,13 @@ test "biomes survive block overlays eviction consolidation and reopening" {
 }
 
 test "chunk format and persisted group size reject incompatible configuration" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const io = std.testing.io;
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/format", .{temporary.sub_path});
+    const path = "format";
     var disk = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard });
     defer disk.deinit();
     const space = try disk.openSpace("chunks");
@@ -675,11 +673,10 @@ test "chunk format and persisted group size reject incompatible configuration" {
 }
 
 test "disposable projections rebuild after deletion without writing the authoritative world" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/derived", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "derived";
     const properties = [_]u8{ 0, 1, 2, 1 };
     const key = chunks.encodeKey(.{ .world = 0, .x = -7, .y = -2, .z = 9 });
     const Prefix = struct {
@@ -724,17 +721,16 @@ test "disposable projections rebuild after deletion without writing the authorit
         if (phase == 0) {
             // Unlinking the open cache preserves its lifetime until the store closes.
             // The next process must rebuild from the authoritative file alone.
-            try temporary.dir.deleteFile(io, "derived.cache");
+            try std.Io.Dir.cwd().deleteFile(io, "derived.cache");
         }
     }
 }
 
 test "cache stamps distinguish divergent writes after an interrupted tick" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/rollback-cache", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "rollback-cache";
     const properties = [_]u8{ 0, 1, 2, 1 };
     const key = chunks.encodeKey(.{ .world = 0, .x = 0, .y = 0, .z = 0 });
     var abandoned: u64 = undefined;
@@ -777,11 +773,10 @@ test "cache stamps distinguish divergent writes after an interrupted tick" {
 }
 
 test "a store opens and works without a place in the cache" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/unplaced", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "unplaced";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -821,11 +816,10 @@ test "a store opens and works without a place in the cache" {
 }
 
 test "a cache written under another fragment table is emptied when opened" {
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/table", .{temporary.sub_path});
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "table";
     const column: light.Column = .{ .world = 0, .x = 100, .z = 0 };
     for (0..3) |phase| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

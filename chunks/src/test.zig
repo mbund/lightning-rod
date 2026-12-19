@@ -3,6 +3,7 @@ const std = @import("std");
 const chunks = @import("chunks.zig");
 const metrics = @import("metrics");
 const records = @import("records");
+const DeterministicIo = storage.system.DeterministicIo;
 
 test {
     _ = @import("prepared.zig");
@@ -63,12 +64,11 @@ test "simulation reads and edits progress without the attached background thread
         }
     };
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/demand", .{temporary.sub_path});
-    defer allocator.free(path);
-    var store = try storage.Store.init(allocator, io, .{ .path = path, .maximum_wal_pages = 256 });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "demand";
+    var store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 256 });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -179,21 +179,21 @@ test "checkpoint releases its dirty snapshot across multiple batches and failure
         }
     };
     for ([_]bool{ false, true }) |fail| {
-        var directory = std.testing.tmpDir(.{});
-        defer directory.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/checkpoint", .{directory.sub_path});
-        var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        const path = "checkpoint";
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
         defer store.deinit();
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .capacity = 64 });
+        var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 64 });
         defer registry.deinit();
         const space = try store.openSpace("chunks");
-        const terrain = try chunks.Chunks.init(arena.allocator(), std.testing.io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 193, .cache_groups = 8 }, .{
+        const terrain = try chunks.Chunks.init(arena.allocator(), io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 193, .cache_groups = 8 }, .{
             .storage = space,
             .metrics = &registry,
-            .record_workspaces = try records.Workspaces.init(arena.allocator(), std.testing.io, .{}),
+            .record_workspaces = try records.Workspaces.init(arena.allocator(), io, .{}),
         });
         const reader = try terrain.client(.{ .name = "test", .sections = @min(192, terrain.unbudgeted()) });
         var source: Source = .{};
@@ -230,22 +230,22 @@ test "read windows release optional leases to fit their budget and ignore other 
             for (batch.requests) |*request| request.result = chunks.uniform(@intCast(request.section.x + 7), request.output);
         }
     };
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/retention", .{temporary.sub_path});
-    var store = try storage.Store.init(std.testing.allocator, std.testing.io, .{ .path = path });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "retention";
+    var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
     const allocator = failing.allocator();
-    var registry = try metrics.Registry.init(std.testing.allocator, std.testing.io, .{ .capacity = 128 });
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .capacity = 128 });
     defer registry.deinit();
-    const terrain = try chunks.Chunks.init(allocator, std.testing.io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 5, .cache_groups = 2 }, .{
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 5, .cache_groups = 2 }, .{
         .metrics = &registry,
         .storage = try store.openSpace(chunks.Chunks.id),
-        .record_workspaces = try records.Workspaces.init(allocator, std.testing.io, .{}),
+        .record_workspaces = try records.Workspaces.init(allocator, io, .{}),
     });
     const windowed = try terrain.client(.{ .name = "window", .sections = 2 });
     const other = try terrain.client(.{ .name = "other", .sections = 2 });
