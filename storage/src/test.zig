@@ -882,6 +882,44 @@ test "a store opened just after its WAL was replaced makes the new WAL's name du
     try std.testing.expectEqual(@as(u64, 2), store.lastTick());
 }
 
+test "a page freed while maintenance reads it into the WAL replacement is read again, not taken for damage" {
+    // Freeing rewrites the page's uncommitted frame in place, now the free list's. A read still in
+    // flight finds that frame, not the one it was sent for.
+    var exercised: usize = 0;
+    for (0..8) |seed| {
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed, .faults = .{ .latency = storage.system.SimulatedDisk.latency_max } });
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        // Its own late completion is the disk's through the resources.
+        const resources = try storage.Resources.init(std.testing.allocator, io, .{ .io_mode = .standard, .simulated = deterministic.disk });
+        defer resources.deinit();
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .io_mode = .standard, .path = "freed", .resources = resources, .checkpoint_bytes = storage.page_size });
+        defer store.deinit();
+        const space = try store.openSpace("test");
+        try commitPages(&store, space, 1);
+        var freed: [1]storage.PageId = undefined;
+        try space.allocatePages(&freed);
+        const page: storage.Page = @splat(2);
+        try space.writePages(&.{.{ .id = freed[0], .source = &page }});
+        const budget: storage.MaintenanceBudget = .{ .index_entries = 64, .pages = storage.batch_size };
+        for (0..4096) |_| {
+            if (store.phase == .replacement_read and store.maintenance_io.remaining != 0) break;
+            if (store.phase == .replacement_verify) break;
+            _ = try store.pollMaintenance(budget);
+        } else return error.NeverReplaced;
+        if (store.phase == .replacement_read) {
+            exercised += 1;
+            try space.freePages(&freed);
+        }
+        for (0..4096) |_| {
+            if (store.phase == .idle) break;
+            _ = try store.pollMaintenance(budget);
+        } else return error.NeverReplaced;
+        try store.waitDurable(try store.commit(2));
+    }
+    try std.testing.expect(exercised != 0);
+}
+
 test "a checkpoint with nothing to copy is recorded, and maintenance rests once it said so" {
     var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
     defer deterministic.deinit();
