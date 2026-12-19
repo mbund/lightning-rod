@@ -3,17 +3,15 @@ const records = @import("records");
 const storage = @import("storage");
 const metrics = @import("metrics");
 const structure = @import("structure_test.zig");
-const testing = @import("storage_testing");
+const DeterministicIo = storage.system.DeterministicIo;
 
 test "record decoding rejects invalid inline prefixes and older node versions" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const table_resources = try records.Resources.init(std.testing.allocator, io, .{ .readers = 1, .writers = 1 });
     defer table_resources.deinit();
-    const io = std.testing.io;
-    var temporary = try testing.directory(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/prefix", .{temporary.sub_path});
-    defer std.testing.allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path };
+    const options: storage.Store.Options = .{ .path = "prefix", .io_mode = .standard };
     {
         var store = try storage.Store.init(std.testing.allocator, io, options);
         defer store.deinit();
@@ -48,18 +46,17 @@ test "record decoding rejects invalid inline prefixes and older node versions" {
 }
 
 test "bulk sorting bounds writes and preserves last writes across sorting windows" {
-    const table_resources = try records.Resources.init(std.testing.allocator, std.testing.io, .{ .readers = 1, .writers = 1 });
-    defer table_resources.deinit();
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/bulk", .{temporary.sub_path});
-    defer allocator.free(path);
-    const options: storage.Store.Options = .{ .path = path };
+    var deterministic: DeterministicIo = try .init(allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const table_resources = try records.Resources.init(allocator, io, .{ .readers = 1, .writers = 1 });
+    defer table_resources.deinit();
+    const path = "bulk";
+    const options: storage.Store.Options = .{ .path = path, .io_mode = .standard };
     var registry = try metrics.Registry.init(allocator, io, .{ .capacity = 64 });
     defer registry.deinit();
-    var store = try storage.Store.init(allocator, io, .{ .path = path, .metrics = &registry });
+    var store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = .standard, .metrics = &registry });
     defer store.deinit();
     var table = records.Table.init(try store.openSpace("records"), table_resources);
     const keys = try allocator.alloc([16]u8, 4096);
@@ -122,7 +119,7 @@ test "independent lookups and mutations progress around a paused read on small s
         }
     };
     const allocator = std.testing.allocator;
-    var deterministic: storage.system.DeterministicIo = try .init(allocator, .{ .threads = true });
+    var deterministic: DeterministicIo = try .init(allocator, .{ .threads = true });
     defer deterministic.deinit();
     const io = deterministic.io();
     const path = "readers/world";
@@ -170,13 +167,11 @@ test "independent lookups and mutations progress around a paused read on small s
 }
 
 test "cached record locations preserve collisions deletion and root replacement" {
-    const io = std.testing.io;
     for ([_]usize{ 0, 1, 5 }) |capacity| {
-        var temporary = std.testing.tmpDir(.{});
-        defer temporary.cleanup();
-        var path_buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/locations", .{temporary.sub_path});
-        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path });
+        var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+        defer deterministic.deinit();
+        const io = deterministic.io();
+        var store = try storage.Store.init(std.testing.allocator, io, .{ .path = "locations", .io_mode = .standard });
         defer store.deinit();
         const resources = try records.Resources.init(std.testing.allocator, io, .{ .cached_locations = capacity });
         defer resources.deinit();
@@ -222,11 +217,10 @@ test "cached record locations preserve collisions deletion and root replacement"
 }
 
 test "compound record changes exclude concurrent commits" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var path_bytes: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_bytes, ".zig-cache/tmp/{s}/compound", .{temporary.sub_path});
-    const io = std.testing.io;
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const path = "compound";
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard, .maximum_wal_pages = 128 });
     var closed = false;
     defer if (!closed) store.deinit();

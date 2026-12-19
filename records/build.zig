@@ -15,13 +15,12 @@ pub fn build(b: *std.Build) void {
     const filter = b.option([]const u8, "test-filter", "Run matching record tests");
     const test_step = b.step("test", "Verify cached records and persistent indexes");
     test_step.dependOn(&b.addRunArtifact(log_tests).step);
-    const storage_testing = b.createModule(.{ .root_source_file = storage.path("src/testing.zig"), .target = target, .optimize = optimize });
     for ([_][]const u8{ "src/keeper_test.zig", "src/cache_test.zig", "src/model_test.zig", "src/table_test.zig" }) |source| {
         const tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "records", .module = module }, .{ .name = "metrics", .module = metrics }, .{ .name = "storage", .module = storage.module("storage") }, .{ .name = "storage_testing", .module = storage_testing } },
+            .imports = &.{ .{ .name = "records", .module = module }, .{ .name = "metrics", .module = metrics }, .{ .name = "storage", .module = storage.module("storage") } },
         }), .filters = if (filter) |value| &.{value} else &.{} });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }

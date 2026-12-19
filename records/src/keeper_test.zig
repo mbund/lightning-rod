@@ -4,6 +4,7 @@ const storage = @import("storage");
 
 const testing = std.testing;
 const Keeper = records.Keeper;
+const DeterministicIo = storage.system.DeterministicIo;
 
 const keys = 400;
 
@@ -37,17 +38,21 @@ fn expectHolds(tables: *const [2]records.Table, model: *const Model) !void {
     };
 }
 
-fn copyFiles(io: std.Io, from: std.Io.Dir, to: std.Io.Dir) !void {
-    var iterator = from.iterate();
-    while (try iterator.next(io)) |entry| {
-        const source = try from.openFile(io, entry.name, .{});
-        defer source.close(io);
-        const bytes = try testing.allocator.alloc(u8, @intCast((try source.stat(io)).size));
+/// Each file as it is now, one after another, onto another disk: as a copy made while the server
+/// runs would find them.
+fn copyFiles(from: std.Io, to: std.Io) !void {
+    const directory = try std.Io.Dir.cwd().openDir(from, ".", .{ .iterate = true });
+    defer directory.close(from);
+    var iterator = directory.iterate();
+    while (try iterator.next(from)) |entry| {
+        const source = try directory.openFile(from, entry.name, .{});
+        defer source.close(from);
+        const bytes = try testing.allocator.alloc(u8, @intCast((try source.stat(from)).size));
         defer testing.allocator.free(bytes);
-        const read = try source.readPositionalAll(io, bytes, 0);
-        const copy = try to.createFile(io, entry.name, .{});
-        defer copy.close(io);
-        try copy.writePositionalAll(io, bytes[0..read], 0);
+        const read = try source.readPositionalAll(from, bytes, 0);
+        const copy = try std.Io.Dir.cwd().createFile(to, entry.name, .{});
+        defer copy.close(to);
+        try copy.writePositionalAll(to, bytes[0..read], 0);
     }
 }
 
@@ -58,16 +63,14 @@ const World = struct {
     keeper: *Keeper,
     tables: [2]records.Table,
 
-    fn open(self: *World, io: std.Io, directory: std.Io.Dir) !void {
-        return self.openSized(io, directory, 4096, 2 * 1024 * 1024, .uring);
+    fn open(self: *World, io: std.Io) !void {
+        return self.openSized(io, 4096, 2 * 1024 * 1024);
     }
 
-    fn openSized(self: *World, io: std.Io, directory: std.Io.Dir, wal_pages: u32, checkpoint_bytes: u64, io_mode: storage.system.FileBatch.Mode) !void {
+    fn openSized(self: *World, io: std.Io, wal_pages: u32, checkpoint_bytes: u64) !void {
         self.arena = .init(testing.allocator);
         const allocator = self.arena.allocator();
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try std.fs.path.join(allocator, &.{ buffer[0..try directory.realPath(io, &buffer)], "world" });
-        self.store = try storage.Store.init(allocator, io, .{ .path = path, .io_mode = io_mode, .maximum_wal_pages = wal_pages, .checkpoint_bytes = checkpoint_bytes });
+        self.store = try storage.Store.init(allocator, io, .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = wal_pages, .checkpoint_bytes = checkpoint_bytes });
         self.keeper = try Keeper.open(allocator, io, &self.store, .{ .ring_bytes = 1024 * 1024, .buffer_bytes = 512 });
         self.resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 1 });
         self.tables = .{ records.Table.init(try self.store.openSpace("first"), self.resources), records.Table.init(try self.store.openSpace("second"), self.resources) };
@@ -98,14 +101,14 @@ fn write(tables: *const [2]records.Table, model: *Model, random: std.Random, cou
 }
 
 test "rows handed to the keeper are read back at once, and a copy of the files holds a whole commit" {
-    const io = testing.io;
     for (0..3) |seed| {
         var prng: std.Random.DefaultPrng = .init(seed);
         const random = prng.random();
-        var temporary = testing.tmpDir(.{ .iterate = true });
-        defer temporary.cleanup();
+        var deterministic: DeterministicIo = try .init(testing.allocator, .{ .seed = seed, .threads = true });
+        defer deterministic.deinit();
+        const io = deterministic.io();
         var world: World = undefined;
-        try world.open(io, temporary.dir);
+        try world.open(io);
         defer world.close();
         try world.keeper.start();
         var model: Model = .{};
@@ -140,11 +143,11 @@ test "rows handed to the keeper are read back at once, and a copy of the files h
             var key: [8]u8 = undefined;
             var value: [2048]u8 = undefined;
             _ = try world.tables[0].get(keyOf(&key, 0), &value);
-            var copies = testing.tmpDir(.{ .iterate = true });
-            defer copies.cleanup();
-            try copyFiles(io, temporary.dir, copies.dir);
+            var copies: DeterministicIo = try .init(testing.allocator, .{ .seed = seed, .threads = true });
+            defer copies.deinit();
+            try copyFiles(io, copies.io());
             var copy: World = undefined;
-            try copy.open(io, copies.dir);
+            try copy.open(copies.io());
             defer copy.close();
             const held: usize = @intCast(copy.store.lastTick());
             try testing.expect(held >= waited and held <= tick);
@@ -199,7 +202,7 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
         var prng: std.Random.DefaultPrng = .init(seed);
         const random = prng.random();
         // The run's disk, the cuts' images, and one restarted from an image of each in turn.
-        var deterministic: storage.system.DeterministicIo = try .init(testing.allocator, .{ .seed = seed, .bounds = .{ .disks_max = Cuts.maximum + 2 } });
+        var deterministic: DeterministicIo = try .init(testing.allocator, .{ .seed = seed, .bounds = .{ .disks_max = Cuts.maximum + 2 } });
         defer deterministic.deinit();
         const io = deterministic.io();
         var cuts: Cuts = .{ .random = random };
@@ -211,7 +214,7 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
         {
             var world: World = undefined;
             // A small WAL, so the store commits its pages and maintenance replaces the WAL.
-            try world.openSized(io, std.Io.Dir.cwd(), 256, 64 * 1024, .standard);
+            try world.openSized(io, 256, 64 * 1024);
             defer world.close();
             var maintenance: storage.Maintenance = .{ .store = &world.store };
             try world.keeper.startStepped();
@@ -236,10 +239,10 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
         }
         try testing.expect(cuts.count > 0);
         for (cuts.images[0..cuts.count], cuts.durable[0..cuts.count], cuts.committed[0..cuts.count]) |image, durable, committed| {
-            var restarted: storage.system.DeterministicIo = try .init(testing.allocator, .{ .disk = image.image(.{ .mode = .persist }) });
+            var restarted: DeterministicIo = try .init(testing.allocator, .{ .disk = image.image(.{ .mode = .persist }) });
             defer restarted.deinit();
             var copy: World = undefined;
-            try copy.openSized(restarted.io(), std.Io.Dir.cwd(), 256, 64 * 1024, .standard);
+            try copy.openSized(restarted.io(), 256, 64 * 1024);
             defer copy.close();
             const held: usize = @intCast(copy.store.lastTick());
             if (held < durable or held > committed) {
@@ -252,15 +255,15 @@ test "a stepped keeper leaves a whole commit, at least the last synced, wherever
 }
 
 test "a WAL far smaller than what is written is committed early and waits for checkpoints, never full" {
-    const io = testing.io;
+    var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var prng: std.Random.DefaultPrng = .init(11);
     const random = prng.random();
-    var temporary = testing.tmpDir(.{ .iterate = true });
-    defer temporary.cleanup();
     var world: World = undefined;
     // 256 pages, about a page a row over 4,000 keys: the WAL's budget alone says when the store
     // commits its pages.
-    try world.openSized(io, temporary.dir, 256, 1 << 40, .uring);
+    try world.openSized(io, 256, 1 << 40);
     defer world.close();
     try world.keeper.start();
     const spread = 4000;
@@ -296,11 +299,11 @@ test "a WAL far smaller than what is written is committed early and waits for ch
 }
 
 test "threads hand rows over at once and none is lost" {
-    const io = testing.io;
-    var temporary = testing.tmpDir(.{ .iterate = true });
-    defer temporary.cleanup();
+    var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var world: World = undefined;
-    try world.open(io, temporary.dir);
+    try world.open(io);
     defer world.close();
     try world.keeper.start();
     const Writer = struct {
@@ -351,12 +354,12 @@ test "threads hand rows over at once and none is lost" {
 }
 
 test "a log is left out once another program committed to the store it continues" {
-    const io = testing.io;
     for ([_]bool{ false, true }) |other_commits| {
-        var temporary = testing.tmpDir(.{ .iterate = true });
-        defer temporary.cleanup();
+        var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+        defer deterministic.deinit();
+        const io = deterministic.io();
         var world: World = undefined;
-        try world.open(io, temporary.dir);
+        try world.open(io);
         defer world.close();
         try world.keeper.start();
         var model: Model = .{};
@@ -365,20 +368,17 @@ test "a log is left out once another program committed to the store it continues
         // Settled as it starts, so all of these are in the log alone.
         for (0..6) |_| try write(&world.tables, &model, prng.random(), &count);
         try world.store.waitDurable(try world.store.commit(40));
-        var copies = testing.tmpDir(.{ .iterate = true });
-        defer copies.cleanup();
-        try copyFiles(io, temporary.dir, copies.dir);
+        var copies: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+        defer copies.deinit();
+        try copyFiles(io, copies.io());
         // Killed there, and opened by a program that knows nothing of logs.
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        var joined: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&joined, "{s}/world", .{buffer[0..try copies.dir.realPath(io, &buffer)]});
         var theirs: Model = .{};
         {
             var arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena.deinit();
-            var store = try storage.Store.init(arena.allocator(), io, .{ .path = path, .maximum_wal_pages = 4096, .checkpoint_bytes = 2 * 1024 * 1024 });
+            var store = try storage.Store.init(arena.allocator(), copies.io(), .{ .path = "world", .io_mode = .standard, .maximum_wal_pages = 4096, .checkpoint_bytes = 2 * 1024 * 1024 });
             defer store.deinit();
-            const resources = try records.Resources.init(arena.allocator(), io, .{ .readers = 1, .writers = 1 });
+            const resources = try records.Resources.init(arena.allocator(), copies.io(), .{ .readers = 1, .writers = 1 });
             defer resources.deinit();
             const tables: [2]records.Table = .{ records.Table.init(try store.openSpace("first"), resources), records.Table.init(try store.openSpace("second"), resources) };
             if (other_commits) {
@@ -388,7 +388,7 @@ test "a log is left out once another program committed to the store it continues
             }
         }
         var copy: World = undefined;
-        try copy.open(io, copies.dir);
+        try copy.open(copies.io());
         defer copy.close();
         try testing.expectEqual(other_commits, copy.keeper.left_out);
         // Theirs goes on, and where they changed nothing the log does.
@@ -405,11 +405,11 @@ test "a log is left out once another program committed to the store it continues
         // A server commits once more after it stopped the keeper. The log was empty by then.
         try write(&world.tables, &model, prng.random(), &count);
         try world.store.waitDurable(try world.store.commit(42));
-        var stopped_directory = testing.tmpDir(.{ .iterate = true });
-        defer stopped_directory.cleanup();
-        try copyFiles(io, temporary.dir, stopped_directory.dir);
+        var stopped_disk: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+        defer stopped_disk.deinit();
+        try copyFiles(io, stopped_disk.io());
         var stopped: World = undefined;
-        try stopped.open(io, stopped_directory.dir);
+        try stopped.open(stopped_disk.io());
         defer stopped.close();
         try testing.expect(!stopped.keeper.left_out);
         try testing.expectEqual(@as(u64, 42), stopped.store.lastTick());
@@ -418,15 +418,13 @@ test "a log is left out once another program committed to the store it continues
 }
 
 test "auditing counts the rows handed over unchanged and hashes each table as a scan of it does" {
-    const io = testing.io;
-    var temporary = testing.tmpDir(.{ .iterate = true });
-    defer temporary.cleanup();
+    var deterministic: DeterministicIo = try .init(testing.allocator, .{ .threads = true });
+    defer deterministic.deinit();
+    const io = deterministic.io();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fs.path.join(allocator, &.{ buffer[0..try temporary.dir.realPath(io, &buffer)], "world" });
-    var store = try storage.Store.init(allocator, io, .{ .path = path });
+    var store = try storage.Store.init(allocator, io, .{ .path = "world", .io_mode = .standard });
     defer store.deinit();
     const resources = try records.Resources.init(allocator, io, .{ .readers = 2, .writers = 1 });
     defer resources.deinit();

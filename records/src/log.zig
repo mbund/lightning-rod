@@ -458,11 +458,12 @@ pub const Rows = struct {
 const testing = std.testing;
 
 test "whole commits are read back, and a torn one is as if never written" {
-    const io = testing.io;
-    var temporary = testing.tmpDir(.{ .iterate = true });
-    defer temporary.cleanup();
+    var deterministic: storage.system.DeterministicIo = try .init(testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const directory = std.Io.Dir.cwd();
     const identity: [16]u8 = @splat(7);
-    var log = try Log.create(testing.allocator, io, temporary.dir, "world", identity, 3, 1, 0, 64);
+    var log = try Log.create(testing.allocator, io, directory, "world", identity, 3, 1, 0, 64);
     var rows: [64]u8 = undefined;
     std.mem.writeInt(u32, rows[0..4], 9, .little);
     const used = 4 + Rows.write(rows[4..], "key", "value");
@@ -476,7 +477,7 @@ test "whole commits are read back, and a torn one is as if never written" {
     const end = log.end();
     log.deinit(testing.allocator);
 
-    var recovery = try Recovery.open(testing.allocator, io, temporary.dir, "world", identity);
+    var recovery = try Recovery.open(testing.allocator, io, directory, "world", identity);
     const segment = (try recovery.segment()).?;
     defer testing.allocator.free(segment.bytes);
     try testing.expect(segment.start + segment.commits < end);
@@ -501,13 +502,13 @@ test "whole commits are read back, and a torn one is as if never written" {
     try testing.expectEqual(@as(u64, 3), recovery.run);
     try testing.expectEqual(null, try recovery.segment());
     // Another world's log is no log of this one.
-    var other = try Recovery.open(testing.allocator, io, temporary.dir, "world", @splat(8));
+    var other = try Recovery.open(testing.allocator, io, directory, "world", @splat(8));
     try testing.expectEqual(null, try other.segment());
 }
 
 /// Three segments of one run, each with a commit, and the one the last roll began.
-fn rolled(directory: std.Io.Dir, name: []const u8, identity: [16]u8) !void {
-    var log = try Log.create(testing.allocator, testing.io, directory, name, identity, 1, 1, 0, 64);
+fn rolled(io: std.Io, directory: std.Io.Dir, name: []const u8, identity: [16]u8) !void {
+    var log = try Log.create(testing.allocator, io, directory, name, identity, 1, 1, 0, 64);
     defer log.deinit(testing.allocator);
     for (0..3) |part| {
         try log.append(.rows, &.{"\x01\x00\x00\x00"});
@@ -526,36 +527,37 @@ fn readAll(recovery: *Recovery) !usize {
 }
 
 test "segments follow each other, one a crash left behind follows nothing, and damage followed by its run stops" {
-    const io = testing.io;
-    var temporary = testing.tmpDir(.{ .iterate = true });
-    defer temporary.cleanup();
+    var deterministic: storage.system.DeterministicIo = try .init(testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const directory = std.Io.Dir.cwd();
     const identity: [16]u8 = @splat(1);
     // The third segment, the last written, loses its end in a crash, and a new run begins after it.
-    try rolled(temporary.dir, "w", identity);
+    try rolled(io, directory, "w", identity);
     {
-        const file = try temporary.dir.openFile(io, "w.log.000000000003", .{ .mode = .read_write });
+        const file = try directory.openFile(io, "w.log.000000000003", .{ .mode = .read_write });
         defer file.close(io);
         try file.setLength(io, (try file.stat(io)).size - 1);
-        try temporary.dir.deleteFile(io, "w.log.000000000004");
-        var log = try Log.create(testing.allocator, io, temporary.dir, "w", identity, 2, 4, 1000, 64);
+        try directory.deleteFile(io, "w.log.000000000004");
+        var log = try Log.create(testing.allocator, io, directory, "w", identity, 2, 4, 1000, 64);
         log.deinit(testing.allocator);
     }
-    var recovery = try Recovery.open(testing.allocator, io, temporary.dir, "w", identity);
+    var recovery = try Recovery.open(testing.allocator, io, directory, "w", identity);
     try testing.expectEqual(@as(usize, 3), try readAll(&recovery));
     try testing.expectEqual(@as(u64, 3), recovery.last);
     try recovery.discardAfter(null);
-    try testing.expectError(error.FileNotFound, temporary.dir.openFile(io, "w.log.000000000004", .{}));
+    try testing.expectError(error.FileNotFound, directory.openFile(io, "w.log.000000000004", .{}));
 
     // The second loses its end with the third of its run after it: it was synced whole before the
     // third began, so this is damage, named, not a tail.
-    try rolled(temporary.dir, "d", identity);
+    try rolled(io, directory, "d", identity);
     {
-        const file = try temporary.dir.openFile(io, "d.log.000000000002", .{ .mode = .read_write });
+        const file = try directory.openFile(io, "d.log.000000000002", .{ .mode = .read_write });
         defer file.close(io);
         try file.setLength(io, (try file.stat(io)).size - 1);
     }
     var damage: storage.Damage = .{};
-    var damaged = try Recovery.open(testing.allocator, io, temporary.dir, "d", identity);
+    var damaged = try Recovery.open(testing.allocator, io, directory, "d", identity);
     damaged.damage = &damage;
     try testing.expectError(error.Corrupt, readAll(&damaged));
     try testing.expectEqualStrings("d.log.000000000002", damage.name().?);
