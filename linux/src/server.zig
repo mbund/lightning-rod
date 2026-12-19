@@ -42,6 +42,7 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
         pub fn run(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype) !void {
             var damage: storage.Damage = .{};
             serve(memory, init, options, environment, &damage) catch |err| {
+                nameDamage(&damage, options, err);
                 if (damage.name()) |file| {
                     const directory = std.fs.path.dirname(options.storage_path) orelse ".";
                     if (damage.full) {
@@ -52,6 +53,13 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 }
                 return err;
             };
+        }
+
+        /// Damage a reader found in a row names no file of its own: rows are the world store's, so
+        /// the world file is named, and nothing more is written over it.
+        fn nameDamage(damage: *storage.Damage, options: Options, err: anyerror) void {
+            if (err != error.Corrupt or damage.name() != null) return;
+            std.debug.assert(storage.Damage.found(damage, std.fs.path.basename(options.storage_path)) == error.Corrupt);
         }
 
         fn serve(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype, damage: *storage.Damage) !void {
@@ -72,6 +80,14 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 .startup = options.startup,
             }, environment);
             defer process.deinit();
+            serveProcess(memory, init, options, process) catch |err| {
+                // Named before the process stops, so that it writes nothing more.
+                nameDamage(damage, options, err);
+                return err;
+            };
+        }
+
+        fn serveProcess(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, process: *Process) !void {
             const simulation = process.simulation;
             const network = process.network;
             try vanilla.definition_provider.configureProtocols(vanilla.definition_provider.from(@TypeOf(simulation.*), simulation), Endpoint.Protocols, memory.allocator("content_protocols"), options.network.protocols);
@@ -104,7 +120,10 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                     const tick = simulation.server_tick.start();
                     defer tick.end();
                     simulation.tick(.now(init.io)) catch |err| {
-                        if (!host.boundReached(err)) return err;
+                        if (!host.boundReached(err)) {
+                            std.log.err("event=tick_failed tick={d} reason={t}", .{ simulation.completed_tick + 1, err });
+                            return err;
+                        }
                         // A bound passed during the tick: it is lost, and the store keeps the last
                         // checkpoint.
                         std.log.err("event=stopped reason={s} committed_tick={d}", .{ @errorName(err), simulation.completed_tick });
