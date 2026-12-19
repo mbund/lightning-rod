@@ -156,7 +156,12 @@ pub const MarkersEnd = struct {
 };
 
 test "markers are answered once each, in the order sent, and no more are held than allowed" {
-    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    // Fixed seeds, so the test fails the same way every run or never.
+    for ([_]u64{ 1, 2, 3, 4 }) |seed| try markersAnswered(seed);
+}
+
+fn markersAnswered(seed: u64) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
     var slot: Slot = .{ .oldest = std.math.maxInt(u32) - 40 };
     // A model: the markers sent and not answered, oldest first.
