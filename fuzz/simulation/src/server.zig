@@ -50,6 +50,9 @@ pub const Starts = struct {
     /// same in every run of a seed.
     tile_solves: u64 = 0,
     tile_solves_most: u64 = 0,
+    /// Of those, solves for nothing: none of the tile's frames kept, or no block of it changed
+    /// since its frames were.
+    tile_wasted: u64 = 0,
     restarts: u64 = 0,
 
     pub const Timed = struct {
@@ -413,6 +416,7 @@ pub const Server = struct {
             const solved = self.terrain.streaming.deps.lighting.tiles_solved;
             timing.tile_solves += solved;
             timing.tile_solves_most = @max(timing.tile_solves_most, solved);
+            timing.tile_wasted += self.terrain.streaming.deps.lighting.tiles_wasted;
             timing.restarts += 1;
         };
         self.simulation.deinit(self.backing);
