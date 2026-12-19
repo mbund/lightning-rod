@@ -1407,17 +1407,20 @@ pub const Streaming = struct {
         };
         const x = held.at.x * warm_tile;
         const z = held.at.z * warm_tile;
-        // A window still generating holds no current frame, so its prefixes are not read.
-        const generating = try self.deps.lighting.windowGenerating(held.world, x, z);
-        // Made since it was missed, or its frames come from light the tick handed.
-        if ((!generating and try self.deps.lighting.tileCurrent(held.world, x, z, world.dimension)) or self.deps.lighting.handedIn(held.world, x, z)) {
+        // Its frames come from light the tick handed.
+        if (self.deps.lighting.handedIn(held.world, x, z)) {
             self.producing = null;
             return true;
         }
-        const status: lighting.Lighting.TileStatus = if (generating) .generating else (try self.deps.lighting.copyTile(held.world, x, z, world.dimension, held.priority)) orelse return false;
+        const status = (try self.deps.lighting.copyTile(held.world, x, z, world.dimension, held.priority)) orelse return false;
         switch (status) {
             // Its window still loads: the same tile again.
             .pending => return false,
+            // Made since it was missed, or its frames are current again once its window is written.
+            .kept => {
+                self.producing = null;
+                return true;
+            },
             // Generation goes on without it. The read that missed it misses again once it is done.
             // A stalled flood waits while its tile is held, so its tile is tried again until its
             // frames are kept.
@@ -1426,7 +1429,7 @@ pub const Streaming = struct {
                 self.producing = null;
                 return true;
             },
-            .kept, .dirty => unreachable,
+            .dirty => unreachable,
         }
     }
 

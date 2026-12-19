@@ -827,6 +827,9 @@ pub const Lighting = struct {
         // not written yet is written before the window is read. What is generated while it is read
         // is written at the next try.
         try terrain.writeBox(world, .{ x - 1, z - 1 }, .{ x + tile, z + tile });
+        // Written, its blocks may be those its frames were kept for already: a crash rolls back the
+        // blocks written and not the frames made of them, and its replay writes the same blocks again.
+        if (try self.tileCurrent(world, x, z, dimension)) return .kept;
         if (!try self.tiles.prepareInputsMode(terrain, world, x, z, dimension, priority, .window)) return .pending;
         self.held = .{ .tile = .{ .world = world, .x = x, .z = z } };
         return null;
@@ -1927,7 +1930,7 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
     var store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
     defer store.deinit();
     const space = try store.openSpace("chunks");
-    const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 64 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+    const terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 128 }, .{ .metrics = &registry, .storage = space, .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
     const Air = struct {
         fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
             for (batch.requests) |*request| request.result = chunks.uniform(0, request.output);
@@ -1946,10 +1949,12 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
         while (try terrain.generation.processOne(io)) {}
         try terrain.poll();
     } else return error.LightingDidNotSettle;
-    // The terrain thread's steps, the tick between them: the tile's window copied, then the tick
-    // edits a block of it and its checkpoint writes it, so the store is clean again, its revisions
-    // those of a block the copy never saw. The tile is solved: the frames of the four columns with
-    // the edit in their blocks or those around them are dropped, the other twelve kept.
+    // The terrain thread's steps, the tick between them: an edit written as the tile's window is
+    // copied, then the tick edits a block of it and its checkpoint writes it, so the store is clean
+    // again, its revisions those of a block the copy never saw. The tile is solved: the frames of
+    // the four columns with the edit in their blocks or those around them are dropped, the other
+    // twelve kept.
+    try terrain.setBlock(0, .{ .x = 40, .y = 9, .z = 40 }, glowstone);
     try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
     try terrain.setBlock(0, .{ .x = 3, .y = 8, .z = 3 }, glowstone);
     try terrain.checkpoint(space);
@@ -1962,20 +1967,31 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
     try std.testing.expectEqual(@as(u64, 0), service.tiles_wasted);
     // An edit in each corner column reaches the blocks around every column: nothing is kept, and the
     // solve was for nothing.
+    try terrain.setBlock(0, .{ .x = 24, .y = 9, .z = 40 }, glowstone);
     try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
     for ([_][2]i32{ .{ 2, 2 }, .{ 51, 3 }, .{ 3, 51 }, .{ 51, 51 } }) |at| try terrain.setBlock(0, .{ .x = at[0], .y = 8, .z = at[1] }, glowstone);
     try terrain.checkpoint(space);
     try std.testing.expect(try service.solveTile());
     try std.testing.expectEqual(Lighting.TileStatus.dirty, (try service.publishHeld()).?.tile);
     try std.testing.expectEqual(@as(u64, 1), service.tiles_wasted);
-    // Solved after those edits, it is work. Solved again with no edit since, it is waste.
-    for ([_]u64{ 1, 2 }) |wasted| {
-        try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
-        try std.testing.expect(try service.solveTile());
-        try std.testing.expectEqual(Lighting.TileStatus.kept, (try service.publishHeld()).?.tile);
-        try std.testing.expect(try service.tileCurrent(0, 0, 0, dimension));
-        try std.testing.expectEqual(wasted, service.tiles_wasted);
-    }
+    // Solved after those edits, it is work. Copied again with no edit since, it is kept unsolved.
+    try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
+    try std.testing.expect(try service.solveTile());
+    try std.testing.expectEqual(Lighting.TileStatus.kept, (try service.publishHeld()).?.tile);
+    try std.testing.expectEqual(@as(u64, 1), service.tiles_wasted);
+    const solved = service.tiles_solved;
+    try std.testing.expectEqual(@as(?Lighting.TileStatus, .kept), try service.copyTile(0, 0, 0, dimension, .{}));
+    try std.testing.expectEqual(solved, service.tiles_solved);
+    // Its frames kept by another solver while it is held, as when a replay writes blocks a frame
+    // was kept for before a crash, its own solve is for nothing.
+    try terrain.setBlock(0, .{ .x = 24, .y = 8, .z = 24 }, glowstone);
+    try std.testing.expectEqual(null, try service.copyTile(0, 0, 0, dimension, .{}));
+    const other = try Lighting.init(allocator, .{ .chunk_sections = 48 }, .{ .metrics = &registry, .blocks = try test_blocks.vanilla(allocator), .chunks = terrain, .worlds = catalog });
+    try std.testing.expectEqual(Lighting.TileStatus.kept, try other.prepareTile(0, 0, 0, dimension, .{}));
+    try std.testing.expect(try service.solveTile());
+    try std.testing.expectEqual(Lighting.TileStatus.kept, (try service.publishHeld()).?.tile);
+    try std.testing.expectEqual(@as(u64, 2), service.tiles_wasted);
+    try std.testing.expectEqual(@as(u64, 0), other.tiles_wasted);
     const workspace = service.tiles;
     // A frame made from light handed from memory reads the blocks around its column alone.
     try std.testing.expect(try workspace.prepareInputsMode(terrain, 0, 0, 0, dimension, .{}, .around));
