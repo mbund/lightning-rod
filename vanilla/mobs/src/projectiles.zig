@@ -489,7 +489,7 @@ pub const Projectiles = struct {
         projectile.pitch = motion.pitch;
         // Its times, kept as ages, come back as of the tick its rows were written after, or out of
         // turn as of now: nothing ticked it since. Then the still ticks its rows stood for.
-        const still_ticks = try Kept.stillTicks(kept, self.deps.inputs.tick);
+        const still_ticks = try Kept.stillTicks(kept, &self.deps.entities.store_runs, self.deps.inputs.tick);
         if (still_ticks != 0 and (!projectile.in_ground or self.now + 1 != self.deps.inputs.tick)) return error.Corrupt;
         const written = self.now - still_ticks;
         if (projectile.born_at > written or (projectile.landed_at != 0 and projectile.landed_at - 1 > written)) return error.Corrupt;

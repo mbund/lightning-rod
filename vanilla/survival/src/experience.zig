@@ -902,7 +902,7 @@ pub const Experience = struct {
             var orb = try orbOf(found.record);
             const drag = try dragOf(found.record);
             // Its rows stood for the still ticks it lay through since they were written.
-            stillFor(&body, &orb, drag, try Kept.stillTicks(found.record, self.deps.entities.now()));
+            stillFor(&body, &orb, drag, try Kept.stillTicks(found.record, &self.deps.entities.store_runs, self.deps.entities.now()));
             const at = try self.orbs.enter(self.deps.entities, found.id, shape, .{ .body = body, .stored = .{ .orb = orb, .dirty = false, .drag = drag } });
             self.deps.entities.stored(at).* = Kept.said(found.record, column);
         }
@@ -919,7 +919,7 @@ pub const Experience = struct {
         var stood = (try entities.decode(kept.rest[0..entities.identity_bytes], kept.motion[0..entities.durable.Motion.bytes])).body;
         var orb = try orbOf(&kept);
         const drag = try dragOf(&kept);
-        stillFor(&stood, &orb, drag, try Kept.stillTicks(&kept, self.deps.entities.now()));
+        stillFor(&stood, &orb, drag, try Kept.stillTicks(&kept, &self.deps.entities.store_runs, self.deps.entities.now()));
         const expected = record(stood, orb, drag, null);
         const actual = record(body, stored.orb, drag, null);
         if (!std.mem.eql(u8, &expected.motion, &actual.motion) or !std.mem.eql(u8, &expected.rest, &actual.rest))

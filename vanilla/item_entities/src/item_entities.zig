@@ -656,7 +656,7 @@ pub const ItemEntities = struct {
             var metadata = try metadataOf(found.record);
             const stillness = try stillnessOf(found.record);
             // Its rows stood for the still ticks it lay through since they were written.
-            stillFor(&body, &metadata, stillness, try Kept.stillTicks(found.record, self.deps.entities.now()));
+            stillFor(&body, &metadata, stillness, try Kept.stillTicks(found.record, &self.deps.entities.store_runs, self.deps.entities.now()));
             const at = try self.items.enter(self.deps.entities, found.id, shape, .{ .body = body, .item = .{ .metadata = metadata, .dirty = false, .rest = stillness.rest } });
             self.deps.entities.stored(at).* = Kept.said(found.record, column);
             self.changes.insert(at);
@@ -674,7 +674,7 @@ pub const ItemEntities = struct {
         var stood = (try entities.decode(kept.rest[0..entities.identity_bytes], kept.motion[0..entities.durable.Motion.bytes])).body;
         var metadata = try metadataOf(&kept);
         const stillness = try stillnessOf(&kept);
-        stillFor(&stood, &metadata, stillness, try Kept.stillTicks(&kept, self.deps.entities.now()));
+        stillFor(&stood, &metadata, stillness, try Kept.stillTicks(&kept, &self.deps.entities.store_runs, self.deps.entities.now()));
         const expected = record(stood, metadata, stillness, null);
         const actual = record(body, item.metadata, stillness, null);
         if (!std.mem.eql(u8, &expected.motion, &actual.motion) or !std.mem.eql(u8, &expected.rest, &actual.rest))

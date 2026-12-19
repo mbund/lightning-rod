@@ -230,6 +230,8 @@ pub const Entities = struct {
     io: std.Io,
     next_id: Id,
     checkpointed_id: Id,
+    /// Where the store's runs ended, for still rows an earlier run wrote.
+    store_runs: durable.Runs,
     /// The memory every component's records live in, and where each entity's lie.
     pool: Pool,
     directory: Directory,
@@ -410,6 +412,7 @@ pub const Entities = struct {
         if (next_id == 0) return error.Corrupt;
         self.next_id = next_id;
         self.checkpointed_id = next_id;
+        self.store_runs = try .open(records.Table.init(deps.storage, deps.record_workspaces.resources), deps.inputs.tick);
         return self;
     }
 
@@ -421,6 +424,7 @@ pub const Entities = struct {
             .io = io,
             .next_id = 1,
             .checkpointed_id = 1,
+            .store_runs = .none(deps.inputs.tick),
             .pool = try .init(allocator, configuration.memory),
             .directory = undefined,
             .places = undefined,
@@ -646,11 +650,12 @@ pub const Entities = struct {
         self.checkBounds();
     }
 
-    /// The next id, and at a stop every kind hears each of its entities' rows may say less than
-    /// it is: the kinds checkpoint after this, so a still entity's rows are written anchored at
-    /// the stop, and a newer binary takes none of its still ticks. Crash recovery alone takes
-    /// still ticks from an older anchor.
+    /// The next id, this run's open the first time, and at a stop every kind hears each of its
+    /// entities' rows may say less than it is: the kinds checkpoint after this, so a still
+    /// entity's rows are written anchored at the stop, and a newer binary takes none of its still
+    /// ticks. Crash recovery alone takes still ticks from an older anchor, up to the crash.
     pub fn checkpoint(self: *Entities, at: storage.Space, why: Checkpoint) !void {
+        try self.store_runs.keep(records.Table.init(at, self.deps.record_workspaces.resources));
         if (why == .stop) self.places.order.oweAll();
         if (self.next_id == self.checkpointed_id) return;
         var sequence: [8]u8 = undefined;
