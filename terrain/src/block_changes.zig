@@ -318,28 +318,31 @@ const Pending = struct {
 test "changed sections are kept once each, in order, their blocks together, until there is no room" {
     var storage: [Pending.sections_max]Pending.Changed = undefined;
     var pending: Pending = .{ .changed = &storage };
-    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
-    const random = prng.random();
-    // A model: every block marked, by section.
-    var model: [4 * 4 * 4][64]u64 = @splat(@splat(0));
-    for (0..5000) |_| {
-        const x = random.intRangeAtMost(i32, -2, 1);
-        const y = random.intRangeAtMost(i32, -2, 1);
-        const z = random.intRangeAtMost(i32, -2, 1);
-        const cell = random.int(u12);
-        const changed = pending.entry(.{ .world = 0, .x = x, .y = y, .z = z }).?;
-        changed.mask[cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
-        const index: usize = @intCast((x + 2) * 16 + (z + 2) * 4 + (y + 2));
-        model[index][cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
+    // Fixed seeds, so the test fails the same way every run or never.
+    for ([_]u64{ 1, 2, 3, 4 }) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        // A model: every block marked, by section.
+        var model: [4 * 4 * 4][64]u64 = @splat(@splat(0));
+        for (0..5000) |_| {
+            const x = random.intRangeAtMost(i32, -2, 1);
+            const y = random.intRangeAtMost(i32, -2, 1);
+            const z = random.intRangeAtMost(i32, -2, 1);
+            const cell = random.int(u12);
+            const changed = pending.entry(.{ .world = 0, .x = x, .y = y, .z = z }).?;
+            changed.mask[cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
+            const index: usize = @intCast((x + 2) * 16 + (z + 2) * 4 + (y + 2));
+            model[index][cell / 64] |= @as(u64, 1) << @intCast(cell % 64);
+        }
+        const taken = pending.take();
+        try std.testing.expectEqual(@as(usize, 64), taken.len);
+        for (taken, 0..) |changed, index| {
+            if (index > 0) try std.testing.expectEqual(std.math.Order.lt, Pending.order(taken[index - 1].section, changed));
+            const at: usize = @intCast((changed.section.x + 2) * 16 + (changed.section.z + 2) * 4 + (changed.section.y + 2));
+            try std.testing.expectEqualSlices(u64, &model[at], &changed.mask);
+        }
+        try std.testing.expectEqual(@as(usize, 0), pending.take().len);
     }
-    const taken = pending.take();
-    try std.testing.expectEqual(@as(usize, 64), taken.len);
-    for (taken, 0..) |changed, index| {
-        if (index > 0) try std.testing.expectEqual(std.math.Order.lt, Pending.order(taken[index - 1].section, changed));
-        const at: usize = @intCast((changed.section.x + 2) * 16 + (changed.section.z + 2) * 4 + (changed.section.y + 2));
-        try std.testing.expectEqualSlices(u64, &model[at], &changed.mask);
-    }
-    try std.testing.expectEqual(@as(usize, 0), pending.take().len);
     // Full, a section already there is still found, and a new one has no room.
     for (0..Pending.sections_max) |index| _ = pending.entry(.{ .world = 1, .x = @intCast(index), .y = 0, .z = 0 }).?;
     try std.testing.expect(pending.entry(.{ .world = 1, .x = 7, .y = 0, .z = 0 }) != null);
