@@ -166,6 +166,8 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
         var cursor = fixture.blocks.changes.now();
         var listener: Listener = .{ .allocator = allocator, .blocks = fixture.blocks };
         try fixture.blocks.follow(.init(Listener, &listener, Listener.changed));
+        // A reader keeping the sections it read, which must read as the blocks do throughout.
+        var nearest: module.Nearest = .{};
         var unwritten: usize = 0;
         var seen: usize = 0;
         var ran: usize = 0;
@@ -257,6 +259,11 @@ test "blocks in memory are the chunks' as players move and blocks change, and th
                 const position: chunks.Position = .{ .x = random.intRangeAtMost(i32, -80, 95), .y = random.intRangeAtMost(i32, -20, 40), .z = random.intRangeAtMost(i32, -80, 95) };
                 const column: Domains.Change = .{ .column = .{ .world = world, .x = position.x >> 4, .z = position.z >> 4 }, .row = 0 };
                 const found = fixture.blocks.get(world, position);
+                // Around it too, across the edges of its section, as a body reads.
+                for ([_][3]i32{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ -1, 1, 0 }, .{ 0, -1, 1 }, .{ 16, 0, 0 }, .{ 0, 0, -16 } }) |step| {
+                    const near: chunks.Position = .{ .x = position.x + step[0], .y = position.y + step[1], .z = position.z + step[2] };
+                    try testing.expectEqual(fixture.blocks.get(world, near), nearest.get(fixture.blocks, world, near));
+                }
                 const inside = position.y >= -16 and position.y < 32;
                 try testing.expectEqual(found != null, fixture.blocks.holds(column.column) and inside);
                 if (found) |state| {

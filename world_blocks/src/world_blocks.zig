@@ -72,31 +72,50 @@ pub const Follower = struct {
 /// A section in memory.
 pub const Place = struct { row: u32, section: u8 };
 
-/// A section of the blocks in memory a reader read, found once for every read in it after: kept
-/// while no section anywhere comes, goes or is set, which the blocks' stamp counts.
+/// The sections of the blocks in memory a reader read last, each found once for every read in it
+/// after: kept while no section anywhere comes, goes or is set, which the blocks' stamp counts.
+/// One a parity of the section's coordinates, so the up to eight sections a box no wider than one
+/// keeps them all: a scan of the cells around a body crossing a section's edge finds each once.
 pub const Nearest = struct {
     loaded: ?*const WorldBlocks = null,
     world: u32 = 0,
-    /// The section's coordinates.
-    at: [3]i32 = .{ 0, 0, 0 },
-    view: View = undefined,
+    /// The blocks' stamp as these sections were found.
+    stamp: u64 = 0,
+    /// By the low bit of each coordinate of the section, x | y << 1 | z << 2.
+    sections: [8]Kept = @splat(.{}),
 
-    /// A block of the section kept, if it lies there and nothing changed since: none otherwise.
+    const Kept = struct {
+        /// The section's coordinates.
+        at: [3]i32 = .{ 0, 0, 0 },
+        view: ?View = null,
+    };
+
+    fn slotOf(at: [3]i32) usize {
+        return @intCast((at[0] & 1) | (at[1] & 1) << 1 | (at[2] & 1) << 2);
+    }
+
+    /// A block of a section kept, if it lies there and nothing changed since: none otherwise.
     pub inline fn held(self: *const Nearest, loaded: *const WorldBlocks, world: u32, position: chunks.Position) ?u16 {
-        if (self.loaded != loaded or self.world != world) return null;
-        if (self.at[0] != position.x >> 4 or self.at[1] != position.y >> 4 or self.at[2] != position.z >> 4) return null;
-        if (self.view.stamp != loaded.sections.stamp) return null;
-        return self.view.get(chunks.localIndex(position));
+        if (self.loaded != loaded or self.world != world or self.stamp != loaded.sections.stamp) return null;
+        const at: [3]i32 = .{ position.x >> 4, position.y >> 4, position.z >> 4 };
+        const kept = &self.sections[slotOf(at)];
+        const view = kept.view orelse return null;
+        if (kept.at[0] != at[0] or kept.at[1] != at[1] or kept.at[2] != at[2]) return null;
+        return view.get(chunks.localIndex(position));
     }
 
     /// A block, its section kept for the reads after: none where nothing is in memory, which is
     /// never kept.
     pub fn get(self: *Nearest, loaded: *const WorldBlocks, world: u32, position: chunks.Position) ?u16 {
         if (self.held(loaded, world, position)) |state| return state;
+        if (self.loaded != loaded or self.world != world or self.stamp != loaded.sections.stamp) {
+            self.* = .{ .loaded = loaded, .world = world, .stamp = loaded.sections.stamp };
+        }
         const at: [3]i32 = .{ position.x >> 4, position.y >> 4, position.z >> 4 };
         const place = loaded.place(world, at[0], at[1], at[2]) orelse return null;
-        self.* = .{ .loaded = loaded, .world = world, .at = at, .view = loaded.view(place) };
-        return self.view.get(chunks.localIndex(position));
+        const view = loaded.view(place);
+        self.sections[slotOf(at)] = .{ .at = at, .view = view };
+        return view.get(chunks.localIndex(position));
     }
 };
 
