@@ -119,7 +119,12 @@ final class OcclusionMountainFixture extends Fixture {
         game.player.setDeltaMovement(Vec3.ZERO);
         game.player.setYRot((float) Math.toDegrees(Math.atan2(game.player.getX(), -game.player.getZ())));
         game.player.setXRot(-10);
-        if (!step) return;
+        if (!step) {
+            // A tick held still spends none of the timeout, which counts steps as it did when
+            // every tick took one, however few frames the client renders.
+            r.timeoutTicks++;
+            return;
+        }
         if (flightTick == FLIGHT_TICKS) finished = System.nanoTime();
         if (flightTick == FLIGHT_TICKS / 4) client.snapshot("north_side");
         if (flightTick == FLIGHT_TICKS / 2) client.snapshot("backside");
