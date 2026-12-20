@@ -585,6 +585,9 @@ const Records = struct {
         var id = first;
         var key_bytes: [reads_max][key_max]u8 = undefined;
         var rounds: usize = 0;
+        // A batch retried after its buffers were too small has room: drawn small again, it could
+        // fail for good, as it does once fuzzer bytes run out and every chance comes up.
+        var retried = false;
         while (true) : (rounds += 1) {
             if (rounds > 3 * table_keys + 8) return error.ScanDidNotEnd;
             var result: records.ScanResult = undefined;
@@ -594,12 +597,14 @@ const Records = struct {
                 for (&names, &key_bytes) |*name, *bytes| name.* = .{ .key = bytes };
                 result = try self.table.scanKeys(&cursor, names[0..batch]);
             } else {
-                const small = source.chance(10);
+                const small = !retried and source.chance(10);
+                retried = false;
                 for (&entries, &key_bytes, 0..) |*entry, *bytes, index| entry.* = .{ .key = bytes, .value = self.buffer(index)[0 .. if (small) 64 else value_max] };
                 const kept = cursor.after_len;
                 result = self.table.scan(&cursor, entries[0..batch]) catch |err| switch (err) {
                     error.BufferTooSmall => {
                         if (!small or cursor.after_len != kept) return error.ScanDiffers;
+                        retried = true;
                         continue;
                     },
                     else => return err,
@@ -939,4 +944,25 @@ test "records hold what each commit held through the cache, exhaustion and power
 pub fn fuzz(environment: model.Environment, bytes: []const u8) !void {
     var state: Records = undefined;
     try model.fuzz(state.driven(), environment, bytes);
+}
+
+test "a scan whose operations run out while it retries a batch too small still ends" {
+    // A fuzzer's input that ran out in the middle of a scan of one key a batch: every byte drawn
+    // after it is zero, so every batch was drawn too small for a long value.
+    const hex =
+        "3f6e90736ddff77ba343b9c090f06c840d59e6a43de26b2bc3446872b7af9b9cb32627ad7d2cf8ae8837fb2e9d205e2115adf64ba1ec2a770f95256f8d65b8ec" ++
+        "a1cd2557779818e2b668ce6e5167f11fdd271469c91907ae416e598eb0e48d46e7b062cdfb103983390f77075e64655630880c40f27ff53a7509f5352a0b9a99" ++
+        "12e2980d25338cb6e82ecba085ff5b2c36629e93dd965069499a835df212af34ab3db1840e583978cace407d6441ec06c2eb870890e31410c2807e33790bbc25" ++
+        "b48fa11682737febabba03a4764342bd94bc152f1f7bd57fe56fe5f63189a418870a7a8e09a2fd70483691cbe58eb3970fc4eb3554bd877c042e761a34c75348" ++
+        "1dc52d034a0e335135aaefc5c71cc4a5af6f7386ae9d127ccb8b9086eb0e95767928af3d055f880f588042aa8f2e7950a1471285ba78e76a4842dce5e1fc0393" ++
+        "a267c87954a2f4d7bd102c101cbcc950814ca75a0f4fbb4725b3fd411cc02ffebc3f24b6916c396edbfe0f99a593012c22903a19f5d82363ce1f1d8f93c20f26" ++
+        "ab293823063c6b42870d3a944902be3ca83bb8e727f4c981b5c893aee2df513ef9abd23b31b1262584d5987c23412064555d7dd4ae8f1dc4acbb7004effd14da" ++
+        "2d7ec214f4166e26330e1e05205bc501e72bb59d4a7d0f3608f3d5b09ba62dc4ce41e7292a67767e36f27206c6a394213077501bf186b58e91b3c1aab87bab7a";
+    var bytes: [hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, hex);
+    const seed = std.hash.Wyhash.hash(0, &bytes);
+    const faults = model.faultsOf(seed, bytes.len + 1);
+    var deterministic: storage.system.DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed, .faults = faults });
+    defer deterministic.deinit();
+    try fuzz(.{ .io = deterministic.io(), .disk = deterministic.disk, .faults = faults, .path = "records/world" }, &bytes);
 }
