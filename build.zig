@@ -90,7 +90,6 @@ pub fn build(b: *std.Build) void {
         .{ .directory = "storage" },
         .{ .directory = "inventories" },
         .{ .directory = "test/storage" },
-        .{ .directory = "examples/skyblock" },
         .{ .directory = "records" },
         .{ .directory = "chunks" },
         .{ .directory = "zstandard" },

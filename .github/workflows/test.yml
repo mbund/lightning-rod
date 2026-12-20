@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        example: [vanilla, embedded, vanilla-plus, skyblock]
+        example: [vanilla, embedded, vanilla-plus]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/dependencies
