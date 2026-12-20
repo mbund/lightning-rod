@@ -513,6 +513,8 @@ const Driven = struct {
     model: Model,
     overdue: usize,
     limited: usize,
+    /// A row's pending ticks, as a save holds them.
+    saved: [512]Pending = undefined,
 
     fn driven(self: *Driven) system.model.Model {
         return .{ .name = "ticks", .context = self, .begin = begin, .step = step, .check = check, .end = end };
@@ -556,8 +558,8 @@ const Driven = struct {
             },
             2 => if (model.live[row]) {
                 // Saved, gone from memory and back, with what stood still meanwhile moved on.
-                var saved: [512]Pending = undefined;
-                const count = queue.pending(row, &saved);
+                const saved = &self.saved;
+                const count = queue.pending(row, saved);
                 try testing.expectEqual(model.containers[0][row].items.len + model.containers[1][row].items.len, count);
                 queue.close(row);
                 const moved = source.below(30);

@@ -32,8 +32,9 @@ pub fn main(init: std.process.Init) !void {
         explorers[count] = own;
         count += 1;
     }
-    var output_buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writer(init.io, &output_buffer);
+    const output_buffer = try std.heap.page_allocator.alloc(u8, 4096);
+    defer std.heap.page_allocator.free(output_buffer);
+    var output = std.Io.File.stdout().writer(init.io, output_buffer);
     defer output.interface.flush() catch {};
     if (!try fuzz.run(std.heap.page_allocator, init.io, options, explorers[0..count], &output.interface)) return error.RunsPart;
 }

@@ -75,6 +75,8 @@ pub const Tape = struct {
     /// ticks of them a replay has taken.
     inputs: std.ArrayList([]u8) = .empty,
     replayed: usize = 0,
+    /// What the keeper audited of the tables, as `keepRows` asks it.
+    audits: [256]Keeper.Audit = undefined,
     /// The ticks before the explorers began, once the run learned them.
     warm: ?usize = null,
     /// The ticks a crash is tried after.
@@ -144,11 +146,10 @@ pub const Tape = struct {
     /// Every table's rows as the tick's commit left them, the keeper stepped until it took it.
     pub fn keepRows(self: *Tape, keeper: *Keeper, tick: u64) !void {
         assert(self.rows.items.len + 1 == tick);
-        var audits: [256]Keeper.Audit = undefined;
-        var found = keeper.audited(&audits);
+        var found = keeper.audited(&self.audits);
         while (found.tick < tick) {
             if (!keeper.step(std.math.maxInt(usize))) return keeper.failure orelse error.KeeperStalled;
-            found = keeper.audited(&audits);
+            found = keeper.audited(&self.audits);
         }
         assert(found.tick == tick);
         const hashes = try self.allocator.alloc(?u64, found.tables.len);
@@ -160,8 +161,7 @@ pub const Tape = struct {
     /// may have come after its commit.
     pub fn keepRowsIfCommitted(self: *Tape, keeper: *Keeper, tick: u64) !void {
         if (self.rows.items.len + 1 != tick) return;
-        var audits: [256]Keeper.Audit = undefined;
-        if (keeper.audited(&audits).tick < tick) return;
+        if (keeper.audited(&self.audits).tick < tick) return;
         try self.keepRows(keeper, tick);
     }
 

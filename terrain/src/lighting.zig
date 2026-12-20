@@ -539,6 +539,8 @@ pub const Lighting = struct {
     delivery_metadata_ready: bool = false,
     delivery_active: bool = false,
     delivery_sections: [maximum_sections]Section = undefined,
+    /// A section of light solved again, for `memoryExact` to compare with the one in memory.
+    exact_section: [2048]u8 = undefined,
     /// Hidden blocks are replaced before terrain reaches clients.
     hull: *Hull,
     stored_hits: metrics.Counter,
@@ -1195,12 +1197,12 @@ pub const Lighting = struct {
         if (!solved or !tiles.copiesCurrent()) {
             if (!try tiles.prepare(self.deps.chunks, world, x, z, dimension, 0)) return null;
         }
-        var truth: [2048]u8 = undefined;
+        const truth = &self.exact_section;
         for ([_]lighting.Layer{ .block, .sky }, 0..) |layer, index| for (0..dimension.sectionCount() + 2) |section| {
-            self.tiles.engine.packSection(layer, self.tiles.targetSection(section), &truth);
+            self.tiles.engine.packSection(layer, self.tiles.targetSection(section), truth);
             const same = switch (held.light[index][section]) {
-                .dense => |levels| std.mem.eql(u8, &truth, levels),
-                .uniform => |value| std.mem.allEqual(u8, &truth, @as(u8, value) * 17),
+                .dense => |levels| std.mem.eql(u8, truth, levels),
+                .uniform => |value| std.mem.allEqual(u8, truth, @as(u8, value) * 17),
             };
             if (!same) return false;
         };

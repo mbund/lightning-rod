@@ -2,14 +2,19 @@ const std = @import("std");
 const model = @import("storage_model");
 const environment = @import("environment.zig");
 
-fn fuzz(_: void, smith: *std.testing.Smith) !void {
-    var input: [512]u8 = undefined;
-    smith.bytesWithHash(&input, 1);
-    var state = try environment.Environment.init(std.hash.Wyhash.hash(0, &input), input.len + 1);
+/// The input each run draws, kept here rather than on the stack, where release builds fill it on
+/// every run.
+const Context = struct { input: [512]u8 = undefined };
+
+fn fuzz(context: *Context, smith: *std.testing.Smith) !void {
+    const input = &context.input;
+    smith.bytesWithHash(input, 1);
+    var state = try environment.Environment.init(std.hash.Wyhash.hash(0, input), input.len + 1);
     defer state.deinit();
-    try model.fuzz(state.model("storage"), &input);
+    try model.fuzz(state.model("storage"), input);
 }
 
 test "fuzz the storage model" {
-    try std.testing.fuzz({}, fuzz, .{ .corpus = &.{ &.{ 0, 0, 5, 4, 0, 7, 7, 63, 255, 6, 0, 0, 5, 0, 0, 2, 0, 0, 4, 0, 3, 5, 0, 0, 6, 0, 0 }, &@as([64]u8, @splat(200)) } });
+    var context: Context = .{};
+    try std.testing.fuzz(&context, fuzz, .{ .corpus = &.{ &.{ 0, 0, 5, 4, 0, 7, 7, 63, 255, 6, 0, 0, 5, 0, 0, 2, 0, 0, 4, 0, 3, 5, 0, 0, 6, 0, 0 }, &@as([64]u8, @splat(200)) } });
 }

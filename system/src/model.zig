@@ -171,10 +171,10 @@ pub fn faultsOf(seed: u64, steps: u64) DiskFaults {
 }
 
 fn report(name: []const u8, seed: u64, faults: *const DiskFaults) void {
-    var buffer: [256]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    faults.print(&writer) catch {};
-    std.debug.print("model {s}: seed {d} failed, LR_SEED={d} runs it alone, its{s}\n", .{ name, seed, seed, writer.buffered() });
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    faults.print(&writer.writer) catch {};
+    std.debug.print("model {s}: seed {d} failed, LR_SEED={d} runs it alone, its{s}\n", .{ name, seed, seed, writer.written() });
 }
 
 /// The unit test: seeds 0 to `options.seeds`, or the one in LR_SEED. Fails unless every outcome of
@@ -189,8 +189,9 @@ pub fn seeds(model: Model, options: Options) !void {
         errdefer report(model.name, seed, &faults);
         var deterministic: DeterministicIo = try .init(std.testing.allocator, .{ .seed = seed, .bounds = options.bounds, .faults = faults });
         defer deterministic.deinit();
-        var path: [256]u8 = undefined;
-        const environment: Environment = .{ .io = deterministic.io(), .disk = deterministic.disk, .faults = faults, .path = try std.fmt.bufPrint(&path, "model/{s}", .{model.name}) };
+        const path = try std.fmt.allocPrint(std.testing.allocator, "model/{s}", .{model.name});
+        defer std.testing.allocator.free(path);
+        const environment: Environment = .{ .io = deterministic.io(), .disk = deterministic.disk, .faults = faults, .path = path };
         var source: Source = .seeded(seed);
         const seen = try run(model, environment, &source, options.steps);
         for (std.enums.values(Outcome)) |outcome| counts.getPtr(outcome).* += seen.get(outcome);

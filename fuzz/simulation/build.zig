@@ -134,7 +134,7 @@ fn suite(b: *std.Build) void {
         if (entry.kind != .file or !std.mem.eql(u8, entry.basename, "fuzzer.zon")) continue;
         found.append(b.allocator, b.pathJoin(&.{ root, std.fs.path.dirname(entry.path) orelse "." })) catch @panic("OOM");
     }
-    std.mem.sort([]const u8, found.items, {}, struct {
+    std.sort.pdq([]const u8, found.items, {}, struct {
         fn less(_: void, a: []const u8, c: []const u8) bool {
             return std.mem.lessThan(u8, a, c);
         }

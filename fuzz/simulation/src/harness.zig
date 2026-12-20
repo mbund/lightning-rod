@@ -689,11 +689,12 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
     defer second.deinit();
     var after: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after.deinit();
-    var label_buffer: [128]u8 = undefined;
-    var label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
+    const label = try std.fmt.allocPrint(allocator, "a fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
+    defer allocator.free(label);
     if (!try recordAfter(allocator, check, explorers, &first, straight, crash, away, &after, after_seed, label, writer)) return false;
-    label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
-    if (!try replayAfter(allocator, check, explorers, &second, straight, crash, away, &after, after_seed, label, writer)) return false;
+    const second_label = try std.fmt.allocPrint(allocator, "the second fresh start after a crash after tick {d} ({t})", .{ crash.tick, crash.why });
+    defer allocator.free(second_label);
+    if (!try replayAfter(allocator, check, explorers, &second, straight, crash, away, &after, after_seed, second_label, writer)) return false;
     const stop = stopped orelse return true;
     stopped = null;
     // A stop after the same tick anchors what lies still at it, as the crash replays its still
@@ -705,10 +706,12 @@ fn fuzzCrash(allocator: std.mem.Allocator, check: *const Check, explorers: []con
     defer fourth.deinit();
     var after_stop: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer after_stop.deinit();
-    label = try std.fmt.bufPrint(&label_buffer, "a fresh start after a stop after tick {d}", .{crash.tick});
-    if (!try recordAfter(allocator, check, explorers, &third, straight, crash, away, &after_stop, after_seed, label, writer)) return false;
-    label = try std.fmt.bufPrint(&label_buffer, "the second fresh start after a stop after tick {d}", .{crash.tick});
-    return replayAfter(allocator, check, explorers, &fourth, straight, crash, away, &after_stop, after_seed, label, writer);
+    const stop_label = try std.fmt.allocPrint(allocator, "a fresh start after a stop after tick {d}", .{crash.tick});
+    defer allocator.free(stop_label);
+    if (!try recordAfter(allocator, check, explorers, &third, straight, crash, away, &after_stop, after_seed, stop_label, writer)) return false;
+    const second_stop_label = try std.fmt.allocPrint(allocator, "the second fresh start after a stop after tick {d}", .{crash.tick});
+    defer allocator.free(second_stop_label);
+    return replayAfter(allocator, check, explorers, &fourth, straight, crash, away, &after_stop, after_seed, second_stop_label, writer);
 }
 
 /// A fresh start after a crash or a stop, its ground held to the straight run's as it starts, no
@@ -831,9 +834,14 @@ fn recovered(allocator: std.mem.Allocator, deterministic: *DeterministicIo, chec
 /// go by terrain's timing.
 fn blocksHash(bytes: []const u8) !u64 {
     const section = try chunks_module.encoding.Packed.init(bytes);
-    var states: [4096]u16 = undefined;
-    for (&states, 0..) |*state, index| state.* = section.get(@intCast(index));
-    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(&states));
+    var hasher: std.hash.Wyhash = .init(0);
+    var states: [64]u16 = undefined;
+    var index: u16 = 0;
+    while (index < 4096) : (index += states.len) {
+        for (&states, index..) |*state, at| state.* = section.get(@intCast(at));
+        hasher.update(std.mem.sliceAsBytes(&states));
+    }
+    return hasher.final();
 }
 
 /// The fuzz ground as the chunk store holds it, after a tick's commit or before the first tick.

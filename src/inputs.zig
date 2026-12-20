@@ -329,18 +329,14 @@ test "a recorded tick replays to the same arrivals" {
     @memcpy(inputs.session[0..3], "abc");
     inputs.session_len = 3;
     try inputs.finish();
-    var first: [256]u8 = undefined;
-    @memcpy(first[0..inputs.record().len], inputs.record());
-    const first_len = inputs.record().len;
+    const first = try fixed.allocator().dupe(u8, inputs.record());
     // The release frees as the next tick begins, and is in its record.
     inputs.begin(2, 1050);
     try std.testing.expectEqual(@as(usize, 1), freed.count);
     try inputs.finish();
-    var second: [256]u8 = undefined;
-    @memcpy(second[0..inputs.record().len], inputs.record());
-    const second_len = inputs.record().len;
+    const second = try fixed.allocator().dupe(u8, inputs.record());
 
-    try inputs.load(first[0..first_len]);
+    try inputs.load(first);
     try std.testing.expectEqual(@as(i64, 1000), inputs.wall);
     try std.testing.expectEqualStrings("abc", inputs.session[0..inputs.session_len]);
     const taken = inputs.take(.blocks).?;
@@ -350,7 +346,7 @@ test "a recorded tick replays to the same arrivals" {
     // A release in a replay frees only from the record.
     inputs.released(6);
     try inputs.finish();
-    try inputs.load(second[0..second_len]);
+    try inputs.load(second);
     try std.testing.expectEqual(@as(usize, 2), freed.count);
     try std.testing.expectEqual(@as(u32, 5), freed.slots[1]);
     // A replay that leaves what its record names fails.

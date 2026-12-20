@@ -1560,8 +1560,9 @@ test "torn and alternating crashes keep sectors of what was written since the sy
             const after = testIo(survivor, &survivor_vtable);
             const opened = try Dir.cwd().openFile(after, "f", .{});
             defer opened.close(after);
-            var bytes: [2048]u8 = undefined;
-            try testing.expectEqual(bytes.len, try opened.readPositionalAll(after, &bytes, 0));
+            const bytes = try testing.allocator.alloc(u8, 2048);
+            defer testing.allocator.free(bytes);
+            try testing.expectEqual(bytes.len, try opened.readPositionalAll(after, bytes, 0));
             for (expected, 0..) |value, sector| try testing.expectEqual(value, bytes[sector * 512 + 1]);
         }
     };
@@ -1596,8 +1597,9 @@ test "a torn crash of a truncation keeps the durable bytes of every sector it do
     const after = testIo(torn, &torn_vtable);
     const opened = try Dir.cwd().openFile(after, "f", .{});
     defer opened.close(after);
-    var bytes: [2048]u8 = undefined;
-    try testing.expectEqual(bytes.len, try opened.readPositionalAll(after, &bytes, 0));
+    const bytes = try testing.allocator.alloc(u8, 2048);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(bytes.len, try opened.readPositionalAll(after, bytes, 0));
     // The file's node is 1: its odd sectors are kept, torn, the first half of each written. their first halves cut to zeros. The
     // even sectors are not kept and hold what was durable.
     for (0..4) |sector| {
