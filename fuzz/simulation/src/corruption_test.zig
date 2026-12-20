@@ -20,7 +20,7 @@ const files_max = 8;
 
 /// The crash fuzzer's server, one thread, the keeper stepped after each tick.
 fn setup(damage: ?*storage.Damage) server.Setup {
-    return .{ .view_distance = 8, .simulation_distance = 7, .stream = true, .uring = false, .stepped = true, .damage = damage };
+    return .{ .view_distance = 8, .simulation_distance = 7, .stream = true, .stepped = true, .damage = damage };
 }
 
 fn tick(running: *Server, counters: *[3]u64, index: usize) !void {

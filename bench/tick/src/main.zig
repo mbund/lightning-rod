@@ -155,8 +155,6 @@ const Options = struct {
     /// Print a digest of every projectile and the packets so far after each measured tick, for
     /// runs to be compared line by line.
     digest: bool = false,
-    /// Storage through io_uring, as servers run, rather than buffered reads.
-    uring: bool = false,
     /// Block edits each measured tick through the world's blocks, as gameplay makes them: stone one
     /// tick, air the next, so every edit changes something.
     block_edits: usize = 0,
@@ -1420,8 +1418,6 @@ pub fn main(init: std.process.Init) !void {
             options.mob_edits = try std.fmt.parseInt(u32, argument[12..], 10);
         } else if (std.mem.eql(u8, argument, "--digest")) {
             options.digest = true;
-        } else if (std.mem.eql(u8, argument, "--uring")) {
-            options.uring = true;
         } else if (std.mem.startsWith(u8, argument, "--block-edits=")) {
             options.block_edits = try std.fmt.parseInt(usize, argument[14..], 10);
         } else if (std.mem.startsWith(u8, argument, "--edit-layout=")) {
@@ -1498,11 +1494,10 @@ pub fn main(init: std.process.Init) !void {
 /// What of the options the server reads.
 fn setupOf(options: Options) server_module.Setup {
     var setup: server_module.Setup = .{};
-    inline for (@typeInfo(server_module.Setup).@"struct".field_names) |name| {
-        // One thread, small budgets, room for two players and the damage report are the
-        // fuzzer's: the bench runs a server's.
-        if (comptime std.mem.eql(u8, name, "stepped") or std.mem.eql(u8, name, "budgets") or std.mem.eql(u8, name, "slots") or std.mem.eql(u8, name, "damage")) continue;
-        @field(setup, name) = @field(options, name);
+    // What only the fuzzer sets (one thread, small budgets, its disk, its damage report) keeps
+    // the server's defaults: the bench passes on only the options it has itself.
+    inline for (@typeInfo(Options).@"struct".field_names) |name| {
+        if (comptime @hasField(server_module.Setup, name)) @field(setup, name) = @field(options, name);
     }
     return setup;
 }

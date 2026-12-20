@@ -8,7 +8,7 @@ const server = fuzz.server;
 const Tape = fuzz.tape.Tape;
 const DeterministicIo = @import("lightning_rod").storage.system.DeterministicIo;
 
-const setup: server.Setup = .{ .view_distance = 4, .simulation_distance = 3, .stream = true, .uring = false, .stepped = true };
+const setup: server.Setup = .{ .view_distance = 4, .simulation_distance = 3, .stream = true, .stepped = true };
 const path = "stepper/world";
 const ticks = 60;
 

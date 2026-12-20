@@ -13,7 +13,7 @@ const ItemEntities = vanilla.ItemEntities;
 const count = 6;
 /// The crash fuzzer's view, one thread, the keeper stepped after each tick, the store
 /// on the simulated disk.
-const setup: server.Setup = .{ .view_distance = 8, .simulation_distance = 7, .stream = true, .uring = false, .stepped = true };
+const setup: server.Setup = .{ .view_distance = 8, .simulation_distance = 7, .stream = true, .stepped = true };
 const path = "stop/world";
 
 /// The blocks the simulation waits on brought in, as the terrain thread would, a tick and a pass of

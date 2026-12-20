@@ -138,10 +138,9 @@ pub const Setup = struct {
     /// The keeper holds each row handed over to what its table stores.
     audit: bool = false,
     digest: bool = false,
-    /// Storage through io_uring, as servers run, rather than buffered reads.
-    uring: bool = false,
-    /// One thread, as a simulated disk needs: the keeper and maintenance stepped by the caller
-    /// between ticks, and terrain and its generation too, on the tick's thread.
+    /// One thread and buffered reads, as a simulated disk needs: the keeper and maintenance stepped
+    /// by the caller between ticks, and terrain and its generation too, on the tick's thread.
+    /// Otherwise storage runs through io_uring, as servers run.
     stepped: bool = false,
     /// The store's budgets in place of its own: small, a short run commits its pages and replaces
     /// its WAL many times.
@@ -220,7 +219,7 @@ pub const Server = struct {
         const backing = self.memory.allocator("tick-bench");
         self.backing = backing;
         self.store_metrics = try .init(backing, io, .{ .capacity = 64 });
-        var store_options: lightning_rod.storage.Store.Options = .{ .path = path, .io_mode = if (options.uring) .uring else .standard, .metrics = &self.store_metrics, .damage = self.damage };
+        var store_options: lightning_rod.storage.Store.Options = .{ .path = path, .io_mode = if (options.stepped) .standard else .uring, .metrics = &self.store_metrics, .damage = self.damage };
         if (options.budgets) |budgets| {
             store_options.maximum_wal_pages = budgets.maximum_wal_pages;
             store_options.checkpoint_bytes = budgets.checkpoint_bytes;
