@@ -77,6 +77,8 @@ pub const Shape = struct {
 /// Columns on their way at once, each with room for its light at its densest.
 pub const in_flight = 16;
 const capacity = 2 * sections_max;
+/// Pages the light of one column takes at its densest, in the pool its dense sections are kept in.
+const column_pages = (capacity + Pages.page_bytes / section_bytes - 1) / (Pages.page_bytes / section_bytes);
 /// Edits of one column patched together.
 const patch_edits = 1024;
 
@@ -538,10 +540,11 @@ pub const MemoryLight = struct {
         return self.stamps;
     }
 
-    /// Memory kept for what patches make dense, as the blocks keep theirs.
+    /// Memory kept for what patches make dense, as the blocks keep theirs, and for the light of
+    /// every column on its way and one more at its densest.
     fn room(self: *const MemoryLight) bool {
         const pool = &self.blocks.pool;
-        return pool.freeCount() > @min(pool.pageCount() / 4, @max(8, pool.pageCount() / 32)) + 2 * in_flight;
+        return pool.freeCount() > @min(pool.pageCount() / 4, @max(8, pool.pageCount() / 32)) + (self.asked_count + 1) * column_pages;
     }
 
     /// Asks for the light of columns that have none, as many as may be on their way.
