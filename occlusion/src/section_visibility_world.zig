@@ -436,6 +436,27 @@ test "visibility snapshot completes while unrelated columns compete for the shar
     try std.testing.expectEqual(@as(u64, 1), world.completed);
 }
 
+test "a view that moves asks only for columns the world does not know in full" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var world = try World.init(arena.allocator(), .{ .columns = 64, .views = 1, .radius = 2, .summary_columns = 64 });
+    // Every column the view reaches from either place is known, those it never reached from the
+    // first too: the second asks for none of them.
+    for (0..7) |z| for (0..7) |x| world.learnSection(.{ .world = 0, .x = @as(i32, @intCast(x)) - 3, .z = @as(i32, @intCast(z)) - 3, .minimum = 0 }, 1, 0, .{ .uniform = 0 });
+    var source_storage: Source = undefined;
+    for ([_]i32{ 8, 24 }) |x| {
+        const source = world.source(0, 0, 1, .{ x, 8, 8 }, &source_storage) orelse return error.TestUnexpectedResult;
+        world.begin(0, source, 0, 1, 2);
+        var rounds: usize = 0;
+        while (!world.ready(0)) : (rounds += 1) {
+            try std.testing.expect(rounds < 64);
+            const result = world.advance();
+            for (result.requests) |at| try std.testing.expect(world.knownTopology(.{ .world = at.world, .x = at.x, .z = at.z, .minimum = at.minimum }, 1) != 1);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 2), world.completed);
+}
+
 test "mixed topology eviction preserves exact disclosure and invalidates edits to evicted geometry" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1626,10 +1647,17 @@ pub const World = struct {
             self.finish();
             return .{ .requests = &.{}, .progressed = true };
         }
+        const all: u32 = @truncate((@as(u64, 1) << @intCast(key.count)) - 1);
         var frontier = self.frontier.iterator(.{});
         while (frontier.next()) |at| {
             self.frontier.unset(at);
             const position = self.query.grid.position(at * key.count);
+            // What the world knows in full, another view's flood having learned it, is no request.
+            if (self.cachedTopology(index, .{ .world = key.section.world, .x = position[0], .z = position[2], .minimum = key.minimum }, key.count)) |flags| {
+                flags.supply(&self.query, at);
+                self.section_resolutions += @popCount(flags.known);
+                if (self.query.known[at] == all) continue;
+            }
             self.missing[self.missing_count] = .{ .world = key.section.world, .x = position[0], .z = position[2], .minimum = key.minimum, .count = @intCast(key.count) };
             self.missing_count += 1;
             if (self.missing_count == self.missing.len) break;
