@@ -56,6 +56,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/dependencies
+        with:
+          registries: 'true'
       - name: A few seeds of every package's fuzzer, crashing and recovering
         working-directory: fuzz/simulation
         run: bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build fuzzers -Dsuite-seeds=1-2 -Dsuite-mode=crash -Dsuite-ticks=100 -Dsuite-optimize=ReleaseSafe

@@ -342,7 +342,7 @@ jobs:
     needs: [prepare-zig, prepare-jdk, prepare-clients, registries]
     uses: ./.github/workflows/test.yml
   fuzz:
-    needs: prepare-zig
+    needs: [prepare-zig, registries]
     uses: ./.github/workflows/fuzz.yml
   benchmarks:
     needs: [prepare-zig, prepare-jdk, prepare-clients, registries]
