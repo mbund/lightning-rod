@@ -169,8 +169,9 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
 
         pub fn deinit(self: *Self) void {
             if (self.exporter) |*value| value.deinit(self.export_allocator, self.io, &self.simulation.metrics) catch |err| std.debug.panic("metrics shutdown: {t}", .{err});
-            if (self.damaged()) {
-                // Nothing more is written over a damaged file: the store keeps its last commit.
+            if (self.damaged() or self.simulation.state == .failed) {
+                // Nothing more is written over a damaged file, nor after a failed tick, whose rows
+                // the keeper may hold uncommitted: the store keeps its last commit.
                 if (self.simulation.state != .closed) self.simulation.abandon(timing.shutdownDeadline(self.io)) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
                 if (self.keeper) |keeper| keeper.abandon();
             } else {
