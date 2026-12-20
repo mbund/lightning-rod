@@ -284,8 +284,8 @@ pub const ColumnData = struct {
     gone_revision: u64 = 0,
     /// The kinds of its runs folded, as `Kinds.fold`.
     folded: u64 = 0,
-    /// The space's columns made when this one was: a column made again at the same index is told
-    /// apart.
+    /// The space's columns made when this one was, and 0, which none was made at, once it is let
+    /// go: an index kept elsewhere is told apart from a column made again there, or from none.
     made: u64 = 0,
     /// Emptied this tick, and let go at its end unless filled again.
     emptied: bool = false,
@@ -728,6 +728,8 @@ pub const Space = struct {
             self.last_key = std.math.maxInt(u128);
             self.last_index = none;
         }
+        // A released build leaves the bytes of what is let go, which still name when it was made.
+        held.made = 0;
         self.columns.remove(index);
     }
 
