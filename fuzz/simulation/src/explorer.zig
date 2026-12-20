@@ -11,6 +11,7 @@ const game_data = @import("game_data");
 const vanilla = @import("vanilla");
 const server = @import("server.zig");
 const Tape = @import("tape.zig").Tape;
+const assert = std.debug.assert;
 
 pub const Simulation = server.Simulation;
 pub const Protocol = server.Protocol;
@@ -49,6 +50,9 @@ pub const reach = 32;
 
 /// A fuzz player: the first is always here, the second comes and goes.
 pub const Player = struct {
+    /// A tick's packets at the most: a teleport confirmed, the registry explorer's four (a stack
+    /// taken and held, an entity used and the arm swung), a package explorer's ten (the players'
+    /// inventory filled), and the place, last.
     pub const packets_max = 16;
     pub const packet_bytes = 512;
 
@@ -63,7 +67,7 @@ pub const Player = struct {
     packets: [packets_max][]const u8 = undefined,
     count: usize = 0,
 
-    /// Room for the next packet this tick, sent once it is finished.
+    /// Room for the next packet this tick, sent once it is finished. The last is the place's.
     fn next(self: *Player) !*[packet_bytes]u8 {
         if (self.count == packets_max - 1) return error.FuzzPacketsFull;
         return &self.buffers[self.count];
@@ -81,7 +85,8 @@ pub const Player = struct {
 
     /// The tick's packets, its place last.
     pub fn finish(self: *Player) ![]const []const u8 {
-        const packet = try Protocol.play.toServer.write(try self.next()).move_player_pos_rot();
+        assert(self.count < packets_max);
+        const packet = try Protocol.play.toServer.write(&self.buffers[self.count]).move_player_pos_rot();
         const x = try packet.x(self.position[0]);
         const y = try x.y(self.position[1]);
         const z = try y.z(self.position[2]);
