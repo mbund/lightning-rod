@@ -11,6 +11,7 @@ const std = @import("std");
 const entities = @import("entities");
 const game_data = @import("game_data");
 const mth = @import("vanilla_bodies").mth;
+const body = @import("vanilla_bodies").body;
 const living = @import("living.zig");
 const ai = @import("ai.zig");
 const targets = @import("targets.zig");
@@ -53,7 +54,7 @@ pub fn tick(mobs: *Mobs, mob: Mob) !void {
     // Mob.tick: passengers decide the control flags, and mobs here carry none.
     if (@rem(mob.idle.tick_count, 5) == 0) mob.goals.disabled = 0;
     findings.resized = !std.meta.eql(size, sizeOf(mobs, mob));
-    mobs.resting = settle(mob, findings);
+    mobs.resting = try settle(mobs, mob, findings);
 }
 
 /// Its width and eye height, which its wall and block reads go by.
@@ -68,7 +69,7 @@ fn restsInPlace(mobs: *const Mobs, mob: Mob) bool {
 
 /// Whether a tick that left the mob standing still on the ground, moving only as gravity pulls it
 /// into the floor, with nothing in or under it acting on it and no mob touching it, rests it.
-fn settle(mob: Mob, findings: Findings) bool {
+fn settle(mobs: *Mobs, mob: Mob, findings: Findings) !bool {
     const rests = !mob.entity.removed and mob.alive() and mob.part(.effects) == null and !findings.in_wall and !findings.resized and !findings.blocks_acted and findings.touched == 0 and
         mob.motion.on_ground and !mob.motion.horizontal_collision and std.meta.eql(mob.motion.position, mob.motion.old_position) and
         mob.motion.velocity[0] == 0 and mob.motion.velocity[2] == 0 and mob.motion.fall_distance == 0 and
@@ -76,9 +77,23 @@ fn settle(mob: Mob, findings: Findings) bool {
         !mob.entity.in_powder_snow and !mob.entity.was_in_powder_snow and mob.entity.ticks_frozen == 0 and mob.entity.fire_ticks == 0 and
         std.meta.eql(mob.motion.stuck, [3]f64{ 0, 0, 0 }) and mob.living.last_climbable == null and mob.motion.movement_count == 0;
     if (!rests) return false;
+    // One in a climbable is no pushable one, as LivingEntity.isPushable has it: a mob walking into
+    // it never finds it to wake it, while its own push would find the walker.
+    if (try inClimbable(mobs, mob)) return false;
     mob.motion.rest_position = mob.motion.position;
     mob.motion.rest_velocity = mob.motion.velocity;
     return true;
+}
+
+/// Whether the mob stands in a climbable. One resting stands where it found none and no edit came
+/// near, which would have woken it.
+fn inClimbable(mobs: *Mobs, mob: Mob) !bool {
+    const resting = restsInPlace(mobs, mob);
+    if (resting and !verify_rest) return false;
+    const level = mobs.level(mob.motion.world);
+    const found = try body.climbableAt(&level, mob.blockPosition());
+    assert(!(resting and found));
+    return found;
 }
 
 /// In Debug, the skipped part run on a copy must leave it as the skip leaves the mob.
