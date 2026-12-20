@@ -17,6 +17,8 @@ final class OcclusionMountainFixture extends Fixture {
     private static final long DELIVERY_TICKS = 10;
     private final BlockPos.MutableBlockPos sample = new BlockPos.MutableBlockPos();
     private int flightTick;
+    // Whether a frame has shown the last step, so the next may be taken.
+    private boolean stepShown = true;
     private long frames;
     private long rays;
     private long cells;
@@ -98,16 +100,26 @@ final class OcclusionMountainFixture extends Fixture {
         }
         if (flightTick == FLIGHT_TICKS) {
             if (!client.screenshot("mountain_flight_complete").done()) return;
-            client.event("mountain_flight", "speed_blocks_s", STEP * 20, "frames", frames, "rays", rays, "cells", cells,
-                "flight_elapsed_ms", (finished - started) / 1_000_000L, "capture_elapsed_ms", (System.nanoTime() - finished) / 1_000_000L);
+            long elapsed = (finished - started) / 1_000_000L;
+            client.event("mountain_flight", "speed_blocks_s", STEP * FLIGHT_TICKS * 1000.0 / Math.max(1, elapsed), "frames", frames, "rays", rays, "cells", cells,
+                "flight_elapsed_ms", elapsed, "capture_elapsed_ms", (System.nanoTime() - finished) / 1_000_000L);
             client.pass("mountain_flight_never_exposes_placeholders_or_sealed_caves");
             return;
         }
-        double angle = Math.PI + ++flightTick * STEP / RADIUS;
+        // One step a rendered frame, at most one a tick. A client that renders few frames runs its
+        // ticks back to back, and a step each would carry the eye several steps past any position a
+        // frame checked or the server was told of. Between frames the player holds still.
+        boolean step = stepShown;
+        if (step) {
+            flightTick++;
+            stepShown = false;
+        }
+        double angle = Math.PI + flightTick * STEP / RADIUS;
         game.player.setPos(Math.cos(angle) * RADIUS, 112, Math.sin(angle) * RADIUS);
         game.player.setDeltaMovement(Vec3.ZERO);
         game.player.setYRot((float) Math.toDegrees(Math.atan2(game.player.getX(), -game.player.getZ())));
         game.player.setXRot(-10);
+        if (!step) return;
         if (flightTick == FLIGHT_TICKS) finished = System.nanoTime();
         if (flightTick == FLIGHT_TICKS / 4) client.snapshot("north_side");
         if (flightTick == FLIGHT_TICKS / 2) client.snapshot("backside");
@@ -117,6 +129,7 @@ final class OcclusionMountainFixture extends Fixture {
     @Override void frame(Minecraft game) {
         if (!flying || failed || game.player == null || game.level == null) return;
         frames++;
+        stepShown = true;
         int missingHorizon = missingHorizonChunks(game);
         if (missingHorizon != 0) {
             StringBuilder gaps = new StringBuilder();
