@@ -167,23 +167,33 @@ pub fn Process(comptime Plugins: type, comptime Network: type) type {
             return damage.name() != null;
         }
 
+        /// The clean stop: the simulation's stop commit, then the keeper, the last to write, which
+        /// settles what it holds into the store, so a damaged last commit is found by the log it
+        /// cut. Nothing went through it after the simulation's stop commit. A disk that fills as
+        /// it stops fails it, with the file named, and nothing more is written. So does a damaged
+        /// file found before, or a failed tick: the store keeps its last commit.
+        pub fn stop(self: *Self) !void {
+            if (self.damaged()) return error.StoreDamaged;
+            if (self.simulation.state == .failed) return error.TickFailed;
+            if (self.simulation.state != .closed) try timing.closeSimulation(self.simulation, self.io);
+            if (self.keeper) |keeper| {
+                std.debug.assert(!keeper.rows_since_commit.load(.acquire));
+                keeper.stop();
+                try keeper.check();
+            }
+        }
+
         pub fn deinit(self: *Self) void {
             if (self.exporter) |*value| value.deinit(self.export_allocator, self.io, &self.simulation.metrics) catch |err| std.debug.panic("metrics shutdown: {t}", .{err});
-            if (self.damaged() or self.simulation.state == .failed) {
-                // Nothing more is written over a damaged file, nor after a failed tick, whose rows
-                // the keeper may hold uncommitted: the store keeps its last commit.
-                if (self.simulation.state != .closed) self.simulation.abandon(timing.shutdownDeadline(self.io)) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
-                if (self.keeper) |keeper| keeper.abandon();
-            } else {
-                if (self.simulation.state != .closed) timing.closeSimulation(self.simulation, self.io) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
-                // The keeper is the last to write: the stop's commit went through it, and it
-                // settles what it holds into the store, so a damaged last commit is found by the
-                // log it cut. Nothing went through it after the simulation's stop commit.
-                if (self.keeper) |keeper| {
-                    std.debug.assert(!keeper.rows_since_commit.load(.acquire));
-                    keeper.stop();
-                }
-            }
+            // A stop not made yet is made now. Once it failed nothing more is written over a
+            // damaged file or a full disk, nor after a failed tick, whose rows the keeper may hold
+            // uncommitted: the store keeps its last commit.
+            self.stop() catch |err| switch (err) {
+                error.StoreDamaged, error.TickFailed => {},
+                else => std.log.err("event=stop_failed reason={t}", .{err}),
+            };
+            if (self.simulation.state != .closed) self.simulation.abandon(timing.shutdownDeadline(self.io)) catch |err| std.debug.panic("simulation shutdown: {t}", .{err});
+            if (self.keeper) |keeper| keeper.abandon();
             self.simulation.deinit(self.simulation_allocator);
             self.allocator.free(self.descriptors);
             self.network.deinit();

@@ -22,6 +22,13 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
         pub fn run(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype) !void {
             const process = try Process.init(memory, init, options, environment);
             defer process.deinit();
+            try serve(memory, init, options, process);
+            // The clean stop, once the network and terrain stopped, which a disk filling as it
+            // stops fails: the store names the file, and the error ends the process non-zero.
+            try process.stop();
+        }
+
+        fn serve(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, process: *Process) !void {
             const simulation = process.simulation;
             const network = process.network;
             try vanilla.definition_provider.configureProtocols(vanilla.definition_provider.from(@TypeOf(simulation.*), simulation), Endpoint.Protocols, memory.allocator("content_protocols"), options.network.protocols);

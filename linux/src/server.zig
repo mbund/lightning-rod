@@ -100,6 +100,12 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                 nameRow(damage, options, err);
                 return err;
             };
+            // The clean stop, which a disk filling as it stops fails, the file named, and nothing
+            // more is written.
+            process.stop() catch |err| {
+                nameRow(damage, options, err);
+                return err;
+            };
         }
 
         fn serveProcess(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, process: *Process) !void {
@@ -198,7 +204,11 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             // so a start after it solves none, then the threads stop and the simulation's stop
             // commit takes what terrain wrote meanwhile, the keeper last, as the process stops it.
             network.stop();
-            if (!process.damaged()) background.leave(host.timing.shutdownDeadline(init.io)) catch |err| std.log.warn("event=light_handover_incomplete reason={t}", .{err});
+            if (!process.damaged()) background.leave(host.timing.shutdownDeadline(init.io)) catch |err| {
+                // A full disk or damage it met is named, and stops the server as in a tick.
+                if (process.damaged()) return err;
+                std.log.warn("event=light_handover_incomplete reason={t}", .{err});
+            };
         }
     };
 }
