@@ -1874,10 +1874,23 @@ pub const Store = struct {
     }
 
     pub fn lightFrames(self: *Store, input: []const light.Request, output: *light.FrameBatch) !void {
-        return self.deliveryFrames(input, output, null);
+        return self.readFrames(input, output, null, .current);
+    }
+
+    /// The frames kept for columns whatever blocks they were made for, as one made again reuses
+    /// what of it is still of its blocks.
+    pub fn lastFrames(self: *Store, input: []const light.Request, output: *light.FrameBatch) !void {
+        return self.readFrames(input, output, null, .last);
     }
 
     pub fn deliveryFrames(self: *Store, input: []const light.Request, output: *light.FrameBatch, additional: ?*delivery.ReadBatch) !void {
+        return self.readFrames(input, output, additional, .current);
+    }
+
+    /// Which frames a read answers: only those of their blocks as they are, or the last kept.
+    const Kept = enum { current, last };
+
+    fn readFrames(self: *Store, input: []const light.Request, output: *light.FrameBatch, additional: ?*delivery.ReadBatch, kept: Kept) !void {
         std.debug.assert(input.len <= light.frame_batch_max and input.len == output.frames.len and input.len == output.complete.len and input.len == output.clean.len);
         output.used = 0;
         const extra: usize = if (additional) |batch| batch.keys.len else 0;
@@ -1936,7 +1949,7 @@ pub const Store = struct {
             } else null;
         }
         var begin: usize = 0;
-        while (begin < input.len) {
+        while (kept == .current and begin < input.len) {
             const end = @min(input.len, begin + light.dependency_batch_max);
             var dependencies: [light.dependency_batch_max]light.Dependencies = undefined;
             try self.lightDependencies(input[begin..end], dependencies[0 .. end - begin]);

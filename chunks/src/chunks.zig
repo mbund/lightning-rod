@@ -636,6 +636,14 @@ pub const Chunks = struct {
         return self.deliveryFrames(input, output, null);
     }
 
+    /// The frames kept for columns whatever blocks they were made for: a frame made again reuses
+    /// the sections of it that are still of its blocks. Terrain thread.
+    pub fn lastFrames(self: *Chunks, input: []const Light.Request, output: *Light.FrameBatch) !void {
+        assert(input.len <= Light.frame_batch_max and input.len == output.clean.len and input.len == output.frames.len and input.len == output.complete.len);
+        @memset(output.clean, false);
+        try self.cache.backend.store.lastFrames(input, output);
+    }
+
     pub fn deliveryFrames(self: *Chunks, input: []const Light.Request, output: *Light.FrameBatch, additional: ?*Delivery.ReadBatch) !void {
         assert(input.len <= Light.frame_batch_max and input.len == output.clean.len and input.len == output.frames.len and input.len == output.complete.len);
         self.mutex.lockUncancelable(self.io);

@@ -524,6 +524,15 @@ pub const Lighting = struct {
     stored_workspace: chunks.Light.Workspace,
     /// Frames of a tile, kept as they are baked.
     tile_workspace: chunks.Light.Workspace,
+    /// The frames last kept for the columns a frame is made again for, read first: a section whose
+    /// blocks are as they were takes the bytes it had, not compressed again.
+    last_workspace: chunks.Light.Workspace,
+    last_frames: [tile * tile]?[]const u8 = undefined,
+    /// A section of a last frame decoded, to compare with the blocks it is made of now.
+    last_words: [8192]u8 = undefined,
+    last_states: [4096]u16 = undefined,
+    /// Sections a frame made again took from the last one. Terrain thread.
+    sections_reused: u64 = 0,
     tile_prefixes: [tile * tile][chunks.Light.prefix_bytes + 32 + chunks.Light.maximum_metadata]u8 = undefined,
     terrain_baker: *chunks.Prepared.Baker,
     terrain_properties: []const u8,
@@ -565,6 +574,7 @@ pub const Lighting = struct {
             .rules = undefined,
             .stored_workspace = try chunks.Light.Workspace.init(allocator),
             .tile_workspace = try chunks.Light.Workspace.init(allocator),
+            .last_workspace = try chunks.Light.Workspace.init(allocator),
             .terrain_baker = try chunks.Prepared.Baker.init(allocator),
             .terrain_properties = try chunk_encoding.materialProperties(allocator, deps.blocks),
             .stored_watch = try chunks.Watch.initInvalidation(allocator, deps.chunks),
@@ -896,13 +906,16 @@ pub const Lighting = struct {
                 if (try self.framesCurrent(copied.world, copied.x, copied.z, region.minimum, region.count)) self.tiles_wasted += 1;
                 // A frame is made of the blocks of its column and those around it alone, as light reaches
                 // no further: one whose blocks changed since the copy is dropped, the rest are kept.
+                var tile_columns: [tile * tile]chunks.Light.Column = undefined;
+                for (&tile_columns, 0..) |*column, index| column.* = .{ .world = copied.world, .x = copied.x + @as(i32, @intCast(index % tile)), .z = copied.z + @as(i32, @intCast(index / tile)) };
+                const last = try self.readLast(&tile_columns, region);
                 var kept: usize = 0;
-                for (0..tile * tile) |index| {
-                    const column: chunks.Light.Column = .{ .world = copied.world, .x = copied.x + @as(i32, @intCast(index % tile)), .z = copied.z + @as(i32, @intCast(index / tile)) };
+                for (tile_columns, last) |column, bytes| {
                     workspace.select(column.x, column.z);
                     const inputs = try self.frameInputs(workspace);
                     if (!inputs.clean) continue;
-                    assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, null));
+                    const previous = self.lastView(bytes);
+                    assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, null, if (previous) |*view| view else null));
                     const frame = try self.tile_workspace.finish();
                     if (!try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame)) continue;
                     self.kept_frames.add(1);
@@ -923,7 +936,8 @@ pub const Lighting = struct {
                 const inputs = try self.frameInputs(workspace);
                 // Something around it waits to be written: it is read again once it is.
                 if (!inputs.clean) return .{ .handed = null };
-                assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, &handed.light));
+                const previous = self.lastView((try self.readLast(&.{column}, workspace.pending orelse workspace.region.?))[0]);
+                assert(try self.encodeFrame(workspace, &self.tile_workspace, self.terrain_baker, &inputs, &handed.light, if (previous) |*view| view else null));
                 const frame = try self.tile_workspace.finish();
                 // Its blocks are read, so an edit that changed its light since is known.
                 const kept = memory.releaseHanded(handed.handed.stamp) and try terrain.putLight(column, try chunks.Light.Prefix.revisions(frame), frame);
@@ -1101,9 +1115,43 @@ pub const Lighting = struct {
         return inputs;
     }
 
-    /// Encodes a solved workspace into a frame.
+    /// The frames last kept for columns about to be made again, as `last_frames` holds them until
+    /// the next read: whatever blocks they were made for, and none for one that did not fit.
+    fn readLast(self: *Lighting, wanted: []const chunks.Light.Column, region: Workspace.Region) ![]const ?[]const u8 {
+        assert(wanted.len <= tile * tile);
+        var requests: [tile * tile]chunks.Light.Request = undefined;
+        var complete: [tile * tile]bool = undefined;
+        var clean: [tile * tile]bool = undefined;
+        for (wanted, requests[0..wanted.len]) |column, *request| request.* = .{ .column = column, .minimum = region.minimum, .count = region.count };
+        const frames = self.last_frames[0..wanted.len];
+        var batch: chunks.Light.FrameBatch = .{ .bytes = self.last_workspace.raw, .frames = frames, .complete = complete[0..wanted.len], .clean = clean[0..wanted.len] };
+        try self.deps.chunks.lastFrames(requests[0..wanted.len], &batch);
+        for (frames, complete[0..wanted.len]) |*frame, whole| if (!whole) {
+            frame.* = null;
+        };
+        return frames;
+    }
+
+    /// A last frame read, made under the rules frames are made under now, so its sections are what
+    /// they would be baked from the same blocks.
+    fn lastView(self: *Lighting, bytes: ?[]const u8) ?chunks.Light.View {
+        const view = self.last_workspace.decode(bytes orelse return null) catch return null;
+        return if (std.mem.eql(u8, &view.header.rules, &self.rules)) view else null;
+    }
+
+    /// The bytes a section had in the last frame, if its blocks with hidden ones replaced are as
+    /// they were: the same blocks bake to the same bytes, so they are not baked again.
+    fn lastSection(self: *Lighting, previous: ?*const chunks.Light.View, region: Workspace.Region, section: usize, states: *const [4096]u16) ?chunks.Prepared.Section.Encoded {
+        const last = previous orelse return null;
+        if (last.header.minimum != region.minimum or last.header.count != region.count) return null;
+        const encoded = last.terrain[section] orelse return null;
+        encoded.view().materialize(last.fragment_decoder.?, &self.last_words, &self.last_states) catch return null;
+        return if (std.mem.eql(u16, &self.last_states, states)) encoded else null;
+    }
+
     /// Encodes a workspace into a frame, with the light it solved, or with `light` for its centre.
-    fn encodeFrame(self: *const Lighting, workspace: *Workspace, frame: *chunks.Light.Workspace, baker: *chunks.Prepared.Baker, inputs: *const FrameInputs, light: ?*const lighting.world_light.Sections) !bool {
+    /// Its sections whose blocks are as they were in `previous` take the bytes they had there.
+    fn encodeFrame(self: *Lighting, workspace: *Workspace, frame: *chunks.Light.Workspace, baker: *chunks.Prepared.Baker, inputs: *const FrameInputs, light: ?*const lighting.world_light.Sections, previous: ?*const chunks.Light.View) !bool {
         const region = workspace.pending orelse workspace.region.?;
         const all = (@as(u32, 1) << @intCast(region.count)) - 1;
         if (light == null and workspace.coverage != all) return false;
@@ -1139,7 +1187,12 @@ pub const Lighting = struct {
                     for (0..256) |row| baker.states[row * 16 ..][0..16].* = section.view.row(@intCast(row));
                     const faces = workspace.hullFaces(self.hull.table, index);
                     _ = section_hull.apply(&baker.states, &faces, self.hull.table);
-                    switch (try baker.encode(self.terrain_properties, destination)) {
+                    if (self.lastSection(previous, region, index, &baker.states)) |encoded| {
+                        @memcpy(destination[0..encoded.bytes.len], encoded.bytes);
+                        frame.commitTerrain(encoded.bytes.len);
+                        encoded.view().heights.decode(&baker.heights);
+                        self.sections_reused += 1;
+                    } else switch (try baker.encode(self.terrain_properties, destination)) {
                         .uniform => |state| frame.commitUniformTerrain(state),
                         .section => |bytes| frame.commitTerrain(bytes.len),
                     }
@@ -2004,6 +2057,81 @@ test "a frame is kept only from blocks no edit changed since they were copied" {
     try terrain.setBlock(0, .{ .x = 20, .y = 8, .z = 3 }, glowstone);
     try terrain.checkpoint(space);
     try std.testing.expect(!(try service.frameInputs(workspace)).clean);
+}
+
+test "a frame made again takes the bytes of sections whose blocks are as they were" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var registry = try metrics.Registry.init(std.testing.allocator, io, .{ .enabled = false });
+    defer registry.deinit();
+    const Air = struct {
+        fn read(_: *@This(), _: std.Io, batch: chunks.Source.Batch) void {
+            for (batch.requests) |*request| request.result = chunks.uniform(0, request.output);
+        }
+    };
+    var air: Air = .{};
+    const dimension: worlds.Worlds.Dimension = .{ .name = "test:dimension", .minimum_section = 0, .section_count = 2, .skylight = true };
+    const catalog = try worlds.Worlds.allocate(allocator, .{});
+    assert(try catalog.create(.{ .name = "test:lit", .dimension = dimension }) == 0);
+    const stone: u16 = @intCast(game_data.registry.blockStateId("minecraft:stone").?);
+    const glowstone: u16 = @intCast(game_data.registry.blockStateId("minecraft:glowstone").?);
+    // Blocks in both sections of every column of the tile, so none is uniform.
+    const placed = [_][2]u16{ .{ 3, stone }, .{ 9, glowstone }, .{ 20, stone }, .{ 27, glowstone } };
+    // One store made a tile's frames, then made them again after an edit. The other made them once,
+    // from the blocks as they are after the edit.
+    const Side = struct { store: storage.Store, terrain: *chunks.Chunks, service: *Lighting };
+    var sides: [2]Side = undefined;
+    for (&sides, [_][]const u8{ "again", "once" }) |*made, path| {
+        made.store = try storage.Store.init(std.testing.allocator, io, .{ .path = path, .io_mode = .standard });
+        made.terrain = try chunks.Chunks.init(allocator, io, .{ .edit_sections = 1, .simulation_sections = 0, .cache_sections = 128 }, .{ .metrics = &registry, .storage = try made.store.openSpace("chunks"), .record_workspaces = try records.Workspaces.init(allocator, io, .{}) });
+        made.terrain.setSource(chunks.Source.init(&air, Air.read));
+        made.service = try Lighting.init(allocator, .{ .chunk_sections = 64 }, .{ .metrics = &registry, .blocks = try test_blocks.vanilla(allocator), .chunks = made.terrain, .worlds = catalog });
+        for (0..tile) |x| for (0..tile) |z| for (placed) |block| {
+            try made.terrain.setBlock(0, .{ .x = @intCast(x * 16 + 5), .y = block[0], .z = @intCast(z * 16 + 7) }, block[1]);
+        };
+    }
+    defer for (&sides) |*made| made.store.deinit();
+    const edit: chunks.Position = .{ .x = 21, .y = 4, .z = 22 };
+    const again = &sides[0];
+    try prepareKept(again.service, again.terrain, dimension);
+    try std.testing.expectEqual(@as(u64, 0), again.service.sections_reused);
+    try again.terrain.setBlock(0, edit, glowstone);
+    try prepareKept(again.service, again.terrain, dimension);
+    // The edit is in the lower section of column (1, 1): every other section of the tile is as it
+    // was. A section beside the edit is too, as the hull hides nothing in so much air.
+    try std.testing.expectEqual(@as(u64, 2 * tile * tile - 1), again.service.sections_reused);
+    const once = &sides[1];
+    try once.terrain.setBlock(0, edit, glowstone);
+    try prepareKept(once.service, once.terrain, dimension);
+    // Each frame holds the same terrain as one baked from nothing.
+    var workspaces: [2]chunks.Light.Workspace = undefined;
+    for (&workspaces) |*workspace| workspace.* = try chunks.Light.Workspace.init(allocator);
+    for (0..tile) |x| for (0..tile) |z| {
+        var views: [2]chunks.Light.View = undefined;
+        for (&views, &sides, &workspaces) |*view, made, *workspace| {
+            var frames: [1]?[]const u8 = undefined;
+            var complete: [1]bool = undefined;
+            var clean: [1]bool = undefined;
+            var batch: chunks.Light.FrameBatch = .{ .bytes = workspace.raw, .frames = &frames, .complete = &complete, .clean = &clean };
+            try made.terrain.lightFrames(&.{.{ .column = .{ .world = 0, .x = @intCast(x), .z = @intCast(z) }, .minimum = 0, .count = 2 }}, &batch);
+            view.* = try workspace.decode(frames[0] orelse return error.TestMissingFrame);
+        }
+        try std.testing.expectEqual(views[0].header.uniform, views[1].header.uniform);
+        for (0..2) |section| try std.testing.expectEqualSlices(u8, views[1].terrain[section].?.bytes, views[0].terrain[section].?.bytes);
+    };
+}
+
+fn prepareKept(service: *Lighting, terrain: *chunks.Chunks, dimension: worlds.Worlds.Dimension) !void {
+    for (0..64) |_| {
+        if (try service.prepareTile(0, 0, 0, dimension, .{}) == .kept) return;
+        while (try terrain.generation.processOne(std.testing.io)) {}
+        try terrain.poll();
+    }
+    return error.LightingDidNotSettle;
 }
 
 test "persisted lighting and generated eviction fit the worker stack without runtime allocation" {
