@@ -618,3 +618,125 @@ test "light read before an edit near its column is not loaded in the edit's tick
     try fixture.settle();
     try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
 }
+
+/// Walls of stone, but for a corridor at y = 20: from a lamp's cell in column 3, 0 east into
+/// column 4, 0, south along it, and west back into 3, 0, where walls part it from the lamp. The
+/// lamp is lit if `lamp` is. Built with the player at 0, 0, so column 4 is out of memory.
+fn buildCorridor(fixture: *Fixture, lamp: bool) !void {
+    fixture.place(0, 0);
+    try fixture.settle();
+    const stone = state("minecraft:stone");
+    var placements: [12 * 9 * 3]@import("world_blocks").Edit = undefined;
+    var count: usize = 0;
+    for (19..22) |y| for (2..11) |z| for (56..68) |x| {
+        placements[count] = .{ .position = .{ .x = @intCast(x), .y = @intCast(y), .z = @intCast(z) }, .state = stone };
+        count += 1;
+    };
+    try fixture.blocks.set(0, placements[0..count], .{});
+    try fixture.settle();
+    count = 0;
+    for ([_][2]i32{ .{ 61, 4 }, .{ 62, 4 }, .{ 63, 4 }, .{ 64, 4 }, .{ 64, 5 }, .{ 64, 6 }, .{ 64, 7 }, .{ 64, 8 }, .{ 63, 8 }, .{ 62, 8 }, .{ 61, 8 }, .{ 60, 8 }, .{ 59, 8 }, .{ 58, 8 } }) |cell| {
+        placements[count] = .{ .position = .{ .x = cell[0], .y = 20, .z = cell[1] }, .state = 0 };
+        count += 1;
+    }
+    if (lamp) {
+        placements[0].state = state("minecraft:glowstone");
+    }
+    try fixture.blocks.set(0, placements[0..count], .{});
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+/// Brings column 4, 0 and those beyond it into memory with no tile prepared, so their light does
+/// not come. Answers the rows of columns 3, 0 and 4, 0.
+fn bringUnlit(fixture: *Fixture) ![2]u32 {
+    fixture.producing = false;
+    fixture.place(2, 0);
+    for (0..8) |_| try fixture.tick();
+    const lamp = fixture.domains.simulation.find(.{ .world = 0, .x = 3, .z = 0 });
+    const beside = fixture.domains.simulation.find(.{ .world = 0, .x = 4, .z = 0 });
+    try testing.expect(beside != none and lamp != none);
+    try testing.expect(fixture.blocks.thereRow(beside) and !fixture.memory().light.isLit(beside) and fixture.memory().light.isLit(lamp));
+    return .{ lamp, beside };
+}
+
+test "a relight is solved on the tick from the blocks in memory, exact where light leaves and comes back" {
+    // The lamp put out, then lit: the edit's patch reaches column 4, 0, which has no light, so the
+    // columns around the lamp are solved again, with the light the corridor brings back into 3, 0.
+    for ([_]bool{ true, false }) |lit_before| {
+        var fixture: Fixture = undefined;
+        try fixture.init(1 << 15);
+        defer fixture.deinit();
+        try buildCorridor(&fixture, lit_before);
+        const rows = try bringUnlit(&fixture);
+        const solved = fixture.service.tiles_solved;
+        const relit = fixture.memory().counters.solved;
+        const lamp = if (lit_before) state("minecraft:stone") else state("minecraft:glowstone");
+        try fixture.blocks.set(0, &.{.{ .position = .{ .x = 61, .y = 20, .z = 4 }, .state = lamp }}, .{});
+        try fixture.tick();
+        // Solved in the tick of the edit, with no tile prepared: the column that had no light has
+        // it, and the nine around the lamp are their blocks'.
+        try testing.expectEqual(relit + 1, fixture.memory().counters.solved);
+        try testing.expectEqual(solved, fixture.service.tiles_solved);
+        try testing.expect(fixture.memory().light.isLit(rows[1]) and !fixture.memory().relighting.isSet(rows[0]));
+        for (2..5) |x| for (0..3) |z| try fixture.expectExact(@intCast(x), @as(i32, @intCast(z)) - 1);
+        fixture.producing = true;
+        try fixture.settle();
+        try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+    }
+}
+
+test "a relight on the tick takes in the edits waiting beside it, and the columns they reach" {
+    var fixture: Fixture = undefined;
+    // One patch a tick: the second edit waits behind the first.
+    try fixture.init(1);
+    defer fixture.deinit();
+    try buildCorridor(&fixture, true);
+    _ = try bringUnlit(&fixture);
+    const relit = fixture.memory().counters.solved;
+    // The lamp put out first, so its patch runs first and relights. A lamp in column 2, 0 by its
+    // border with column 1, 0 waits: its light reaches column 1, outside the nine around the first.
+    try fixture.blocks.set(0, &.{
+        .{ .position = .{ .x = 61, .y = 20, .z = 4 }, .state = state("minecraft:stone") },
+        .{ .position = .{ .x = 32, .y = 20, .z = 0 }, .state = state("minecraft:glowstone") },
+    }, .{});
+    const waiting = fixture.domains.simulation.find(.{ .world = 0, .x = 2, .z = 0 });
+    try testing.expect(waiting != none);
+    // The first patch spends the tick, so the solve comes in the next, before any patch.
+    for (0..2) |_| try fixture.tick();
+    // Both were taken into the one solve: nothing of either waits, and the light of the second
+    // reaches column 1, 0 as it does from the blocks.
+    try testing.expectEqual(relit + 1, fixture.memory().counters.solved);
+    try testing.expectEqual(@as(u32, 0), fixture.memory().pending_counts[waiting]);
+    try fixture.expectExact(1, 0);
+    try fixture.expectExact(2, 0);
+    fixture.producing = true;
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}
+
+test "a lamp clock beside a column that came back costs one relight, not a tile every few ticks" {
+    var fixture: Fixture = undefined;
+    try fixture.init(1 << 15);
+    defer fixture.deinit();
+    try buildCorridor(&fixture, false);
+    // Column 4, 0 came with no light, and no tile is prepared for it: only the tick can light it.
+    _ = try bringUnlit(&fixture);
+    const solved = fixture.service.tiles_solved;
+    const relit = fixture.memory().counters.relit;
+    const before = fixture.memory().counters.solved;
+    // A lamp by the border of columns 3 and 4 goes on and off every other tick.
+    const lamp: chunks.Position = .{ .x = 63, .y = 30, .z = 0 };
+    for (0..40) |tick| {
+        if (tick % 2 == 0) try fixture.blocks.set(0, &.{.{ .position = lamp, .state = if (tick % 4 == 0) state("minecraft:glowstone") else 0 }}, .{});
+        try fixture.tick();
+    }
+    // The first edit relit the columns around it on the tick. Every later one was patched.
+    try testing.expectEqual(before + 1, fixture.memory().counters.solved);
+    try testing.expectEqual(relit, fixture.memory().counters.relit);
+    try testing.expectEqual(solved, fixture.service.tiles_solved);
+    for (2..5) |x| for (0..3) |z| try fixture.expectExact(@intCast(x), @as(i32, @intCast(z)) - 1);
+    fixture.producing = true;
+    try fixture.settle();
+    try testing.expectEqual(@as(usize, 49), try fixture.expectAllExact());
+}

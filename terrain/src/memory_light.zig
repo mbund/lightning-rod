@@ -6,8 +6,11 @@
 //! takes the pages the blocks keep to bring in their next column, so with little memory columns
 //! wait, and never for light that holds the room their blocks need.
 //!
-//! What an edit reaches that has no light yet is not patched: the columns around it are read again
-//! from frames made for their blocks as they are now. Light that comes for a column is not loaded
+//! What an edit reaches that has no light yet is not patched: the columns around it are solved
+//! again on the tick from the blocks in memory, with every edit waiting near them taken in, so no
+//! patch crosses onto light of other blocks. Light reaches no further than the columns beside its
+//! own, so that is exact. Where the blocks beside them are not in memory they are read again from
+//! frames made for their blocks as they are now. Light that comes for a column is not loaded
 //! while an edit near it waits to be patched: read before the edit it is not of the blocks now,
 //! and read after it, a patch over light from before it would not be exact (a patch walks out from
 //! its edit and stops at light already right, so light the edit reaches only through the column
@@ -157,7 +160,16 @@ const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, wait
 /// a world without light kept.
 const Named = struct { key: Key, sequence: u64, version: u64, row: u32 = none, loaded: bool = false };
 
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0 };
+/// `relit` counts relights asked of frames, `solved` relights solved on the tick.
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0 };
+
+/// Columns across the window a relight is solved in on the tick: the columns it lights and one
+/// beyond them on each side, whose blocks reach them.
+const window_columns = lighting.section_views.window_columns;
+const window_side = lighting.section_views.side;
+const window_sections = lighting.section_views.maximum_sections;
+/// Columns across what a relight on the tick may light.
+const relight_span = window_columns - 2;
 
 pub const MemoryLight = struct {
     owner: *Lighting,
@@ -188,6 +200,15 @@ pub const MemoryLight = struct {
     /// Rows whose light is solved again, kept meanwhile as it was: light lags an edit, as vanilla's
     /// does, and never reads dark.
     relighting: std.DynamicBitSetUnmanaged,
+    /// Columns around which light is solved again on the tick, once its patches are done, the
+    /// oldest first. A column at most once.
+    relights: []Key,
+    relight_count: usize = 0,
+    /// The engine a relight on the tick is solved by, and the blocks of its window, as the terrain
+    /// thread's tile solver lays them out.
+    solver: lighting.Engine,
+    solver_states: []u16,
+    solver_uniforms: [window_columns * window_columns * window_sections]?u16 = undefined,
     stamps: u64 = 0,
     sink: ?Lighting.Sink = null,
     /// Light sections patches changed that the sink has not taken yet, by row and layer, and the
@@ -258,6 +279,10 @@ pub const MemoryLight = struct {
             .wanted = try allocator.alloc(u32, rows),
             .listed = try .initEmpty(allocator, rows),
             .relighting = try .initEmpty(allocator, rows),
+            .relights = try allocator.alloc(Key, rows),
+            .solver = try lighting.Engine.init(allocator, .{ .x = window_side, .y = (window_sections + 2) * 16, .z = window_side }, owner.deps.blocks.light),
+            // Written for each solve before the engine reads it, so it is reserved room.
+            .solver_states = try system.Reserved(u16).places(allocator, window_side * window_sections * 16 * window_side),
             .unsent = try allocator.alloc([2]u32, rows),
             .unsent_rows = try allocator.alloc(u32, rows),
             .unsent_listed = try .initEmpty(allocator, rows),
@@ -297,6 +322,9 @@ pub const MemoryLight = struct {
     /// The rules changed: no light means anything now.
     pub fn changeRules(self: *MemoryLight) void {
         self.light.patcher.registry = self.owner.deps.blocks.light;
+        // Content checks its rules before it publishes them, and the number of states is fixed.
+        self.solver.changeRegistry(self.owner.deps.blocks.light) catch unreachable;
+        self.relight_count = 0;
         for (self.asked[0..self.asked_count]) |*asked| asked.stale = true;
         self.cursor = self.blocks.changes.now();
         {
@@ -372,7 +400,7 @@ pub const MemoryLight = struct {
         for (self.domains.simulation.stopped(.readable)) |change| {
             const key: Key = .{ .world = change.column.world, .x = change.column.x, .z = change.column.z };
             // Edits it had still to patch reach the columns around it, which stay: they are solved again.
-            if (self.pending_counts[change.row] != 0) self.relight(key);
+            if (self.pending_counts[change.row] != 0) self.relightFromFrames(key);
             // Light patched and not sent yet goes with the column: whoever holds it is owed it from frames.
             if (self.unsent[change.row][0] | self.unsent[change.row][1] != 0) {
                 self.unsent[change.row] = .{ 0, 0 };
@@ -634,7 +662,7 @@ pub const MemoryLight = struct {
             self.ops[self.op_count] = .{ .key = key, .shape = shape, .stamp = stamp };
             self.op_count += 1;
         }
-        self.idle = self.asked_count == 0 and self.wanted_count == 0 and self.pending.len == 0 and self.unsent_count == 0;
+        self.idle = self.asked_count == 0 and self.wanted_count == 0 and self.pending.len == 0 and self.unsent_count == 0 and self.relight_count == 0;
         if (self.op_count > before) self.owner.deps.chunks.ready().set(self.owner.deps.chunks.io);
     }
 
@@ -711,11 +739,18 @@ pub const MemoryLight = struct {
         return false;
     }
 
-    /// Patches the edits since the last time, a column's together, the oldest first, as far as a tick's
-    /// share goes.
+    /// Patches the edits since the last time, a column's together, the oldest first, then solves
+    /// again the light no patch could follow, as far as a tick's share goes.
     fn settle(self: *MemoryLight) void {
         self.gather();
         const start = self.counters.steps;
+        // What waited from the last tick first, so patches never starve it.
+        self.solveRelights(start);
+        self.patchPending(start);
+        self.solveRelights(start);
+    }
+
+    fn patchPending(self: *MemoryLight, start: u64) void {
         for (0..self.pending_row_count) |_| {
             if (self.counters.steps - start >= self.patch_steps) {
                 self.counters.deferred += 1;
@@ -830,7 +865,7 @@ pub const MemoryLight = struct {
                 const known = change.old < registry.states.len and change.new < registry.states.len;
                 const row = self.rowOf(key);
                 if (known and row != null) if (self.addPending(row.?, @intCast(section), chunks.localIndex(change.position()))) |_| continue else |_| {};
-                self.relight(key);
+                self.relightFromFrames(key);
             }
         }
     }
@@ -898,7 +933,7 @@ pub const MemoryLight = struct {
 
     /// The light of the nine columns around an edit no patch could follow goes, and comes solved. What is
     /// on its way there may be of the blocks before, and is asked for again.
-    fn relight(self: *MemoryLight, key: Key) void {
+    fn relightFromFrames(self: *MemoryLight, key: Key) void {
         self.counters.relit += 1;
         for (0..9) |index| {
             const row = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
@@ -915,6 +950,196 @@ pub const MemoryLight = struct {
             asked.stale = true;
         };
         self.tellUnlit(key);
+    }
+
+    /// The light of the nine columns around an edit no patch could follow is solved again on the
+    /// tick, once the patches are done. Until then it is kept as it was, and no patch walks it, as
+    /// it is not of the blocks.
+    fn relight(self: *MemoryLight, key: Key) void {
+        for (0..9) |index| {
+            const row = self.rowOf(key.neighbour(index) orelse continue) orelse continue;
+            if (self.light.isLit(row)) self.relighting.set(row);
+        }
+        for (self.relights[0..self.relight_count]) |queued| if (std.meta.eql(queued, key)) return;
+        // A column is queued once, and only one with a row is: there are no more of them.
+        assert(self.relight_count < self.relights.len);
+        self.relights[self.relight_count] = key;
+        self.relight_count += 1;
+    }
+
+    /// Solves the relights queued, the oldest first, as far as the tick's share goes. What is left
+    /// waits for the next tick, its light kept as it was, as light lags in vanilla.
+    fn solveRelights(self: *MemoryLight, start: u64) void {
+        var done: usize = 0;
+        while (done < self.relight_count) : (done += 1) {
+            if (self.counters.steps - start >= self.patch_steps) {
+                self.counters.deferred += 1;
+                break;
+            }
+            self.solveAround(self.relights[done]);
+        }
+        std.mem.copyForwards(Key, self.relights[0 .. self.relight_count - done], self.relights[done..self.relight_count]);
+        self.relight_count -= done;
+    }
+
+    /// Columns from `minimum` to `maximum`, both included.
+    const Area = struct {
+        minimum: @Vector(2, i32),
+        maximum: @Vector(2, i32),
+
+        fn around(key: Key) Area {
+            return .{ .minimum = .{ key.x - 1, key.z - 1 }, .maximum = .{ key.x + 1, key.z + 1 } };
+        }
+
+        fn grown(self: Area, by: Area) Area {
+            return .{ .minimum = @min(self.minimum, by.minimum), .maximum = @max(self.maximum, by.maximum) };
+        }
+
+        fn contains(self: Area, x: i32, z: i32) bool {
+            return x >= self.minimum[0] and x <= self.maximum[0] and z >= self.minimum[1] and z <= self.maximum[1];
+        }
+
+        fn span(self: Area) i32 {
+            return @max(self.maximum[0] - self.minimum[0], self.maximum[1] - self.minimum[1]) + 1;
+        }
+    };
+
+    /// Solves again the light of the columns around an edit no patch could follow, from the blocks
+    /// in memory as they are, and with it every edit waiting near them: the area it lights grows by
+    /// the nine around each column beside or in it that has edits to patch, until none is left
+    /// beside it, so no edit's patch would cross its border onto light of other blocks. Light reaches
+    /// no further than the columns beside its own, so the area is exact when the window holds it and
+    /// one column beyond. Without the blocks of all of them, or room, it is solved from frames.
+    fn solveAround(self: *MemoryLight, key: Key) void {
+        const shape = self.shapeOf(key.world) orelse return self.relightFromFrames(key);
+        var area: Area = .around(key);
+        grow: while (area.span() <= relight_span) {
+            var z = area.minimum[1] - 1;
+            while (z <= area.maximum[1] + 1) : (z += 1) {
+                var x = area.minimum[0] - 1;
+                while (x <= area.maximum[0] + 1) : (x += 1) {
+                    const near: Key = .{ .world = key.world, .x = x, .z = z };
+                    const row = self.rowOf(near) orelse continue;
+                    if (self.pending_counts[row] == 0) continue;
+                    const nine: Area = .around(near);
+                    if (area.contains(nine.minimum[0], nine.minimum[1]) and area.contains(nine.maximum[0], nine.maximum[1])) continue;
+                    area = area.grown(nine);
+                    continue :grow;
+                }
+            }
+            break;
+        } else return self.relightFromFrames(key);
+        // The blocks of every column it lights and those beside them are here.
+        const window: Area = .{ .minimum = area.minimum - @as(@Vector(2, i32), @splat(1)), .maximum = area.maximum + @as(@Vector(2, i32), @splat(1)) };
+        var columns: usize = 0;
+        {
+            var z = window.minimum[1];
+            while (z <= window.maximum[1]) : (z += 1) {
+                var x = window.minimum[0];
+                while (x <= window.maximum[0]) : (x += 1) {
+                    const row = self.rowOf(.{ .world = key.world, .x = x, .z = z }) orelse return self.relightFromFrames(key);
+                    if (!self.blocks.thereRow(row)) return self.relightFromFrames(key);
+                    columns += @intFromBool(area.contains(x, z));
+                }
+            }
+        }
+        // Room for the light of every column it lights at its densest, beside what light on its way
+        // and the blocks keep.
+        if (self.blocks.pool.freeCount() <= self.blocks.keptPages() + (self.asked_count + columns) * column_pages) return self.relightFromFrames(key);
+        self.solveWindow(key.world, window, shape);
+        self.counters.solved += 1;
+        // A solve visits both layers of every section of every column it lights.
+        self.counters.steps += columns * 2 * shape.sections() * 4096;
+        var z = area.minimum[1];
+        while (z <= area.maximum[1]) : (z += 1) {
+            var x = area.minimum[0];
+            while (x <= area.maximum[0]) : (x += 1) {
+                const at: Key = .{ .world = key.world, .x = x, .z = z };
+                self.loadSolved(self.rowOf(at).?, .{ @intCast(x - window.minimum[0]), @intCast(z - window.minimum[1]) }, shape);
+            }
+        }
+        // Light on its way for them is of other blocks.
+        for (self.asked[0..self.asked_count]) |*asked| if (asked.key.world == key.world and area.contains(asked.key.x, asked.key.z)) {
+            asked.stale = true;
+        };
+    }
+
+    /// Lights the window from the blocks in memory, laid out as the terrain thread's tile solver
+    /// lays out a tile's: columns beyond `window` are air, which reaches none it lights.
+    fn solveWindow(self: *MemoryLight, world: u32, window: Area, shape: Shape) void {
+        @memset(&self.solver_uniforms, 0);
+        var z = window.minimum[1];
+        while (z <= window.maximum[1]) : (z += 1) {
+            var x = window.minimum[0];
+            while (x <= window.maximum[0]) : (x += 1) {
+                const row = self.rowOf(.{ .world = world, .x = x, .z = z }).?;
+                const across: usize = @intCast(x - window.minimum[0]);
+                const down: usize = @intCast(z - window.minimum[1]);
+                for (0..shape.count) |section| {
+                    const cells = self.blocks.view(.{ .row = row, .section = @intCast(section) });
+                    const at = (down * window_columns + across) * window_sections + section;
+                    if (cells.uniform()) |state| {
+                        self.solver_uniforms[at] = state;
+                        continue;
+                    }
+                    self.solver_uniforms[at] = null;
+                    for (0..256) |index| {
+                        const level = section * 16 + index / 16;
+                        const line = down * 16 + index % 16;
+                        self.solver_states[(level * window_side + line) * window_side + across * 16 ..][0..16].* = cells.row(@intCast(index));
+                    }
+                }
+            }
+        }
+        const input: lighting.Blocks.Ring = .{ .states = self.solver_states, .sections = .{ .uniforms = &self.solver_uniforms, .first = 1, .count = shape.count, .stride = window_sections } };
+        // The window is the engine's size and its states the rules know, as every block in memory is.
+        self.solver.load(.{ .ring = input }) catch unreachable;
+        self.solver.relight(shape.skylight);
+    }
+
+    /// Takes a column's light from the solved window in place of what it had. Whoever holds it is
+    /// sent what changed, and its edits are in it.
+    fn loadSolved(self: *MemoryLight, row: u32, place: [2]usize, shape: Shape) void {
+        var sections: Sections = .{};
+        var used: usize = 0;
+        inline for (.{ lighting.Layer.block, lighting.Layer.sky }, 0..) |layer, index| for (0..shape.sections()) |section| {
+            const at: [3]usize = .{ place[0], section, place[1] };
+            sections.light[index][section] = if (self.solver.sectionUniform(layer, at)) |level| .{ .uniform = level } else dense: {
+                self.solver.packSection(layer, at, &self.scratch[used]);
+                used += 1;
+                break :dense .{ .dense = &self.scratch[used - 1] };
+            };
+        };
+        const held = self.light.isLit(row);
+        var changed: [2]u32 = .{ 0, 0 };
+        if (held) {
+            var before: Sections = .{};
+            self.light.view(row, &before);
+            for (0..2) |layer| for (0..shape.sections()) |section| {
+                if (!sameLight(before.light[layer][section], sections.light[layer][section])) changed[layer] |= @as(u32, 1) << @intCast(section);
+            };
+        }
+        self.light.unload(row);
+        // Room for it was found before the solve, and nothing took any since.
+        self.light.load(row, shape.count, shape.skylight, &sections) catch unreachable;
+        self.relighting.unset(row);
+        self.frame_stale.set(row);
+        self.dropPending(row);
+        if (changed[0] | changed[1] != 0) self.addUnsent(row, changed);
+        if (!held) self.domains.lightCame(row);
+    }
+
+    fn sameLight(a: lighting.patch.Light, b: lighting.patch.Light) bool {
+        return switch (a) {
+            .uniform => |level| switch (b) {
+                .uniform => |other| level == other,
+                .dense => |bytes| std.mem.allEqual(u8, bytes, @as(u8, level) * 17),
+            },
+            .dense => |bytes| switch (b) {
+                .uniform => |other| std.mem.allEqual(u8, bytes, @as(u8, other) * 17),
+                .dense => |others| std.mem.eql(u8, bytes, others),
+            },
+        };
     }
 
     fn beforeChanges(context: *anyopaque) void {
