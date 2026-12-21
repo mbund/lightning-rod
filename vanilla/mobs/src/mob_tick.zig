@@ -36,6 +36,8 @@ const Findings = struct {
     touched: u32 = 0,
     /// Its size changed, as growing up changes it: what it read of blocks was read at the old one.
     resized: bool = false,
+    /// The motion its travel started from, if it travelled.
+    travelled_from: ?[3]f64 = null,
 };
 
 pub fn tick(mobs: *Mobs, mob: Mob) !void {
@@ -67,11 +69,17 @@ fn restsInPlace(mobs: *const Mobs, mob: Mob) bool {
     return mobs.resting and std.meta.eql(mob.motion.position, mob.motion.rest_position);
 }
 
-/// Whether a tick that left the mob standing still on the ground, moving only as gravity pulls it
+/// Whether a tick that left the mob standing still on blocks, moving only as gravity pulls it
 /// into the floor, with nothing in or under it acting on it and no mob touching it, rests it.
+/// Its travel must have left its motion as it found it, so the next travel would too: a fall
+/// faster than gravity pulls that stopped where it began bounces off a bed or slime, as 26.2's
+/// Entity.restituteMovementAfterCollisions has it, and the next travel follows the bounce. And
+/// what holds it up must be blocks: a boat or another body it stands on moves with no edit to
+/// wake it.
 fn settle(mobs: *Mobs, mob: Mob, findings: Findings) !bool {
+    if (findings.travelled_from) |from| if (!std.meta.eql(from, mob.motion.velocity)) return false;
     const rests = !mob.entity.removed and mob.alive() and mob.part(.effects) == null and !findings.in_wall and !findings.resized and !findings.blocks_acted and findings.touched == 0 and
-        mob.motion.on_ground and !mob.motion.horizontal_collision and std.meta.eql(mob.motion.position, mob.motion.old_position) and
+        mob.motion.on_ground and !mob.motion.on_ground_no_blocks and !mob.motion.horizontal_collision and std.meta.eql(mob.motion.position, mob.motion.old_position) and
         mob.motion.velocity[0] == 0 and mob.motion.velocity[2] == 0 and mob.motion.fall_distance == 0 and
         !mob.entity.touching_water and mob.entity.lava_height == 0 and !mob.entity.eye_in_water and
         !mob.entity.in_powder_snow and !mob.entity.was_in_powder_snow and mob.entity.ticks_frozen == 0 and mob.entity.fire_ticks == 0 and
@@ -293,6 +301,7 @@ fn aiStep(mobs: *Mobs, mob: Mob, findings: *Findings) !void {
     if (mob_effects.has(mobs, mob, effect_ids.slow_falling) or mob_effects.has(mobs, mob, effect_ids.levitation)) mob.motion.fall_distance = 0;
     const input: [3]f32 = .{ mob.living.strafe, mob.living.vertical_input, mob.living.forward };
     if (!mob.control.no_ai) {
+        findings.travelled_from = mob.motion.velocity;
         // At rest with no input, travel pulls the mob into the floor and back as last tick.
         const still = std.meta.eql(input, [3]f32{ 0, 0, 0 }) and std.meta.eql(mob.motion.velocity, mob.motion.rest_velocity);
         if (restsInPlace(mobs, mob) and still) {
