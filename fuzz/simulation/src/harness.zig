@@ -26,6 +26,7 @@ const explorer = @import("explorer.zig");
 const Explorer = explorer.Explorer;
 const Player = explorer.Player;
 const Terrain = @import("terrain").terrain.Terrain;
+const Streaming = @import("terrain").streaming.Streaming;
 const light_tile = @import("terrain").lighting.tile;
 const World = explorer.World;
 
@@ -346,9 +347,14 @@ const terrain_steps_max = 4096;
 /// between any two of them: a tile copied and solved, or light taken and read.
 fn interleave(server: *Server, random: std.Random) !void {
     const steps = comptime std.enums.values(Terrain.Step);
+    _ = try gap(server, random, if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(usize, 2 * steps.len) else terrain_steps_max);
+}
+
+/// A gap whose terrain stops after `stop` steps, if it is not quiet before. Whether it is quiet.
+fn gap(server: *Server, random: std.Random, stop: usize) !bool {
+    const steps = comptime std.enums.values(Terrain.Step);
     const terrain = server_module.streamed;
     assert(terrain == null or terrain == &server.terrain);
-    const stop: usize = if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(usize, 2 * steps.len) else terrain_steps_max;
     var turns = random.uintLessThan(usize, 4);
     var quiet: usize = 0;
     var taken: usize = 0;
@@ -372,8 +378,10 @@ fn interleave(server: *Server, random: std.Random) !void {
         quiet = if (progressed) 0 else quiet + 1;
         taken += 1;
     }
-    if (terrain != null and quietTerrain(terrain.?, quiet)) try floodWaitsOnWork(terrain.?);
+    const quieted = terrain == null or quietTerrain(terrain.?, quiet);
+    if (terrain != null and quieted) try floodWaitsOnWork(terrain.?);
     try server.keeper.check();
+    return quieted;
 }
 
 /// Whether terrain ran out of work: a pass of steps did nothing, and no generation is queued. A
@@ -406,14 +414,13 @@ fn floodWaitsOnWork(terrain: *Terrain) !void {
     }
 }
 
-/// Ticks without events that light and streaming get to settle in, after a run's last tick. Past
-/// them something waits forever: a change it waits on was never told of.
-const settle_max = 200;
-
-/// Light is a function of the blocks, and nothing waits forever: once events end, ticks and
-/// terrain's passes go on until no player's stream, flood or light waits on anything and every
-/// column the tick holds is lit, then the light of each equals light solved again from its blocks.
-/// Its ticks are not the run's: nothing records them. Whether it held.
+/// Light is a function of the blocks, and nothing waits forever: once events end, ticks go on,
+/// terrain running to quiet in each gap as its thread does when nothing stops it, until no
+/// player's stream, flood or light waits on anything and every column the tick holds is lit, then
+/// the light of each equals light solved again from its blocks. However many ticks real work
+/// takes, none is too many: what fails is a gap that ends with terrain quiet while columns wait and
+/// nothing is on its way to them, as nothing then ever comes. Its ticks are not the run's: nothing
+/// records them, and no wait of them is measured. Whether it held.
 fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64, writer: *std.Io.Writer) !bool {
     const simulation = server.simulation;
     const streaming = server.terrain.streaming;
@@ -424,6 +431,9 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
     const recording = server_module.recording;
     server_module.recording = null;
     defer server_module.recording = recording;
+    const waits = server_module.waits;
+    server_module.waits = null;
+    defer server_module.waits = waits;
     var handles: [2]sessions.Handle = undefined;
     var count: usize = 0;
     for (events.players) |player| if (player.present) {
@@ -432,18 +442,27 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
     };
     var counters: [3]u64 = @splat(0);
     var unlit: usize = 0;
-    const settled = for (0..settle_max) |tick| {
+    var settled: usize = 0;
+    while (true) {
         for (handles[0..count]) |handle| server.service.credit[handle.index].store(@as(u64, handle.generation) << 32 | sessions.Service.active, .release);
+        const streams = streamsAt(streaming);
         try server_module.tickOnce(simulation, server.service, handles[0..count], .one_moving, &counters[0], &counters[1], &counters[2]);
-        try interleave(server, random);
+        const quiet = try gap(server, random, terrain_steps_max);
+        settled += 1;
         unlit = 0;
         var rows = domains.simulation.iterator(.readable);
         while (rows.next()) |change| unlit += @intFromBool(!blocks.thereRow(change.row) or !memory.light.isLit(change.row));
-        if (unlit == 0 and !streaming.pending and streaming.lightSettled() and lighting.held == null) break tick + 1;
-    } else {
-        try writer.print("fuzz seed={d} light never settled: streaming pending {}, flood {}, light settled {}, columns unlit {d}\n", .{ seed, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit });
+        if (unlit == 0 and !streaming.pending and streaming.lightSettled() and lighting.held == null) break;
+        // Terrain still at work after the most steps a gap takes is not waiting on anything.
+        if (!quiet) continue;
+        if (idleBesideWork(server)) |work| {
+            try writer.print("fuzz seed={d} terrain went quiet {d} ticks after the last with {s} it could do\n", .{ seed, settled, work });
+            return false;
+        }
+        if (onItsWay(server, streamsAt(streaming) != streams)) continue;
+        try writer.print("fuzz seed={d} light stalled {d} ticks after the last: terrain quiet and nothing on its way, streaming pending {}, flood {}, light settled {}, columns unlit {d}, blocks wanted {d}, light wanted {d}\n", .{ seed, settled, streaming.pending, streaming.geometry.active != null, streaming.lightSettled(), unlit, blocks.wanted_count, memory.wanted_count });
         return false;
-    };
+    }
     // A tile at a time, the columns of each read from one solve: the first column of a tile met
     // checks every column of it.
     var columns: usize = 0;
@@ -473,6 +492,40 @@ fn lightSettles(server: *Server, events: *Events, random: std.Random, seed: u64,
     }
     try writer.print("fuzz seed={d} light settled {d} ticks after the last, {d} columns lit as their blocks are\n", .{ seed, settled, columns });
     return true;
+}
+
+/// Work terrain could do that it left as it went quiet: a column asked for, or light. A pass that
+/// did any of it made progress, so none is left once a pass made none.
+fn idleBesideWork(server: *Server) ?[]const u8 {
+    if (server.terrain.chunks.column_loader) |loader| for (loader.slots) |slot| if (slot.state == .asked) return "blocks asked for";
+    const memory = server.terrain.streaming.deps.lighting.memory.?;
+    if (memory.op_count != 0 or memory.working_count != 0) return "light asked for";
+    return null;
+}
+
+/// Whether anything the columns wait on is on its way as terrain went quiet: answers it made that
+/// the next tick takes, light a tile kept since lights, a tile held for light the tick hands, light
+/// handed to make frames of, frames asked of memory, the tick's own work on light, which each tick
+/// does its share of, or a stream that delivered this tick and has more for the next, as clients
+/// take a batch a tick. What the tick wants it asks for as it can, so if nothing is on its way, it
+/// could not.
+fn onItsWay(server: *Server, streams_moved: bool) bool {
+    const lighting = server.terrain.streaming.deps.lighting;
+    const memory = lighting.memory.?;
+    if (server.simulation.get(vanilla.WorldBlocks).asked_count != 0) return true;
+    if (memory.results.count != 0 or lighting.held != null) return true;
+    const kept = lighting.tiles_kept.load(.acquire);
+    for (memory.asked[0..memory.asked_count]) |asked| if (!asked.waiting or asked.kept != kept) return true;
+    for (memory.handover.entries, memory.handover.used) |entry, used| if (used and entry.ready) return true;
+    if (memory.request_count != 0 or (server.terrain.streaming.pending and streams_moved)) return true;
+    return memory.relight_count != 0 or memory.pending.len != 0 or memory.unsent_count != 0;
+}
+
+/// Where every stream is in its delivery, which changes as any delivers.
+fn streamsAt(streaming: *const Streaming) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    for (streaming.streams) |stream| hasher.update(std.mem.asBytes(&[_]usize{ stream.cursor, stream.delivered, @backingInt(stream.setup) }));
+    return hasher.final();
 }
 
 fn tileOf(column: entities.Column) [3]i32 {
@@ -1260,11 +1313,15 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
     var starts: server_module.Starts = .{ .io = io };
     server_module.starts = &starts;
     defer server_module.starts = null;
+    var waits: server_module.Waits = .{ .allocator = allocator };
+    defer waits.deinit();
+    server_module.waits = &waits;
+    defer server_module.waits = null;
     if (options.mode == .power) {
         const checked = try fuzzPower(allocator, options, explorers, swarm, &straight, source, &clock, writer);
         const ticks = straight.inputs.items.len;
         if (checked) |counts| {
-            try writer.print("fuzz seed={d} mode=power: {d} ticks ({?d} warm) at {d} a second, {d} operations, {d} power cuts ({d} at an operation, {d} as it stopped, {d} of those holding its rows, {d} more drawn and left out of samples of {d}) at {d} us each, {d} settles, every one agrees, {d:.1} s, {d} opens at {d:.1} ms, {d} releases at {d:.1} ms, {d} tile solves in {d} starts, at most {d} in one, {d} wasted", .{ seed, ticks, straight.warm, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, counts.stopping, straight.stops_held, counts.not_taken, Cuts.sample_max, clock.microsecondsPerCheck(), counts.settles, clock.seconds(), starts.opens.count, starts.opens.meanMilliseconds(), starts.releases.count, starts.releases.meanMilliseconds(), starts.tile_solves, starts.restarts, starts.tile_solves_most, starts.tile_wasted });
+            try writer.print("fuzz seed={d} mode=power: {d} ticks ({?d} warm) at {d} a second, {d} operations, {d} power cuts ({d} at an operation, {d} as it stopped, {d} of those holding its rows, {d} more drawn and left out of samples of {d}) at {d} us each, {d} settles, every one agrees, {d:.1} s, {d} opens at {d:.1} ms, {d} releases at {d:.1} ms, {d} tile solves in {d} starts, at most {d} in one, {d} wasted, waits at most {d} ticks to deliver and {d} unlit", .{ seed, ticks, straight.warm, clock.ticksPerSecond(ticks), counts.operations, counts.cuts, counts.at_operations, counts.stopping, straight.stops_held, counts.not_taken, Cuts.sample_max, clock.microsecondsPerCheck(), counts.settles, clock.seconds(), starts.opens.count, starts.opens.meanMilliseconds(), starts.releases.count, starts.releases.meanMilliseconds(), starts.tile_solves, starts.restarts, starts.tile_solves_most, starts.tile_wasted, waits.delivery_most, waits.unlit_most });
         } else try writer.print("fuzz seed={d} mode=power: {d} ticks, PARTED, {d:.1} s", .{ seed, ticks, clock.seconds() });
         try swarm.print(writer);
         try printBound(writer, straight.bound);
@@ -1283,7 +1340,7 @@ fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorer
         if (!try replayTo(allocator, explorers, swarm, &straight, again.random(), writer)) agreed = false;
         ticks *= 2;
     }
-    try writer.print("fuzz seed={d} mode={t}: {d} ticks ({?d} warm) at {d} a second, {d} crashes at {d} us each, {s} on {d} parts, {d:.1} s, {d} opens at {d:.1} ms, {d} releases at {d:.1} ms, {d} tile solves in {d} starts, at most {d} in one, {d} wasted, crashes after", .{ seed, options.mode, ticks, straight.warm, clock.ticksPerSecond(ticks), clock.checks, clock.microsecondsPerCheck(), if (agreed) "every one agrees" else "PARTED", straight.count, clock.seconds(), starts.opens.count, starts.opens.meanMilliseconds(), starts.releases.count, starts.releases.meanMilliseconds(), starts.tile_solves, starts.restarts, starts.tile_solves_most, starts.tile_wasted });
+    try writer.print("fuzz seed={d} mode={t}: {d} ticks ({?d} warm) at {d} a second, {d} crashes at {d} us each, {s} on {d} parts, {d:.1} s, {d} opens at {d:.1} ms, {d} releases at {d:.1} ms, {d} tile solves in {d} starts, at most {d} in one, {d} wasted, waits at most {d} ticks to deliver and {d} unlit, crashes after", .{ seed, options.mode, ticks, straight.warm, clock.ticksPerSecond(ticks), clock.checks, clock.microsecondsPerCheck(), if (agreed) "every one agrees" else "PARTED", straight.count, clock.seconds(), starts.opens.count, starts.opens.meanMilliseconds(), starts.releases.count, starts.releases.meanMilliseconds(), starts.tile_solves, starts.restarts, starts.tile_solves_most, starts.tile_wasted, waits.delivery_most, waits.unlit_most });
     for (straight.crashes.items) |crash| try writer.print(" {d}({t})", .{ crash.tick, crash.why });
     try swarm.print(writer);
     try printBound(writer, straight.bound);

@@ -76,6 +76,80 @@ pub const Starts = struct {
     }
 };
 
+/// Where the longest waits of a run are measured, tick by tick, for whoever reports them.
+pub var waits: ?*Waits = null;
+
+/// The longest waits of a run in ticks, measured and not checked: a column a player's view takes,
+/// from when it came into the view until it was sent, and a column the tick holds, from when it
+/// came until it was lit. Each tick looks at every column of each view and every column held.
+pub const Waits = struct {
+    allocator: std.mem.Allocator,
+    /// The server whose columns are followed: a crash or a replay starts them again.
+    simulation: ?*Simulation = null,
+    ticks: u64 = 0,
+    delivery_most: u64 = 0,
+    unlit_most: u64 = 0,
+    /// By player, then by column of the view's square, wrapped.
+    views: []Since = &.{},
+    side: usize = 0,
+    /// By row of the tick's columns.
+    rows: []Since = &.{},
+
+    const Since = struct { world: u32 = 0, x: i32 = 0, z: i32 = 0, since: u64 = 0, seen: u64 = 0 };
+
+    pub fn deinit(self: *Waits) void {
+        self.allocator.free(self.views);
+        self.allocator.free(self.rows);
+    }
+
+    fn observe(self: *Waits, simulation: *Simulation, terrain: *Terrain) !void {
+        const streaming = terrain.streaming;
+        const memory = streaming.deps.lighting.memory orelse return;
+        const blocks = simulation.get(vanilla.WorldBlocks);
+        if (self.simulation != simulation) {
+            self.simulation = simulation;
+            const radius: usize = @intCast(streaming.deps.players.config.render_distance);
+            self.side = 2 * radius + 1;
+            self.allocator.free(self.views);
+            self.views = &.{};
+            self.views = try self.allocator.alloc(Since, streaming.views.len * self.side * self.side);
+            @memset(self.views, .{});
+            self.allocator.free(self.rows);
+            self.rows = &.{};
+            self.rows = try self.allocator.alloc(Since, memory.light.counts.len);
+            @memset(self.rows, .{});
+        }
+        self.ticks += 1;
+        var rows = blocks.deps.domains.simulation.iterator(.readable);
+        while (rows.next()) |change| {
+            const unlit = !blocks.thereRow(change.row) or !memory.light.isLit(change.row);
+            self.unlit_most = @max(self.unlit_most, self.waited(&self.rows[change.row], change.column.world, change.column.x, change.column.z, unlit));
+        }
+        const radius: i32 = @intCast(self.side / 2);
+        for (streaming.views, 0..) |view, index| {
+            if (view.handle == null) continue;
+            var z = view.center.z - radius;
+            while (z <= view.center.z + radius) : (z += 1) {
+                var x = view.center.x - radius;
+                while (x <= view.center.x + radius) : (x += 1) {
+                    const sent = streaming.sentInView(index, .{ .x = x, .z = z }) orelse continue;
+                    const wrap: i32 = @intCast(self.side);
+                    const place = (index * self.side + @as(usize, @intCast(@mod(z, wrap)))) * self.side + @as(usize, @intCast(@mod(x, wrap)));
+                    self.delivery_most = @max(self.delivery_most, self.waited(&self.views[place], view.world, x, z, !sent));
+                }
+            }
+        }
+    }
+
+    /// Ticks a column has waited, counting this one, if it still waits, else none. A column not
+    /// seen at the last tick starts again.
+    fn waited(self: *const Waits, entry: *Since, world: u32, x: i32, z: i32, waiting: bool) u64 {
+        const same = entry.seen + 1 == self.ticks and entry.world == world and entry.x == x and entry.z == z;
+        entry.* = .{ .world = world, .x = x, .z = z, .seen = self.ticks, .since = if (!waiting) 0 else if (same and entry.since != 0) entry.since else self.ticks };
+        return if (waiting) self.ticks - entry.since + 1 else 0;
+    }
+};
+
 /// boss_bar in 1.21.8, the release the check builds: other releases hash it too.
 const boss_bar_id: ?u8 = if (protocols.implementations[0].protocol_number == 772) 9 else null;
 
@@ -525,6 +599,7 @@ pub fn tickOnce(simulation: *Simulation, service: *sessions.Service, handles: []
     if (streamed) |terrain| if (!stepping) try terrain.poll();
     timer.end();
     tick_time.* += @intCast(std.Io.Clock.now(.awake, simulation.io).nanoseconds - tick_started);
+    if (waits) |measured| if (streamed) |terrain| try measured.observe(simulation, terrain);
     var batch = service.outputBatch();
     while (batch.next()) |packet| {
         // Its clients take each batch of chunks as it comes.

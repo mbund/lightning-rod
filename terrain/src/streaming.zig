@@ -3617,6 +3617,17 @@ pub const Streaming = struct {
         return self.hasSent(index, at) and self.delivered_at[self.columnIndex(index, at)] + 2 <= ticks;
     }
 
+    /// Whether the player's client was sent a column its view takes, null for a column outside the
+    /// view or a stream not delivering yet: what measures how long a column waits to go out.
+    pub fn sentInView(self: *const Streaming, index: usize, at: Position) ?bool {
+        const view = self.views[index];
+        const stream = self.streams[index];
+        const handle = view.handle orelse return null;
+        if (!view.ready or stream.setup != .streaming or stream.generation != handle.generation) return null;
+        if (!chunk_horizon.contains(self.viewDistance(view.view_distance), view.center, at)) return null;
+        return self.hasSent(index, at);
+    }
+
     pub fn visibilityReady(self: *const Streaming, index: usize, at: Position) bool {
         return self.hasSent(index, at) and
             self.stale[self.columnIndex(index, at)] & ~self.occludedMask(index, at) == 0;
