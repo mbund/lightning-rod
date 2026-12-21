@@ -340,9 +340,9 @@ const terrain_steps_max = 4096;
 
 /// What a server's threads do between ticks, in an order the seed draws: the keeper's and
 /// maintenance's turns, as many as drawn, of those the seed lets take turns, and terrain's steps.
-/// Terrain takes passes until one does nothing, as its thread does between ticks, but some gaps
-/// stop it at a drawn step, so a tick comes between any two of them: a tile copied and solved, or
-/// light taken and read.
+/// Terrain takes passes until one does nothing and no generation is queued, as its thread and the
+/// generation workers do between ticks, but some gaps stop it at a drawn step, so a tick comes
+/// between any two of them: a tile copied and solved, or light taken and read.
 fn interleave(server: *Server, random: std.Random) !void {
     const steps = comptime std.enums.values(Terrain.Step);
     const terrain = server_module.streamed;
@@ -352,7 +352,7 @@ fn interleave(server: *Server, random: std.Random) !void {
     var quiet: usize = 0;
     var taken: usize = 0;
     while (true) {
-        const stepping = terrain != null and quiet < steps.len and taken < stop;
+        const stepping = terrain != null and !quietTerrain(terrain.?, quiet) and taken < stop;
         if (turns == 0 and !stepping) break;
         if (turns > 0 and (!stepping or random.uintLessThan(u8, 4) == 0)) {
             turns -= 1;
@@ -371,14 +371,21 @@ fn interleave(server: *Server, random: std.Random) !void {
         quiet = if (progressed) 0 else quiet + 1;
         taken += 1;
     }
-    if (terrain != null and quiet == steps.len) try floodWaitsOnWork(terrain.?);
+    if (terrain != null and quietTerrain(terrain.?, quiet)) try floodWaitsOnWork(terrain.?);
     try server.keeper.check();
 }
 
-/// Terrain ran out of work: a flood that waits, skipping its reads, has nothing to read, and the
-/// tile it waits on is in the producer with generation queued for its window or light handed for
-/// it, which the next gap resumes. Its batch is read again for real, as the next read after a lost
-/// wakeup would. A flood its next pass reads again is not waiting.
+/// Whether terrain ran out of work: a pass of steps did nothing, and no generation is queued. A
+/// copy queues generation for the tile it could not copy yet and does nothing itself, and workers
+/// take that between ticks.
+fn quietTerrain(terrain: *Terrain, quiet: usize) bool {
+    return quiet >= std.enums.values(Terrain.Step).len and terrain.chunks.generation.queued_count == 0;
+}
+
+/// Terrain ran out of work, generation included: a flood that waits, skipping its reads, has
+/// nothing to read, and the tile it waits on is in the producer with light handed for it, which the
+/// next gap resumes. Its batch is read again for real, as the next read after a lost wakeup would.
+/// A flood its next pass reads again is not waiting.
 fn floodWaitsOnWork(terrain: *Terrain) !void {
     const streaming = terrain.streaming;
     if (!streaming.floodWaits()) return;
@@ -392,7 +399,7 @@ fn floodWaitsOnWork(terrain: *Terrain) !void {
     }
     // Held only by light handed for it, which the next gap makes frames of.
     const held = streaming.producing orelse streaming.flood_waiting orelse return;
-    if (terrain.chunks.generation.queued_count == 0 and !streaming.deps.lighting.handedIn(held.world, held.at.x * light_tile, held.at.z * light_tile)) {
+    if (!streaming.deps.lighting.handedIn(held.world, held.at.x * light_tile, held.at.z * light_tile)) {
         std.log.err("flood tile {d},{d} waits on nothing queued", .{ held.at.x, held.at.z });
         return error.FloodTileUnresolved;
     }
