@@ -513,13 +513,29 @@ pub const Server = struct {
         self.memory.deinit();
     }
 
-    /// Stops as a server does, checkpointing on the way out.
+    /// Stops as a server does, checkpointing on the way out. A disk that fills as it stops, or a
+    /// WAL its stop outgrows, halts it as in a tick: the file is named, which tells it stopped so,
+    /// and the server is let go as a crash would leave it. Any other failure to stop is a bug.
     pub fn close(self: *Server) void {
-        self.leaveLight();
-        self.stopThreads(false);
-        self.closeSimulation();
-        self.stopKeeper();
+        self.stop() catch |err| {
+            if (!self.damage.full and !self.damage.wal) std.debug.panic("fuzz shutdown failed: {t}", .{err});
+            _ = self.letGo();
+            return;
+        };
+        self.maintenance.stop();
         self.release();
+    }
+
+    /// The clean stop of `close`: the light in memory made into frames, the simulation's stop
+    /// commit, then the keeper, the last to write.
+    fn stop(self: *Server) !void {
+        if (streamed == &self.terrain) try self.terrain.leave();
+        self.stopThreads(false);
+        try self.simulation.close(deadline(self.io));
+        self.closed_commits = self.keeper.commits.load(.acquire);
+        if (self.keeper.rows_since_commit.load(.acquire)) std.debug.panic("rows after the simulation closed", .{});
+        self.keeper.stop();
+        try self.keeper.check();
     }
 
     /// Stops as a crash would: nothing more is committed, and what the store holds past its last

@@ -647,7 +647,9 @@ fn fuzzStraight(allocator: std.mem.Allocator, options: Options, explorers: []con
     open = false;
     server.close();
     const since = clock.now();
-    const stopped = deterministic.disk.image(.{ .mode = .persist });
+    // A stop the disk filled under was let go as a crash: the crash after the last tick checks
+    // what it left, and no stop anchors it.
+    const stopped: ?*SimulatedDisk = if (server.damage.name() == null) deterministic.disk.image(.{ .mode = .persist }) else null;
     const agreed = try fuzzCrash(allocator, &check, explorers, tape, tape.crashes.items[tape.crashes.items.len - 1], image, stopped, writer);
     clock.checked(since);
     return agreed;
