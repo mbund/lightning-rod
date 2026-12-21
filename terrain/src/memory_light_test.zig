@@ -574,9 +574,10 @@ test "light that comes beside an edit whose patch was put off waits for the patc
     try testing.expect(beside != none and lamp != none);
     try testing.expect(!fixture.memory().light.isLit(beside) and fixture.memory().light.isLit(lamp));
     // Edits in five columns far off, then the lamp put out: its patch waits five ticks, while the
-    // tile of column 4, 0 is prepared, after the edit, and its light comes.
+    // tile of column 4, 0 is prepared, after the edit, and its light comes. Each lights only columns
+    // in memory and lit, so each patch spends its tick and none is solved again.
     count = 0;
-    for ([_][2]i32{ .{ -24, 40 }, .{ -8, 40 }, .{ 8, 40 }, .{ -24, -40 }, .{ -8, -40 } }) |at| {
+    for ([_][2]i32{ .{ -8, -24 }, .{ -8, 40 }, .{ 24, -24 }, .{ 24, 40 }, .{ -8, 8 } }) |at| {
         placements[count] = .{ .position = .{ .x = at[0], .y = 30, .z = at[1] }, .state = state("minecraft:glowstone") };
         count += 1;
     }

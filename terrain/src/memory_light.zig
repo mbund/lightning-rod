@@ -384,6 +384,10 @@ pub const MemoryLight = struct {
                 asked.stale = true;
             };
         }
+        // Edits that reached the store not by way of memory are listed as written already, so writing
+        // heard of none of them: they are taken now, before light read ahead of them loads, and after
+        // the columns that went handed their light, which those near them leave stale.
+        self.gather();
         const replaying = self.inputs.replaying();
         if (replaying) {
             self.named_count = 0;
@@ -801,8 +805,9 @@ pub const MemoryLight = struct {
         const column = self.domains.simulation.columnOf(row);
         const key: Key = .{ .world = column.world, .x = column.x, .z = column.z };
         const shape = self.shapeOf(key.world).?;
-        // No patch starts from no light: what of the columns around it has some has it no more.
-        if (!self.light.isLit(row)) {
+        // No patch starts from no light, or from light kept while it is solved again, which is not
+        // of the blocks: what of the columns around it has some has it no more.
+        if (!self.light.isLit(row) or self.relighting.isSet(row)) {
             self.relight(key);
             return .done;
         }
@@ -811,6 +816,11 @@ pub const MemoryLight = struct {
         const count = self.light.counts[row];
         for (&rows, &blocks, 0..) |*held, *cells, index| {
             held.* = if (key.neighbour(index)) |at| self.rowOf(at) else null;
+            // A patch walks only light that is of the blocks: one that would reach light kept while
+            // it is solved again is out of reach and relights, as one reaching no light does.
+            if (held.*) |at| if (self.relighting.isSet(at)) {
+                held.* = null;
+            };
             const at = held.* orelse continue;
             if (!self.blocks.thereRow(at)) continue;
             for (cells[0..count], 0..) |*section, offset| section.* = self.blocks.view(.{ .row = at, .section = @intCast(offset) }).blocks;
