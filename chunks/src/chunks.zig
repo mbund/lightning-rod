@@ -1785,6 +1785,12 @@ pub const Chunks = struct {
     }
 
     pub fn poll(self: *Chunks) !void {
+        _ = try self.pass();
+    }
+
+    /// The store's own work, once. Whether it did anything, which wakes the terrain thread for
+    /// another pass.
+    pub fn pass(self: *Chunks) !bool {
         assert(self.ownsCurrentThread());
         // The derived cache found the disk full: nothing more is written, as for damage.
         if (self.cache.backend.store.derived_full.load(.acquire)) return error.DiskFull;
@@ -1800,6 +1806,7 @@ pub const Chunks = struct {
             progressed = try self.cache.backend.store.publishPrepared() != 0 or progressed;
         }
         if (progressed) self.ready().set(self.io);
+        return progressed;
     }
 };
 

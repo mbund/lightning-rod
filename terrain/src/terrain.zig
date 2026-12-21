@@ -25,15 +25,11 @@ pub const Terrain = struct {
         for (std.enums.values(Step)) |which| _ = try self.step(which);
     }
 
-    /// One step. Whether it did anything: the chunk store's own work is not counted, as it is done
-    /// for the steps around it.
+    /// One step. Whether it did anything, as what makes the terrain thread run another pass.
     pub fn step(self: *Terrain, which: Step) !bool {
         return switch (which) {
             .generate => !self.chunks.generation.parallel.load(.acquire) and try self.chunks.generation.processBatch(self.io) != 0,
-            .chunks => store: {
-                try self.chunks.poll();
-                break :store false;
-            },
+            .chunks => try self.chunks.pass(),
             .copy => try self.streaming.produce(.copy),
             .solve => try self.streaming.produce(.solve),
             .publish => try self.streaming.produce(.publish),
