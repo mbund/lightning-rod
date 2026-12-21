@@ -635,7 +635,12 @@ test "a stalled flood reads again once the tile it named is kept, or a frame is 
     var before: [chunks.classification.column_batch_max]u32 = undefined;
     var after: [chunks.classification.column_batch_max]u32 = undefined;
 
-    // With no tile made, the flood names one and waits on it, reading nothing meanwhile.
+    // With no tile made, the flood names one and waits on it. Generation it asked for wakes it to
+    // read again, and once none is queued, it reads nothing meanwhile.
+    for (0..256) |_| {
+        if (streaming.flood_stalled) |stall| if (terrain.generation.queued_count == 0 and stall.generated == terrain.generation.version()) break;
+        try Pass.run(service, streaming, terrain, false);
+    } else return error.GenerationNeverDone;
     const named, const count = try Pass.stalled(streaming, service, terrain, &batch);
     try std.testing.expect(streaming.holdsTile(named.world, named.at));
     Pass.known(streaming, batch[0..count], &before);

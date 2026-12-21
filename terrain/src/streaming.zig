@@ -882,7 +882,7 @@ pub const Streaming = struct {
     flood_waiting: ?Producing = null,
     /// The flood that last learned nothing from what is stored of the columns it asked for, and the
     /// tile it named: it reads them again once their blocks change, which makes it outdated, a frame
-    /// is kept anywhere, or the tile leaves the producer.
+    /// is kept anywhere, a section finishes generating, or the tile leaves the producer.
     flood_stalled: ?Stall = null,
     next_visibility_player: usize = 0,
     encoding: *chunk_encoding.Workspace,
@@ -1455,16 +1455,20 @@ pub const Streaming = struct {
     const Producing = struct { world: u32, at: Position, priority: chunks.GenerationPriority, flood: bool = false };
 
     /// A read of the flood that learned nothing: the flood by the count of those started, the tile
-    /// it named and the tiles kept before it read.
-    const Stall = struct { started: u64, world: u32, at: Position, kept: u64 };
+    /// it named, and the tiles kept and generation's completions before it read.
+    const Stall = struct { started: u64, world: u32, at: Position, kept: u64, generated: u64 };
 
     /// Whether the stalled flood still waits, skipping its reads. It reads again once its blocks
-    /// change, which outdates it, a frame is kept anywhere, or the producer lets its tile go: every
-    /// way a column of its batch becomes readable.
+    /// change, which outdates it, a frame is kept anywhere, a section it found not ready finishes
+    /// generating, or the producer lets its tile go: every way a column of its batch becomes
+    /// readable. A section of its batch can finish generating long before the tile it named is
+    /// kept, as that tile waits for its whole window and a solve, and forever while edits keep it
+    /// dirty.
     pub fn floodWaits(self: *Streaming) bool {
         const stalled = self.flood_stalled orelse return false;
         return self.geometry.active != null and self.geometry.started == stalled.started and !self.geometry.outdated and
-            self.deps.lighting.tiles_kept.load(.acquire) == stalled.kept and self.holdsTile(stalled.world, stalled.at);
+            self.deps.lighting.tiles_kept.load(.acquire) == stalled.kept and self.chunk_client.chunks.generation.version() == stalled.generated and
+            self.holdsTile(stalled.world, stalled.at);
     }
 
     /// Whether the producer still holds a tile: waiting for the flood, in hand, or its frames to
@@ -3839,8 +3843,10 @@ pub const Streaming = struct {
             };
             if (advanced.requests.len != 0) {
                 const taken = @min(advanced.requests.len, chunks.classification.column_batch_max);
-                // Counted before the read, so a frame kept while it reads is not missed.
+                // Counted before the read, so a frame kept or a section generated while it reads is
+                // not missed.
                 const kept = self.deps.lighting.tiles_kept.load(.acquire);
+                const generated = self.chunk_client.chunks.generation.version();
                 const turned_away = self.chunk_client.turnedAway();
                 const learned = try self.learnTopologies(advanced.requests[0..taken], index);
                 if (learned.waiting) |column| self.flood_waiting = .{ .world = column.world, .at = .{ .x = @divFloor(column.x, warm_tile), .z = @divFloor(column.z, warm_tile) }, .priority = .{ .urgency = .occupied, .player = index }, .flood = true };
@@ -3848,7 +3854,7 @@ pub const Streaming = struct {
                     self.pending = true;
                     if (learned.waiting != null) {
                         const tile = self.flood_waiting.?;
-                        self.flood_stalled = .{ .started = self.geometry.started, .world = tile.world, .at = tile.at, .kept = kept };
+                        self.flood_stalled = .{ .started = self.geometry.started, .world = tile.world, .at = tile.at, .kept = kept, .generated = generated };
                         // The producer has its tile to take: the pass that named it is not idle,
                         // and the next takes it rather than wait for the tick's end.
                         self.changed.set(self.io);
