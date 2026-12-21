@@ -1248,6 +1248,13 @@ fn powerCut(allocator: std.mem.Allocator, check: *const Check, straight: *Tape, 
 fn fuzzSeed(allocator: std.mem.Allocator, io: std.Io, options: Options, explorers: []const Explorer, seed: u64, swarm: *const Swarm, source: std.Random, writer: *std.Io.Writer) !bool {
     var straight: Tape = .{ .allocator = allocator, .seed = seed };
     defer straight.deinit();
+    // A run that fails before its line names the draw it failed under.
+    errdefer {
+        writer.print("fuzz seed={d} failed", .{seed}) catch {};
+        swarm.print(writer) catch {};
+        writer.writeAll("\n") catch {};
+        writer.flush() catch {};
+    }
     var clock: Clock = .init(io);
     var starts: server_module.Starts = .{ .io = io };
     server_module.starts = &starts;
