@@ -160,8 +160,10 @@ const Asked = struct { key: Key, row: u32, stamp: u64, stale: bool = false, wait
 /// a world without light kept.
 const Named = struct { key: Key, sequence: u64, version: u64, row: u32 = none, loaded: bool = false };
 
-/// `relit` counts relights asked of frames, `solved` relights solved on the tick.
-pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0 };
+/// `relit` counts relights asked of frames, `solved` relights solved on the tick, and `wide`,
+/// `unheld` and `roomless` relights sent to frames because the area outgrew the window, blocks of
+/// its window were not in memory, or there was no room for its light.
+pub const Counters = struct { patched: u64 = 0, steps: u64 = 0, relit: u64 = 0, solved: u64 = 0, wide: u64 = 0, unheld: u64 = 0, roomless: u64 = 0, deferred: u64 = 0, waited: u64 = 0, frames: u64 = 0, hits: u64 = 0, misses: u64 = 0, handed: u64 = 0, unhanded: u64 = 0, taken_back: u64 = 0 };
 
 /// Columns across the window a relight is solved in on the tick: the columns it lights and one
 /// beyond them on each side, whose blocks reach them.
@@ -1026,7 +1028,10 @@ pub const MemoryLight = struct {
                 }
             }
             break;
-        } else return self.relightFromFrames(key);
+        } else {
+            self.counters.wide += 1;
+            return self.relightFromFrames(key);
+        }
         // The blocks of every column it lights and those beside them are here.
         const window: Area = .{ .minimum = area.minimum - @as(@Vector(2, i32), @splat(1)), .maximum = area.maximum + @as(@Vector(2, i32), @splat(1)) };
         var columns: usize = 0;
@@ -1035,15 +1040,21 @@ pub const MemoryLight = struct {
             while (z <= window.maximum[1]) : (z += 1) {
                 var x = window.minimum[0];
                 while (x <= window.maximum[0]) : (x += 1) {
-                    const row = self.rowOf(.{ .world = key.world, .x = x, .z = z }) orelse return self.relightFromFrames(key);
-                    if (!self.blocks.thereRow(row)) return self.relightFromFrames(key);
+                    const row = self.rowOf(.{ .world = key.world, .x = x, .z = z });
+                    if (row == null or !self.blocks.thereRow(row.?)) {
+                        self.counters.unheld += 1;
+                        return self.relightFromFrames(key);
+                    }
                     columns += @intFromBool(area.contains(x, z));
                 }
             }
         }
         // Room for the light of every column it lights at its densest, beside what light on its way
         // and the blocks keep.
-        if (self.blocks.pool.freeCount() <= self.blocks.keptPages() + (self.asked_count + columns) * column_pages) return self.relightFromFrames(key);
+        if (self.blocks.pool.freeCount() <= self.blocks.keptPages() + (self.asked_count + columns) * column_pages) {
+            self.counters.roomless += 1;
+            return self.relightFromFrames(key);
+        }
         self.solveWindow(key.world, window, shape);
         self.counters.solved += 1;
         // A solve visits both layers of every section of every column it lights.
