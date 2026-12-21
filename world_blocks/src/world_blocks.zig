@@ -123,8 +123,9 @@ pub const WorldBlocks = struct {
     pub const id = "lightning_rod:world_blocks";
 
     pub const Configuration = struct {
-        /// Memory blocks in memory live in, an owner's budget. With none left columns wait for some,
-        /// and where nothing ticks then is where they wait.
+        /// Memory blocks in memory live in, an owner's budget. The light of them lives in it too, in
+        /// what the blocks leave. With none left columns wait for some, and where nothing ticks then
+        /// is where they wait.
         memory: usize = 256 * 1024 * 1024,
         /// Columns on their way from the terrain thread at once, each with room for its widest sections.
         loads: usize = 64,
@@ -852,15 +853,29 @@ pub const WorldBlocks = struct {
         try self.biome_free.reserve(self.biomes.len - self.biome_free.len);
     }
 
-    /// Pages kept for what the tick sets, as the entities' pool keeps them.
-    fn reservePages(self: *const WorldBlocks) usize {
-        return @min(self.pool.pageCount() / 4, @max(8, self.pool.pageCount() / 32));
+    /// Pages a pool of this many keeps for what the tick sets, as the entities' pool keeps them.
+    fn reservePages(pages: usize) usize {
+        return @min(pages / 4, @max(8, pages / 32));
+    }
+
+    /// The fewest pages a pool holding this many still has free to ask for a column with none on its
+    /// way: what the tick sets and the column at its widest. For whoever sizes the pool.
+    pub fn poolPages(held: usize) usize {
+        var pages = held + reservePages(held) + column_pages;
+        while (pages - reservePages(pages) - column_pages < held) pages += 1;
+        return pages;
+    }
+
+    /// Pages the blocks keep free to ask for one more column than those on their way. Whatever else
+    /// takes pages from the pool leaves these, as blocks come before all that is made of them.
+    pub fn keptPages(self: *const WorldBlocks) usize {
+        return reservePages(self.pool.pageCount()) + (self.asked_count + 1) * column_pages;
     }
 
     /// Asks for the columns wanted, as many as there is room for whatever they hold.
     fn ask(self: *WorldBlocks) void {
         while (self.wanted_count > 0 and self.asked_count < self.asked.len) {
-            if (self.pool.freeCount() < self.reservePages() + (self.asked_count + 1) * column_pages) return;
+            if (self.pool.freeCount() < self.keptPages()) return;
             const row = self.wanted[self.wanted_head];
             const held = &self.rows[row];
             if (held.state == .waiting) {

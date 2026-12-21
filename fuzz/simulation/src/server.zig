@@ -244,12 +244,17 @@ pub const Server = struct {
         const maximum = @max(options.slots, count);
         self.service = try sessions.Service.init(backing, io, .{ .context = &self.sink, .vtable = network.Transport.adapter(Sink) }, .{ .connections = maximum, .page_bytes = 65536, .protocols = selected });
         errdefer self.service.deinit();
+        // Players apart each keep 441 rows, a flat column 7.4 KiB of blocks and their lists and 2.5
+        // KiB of light as measured on columns fuzz seed 4, beside the pages the pool keeps free to
+        // ask for the next column.
+        const page_bytes = @import("chunks").section_tables.Pages.page_bytes;
+        const row_pages = std.math.divCeil(usize, maximum * 441 * (7_578 + 2_560), page_bytes) catch unreachable;
+        const block_memory = vanilla.WorldBlocks.poolPages(row_pages) * page_bytes;
         const plugins = lightning_rod.plugin.compose(.{
             lightning_rod.plugin.replace(vanilla.plugins(), .{
                 lightning_rod.plugin.configured(Players, .{ .maximum = maximum, .render_distance = options.view_distance, .simulation_distance = options.simulation_distance }),
                 lightning_rod.plugin.configured(Chunks, Chunks.Configuration.forPlayers(maximum)),
-                // Players apart each keep 441 rows of blocks, 5.3 KB a flat column as measured with 128.
-                lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = maximum * 441 * 6 * 1024, .blocks_of = game_data.registry.block_state_to_block }),
+                lightning_rod.plugin.configured(vanilla.WorldBlocks, vanilla.WorldBlocks.Configuration{ .memory = block_memory, .blocks_of = game_data.registry.block_state_to_block }),
                 lightning_rod.plugin.configured(vanilla.Entities, entityConfiguration(maximum, options.entity_memory)),
                 lightning_rod.plugin.configured(vanilla.Mobs, .{ .edits = options.mob_edits, .herd = options.herd }),
                 lightning_rod.plugin.configured(vanilla.EntitySyncs, .{ .trace_sends = options.digest }),

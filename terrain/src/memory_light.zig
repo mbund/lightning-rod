@@ -2,6 +2,9 @@
 //! the list of changes, and told of to whoever sends light to clients. The tick owns it and reads
 //! nothing for it. The terrain thread reads light from the frames kept for the same blocks and hands
 //! it over. A column with no frame waits for its tile to be prepared, which comes before any view's.
+//! Light is of blocks: none is loaded for a column before its blocks are here, and light never
+//! takes the pages the blocks keep to bring in their next column, so with little memory columns
+//! wait, and never for light that holds the room their blocks need.
 //!
 //! What an edit reaches that has no light yet is not patched: the columns around it are read again
 //! from frames made for their blocks as they are now. Light that comes for a column is not loaded
@@ -404,7 +407,15 @@ pub const MemoryLight = struct {
             // A world without light kept is never lit here, so its columns do not wait for it.
             if (self.shapeOf(change.column.world) == null) {
                 self.came(key, change.row, 2, 0);
-            } else if (!self.takeBack(key, change.row)) self.want(change.row);
+            } else self.want(change.row);
+        };
+        // A column back before its frame was made takes the light it went with once its blocks are
+        // here, as light is of them.
+        if (self.handed_any) for (0..self.wanted_count) |offset| {
+            const row = self.wanted[(self.wanted_head + offset) % self.wanted.len];
+            if (!self.domains.simulation.reachedRow(row, .readable) or self.light.isLit(row) or !self.blocks.thereRow(row)) continue;
+            const column = self.domains.simulation.columnOf(row);
+            _ = self.takeBack(.{ .world = column.world, .x = column.x, .z = column.z }, row);
         };
         self.takeResults();
         // A replayed tick loads the light its record names before it patches, as the tick it
@@ -430,8 +441,9 @@ pub const MemoryLight = struct {
     }
 
     /// A column back before its frame was made takes the light it went with, if nothing near it
-    /// changed that light since. Answers whether it is lit.
+    /// changed that light since. Its blocks are here. Answers whether it is lit.
     fn takeBack(self: *MemoryLight, key: Key, row: u32) bool {
+        assert(self.blocks.thereRow(row) and !self.light.isLit(row));
         if (!self.handed_any) return false;
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
@@ -439,11 +451,19 @@ pub const MemoryLight = struct {
         const slot = for (handover.entries, handover.used, 0..) |entry, used, slot| {
             if (used and !entry.ready and std.meta.eql(entry.key, key)) break slot;
         } else return false;
-        handover.used[slot] = false;
         const entry = &handover.entries[slot];
-        if (entry.stale or !std.meta.eql(self.shapeOf(key.world), entry.shape)) return false;
-        // A replayed tick takes back only light its record names.
-        if (self.inputs.replaying() and self.namedAt(key) == null) return false;
+        if (entry.stale or !std.meta.eql(self.shapeOf(key.world), entry.shape)) {
+            handover.used[slot] = false;
+            return false;
+        }
+        // A replayed tick takes back only light its record names, as the tick it replays found room
+        // for it beside what the blocks keep. Light not taken back is made into its frame if no frame
+        // is of it, and the column's light is read from frames once there is room.
+        if (if (self.inputs.replaying()) self.namedAt(key) == null else !self.room()) {
+            if (entry.dirty) entry.ready = true else handover.used[slot] = false;
+            return false;
+        }
+        handover.used[slot] = false;
         var sections: Sections = .{};
         for (0..2) |layer| for (0..entry.shape.sections()) |section| {
             const at = entry.slots[layer][section];
@@ -544,11 +564,11 @@ pub const MemoryLight = struct {
         return self.stamps;
     }
 
-    /// Memory kept for what patches make dense, as the blocks keep theirs, and for the light of
-    /// every column on its way and one more at its densest.
+    /// Memory for the light of every column on its way and one more at its densest, beside what the
+    /// blocks keep to ask for their next column: light is of blocks, so they come first, and light
+    /// never holds the room they need. What patches make dense comes from what the tick sets.
     fn room(self: *const MemoryLight) bool {
-        const pool = &self.blocks.pool;
-        return pool.freeCount() > @min(pool.pageCount() / 4, @max(8, pool.pageCount() / 32)) + (self.asked_count + 1) * column_pages;
+        return self.blocks.pool.freeCount() > self.blocks.keptPages() + (self.asked_count + 1) * column_pages;
     }
 
     /// Asks for the light of columns that have none, as many as may be on their way.
@@ -588,12 +608,20 @@ pub const MemoryLight = struct {
             }
             at += 1;
         }
-        while (self.wanted_count > 0 and self.asked_count < in_flight and self.room()) {
+        // Each wanted row is looked at once, as one whose blocks are not here goes to the back.
+        var looked: usize = 0;
+        const listed = self.wanted_count;
+        while (looked < listed and self.wanted_count > 0 and self.asked_count < in_flight and self.room()) : (looked += 1) {
             const row = self.wanted[self.wanted_head];
             self.listed.unset(row);
             self.wanted_head = (self.wanted_head + 1) % self.wanted.len;
             self.wanted_count -= 1;
             if (!self.domains.simulation.reachedRow(row, .readable) or (self.light.isLit(row) and !self.relighting.isSet(row))) continue;
+            // Light is of blocks: it is asked for once they are here.
+            if (!self.blocks.thereRow(row)) {
+                self.want(row);
+                continue;
+            }
             const column = self.domains.simulation.columnOf(row);
             const key: Key = .{ .world = column.world, .x = column.x, .z = column.z };
             const shape = self.shapeOf(key.world) orelse continue;
@@ -651,6 +679,11 @@ pub const MemoryLight = struct {
         // An edit near it not patched yet: light read before it is not of the blocks now, and light
         // read after it, patched over light from before it, is not exact. It is asked for again.
         if (self.editNear(asked.key)) return false;
+        // Light is of blocks: none is kept for a column whose blocks are not here, and none takes
+        // the room they keep. A replayed tick loads what its record names, as the tick it replays
+        // found room for it.
+        if (!self.blocks.thereRow(asked.row)) return false;
+        if (!self.inputs.replaying() and !self.room()) return false;
         var sections: Sections = .{};
         for (0..2) |layer| for (0..entry.shape.sections()) |section| {
             const slot = entry.slots[layer][section];
