@@ -874,6 +874,31 @@ test "a full disk refuses the commit that does not fit, names the file, and the 
     try std.testing.expectEqualSlices(u8, &expected, &page);
 }
 
+test "a transaction past the WAL's pages is refused, names the WAL, and the store reopens at the last commit" {
+    var deterministic: DeterministicIo = try .init(std.testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    var damage: storage.Damage = .{};
+    const options: storage.Store.Options = .{ .io_mode = .standard, .path = "wal/world", .maximum_wal_pages = storage.batch_size, .damage = &damage };
+    {
+        var store = try storage.Store.init(std.testing.allocator, io, options);
+        defer store.deinit();
+        const space = try store.openSpace("test");
+        try commitPages(&store, space, 1);
+        // New pages of one transaction, one at a time, until the WAL has no room for the next.
+        var ids: [1]storage.PageId = undefined;
+        const refused = for (0..storage.batch_size) |_| {
+            space.allocatePages(&ids) catch |err| break err;
+        } else return error.WalNeverFilled;
+        try std.testing.expectEqual(error.NoSpace, refused);
+        try std.testing.expect(damage.wal and !damage.full);
+        try std.testing.expectEqualStrings("world.wal", damage.name().?);
+    }
+    var store = try storage.Store.init(std.testing.allocator, io, options);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(u64, 1), store.lastTick());
+}
+
 /// Four new pages, the root the first of them, committed and synced.
 fn commitPages(store: *storage.Store, space: storage.Space, tick: u64) !void {
     var ids: [4]storage.PageId = undefined;

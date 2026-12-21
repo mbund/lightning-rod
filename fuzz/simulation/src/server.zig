@@ -377,18 +377,23 @@ pub const Server = struct {
         self.maintenance.stop();
     }
 
-    /// What failed a step: once the disk was full, whatever error reached the caller came of it,
-    /// as the store and the keeper fail every call after their first failure.
+    /// What failed a step: once the disk was full, or a tick's pages passed the WAL's budget,
+    /// whatever error reached the caller came of it, as the store and the keeper fail every call
+    /// after their first failure.
     pub fn failure(self: *const Server, result: anyerror!void) anyerror!void {
-        result catch |err| return if (self.damage.full) error.DiskFull else err;
+        result catch |err| {
+            if (self.damage.full) return error.DiskFull;
+            if (self.damage.wal) return error.WalFull;
+            return err;
+        };
     }
 
     /// Stops after a bound ended its run, as the embedded server does: terrain makes frames of the
     /// light in memory, the stop's commit goes through the keeper, and the keeper settles it. A
-    /// full disk halts as damage does, writing nothing more: the server is let go as a crash would
-    /// leave it. So is one whose stop failed. Whether it stopped cleanly.
+    /// full disk or a full WAL halts as damage does, writing nothing more: the server is let go as a
+    /// crash would leave it. So is one whose stop failed. Whether it stopped cleanly.
     pub fn stopAtBound(self: *Server, reason: anyerror) bool {
-        if (reason == error.DiskFull) return self.letGo();
+        if (reason == error.DiskFull or reason == error.WalFull) return self.letGo();
         const clean = clean: {
             if (streamed == &self.terrain) self.terrain.leave() catch break :clean false;
             self.stopThreads(false);

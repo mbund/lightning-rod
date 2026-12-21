@@ -693,6 +693,9 @@ pub const Damage = struct {
     /// No checksum of the file named failed: a row read from it failed a check of its contents,
     /// which a bug can do as well as damage.
     row: bool = false,
+    /// The file named was not damaged: it is the WAL, and a tick's pages passed the budget its
+    /// owner gave it.
+    wal: bool = false,
 
     pub fn name(self: *const Damage) ?[]const u8 {
         return if (self.name_len == 0) null else self.name_buffer[0..self.name_len];
@@ -720,6 +723,21 @@ pub const Damage = struct {
             self.full = true;
         };
         return error.DiskFull;
+    }
+
+    /// Tells the operator the WAL had no room left in its budget for the pages of a transaction,
+    /// keeps the first named, and gives the error to return. How many pages a tick writes has no
+    /// bound short of its tables' size, so no budget can be held to it at open: the operator gives
+    /// the WAL more. Nothing more is written, as for a full disk.
+    pub fn walFull(damage: ?*Damage, file: []const u8) error{NoSpace} {
+        assert(file.len > 0 and file.len <= std.fs.max_name_bytes);
+        std.log.warn("event=wal_full file={s}", .{file});
+        if (damage) |self| if (self.name_len == 0) {
+            @memcpy(self.name_buffer[0..file.len], file);
+            self.name_len = file.len;
+            self.wal = true;
+        };
+        return error.NoSpace;
     }
 
     /// Tells the operator which file holds a row whose contents failed a check, keeps the first
@@ -1503,6 +1521,14 @@ pub const Store = struct {
         return Damage.found(self.damage, file);
     }
 
+    /// A transaction's pages passed what the WAL may hold. A store given a damage to name names
+    /// its WAL there and the server halts, as for a full disk. Without one, or for a cache, the
+    /// transaction is refused alone.
+    fn walFull(self: *const Store) error{NoSpace} {
+        if (self.disposable or self.damage == null) return error.NoSpace;
+        return Damage.walFull(self.damage, self.wal_name);
+    }
+
     /// What a failed write of one of this store's files gives: a full disk names the file.
     fn writeFailure(self: *const Store, err: Error, file: []const u8) Error {
         return if (err == error.DiskFull) Damage.diskFull(self.damage, file) else err;
@@ -1946,7 +1972,7 @@ pub const Store = struct {
             }
             if (!duplicate) added += 1;
         }
-        if (self.locations.count() + added > self.limits.maximum_wal_pages) return error.NoSpace;
+        if (self.locations.count() + added > self.limits.maximum_wal_pages) return self.walFull();
         const frames = &self.buffers.frames;
         var indices: [batch_size]usize = undefined;
         var offsets: [batch_size]u64 = undefined;
@@ -2116,7 +2142,7 @@ pub const Store = struct {
             }
             for (ids[at..][0..count]) |id| {
                 const number = @backingInt(id);
-                if (!self.locations.contains(number) and self.locations.count() == self.limits.maximum_wal_pages) return error.NoSpace;
+                if (!self.locations.contains(number) and self.locations.count() == self.limits.maximum_wal_pages) return self.walFull();
                 const result = self.locations.getOrPutAssumeCapacity(number);
                 if (!result.found_existing) result.value_ptr.* = .{ .epoch = self.wal_epoch, .current = 0, .owner = @backingInt(space) };
                 const location = self.locationPtr(number).?;

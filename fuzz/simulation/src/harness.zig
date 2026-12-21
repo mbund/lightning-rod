@@ -118,10 +118,11 @@ pub fn setup(disk: *SimulatedDisk, swarm: *const Swarm) server_module.Setup {
 }
 
 /// Whether an error ends the run where it came: a bound the server has, past which vanilla would
-/// have crashed, as `host.boundReached` has it, or a full disk, which halts the server.
+/// have crashed, as `host.boundReached` has it, or a full disk or a tick's pages past the WAL's
+/// budget, either of which halts the server.
 fn isBound(err: anyerror) bool {
     return switch (err) {
-        error.EntitiesFull, error.MemoryExhausted, error.DiskFull => true,
+        error.EntitiesFull, error.MemoryExhausted, error.DiskFull, error.WalFull => true,
         else => false,
     };
 }

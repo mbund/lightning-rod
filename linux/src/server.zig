@@ -36,9 +36,10 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
             startup: ?Startup = null,
         };
 
-        /// Serves until stopped. A damaged world file, a disk too full to write one, or a row of it
-        /// failing a check stops the server with its error, which exits the process non-zero, and a
-        /// line naming the file for the operator to restore, free space for, or keep as it is.
+        /// Serves until stopped. A damaged world file, a disk too full to write one, a tick past the
+        /// WAL's budget, or a row of it failing a check stops the server with its error, which exits
+        /// the process non-zero, and a line naming the file for the operator to restore, free space
+        /// for, give more pages, or keep as it is.
         pub fn run(memory: *lightning_rod.Memory, init: std.process.Init, options: Options, environment: anytype) !void {
             var damage: storage.Damage = .{};
             // The tick under way when serving failed, none while the world opened.
@@ -49,6 +50,10 @@ pub fn Server(comptime Plugins: type, comptime Endpoint: type, comptime SessionP
                     const directory = std.fs.path.dirname(options.storage_path) orelse ".";
                     if (damage.full) {
                         std.log.err("event=disk_full_stopped file={s}/{s} error={t}: the disk had no room for the world file, the server stopped and wrote nothing more, free space and start it again", .{ directory, file, err });
+                        return err;
+                    }
+                    if (damage.wal) {
+                        std.log.err("event=wal_full_stopped file={s}/{s} error={t}: a tick wrote more pages than the world's WAL may hold, the server stopped and wrote nothing more, give the WAL more pages and start it again", .{ directory, file, err });
                         return err;
                     }
                     if (damage.row) {
