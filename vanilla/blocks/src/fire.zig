@@ -46,8 +46,9 @@ const directions = [6][3]i32{ .{ 0, -1, 0 }, .{ 0, 1, 0 }, .{ 0, 0, -1 }, .{ 0, 
 /// down, up.
 const sturdy_up: u8 = 1 << 5;
 const age_max = 15;
-/// Soul fire's one state, which burns bodies harder.
-var soul_fire_state: u16 = undefined;
+/// Soul fire's one state, which burns bodies harder. Found while compiling, so worlds opened on
+/// other threads only ever read it.
+var soul_fire_state: u16 = state_names.id("minecraft:soul_fire").?;
 
 /// Fire's states by age and faces, and the age of each, read from the state names once.
 pub const States = struct {
@@ -216,7 +217,6 @@ pub const Fire = struct {
 
     /// What fire does to the bodies inside it, which fixtures without fire's ticks register too.
     pub fn registerBodies(levels: *Levels) !void {
-        soul_fire_state = state_names.id("minecraft:soul_fire") orelse return error.UnknownBlockState;
         try levels.registerBehaviour(&.{ "minecraft:fire", "minecraft:soul_fire" }, .{ .context = &soul_fire_state, .inside = inside });
     }
 
