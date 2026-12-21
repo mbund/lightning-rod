@@ -77,10 +77,14 @@ pub const Log = struct {
     /// A new segment for a new run, after whatever is there. Its header is synced before it
     /// returns, so what is written after can be found.
     pub fn create(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, name: []const u8, identity: [16]u8, run: u64, number: u64, start: Position, buffer_bytes: usize) !Log {
+        const owned_name = try allocator.dupe(u8, name);
+        errdefer allocator.free(owned_name);
+        const buffer = try allocator.alloc(u8, buffer_bytes);
+        errdefer allocator.free(buffer);
         var self: Log = .{
             .io = io,
             .directory = directory,
-            .name = try allocator.dupe(u8, name),
+            .name = owned_name,
             .identity = identity,
             .run = run,
             .file = undefined,
@@ -88,7 +92,7 @@ pub const Log = struct {
             .oldest = number,
             .start = start,
             .written = 0,
-            .buffer = try allocator.alloc(u8, buffer_bytes),
+            .buffer = buffer,
         };
         try self.begin();
         return self;
@@ -103,13 +107,14 @@ pub const Log = struct {
 
     fn begin(self: *Log) !void {
         var buffer: [name_max]u8 = undefined;
-        self.file = try self.directory.createFile(self.io, segmentName(&buffer, self.name, self.segment), .{ .read = true, .truncate = true });
-        errdefer self.file.close(self.io);
+        const file = try self.directory.createFile(self.io, segmentName(&buffer, self.name, self.segment), .{ .read = true, .truncate = true });
+        errdefer file.close(self.io);
         const header = encodeHeader(self.identity, self.run, self.segment, self.start);
-        try self.file.writePositionalAll(self.io, &header, 0);
-        try self.file.sync(self.io);
+        try file.writePositionalAll(self.io, &header, 0);
+        try file.sync(self.io);
         try syncDirectory(self.io, self.directory);
         self.counters.fsyncs.add(2);
+        self.file = file;
         self.written = header_bytes;
         self.buffered = 0;
         self.hash = .init(0);
@@ -121,16 +126,24 @@ pub const Log = struct {
     }
 
     /// The segment ends, synced, and the next begins: a segment followed by one of its run is
-    /// whole on the disk, so damage in it is never taken for a tail a crash tore.
+    /// whole on the disk, so damage in it is never taken for a tail a crash tore. The ended one is
+    /// closed once the next began: a roll that fails, as on a full disk, leaves the log with the
+    /// segment it had, which its deinit closes, and no handle closed twice.
     pub fn roll(self: *Log) !void {
         try self.flush();
         try self.file.sync(self.io);
         self.counters.fsyncs.add(1);
-        const start = self.end();
-        self.file.close(self.io);
+        const ended = self.file;
+        const segment = self.segment;
+        const started = self.start;
+        self.start = self.end();
         self.segment += 1;
-        self.start = start;
+        errdefer {
+            self.segment = segment;
+            self.start = started;
+        }
         try self.begin();
+        ended.close(self.io);
     }
 
     /// Segments before one go: what they held is in the store, synced.
@@ -561,4 +574,20 @@ test "segments follow each other, one a crash left behind follows nothing, and d
     damaged.damage = &damage;
     try testing.expectError(error.Corrupt, readAll(&damaged));
     try testing.expectEqualStrings("d.log.000000000002", damage.name().?);
+}
+
+test "a roll the disk has no room for fails, and the log closes the segment it had once" {
+    var deterministic: storage.system.DeterministicIo = try .init(testing.allocator, .{});
+    defer deterministic.deinit();
+    const io = deterministic.io();
+    const directory = std.Io.Dir.cwd();
+    var log = try Log.create(testing.allocator, io, directory, "full", @splat(1), 1, 1, 0, 64);
+    defer log.deinit(testing.allocator);
+    try log.append(.rows, &.{"\x01\x00\x00\x00"});
+    try log.commit(1);
+    const end = log.end();
+    deterministic.disk.fill();
+    try testing.expectError(error.NoSpaceLeft, log.roll());
+    try testing.expectEqual(@as(u64, 1), log.segment);
+    try testing.expectEqual(end, log.end());
 }
