@@ -1365,8 +1365,10 @@ pub const Streaming = struct {
         defer self.deps.sessions.retryBackground(self.epoch);
         const turn = self.config.work.maximum(1) catch unreachable;
         const misses = self.misses_counted;
+        const mail = self.light_mail;
         const sent = try self.sendBatch(io, turn.operations);
-        const progressed = sent or self.misses_counted != misses;
+        // Mail taken is light owed that the light step sends.
+        const progressed = sent or self.misses_counted != misses or self.light_mail != mail;
         self.waits_for_ticks.store(self.pending, .release);
         if (progressed) self.changed.set(io);
         return progressed;
@@ -2806,18 +2808,29 @@ pub const Streaming = struct {
         var planned: usize = 0;
         var attempts: usize = 0;
         var cursor: usize = 0;
+        // Columns of the word at `cursor` this poll looked at and left owed, each looked at once,
+        // so one that waits does not hold back those after it.
+        var looked: u64 = 0;
         while (attempts < output.len) {
             if (cursor >= self.light_pending.words.count) break;
             const word = self.light_pending.words.indices[cursor];
             const index = word / self.grid.words;
             const view = self.views[index];
             const stream = self.streams[index];
-            const bits = self.light_pending.bits[word];
-            if (bits == 0 or view.handle == null or !view.ready or stream.generation != view.handle.?.generation or stream.life != view.life) {
+            const owed = self.light_pending.bits[word];
+            if (owed == 0 or view.handle == null or !view.ready or stream.generation != view.handle.?.generation or stream.life != view.life) {
                 self.light_pending.bits[word] = 0;
                 self.light_pending.words.remove(word);
+                looked = 0;
                 continue;
             }
+            const bits = owed & ~looked;
+            if (bits == 0) {
+                cursor += 1;
+                looked = 0;
+                continue;
+            }
+            looked |= bits & -%bits;
             const bit = (word % self.grid.words) * 64 + @ctz(bits);
             const side: i32 = @intCast(self.grid.width);
             const radius = self.deliveryRadius();
@@ -2832,16 +2845,10 @@ pub const Streaming = struct {
                 continue;
             }
             const slot = self.sentIndex(index, at);
-            if (!self.visibilityReady(index, at)) {
-                cursor += 1;
-                continue;
-            }
+            if (!self.visibilityReady(index, at)) continue;
             var duplicate = false;
             for (plans[0..planned]) |plan| duplicate = duplicate or (plan.world == view.world and self.sameLightFamily(plan.protocol, view.protocol) and std.meta.eql(plan.at, at) and plan.occluded == self.occludedMask(index, at));
-            if (duplicate) {
-                cursor += 1;
-                continue;
-            }
+            if (duplicate) continue;
             attempts += 1;
             var count: usize = 0;
             const recipients = self.recipients[planned * self.views.len ..][0..self.views.len];
@@ -2871,7 +2878,6 @@ pub const Streaming = struct {
             if (self.deps.sessions.backgroundEpoch() != self.epoch) break;
             const kept = frame orelse {
                 self.missed(index, view.world, at);
-                cursor += 1;
                 continue;
             };
             self.light_edit_counts.framed.add(1);
@@ -2892,7 +2898,6 @@ pub const Streaming = struct {
             publications[planned] = .{ .packet = packet, .length = bytes.len, .recipients = recipients[0..count] };
             plans[planned] = .{ .world = view.world, .at = at, .protocol = view.protocol, .occluded = self.occludedMask(index, at), .owner = index, .light = update };
             planned += 1;
-            cursor += 1;
         }
         self.deps.sessions.publishManyReady(publications[0..planned], admitted[0..planned]);
         var progressed = patched;

@@ -235,7 +235,6 @@ pub const MemoryLight = struct {
     /// The columns waiting for their tile, for the terrain thread to prepare first, and the tiles
     /// kept when each was found to have no frame. Under `mutex`.
     waiting: [in_flight]Key = undefined,
-    waiting_kept: [in_flight]u64 = undefined,
     waiting_count: usize = 0,
     frames: chunks.Light.Workspace,
     scratch: *[capacity][section_bytes]u8,
@@ -634,7 +633,6 @@ pub const MemoryLight = struct {
                 self.op_count += 1;
             } else {
                 self.waiting[self.waiting_count] = asked.key;
-                self.waiting_kept[self.waiting_count] = asked.kept;
                 self.waiting_count += 1;
             }
             at += 1;
@@ -1437,19 +1435,15 @@ pub const MemoryLight = struct {
         return true;
     }
 
-    /// Terrain thread. The columns the tick waits on for light that no kept frame lights yet. One
-    /// that a tile was kept since it was found to have no frame is read again by the next tick
-    /// anyway, so its tile is not looked at for it meanwhile.
+    /// Terrain thread. The columns the tick waits on for light that no kept frame lit as the tick
+    /// asked. Every one, however many tiles were kept since: a tile kept since is current, and
+    /// whoever looks for tiles to solve passes it, so the tiles of the others are solved in the
+    /// same gap and not one a tick.
     pub fn waitingColumns(self: *MemoryLight, output: *[in_flight]Key) []const Key {
         self.mutex.lockUncancelable(self.owner.deps.chunks.io);
         defer self.mutex.unlock(self.owner.deps.chunks.io);
-        const kept = self.owner.tiles_kept.load(.acquire);
-        var count: usize = 0;
-        for (self.waiting[0..self.waiting_count], self.waiting_kept[0..self.waiting_count]) |key, since| if (since == kept) {
-            output[count] = key;
-            count += 1;
-        };
-        return output[0..count];
+        @memcpy(output[0..self.waiting_count], self.waiting[0..self.waiting_count]);
+        return output[0..self.waiting_count];
     }
 
     /// The light a frame holds, if it is of the blocks as they are: all around it is saved. Read
