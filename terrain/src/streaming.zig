@@ -1366,9 +1366,11 @@ pub const Streaming = struct {
         const turn = self.config.work.maximum(1) catch unreachable;
         const misses = self.misses_counted;
         const mail = self.light_mail;
+        const epoch = self.epoch;
         const sent = try self.sendBatch(io, turn.operations);
-        // Mail taken is light owed that the light step sends.
-        const progressed = sent or self.misses_counted != misses or self.light_mail != mail;
+        // Mail taken is light owed that the light step sends, as is light owed that a send under
+        // the tick before voided, which the epoch taken now lets it send again.
+        const progressed = sent or self.misses_counted != misses or self.light_mail != mail or (self.epoch != epoch and !self.lightSettled());
         self.waits_for_ticks.store(self.pending, .release);
         if (progressed) self.changed.set(io);
         return progressed;
