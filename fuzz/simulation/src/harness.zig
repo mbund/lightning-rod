@@ -882,6 +882,9 @@ fn replayAfter(allocator: std.mem.Allocator, check: *const Check, explorers: []c
     var ignored: Tape = .{ .allocator = allocator, .seed = after_seed };
     defer ignored.deinit();
     for (0..away + after_crash_ticks) |index| {
+        // The tick a bound ended the recorded start in has no record: it runs live, as it did
+        // there, on the same events, so what reaches the bound is what reached it there.
+        if (index == after.inputs.items.len) server_module.replaying = null;
         var reached = boundOf(server.failure(fuzzTick(&server, &events, &ignored, away, index, &counters))) catch |err| {
             try writer.print("fuzz seed={d} tick={d} in {s}: {t}\n", .{ straight.seed, index + 1, label, err });
             return err;
