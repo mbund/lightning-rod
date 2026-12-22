@@ -92,7 +92,10 @@ jobs:
       - name: Warm ReleaseSafe fuzzer
         working-directory: ${{ matrix.directory }}
         run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build --release=safe -Dverify coverage --fuzz=1
+          # One step at a time: under --fuzz every run step reruns into a directory hashed from its
+          # arguments alone, and the codegen runs of the protocols built for each target and mode
+          # are alike, so run together they write one file while a compile reads it.
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" zig build -j1 --release=safe -Dverify coverage --fuzz=1
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
       - name: Fuzz for 15 minutes
         working-directory: ${{ matrix.directory }}
