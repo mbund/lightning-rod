@@ -10,6 +10,7 @@
 //! Under --fuzz, Zig reruns every run step of the build, the registries' extraction from each
 //! release's jar included unless LIGHTNING_ROD_REGISTRIES names them prepared, as CI does.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const fuzz = @import("simulation_fuzz");
 const package = @import("explorer");
@@ -28,8 +29,20 @@ const Context = struct {
 
 var context: Context = .{};
 
+/// The fuzzer's bytes for an input, or the corpus input's. The build leaves std uninstrumented, its
+/// counters the most of an input's time, and std built so sees no fuzzer: the bytes the Smith would
+/// ask of it are asked here, as the Smith asks them.
+fn draw(smith: *std.testing.Smith, input: []u8) void {
+    const hash = 1;
+    if (builtin.fuzz and smith.in == null) {
+        const abi = std.Build.abi.fuzz;
+        return abi.fuzzer_bytes(@bitCast(@as(u32, hash | 1)), .fromSlice(input), .fromSlice(std.testing.Smith.baselineWeights(u8)));
+    }
+    smith.bytesWithHash(input, hash);
+}
+
 fn runInput(self: *Context, smith: *std.testing.Smith) !void {
-    smith.bytesWithHash(&self.input, 1);
+    draw(smith, &self.input);
     // Kept, and shown only for an input that failed.
     var output: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
     defer output.deinit();

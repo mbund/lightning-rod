@@ -139,10 +139,58 @@ fn program(b: *std.Build, library: *std.Build, name: []const u8, explorer: std.B
         .test_runner = .{ .path = fuzz_package.fuzzRunner(library.dependency("fuzz", .{}).builder, mutation_seed, .printed), .mode = .server },
     });
     tests.root_module.addObjectFile(runtime);
+    steer(b, tests.root_module);
     const coverage = b.addRunArtifact(tests);
     // Fuzz discovery needs the test results even when the corpus already passed.
     coverage.has_side_effects = true;
     b.step("coverage", "Run the coverage guided target on its corpus, or with --fuzz -j1 on inputs Zig's fuzzer chooses").dependOn(&coverage.step);
+}
+
+/// The modules whose coverage guides Zig's fuzzer, by the names they are imported as: the harness
+/// and explorer, the gameplay they steer (vanilla and its plugins, entities, players, inventories,
+/// block edits, random ticks, the simulated domains) and terrain, whose streaming, light memory and
+/// generation answer it. The counters of the rest, an atomic increment on every edge, took 87% of
+/// an input's time in hot loops nothing steers (std, the lighting engine, chunks, the storage
+/// tables), measured 2026-12-21.
+const steered = [_][]const u8{ "simulation_fuzz", "explorer", "vanilla", "entities", "players", "inventories", "world_blocks", "random_ticks", "domains", "terrain" };
+/// Every vanilla plugin module is imported by a name that begins so.
+const steered_prefix = "vanilla_";
+
+fn isSteered(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, steered_prefix)) return true;
+    for (steered) |each| if (std.mem.eql(u8, name, each)) return true;
+    return false;
+}
+
+/// Gives the coverage test its own copy of every module it reaches, instrumented when steered and
+/// otherwise not. Copies, because the fuzzer program and other tests share the modules, and the
+/// flag would instrument them as well. The root keeps the build's flag, which its test runner
+/// needs, and std, which would take the root's, is given as a module of its own, uninstrumented.
+fn steer(b: *std.Build, root: *std.Build.Module) void {
+    root.addImport("std", b.createModule(.{ .root_source_file = b.graph.path(.zig_lib, "std/std.zig"), .fuzz = false }));
+    var originals: std.ArrayList(*std.Build.Module) = .empty;
+    var copies: std.ArrayList(*std.Build.Module) = .empty;
+    originals.append(b.allocator, root) catch @panic("OOM");
+    copies.append(b.allocator, root) catch @panic("OOM");
+    var at: usize = 0;
+    while (at < copies.items.len) : (at += 1) {
+        const module = copies.items[at];
+        module.import_table = module.import_table.clone(b.allocator) catch @panic("OOM");
+        for (module.import_table.keys(), module.import_table.values()) |name, *imported| {
+            const known = std.mem.indexOfScalar(*std.Build.Module, originals.items, imported.*);
+            const copy = if (known) |index| copies.items[index] else copy: {
+                const copy = b.allocator.create(std.Build.Module) catch @panic("OOM");
+                copy.init(b, .{ .existing = imported.* });
+                copy.cached_graph = .{ .modules = &.{}, .names = &.{} };
+                copy.fuzz = false;
+                originals.append(b.allocator, imported.*) catch @panic("OOM");
+                copies.append(b.allocator, copy) catch @panic("OOM");
+                break :copy copy;
+            };
+            if (isSteered(name)) copy.fuzz = true;
+            imported.* = copy;
+        }
+    }
 }
 
 /// Every fuzzer of the repository, found by its fuzzer.zon, each run one after another through
