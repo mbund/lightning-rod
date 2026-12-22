@@ -7,7 +7,7 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +38,7 @@ jobs:
             !.zig-cache/f/in*
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
-      - name: Fuzz for 15 minutes
+      - name: Fuzz for 30 minutes
         working-directory: fuzz
         run: |
           # A new seed every run, so a push that leaves the fuzzed code alone still searches new
@@ -47,8 +47,8 @@ jobs:
           printf 'Fuzz seed: %s\n' "$seed"
           printf 'Corpus inputs restored: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' 2>/dev/null | wc -l)"
           status=0
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 900s zig build -j1 --seed="$seed" --release=safe "$TARGET" --fuzz || status=$?
-          printf 'Fuzzer exit status: %s (124 means the 15-minute budget elapsed)\n' "$status"
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 1800s zig build -j1 --seed="$seed" --release=safe "$TARGET" --fuzz || status=$?
+          printf 'Fuzzer exit status: %s (124 means the 30-minute budget elapsed)\n' "$status"
           printf 'Corpus inputs now: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' | wc -l)"
           test "$status" -eq 124
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
@@ -90,7 +90,7 @@ jobs:
   coverage:
     name: Fuzz (${{ matrix.name }} coverage)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -132,7 +132,7 @@ jobs:
             !.zig-cache/f/in*
           key: coverage-corpus-${{ matrix.name }}-${{ github.run_id }}
           restore-keys: coverage-corpus-${{ matrix.name }}-
-      - name: Fuzz for 15 minutes
+      - name: Fuzz for 30 minutes
         working-directory: ${{ matrix.directory }}
         run: |
           # A new seed every run, so a push that leaves the fuzzed code alone still searches new
@@ -142,8 +142,8 @@ jobs:
           printf 'Fuzz seed: %s\n' "$seed"
           printf 'Corpus inputs restored: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' 2>/dev/null | wc -l)"
           status=0
-          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 900s zig build -j1 --seed="$seed" --release=safe -Dverify coverage --fuzz || status=$?
-          printf 'Fuzzer exit status: %s (124 means the 15-minute budget elapsed)\n' "$status"
+          bash "$GITHUB_WORKSPACE/.github/scripts/offline.sh" timeout --signal=INT --kill-after=30s 1800s zig build -j1 --seed="$seed" --release=safe -Dverify coverage --fuzz || status=$?
+          printf 'Fuzzer exit status: %s (124 means the 30-minute budget elapsed)\n' "$status"
           printf 'Corpus inputs now: %s\n' "$(find "$ZIG_LOCAL_CACHE_DIR/f" -mindepth 2 -type f ! -name '*lock' | wc -l)"
           test "$status" -eq 124
           test ! -e "$ZIG_LOCAL_CACHE_DIR/f/crash"
